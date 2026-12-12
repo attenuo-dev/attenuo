@@ -76,6 +76,12 @@ pub const REASON_TOO_MANY_SESSIONS: &str = "too_many_sessions";
 /// refused to bind (SR-49).
 const UPSTREAM_DELETE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Reason code (JSON-RPC `data.reason`, HTTP 429) of a request sent with a session id while
+/// its agent, session or run, or the proxy, awaits as many answers as it may
+/// ([`crate::label::MAX_AWAITED_RESULTS_PER_AGENT`] and the other bounds). A request awaited
+/// while its `POST` is open is never dropped to make room, so the new one is refused.
+pub const REASON_TOO_MANY_AWAITED: &str = "too_many_awaited";
+
 /// Reason code (HTTP 413) for a request body over `max_request_body_bytes` (SR-36).
 pub const REASON_REQUEST_TOO_LARGE: &str = "request_too_large";
 
@@ -413,6 +419,7 @@ pub fn router_with_clock(
         ),
     };
     let response_timeout = config.upstream_response_timeout;
+    let awaited_keep = config.awaited_keep;
     let mut sessions = SessionRegistry::new(config.session_ttl, config.max_sessions)
         .with_max_per_principal(config.max_sessions_per_principal);
     if let Some(pool) = config.session_pool.clone() {
@@ -493,7 +500,7 @@ pub fn router_with_clock(
         listed: Arc::new(ListedTools::new()),
         max_upstream_body,
         max_request_body,
-        awaited: Arc::new(AwaitedResults::new()),
+        awaited: Arc::new(AwaitedResults::with_keep(awaited_keep)),
         stream_end_records: Arc::new(RecordWindow::with_max_keys(
             record_window,
             record_window_max_keys,
@@ -2506,7 +2513,9 @@ async fn handle_post_inner(
     // listen stream, or in another `POST` body of the same agent: one entry per id over all
     // the agents of the run, as the upstream keys requests by session and id, so a request
     // whose id is awaited there already is refused here, before it is screened or sent, unless
-    // it may take the old entry's place (`AwaitedResults::reserve`). Without a session id, by
+    // it may take the old entry's place (`AwaitedResults::reserve`), and so is one past what
+    // its agent, session or run, or the proxy, may await at once: nothing in flight is
+    // dropped to make room for it. Without a session id, by
     // this `POST` alone. Either way, so is a request whose id this `POST` asked for before, an
     // id longer than `MAX_REQUEST_ID_BYTES`, and every request past the first
     // `MAX_AWAITED_RESULTS_PER_SESSION`, whose ids are not even copied.
@@ -2541,9 +2550,16 @@ async fn handle_post_inner(
             }
         })
         .collect();
-    // A single request refused for its id: `400`, as a request the proxy cannot take.
+    // A single request refused for its id: `400`, as a request the proxy cannot take; `429`
+    // when it was refused because too many requests are awaited, so the client backs off.
     if !is_batch && messages.is_empty() {
         if let Some(reply) = screened.replies.pop() {
+            if reply["error"]["data"]["code"] == REASON_TOO_MANY_AWAITED {
+                let mut resp = json_response(StatusCode::TOO_MANY_REQUESTS, &reply);
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from(1u32));
+                return resp;
+            }
             return json_response(StatusCode::BAD_REQUEST, &reply);
         }
     }
@@ -2646,9 +2662,7 @@ async fn handle_post_inner(
         lists: &screened.list_requests,
         others: &other_ids,
     };
-    state
-        .awaited
-        .settle(&scope, hold.owner(), forwarded, Instant::now());
+    state.awaited.settle(&scope, hold.owner(), forwarded);
     // From here the request may reach the upstream.
     hold.sending();
     let up = upstream_span(state, server, &mut req_headers);
@@ -2888,6 +2902,16 @@ fn id_refused(why: IdRefused) -> Value {
         IdRefused::TooLong => format!("the id is longer than {MAX_REQUEST_ID_BYTES} bytes"),
         IdRefused::TooMany => {
             format!("more than {MAX_AWAITED_RESULTS_PER_SESSION} requests in one batch")
+        }
+        IdRefused::Full => {
+            tracing::warn!("request refused before it was sent: too many requests awaited");
+            return attenuo_error(
+                Value::Null,
+                CODE_TOO_MANY,
+                REASON_TOO_MANY_AWAITED,
+                "attenuo: too many requests awaiting an answer; retry once some are answered",
+                Some(serde_json::json!({ "reason": REASON_TOO_MANY_AWAITED })),
+            );
         }
     };
     tracing::warn!(detail, "request refused before it was sent");
@@ -3761,7 +3785,8 @@ struct EchoCheck {
     credential: UpstreamCredential,
     server: String,
     authorizer: Arc<dyn Authorizer>,
-    /// The labeller of the stream, whose own calls are struck when an event is withheld.
+    /// The labeller of the stream, whose own requests not answered yet are left behind when
+    /// the stream is cut.
     strike: Option<Labeller>,
 }
 
@@ -3780,7 +3805,7 @@ fn scan_events(events: Events, echo: Option<EchoCheck>) -> Events {
             Ok(chunk) if echo.credential.appears_in(&chunk) => {
                 *cut = true;
                 if let Some(l) = &echo.strike {
-                    l.strike_own();
+                    l.leave_own();
                 }
                 report_secret_echo(&echo.server, echo.authorizer.as_ref());
                 Ok(Bytes::from(crate::sse::message_event(&secret_echo_error())))

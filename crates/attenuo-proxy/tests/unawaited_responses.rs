@@ -63,7 +63,13 @@ struct Script {
     hold_calls: std::sync::atomic::AtomicBool,
     /// Hold every answer to a `ping` the same way.
     hold_pings: std::sync::atomic::AtomicBool,
+    /// Hold every answer to a batch the same way.
+    hold_batches: std::sync::atomic::AtomicBool,
     release: tokio::sync::Notify,
+    /// A call to this tool is answered over SSE at once, its result sent on the open stream
+    /// once [`Script::stream_release`] is notified.
+    stream_tool: Mutex<Option<String>>,
+    stream_release: Arc<tokio::sync::Notify>,
     /// The methods of the requests the upstream got, in order (`batch` for a batch).
     seen: Mutex<Vec<String>>,
 }
@@ -89,9 +95,29 @@ async fn upstream(script: Arc<Script>) -> Spawned {
                 req["method"].as_str().unwrap_or("response").to_owned()
             };
             script.seen.lock().unwrap().push(method.clone());
+            let streamed = script.stream_tool.lock().unwrap().clone();
+            if method == "tools/call" && streamed.is_some_and(|t| req["params"]["name"] == t) {
+                let release = script.stream_release.clone();
+                let id = req["id"].clone();
+                let events = futures_util::stream::once(async move {
+                    release.notified().await;
+                    let event =
+                        format!("event: message\ndata: {}\n\n", result_with(id, "streamed"));
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(event))
+                });
+                let mut resp = (
+                    [(header::CONTENT_TYPE, SSE)],
+                    axum::body::Body::from_stream(events),
+                )
+                    .into_response();
+                resp.headers_mut()
+                    .insert("mcp-session-id", SID.parse().unwrap());
+                return resp;
+            }
             let holds = match method.as_str() {
                 "tools/call" => Some(&script.hold_calls),
                 "ping" => Some(&script.hold_pings),
+                "batch" => Some(&script.hold_batches),
                 _ => None,
             };
             if holds.is_some_and(|h| h.load(std::sync::atomic::Ordering::SeqCst)) {
@@ -225,6 +251,19 @@ impl Harness {
         mode: ListFilterMode,
         deadline: Option<Duration>,
     ) -> Self {
+        Self::start_configured(tweak, mode, |c| match deadline {
+            Some(d) => c.with_upstream_timeouts(Duration::from_secs(5), d),
+            None => c,
+        })
+        .await
+    }
+
+    /// As [`start_in`](Self::start_in), with the proxy's configuration changed by `configure`.
+    async fn start_configured(
+        tweak: impl FnOnce(&Script),
+        mode: ListFilterMode,
+        configure: impl FnOnce(ProxyConfig) -> ProxyConfig,
+    ) -> Self {
         let script = Arc::new(Script::default());
         let (listen_tx, rx) = tokio::sync::mpsc::unbounded_channel();
         *script.listen.lock().unwrap() = Some(rx);
@@ -249,14 +288,13 @@ impl Harness {
                 .with_chain(CHILD_BEARER, child)
                 .with_hidden_tools(&["read_secret"]),
         );
-        let mut config = ProxyConfig::new(
-            "127.0.0.1:0".parse().unwrap(),
-            vec![UpstreamConfig::new("s", up.url("/mcp"))],
-        )
-        .with_list_filter(mode);
-        if let Some(deadline) = deadline {
-            config = config.with_upstream_timeouts(Duration::from_secs(5), deadline);
-        }
+        let config = configure(
+            ProxyConfig::new(
+                "127.0.0.1:0".parse().unwrap(),
+                vec![UpstreamConfig::new("s", up.url("/mcp"))],
+            )
+            .with_list_filter(mode),
+        );
         let proxy = spawn_router(router(config, authorizer.clone()))
             .await
             .unwrap();
@@ -1209,4 +1247,180 @@ async fn a_sessionless_requests_answer_is_not_taken_on_a_listen_stream() {
         let (status, _, _) = h.post_as(bearer, None, ping.clone()).await;
         assert_eq!(status, 202);
     }
+}
+
+/// A `ping` with a fresh id, from `bearer` in the session: its status and body.
+async fn fresh_ping(h: &Harness, bearer: &str, id: &str) -> (u16, String) {
+    let (status, _, got) = h
+        .post_as(
+            bearer,
+            Some(SID),
+            json!({"jsonrpc": "2.0", "id": id, "method": "ping"}),
+        )
+        .await;
+    (status, got)
+}
+
+/// A call in flight is never pushed out to make room. A flood of requests from the same
+/// agent gets the agent's share of the session and no more: past it the requests are
+/// refused (`429` `too_many_awaited` for a single one), the call keeps its id, so a call to
+/// another tool with that id is refused, and the call's result, when it comes, is recorded
+/// as that call's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_cannot_push_out_a_call_in_flight() {
+    let h = Harness::start_with(|s| {
+        s.hold_calls
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.hold_batches
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    })
+    .await;
+    h.answer(
+        "tools/call",
+        answer(
+            200,
+            JSON,
+            r#"{"jsonrpc":"2.0","id":{id},"result":{"content":[{"type":"text","text":"for-{tool}"}],"isError":false}}"#,
+        ),
+    );
+    let first = h.spawn_post(BEARER, Some(SID), call(json!(7), "read_file"));
+    h.until_seen("tools/call", 1).await;
+    let flood: Vec<Value> = (0..256)
+        .map(|i| json!({"jsonrpc": "2.0", "id": format!("f{i}"), "method": "ping"}))
+        .collect();
+    let flooded = h.spawn_post(BEARER, Some(SID), Value::Array(flood));
+    h.until_seen("batch", 1).await;
+    // The agent is at its share: a single new request is told to back off.
+    let (status, got) = fresh_ping(&h, BEARER, "one-more").await;
+    assert_eq!(status, 429, "{got}");
+    let v: Value = serde_json::from_str(&got).unwrap();
+    assert_eq!(v["error"]["data"]["code"], "too_many_awaited", "{v}");
+    assert!(v["id"].is_null(), "{v}");
+    // The call's id is still awaited, whatever the new request is.
+    let (status, _, got) = h.post(call(json!(7), "read_notes")).await;
+    assert_eq!(status, 400, "{got}");
+    assert_eq!(
+        h.authorizer.decisions().len(),
+        1,
+        "the second call was not decided"
+    );
+    for _ in 0..2 {
+        h.script.release.notify_one();
+    }
+    let (status, got) = first.await.unwrap();
+    assert_eq!(status, 200, "{got}");
+    assert!(got.contains("for-read_file"), "{got}");
+    let (_, got) = flooded.await.unwrap();
+    let refused = got.matches(r#""code":"too_many_awaited""#).count();
+    assert_eq!(refused, 256 - 127, "{got}");
+    let recorded = h.authorizer.recorded_results();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].call.tool, "read_file");
+    assert_eq!(
+        recorded[0].decision_id,
+        h.authorizer.decisions()[0].id,
+        "recorded under the first call's decision"
+    );
+}
+
+/// One agent awaits at most half a session: a sub-agent's flood neither pushes out its
+/// parent's call nor locks the parent out of the session they share.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sibling_cannot_push_out_or_lock_out_another_agent() {
+    let h = Harness::start_with(|s| {
+        s.hold_calls
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.hold_batches
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    })
+    .await;
+    h.answer(
+        "tools/call",
+        answer(200, JSON, result_with(json!(7), "ran").to_string()),
+    );
+    let parent = h.spawn_post(BEARER, Some(SID), call(json!(7), "read_file"));
+    h.until_seen("tools/call", 1).await;
+    let flood: Vec<Value> = (0..256)
+        .map(|i| json!({"jsonrpc": "2.0", "id": format!("f{i}"), "method": "ping"}))
+        .collect();
+    let flooded = h.spawn_post(CHILD_BEARER, Some(SID), Value::Array(flood));
+    h.until_seen("batch", 1).await;
+    assert_eq!(fresh_ping(&h, CHILD_BEARER, "one-more").await.0, 429);
+    // The parent still sends, and its call keeps its id.
+    assert_eq!(fresh_ping(&h, BEARER, "parent-ping").await.0, 202);
+    assert_eq!(
+        h.post_as(
+            CHILD_BEARER,
+            Some(SID),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "ping"})
+        )
+        .await
+        .0,
+        400
+    );
+    for _ in 0..2 {
+        h.script.release.notify_one();
+    }
+    let (status, got) = parent.await.unwrap();
+    assert_eq!(status, 200, "{got}");
+    let (_, got) = flooded.await.unwrap();
+    assert_eq!(
+        got.matches(r#""code":"too_many_awaited""#).count(),
+        256 - 128,
+        "{got}"
+    );
+    assert_eq!(h.authorizer.recorded_results().len(), 1);
+}
+
+/// A call whose `POST` is still open stays awaited however long it is open: its answer,
+/// sent on its own open stream after more than the keep time, is relayed, recorded and
+/// labelled, and until then its id is refused. The keep time runs only for a request whose
+/// `POST` ended without the answer: here a timed-out call, whose id is free again once its
+/// keep time ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_answered_on_its_own_open_stream_after_the_keep_time_is_recorded() {
+    let keep = Duration::from_millis(600);
+    let h = Harness::start_configured(
+        |s| {
+            s.hold_calls
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            *s.stream_tool.lock().unwrap() = Some("read_stream".to_owned());
+        },
+        ListFilterMode::Capabilities,
+        |c| {
+            c.with_upstream_timeouts(Duration::from_secs(5), Duration::from_millis(300))
+                .with_awaited_keep(keep)
+        },
+    )
+    .await;
+    let streamed = h.spawn_post(BEARER, Some(SID), call(json!(7), "read_stream"));
+    h.until_seen("tools/call", 1).await;
+    // Call 8 times out after the stream opened: it is left behind with its keep time.
+    let (status, _, got) = h.post(call(json!(8), "read_file")).await;
+    assert_eq!(status, 504, "{got}");
+    let ping = |id: i64| json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
+    // Wait until call 8's keep time is over: its id is free again.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, _, got) = h.post(ping(8)).await;
+        if status == 202 {
+            break;
+        }
+        assert_eq!(status, 400, "{got}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "call 8 never expired"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // More than the keep time since call 7 was sent: still awaited, as its stream is open.
+    let (status, _, got) = h.post(ping(7)).await;
+    assert_eq!(status, 400, "{got}");
+    h.script.stream_release.notify_one();
+    let (status, got) = streamed.await.unwrap();
+    assert_eq!(status, 200, "{got}");
+    assert!(got.contains("streamed"), "{got}");
+    let recorded = h.authorizer.recorded_results();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].call.tool, "read_stream");
 }

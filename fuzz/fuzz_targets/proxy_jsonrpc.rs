@@ -22,7 +22,12 @@
 //!   of that agent, once;
 //! - in a session, the upstream never receives a request whose id a client may read as that
 //!   of a request it received in the same session (from any agent of the run) whose `POST` is
-//!   still open, or that waits for a call whose `POST` ended without its answer.
+//!   still open, or that waits for a call whose `POST` ended without its answer within its
+//!   keep time (the default on one router, one millisecond on the other, so that an entry
+//!   whose `POST` is open is seen never to expire);
+//! - in a session, the requests the proxy holds (open, or calls left behind within their keep
+//!   time) never exceed its bounds per agent and per session: past them it refuses, and never
+//!   drops one it holds.
 //!
 //! Two agents of one run send requests: the root token and a sub-agent's. An input may send a
 //! second `POST` while the upstream holds the first.
@@ -430,6 +435,18 @@ struct World {
 fn world() -> &'static World {
     static W: OnceLock<World> = OnceLock::new();
     W.get_or_init(|| {
+        // libFuzzer's own `main` does not ignore SIGPIPE as a Rust program's does, so a write
+        // to a connection the other side closed (the proxy and the upstream run here) would
+        // end the process with no report of what failed. Ignore it, as a Rust `main` would.
+        extern "C" {
+            fn signal(signum: i32, handler: usize) -> usize;
+        }
+        const SIGPIPE: i32 = 13;
+        const SIG_IGN: usize = 1;
+        // SAFETY: setting a signal's disposition to "ignore" runs no code of ours on a signal.
+        unsafe {
+            signal(SIGPIPE, SIG_IGN);
+        }
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -450,7 +467,8 @@ fn world() -> &'static World {
         });
         let routers = [false, true]
             .into_iter()
-            .map(|require_listed| {
+            .zip(KEEPS)
+            .map(|(require_listed, awaited_keep)| {
                 let config = ProxyConfig {
                     upstreams: vec![UpstreamConfig::new(SERVER, format!("http://{addr}/mcp"))],
                     listen: "127.0.0.1:0".parse().unwrap(),
@@ -477,6 +495,7 @@ fn world() -> &'static World {
                     upstream_client: None,
                     // Only `max_sessions` bounds the sessions, as on a server without tenants.
                     session_pool: None,
+                    awaited_keep,
                 };
                 attenuo_proxy::router(config, auth.clone())
             })
@@ -600,7 +619,7 @@ struct Req {
 }
 
 fn request(u: &mut Unstructured<'_>, listen: bool) -> Result<Req> {
-    let body = match u.int_in_range(0u8..=5)? {
+    let body = match u.int_in_range(0u8..=6)? {
         0 => u.arbitrary::<Vec<u8>>()?,
         1 => {
             let n = u.int_in_range(0usize..=8)?;
@@ -613,6 +632,19 @@ fn request(u: &mut Unstructured<'_>, listen: bool) -> Result<Req> {
                 .to_vec()
         }
         3 => vec![b' '; MAX_BODY + u.int_in_range(0usize..=8)?],
+        4 => {
+            // A flood: more requests than one agent may await in a session, with ids of their
+            // own, so the proxy's bounds are reached.
+            let n = u.int_in_range(100usize..=300)?;
+            let method = *u.choose(&["ping", "tools/list", "tools/call"])?;
+            let msgs: Vec<Value> = (0..n)
+                .map(|i| {
+                    json!({"jsonrpc": "2.0", "id": format!("flood-{i}"), "method": method,
+                           "params": {"name": "read_file", "arguments": {"path": "/pub/a"}}})
+                })
+                .collect();
+            serde_json::to_vec(&msgs).unwrap()
+        }
         _ => serde_json::to_vec(&message(u)?).unwrap(),
     };
     let auth = match u.int_in_range(0u8..=6)? {
@@ -716,9 +748,25 @@ struct Entry {
     agent: String,
     /// The `POST` that carried it: the input's number and the request in it.
     owner: (u64, usize),
-    /// Its `POST` ended without the answer.
-    left: bool,
+    /// Its `POST` ended without the answer: when the input that sent it started, at or before
+    /// the start of its keep time at the proxy.
+    left: Option<std::time::Instant>,
     seq: u64,
+}
+
+impl Entry {
+    /// Does the proxy surely still hold it against new requests and its bounds: its `POST` is
+    /// open (it never expires then), or it is a call left behind within its keep time on
+    /// `router`? An entry left behind that waits for no call may have given its place up.
+    fn surely_held(&self, router: usize) -> bool {
+        match self.left {
+            None => true,
+            Some(since) => {
+                matches!(self.kind, Kind::Call(_))
+                    && since.elapsed() + std::time::Duration::from_secs(1) < KEEPS[router]
+            }
+        }
+    }
 }
 
 /// A session of the model: the router and the `Mcp-Session-Id`.
@@ -726,27 +774,29 @@ type Group = (usize, String);
 
 /// The model of what the proxy awaits in sessions: every request the upstream received with a
 /// session id, until a response to it passes or a new request takes its place. It may hold
-/// more than the proxy (entries the proxy evicted or that expired), never less, so a response
-/// the proxy relays must take one of its entries. Requests sent without a session id are
-/// awaited by their own `POST` only and are kept per input.
+/// more than the proxy (entries that expired, or left behind waiting for no call and dropped
+/// to make room), never less, so a response the proxy relays must take one of its entries.
+/// The proxy never drops an entry whose `POST` is open, nor a call left behind within its keep
+/// time ([`Entry::surely_held`]): those the model checks against every new request and the
+/// bounds. Requests sent without a session id are awaited by their own `POST` only and are
+/// kept per input.
 #[derive(Default)]
 struct Model {
     groups: HashMap<Group, Vec<Entry>>,
     len: usize,
     next_seq: u64,
     inputs: u64,
-    /// Sessions where the proxy may have evicted an entry the model still holds: its reuse
-    /// check is off there.
-    unsure: std::collections::HashSet<Group>,
-    started: Option<std::time::Instant>,
 }
 
 /// How many entries [`Model`] keeps; past it the response check stops.
 const MODEL_CAP: usize = 1 << 16;
-/// The proxy's bounds (`MAX_AWAITED_RESULTS_PER_SESSION`, `MAX_AWAITED_RESULTS`), less the
-/// most entries one input reserves beyond those the upstream receives.
-const PROXY_PER_SESSION: usize = 256 - 16;
-const PROXY_TOTAL: usize = 10_000 - 16;
+
+/// The keep time of each router: the default on the first, and so short on the second that
+/// an entry left behind expires at once there, while one whose `POST` is open must not.
+const KEEPS: [std::time::Duration; 2] = [
+    attenuo_proxy::label::AWAITED_RESULT_TTL,
+    std::time::Duration::from_millis(1),
+];
 
 fn model() -> &'static Mutex<Model> {
     static M: OnceLock<Mutex<Model>> = OnceLock::new();
@@ -788,27 +838,23 @@ impl Model {
         let Some((id, kind)) = awaited_of(msg) else {
             return;
         };
-        let started = *self.started.get_or_insert_with(std::time::Instant::now);
-        let sure = !self.unsure.contains(group)
-            && self.len < PROXY_TOTAL
-            && started.elapsed() < std::time::Duration::from_secs(9 * 60);
+        let router = group.0;
         let entries = self.groups.entry(group.clone()).or_default();
         let before = entries.len();
         entries.retain(|e| {
             if !loosely_same(&e.id, &id) {
                 return true;
             }
-            if sure {
-                assert!(
-                    e.left,
-                    "in session {group:?}, {agent} sent {msg} while {} awaited {} in a POST \
-                     still open",
-                    e.agent, e.id
-                );
-                assert!(
-                    !matches!(e.kind, Kind::Call(_)),
+            assert!(
+                e.left.is_some(),
+                "in session {group:?}, {agent} sent {msg} while {} awaited {} in a POST \
+                 still open",
+                e.agent, e.id
+            );
+            if e.surely_held(router) {
+                panic!(
                     "in session {group:?}, {agent} sent {msg} while the call {} of {} was \
-                     left behind",
+                     left behind within its keep time",
                     e.id, e.agent
                 );
             }
@@ -821,13 +867,23 @@ impl Model {
             kind,
             agent: agent.to_owned(),
             owner,
-            left: false,
+            left: None,
             seq: self.next_seq,
         });
         self.len += 1;
-        if entries.len() >= PROXY_PER_SESSION {
-            self.unsure.insert(group.clone());
-        }
+        // The proxy refuses a request past its bounds rather than drop one it holds: what it
+        // surely holds never exceeds them.
+        let held: Vec<&Entry> = entries.iter().filter(|e| e.surely_held(router)).collect();
+        let mine = held.iter().filter(|e| e.agent == agent).count();
+        assert!(
+            mine <= attenuo_proxy::label::MAX_AWAITED_RESULTS_PER_AGENT,
+            "in session {group:?}, {agent} awaits {mine} requests"
+        );
+        assert!(
+            held.len() <= attenuo_proxy::label::MAX_AWAITED_RESULTS_PER_SESSION,
+            "session {group:?} awaits {} requests",
+            held.len()
+        );
     }
 
     /// Take the newest entry of `group` for exactly `id` that the body of `owner` (sent by
@@ -843,11 +899,12 @@ impl Model {
         Some(entries.remove(i).kind)
     }
 
-    /// The `POST`s of input `n` ended: what they still await is left behind.
-    fn leave(&mut self, n: u64) {
+    /// The `POST`s of input `n`, which started at `since`, ended: what they still await is
+    /// left behind.
+    fn leave(&mut self, n: u64, since: std::time::Instant) {
         for e in self.groups.values_mut().flatten() {
-            if e.owner.0 == n {
-                e.left = true;
+            if e.owner.0 == n && e.left.is_none() {
+                e.left = Some(since);
             }
         }
     }
@@ -1101,6 +1158,7 @@ fn check_body(
 
 fuzz_target!(|input: Input| {
     let w = world();
+    let since = std::time::Instant::now();
     {
         let mut sh = shared().lock().unwrap();
         sh.next = input.upstream.clone();
@@ -1203,7 +1261,7 @@ fuzz_target!(|input: Input| {
             );
         }
     }
-    model.leave(n);
+    model.leave(n, since);
     drop(model);
     if matches!(
         input.upstream,

@@ -734,3 +734,76 @@ async fn a_withheld_answer_strikes_its_call() {
         auth.recorded_results()
     );
 }
+
+/// In a session, an SSE answer cut where an event echoes the secret leaves the `POST`'s calls
+/// not answered yet behind: they may still run upstream and be answered later in the
+/// session, so their ids stay refused until their keep time ends.
+#[tokio::test]
+async fn a_stream_cut_for_an_echo_in_a_session_leaves_its_calls_behind() {
+    let app = Router::new().route(
+        "/mcp",
+        route_post(|req: String| async move {
+            let msg: Value = serde_json::from_str(&req).unwrap();
+            let mut resp = if msg["method"] == "tools/call" {
+                // A progress note that echoes the secret, before the call's answer.
+                let event = json!({"jsonrpc": "2.0", "method": "notifications/message",
+                                   "params": {"data": SECRET}});
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("event: message\ndata: {event}\n\n"),
+                )
+                    .into_response()
+            } else {
+                let answer = json!({"jsonrpc": "2.0", "id": msg["id"], "result": {}});
+                ([("content-type", "application/json")], answer.to_string()).into_response()
+            };
+            resp.headers_mut().insert(
+                "mcp-session-id",
+                axum::http::HeaderValue::from_static("sess-cut"),
+            );
+            resp
+        }),
+    );
+    let up = spawn_router(app).await.unwrap();
+    let auth = authorizer();
+    let proxy = spawn(bearer_config(&up.url("/mcp")), auth.clone()).await;
+    let init = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}});
+    let resp = send(
+        &proxy,
+        reqwest::Method::POST,
+        Some(GITHUB),
+        None,
+        Some(init),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["mcp-session-id"], "sess-cut");
+    let post = |msg: Value| {
+        send(
+            &proxy,
+            reqwest::Method::POST,
+            Some(GITHUB),
+            Some("sess-cut"),
+            Some(msg),
+        )
+    };
+    let resp = post(read_call()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let text = resp.text().await.unwrap();
+    assert!(!text.contains(SECRET), "{text}");
+    assert_eq!(auth.credential_echoes(), 1);
+    for msg in [
+        read_call(),
+        json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}),
+    ] {
+        let resp = post(msg).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["data"]["code"], "invalid_request", "{v}");
+    }
+    assert_eq!(
+        auth.credential_echoes(),
+        1,
+        "the refused requests were not sent"
+    );
+}
