@@ -870,3 +870,20 @@ fn a_refused_wrap_drops_the_tenants_keys() {
     );
     assert_eq!(ring.active_dek(), None);
 }
+
+/// A value is sealed under the DEK alone, so the DEK's own refresh is what finds the
+/// withdrawal: no index key is asked for first.
+#[test]
+fn a_withdrawn_key_fails_the_next_value_seal() {
+    let fx = Fx::new();
+    let ring = fx.ring(ACME);
+    fx.seal_and_write(&ring, ACME);
+    fx.wrapper
+        .fail_tenant(ACME, Some(WrapErrorKind::KeyDisabled));
+    past_cache(&fx);
+    assert!(matches!(
+        ring.seal_value(&cell(ACME), b"value"),
+        Err(RingError::Withdrawn(WrapErrorKind::KeyDisabled))
+    ));
+    assert_eq!(ring.active_dek(), None);
+}
