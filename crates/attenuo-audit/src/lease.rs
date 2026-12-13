@@ -965,6 +965,8 @@ pub struct MemoryLeaseStore {
     console: crate::console::MemoryConsole,
     /// Each tenant's quotas ([`crate::quota`]), which every tenant's part reads.
     quotas: crate::TenantQuotas,
+    /// The key rows of customer-held encryption keys ([`crate::key_rows`]), every tenant's.
+    key_rows: crate::key_rows::MemoryKeyRows,
 }
 
 impl MemoryLeaseStore {
@@ -2896,6 +2898,47 @@ impl crate::replay::ReplayStore for MemoryLeaseStore {
         now: i64,
     ) -> Result<Vec<(i64, usize)>, AuditError> {
         self.used_credentials.live_of(tenant, now)
+    }
+}
+
+impl crate::key_rows::KeyRowsIn for MemoryLeaseStore {
+    fn insert_key_row(
+        &self,
+        tenant: &TenantId,
+        row: &crate::key_rows::KeyRow,
+    ) -> Result<bool, AuditError> {
+        self.key_rows.insert_key_row(tenant, row)
+    }
+
+    fn key_row(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+    ) -> Result<Option<crate::key_rows::KeyRow>, AuditError> {
+        self.key_rows.key_row(tenant, id)
+    }
+
+    fn key_rows(&self, tenant: &TenantId) -> Result<Vec<crate::key_rows::KeyRow>, AuditError> {
+        self.key_rows.key_rows(tenant)
+    }
+
+    fn activate_spare(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        node: &str,
+        epoch: u64,
+    ) -> Result<bool, AuditError> {
+        self.key_rows.activate_spare(tenant, id, node, epoch)
+    }
+
+    fn retire_key_row(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        at: OffsetDateTime,
+    ) -> Result<bool, AuditError> {
+        self.key_rows.retire_key_row(tenant, id, at)
     }
 }
 

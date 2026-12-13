@@ -372,6 +372,11 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
+        case: "key_rows_a_second_handle_sees_them",
+        reason: NO_SECOND_HANDLE,
+    },
+    Skip {
+        backend: "memory",
         case: "pending_records_drained_and_refused_at_the_bound",
         reason: NO_PENDING_RECORDS,
     },
@@ -379,6 +384,11 @@ pub const SKIPS: &[Skip] = &[
         backend: "sqlite",
         case: "pending_records_drained_and_refused_at_the_bound",
         reason: NO_PENDING_RECORDS,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "key_rows_a_second_handle_sees_them",
+        reason: NO_SECOND_HANDLE_IN_MEMORY,
     },
     Skip {
         backend: "sqlite-memory",
@@ -530,15 +540,15 @@ fn skip_counts_per_backend() {
     assert_eq!(
         counts,
         [
-            ("memory", 67),
+            ("memory", 68),
             ("sqlite", 3),
-            ("sqlite-memory", 12),
+            ("sqlite-memory", 13),
             ("postgres", 0)
         ],
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 82);
+    assert_eq!(SKIPS.len(), 84);
 }
 
 /// How many second-tenant runs each backend refuses; every entry names a case, on backends

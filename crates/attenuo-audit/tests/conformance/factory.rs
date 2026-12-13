@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use attenuo_audit::{
     AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, AuditTenancy, ConsoleSessionStore,
-    LeasePrune, LeaseStore, LeaseTree, LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker,
-    NoticeOutbox, NoticeOutboxIn, PendingRecords, RecordedChanges, RecordedChangesIn,
+    KeyRowsIn, LeasePrune, LeaseStore, LeaseTree, LeaseTreeIn, MemoryAudit, MemoryLeaseStore,
+    NodeMarker, NoticeOutbox, NoticeOutboxIn, PendingRecords, RecordedChanges, RecordedChangesIn,
     ReplayOutcome, ReplayStore, RunStatePrune, SessionPrune, SqliteAudit, SqliteLeaseStore,
     StoreRetention, TenantAuditStore, TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
 };
@@ -82,11 +82,16 @@ impl Cap {
 }
 
 /// The unscoped lease store a backend implements: every tenant's rows, each call naming its
-/// tenant, the replay markers, and the console's sign-ins and sessions (platform rows).
-pub trait RawLeases: LeaseStore + ReplayStore + LeaseTreeIn + ConsoleSessionStore + Debug {}
+/// tenant, the replay markers, the console's sign-ins and sessions (platform rows), and the
+/// key rows of customer-held encryption keys.
+pub trait RawLeases:
+    LeaseStore + ReplayStore + LeaseTreeIn + ConsoleSessionStore + KeyRowsIn + Debug
+{
+}
 
-impl<T: LeaseStore + ReplayStore + LeaseTreeIn + ConsoleSessionStore + Debug + ?Sized> RawLeases
-    for T
+impl<
+        T: LeaseStore + ReplayStore + LeaseTreeIn + ConsoleSessionStore + KeyRowsIn + Debug + ?Sized,
+    > RawLeases for T
 {
 }
 

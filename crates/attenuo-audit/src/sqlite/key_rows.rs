@@ -1,0 +1,167 @@
+//! The key rows of customer-held encryption keys (`encryption_keys`, schema 21):
+//! [`KeyRowsIn`] for [`SqliteLeaseStore`]. Every write is one `BEGIN IMMEDIATE` transaction
+//! under the file's write gate, committed with `synchronous=FULL`, so a key row is on disk
+//! before anything is sealed under its key. See [`crate::key_rows`] for what a row holds.
+
+use attenuo_core::TenantId;
+use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+
+use super::connection::{relaxed_sync_of, with_full_sync};
+use super::leases::SqliteLeaseStore;
+use crate::error::AuditError;
+use crate::key_rows::{sort_rows, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn};
+
+const COLUMNS: &str = "dek_id, purpose, kek_backend, kek_ref, kek_version, wrapped, commitment, \
+    state, claimed_by, claimed_epoch, created_at, retired_at";
+
+fn utc_text(at: OffsetDateTime) -> Result<String, AuditError> {
+    Ok(at.to_offset(time::UtcOffset::UTC).format(&Rfc3339)?)
+}
+
+fn read_row(r: &Row<'_>) -> Result<KeyRow, AuditError> {
+    let purpose: String = r.get(1)?;
+    let version: i64 = r.get(4)?;
+    let state: String = r.get(7)?;
+    let epoch: Option<i64> = r.get(9)?;
+    let created: String = r.get(10)?;
+    let retired: Option<String> = r.get(11)?;
+    let row = KeyRow {
+        id: r.get(0)?,
+        purpose: KeyRowPurpose::parse(&purpose)?,
+        kek_backend: r.get(2)?,
+        kek_ref: r.get(3)?,
+        kek_version: u32::try_from(version)
+            .map_err(|_| AuditError::Storage(format!("a key row's KEK version is {version}")))?,
+        wrapped: r.get(5)?,
+        commitment: r.get(6)?,
+        state: KeyRowState::parse(&state)?,
+        claimed_by: r.get(8)?,
+        claimed_epoch: epoch
+            .map(|e| {
+                u64::try_from(e)
+                    .map_err(|_| AuditError::Storage(format!("a key row's epoch is {e}")))
+            })
+            .transpose()?,
+        created_at: OffsetDateTime::parse(&created, &Rfc3339)?,
+        retired_at: retired
+            .map(|t| OffsetDateTime::parse(&t, &Rfc3339))
+            .transpose()?,
+    };
+    row.check()?;
+    Ok(row)
+}
+
+impl SqliteLeaseStore {
+    /// Run `f` in one `IMMEDIATE` transaction under the write gate, committed with
+    /// `synchronous=FULL`.
+    fn key_write<R>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        let _gate = self.gate.hold();
+        let mut conn = self.conn.lock()?;
+        let relaxed = relaxed_sync_of(&conn)?;
+        with_full_sync(&mut conn, relaxed, |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        })?
+    }
+}
+
+impl KeyRowsIn for SqliteLeaseStore {
+    fn insert_key_row(&self, tenant: &TenantId, row: &KeyRow) -> Result<bool, AuditError> {
+        row.check()?;
+        let created = utc_text(row.created_at)?;
+        let retired = row.retired_at.map(utc_text).transpose()?;
+        let epoch = row
+            .claimed_epoch
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| AuditError::Storage("a key row's epoch is out of range".into()))?;
+        self.key_write(|tx| {
+            let n = tx.execute(
+                "INSERT INTO encryption_keys (tenant, dek_id, purpose, kek_backend, kek_ref, \
+                 kek_version, wrapped, commitment, state, claimed_by, claimed_epoch, created_at, \
+                 retired_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+                 ON CONFLICT (tenant, dek_id) DO NOTHING",
+                params![
+                    tenant.as_str(),
+                    row.id,
+                    row.purpose.as_str(),
+                    row.kek_backend,
+                    row.kek_ref,
+                    i64::from(row.kek_version),
+                    row.wrapped,
+                    row.commitment,
+                    row.state.as_str(),
+                    row.claimed_by,
+                    epoch,
+                    created,
+                    retired,
+                ],
+            )?;
+            Ok(n == 1)
+        })
+    }
+
+    fn key_row(&self, tenant: &TenantId, id: &str) -> Result<Option<KeyRow>, AuditError> {
+        let conn = self.conn.lock()?;
+        let sql =
+            format!("SELECT {COLUMNS} FROM encryption_keys WHERE tenant = ?1 AND dek_id = ?2");
+        conn.query_row(&sql, params![tenant.as_str(), id], |r| Ok(read_row(r)))
+            .optional()?
+            .transpose()
+    }
+
+    fn key_rows(&self, tenant: &TenantId) -> Result<Vec<KeyRow>, AuditError> {
+        let conn = self.conn.lock()?;
+        let sql = format!("SELECT {COLUMNS} FROM encryption_keys WHERE tenant = ?1");
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt
+            .query_map(params![tenant.as_str()], |r| Ok(read_row(r)))?
+            .collect::<Result<Result<Vec<_>, _>, _>>()??;
+        sort_rows(&mut rows);
+        Ok(rows)
+    }
+
+    fn activate_spare(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        node: &str,
+        epoch: u64,
+    ) -> Result<bool, AuditError> {
+        let Ok(epoch) = i64::try_from(epoch) else {
+            return Ok(false);
+        };
+        self.key_write(|tx| {
+            let n = tx.execute(
+                "UPDATE encryption_keys SET state = 'active' WHERE tenant = ?1 AND dek_id = ?2 \
+                 AND state = 'spare' AND claimed_by = ?3 AND claimed_epoch = ?4",
+                params![tenant.as_str(), id, node, epoch],
+            )?;
+            Ok(n == 1)
+        })
+    }
+
+    fn retire_key_row(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        at: OffsetDateTime,
+    ) -> Result<bool, AuditError> {
+        let at = utc_text(at)?;
+        self.key_write(|tx| {
+            let n = tx.execute(
+                "UPDATE encryption_keys SET state = 'retired', retired_at = ?3 \
+                 WHERE tenant = ?1 AND dek_id = ?2 AND state <> 'retired'",
+                params![tenant.as_str(), id, at],
+            )?;
+            Ok(n == 1)
+        })
+    }
+}
