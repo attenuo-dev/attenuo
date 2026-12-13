@@ -1,5 +1,5 @@
 ---
-status: accepted (amended 2026-11-05, 2026-11-06 and 2026-12-09, see [More Information](#more-information))
+status: accepted (amended 2026-11-05, 2026-11-06, 2026-12-09 and 2026-12-13, see [More Information](#more-information))
 date: 2026-10-22
 decision-makers: [7Mudit]
 consulted: []
@@ -153,3 +153,11 @@ outside  attenuo-bench       (no workspace dependencies; spawns the built binari
 ```
 
 Every edge still points downward. The crate adds no external dependency: it uses `ring`, `zeroize`, `subtle`, `base64`, `thiserror`, `tracing` and `rustix`, all already in the workspace.
+
+### Amendment 2026-12-13: the server depends on `attenuo-kms`
+
+The decision still stands. With plan PR 4 of ADR-0040, `attenuo-server` depends on `attenuo-kms`: the key ring (`attenuo-server/src/encryption/ring.rs`) needs the key cache and the key wrapper, and the `[encryption]` section is checked with the cache's own bounds. The ring lives in the server, not in `attenuo-audit`, so that `attenuo-audit` still does not depend on `attenuo-kms`: the store keeps the key rows behind a trait (`KeyRowsIn`) and the sealing code, and the ring joins them. The CLI will depend on it when it opens sealed data. The edge points downward and adds no external dependency.
+
+```text
+top      attenuo-server  ──► core, token, policy, audit, proxy, kms
+```
