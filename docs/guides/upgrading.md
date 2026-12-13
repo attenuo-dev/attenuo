@@ -86,7 +86,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 
 ### Every BREAKING change since 0.4.0
 
-None yet.
+- Rust API: `attenuo_audit::ExportHeader` has a new public field, `chain`. Code that builds the header with a struct literal sets `chain: None` (or uses `ExportHeader::new`); nothing changes for the default chain's exports.
 
 ## Upgrading from 0.3.0 to 0.4.0
 

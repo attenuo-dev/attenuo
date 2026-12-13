@@ -8,6 +8,20 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ## [Unreleased]
 
+### Added
+
+- The platform chain's routes ([tenancy design](docs/design/tenancy-enable-and-import.md) sections 3.8 and 3.15; [HTTP API](docs/reference/http-api.md#the-platform-chain)). Tenancy still cannot be turned on (`[tenancy] enabled = true` is still refused at start), so nothing changes for a running server: with tenancy off none of these routes is mounted. With tenancy on, a platform operator reads the platform chain at `GET /admin/platform/audit`, `/verify`, `/entries/{seq}`, `/records/{id}`, `/checkpoints`, `/checkpoint` and `/export`, gets its public keys at `GET /admin/platform/audit/keys`, and rotates its key with `POST /admin/platform/keys/reload`, which only adds keys in this release (a reload that would drop one is refused). A node that does not hold the platform chain answers them `503 temporarily_unavailable` with the new `error_description` `platform_chain_not_ready`. There is no prune of the platform chain, and `[[audit.export]]` takes no `chain` key yet.
+- Export format `attenuo-audit-export-v3` for a chain other than the default one: its header has a `chain` member that names the chain and its form (a tenant's native or imported chain, or the platform chain). The default chain's export stays in format v2, byte for byte. A tenant's export and its prune archives are written in v3 (only with tenancy on). The Python and TypeScript SDKs refuse v3 exports for now.
+- CLI: `attenuo audit export --tenant <name>` and `--platform`; `attenuo audit verify --platform`; `attenuo audit verify --tenant <name>` without `--file`, which asks the server to verify that tenant's chain; and `--source-jwks <file>` for `audit verify --file --tenant`, the source store's keys of an imported chain, which count for its imported section only ([CLI reference](docs/reference/cli.md#audit-verify)). `audit verify --file` reads a v3 file only as the chain its header names, and says which flag reads it otherwise.
+
+### Changed
+
+- BREAKING (Rust API): `attenuo_audit::ExportHeader` has a new public field, `chain: Option<ExportChain>`, and `attenuo_audit::parse_export` refuses an `attenuo-audit-export-v2` header that has it and an `attenuo-audit-export-v3` header that does not. Code that builds an `ExportHeader` with a struct literal must set it (`None` for the default chain) or use `ExportHeader::new` or `ExportHeader::new_in`.
+
+### Fixed
+
+- CLI: `attenuo audit verify --file --tenant <name>` without `--jwks` fetched the issuer's keys (`/.well-known/jwks.json`), which never verify a tenant's chain; it now fetches the tenant's (`/t/<name>/.well-known/jwks.json`). Tenancy still cannot be turned on, so no server served a tenant's export.
+
 ## [0.4.0] - 2026-12-12
 
 Upgrading from 0.3.0 migrates the database from schema version 20 to 21, and that cannot be undone: back up the database first. Many entries below are marked BREAKING; read them and the [upgrade notes](docs/release/0.4.0.md#upgrade-from-030) before you upgrade. Most of this release hardens the MCP proxy and `attenuo connect` against an MCP server that is hostile or broken, and the Security section has fixes that change what some clients and MCP servers see. Multi-tenancy and customer-held encryption keys are still partly built and cannot be turned on in this release. Postgres with high availability, and console sign-in through an identity provider, are experimental. attenuo is still pre-alpha and has not been used in production.
