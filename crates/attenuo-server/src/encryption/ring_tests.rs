@@ -844,3 +844,29 @@ fn the_opened_keys_are_bounded() {
     reader.open_record(sealed[0].envelope()).unwrap();
     assert!(lookups() > before);
 }
+
+#[test]
+fn a_refused_wrap_drops_the_tenants_keys() {
+    let fx = Fx::new();
+    let config = RingConfig {
+        max_seals_per_dek: 2,
+        ..RingConfig::default()
+    };
+    let ring = fx.ring_with(ACME, node(), config);
+    fx.seal_and_write(&ring, ACME);
+    fx.seal_and_write(&ring, ACME);
+    assert!(fx.cache.cached_keys(ACME) > 0);
+    // The DEK is used up, and the key service refuses the wrap of the next one. Within
+    // `cache_seconds` nothing else asked it, so only the wrap finds the withdrawal.
+    fx.wrapper.fail_tenant(ACME, Some(WrapErrorKind::KeyDenied));
+    assert!(matches!(
+        ring.seal_record(&record(ACME)),
+        Err(RingError::Withdrawn(WrapErrorKind::KeyDenied))
+    ));
+    assert_eq!(
+        fx.cache.cached_keys(ACME),
+        0,
+        "the tenant's cache was dropped"
+    );
+    assert_eq!(ring.active_dek(), None);
+}
