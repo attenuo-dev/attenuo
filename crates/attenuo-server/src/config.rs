@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod console_oidc;
+mod encryption;
 mod overrides;
 mod store;
 mod tenancy;
@@ -26,6 +27,10 @@ mod tenancy;
 pub use console_oidc::{
     check_roles, claim_name_ok, roles_from_toml, CheckedOidc, ConsoleOidcSection,
     ConsoleRoleMapping, CALLBACK_PATH, MAX_IDLE_MINUTES, MAX_SESSION_HOURS, MAX_STEP_UP_SECONDS,
+};
+pub use encryption::{
+    EncryptionBackend, EncryptionSection, EncryptionVaultSection, DEFAULT_DEK_MAX_AGE_SECONDS,
+    DEFAULT_INDEX_KEY_MAX_AGE_SECONDS, DEK_MAX_AGE_RANGE, INDEX_KEY_MAX_AGE_RANGE,
 };
 pub use overrides::{EnvOverride, OVERRIDE_PREFIX};
 pub use store::{
@@ -158,6 +163,12 @@ pub struct Config {
     /// digests of a config without it are as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenancy: Option<TenancySection>,
+    /// `[encryption]`: stored content sealed under a key the customer holds (ADR-0040).
+    /// Absent by default, and then nothing changes; any `[encryption]` section is refused at
+    /// start until a later release accepts it ([`EncryptionSection::refuse_at_start`]). Never
+    /// serialized when absent, so the section digests of a config without it are as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption: Option<EncryptionSection>,
     /// The file this configuration was read from: set by [`Config::load`] and
     /// [`Config::load_with_env`], `None` for a configuration built in code or parsed from text.
     /// Not a key of the file. `POST /admin/operators/reload` re-reads `[[admin.operators]]`

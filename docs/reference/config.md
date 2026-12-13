@@ -1279,6 +1279,36 @@ A tenant whose files are refused does not stop the others: it keeps what it had 
 
 The metrics of the notifiers and the sinks carry a `tenant` label for a tenant other than the default ([Metrics](http-api.md#metrics)). `/readyz` reports the default tenant's notifiers and sinks only, and `[audit.sink]` as degraded when any tenant's lane is. To find which: every line a tenant's notifier, sink or lane logs carries `tenant=<name>` (a span field), the `readiness: [audit.sink] is degraded` line lists the tenants whose lanes lag or fail (`tenant_lanes`), and a lane that cannot start logs `cannot start the lane of a tenant's chain` with the tenant. No metric series is added per lane: the sink's families stay without a `tenant` label.
 
+## `[encryption]`
+
+**Not accepted at start yet.** Sealing the stored content under a key you hold ([ADR-0040](../decisions/0040-customer-held-encryption-keys.md), proposed) is being built in steps ([the plan](../design/byok-plan.md)). This release reads the section, but a server whose config has it refuses to start (`[encryption] is not accepted yet`), whatever it holds. Without the section nothing changes. The keys below are what the section will take; this table is their reference.
+
+The key encryption key (KEK) wraps the data keys (DEKs) that seal records and values, and the index keys that make the search tags. It never leaves its backend: the server asks the backend to wrap and unwrap. An unwrapped key is kept in memory for `cache_seconds`, then the backend is asked again, which is how a withdrawn key is found. While the backend cannot be reached, a key is kept up to `max_unavailable_seconds` after the last good answer. A key the backend refuses (disabled, deleted, access taken away) is dropped at once.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `backend` | required | Where the KEK is: `file` (a local key file) or `vault` (a Vault Transit key, `[encryption.vault]`). |
+| `key_path` | unset | With `file`, required: a file of 32 random bytes in base64. It must be owned by the server's account and open to nobody else (mode `0600` or `0400`), or owned by root and at most readable by its group. Replace it with a rename, never by writing it in place. Refused with `vault`. |
+| `cache_seconds` | `300` | How long an unwrapped key is used before the backend is asked again: 30 to 3600. |
+| `max_unavailable_seconds` | `900` | How long a key is kept while the backend cannot be reached or refuses the server's own credential, after the last good answer: 30 to 3600, and at least `cache_seconds`. It bounds the time from a withdrawal to the last read. |
+| `max_cached_keys` | `1024` | The most unwrapped keys kept per tenant: at least 1. |
+| `dek_max_age_seconds` | `86400` | How long one DEK seals before the next one is used: 3600 to 604800. Each process makes its own DEK at its first seal, and a DEK is also replaced after 2^28 seals. |
+| `index_key_max_age_seconds` | `2592000` | How long one index key makes tags before a new one is made: 86400 to 31536000. |
+
+### `[encryption.vault]`
+
+With `backend = "vault"`, required; refused with `file`. A Transit key of type `aes256-gcm96`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `address` | required | The Vault server (`https://...`). |
+| `mount` | `transit` | The Transit mount. |
+| `key` | required | The Transit key's name. |
+| `token_path` | required | A file that holds the Vault token. |
+| `ca_pem_path` | unset | The CA certificate (PEM) Vault's certificate is checked against, when it is not a public one. |
+
+No key of `[encryption]` or `[encryption.vault]` can be set from an environment override, also when the file has the section ([Environment overrides](#environment-overrides)).
+
 ## Environment overrides
 
 Any scalar key of the file can be set from the environment, so one image and one config file serve several deployments, and a container can change a listen address or a path without a file of its own. The variable is `ATTENUO__`, the section, `__`, the key, with nested sections as more `__` segments:
@@ -1304,6 +1334,7 @@ The rules:
 - **`[dev]` is refused.** `ATTENUO__DEV__ALLOW_ROOT_MINT` and every other `[dev]` key refuse to start, whatever the value. The unverified root mint is switched on in the file, where a review sees it, and never by a variable that can come in from a shared environment file, an orchestrator default or a CI job.
 - **`[server.tls]` and `[admin_ui.tls]` are refused.** `ATTENUO__SERVER__TLS__CLIENT_CERTIFICATES` and every other `[server.tls]` or `[admin_ui.tls]` key refuse to start, whatever the value, also when the file has the section. The certificate, the key and whether clients are asked for certificates are set in the file, where a review sees them.
 - **`[tenancy]` is refused.** `ATTENUO__TENANCY__ENABLED` and every other key of `[tenancy]`, `[tenancy.overrides]` and `[tenancy.vault]` refuse to start, also when the file has the section. Whether the server serves tenants, from which directory, and where they may connect are set in the file.
+- **`[encryption]` is refused.** `ATTENUO__ENCRYPTION__KEY_PATH` and every other key of `[encryption]` and `[encryption.vault]` refuse to start, also when the file has the section. Where the key that wraps the stored data's keys is, and how long keys are used, are set in the file.
 - **`[server.forwarded_client_cert]` is refused.** `ATTENUO__SERVER__FORWARDED_CLIENT_CERT__LISTEN` and every other key of the section refuse to start, also when the file has the section. Whether a listener trusts forwarded certificate headers, and from which peers, is set in the file.
 - **The older variables.** `ATTENUO_ADMIN_TOKEN` keeps replacing `[admin] token` and `ATTENUO_LOG_FORMAT` keeps overriding `[logging] format`, as before. Setting one of them together with the matching override (`ATTENUO__ADMIN__TOKEN`, `ATTENUO__LOGGING__FORMAT`) refuses to start, so two sources never disagree silently. The `*_env` keys (`secret_env` and `headers` of `[approvals.notify]` and `[leases.notify]`), `ATTENUO_AUDIT_SINK_TOKEN`, the `AWS_*` fallbacks of an S3 sink and the `OTEL_*` variables of `[telemetry]` work as they did; they are applied after the overrides, to the values the overrides produced.
 - **Logged by name.** At startup the server logs, at `info`, `config keys overridden from the environment` with the keys and variables (`[server] listen (ATTENUO__SERVER__LISTEN), ...`), never their values.

@@ -28,6 +28,7 @@ attenuo-core = { version = "0.4.0", path = "crates/attenuo-core" }
 attenuo-token = { version = "0.4.0", path = "crates/attenuo-token" }
 attenuo-policy = { version = "0.4.0", path = "crates/attenuo-policy" }
 attenuo-audit = { version = "0.4.0", path = "crates/attenuo-audit" }
+attenuo-kms = { version = "0.4.0", path = "crates/attenuo-kms" }
 attenuo-proxy = { version = "0.4.0", path = "crates/attenuo-proxy" }
 
 serde = { version = "1", features = ["derive"] }

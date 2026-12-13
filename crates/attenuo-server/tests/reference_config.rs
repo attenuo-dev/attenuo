@@ -347,6 +347,22 @@ expected_kids = ["acme-v1", "acme-v2"]
 [tenancy.vault.platform]
 key_version = 1
 expected_kids = ["platform-v1"]
+
+[encryption]
+backend = "vault"
+key_path = "/run/attenuo/kek"
+cache_seconds = 300
+max_unavailable_seconds = 900
+max_cached_keys = 1024
+dek_max_age_seconds = 86400
+index_key_max_age_seconds = 2592000
+
+[encryption.vault]
+address = "https://vault.internal:8200"
+mount = "transit"
+key = "attenuo-kek"
+token_path = "/run/attenuo/vault-token"
+ca_pem_path = "/etc/attenuo/vault-ca.pem"
 "#;
 
 fn page() -> String {

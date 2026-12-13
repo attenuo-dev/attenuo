@@ -464,6 +464,11 @@ impl AppState {
                 t.refuse_at_start()?;
             }
         }
+        // `[encryption]` is refused until a later release turns sealing on (ADR-0040, plan
+        // PR 7): the key ring is built and tested, but no config reaches it.
+        if let Some(e) = &config.encryption {
+            e.refuse_at_start()?;
+        }
         config.check_server_names()?;
         config.check_ext_authz()?;
         config.check_upstream_credentials()?;
@@ -3645,6 +3650,29 @@ mod tests {
             let got = check_postgres_seam(&cfg, &pg(Some(*mode), *reference));
             assert_eq!(got.is_ok(), *ok, "{text} {mode} {reference:?}: {got:?}");
         }
+    }
+
+    /// `[encryption]` is refused by the start itself, whatever its values (ADR-0040, plan PR 4):
+    /// the key ring is not reachable from a config until plan PR 7.
+    #[test]
+    fn a_start_with_encryption_is_refused() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let text = std::fs::read_to_string(root.join("config/example.toml")).unwrap();
+        let mut cfg = Config::from_toml(&format!(
+            "{text}\n[encryption]\nbackend = \"file\"\nkey_path = \"/run/attenuo/kek\"\n"
+        ))
+        .unwrap();
+        cfg.policy.policies_path = Some(root.join("config/policies/default.cedar"));
+        cfg.issuer.private_key_pem_path = None;
+        cfg.audit.sqlite_path = ":memory:".into();
+        cfg.encryption.as_ref().unwrap().check().unwrap();
+        let err = AppState::from_config(&cfg).err().expect("refused");
+        assert!(
+            format!("{err:#}").contains("[encryption] is not accepted yet"),
+            "{err:#}"
+        );
+        cfg.encryption = None;
+        AppState::from_config(&cfg).unwrap();
     }
 
     /// The shipped example config and policy file load together (the policy validates against

@@ -191,6 +191,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "attenuo-kms"
+version = "0.4.0"
+dependencies = [
+ "attenuo-core",
+ "base64 0.23.1",
+ "ring",
+ "rustix",
+ "subtle",
+ "thiserror",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "attenuo-policy"
 version = "0.4.0"
 dependencies = [
@@ -238,6 +252,7 @@ dependencies = [
  "async-trait",
  "attenuo-audit",
  "attenuo-core",
+ "attenuo-kms",
  "attenuo-policy",
  "attenuo-proxy",
  "attenuo-token",
