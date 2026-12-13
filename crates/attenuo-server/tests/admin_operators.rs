@@ -140,6 +140,7 @@ async fn check_every_route(base: &str, mounted: impl Fn(&str, &str) -> bool) {
 fn tenancy_only(path: &str) -> bool {
     path.starts_with("/admin/tenants")
         || path.starts_with("/admin/guard")
+        || path.starts_with("/admin/platform")
         || path == "/admin/readyz"
 }
 
@@ -157,6 +158,9 @@ async fn every_route_answers_each_role_as_the_table_says_main_listener() {
         ("POST", "/admin/tenants/reload"),
         ("POST", "/admin/guard/reload"),
         ("POST", "/admin/tenants/alpha/access"),
+        ("GET", "/admin/platform/audit"),
+        ("GET", "/admin/platform/audit/keys"),
+        ("POST", "/admin/platform/keys/reload"),
         ("POST", "/t/alpha/admin/policies/reload"),
         ("GET", "/t/alpha/admin/whoami"),
         ("GET", "/t/alpha/admin/readyz"),

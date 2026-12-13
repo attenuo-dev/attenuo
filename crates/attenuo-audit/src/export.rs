@@ -35,9 +35,21 @@
 //! Format `attenuo-audit-export-v2` goes with entry hash construction
 //! [`ENTRY_HASH_VERSION`](crate::ENTRY_HASH_VERSION) (RFC 8785, SR-20). A `v1` export, hashed
 //! the earlier way, is refused when parsed.
+//!
+//! **Format `attenuo-audit-export-v3`** ([`EXPORT_FORMAT_V3`]) is the export of a chain other
+//! than the default: a tenant's chain or the platform chain (ADR-0039 section 6; the tenancy
+//! design, section 4.1). Its header has one more member, `chain` ([`ExportChain`]): the
+//! chain's name and form (`tenant`, `genesis_version`, `base_seq`, `v2_from_seq`), which an
+//! offline verifier cannot know otherwise (where an imported chain turns from version 1 to
+//! version 2, and where it starts). Lines, entries and checkpoints are as in version 2. The
+//! default chain's export keeps format version 2 and its bytes: no header of it has `chain`.
+//! A verifier is told which chain it expects ([`chain_of_export`]): the header names the
+//! form, never the chain, so a file of one tenant is never taken as another's.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use crate::chain::{ChainMeta, ChainRef};
 
 use crate::checkpoint::{
     verify_with_checkpoints_in, Anchor, BadAnchor, Checkpoint, CheckpointKeys, SignedVerifyReport,
@@ -45,10 +57,65 @@ use crate::checkpoint::{
 };
 use crate::error::AuditError;
 use crate::log::AuditEntry;
-use attenuo_core::{Decision, RecordKind};
+use attenuo_core::{Decision, RecordKind, TenantId};
 
-/// Value of the header's `format` field.
+/// Value of the header's `format` field for an export of the default chain.
 pub const EXPORT_FORMAT: &str = "attenuo-audit-export-v2";
+
+/// Value of the header's `format` field for an export of a chain other than the default (a
+/// tenant's or the platform's), whose header names the chain's form ([`ExportChain`]).
+pub const EXPORT_FORMAT_V3: &str = "attenuo-audit-export-v3";
+
+/// The header member `chain` of an export in format [`EXPORT_FORMAT_V3`]: which chain other
+/// than the default the file holds, and its form as the store's `chain_meta` row gives it
+/// ([`ChainMeta`]). Every member is required, and no other member is read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportChain {
+    /// The chain's name: a tenant's name, or `platform` for the platform chain.
+    pub tenant: String,
+    /// 2 for a chain the store started (from its own genesis), 1 for an imported chain.
+    pub genesis_version: i64,
+    /// The last seq the source had pruned before an import (0 when none, and for a chain the
+    /// store started).
+    pub base_seq: u64,
+    /// The first seq whose record names the tenant and whose checkpoints and anchors are
+    /// version 2 (1 for a chain the store started).
+    pub v2_from_seq: u64,
+}
+
+impl ExportChain {
+    /// The member for an export of `chain`; `None` for the default chain, whose export has no
+    /// such member.
+    pub fn of(chain: &ChainRef) -> Option<Self> {
+        let tenant = chain.tenant()?;
+        let meta = chain.meta();
+        Some(Self {
+            tenant: tenant.as_str().to_owned(),
+            genesis_version: meta.genesis_version(),
+            base_seq: meta.base_seq(),
+            v2_from_seq: meta.v2_from_seq(),
+        })
+    }
+
+    /// The chain the member names, in its form.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong, as text: a name that is neither a tenant's (`TenantId::parse`, which
+    /// refuses `default`) nor `platform`, or a form no store holds ([`ChainMeta::from_row`],
+    /// [`ChainRef::with_meta`], which refuses the platform chain in the imported form).
+    pub fn chain_ref(&self) -> Result<ChainRef, String> {
+        let tenant = if self.tenant == attenuo_core::tenant::PLATFORM {
+            TenantId::platform()
+        } else {
+            TenantId::parse(&self.tenant)
+                .map_err(|e| format!("the header's chain `{}`: {e}", self.tenant))?
+        };
+        let meta = ChainMeta::from_row(self.genesis_version, self.base_seq, self.v2_from_seq)?;
+        ChainRef::with_meta(&tenant, meta)
+    }
+}
 
 /// Which entries of the range an export holds, when it is not all of them. Set as the
 /// header's `filter` member. Absent from an unfiltered export.
@@ -109,10 +176,16 @@ pub struct ExportHeader {
     /// retained entry. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<Anchor>,
+    /// The chain and its form, in an export of a chain other than the default (format
+    /// [`EXPORT_FORMAT_V3`]). Absent from an export of the default chain (format
+    /// [`EXPORT_FORMAT`]), whose bytes it so leaves as they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<ExportChain>,
 }
 
 impl ExportHeader {
-    /// An unfiltered header for the range `from..=to`, in the current [`EXPORT_FORMAT`].
+    /// An unfiltered header for the range `from..=to` of the default chain, in format
+    /// [`EXPORT_FORMAT`].
     pub fn new(from: u64, to: u64, exported_at: String) -> Self {
         Self {
             format: EXPORT_FORMAT.to_string(),
@@ -121,7 +194,20 @@ impl ExportHeader {
             exported_at,
             filter: None,
             anchor: None,
+            chain: None,
         }
+    }
+
+    /// An unfiltered header for the range `from..=to` of `chain`: [`ExportHeader::new`] for the
+    /// default chain; for any other, format [`EXPORT_FORMAT_V3`] with the chain's name and form
+    /// ([`ExportChain`]).
+    pub fn new_in(chain: &ChainRef, from: u64, to: u64, exported_at: String) -> Self {
+        let mut h = Self::new(from, to, exported_at);
+        if let Some(c) = ExportChain::of(chain) {
+            h.format = EXPORT_FORMAT_V3.to_string();
+            h.chain = Some(c);
+        }
+        h
     }
 
     /// The same header for an export that starts right after the prune `anchor` names.
@@ -256,15 +342,102 @@ fn check_header(export: &Export) -> Result<(), AuditError> {
         Some(h) if h.format == "attenuo-audit-export-v1" => Err(bad(format!(
             "export format `attenuo-audit-export-v1` was written by an earlier attenuo whose \
              entry hashes were not RFC 8785 canonical; this version verifies only \
-             `{EXPORT_FORMAT}` (export the log again with this version)"
+             `{EXPORT_FORMAT}` and `{EXPORT_FORMAT_V3}` (export the log again with this version)"
         ))),
-        Some(h) if h.format != EXPORT_FORMAT => Err(bad(format!(
-            "unsupported export format `{}` (expected `{EXPORT_FORMAT}`)",
+        Some(h) if h.format == EXPORT_FORMAT => match &h.chain {
+            None => Ok(()),
+            Some(_) => Err(bad(format!(
+                "a header of format `{EXPORT_FORMAT}` (the default chain's) has no `chain` \
+                 member; an export of another chain is of format `{EXPORT_FORMAT_V3}`"
+            ))),
+        },
+        Some(h) if h.format == EXPORT_FORMAT_V3 => match &h.chain {
+            None => Err(bad(format!(
+                "a header of format `{EXPORT_FORMAT_V3}` names its chain in a `chain` member, \
+                 and this one has none"
+            ))),
+            Some(c) => c.chain_ref().map(drop).map_err(bad),
+        },
+        Some(h) => Err(bad(format!(
+            "unsupported export format `{}` (expected `{EXPORT_FORMAT}` or `{EXPORT_FORMAT_V3}`)",
             h.format
         ))),
-        Some(_) => Ok(()),
         None => Err(missing_header()),
     }
+}
+
+/// The chain to verify `export` as, when the caller expects the chain `expected` (`None`: the
+/// default chain): the chain in the form the header names (format [`EXPORT_FORMAT_V3`]), or,
+/// for a header with no `chain` member, `expected` as the store starts it. The header names a
+/// form, never which chain the caller gets: a file whose header names another chain than the
+/// one expected is refused, so an export of one tenant is never verified as another's, nor a
+/// tenant's as the default chain's.
+///
+/// # Errors
+///
+/// [`AuditError::Export`] when the export has no header, or its header names a chain other
+/// than `expected`, or a form no store holds.
+pub fn chain_of_export(
+    export: &Export,
+    expected: Option<&TenantId>,
+) -> Result<ChainRef, AuditError> {
+    let header = export.header.as_ref().ok_or_else(missing_header)?;
+    chain_of_header(header, expected)
+}
+
+fn chain_of_header(
+    header: &ExportHeader,
+    expected: Option<&TenantId>,
+) -> Result<ChainRef, AuditError> {
+    let expected = expected.filter(|t| !t.is_default());
+    let Some(named) = &header.chain else {
+        return Ok(expected.map_or_else(ChainRef::default_chain, ChainRef::of));
+    };
+    let chain = named.chain_ref().map_err(bad)?;
+    // How a reader names the chain the header names (the CLI's flags).
+    let flag = if chain.tenant().is_some_and(TenantId::is_platform) {
+        "`--platform`".to_owned()
+    } else {
+        format!("`--tenant {}`", named.tenant)
+    };
+    match expected {
+        Some(t) if chain.tenant() == Some(t) => Ok(chain),
+        Some(t) => Err(bad(format!(
+            "the export is of the chain `{}`, not of the chain `{t}` it was to be verified as \
+             (verify it as that chain's: {flag})",
+            named.tenant
+        ))),
+        None => Err(bad(format!(
+            "the export is of the chain `{}`, not of the default chain (verify it as that \
+             chain's: {flag})",
+            named.tenant
+        ))),
+    }
+}
+
+/// `Ok` when a header that names its chain names `chain`, in `chain`'s form.
+fn header_names(header: &ExportHeader, chain: &ChainRef) -> Result<(), AuditError> {
+    match &header.chain {
+        None => Ok(()),
+        Some(named) => match named.chain_ref() {
+            Ok(c) if c == *chain => Ok(()),
+            Ok(_) => Err(bad(format!(
+                "the export's header names the chain `{}` in the form {}, which is not {} as it \
+                 is to be verified",
+                named.tenant,
+                form_text(named),
+                chain.describe()
+            ))),
+            Err(e) => Err(bad(e)),
+        },
+    }
+}
+
+fn form_text(c: &ExportChain) -> String {
+    format!(
+        "genesis_version {}, base_seq {}, v2_from_seq {}",
+        c.genesis_version, c.base_seq, c.v2_from_seq
+    )
 }
 
 fn missing_header() -> AuditError {
@@ -366,9 +539,18 @@ pub fn verify_export_with(
 /// [`CheckpointKeys::verify_anchor_in`]). An export of a tenant's chain verifies only here,
 /// with that tenant named; as the default chain's it fails at its first entry.
 ///
+/// A header that names its chain (format [`EXPORT_FORMAT_V3`]) must name `chain`, in
+/// `chain`'s form ([`chain_of_export`] gives the chain a header names). In the imported
+/// section of an imported chain (below its `v2_from_seq`), a checkpoint or the header's anchor
+/// counts only when a key `keys` holds as a source store's key signed it
+/// ([`CheckpointKeys::as_source`]): the tenant's own keys never vouch for what the source
+/// held, so a keys file that lists a source's key as an ordinary key does not make the
+/// section pass.
+///
 /// # Errors
 ///
-/// As [`verify_export_with`].
+/// As [`verify_export_with`], and [`AuditError::Export`] when the header names another chain
+/// or another form than `chain`.
 pub fn verify_export_in(
     chain: &crate::chain::ChainRef,
     export: &Export,
@@ -377,6 +559,7 @@ pub fn verify_export_in(
 ) -> Result<ExportReport, AuditError> {
     let header = export.header.as_ref().ok_or_else(missing_header)?;
     refuse_filtered(header)?;
+    header_names(header, chain)?;
     let mut facts = EntryFacts::default();
     for e in &export.entries {
         facts.observe(header, e);
@@ -467,6 +650,8 @@ where
         };
         if let Err(reason) = keys.verify_anchor_in(chain, a) {
             bad_anchors.push(fail(reason));
+        } else if let Some(reason) = imported_by_own_key(chain, keys, a.through_seq, &a.kid) {
+            bad_anchors.push(fail(reason));
         } else if a.through_seq.checked_add(1) != Some(header.from) {
             bad_anchors.push(fail(format!(
                 "the header's anchor is through seq {}, but the export starts at {}",
@@ -512,6 +697,19 @@ where
             report.ok = false;
         }
     }
+    // The imported section of an imported chain: only a source store's key vouches for it.
+    for cp in checkpoints {
+        if let Some(reason) = imported_by_own_key(chain, keys, cp.seq, &cp.kid) {
+            report.bad_checkpoints.retain(|b| b.seq != cp.seq);
+            report
+                .bad_checkpoints
+                .push(crate::checkpoint::BadCheckpoint {
+                    seq: cp.seq,
+                    reason,
+                });
+            report.ok = false;
+        }
+    }
     report.checkpoints = checkpoints.len() as u64;
     report.anchors = u64::from(anchor.is_some());
     if !bad_anchors.is_empty() {
@@ -538,6 +736,28 @@ where
         truncated,
         outside_range,
         unsigned_tail_rejected,
+    })
+}
+
+/// Why a checkpoint or anchor at `seq` signed by `kid` does not count: it is in the imported
+/// section of `chain` (below its `v2_from_seq`) and `keys` holds `kid` as an ordinary key, not
+/// as a source store's key. `None` for every other chain and seq, and for a `kid` `keys` does
+/// not hold at all (the signature check reports that one).
+fn imported_by_own_key(
+    chain: &ChainRef,
+    keys: &CheckpointKeys,
+    seq: u64,
+    kid: &str,
+) -> Option<String> {
+    let meta = chain.meta();
+    let own = keys.contains(kid) && !keys.is_source(kid);
+    (meta.is_imported() && seq < meta.v2_from_seq() && own).then(|| {
+        format!(
+            "seq {seq} is in the imported section of {chain} (below seq {}), and the key `{kid}` \
+             that signed it is not given as a key of the source store: only the source's keys \
+             vouch for what the source held",
+            meta.v2_from_seq()
+        )
     })
 }
 
@@ -568,6 +788,22 @@ pub struct ExportFileReport {
 /// does not parse (as for [`parse_export`]), the first line is not a header, the header
 /// carries a `filter`, or the two passes read different bytes.
 pub fn verify_export_file(
+    path: &std::path::Path,
+    keys: &CheckpointKeys,
+    options: VerifyOptions,
+) -> Result<ExportFileReport, AuditError> {
+    verify_export_file_in(&ChainRef::default_chain(), path, keys, options)
+}
+
+/// [`verify_export_file`] for an export of `chain`, with the rules of [`verify_export_in`]: a
+/// header that names its chain must name `chain` in its form.
+///
+/// # Errors
+///
+/// As [`verify_export_file`], and [`AuditError::Export`] when the header names another chain
+/// or form than `chain`.
+pub fn verify_export_file_in(
+    chain: &ChainRef,
     path: &std::path::Path,
     keys: &CheckpointKeys,
     options: VerifyOptions,
@@ -627,6 +863,7 @@ pub fn verify_export_file(
     check_header(&export)?;
     let header = export.header.ok_or_else(missing_header)?;
     refuse_filtered(&header)?;
+    header_names(&header, chain)?;
     let sha256 = hex::encode(hasher.finalize());
     let last_entry_hash = facts.last.as_ref().map(|(_, h)| h.clone());
     let entries = facts.count;
@@ -656,15 +893,7 @@ pub fn verify_export_file(
             return Some(serde_json::from_value(v).map_err(|e| bad(format!("line {n}: {e}"))));
         }
     });
-    let report = verify_parts(
-        &crate::chain::ChainRef::default_chain(),
-        &header,
-        facts,
-        walk,
-        &checkpoints,
-        keys,
-        options,
-    )?;
+    let report = verify_parts(chain, &header, facts, walk, &checkpoints, keys, options)?;
     // The walk may stop early (a broken chain): read the rest for the digest.
     let mut second = second.into_inner();
     loop {

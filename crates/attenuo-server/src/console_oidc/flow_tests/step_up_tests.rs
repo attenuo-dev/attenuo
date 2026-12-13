@@ -872,6 +872,7 @@ fn every_console_route_is_on_the_step_up_list_or_exempt() {
             include_str!("../../admin_ui.rs"),
             include_str!("../mod.rs"),
             include_str!("../../tenancy/admin_routes.rs"),
+            include_str!("../../routes/platform_chain.rs"),
         ],
         true,
     );

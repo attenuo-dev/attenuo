@@ -41,6 +41,7 @@ pub(crate) mod log_limit;
 pub(crate) mod names;
 pub mod paths;
 pub(crate) mod platform;
+pub(crate) mod platform_keys;
 pub(crate) mod policy_reload;
 pub(crate) mod proxy;
 pub(crate) mod readiness;

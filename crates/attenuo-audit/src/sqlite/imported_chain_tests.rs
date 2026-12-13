@@ -694,3 +694,110 @@ fn an_anchor_needs_its_chain_and_seq_zero_is_the_genesis() {
         "another hash",
     );
 }
+
+/// An imported chain's export (format v3): the header names the chain and its form, and the
+/// export verifies offline as that chain under the tenant's own keys with the source store's
+/// keys given as source keys. The same keys with the source's key given as an ordinary key
+/// fail it at each checkpoint of the imported section; the export read as another chain, as
+/// the default chain or as a native chain of the same name is refused; and a header whose form
+/// was changed is refused.
+#[test]
+fn an_imported_chains_export_names_its_form_and_needs_the_source_keys() {
+    let (source_issuer, import) = source(false);
+    let target = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(target.detached_signer(), 100);
+    let a = t("chain-a");
+    let source_keys = checkpoint_keys(&[&source_issuer]);
+    log.chain_import(&a, &import, &source_keys).unwrap();
+    let trust = crate::CheckpointTrust::of_keys(&checkpoint_keys(&[&target]))
+        .with_source_keys(&source_keys);
+    log.chain_apply_trust(&a, trust.clone()).unwrap();
+    log.chain_append(&a, record(9), PLAIN).unwrap();
+    log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
+        .unwrap();
+    let chain =
+        crate::chain::ChainRef::with_meta(&a, log.chain_meta(&a).unwrap().unwrap()).unwrap();
+    let entries = log.chain_range(&a, 1, 100).unwrap();
+    let head = entries.last().unwrap().seq;
+    let header = crate::ExportHeader::new_in(&chain, 1, head, "2026-12-01T00:00:00Z".into());
+    assert_eq!(header.format, crate::EXPORT_FORMAT_V3);
+    let named = header.chain.clone().unwrap();
+    assert_eq!(
+        (
+            named.tenant.as_str(),
+            named.genesis_version,
+            named.base_seq,
+            named.v2_from_seq
+        ),
+        ("chain-a", 1, 0, 7)
+    );
+    let mut text = crate::header_line(&header);
+    for e in &entries {
+        text.push_str(&crate::entry_line(e));
+    }
+    let checkpoints = log.chain_checkpoints_between(&a, 0, u64::MAX).unwrap();
+    assert!(checkpoints.iter().any(|c| c.seq < 7));
+    for c in &checkpoints {
+        text.push_str(&crate::checkpoint_line(c));
+    }
+    let export = crate::parse_export(&text).unwrap();
+    // The chain the reader expects: the export gives the form of it.
+    let read = crate::chain_of_export(&export, Some(&a)).unwrap();
+    assert_eq!(read, chain);
+    let options = crate::VerifyOptions::default();
+    let report = crate::verify_export_in(&read, &export, &trust.uncapped_keys(), options).unwrap();
+    assert!(report.report.ok, "{report:?}");
+    // The source's key as an ordinary key: every checkpoint of the imported section fails.
+    let flat = checkpoint_keys(&[&source_issuer, &target]);
+    let report = crate::verify_export_in(&read, &export, &flat, options).unwrap();
+    assert!(!report.report.ok, "{report:?}");
+    let imported: Vec<u64> = checkpoints
+        .iter()
+        .filter(|c| c.seq < 7)
+        .map(|c| c.seq)
+        .collect();
+    let failed: Vec<u64> = report
+        .report
+        .bad_checkpoints
+        .iter()
+        .filter(|b| b.reason.contains("imported section"))
+        .map(|b| b.seq)
+        .collect();
+    assert_eq!(failed, imported, "{report:?}");
+    // Read as another chain: refused before any check.
+    assert!(crate::chain_of_export(&export, Some(&t("chain-b"))).is_err());
+    assert!(crate::chain_of_export(&export, None).is_err());
+    assert!(crate::verify_export(&export, &trust.uncapped_keys()).is_err());
+    let native = crate::chain::ChainRef::of(&a);
+    assert!(crate::verify_export_in(&native, &export, &trust.uncapped_keys(), options).is_err());
+    // A header whose form was changed (the imported section made to end earlier, or later,
+    // or the chain made native): refused as the chain it is, and in the form it claims the
+    // rows do not verify.
+    for (from, to) in [
+        ("\"v2_from_seq\":7", "\"v2_from_seq\":2"),
+        ("\"v2_from_seq\":7", "\"v2_from_seq\":8"),
+        ("\"genesis_version\":1", "\"genesis_version\":2"),
+    ] {
+        let changed = text.replacen(from, to, 1);
+        assert_ne!(changed, text);
+        // A form no chain has is refused as the file is read.
+        let Ok(changed) = crate::parse_export(&changed) else {
+            continue;
+        };
+        assert!(
+            crate::verify_export_in(&chain, &changed, &trust.uncapped_keys(), options).is_err(),
+            "{to}"
+        );
+        let Ok(read) = crate::chain_of_export(&changed, Some(&a)) else {
+            continue;
+        };
+        assert_ne!(read, chain);
+        let claimed = crate::verify_export_in(&read, &changed, &trust.uncapped_keys(), options);
+        assert!(
+            claimed.as_ref().map_or(true, |r| !r.report.ok),
+            "{to}: {claimed:?}"
+        );
+    }
+}

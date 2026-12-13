@@ -665,20 +665,18 @@ async fn run(cli: Cli) -> Result<Outcome> {
             allow_unsigned_tail,
             checkpoints,
             tenant,
+            platform,
+            source_jwks,
         }) if !file.is_empty() => {
-            let chain = match tenant.as_deref() {
-                None => attenuo_audit::ChainRef::default_chain(),
-                Some(name) if name == attenuo_core::tenant::DEFAULT_TENANT => {
-                    attenuo_audit::ChainRef::default_chain()
-                }
-                Some(name) => attenuo_core::TenantId::parse(name)
-                    .map(|t| attenuo_audit::ChainRef::of(&t))
-                    .map_err(|e| anyhow::anyhow!("--tenant {name}: {e}"))?,
+            let chain = AuditChain::of(tenant.as_deref(), platform)?;
+            let keys = VerifyKeys {
+                jwks: jwks.as_deref(),
+                source_jwks: source_jwks.as_deref(),
             };
             audit_verify_files(
                 client,
                 &file,
-                jwks.as_deref(),
+                keys,
                 checkpoints.as_deref(),
                 allow_unsigned_tail,
                 &chain,
@@ -734,6 +732,8 @@ async fn run(cli: Cli) -> Result<Outcome> {
             chain_id,
             tool,
             decision,
+            tenant,
+            platform,
         }) => {
             let filter = attenuo_audit::RecordFilter {
                 kind,
@@ -741,10 +741,17 @@ async fn run(cli: Cli) -> Result<Outcome> {
                 tool,
                 decision: decision.map(Into::into),
             };
-            audit_export(&client?, from, to, &filter, format, out.as_deref()).await
+            let chain = AuditChain::of(tenant.as_deref(), platform)?;
+            let path = export_path(&chain, from, to, &filter);
+            audit_export(&client?, &path, format, out.as_deref()).await
         }
-        Command::Audit(AuditCmd::Verify { .. }) => {
-            let resp = client?.admin_get("/admin/audit/verify").await?;
+        Command::Audit(AuditCmd::Verify {
+            tenant, platform, ..
+        }) => {
+            let chain = AuditChain::of(tenant.as_deref(), platform)?;
+            let resp = client?
+                .admin_get(&format!("{}/verify", chain.admin_base()))
+                .await?;
             let ok = verify_passed(&resp);
             if json {
                 print_json(&resp)?;
@@ -1729,7 +1736,57 @@ fn verify_lines(resp: &Value) -> Vec<String> {
 /// Request path of `audit export`.
 /// Without `from` the server starts at the first entry it holds (after a prune, one above the
 /// boundary).
-fn export_path(from: Option<u64>, to: Option<u64>, filter: &attenuo_audit::RecordFilter) -> String {
+/// Which audit chain an `audit export` or `audit verify` acts on: the default chain, a
+/// tenant's (`--tenant`), or the platform chain (`--platform`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AuditChain {
+    Default,
+    Tenant(attenuo_core::TenantId),
+    Platform,
+}
+
+impl AuditChain {
+    /// The chain `--tenant` and `--platform` name; `--tenant default` is the default chain.
+    fn of(tenant: Option<&str>, platform: bool) -> Result<Self> {
+        if platform {
+            return Ok(Self::Platform);
+        }
+        match tenant {
+            None => Ok(Self::Default),
+            Some(name) if name == attenuo_core::tenant::DEFAULT_TENANT => Ok(Self::Default),
+            Some(name) => attenuo_core::TenantId::parse(name)
+                .map(Self::Tenant)
+                .map_err(|e| anyhow::anyhow!("--tenant {name}: {e}")),
+        }
+    }
+
+    /// Where the chain's audit routes are: `/admin/audit`, `/t/<tenant>/admin/audit` or
+    /// `/admin/platform/audit`.
+    fn admin_base(&self) -> String {
+        match self {
+            Self::Default => "/admin/audit".to_owned(),
+            Self::Tenant(t) => format!("/t/{t}/admin/audit"),
+            Self::Platform => "/admin/platform/audit".to_owned(),
+        }
+    }
+
+    /// The tenant whose chain an export must be: `None` for the default chain.
+    fn expected(&self) -> Option<attenuo_core::TenantId> {
+        match self {
+            Self::Default => None,
+            Self::Tenant(t) => Some(t.clone()),
+            Self::Platform => Some(attenuo_core::TenantId::platform()),
+        }
+    }
+}
+
+fn export_path(
+    chain: &AuditChain,
+    from: Option<u64>,
+    to: Option<u64>,
+    filter: &attenuo_audit::RecordFilter,
+) -> String {
+    let base = format!("{}/export", chain.admin_base());
     let mut params = Vec::new();
     if let Some(from) = from {
         params.push(format!("from={from}"));
@@ -1752,9 +1809,9 @@ fn export_path(from: Option<u64>, to: Option<u64>, filter: &attenuo_audit::Recor
         None => {}
     }
     if params.is_empty() {
-        "/admin/audit/export".to_string()
+        base
     } else {
-        format!("/admin/audit/export?{}", params.join("&"))
+        format!("{base}?{}", params.join("&"))
     }
 }
 
@@ -1769,16 +1826,13 @@ fn export_path(from: Option<u64>, to: Option<u64>, filter: &attenuo_audit::Recor
 /// `/dev` or `/proc`) is written directly, as before.
 async fn audit_export(
     client: &Client,
-    from: Option<u64>,
-    to: Option<u64>,
-    filter: &attenuo_audit::RecordFilter,
+    path: &str,
     format: ExportFormat,
     out: Option<&std::path::Path>,
 ) -> Result<Outcome> {
     use std::io::Write;
 
-    let path = export_path(from, to, filter);
-    let resp = client.admin_get_stream(&path).await?;
+    let resp = client.admin_get_stream(path).await?;
     let Some(out) = out else {
         // A terminal gets each line escaped; a pipe or a file gets the bytes as the server
         // sent them, which `audit verify --file` checks.
@@ -1963,17 +2017,45 @@ async fn issuer_keys(
     client: Result<&Client>,
     jwks: Option<&std::path::Path>,
 ) -> Result<attenuo_audit::CheckpointKeys> {
-    let jwks: Value = match jwks {
-        Some(p) => serde_json::from_str(
-            &std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?,
-        )
-        .with_context(|| format!("{} is not JSON", p.display()))?,
-        None => client?
-            .get("/.well-known/jwks.json")
-            .await
-            .context("fetching the JWKS (or pass --jwks <file>)")?,
-    };
+    chain_keys(client, jwks, &AuditChain::Default).await
+}
+
+/// A JWK Set file's keys.
+fn jwks_file(p: &std::path::Path) -> Result<attenuo_audit::CheckpointKeys> {
+    let jwks: Value = serde_json::from_str(
+        &std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?,
+    )
+    .with_context(|| format!("{} is not JSON", p.display()))?;
+    attenuo_audit::CheckpointKeys::from_jwks(&jwks)
+        .with_context(|| format!("the keys of {}", p.display()))
+}
+
+/// The keys of `chain`: `jwks` when given, else the server's JWK Set of that chain (the
+/// issuer's `/.well-known/jwks.json` for the default chain, the tenant's
+/// `/t/<tenant>/.well-known/jwks.json`, or `GET /admin/platform/audit/keys`, an admin route).
+async fn chain_keys(
+    client: Result<&Client>,
+    jwks: Option<&std::path::Path>,
+    chain: &AuditChain,
+) -> Result<attenuo_audit::CheckpointKeys> {
+    if let Some(p) = jwks {
+        return jwks_file(p);
+    }
+    let client = client?;
+    let jwks: Value = match chain {
+        AuditChain::Default => client.get("/.well-known/jwks.json").await,
+        AuditChain::Tenant(t) => client.get(&format!("/t/{t}/.well-known/jwks.json")).await,
+        AuditChain::Platform => client.admin_get("/admin/platform/audit/keys").await,
+    }
+    .context("fetching the JWKS (or pass --jwks <file>)")?;
     Ok(attenuo_audit::CheckpointKeys::from_jwks(&jwks)?)
+}
+
+/// The key files of `audit verify --file`: `--jwks` and `--source-jwks`.
+#[derive(Debug, Clone, Copy)]
+struct VerifyKeys<'a> {
+    jwks: Option<&'a std::path::Path>,
+    source_jwks: Option<&'a std::path::Path>,
 }
 
 /// Read and parse an export file.
@@ -1989,17 +2071,51 @@ fn read_export(file: &std::path::Path) -> Result<attenuo_audit::Export> {
 async fn audit_verify_files(
     client: Result<Client>,
     files: &[std::path::PathBuf],
-    jwks: Option<&std::path::Path>,
+    given: VerifyKeys<'_>,
     shipped: Option<&std::path::Path>,
     allow_unsigned_tail: bool,
-    chain: &attenuo_audit::ChainRef,
+    chain: &AuditChain,
     json: bool,
 ) -> Result<Outcome> {
     let exports = files
         .iter()
         .map(|f| read_export(f))
         .collect::<Result<Vec<_>>>()?;
-    let keys = issuer_keys(client.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")), jwks).await?;
+    // The chain each file is: the one the command names, in the form its header gives.
+    let expected = chain.expected();
+    let chains = exports
+        .iter()
+        .zip(files)
+        .map(|(e, f)| {
+            attenuo_audit::chain_of_export(e, expected.as_ref())
+                .with_context(|| format!("{}", f.display()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let own = chain_keys(
+        client.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")),
+        given.jwks,
+        chain,
+    )
+    .await?;
+    // The source store's keys vouch for an imported section only.
+    let keys = match given.source_jwks {
+        Some(p) => {
+            let source = jwks_file(p)?;
+            // A key given as both would vouch for the imported section only, and so fail
+            // every checkpoint of the tenant's own rows: say so rather than fail them.
+            if let Some(kid) = source.kids().find(|k| own.contains(k)) {
+                anyhow::bail!(
+                    "the key `{kid}` is in both the chain's keys and --source-jwks: a source \
+                     store's key vouches for the imported section only, so give it in \
+                     --source-jwks alone"
+                );
+            }
+            attenuo_audit::CheckpointTrust::of_keys(&own)
+                .with_source_keys(&source)
+                .uncapped_keys()
+        }
+        None => own,
+    };
     let shipped = match shipped {
         Some(p) => {
             let text =
@@ -2019,7 +2135,7 @@ async fn audit_verify_files(
         let options = attenuo_audit::VerifyOptions {
             allow_unsigned_tail: allow_unsigned_tail && i + 1 == exports.len(),
         };
-        let report = attenuo_audit::verify_export_in(chain, export, &keys, options)?;
+        let report = attenuo_audit::verify_export_in(&chains[i], export, &keys, options)?;
         let mut v = serde_json::to_value(&report)?;
         let mut file_ok = report.report.ok;
         if let Some((checkpoints, anchors)) = &shipped {
@@ -2597,16 +2713,17 @@ mod tests {
     #[test]
     fn export_path_carries_range_and_escaped_filters() {
         use attenuo_audit::RecordFilter;
+        let d = AuditChain::Default;
         assert_eq!(
-            export_path(Some(1), None, &RecordFilter::default()),
+            export_path(&d, Some(1), None, &RecordFilter::default()),
             "/admin/audit/export?from=1"
         );
         assert_eq!(
-            export_path(None, None, &RecordFilter::default()),
+            export_path(&d, None, None, &RecordFilter::default()),
             "/admin/audit/export"
         );
         assert_eq!(
-            export_path(None, Some(9), &RecordFilter::default()),
+            export_path(&d, None, Some(9), &RecordFilter::default()),
             "/admin/audit/export?to=9"
         );
         let f = RecordFilter {
@@ -2615,7 +2732,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            export_path(Some(5), Some(9), &f),
+            export_path(&d, Some(5), Some(9), &f),
             "/admin/audit/export?from=5&to=9&kind=lease_renew&chain_id=l%201%26x%3D%C3%A9"
         );
         let f = RecordFilter {
@@ -2624,9 +2741,41 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            export_path(Some(1), None, &f),
+            export_path(&d, Some(1), None, &f),
             "/admin/audit/export?from=1&tool=token.exchange&decision=deny"
         );
+    }
+
+    /// `--tenant` and `--platform` name the chain's own routes; `--tenant default` is the
+    /// default chain, and a name that is not a tenant's is refused before any request.
+    #[test]
+    fn the_chain_flags_name_the_chains_routes() {
+        use attenuo_audit::RecordFilter;
+        let none = RecordFilter::default();
+        let chain = |t: Option<&str>, p: bool| AuditChain::of(t, p).unwrap();
+        assert_eq!(chain(None, false), AuditChain::Default);
+        assert_eq!(chain(Some("default"), false), AuditChain::Default);
+        assert_eq!(
+            export_path(&chain(Some("alpha"), false), Some(1), None, &none),
+            "/t/alpha/admin/audit/export?from=1"
+        );
+        assert_eq!(
+            export_path(&chain(None, true), None, None, &none),
+            "/admin/platform/audit/export"
+        );
+        assert_eq!(
+            chain(Some("alpha"), false).admin_base(),
+            "/t/alpha/admin/audit"
+        );
+        assert_eq!(chain(None, true).admin_base(), "/admin/platform/audit");
+        assert_eq!(chain(None, false).expected(), None);
+        assert_eq!(
+            chain(None, true).expected(),
+            Some(attenuo_core::TenantId::platform())
+        );
+        for bad in ["platform", "Alpha", "a/b", "../x", ""] {
+            assert!(AuditChain::of(Some(bad), false).is_err(), "{bad}");
+        }
     }
 
     #[test]

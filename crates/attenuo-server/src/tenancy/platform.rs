@@ -79,6 +79,16 @@ pub(crate) enum PlatformKey {
 pub(crate) struct PlatformChain {
     /// The platform key's signer and checkpoint keys, as last installed on the store.
     keys: std::sync::RwLock<Option<(attenuo_token::DetachedSigner, attenuo_audit::CheckpointKeys)>>,
+    /// How many times keys were installed: a read of the platform chain that took the keys
+    /// before an install checks again with the keys after it, as a tenant's does.
+    generation: std::sync::atomic::AtomicU64,
+    /// The JWK Set of the platform key's public keys, as last installed
+    /// (`GET /admin/platform/audit/keys`): its signing key and its retired keys.
+    jwks: std::sync::RwLock<Option<serde_json::Value>>,
+    /// Held by `POST /admin/platform/keys/reload` from reading the key to its swap and its
+    /// record, so two reloads cannot cross ([`crate::tenancy::platform_keys`]). It changes
+    /// nothing itself.
+    pub(crate) reload: Arc<tokio::sync::Mutex<()>>,
     /// The store is enabled for tenancy (both enable records written).
     enabled: std::sync::atomic::AtomicBool,
     /// The record of the digests in force the store's marker names: the last one made before
@@ -95,6 +105,36 @@ impl PlatformChain {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some((keys.issuer.detached_signer(), keys.checkpoint_keys.clone()));
+        *self
+            .jwks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(keys.jwks.clone());
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// The checkpoint keys of the platform key installed (empty while none is) and the
+    /// generation they are of: what the platform chain's reads verify with.
+    pub(crate) fn checkpoint_keys_now(&self) -> (attenuo_audit::CheckpointKeys, u64) {
+        let keys = self
+            .keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(_, k)| k.clone())
+            .unwrap_or_default();
+        (
+            keys,
+            self.generation.load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
+    /// The JWK Set of the platform key installed: public keys only. `None` while none is.
+    pub(crate) fn jwks(&self) -> Option<serde_json::Value> {
+        self.jwks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The store is enabled for tenancy: from now on the platform's records go to the
@@ -646,7 +686,7 @@ pub(crate) fn keys_in_force_digest(s: &crate::state::AppState) -> String {
 
 /// The kids no platform key may share on a running server: the default tenant's, the
 /// store's own chain's, and those of every tenant's keys in force.
-fn others_now(s: &crate::state::AppState, audit: &dyn AuditStore) -> BTreeSet<String> {
+pub(crate) fn others_now(s: &crate::state::AppState, audit: &dyn AuditStore) -> BTreeSet<String> {
     let mut others = default_kids(
         audit,
         &kids_of(&s.tenants().default_tenant().keys.snapshot()),

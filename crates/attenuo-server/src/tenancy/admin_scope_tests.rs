@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use attenuo_audit::AuditLog as _;
 use attenuo_audit::AuditSink as _;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -2486,8 +2487,9 @@ async fn a_change_unit_of_a_platform_tool_in_another_chain_is_refused() {
 }
 
 /// The platform chain's handle is named in one choice point (`crate::routes::platform_audit`,
-/// through `AppState::platform_record_chain`) and by the promotion: no other module of the
-/// server writes to it.
+/// through `AppState::platform_record_chain`), by the promotion, and by the platform chain's
+/// own platform routes (its audit reads in `routes/platform_chain.rs`, its keys reload in
+/// `tenancy/platform_keys.rs`): no other module of the server reaches it.
 #[test]
 fn only_the_choice_point_names_the_platform_chains_handle() {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -2514,7 +2516,15 @@ fn only_the_choice_point_names_the_platform_chains_handle() {
         .map(|p| p.strip_prefix(&src).unwrap().to_string_lossy().into_owned())
         .collect();
     naming.sort();
-    assert_eq!(naming, ["cluster_status.rs", "state.rs"]);
+    assert_eq!(
+        naming,
+        [
+            "cluster_status.rs",
+            "routes/platform_chain.rs",
+            "state.rs",
+            "tenancy/platform_keys.rs"
+        ]
+    );
     let choosing: Vec<String> = files
         .iter()
         .filter(|p| !p.to_string_lossy().ends_with("_tests.rs"))
@@ -2711,5 +2721,565 @@ async fn a_taken_platform_record_through_a_tenants_handle_is_not_written() {
     );
     assert_eq!(written, None);
     assert!(records_of(&default, tool).is_empty());
+    assert!(platform_records_of(&state, tool).is_empty());
+}
+
+// ----- The platform chain's routes (step 13b-4 of the tenancy design, section 3.8) -----
+
+/// Every platform chain route with its method, the paths' own parameters filled in.
+fn platform_chain_routes(record_id: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("GET", "/admin/platform/audit".to_owned()),
+        ("GET", "/admin/platform/audit/verify".to_owned()),
+        ("GET", "/admin/platform/audit/entries/1".to_owned()),
+        ("GET", format!("/admin/platform/audit/records/{record_id}")),
+        ("GET", "/admin/platform/audit/checkpoints".to_owned()),
+        ("GET", "/admin/platform/audit/checkpoint".to_owned()),
+        ("GET", "/admin/platform/audit/export".to_owned()),
+        ("GET", "/admin/platform/audit/keys".to_owned()),
+        ("POST", "/admin/platform/keys/reload".to_owned()),
+    ]
+}
+
+/// The body of `GET path` as text, with its status.
+async fn get_text(app: &axum::Router, path: &str, token: &str) -> (StatusCode, String) {
+    let req = Request::builder()
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 24)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+/// The platform chain's export, read with `token`, verified offline against the JWK Set of
+/// `GET /admin/platform/audit/keys`, as the platform chain: what `attenuo audit verify
+/// --platform` does. The parsed export and the report.
+async fn platform_export(
+    app: &axum::Router,
+    token: &str,
+) -> (attenuo_audit::Export, attenuo_audit::ExportReport) {
+    let (status, jwks) = get(app, "/admin/platform/audit/keys", token).await;
+    assert_eq!(status, StatusCode::OK, "{jwks}");
+    let keys = attenuo_audit::CheckpointKeys::from_jwks(&jwks).unwrap();
+    let (status, text) = get_text(app, "/admin/platform/audit/export", token).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let export = attenuo_audit::parse_export(&text).unwrap();
+    let chain =
+        attenuo_audit::chain_of_export(&export, Some(&attenuo_core::TenantId::platform())).unwrap();
+    let report = attenuo_audit::verify_export_in(
+        &chain,
+        &export,
+        &keys,
+        attenuo_audit::VerifyOptions::default(),
+    )
+    .unwrap();
+    (export, report)
+}
+
+/// A platform viewer reads the platform chain: its records (the first names the platform
+/// key), its verify, its checkpoints, a signed checkpoint, and an export in format v3 whose
+/// header names the platform chain and which verifies offline under the JWK Set the server
+/// gives, as the platform chain only. The default tenant's reads show none of its records.
+#[tokio::test]
+async fn a_platform_viewer_reads_the_platform_chain() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let token = platform_op("viewer");
+    let (status, body) = get(&app, "/admin/platform/audit", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entries = body["entries"].as_array().unwrap();
+    assert!(!entries.is_empty(), "{body}");
+    let first_id = entries[0]["record"]["id"].as_str().unwrap().to_owned();
+    let platform_kid = state
+        .unscoped_audit()
+        .chain_signer_kid(&attenuo_core::TenantId::platform())
+        .unwrap();
+    let (status, body) = get(&app, "/admin/platform/audit/entries/1", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["entry"]["record"]["id"], first_id.as_str(), "{body}");
+    assert_eq!(body["lease_states"], json!([]), "{body}");
+    let (status, body) = get(
+        &app,
+        &format!("/admin/platform/audit/records/{first_id}"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The default tenant's chain does not hold it.
+    let (status, body) = get(&app, &format!("/admin/audit/records/{first_id}"), &legacy()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = get(&app, "/admin/platform/audit/checkpoint", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["kid"], platform_kid.as_str(), "{body}");
+    let (status, body) = get(&app, "/admin/platform/audit/checkpoints", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["checkpoints"].as_array().unwrap().len(), 1, "{body}");
+    let (status, body) = get(&app, "/admin/platform/audit/verify", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let (status, jwks) = get(&app, "/admin/platform/audit/keys", &token).await;
+    assert_eq!(status, StatusCode::OK, "{jwks}");
+    assert_eq!(jwks["keys"][0]["kid"], platform_kid.as_str(), "{jwks}");
+    let (export, report) = platform_export(&app, &token).await;
+    let header = export.header.as_ref().unwrap();
+    assert_eq!(header.format, attenuo_audit::EXPORT_FORMAT_V3);
+    let named = header.chain.as_ref().unwrap();
+    assert_eq!(named.tenant, "platform");
+    assert!(report.report.ok, "{report:?}");
+    assert!(!report.truncated, "{report:?}");
+    // Read as the default chain, or as a tenant's, the same export is refused.
+    let jwks_keys = attenuo_audit::CheckpointKeys::from_jwks(&jwks).unwrap();
+    assert!(attenuo_audit::verify_export(&export, &jwks_keys).is_err());
+    let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+    assert!(attenuo_audit::chain_of_export(&export, Some(&alpha)).is_err());
+    assert!(attenuo_audit::chain_of_export(&export, None).is_err());
+}
+
+/// The platform chain's routes are platform routes, answered as the other platform routes
+/// are: a tenant's operator of any role is not tried there, so its token is an unknown
+/// credential (`401 invalid_token`); the default tenant's own operator gets the unknown
+/// tenant's answer (`404 tenant_unknown`). Nothing is read or changed, and under a tenant's
+/// prefix the routes do not exist.
+#[tokio::test]
+async fn a_tenants_operator_gets_the_unknown_answer_on_every_platform_route() {
+    let f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let home = secret("home");
+    let key = dir.path().join("issuer.pem");
+    let (pem, _) = new_key_pem(&f.config);
+    std::fs::write(&key, pem).unwrap();
+    let path = platform_config_file(
+        dir.path(),
+        &key,
+        &format!(
+            "[[admin.operators]]\nname = \"home\"\ntoken_sha256 = \"{}\"\nrole = \"admin\"\n\
+             tenant = \"default\"\n",
+            sha256_hex(&home)
+        ),
+    );
+    let mut config = Config::load(&path).unwrap();
+    config.tenancy = f.config.tenancy.clone();
+    let (app, state) = enabled_server(&f, &config, Some(&path));
+    tenant(&state, "alpha").await;
+    let platform = attenuo_core::TenantId::platform();
+    let head = || state.stores_of(platform.clone()).audit.head().unwrap();
+    let before = head();
+    let checkpoints = || {
+        state
+            .stores_of(attenuo_core::TenantId::platform())
+            .audit
+            .checkpoints_before(u64::MAX, 100)
+            .unwrap()
+            .len()
+    };
+    let checkpoints_before = checkpoints();
+    let (_, unknown) = get(&app, "/t/nobody/admin/whoami", &home).await;
+    assert_eq!(unknown["code"], "tenant_unknown", "{unknown}");
+    let mut tokens: Vec<(String, StatusCode, &str)> = ROLES
+        .iter()
+        .map(|r| {
+            (
+                tenant_op("alpha", r),
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+            )
+        })
+        .collect();
+    tokens.push((home, StatusCode::NOT_FOUND, "tenant_unknown"));
+    for (token, refused, code) in &tokens {
+        for (method, route) in platform_chain_routes(&uuid::Uuid::new_v4().to_string()) {
+            let (status, body) = send(&app, method, &route, Some(token), Some(json!({}))).await;
+            assert_eq!(status, *refused, "{method} {route}: {body}");
+            assert_eq!(body["code"], *code, "{method} {route}: {body}");
+            if *refused == StatusCode::NOT_FOUND {
+                assert_eq!(body, unknown, "{method} {route}");
+            }
+            // Not a tenant route either.
+            let prefixed = format!("/t/alpha{route}");
+            let (status, body) = send(&app, method, &prefixed, Some(token), None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {prefixed}: {body}");
+        }
+    }
+    // A refused request signs no checkpoint and writes no record.
+    assert_eq!(head(), before);
+    assert_eq!(checkpoints(), checkpoints_before);
+}
+
+/// The roles: a platform viewer reads the platform chain but is refused its keys reload
+/// (`403 admin_role_insufficient`), which changes nothing; the platform admin and
+/// `[admin] token` reach both.
+#[tokio::test]
+async fn a_platform_viewer_cannot_reload_the_platform_key() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let platform = attenuo_core::TenantId::platform();
+    let kid = || state.unscoped_audit().chain_signer_kid(&platform);
+    let before = kid();
+    let (status, body) = post(
+        &app,
+        "/admin/platform/keys/reload",
+        &platform_op("viewer"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "admin_role_insufficient", "{body}");
+    assert!(platform_records_of(&state, crate::tenancy::platform_keys::TOOL).is_empty());
+    for token in [platform_op("admin"), legacy()] {
+        let (status, body) = post(&app, "/admin/platform/keys/reload", &token, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["changed"], false, "{body}");
+        let (status, body) = get(&app, "/admin/platform/audit/keys", &token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert_eq!(kid(), before);
+}
+
+/// With tenancy on but the store not enabled for tenancy (no platform chain on this node),
+/// every platform chain route answers `503 temporarily_unavailable` with
+/// `platform_chain_not_ready` and a `Retry-After`, and reads nothing from the default chain.
+#[tokio::test]
+async fn the_platform_routes_answer_not_ready_without_the_platform_chain() {
+    let f = Fixture::new();
+    let (app, state) = f.server();
+    assert!(state.platform_records().is_none());
+    let checkpoints = || {
+        state
+            .unscoped_audit()
+            .checkpoints_before(u64::MAX, 10)
+            .unwrap()
+            .len()
+    };
+    let before = checkpoints();
+    for (method, route) in platform_chain_routes(&uuid::Uuid::new_v4().to_string()) {
+        let req = Request::builder()
+            .method(method)
+            .uri(&route)
+            .header("authorization", format!("Bearer {}", platform_op("admin")))
+            .header("content-type", "application/json")
+            .body(if method == "GET" {
+                Body::empty()
+            } else {
+                Body::from("{}")
+            })
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE, "{route}");
+        assert_eq!(res.headers()["retry-after"], "1", "{route}");
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "platform_chain_not_ready", "{route}: {body}");
+    }
+    // The default tenant's chain got no checkpoint from the platform's checkpoint route.
+    assert_eq!(checkpoints(), before);
+}
+
+/// With tenancy off no platform chain route is mounted: each answers `404` as an unknown
+/// path, for `[admin] token` too.
+#[tokio::test]
+async fn the_platform_routes_do_not_exist_with_tenancy_off() {
+    let f = Fixture::new();
+    let mut plain = f.config.clone();
+    plain.tenancy = None;
+    plain.admin.operators.clear();
+    let (app, state) = crate::build(&plain).unwrap();
+    assert!(state.tenancy().is_none());
+    for (method, route) in platform_chain_routes(&uuid::Uuid::new_v4().to_string()) {
+        let (status, body) = send(&app, method, &route, Some(&legacy()), Some(json!({}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {route}: {body}");
+        assert_ne!(body["code"], "tenant_unknown", "{method} {route}: {body}");
+        assert_ne!(body["code"], "platform_chain_not_ready", "{method} {route}");
+    }
+}
+
+/// The platform key's rotation: a new signing key with the old one moved to `previous/` is
+/// put on the platform chain, with its record (`admin.platform.keys.reload`) in the platform
+/// chain only; the old key still verifies what it signed, and the platform chain's export
+/// verifies under the new JWK Set. Rows signed after the swap are signed with the new key.
+#[tokio::test]
+async fn a_platform_key_rotation_is_applied_and_recorded_in_the_platform_chain() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let platform = attenuo_core::TenantId::platform();
+    let signing = f
+        .config
+        .tenancy
+        .as_ref()
+        .unwrap()
+        .keys_directory
+        .clone()
+        .unwrap()
+        .join("platform/signing.pem");
+    let first = state.unscoped_audit().chain_signer_kid(&platform).unwrap();
+    let token = platform_op("admin");
+    // A checkpoint under the first key.
+    let (status, body) = get(&app, "/admin/platform/audit/checkpoint", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let previous = signing.parent().unwrap().join("previous");
+    std::fs::create_dir(&previous).unwrap();
+    std::fs::rename(&signing, previous.join("1.pem")).unwrap();
+    let (pem, second) = new_key_pem(&f.config);
+    std::fs::write(&signing, pem).unwrap();
+    let (status, body) = post(&app, "/admin/platform/keys/reload", &token, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changed"], true, "{body}");
+    assert_eq!(body["signing_kid"], second.as_str(), "{body}");
+    assert_eq!(body["previous_signing_kid"], first.as_str(), "{body}");
+    assert_eq!(body["added"], json!([second.clone()]), "{body}");
+    assert_eq!(body["removed"], json!([]), "{body}");
+    assert_eq!(
+        state.unscoped_audit().chain_signer_kid(&platform),
+        Some(second.clone())
+    );
+    let records = platform_records_of(&state, crate::tenancy::platform_keys::TOOL);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].decision, attenuo_core::Decision::Allow);
+    assert_eq!(body["audit_id"], records[0].id.to_string(), "{body}");
+    let default = tenant(&state, "default").await;
+    assert!(records_of(&default, crate::tenancy::platform_keys::TOOL).is_empty());
+    // A checkpoint after the swap is signed with the new key.
+    let (status, body) = get(&app, "/admin/platform/audit/checkpoint", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["kid"], second.as_str(), "{body}");
+    let (status, jwks) = get(&app, "/admin/platform/audit/keys", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    let kids: Vec<&str> = jwks["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["kid"].as_str().unwrap())
+        .collect();
+    assert_eq!(kids, [second.as_str(), first.as_str()], "{jwks}");
+    let (_, report) = platform_export(&app, &token).await;
+    assert!(report.report.ok, "{report:?}");
+    let (status, body) = get(&app, "/admin/platform/audit/verify", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+}
+
+/// The platform keys reload never drops a key: a new signing key with the current one left
+/// out (`keys_reload_drops_current`), and a retired key left out
+/// (`keys_reload_drops_audit_key`), are refused, audited as a `deny` in the platform chain,
+/// and change nothing. No body flag overrides either.
+#[tokio::test]
+async fn the_platform_keys_reload_refuses_to_drop_a_key() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let platform = attenuo_core::TenantId::platform();
+    let signing = f
+        .config
+        .tenancy
+        .as_ref()
+        .unwrap()
+        .keys_directory
+        .clone()
+        .unwrap()
+        .join("platform/signing.pem");
+    let first = state.unscoped_audit().chain_signer_kid(&platform).unwrap();
+    let token = platform_op("admin");
+    let original = std::fs::read(&signing).unwrap();
+    // A new signing key, the current one left out.
+    let (pem, _) = new_key_pem(&f.config);
+    std::fs::write(&signing, pem).unwrap();
+    let (status, body) = post(&app, "/admin/platform/keys/reload", &token, json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "keys_reload_drops_current", "{body}");
+    for flags in [
+        json!({"allow_drop_current": true}),
+        json!({"allow_drop_audit_key": true}),
+    ] {
+        let (status, body) = post(&app, "/admin/platform/keys/reload", &token, flags).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    assert_eq!(
+        state.unscoped_audit().chain_signer_kid(&platform),
+        Some(first.clone())
+    );
+    // A rotation that keeps the first key, then a reload that leaves it out of `previous/`.
+    let previous = signing.parent().unwrap().join("previous");
+    std::fs::create_dir(&previous).unwrap();
+    std::fs::write(previous.join("1.pem"), &original).unwrap();
+    let (status, body) = post(&app, "/admin/platform/keys/reload", &token, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let second = state.unscoped_audit().chain_signer_kid(&platform).unwrap();
+    assert_ne!(second, first);
+    std::fs::remove_file(previous.join("1.pem")).unwrap();
+    let (status, body) = post(&app, "/admin/platform/keys/reload", &token, json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "keys_reload_drops_audit_key", "{body}");
+    let (_, jwks) = get(&app, "/admin/platform/audit/keys", &token).await;
+    assert_eq!(jwks["keys"].as_array().unwrap().len(), 2, "{jwks}");
+    let decisions: Vec<(attenuo_core::Decision, String)> =
+        platform_records_of(&state, crate::tenancy::platform_keys::TOOL)
+            .into_iter()
+            .map(|r| (r.decision, r.reason))
+            .collect();
+    assert_eq!(
+        decisions,
+        [
+            (
+                attenuo_core::Decision::Deny,
+                "keys_reload_drops_current".to_owned()
+            ),
+            (
+                attenuo_core::Decision::Allow,
+                crate::routes::REASON_ADMIN_ACTION.to_owned()
+            ),
+            (
+                attenuo_core::Decision::Deny,
+                "keys_reload_drops_audit_key".to_owned()
+            ),
+        ]
+    );
+}
+
+/// The platform keys reload cannot take a key of another chain: a tenant's signing key, or
+/// the default tenant's, put among the platform's keys is refused (`tenant_key_shared`),
+/// audited as a `deny`, and the platform chain keeps its keys.
+#[tokio::test]
+async fn the_platform_key_reload_cannot_take_a_tenants_key() {
+    let f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let default_key = dir.path().join("issuer.pem");
+    let (pem, default_kid) = new_key_pem(&f.config);
+    std::fs::write(&default_key, pem).unwrap();
+    let path = platform_config_file(dir.path(), &default_key, "");
+    let mut config = Config::load(&path).unwrap();
+    config.tenancy = f.config.tenancy.clone();
+    let (app, state) = enabled_server(&f, &config, Some(&path));
+    assert_eq!(
+        state.tenants().default_tenant().keys().issuer.key_id(),
+        default_kid
+    );
+    let alpha = tenant(&state, "alpha").await;
+    let alpha_kid = alpha.keys().issuer.key_id();
+    let keys_dir = f
+        .config
+        .tenancy
+        .as_ref()
+        .unwrap()
+        .keys_directory
+        .clone()
+        .unwrap();
+    let alpha_key = std::fs::read(keys_dir.join("alpha/signing.pem")).unwrap();
+    let platform = attenuo_core::TenantId::platform();
+    let first = state.unscoped_audit().chain_signer_kid(&platform).unwrap();
+    let previous = keys_dir.join("platform/previous");
+    std::fs::create_dir(&previous).unwrap();
+    let token = platform_op("admin");
+    for (taken, kid) in [
+        (alpha_key, alpha_kid),
+        (std::fs::read(&default_key).unwrap(), default_kid),
+    ] {
+        std::fs::write(previous.join("taken.pem"), &taken).unwrap();
+        let (status, body) = post(&app, "/admin/platform/keys/reload", &token, json!({})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{kid}: {body}");
+        assert_eq!(body["code"], "tenant_key_shared", "{kid}: {body}");
+        assert_eq!(
+            state.unscoped_audit().chain_signer_kid(&platform),
+            Some(first.clone())
+        );
+        let (_, jwks) = get(&app, "/admin/platform/audit/keys", &token).await;
+        assert_eq!(jwks["keys"].as_array().unwrap().len(), 1, "{jwks}");
+    }
+    let denies = platform_records_of(&state, crate::tenancy::platform_keys::TOOL);
+    assert_eq!(denies.len(), 2);
+    assert!(denies
+        .iter()
+        .all(|r| r.decision == attenuo_core::Decision::Deny && r.reason == "tenant_key_shared"));
+}
+
+/// A tenant's export is in format v3 and names its chain, native; the default tenant's
+/// export stays in format v2 with no `chain` member, so its bytes are as before.
+#[tokio::test]
+async fn a_tenants_export_names_its_chain_and_the_defaults_does_not() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    tenant(&state, "alpha").await;
+    let (status, text) = get_text(
+        &app,
+        "/t/alpha/admin/audit/export",
+        &tenant_op("alpha", "viewer"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let export = attenuo_audit::parse_export(&text).unwrap();
+    let header = export.header.as_ref().unwrap();
+    assert_eq!(header.format, attenuo_audit::EXPORT_FORMAT_V3);
+    let chain = header.chain.as_ref().unwrap();
+    assert_eq!(
+        (
+            chain.tenant.as_str(),
+            chain.genesis_version,
+            chain.base_seq,
+            chain.v2_from_seq
+        ),
+        ("alpha", 2, 0, 1)
+    );
+    let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+    assert!(attenuo_audit::chain_of_export(&export, Some(&alpha)).is_ok());
+    let (status, text) = get_text(&app, "/admin/audit/export", &legacy()).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let first_line = text.lines().next().unwrap();
+    assert!(
+        first_line.contains(&format!("\"format\":\"{}\"", attenuo_audit::EXPORT_FORMAT)),
+        "{first_line}"
+    );
+    assert!(!first_line.contains("\"chain\""), "{first_line}");
+}
+
+/// A platform key rotation that passed its checks is applied even when its record cannot be
+/// written, as every keys reload is (a failing signer is put right this way): the answer
+/// carries no `audit_id`.
+#[tokio::test]
+async fn a_platform_key_rotation_whose_record_fails_is_still_applied() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let platform = attenuo_core::TenantId::platform();
+    let signing = f
+        .config
+        .tenancy
+        .as_ref()
+        .unwrap()
+        .keys_directory
+        .clone()
+        .unwrap()
+        .join("platform/signing.pem");
+    let tool = crate::tenancy::platform_keys::TOOL;
+    state
+        .unscoped_audit()
+        .with_connection(|c| {
+            c.execute_batch(&format!(
+                "CREATE TRIGGER refuse_platform_keys BEFORE INSERT ON tenant_audit \
+                 WHEN NEW.tool = '{tool}' BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+            ))
+            .map_err(Into::into)
+        })
+        .unwrap();
+    let previous = signing.parent().unwrap().join("previous");
+    std::fs::create_dir(&previous).unwrap();
+    std::fs::rename(&signing, previous.join("1.pem")).unwrap();
+    let (pem, second) = new_key_pem(&f.config);
+    std::fs::write(&signing, pem).unwrap();
+    let (status, body) = post(
+        &app,
+        "/admin/platform/keys/reload",
+        &platform_op("admin"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["audit_id"], Value::Null, "{body}");
+    assert_eq!(
+        state.unscoped_audit().chain_signer_kid(&platform),
+        Some(second)
+    );
     assert!(platform_records_of(&state, tool).is_empty());
 }

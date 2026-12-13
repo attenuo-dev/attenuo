@@ -302,6 +302,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("operators_no_admin", &[r(422, "operators_no_admin")], NO_RPC, "The reloaded `[[admin.operators]]` list would leave no unexpired credential with role `admin`; the operators in force are unchanged."),
     e("overloaded", UNAVAILABLE_503, &[j(UNAVAILABLE, 503)], "`[limits] max_in_flight` requests are already running; retry after `Retry-After`."),
     e("parse_error", NONE, &[j(PARSE, 400)], "The body is not JSON."),
+    e("platform_chain_not_ready", UNAVAILABLE_503, NO_RPC, "With tenancy on: a platform chain route (`/admin/platform/audit/*`, `POST /admin/platform/keys/reload`) on a node that does not hold the platform chain yet: the store is not enabled for tenancy as this node read it, or the node has no platform key. Nothing is read or changed. Retry, or ask the leader."),
     d("policy_deny", NONE, DENY, "The Cedar policy denies the call."),
     d("policy_error", NONE, DENY, "The call could not be evaluated safely (fail closed)."),
     e("policy_invalid", &[r(422, "policy_invalid")], NO_RPC, "The policy set does not parse or validate."),
