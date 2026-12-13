@@ -109,6 +109,9 @@ pub mod dpop;
 // Used by the integration tests (the paths).
 pub mod discovery;
 pub(crate) mod early_close;
+// The key ring of customer-held keys (ADR-0040, plan PR 4); not reachable from a running
+// server until plan PR 7.
+pub mod encryption;
 // Used by the integration tests.
 pub mod error;
 pub(crate) mod forwarded;
