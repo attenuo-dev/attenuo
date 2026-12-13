@@ -8,9 +8,19 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-14
+
+0.4.1 is a small patch release after 0.4.0. It changes no product behaviour, has no BREAKING entries and no schema change: the database stays at schema version 21, so there is nothing to migrate and nothing to do when you upgrade from 0.4.0. It fixes tests so the suite runs on a machine with one loopback address, such as macOS, and makes one prune test steadier. It points the documentation and the one-command demo at the 0.4.0 release and image. It is also the first release whose npm package is published through trusted publishing, with no stored token.
+
 ### Changed
 
 - CI: `@attenuo/sdk` is published to npm through trusted publishing, with no stored token. The publish job of `release-packages.yml` no longer reads the `NPM_TOKEN` secret: npm takes the job's OIDC token, which only this repository's `release-packages.yml` in the `npm` environment can present. The job runs Node 24 and stops with a clear error when its npm is older than 11.5.1, the first version that supports this. Not yet exercised: 0.4.0 was published with a token, so the next release is the first to use it.
+- The one-command demo (`scripts/try.sh`) is pinned to the commit whose demo files use the 0.4.0 image.
+- Docs: the version pins, the status page and the README point at release 0.4.0, and the SDK pages give the `pip install attenuo` and `npm install @attenuo/sdk` lines now that both packages are published.
+
+### Fixed
+
+- Tests: the suite runs on a machine with one loopback address, such as macOS. The tests that need a second loopback address (`127.0.1.0` and up) skip with one line saying why where the system has only `127.0.0.1`; on Linux they still fail when the address is missing. The test of two log handles pruning and appending at once now keeps appending until a prune has gone through, so a prune always overlaps the appends however fast the machine is.
 
 ## [0.4.0] - 2026-12-12
 
@@ -1073,7 +1083,8 @@ The injection-suite figures in the docs come from synthetic, model-free cases wr
 - RFC-0001 section 7 now says what the audit log implements today (hash over `(seq, prev_hash, record)`, no automatic checkpoints, no `kind` field) next to the design target.
 - Documentation site: the `docs/` tree is built with mdBook (`book.toml`, `docs/SUMMARY.md`) and deployed to GitHub Pages by `.github/workflows/docs.yml` (mdBook 0.4.52, pinned). New concept pages in `docs/concepts/` (delegation chain, capabilities and attenuation, leases and revocation, audit log, enforcement points) and reference pages in `docs/reference/` (CLI commands, config keys, HTTP endpoints). Links from `docs/` to files outside it are now absolute GitHub URLs. Preview steps are in CONTRIBUTING.md.
 
-[Unreleased]: https://github.com/attenuo-dev/attenuo/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/attenuo-dev/attenuo/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/attenuo-dev/attenuo/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/attenuo-dev/attenuo/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/attenuo-dev/attenuo/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/attenuo-dev/attenuo/compare/v0.2.0...v0.2.1
