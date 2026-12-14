@@ -3,11 +3,14 @@
 //
 // Filters live in the hash query (#/audit?decision=deny&chain_id=...), so Back works and a
 // filtered view can be bookmarked. The admin token never goes in the URL.
+//
+// With tenancy on, a platform admin's access to the tenant (`platform.access`, written by the
+// server) is marked, with its tenant, reason and end as text when the record carries them.
 'use strict';
 
 import {
   h, append, replace, link, mono, short, time, recordPill, table, empty, loading,
-  explainReason,
+  explainReason, pill, isPlatformAccess, accessDetails,
 } from './dom.js';
 import { api, download, qs, newestPrune } from './api.js';
 
@@ -142,12 +145,15 @@ function row(entry, onChain, fresh) {
   const reason = explainReason(r.reason);
   const agents = r.agents && r.agents.length ? r.agents.join(' > ') : '—';
   const leases = (r.leases || []).map((l, i) => [i ? ' ' : null, link(['lease', l], short(l, 8))]);
-  return h('tr', { class: fresh ? 'fresh' : null },
+  const access = isPlatformAccess(r);
+  const classes = [fresh ? 'fresh' : null, access ? 'platform-access' : null].filter(Boolean).join(' ');
+  return h('tr', { class: classes || null },
     h('td', { class: 'num' }, link(['entry', entry.seq], mono(entry.seq))),
     h('td', null, time(r.at)),
     h('td', null, h('span', { class: 'tag' }, r.kind)),
     h('td', null, recordPill(r)),
-    h('td', { class: 'wrap' }, mono(`${r.server} / ${r.tool}`)),
+    h('td', { class: 'wrap' }, mono(`${r.server} / ${r.tool}`),
+      access ? [' ', pill('platform access', 'warn'), accessDetails(r.access)] : null),
     h('td', { class: 'wrap' }, agents),
     h('td', { class: 'wrap' }, r.originating_subject),
     h('td', null, mono(r.reason, { title: reason || 'no description for this code' }),

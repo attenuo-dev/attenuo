@@ -417,6 +417,9 @@ th {
 tbody tr:hover td { background: var(--surface-2); }
 tbody tr.fresh td { background: var(--info-bg); }
 td.wrap { white-space: normal; min-width: 16ch; max-width: 40ch; overflow-wrap: anywhere; }
+/* A platform admin's access to a tenant: its tenant, reason and end, as text. */
+.access { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.access .reason-text { overflow-wrap: anywhere; }
 td.num { text-align: right; }
 tr:last-child td { border-bottom: none; }
 
