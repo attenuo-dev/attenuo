@@ -667,11 +667,12 @@ async fn run(cli: Cli) -> Result<Outcome> {
             tenant,
             platform,
             source_jwks,
+            imported_through,
         }) if !file.is_empty() => {
             let chain = AuditChain::of(tenant.as_deref(), platform)?;
             let keys = VerifyKeys {
                 jwks: jwks.as_deref(),
-                source_jwks: source_jwks.as_deref(),
+                source: source_jwks.as_deref().zip(imported_through),
             };
             audit_verify_files(
                 client,
@@ -2051,11 +2052,26 @@ async fn chain_keys(
     Ok(attenuo_audit::CheckpointKeys::from_jwks(&jwks)?)
 }
 
-/// The key files of `audit verify --file`: `--jwks` and `--source-jwks`.
+/// The chain a file was verified as, and its form, for the report: `name` is `default`, a
+/// tenant's name or `platform`.
+fn chain_json(chain: &attenuo_audit::ChainRef) -> Value {
+    let meta = chain.meta();
+    json!({
+        "name": chain
+            .tenant()
+            .map_or(attenuo_core::tenant::DEFAULT_TENANT, |t| t.as_str()),
+        "genesis_version": meta.genesis_version(),
+        "base_seq": meta.base_seq(),
+        "v2_from_seq": meta.v2_from_seq(),
+    })
+}
+
+/// The key files of `audit verify --file`: `--jwks`, and `--source-jwks` with
+/// `--imported-through` (clap gives neither without the other).
 #[derive(Debug, Clone, Copy)]
 struct VerifyKeys<'a> {
     jwks: Option<&'a std::path::Path>,
-    source_jwks: Option<&'a std::path::Path>,
+    source: Option<(&'a std::path::Path, u64)>,
 }
 
 /// Read and parse an export file.
@@ -2081,6 +2097,13 @@ async fn audit_verify_files(
         .iter()
         .map(|f| read_export(f))
         .collect::<Result<Vec<_>>>()?;
+    // The source's keys vouch for an imported section only, and the default chain has none.
+    if given.source.is_some() && matches!(chain, AuditChain::Default) {
+        anyhow::bail!(
+            "--source-jwks names the keys of the store an imported chain came from, and the \
+             default chain is never imported: its keys would vouch for nothing there"
+        );
+    }
     // The chain each file is: the one the command names, in the form its header gives.
     let expected = chain.expected();
     let chains = exports
@@ -2091,6 +2114,33 @@ async fn audit_verify_files(
                 .with_context(|| format!("{}", f.display()))
         })
         .collect::<Result<Vec<_>>>()?;
+    // With the source's keys, each file's form must end the import where the operator says:
+    // the header is not signed, and the source's keys vouch for every seq it puts below its
+    // `v2_from_seq`.
+    if let Some((_, through)) = given.source {
+        for (c, f) in chains.iter().zip(files) {
+            let meta = c.meta();
+            if !meta.is_imported() {
+                anyhow::bail!(
+                    "{}: the header gives {} as a chain that is not imported, so --source-jwks \
+                     vouches for nothing in it",
+                    f.display(),
+                    c.describe()
+                );
+            }
+            let ends = meta.v2_from_seq() - 1;
+            if ends != through {
+                anyhow::bail!(
+                    "{}: the header says the imported section of {} ends at seq {ends}, and \
+                     --imported-through says {through}: the header is not signed, so the source's \
+                     keys vouch only for the section you state; check the seq the import \
+                     ended at",
+                    f.display(),
+                    c.describe()
+                );
+            }
+        }
+    }
     let own = chain_keys(
         client.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")),
         given.jwks,
@@ -2098,8 +2148,8 @@ async fn audit_verify_files(
     )
     .await?;
     // The source store's keys vouch for an imported section only.
-    let keys = match given.source_jwks {
-        Some(p) => {
+    let keys = match given.source {
+        Some((p, through)) => {
             let source = jwks_file(p)?;
             // A key given as both would vouch for the imported section only, and so fail
             // every checkpoint of the tenant's own rows: say so rather than fail them.
@@ -2113,6 +2163,7 @@ async fn audit_verify_files(
             attenuo_audit::CheckpointTrust::of_keys(&own)
                 .with_source_keys(&source)
                 .uncapped_keys()
+                .with_imported_through(through)
         }
         None => own,
     };
@@ -2135,8 +2186,10 @@ async fn audit_verify_files(
         let options = attenuo_audit::VerifyOptions {
             allow_unsigned_tail: allow_unsigned_tail && i + 1 == exports.len(),
         };
-        let report = attenuo_audit::verify_export_in(&chains[i], export, &keys, options)?;
+        let report = attenuo_audit::verify_export_in(&chains[i], export, &keys, options)
+            .with_context(|| format!("{}", files[i].display()))?;
         let mut v = serde_json::to_value(&report)?;
+        v["chain"] = chain_json(&chains[i]);
         let mut file_ok = report.report.ok;
         if let Some((checkpoints, anchors)) = &shipped {
             let cross = attenuo_audit::cross_check(export, checkpoints, &keys);
@@ -2195,6 +2248,7 @@ async fn audit_verify_files(
             .collect();
         print_json(&json!({
             "ok": ok,
+            "chain": head["chain"],
             "from_genesis": start == "genesis",
             "from_anchor": start == "anchor",
             "first_seq": head["first_seq"],
@@ -2341,6 +2395,20 @@ fn shipped_anchor_lines(v: &Value) -> Vec<String> {
 /// checkpoint lines as the live `audit verify`.
 fn export_lines(v: &Value) -> Vec<String> {
     let mut out = Vec::new();
+    // The chain and its form, for an export of a chain other than the default one (whose
+    // report reads as before).
+    if let Some(c) = v
+        .get("chain")
+        .filter(|c| c.is_object() && c["name"] != attenuo_core::tenant::DEFAULT_TENANT)
+    {
+        out.push(format!(
+            "chain: {} (genesis_version {}, base_seq {}, v2_from_seq {})",
+            c["name"].as_str().unwrap_or("?"),
+            c["genesis_version"],
+            c["base_seq"],
+            c["v2_from_seq"]
+        ));
+    }
     match (v["first_seq"].as_u64(), v["last_seq"].as_u64()) {
         (Some(f), Some(l)) => out.push(format!("export covers seq {f}..{l}")),
         _ => out.push("export holds no entries".to_string()),

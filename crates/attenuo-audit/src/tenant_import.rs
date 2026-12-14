@@ -276,6 +276,18 @@ pub fn import_record(
     }
 }
 
+/// Whether `record`, read from the chain of `tenant`, is a `tenant.import` record of that
+/// tenant, by what the record carries readably: its kind, server, tool, reason and tenant.
+/// What it was written for (the source's head seq and hash, among others) is held only in its
+/// `arguments_digest`, so an export reader cannot check those against it.
+pub(crate) fn is_an_import_record(record: &DecisionRecord, tenant: &TenantId) -> bool {
+    record.kind == RecordKind::Admin
+        && record.server == crate::enable::ENABLE_SERVER
+        && record.tool == IMPORT_TOOL
+        && record.reason == crate::enable::ENABLE_REASON
+        && record.tenant.as_deref() == Some(tenant.as_str())
+}
+
 /// Whether `found`, read from `chain`'s rows, is `which` record of `marker` for `tenant`:
 /// member for member the record the server writes, stamped for its chain, with only its time
 /// free.

@@ -646,6 +646,7 @@ impl CheckpointTrust {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             source: BTreeSet::new(),
+            imported_through: None,
         }
     }
 
@@ -671,6 +672,7 @@ impl CheckpointTrust {
         CheckpointKeys {
             keys,
             source: self.source.keys().cloned().collect(),
+            imported_through: None,
         }
     }
 
@@ -707,6 +709,10 @@ pub struct CheckpointKeys {
     /// [`CheckpointTrust::with_source_keys`]): one of a version 2 payload, which names a
     /// tenant, signed by such a key does not verify.
     source: BTreeSet<String>,
+    /// The last seq of the imported section, as the operator states it
+    /// ([`with_imported_through`](Self::with_imported_through)): a source's key vouches for
+    /// an export's imported section only when the chain's form agrees with it.
+    imported_through: Option<u64>,
 }
 
 impl CheckpointKeys {
@@ -761,6 +767,7 @@ impl CheckpointKeys {
         Ok(Self {
             keys,
             source: BTreeSet::new(),
+            imported_through: None,
         })
     }
 
@@ -770,6 +777,29 @@ impl CheckpointKeys {
     pub fn as_source(mut self) -> Self {
         self.source = self.keys.keys().cloned().collect();
         self
+    }
+
+    /// `self` with the operator's statement of where a tenant's imported section ends: its
+    /// last seq, one below the chain's `v2_from_seq`. An export's header names the chain's
+    /// form, but nothing in the file signs it, so a source store's key
+    /// ([`as_source`](Self::as_source)) vouches for an export's imported section only when the
+    /// form agrees with this statement ([`verify_export_in`](crate::verify_export_in)).
+    /// Without it, no checkpoint or anchor signed by a source's key counts in an export.
+    #[must_use]
+    pub fn with_imported_through(mut self, seq: u64) -> Self {
+        self.imported_through = Some(seq);
+        self
+    }
+
+    /// The operator's statement of the imported section's last seq
+    /// ([`with_imported_through`](Self::with_imported_through)).
+    pub fn imported_through(&self) -> Option<u64> {
+        self.imported_through
+    }
+
+    /// Whether the set holds any key as a source store's key.
+    pub fn has_source_keys(&self) -> bool {
+        !self.source.is_empty()
     }
 
     /// Every key that is not a source store's key, `kid` to raw public key: what the store's
@@ -1230,6 +1260,7 @@ mod tests {
         let all = CheckpointKeys {
             keys: both,
             source: BTreeSet::new(),
+            imported_through: None,
         };
         let first = CheckpointTrust::of_keys(&all).with_source_keys(&src());
         let then = CheckpointTrust::of_keys(&keys_of(&own))

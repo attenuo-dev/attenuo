@@ -1500,10 +1500,24 @@ pub(crate) enum AuditCmd {
         platform: bool,
         /// With `--file --tenant`: the JWK Set of the source store of an imported chain (the
         /// keys that signed what the tenant's chain held before the import). Its keys vouch
-        /// for the imported section only (checkpoints and anchors below the chain's first own
-        /// row); a checkpoint of the imported section signed by a key of `--jwks` alone fails.
-        #[arg(long, value_name = "PATH", requires_all = ["file", "tenant"])]
+        /// for the imported section only (checkpoints and anchors at or below
+        /// `--imported-through`), never for the tenant's own rows; a checkpoint of the
+        /// imported section signed by a key of `--jwks` alone fails. Needs
+        /// `--imported-through`. Refused for the default chain, which is never imported.
+        #[arg(
+            long,
+            value_name = "PATH",
+            requires_all = ["file", "tenant", "imported_through"]
+        )]
         source_jwks: Option<std::path::PathBuf>,
+        /// With `--source-jwks`: the last seq of the tenant's imported section, as you know it
+        /// from the import (the source's head seq; the tenant's own rows start one above it,
+        /// with its `tenant.import` record). The export's header also gives the chain's form,
+        /// but nothing signs the header: a file whose header says the import ended later
+        /// would let the source's keys vouch for rows the tenant's chain never held. Each
+        /// file's form must agree with this seq, or the command refuses it.
+        #[arg(long, value_name = "SEQ", requires = "source_jwks")]
+        imported_through: Option<u64>,
     },
     /// Prune the start of the audit log through a checkpoint, after archiving it. Needs
     /// `[audit.retention] prune = "manual"` on the server.

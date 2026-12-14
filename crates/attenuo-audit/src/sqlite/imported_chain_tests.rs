@@ -714,6 +714,9 @@ fn an_imported_chains_export_names_its_form_and_needs_the_source_keys() {
     let trust = crate::CheckpointTrust::of_keys(&checkpoint_keys(&[&target]))
         .with_source_keys(&source_keys);
     log.chain_apply_trust(&a, trust.clone()).unwrap();
+    let head = import.entries.last().unwrap();
+    log.chain_append(&a, the_import_record(&a, head), PLAIN)
+        .unwrap();
     log.chain_append(&a, record(9), PLAIN).unwrap();
     log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
         .unwrap();
@@ -747,10 +750,29 @@ fn an_imported_chains_export_names_its_form_and_needs_the_source_keys() {
     let read = crate::chain_of_export(&export, Some(&a)).unwrap();
     assert_eq!(read, chain);
     let options = crate::VerifyOptions::default();
-    let report = crate::verify_export_in(&read, &export, &trust.uncapped_keys(), options).unwrap();
+    // The source's keys count only where the operator says the import ended: not without
+    // the statement, nor with another seq than the chain's.
+    let unpinned = trust.uncapped_keys();
+    let report = crate::verify_export_in(&read, &export, &unpinned, options).unwrap();
+    assert!(!report.report.ok, "{report:?}");
+    assert!(
+        report
+            .report
+            .bad_checkpoints
+            .iter()
+            .any(|b| b.reason.contains("--imported-through")),
+        "{report:?}"
+    );
+    for wrong in [5, 7] {
+        let keys = trust.uncapped_keys().with_imported_through(wrong);
+        let report = crate::verify_export_in(&read, &export, &keys, options).unwrap();
+        assert!(!report.report.ok, "{wrong}: {report:?}");
+    }
+    let pinned = trust.uncapped_keys().with_imported_through(6);
+    let report = crate::verify_export_in(&read, &export, &pinned, options).unwrap();
     assert!(report.report.ok, "{report:?}");
     // The source's key as an ordinary key: every checkpoint of the imported section fails.
-    let flat = checkpoint_keys(&[&source_issuer, &target]);
+    let flat = checkpoint_keys(&[&source_issuer, &target]).with_imported_through(6);
     let report = crate::verify_export_in(&read, &export, &flat, options).unwrap();
     assert!(!report.report.ok, "{report:?}");
     let imported: Vec<u64> = checkpoints
@@ -769,9 +791,9 @@ fn an_imported_chains_export_names_its_form_and_needs_the_source_keys() {
     // Read as another chain: refused before any check.
     assert!(crate::chain_of_export(&export, Some(&t("chain-b"))).is_err());
     assert!(crate::chain_of_export(&export, None).is_err());
-    assert!(crate::verify_export(&export, &trust.uncapped_keys()).is_err());
+    assert!(crate::verify_export(&export, &pinned).is_err());
     let native = crate::chain::ChainRef::of(&a);
-    assert!(crate::verify_export_in(&native, &export, &trust.uncapped_keys(), options).is_err());
+    assert!(crate::verify_export_in(&native, &export, &pinned, options).is_err());
     // A header whose form was changed (the imported section made to end earlier, or later,
     // or the chain made native): refused as the chain it is, and in the form it claims the
     // rows do not verify.
@@ -787,17 +809,397 @@ fn an_imported_chains_export_names_its_form_and_needs_the_source_keys() {
             continue;
         };
         assert!(
-            crate::verify_export_in(&chain, &changed, &trust.uncapped_keys(), options).is_err(),
+            crate::verify_export_in(&chain, &changed, &pinned, options).is_err(),
             "{to}"
         );
         let Ok(read) = crate::chain_of_export(&changed, Some(&a)) else {
             continue;
         };
         assert_ne!(read, chain);
-        let claimed = crate::verify_export_in(&read, &changed, &trust.uncapped_keys(), options);
+        let claimed = crate::verify_export_in(&read, &changed, &pinned, options);
         assert!(
             claimed.as_ref().map_or(true, |r| !r.report.ok),
             "{to}: {claimed:?}"
         );
     }
+}
+
+/// The tenant chain's `tenant.import` record of an import whose source head is `head`, as the
+/// server writes it at `v2_from_seq`.
+fn the_import_record(tenant: &TenantId, head: &crate::AuditEntry) -> attenuo_core::DecisionRecord {
+    use crate::tenant_import::{import_record, ImportRecord, TenantImportMarker};
+    let at = time::OffsetDateTime::now_utc();
+    let marker = TenantImportMarker {
+        state: crate::tenant_import::IMPORT_MARKER_DONE.into(),
+        source_head_seq: head.seq,
+        source_head_hash: head.entry_hash.clone(),
+        source_digest: "cd".repeat(32),
+        source_kids: vec!["source".into()],
+        source_jwks: serde_json::json!({ "keys": [] }),
+        operator: "ops".into(),
+        at,
+        tenant_record_id: uuid::Uuid::new_v4(),
+        platform_record_id: uuid::Uuid::new_v4(),
+    };
+    import_record(&marker, tenant, ImportRecord::Tenant, at)
+}
+
+/// An export file's text: `header`, then `entries`, then `checkpoints`.
+fn export_text(
+    header: &crate::ExportHeader,
+    entries: &[crate::AuditEntry],
+    checkpoints: &[crate::Checkpoint],
+) -> crate::Export {
+    let mut text = crate::header_line(header);
+    for e in entries {
+        text.push_str(&crate::entry_line(e));
+    }
+    for c in checkpoints {
+        text.push_str(&crate::checkpoint_line(c));
+    }
+    crate::parse_export(&text).unwrap()
+}
+
+/// A source store `S` that keeps running after a tenant imported its first six rows: the
+/// tenant `chain-a` holds seq 1 to 6 from `S`, its `tenant.import` record at 7 and a record
+/// of its own at 8, under its own checkpoints at 7 and 8; `S` goes on to seq 10 under its own.
+struct Moved {
+    source: attenuo_token::Issuer,
+    source_log: SqliteAudit,
+    log: SqliteAudit,
+    a: TenantId,
+    chain: crate::chain::ChainRef,
+    keys: crate::CheckpointKeys,
+}
+
+fn moved() -> Moved {
+    let source = issuer();
+    let source_log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(source.detached_signer(), 2);
+    for i in 0..6 {
+        source_log.append(record(i)).unwrap();
+    }
+    settle(&source_log);
+    let import = ChainImport {
+        entries: source_log.range(1, 100).unwrap(),
+        checkpoints: source_log.checkpoints_between(0, u64::MAX).unwrap(),
+        anchors: Vec::new(),
+    };
+    let target = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(target.detached_signer(), 100);
+    let a = t("chain-a");
+    let source_keys = checkpoint_keys(&[&source]);
+    log.chain_import(&a, &import, &source_keys).unwrap();
+    let trust = crate::CheckpointTrust::of_keys(&checkpoint_keys(&[&target]))
+        .with_source_keys(&source_keys);
+    log.chain_apply_trust(&a, trust.clone()).unwrap();
+    log.chain_append(
+        &a,
+        the_import_record(&a, import.entries.last().unwrap()),
+        PLAIN,
+    )
+    .unwrap();
+    log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
+        .unwrap();
+    log.chain_append(&a, record(9), PLAIN).unwrap();
+    log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
+        .unwrap();
+    for i in 6..10 {
+        source_log.append(record(i)).unwrap();
+    }
+    settle(&source_log);
+    let chain =
+        crate::chain::ChainRef::with_meta(&a, log.chain_meta(&a).unwrap().unwrap()).unwrap();
+    assert_eq!(chain.meta().v2_from_seq(), 7);
+    Moved {
+        source,
+        source_log,
+        log,
+        a,
+        chain,
+        keys: trust.uncapped_keys(),
+    }
+}
+
+impl Moved {
+    /// The tenant's export of `from..=to`, as the server writes it.
+    fn tenants(&self, from: u64, to: u64) -> crate::Export {
+        let header =
+            crate::ExportHeader::new_in(&self.chain, from, to, "2026-12-01T00:00:00Z".into());
+        let entries = self.log.chain_range(&self.a, from, 100).unwrap();
+        let entries: Vec<_> = entries.into_iter().filter(|e| e.seq <= to).collect();
+        let checkpoints = self
+            .log
+            .chain_checkpoints_between(&self.a, from, to)
+            .unwrap();
+        export_text(&header, &entries, &checkpoints)
+    }
+
+    /// The source's export of seq 1 to 10 under a header relabelled as the tenant's chain in
+    /// the imported form whose `v2_from_seq` is `v2_from`.
+    fn relabelled(&self, v2_from: u64) -> crate::Export {
+        let mut header = crate::ExportHeader::new(1, 10, "2026-12-01T00:00:00Z".into());
+        header.format = crate::EXPORT_FORMAT_V3.into();
+        header.chain = Some(crate::ExportChain {
+            tenant: self.a.as_str().into(),
+            genesis_version: 1,
+            base_seq: 0,
+            v2_from_seq: v2_from,
+        });
+        let entries = self.source_log.range(1, 100).unwrap();
+        let checkpoints = self.source_log.checkpoints_between(0, u64::MAX).unwrap();
+        export_text(&header, &entries, &checkpoints)
+    }
+}
+
+fn verifies(
+    chain: &crate::chain::ChainRef,
+    e: &crate::Export,
+    keys: &crate::CheckpointKeys,
+) -> bool {
+    crate::verify_export_in(chain, e, keys, crate::VerifyOptions::default())
+        .is_ok_and(|r| r.report.ok)
+}
+
+/// Review 13b-4 finding 1: a source store's export whose header is relabelled as a tenant's
+/// chain, with `v2_from_seq` moved past the rows the source went on to write, does not pass
+/// as the tenant's chain under the source's keys: the operator states where the import ended
+/// and the header's form must agree. Moved so that the file holds the boundary, the entry
+/// there is not the tenant's `tenant.import` record and the file is refused.
+#[test]
+fn a_relabelled_source_export_does_not_pass_as_the_tenants_chain() {
+    let m = moved();
+    let export = m.relabelled(11);
+    let read = crate::chain_of_export(&export, Some(&m.a)).unwrap();
+    assert_eq!(read.meta().v2_from_seq(), 11);
+    // Without the operator's statement, and with the true one: not ok.
+    assert!(!verifies(&read, &export, &m.keys));
+    assert!(!verifies(
+        &read,
+        &export,
+        &m.keys.clone().with_imported_through(6)
+    ));
+    // The source's own rows do pass under the statement the header needs, which is why it
+    // must come from the operator and never from the header.
+    assert!(verifies(
+        &read,
+        &export,
+        &m.keys.clone().with_imported_through(10)
+    ));
+    // The boundary in the file: the entry at seq 8 is the source's, not the import record.
+    let export = m.relabelled(8);
+    let read = crate::chain_of_export(&export, Some(&m.a)).unwrap();
+    let err = crate::verify_export_in(
+        &read,
+        &export,
+        &m.keys.clone().with_imported_through(7),
+        crate::VerifyOptions::default(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("tenant.import"), "{err}");
+}
+
+/// A holder of the source's key who writes the tenant's own rows: a `tenant.import`-shaped
+/// record at the boundary signed by the source's key, as a version 2 or a version 1
+/// checkpoint, fails, since only a checkpoint of the tenant's own keys covers its own rows.
+#[test]
+fn a_file_forged_with_the_source_key_fails_at_the_boundary() {
+    let m = moved();
+    let honest = m.tenants(1, 7);
+    let keys = m.keys.clone().with_imported_through(6);
+    assert!(verifies(&m.chain, &honest, &keys));
+    let mut entries = honest.entries.clone();
+    let prev = entries[5].clone();
+    let mut forged = the_import_record(&m.a, &prev);
+    forged.tenant = Some(m.a.as_str().into());
+    let row = crate::AuditEntry::next_in(&m.chain, Some(&prev), forged);
+    entries[6] = row.clone();
+    let signer = m.source.detached_signer();
+    let at = time::OffsetDateTime::now_utc();
+    let imported: Vec<crate::Checkpoint> = honest
+        .checkpoints
+        .iter()
+        .filter(|c| c.seq < 7)
+        .cloned()
+        .collect();
+    let header = honest.header.clone().unwrap();
+    for cp in [
+        crate::Checkpoint::sign_in(&signer, &m.chain, 7, &row.entry_hash, at).unwrap(),
+        crate::Checkpoint::sign(&signer, 7, &row.entry_hash, at).unwrap(),
+    ] {
+        let mut checkpoints = imported.clone();
+        checkpoints.push(cp);
+        let export = export_text(&header, &entries, &checkpoints);
+        let report =
+            crate::verify_export_in(&m.chain, &export, &keys, crate::VerifyOptions::default())
+                .unwrap();
+        assert!(!report.report.ok, "{report:?}");
+        assert!(
+            report
+                .report
+                .bad_checkpoints
+                .iter()
+                .any(|b| b.seq == 7 && b.reason.contains("tenant's own")),
+            "{report:?}"
+        );
+    }
+    // Even with the tail let through: the boundary needs the tenant's own key.
+    let export = export_text(&header, &entries, &imported);
+    let lenient = crate::VerifyOptions {
+        allow_unsigned_tail: true,
+    };
+    let report = crate::verify_export_in(&m.chain, &export, &keys, lenient).unwrap();
+    assert!(!report.report.ok, "{report:?}");
+}
+
+/// An honest export of the imported rows alone passes only with the import's end stated as
+/// it is; an honest export of the whole chain passes with it too, and the source's keys count
+/// in no chain that is not imported.
+#[test]
+fn an_honest_imported_export_passes_only_with_the_true_end() {
+    let m = moved();
+    let only = m.tenants(1, 6);
+    assert!(!verifies(&m.chain, &only, &m.keys));
+    for wrong in [5, 7, 10] {
+        assert!(
+            !verifies(
+                &m.chain,
+                &only,
+                &m.keys.clone().with_imported_through(wrong)
+            ),
+            "{wrong}"
+        );
+    }
+    assert!(verifies(
+        &m.chain,
+        &only,
+        &m.keys.clone().with_imported_through(6)
+    ));
+    let whole = m.tenants(1, 8);
+    assert!(verifies(
+        &m.chain,
+        &whole,
+        &m.keys.clone().with_imported_through(6)
+    ));
+    // The source's export as the default chain's, with its keys given as a source's: they
+    // vouch for nothing there.
+    let header = crate::ExportHeader::new(1, 10, "2026-12-01T00:00:00Z".into());
+    let source = export_text(
+        &header,
+        &m.source_log.range(1, 100).unwrap(),
+        &m.source_log.checkpoints_between(0, u64::MAX).unwrap(),
+    );
+    let as_source = checkpoint_keys(&[&m.source])
+        .as_source()
+        .with_imported_through(10);
+    assert!(!verifies(
+        &crate::chain::ChainRef::default_chain(),
+        &source,
+        &as_source
+    ));
+    assert!(verifies(
+        &crate::chain::ChainRef::default_chain(),
+        &source,
+        &checkpoint_keys(&[&m.source])
+    ));
+}
+
+/// Files given in a row must name one chain in one form.
+#[test]
+fn linked_exports_must_name_one_chain_in_one_form() {
+    let m = moved();
+    let first = m.tenants(1, 6);
+    let second = m.tenants(7, 8);
+    assert!(crate::link_exports(&[&first, &second]).is_empty());
+    let mut other = second.clone();
+    if let Some(c) = other.header.as_mut().and_then(|h| h.chain.as_mut()) {
+        c.v2_from_seq = 8;
+    }
+    let problems = crate::link_exports(&[&first, &other]);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].reason.contains("different chains or forms"),
+        "{problems:?}"
+    );
+}
+
+/// The file check holds the header to the chain it is verified as: a tenant's export file read
+/// as another tenant's chain is refused before any entry is read.
+#[test]
+fn an_export_file_read_as_another_chain_is_refused() {
+    let m = moved();
+    let export = m.tenants(1, 8);
+    let mut text = crate::header_line(export.header.as_ref().unwrap());
+    for e in &export.entries {
+        text.push_str(&crate::entry_line(e));
+    }
+    for c in &export.checkpoints {
+        text.push_str(&crate::checkpoint_line(c));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chain-a.jsonl");
+    std::fs::write(&path, text).unwrap();
+    let keys = m.keys.clone().with_imported_through(6);
+    let options = crate::VerifyOptions::default();
+    let ok = crate::verify_export_file_in(&m.chain, &path, &keys, options).unwrap();
+    assert!(ok.report.report.ok, "{ok:?}");
+    let other = crate::chain::ChainRef::of(&t("chain-b"));
+    let err = crate::verify_export_file_in(&other, &path, &keys, options).unwrap_err();
+    assert!(err.to_string().contains("chain-a"), "{err}");
+}
+
+/// The header's anchor of an imported chain's export, in its imported section, counts only
+/// when a source store's key signed it: the source's key given as an ordinary key fails it.
+#[test]
+fn an_imported_anchor_signed_by_an_ordinary_key_fails() {
+    let (source_issuer, import) = source(true);
+    let target = issuer();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(target.detached_signer(), 100);
+    let a = t("chain-a");
+    let source_keys = checkpoint_keys(&[&source_issuer]);
+    log.chain_import(&a, &import, &source_keys).unwrap();
+    let trust = crate::CheckpointTrust::of_keys(&checkpoint_keys(&[&target]))
+        .with_source_keys(&source_keys);
+    log.chain_apply_trust(&a, trust.clone()).unwrap();
+    log.chain_append(
+        &a,
+        the_import_record(&a, import.entries.last().unwrap()),
+        PLAIN,
+    )
+    .unwrap();
+    log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
+        .unwrap();
+    let chain =
+        crate::chain::ChainRef::with_meta(&a, log.chain_meta(&a).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        (chain.meta().base_seq(), chain.meta().v2_from_seq()),
+        (4, 8)
+    );
+    let anchor = import.anchors.last().unwrap().anchor.clone();
+    assert_eq!(anchor.through_seq, 4);
+    let header = crate::ExportHeader::new_in(&chain, 5, 8, "2026-12-01T00:00:00Z".into())
+        .with_anchor(Some(anchor));
+    let entries = log.chain_range(&a, 5, 100).unwrap();
+    let checkpoints = log.chain_checkpoints_between(&a, 5, 8).unwrap();
+    let export = export_text(&header, &entries, &checkpoints);
+    let options = crate::VerifyOptions::default();
+    let honest = trust.uncapped_keys().with_imported_through(7);
+    let report = crate::verify_export_in(&chain, &export, &honest, options).unwrap();
+    assert!(report.report.ok && report.from_anchor, "{report:?}");
+    let flat = checkpoint_keys(&[&source_issuer, &target]).with_imported_through(7);
+    let report = crate::verify_export_in(&chain, &export, &flat, options).unwrap();
+    assert!(!report.report.ok, "{report:?}");
+    assert!(
+        report
+            .report
+            .bad_anchors
+            .iter()
+            .any(|b| b.through_seq == 4 && b.reason.contains("imported section")),
+        "{report:?}"
+    );
 }

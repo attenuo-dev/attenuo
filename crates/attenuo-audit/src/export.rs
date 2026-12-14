@@ -545,12 +545,18 @@ pub fn verify_export_with(
 /// counts only when a key `keys` holds as a source store's key signed it
 /// ([`CheckpointKeys::as_source`]): the tenant's own keys never vouch for what the source
 /// held, so a keys file that lists a source's key as an ordinary key does not make the
-/// section pass.
+/// section pass. The form a header names is not signed by anything, so a source's key counts
+/// only when `keys` also carries the operator's statement of where the import ended
+/// ([`CheckpointKeys::with_imported_through`]) and the form agrees with it, and never in a
+/// chain that is not imported. When the export holds the first of the tenant's own rows
+/// (`v2_from_seq`), that entry must be the tenant's `tenant.import` record, and a checkpoint
+/// of the tenant's own keys must cover it.
 ///
 /// # Errors
 ///
 /// As [`verify_export_with`], and [`AuditError::Export`] when the header names another chain
-/// or another form than `chain`.
+/// or another form than `chain`, or the entry at an imported chain's `v2_from_seq` is not its
+/// `tenant.import` record.
 pub fn verify_export_in(
     chain: &crate::chain::ChainRef,
     export: &Export,
@@ -560,10 +566,11 @@ pub fn verify_export_in(
     let header = export.header.as_ref().ok_or_else(missing_header)?;
     refuse_filtered(header)?;
     header_names(header, chain)?;
-    let mut facts = EntryFacts::default();
+    let mut facts = EntryFacts::of(chain);
     for e in &export.entries {
         facts.observe(header, e);
     }
+    check_boundary(chain, &facts)?;
     verify_parts(
         chain,
         header,
@@ -600,10 +607,25 @@ struct EntryFacts {
     prune_entry: Option<AuditEntry>,
     /// Entries seen.
     count: u64,
+    /// The seq of the first of the tenant's own rows, for an imported chain.
+    boundary: Option<u64>,
+    /// The first entry at `boundary`, if any.
+    boundary_entry: Option<AuditEntry>,
 }
 
 impl EntryFacts {
+    fn of(chain: &ChainRef) -> Self {
+        let meta = chain.meta();
+        Self {
+            boundary: meta.is_imported().then(|| meta.v2_from_seq()),
+            ..Self::default()
+        }
+    }
+
     fn observe(&mut self, header: &ExportHeader, e: &AuditEntry) {
+        if self.boundary_entry.is_none() && self.boundary == Some(e.seq) {
+            self.boundary_entry = Some(e.clone());
+        }
         if self.first.is_none() {
             self.first = Some((e.seq, e.prev_hash.clone()));
         }
@@ -650,7 +672,7 @@ where
         };
         if let Err(reason) = keys.verify_anchor_in(chain, a) {
             bad_anchors.push(fail(reason));
-        } else if let Some(reason) = imported_by_own_key(chain, keys, a.through_seq, &a.kid) {
+        } else if let Some(reason) = imported_trust(chain, keys, a.through_seq, &a.kid) {
             bad_anchors.push(fail(reason));
         } else if a.through_seq.checked_add(1) != Some(header.from) {
             bad_anchors.push(fail(format!(
@@ -697,15 +719,36 @@ where
             report.ok = false;
         }
     }
-    // The imported section of an imported chain: only a source store's key vouches for it.
+    // The imported section of an imported chain: only a source store's key vouches for it,
+    // and only where the operator says the import ended.
     for cp in checkpoints {
-        if let Some(reason) = imported_by_own_key(chain, keys, cp.seq, &cp.kid) {
+        if let Some(reason) = imported_trust(chain, keys, cp.seq, &cp.kid) {
             report.bad_checkpoints.retain(|b| b.seq != cp.seq);
             report
                 .bad_checkpoints
                 .push(crate::checkpoint::BadCheckpoint {
                     seq: cp.seq,
                     reason,
+                });
+            report.ok = false;
+        }
+    }
+    // The first of the tenant's own rows (the `tenant.import` record) must be countersigned
+    // by one of the tenant's own keys: a source's key never signs past the imported section,
+    // so any valid checkpoint at or above it is one of the tenant's.
+    if let Some(v2_from) = boundary_in(chain, first_seq, last_seq) {
+        if report.last_signed_seq.is_none_or(|s| s < v2_from) {
+            report
+                .bad_checkpoints
+                .push(crate::checkpoint::BadCheckpoint {
+                    seq: v2_from,
+                    reason: format!(
+                        "no checkpoint signed by a key of the tenant's own covers seq \
+                         {v2_from}, the first of {}'s own rows (its `tenant.import` record): \
+                         where the imported section ends must be vouched for by the tenant's \
+                         own key, not by the export's header",
+                        chain.describe()
+                    ),
                 });
             report.ok = false;
         }
@@ -737,6 +780,76 @@ where
         outside_range,
         unsigned_tail_rejected,
     })
+}
+
+/// Why a checkpoint or anchor at `seq` signed by `kid` does not count in `chain`, by who
+/// signed it: [`imported_by_own_key`] or [`source_unpinned`].
+fn imported_trust(chain: &ChainRef, keys: &CheckpointKeys, seq: u64, kid: &str) -> Option<String> {
+    imported_by_own_key(chain, keys, seq, kid).or_else(|| source_unpinned(chain, keys, kid))
+}
+
+/// Why a checkpoint or anchor signed by `kid`, a source store's key in `keys`, does not count
+/// in `chain`: the chain is not imported, so no source held any of it; or the operator did
+/// not state where the import ended ([`CheckpointKeys::with_imported_through`]), or stated
+/// another seq than the chain's form gives. The form comes from the export's header, which
+/// nothing signs: were it taken alone, a header that moved `v2_from_seq` up would let the
+/// source's keys vouch for rows the tenant's chain never held. `None` for a `kid` that is
+/// not a source's key.
+fn source_unpinned(chain: &ChainRef, keys: &CheckpointKeys, kid: &str) -> Option<String> {
+    if !keys.is_source(kid) {
+        return None;
+    }
+    let meta = chain.meta();
+    if !meta.is_imported() {
+        return Some(format!(
+            "the key `{kid}` is given as a key of a source store, but {} is not an imported \
+             chain: a source's key vouches for nothing in it",
+            chain.describe()
+        ));
+    }
+    let ends = meta.v2_from_seq() - 1;
+    match keys.imported_through() {
+        Some(t) if t == ends => None,
+        Some(t) => Some(format!(
+            "the export's header says the imported section of {} ends at seq {ends}, but the \
+             import is stated to end at seq {t}: the source's keys vouch only for the section \
+             as stated, so the key `{kid}` does not count",
+            chain.describe()
+        )),
+        None => Some(format!(
+            "the key `{kid}` is a source store's key, and where the imported section of {} \
+             ends is not stated (`--imported-through`): the export's header alone does not \
+             say which rows the source held, so the source's keys vouch for none",
+            chain.describe()
+        )),
+    }
+}
+
+/// The first of the tenant's own rows of an imported `chain` (its `v2_from_seq`) when the
+/// entries `first..=last` hold it; `None` for every other chain or range.
+fn boundary_in(chain: &ChainRef, first: Option<u64>, last: Option<u64>) -> Option<u64> {
+    let meta = chain.meta();
+    let v2_from = meta.v2_from_seq();
+    (meta.is_imported() && first? <= v2_from && v2_from <= last?).then_some(v2_from)
+}
+
+/// `Ok` unless `chain` is imported and the entry at its `v2_from_seq` (in `facts`) is not the
+/// tenant's `tenant.import` record: the store writes that record as the first of the
+/// tenant's own rows, so another record there means the header gives a form that is not the
+/// chain's.
+fn check_boundary(chain: &ChainRef, facts: &EntryFacts) -> Result<(), AuditError> {
+    let (Some(e), Some(tenant)) = (&facts.boundary_entry, chain.tenant()) else {
+        return Ok(());
+    };
+    if crate::tenant_import::is_an_import_record(&e.record, tenant) {
+        return Ok(());
+    }
+    Err(bad(format!(
+        "the entry at seq {}, where the export's header says {}'s own rows start, is not the \
+         tenant's `tenant.import` record: the header gives a form that is not the chain's",
+        e.seq,
+        chain.describe()
+    )))
 }
 
 /// Why a checkpoint or anchor at `seq` signed by `kid` does not count: it is in the imported
@@ -824,7 +937,7 @@ pub fn verify_export_file_in(
     let mut n = 0usize;
     let mut header: Option<ExportHeader> = None;
     let mut checkpoints = Vec::new();
-    let mut facts = EntryFacts::default();
+    let mut facts = EntryFacts::of(chain);
     loop {
         line.clear();
         if reader.read_line(&mut line).map_err(io)? == 0 {
@@ -864,6 +977,7 @@ pub fn verify_export_file_in(
     let header = export.header.ok_or_else(missing_header)?;
     refuse_filtered(&header)?;
     header_names(&header, chain)?;
+    check_boundary(chain, &facts)?;
     let sha256 = hex::encode(hasher.finalize());
     let last_entry_hash = facts.last.as_ref().map(|(_, h)| h.clone());
     let entries = facts.count;
@@ -935,7 +1049,8 @@ pub struct LinkProblem {
 /// - the earlier file has a checkpoint at its last seq that names that hash (an archive ends
 ///   at the checkpoint its prune was made at);
 /// - an anchor in the later file's header names the earlier file's end (`through_seq` and
-///   `through_hash`).
+///   `through_hash`);
+/// - both headers name the same chain in the same form (or neither names one).
 ///
 /// It checks only how the files join. Verify each one with [`verify_export_with`] as well: a
 /// file whose own chain or checkpoints fail is reported there, at its seq.
@@ -950,6 +1065,19 @@ pub fn link_exports(exports: &[&Export]) -> Vec<LinkProblem> {
                 reason,
             });
         };
+        let chain_of = |e: &Export| e.header.as_ref().and_then(|h| h.chain.clone());
+        if chain_of(a) != chain_of(b) {
+            let name = |c: Option<ExportChain>| {
+                c.map_or("the default chain".to_owned(), |c| {
+                    format!("the chain `{}` in the form {}", c.tenant, form_text(&c))
+                })
+            };
+            fail(format!(
+                "the files are of different chains or forms: the earlier names {}, the later {}",
+                name(chain_of(a)),
+                name(chain_of(b))
+            ));
+        }
         let (Some(last), Some(first)) = (a.entries.last(), b.entries.first()) else {
             fail(if a.entries.is_empty() {
                 "the earlier file holds no entries".to_string()
