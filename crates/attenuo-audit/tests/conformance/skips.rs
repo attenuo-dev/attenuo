@@ -45,6 +45,10 @@ const NO_NODE_MARKER: &str = "MemoryLeaseStore implements no NodeMarker (the DPo
 const NO_TENANCY_MARKER: &str = "MemoryAudit keeps no tenancy marker and signs no checkpoints: \
                                  it is never enabled for tenancy, and its enable_mark is \
                                  refused (differences.rs)";
+const NO_RAW_KEY_ROWS: &str = "MemoryLeaseStore keeps its key rows in the process, with no \
+                               surface to change them behind its back";
+const NO_RAW_KEY_ROWS_IN_MEMORY: &str = "an in-memory SQLite lease store is its own database, \
+                                         which no other connection reaches to change its rows";
 const NO_SECOND_HANDLE_IN_MEMORY: &str = "an in-memory SQLite database belongs to its one \
                                           connection: no second handle reaches it";
 
@@ -377,6 +381,11 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
+        case: "key_rows_a_row_not_of_the_stored_form_is_a_store_error",
+        reason: NO_RAW_KEY_ROWS,
+    },
+    Skip {
+        backend: "memory",
         case: "pending_records_drained_and_refused_at_the_bound",
         reason: NO_PENDING_RECORDS,
     },
@@ -389,6 +398,11 @@ pub const SKIPS: &[Skip] = &[
         backend: "sqlite-memory",
         case: "key_rows_a_second_handle_sees_them",
         reason: NO_SECOND_HANDLE_IN_MEMORY,
+    },
+    Skip {
+        backend: "sqlite-memory",
+        case: "key_rows_a_row_not_of_the_stored_form_is_a_store_error",
+        reason: NO_RAW_KEY_ROWS_IN_MEMORY,
     },
     Skip {
         backend: "sqlite-memory",
@@ -540,15 +554,15 @@ fn skip_counts_per_backend() {
     assert_eq!(
         counts,
         [
-            ("memory", 68),
+            ("memory", 69),
             ("sqlite", 3),
-            ("sqlite-memory", 13),
+            ("sqlite-memory", 14),
             ("postgres", 0)
         ],
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 84);
+    assert_eq!(SKIPS.len(), 86);
 }
 
 /// How many second-tenant runs each backend refuses; every entry names a case, on backends

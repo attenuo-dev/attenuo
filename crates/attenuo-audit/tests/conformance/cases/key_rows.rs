@@ -324,3 +324,20 @@ pub fn a_second_handle_sees_them(f: &dyn Factory) {
         "{name}"
     );
 }
+
+/// A row changed behind the store into a form its own checks refuse (on SQLite a commitment
+/// in capitals, past the table's checks; on Postgres a creation time that is no time, past
+/// the trigger) is a store error when read, one row or all of them: never a row handed on.
+pub fn a_row_not_of_the_stored_form_is_a_store_error(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let t = db.tenant.clone();
+    let good = row("dek-g", 30, KeyRowState::Active);
+    let bad = row("dek-b", 31, KeyRowState::Active);
+    assert!(db.raw.insert_key_row(&t, &good).unwrap(), "{name}");
+    assert!(db.raw.insert_key_row(&t, &bad).unwrap(), "{name}");
+    f.plant_bad_key_row(&db, "dek-b");
+    assert!(db.raw.key_row(&t, "dek-b").is_err(), "{name}");
+    assert!(db.raw.key_rows(&t).is_err(), "{name}");
+    assert_eq!(db.raw.key_row(&t, "dek-g").unwrap(), Some(good), "{name}");
+}
