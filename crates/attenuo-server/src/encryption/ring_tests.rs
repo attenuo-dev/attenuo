@@ -2606,3 +2606,61 @@ fn a_forget_during_the_index_keys_refresh_in_an_open_reads_no_row() {
     assert_eq!(fx.chain.lookups.load(Ordering::SeqCst), lookups);
     assert_eq!(ring.held_for_tests(), HeldView::default());
 }
+
+#[test]
+fn one_failed_call_within_the_bound_keeps_the_index_key_and_the_spare_for_every_use() {
+    let mut fx = Fx::new();
+    let (ring, ours, _) = full_ring(&mut fx);
+    // The cache lets go of every key; a good call has the active DEK back alone.
+    fx.cache.forget_tenant(ACME);
+    ring.seal_value(&cell(ACME), b"value").unwrap();
+    let held = ring.held_for_tests();
+    fx.wrapper.fail_all(Some(WrapErrorKind::Unavailable));
+    assert!(matches!(
+        ring.open_record(ours.envelope()),
+        Err(RingError::Unavailable(_))
+    ));
+    assert!(matches!(
+        ring.seal_record(&record(ACME)),
+        Err(RingError::Unavailable(_))
+    ));
+    assert!(matches!(ring.maintain(), Err(RingError::Unavailable(_))));
+    let now = ring.held_for_tests();
+    assert_eq!(
+        (&now.active, &now.spare, &now.index),
+        (&held.active, &held.spare, &held.index)
+    );
+    // The active DEK is at its limit: the spare cannot be asked for, and is kept.
+    ring.set_active_seals_used_for_tests(RingConfig::default().max_seals_per_dek);
+    assert!(matches!(
+        ring.seal_value(&cell(ACME), b"value"),
+        Err(RingError::Unavailable(_))
+    ));
+    let spare = held.spare.unwrap();
+    assert_eq!(ring.spare_dek().as_deref(), Some(spare.as_str()));
+    assert_eq!(fx.rows.row(ACME, &spare).state, KeyRowState::Spare);
+    let index = fx.rows.row(ACME, held.index.as_deref().unwrap());
+    assert_eq!(index.state, KeyRowState::Active);
+    // The KEK answers: the spare and the same index key seal.
+    fx.wrapper.fail_all(None);
+    let sealed = fx.seal_and_write(&ring, ACME);
+    assert_eq!(dek_of(&sealed), spare);
+    assert_eq!(index_of(&sealed), index_of(&ours));
+}
+
+#[test]
+fn a_forget_while_the_kek_cannot_give_the_spare_back_lets_the_spare_go() {
+    let fx = Fx::new();
+    let ring = Arc::new(fx.ring(ACME));
+    let spare = spare_due_at_next_seal(&fx, &ring);
+    past_cache(&fx);
+    fx.wrapper.fail_all(Some(WrapErrorKind::Unavailable));
+    forget_on_call(&fx, &ring, 1);
+    assert!(matches!(
+        ring.seal_value(&cell(ACME), b"value"),
+        Err(RingError::Unavailable(_))
+    ));
+    fx.wrapper.on_unwrap(None);
+    assert_eq!(ring.held_for_tests(), HeldView::default());
+    assert_eq!(fx.rows.row(ACME, &spare).state, KeyRowState::Retired);
+}
