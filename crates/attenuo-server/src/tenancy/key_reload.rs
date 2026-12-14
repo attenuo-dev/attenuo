@@ -132,6 +132,25 @@ pub(crate) fn platform_chain_kids(state: &AppState) -> BTreeSet<String> {
     kids
 }
 
+/// The `kid`s a platform keys reload must keep: those the platform chain signs with or trusts
+/// on the store ([`platform_chain_kids`]), and those of the platform key this node installed
+/// (`PlatformChain::checkpoint_keys_now`). The two differ after a swap the store failed whose
+/// trust could not be put back: the store may then trust the signing key alone while the
+/// retired keys are still the platform key's, and a reload judged on the store alone would
+/// let them go unseen.
+pub(crate) fn platform_kids_held(state: &AppState) -> BTreeSet<String> {
+    let mut kids = platform_chain_kids(state);
+    kids.extend(
+        state
+            .platform_chain()
+            .checkpoint_keys_now()
+            .0
+            .kids()
+            .map(str::to_owned),
+    );
+    kids
+}
+
 /// Take the keyring lock for the default tenant's keys reload, and say which tenant, if any,
 /// holds one of `kids` (the keys about to be the platform's): a tenant's verifying keys, or a
 /// key its chain signs with or trusts, as `(tenant, kid)`. The platform signs and verifies with

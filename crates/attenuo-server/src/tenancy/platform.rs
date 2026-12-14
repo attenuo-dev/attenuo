@@ -433,6 +433,12 @@ impl std::fmt::Display for KeyShared {
 
 impl std::error::Error for KeyShared {}
 
+/// Tests: the error [`install`] gives for a key another chain holds.
+#[cfg(test)]
+pub(crate) fn key_shared_for_tests(why: &str) -> anyhow::Error {
+    anyhow::Error::new(KeyShared(why.to_owned()))
+}
+
 /// Whether [`install`] failed because another chain holds one of the keys ([`KeyShared`]),
 /// not for a store fault.
 pub(crate) fn is_key_shared(e: &anyhow::Error) -> bool {

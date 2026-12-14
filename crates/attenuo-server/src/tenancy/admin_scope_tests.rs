@@ -3381,6 +3381,159 @@ async fn a_failed_platform_key_swap_is_audited_as_a_deny() {
     assert_eq!(deny.arguments_digest, allow.arguments_digest);
 }
 
+/// After a swap whose trust could not be put back, the store trusts the platform chain's
+/// signing key alone, while the platform key this node installed still holds the retired one.
+/// A reload that leaves the retired key out is refused all the same (judged against the
+/// store's keys and the installed ones together), and a reload of the same keys is not taken
+/// as "nothing changed": it puts the trust back.
+#[tokio::test]
+async fn a_reload_after_a_trust_left_with_the_signer_alone_still_keeps_every_key() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let platform = attenuo_core::TenantId::platform();
+    let first = state.unscoped_audit().chain_signer_kid(&platform).unwrap();
+    let second = rotate_platform_key_files(&f);
+    let token = platform_op("admin");
+    let (status, body) = post(&app, "/admin/platform/keys/reload", &token, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // As a failed swap whose trust step could not be put back leaves the store.
+    attenuo_audit::AuditChainsIn::chain_apply_trust(
+        &**state.unscoped_audit(),
+        &platform,
+        attenuo_audit::CheckpointTrust::default(),
+    )
+    .unwrap();
+    let on_store = crate::tenancy::key_reload::platform_chain_kids(&state);
+    assert_eq!(
+        on_store,
+        std::collections::BTreeSet::from([second.clone()]),
+        "the store still trusts the retired key"
+    );
+    let previous = f
+        .config
+        .tenancy
+        .as_ref()
+        .unwrap()
+        .keys_directory
+        .clone()
+        .unwrap()
+        .join("platform/previous/1.pem");
+    let retired = std::fs::read(&previous).unwrap();
+    std::fs::remove_file(&previous).unwrap();
+    let (status, body) = post(&app, "/admin/platform/keys/reload", &token, json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "keys_reload_drops_audit_key", "{body}");
+    assert!(
+        body["detail"].as_str().unwrap_or_default().contains(&first),
+        "{body}"
+    );
+    // The same keys again: the trust is put back.
+    std::fs::write(&previous, retired).unwrap();
+    let (status, body) = post(&app, "/admin/platform/keys/reload", &token, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changed"], true, "{body}");
+    assert_eq!(
+        crate::tenancy::key_reload::platform_chain_kids(&state),
+        std::collections::BTreeSet::from([first, second])
+    );
+}
+
+/// A checkpoint the new key signed between the swap's steps stays in the platform chain after
+/// a failed swap, and only the new key verifies it: the platform chain does not verify until
+/// a reload with the new key kept succeeds. The `500` says to keep the new key.
+#[tokio::test]
+async fn a_checkpoint_signed_during_a_failed_swap_verifies_once_a_reload_keeps_the_new_key() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let platform = attenuo_core::TenantId::platform();
+    let first = state.unscoped_audit().chain_signer_kid(&platform).unwrap();
+    let second = rotate_platform_key_files(&f);
+    let token = platform_op("admin");
+    let tenancy = Arc::clone(state.tenancy().unwrap());
+    let meanwhile = Arc::clone(&state);
+    let signed: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let seen = Arc::clone(&signed);
+    *tenancy.during_platform_keys_swap.lock().unwrap() = Some(Arc::new(move |_: &str| {
+        let cp = attenuo_audit::AuditChainsIn::chain_checkpoint_signed(
+            &**meanwhile.unscoped_audit(),
+            &attenuo_core::TenantId::platform(),
+            meanwhile.now(),
+        )
+        .unwrap();
+        *seen.lock().unwrap() = Some(cp.kid);
+    }));
+    tenancy
+        .fail_platform_keys_trust
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, body) = post(&app, "/admin/platform/keys/reload", &token, json!({})).await;
+    *tenancy.during_platform_keys_swap.lock().unwrap() = None;
+    tenancy
+        .fail_platform_keys_trust
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["code"], "platform_keys_swap_failed", "{body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("keep the new key in the platform key's files"),
+        "{body}"
+    );
+    assert_eq!(signed.lock().unwrap().as_deref(), Some(second.as_str()));
+    assert_eq!(
+        state.unscoped_audit().chain_signer_kid(&platform),
+        Some(first)
+    );
+    let (status, body) = get(&app, "/admin/platform/audit/verify", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+    // As the answer says: the new key kept, the reload again.
+    let (status, body) = post(&app, "/admin/platform/keys/reload", &token, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get(&app, "/admin/platform/audit/verify", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+}
+
+/// A failed swap puts the signer and the trust back under the lock every change of what the
+/// node enforces holds, the one a takeover's own changes take before it installs the platform
+/// key: so no takeover's install can land between the failure and the put back.
+#[tokio::test]
+async fn a_failed_swap_puts_the_keys_back_under_the_lock_a_takeovers_changes_take() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    rotate_platform_key_files(&f);
+    let tenancy = Arc::clone(state.tenancy().unwrap());
+    let meanwhile = Arc::clone(&state);
+    let held: Arc<std::sync::Mutex<Option<bool>>> = Arc::default();
+    let seen = Arc::clone(&held);
+    *tenancy.before_platform_keys_put_back.lock().unwrap() = Some(Arc::new(move |_: &str| {
+        *seen.lock().unwrap() = Some(meanwhile.leadership.changing_is_held_for_tests());
+    }));
+    tenancy
+        .fail_platform_keys_trust
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, body) = post(
+        &app,
+        "/admin/platform/keys/reload",
+        &platform_op("admin"),
+        json!({}),
+    )
+    .await;
+    *tenancy.before_platform_keys_put_back.lock().unwrap() = None;
+    tenancy
+        .fail_platform_keys_trust
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(
+        *held.lock().unwrap(),
+        Some(true),
+        "the put back ran outside the lock"
+    );
+    // Outside a change, the lock is free.
+    assert!(!state.leadership.changing_is_held_for_tests());
+}
+
 /// A refusal decided under the keyring lock is audited with the
 /// arguments of the keys read there: its `deny` names the signing key in force then, which a
 /// takeover put on the platform chain after the handler's first read, not the first read's.
@@ -3500,6 +3653,65 @@ async fn the_platform_verify_waits_for_a_reload_that_swapped_the_store_first() {
         .lock()
         .unwrap()
         .is_none());
+}
+
+/// A tenant's verify that fails never waits for the platform keys reload nor takes the
+/// platform's keys: only the platform chain's verify does, when its store's signer is missing
+/// from the keys it holds. Here alpha's chain is signed by a key alpha does not list.
+#[tokio::test]
+async fn a_tenants_failed_verify_never_takes_the_platform_chains_keys() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let alpha = tenant(&state, "alpha").await;
+    let alpha_id = attenuo_core::TenantId::parse("alpha").unwrap();
+    let (pem, _) = new_key_pem(&f.config);
+    let stranger =
+        attenuo_token::Issuer::from_pem(crate::state::issuer_config(&f.config).unwrap(), &pem)
+            .unwrap();
+    attenuo_audit::AuditChainsIn::chain_set_signer(
+        &**state.unscoped_audit(),
+        &alpha_id,
+        Some(stranger.detached_signer()),
+    )
+    .unwrap();
+    attenuo_audit::AuditSink::append(
+        &*alpha.stores.audit,
+        crate::routes::admin_record(
+            &crate::operators::AdminIdentity::legacy(),
+            "admin.policies.reload",
+            attenuo_core::Decision::Allow,
+            crate::routes::REASON_ADMIN_ACTION,
+            Vec::new(),
+            json!({}),
+            state.now(),
+        ),
+    )
+    .unwrap();
+    attenuo_audit::AuditChainsIn::chain_checkpoint_signed(
+        &**state.unscoped_audit(),
+        &alpha_id,
+        state.now(),
+    )
+    .unwrap();
+    *state.platform_chain().before_settled_keys.lock().unwrap() = Some(Box::new(|| {}));
+    let (status, body) = get(
+        &app,
+        "/t/alpha/admin/audit/verify",
+        &tenant_op("alpha", "viewer"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+    assert!(
+        state
+            .platform_chain()
+            .before_settled_keys
+            .lock()
+            .unwrap()
+            .take()
+            .is_some(),
+        "a tenant's verify waited for the platform keys reload"
+    );
 }
 
 /// Whether the reload changes anything, and what it answers, come
