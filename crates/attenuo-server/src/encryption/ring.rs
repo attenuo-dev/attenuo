@@ -404,7 +404,8 @@ pub enum RingError {
     #[error("the tenant's key was withdrawn ({0})")]
     Withdrawn(WrapErrorKind),
     /// A kept key left the cache (pushed out or forgotten) and could not be replaced in the
-    /// attempts the ring makes.
+    /// attempts the ring makes, or the ring's keys were dropped ([`KeyRing::forget`], a
+    /// key-class refusal) while the operation ran.
     #[error("a key was dropped from the cache while it was in use")]
     Dropped,
     /// No key row of the tenant has this id.

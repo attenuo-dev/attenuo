@@ -2082,3 +2082,28 @@ fn a_spare_whose_row_cannot_be_retired_is_still_let_go() {
     let row = fx.rows.row(ACME, held.spare.as_deref().unwrap());
     assert_eq!(row.state, KeyRowState::Spare);
 }
+
+#[test]
+fn a_key_made_while_the_ring_is_forgotten_is_not_kept_and_its_row_is_retired() {
+    // The index key (the first call to the KEK, its unwrap back), then the DEK (the second),
+    // then a spare the timer makes.
+    for (call, purpose, maintain) in [
+        (1, KeyRowPurpose::Index, false),
+        (2, KeyRowPurpose::Dek, false),
+        (1, KeyRowPurpose::Dek, true),
+    ] {
+        let fx = Fx::new();
+        let ring = Arc::new(fx.ring(ACME));
+        forget_on_call(&fx, &ring, call);
+        let out = if maintain {
+            ring.maintain().map(|_| ())
+        } else {
+            ring.seal_record(&record(ACME)).map(|_| ())
+        };
+        fx.wrapper.on_unwrap(None);
+        assert!(matches!(out, Err(RingError::Dropped)), "{purpose:?}");
+        assert_eq!(ring.held_for_tests(), HeldView::default());
+        let made = fx.rows.of(ACME, purpose).pop().unwrap();
+        assert_eq!(made.state, KeyRowState::Retired, "{purpose:?}");
+    }
+}
