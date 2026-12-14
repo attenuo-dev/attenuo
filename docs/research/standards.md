@@ -3,7 +3,7 @@
 <!-- renamed-note -->
 > Note (2026-10-23): this project was renamed from `onbehalf` to `attenuo`. This historical document keeps the old name.
 
-- Date: 2026-10-22, updated 2026-11-12, 2026-11-13 and 2026-11-25 (sections marked "added 2026-11-12", "added 2026-11-13" or "added 2026-11-25" use the current name)
+- Date: 2026-10-22, updated 2026-11-12, 2026-11-13, 2026-11-25 and 2026-12-14 (sections marked "added" with one of those dates use the current name)
 - Related: [RFC-0001](../spec/rfc-0001-attenuo.md), [related work](related-work.md)
 
 > Update (2026-11-12): MCP's DPoP profile is now an experimental extension, Enterprise-Managed Authorization (ID-JAG) is marked stable on MCP's auth roadmap, ID-JAG is at -06, `draft-ietf-wimse-aims` at -01 has been read in part, and three IETF drafts were added: [attenuating agent tokens](#attenuating-authorization-tokens-for-agentic-delegation-chains), the [OAuth actor profile](#oauth-actor-profile-for-delegation) and the AuthZEN profiles. The closing section no longer says the composition is unowned.
@@ -182,6 +182,36 @@ RFC 8705 §2.2.2 lets a client register its self-signed certificate for `self_si
 
 - **Gives us:** a client that publishes its keys can rotate its certificate itself, with no reload.
 - **Gap:** no CRL or OCSP for these certificates; a certificate removed from a set works until the cached set expires.
+
+## Workload Authorization Grant, draft-carleton-workload-authz-grant-02 (added 2026-12-14)
+
+`draft-carleton-workload-authz-grant-02`, "Workload Authorization Grant", dated 2 November 2026, expires 6 May 2027: an individual Internet-Draft, not a working group document, intended status Informational ([datatracker](https://datatracker.ietf.org/doc/draft-carleton-workload-authz-grant/)). A Workload Identity Provider (WIP) signs a short-lived JWT (header `typ` `oauth-wag+jwt`) whose `sub` names an agent; the agent sends it to an authorization server as an RFC 7523 JWT bearer grant, with no client registration per agent. attenuo has experimental support for this revision only, at hop 0, from `[[wag_issuers]]` entries pinned with `profile = "draft-carleton-workload-authz-grant-02"` ([ADR-0042](../decisions/0042-workload-authorization-grant-intake.md), [design](../design/wag-intake.md), [config](../reference/config.md#wagissuers)).
+
+What was checked: the draft's full plain text (896 lines, from the IETF archive), read on 2026-12-14, against the design's section 1, rule by rule. The section numbers below are the draft's.
+
+| Draft | attenuo | Status |
+| --- | --- | --- |
+| §5: `grant_type=...:jwt-bearer`, the grant in `assertion`; `resource` RECOMMENDED; `invalid_target` MAY be answered without it | the grant type and `assertion`; `resource` is optional, and a request that names only `resource` asks for the entry's ceiling cut down to it | supported |
+| §5: the agent MAY send no client authentication; no client registration per agent (MUST NOT) | `client_auth = "none"` or `"platform"`, chosen per entry with no default; `"platform"` is one registration for the whole platform | supported |
+| §5: no refresh tokens (MUST NOT); access tokens SHOULD NOT outlive the assertion by much | no refresh token; the token never outlives the grant's `exp` | supported, stricter |
+| §5.1: `typ` MUST be `oauth-wag+jwt`; compared as RFC 7515 §4.1.9 (§6.1) | checked on the grant path; also refused as an ID token, an actor token and a client assertion | supported |
+| §5.1: no rule on `alg` | asymmetric algorithms only, per entry | stricter |
+| §5.1: `iss`, `sub`, `aud`, `exp`, `iat`, `jti` REQUIRED | all required; `sub` text rules of attenuo's own | supported, stricter |
+| §5.1: `aud` a single value; the issuer identifier MUST be accepted, the token endpoint URL MAY be | attenuo's issuer as one string only; the token endpoint URL is not accepted | supported, narrower |
+| §5.1: `scope` optional, a subset MAY be granted | refused without the entry's scope map; with it, every scope must be mapped and the grant is refused whole otherwise | supported, stricter |
+| §5.1, §10: `nickname` display only, MUST NOT be used in an authorization decision or as an identifier | never read, logged or recorded | supported |
+| §4: an agent's records keyed by provider and `sub`, never `sub` alone; `sub` case-sensitive | the agent id is the entry's `subject_prefix` followed by `sub`; replay keys are per entry and `jti` | supported |
+| §6.1: exact `iss`, plus the registered claim and value; at most one match (MUST); no match is rejected (MUST) | exact `iss`, `tenant_claim` and `tenant_value`; overlapping entries refuse to start | supported |
+| §6.1: keys from a JWK Set, a JWK Set URL, or issuer metadata; never from the assertion | inline `jwks` or `jwks_url` only; no metadata discovery; header key members never read | supported, narrower |
+| §6.2: local policy; a claim from another WIP need not mean the same (MUST NOT assume it does) | the entry's ceiling and Cedar; claims copied only by `attribute_claims`, with the WIP as `originating_user.issuer` | supported |
+| §6.3: a tenant claim for a shared issuer, its name not fixed | `tenant_claim` names it per entry | supported |
+| §7: `invalid_grant`, `invalid_scope`, `invalid_target`; `error_description` says who must act; `error_uri` SHOULD be sent | the OAuth `error` values as the draft says; `error_description` is attenuo's stable code and `detail` says who must act; no `error_uri` | partly supported |
+| §8: `urn:ietf:params:oauth:grant-profile:wag` in `authorization_grant_profiles_supported`, then the JWT bearer grant in `grant_types_supported` | both, with at least one entry | supported |
+| §9: proof of possession is an open issue; DPoP, mutual TLS and `cnf` do not appear | a grant with `cnf` is refused; `require_dpop` binds the token attenuo issues, never the grant | attenuo's choice |
+| §9: single use of `jti` not required | each grant used once | stricter |
+
+- **Gives us:** a hop 0 for agents that act for themselves, from a platform registered once, with every call still narrowed, leased, audited and decided by Cedar.
+- **Gap:** one revision only; no issuer metadata discovery, no token endpoint audience; not run against a real WIP, only against grants signed in tests and the mock of `examples/wag-demo`. Other implementations exist; they were not compared.
 
 ## SPIFFE / SPIRE
 

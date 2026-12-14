@@ -33,6 +33,19 @@ Before 1.0 these are the project's intentions, checked in review, not a promise 
 | Python and TypeScript SDK public API | `sdk/python`, `sdk/typescript` | Not stable. Versioned with the server (`scripts/release-check.sh` fails when the three versions differ). Their integration tests (opt-in, `ATTENUO_INTEGRATION=1`) build and run the server from the same checkout; no other pairing is tested. |
 | Rust crates | `attenuo-core`, `attenuo-token`, ... | Not stable and not yet published to crates.io. |
 
+## Experimental
+
+These parts follow an Internet-Draft that is still changing, and may change in any release. Every change is still announced in `CHANGELOG.md`, and one that breaks a config or a client gets a `BREAKING` entry and a line in the [upgrading guide](../guides/upgrading.md).
+
+| Part | What may change | Pinned to |
+| --- | --- | --- |
+| [`[[wag_issuers]]`](config.md#wagissuers) and `[wag_issuers.scopes]` | Keys, defaults and start-up checks. A new draft revision gets a new `profile` value; the old one stays, deprecated, for at least one minor release where both can work | `profile = "draft-carleton-workload-authz-grant-02"` |
+| The Workload Authorization Grant error codes: `wag_cnf_unsupported`, `wag_ceiling_empty`, `wag_dpop_required`, `wag_lifetime_invalid`, `wag_lifetime_too_long`, `wag_platform_mismatch`, `wag_rate_limited`, `wag_scope_invalid`, `wag_scope_unmapped`, `wag_scope_unsupported`, `wag_subject_invalid`, `scope_exceeds_wag_ceiling` ([Errors](http-api.md#errors)) | Names, the cases each covers, and their order | the same draft revision |
+| The `wag` member of a `token.root` audit record's arguments (`profile`, `sub`, `tenant`, `scopes`; stored only as part of the arguments digest) and `credential` = `wag` | Members | the same draft revision |
+| The metadata a server with an entry adds to its RFC 8414 document (`urn:ietf:params:oauth:grant-profile:wag`, the JWT bearer grant, `none`) | What is listed | the same draft revision |
+
+See the [identity providers guide](../guides/identity-providers.md#workload-authorization-grant-experimental) and [ADR-0042](../decisions/0042-workload-authorization-grant-intake.md).
+
 ## Versioned today
 
 These constructions carry a version, and a verifier refuses any other value:
