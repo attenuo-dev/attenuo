@@ -8,9 +8,12 @@
 //! The parts:
 //!
 //! - [`ring::KeyRing`]: one tenant's keys. It makes a data key (DEK) at the first seal of the
-//!   process, keeps one spare made ahead of need, makes an index key per epoch, retires keys
-//!   at their limits, and reads keys back from their rows to open what they sealed, each
-//!   checked against the commitment in the tenant's audit chain.
+//!   process, and its timer keeps one spare made ahead of need (so a process that runs the
+//!   timer makes a spare DEK even if it seals nothing, at most one per half
+//!   `dek_max_age_seconds` per node name). It makes an index key per epoch, retires keys at
+//!   their limits, drops every key the key service cannot give back past the cache's bound,
+//!   and reads keys back from their rows to open what they sealed, each checked against the
+//!   commitment in the tenant's audit chain.
 //! - [`ring::ChainCommitments`]: where the ring finds a key's commitment in the chain (the
 //!   audit log implements it in plan PR 5).
 //! - [`ring::KeyRecord`]: the clear key record (`encryption.dek_created`,
