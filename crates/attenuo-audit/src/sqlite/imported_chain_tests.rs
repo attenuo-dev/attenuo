@@ -1149,6 +1149,21 @@ fn an_export_file_read_as_another_chain_is_refused() {
     let other = crate::chain::ChainRef::of(&t("chain-b"));
     let err = crate::verify_export_file_in(&other, &path, &keys, options).unwrap_err();
     assert!(err.to_string().contains("chain-a"), "{err}");
+    // The source's export relabelled so that the boundary falls on one of its own rows: the
+    // file check refuses it as the in-memory one does.
+    let relabelled = m.relabelled(8);
+    let mut text = crate::header_line(relabelled.header.as_ref().unwrap());
+    for e in &relabelled.entries {
+        text.push_str(&crate::entry_line(e));
+    }
+    for c in &relabelled.checkpoints {
+        text.push_str(&crate::checkpoint_line(c));
+    }
+    std::fs::write(&path, text).unwrap();
+    let read = crate::chain_of_export(&relabelled, Some(&m.a)).unwrap();
+    let keys = m.keys.clone().with_imported_through(7);
+    let err = crate::verify_export_file_in(&read, &path, &keys, options).unwrap_err();
+    assert!(err.to_string().contains("tenant.import"), "{err}");
 }
 
 /// The header's anchor of an imported chain's export, in its imported section, counts only
