@@ -442,7 +442,8 @@ mod tests {
     #[test]
     fn a_row_of_the_stored_form_passes_and_each_column_is_checked() {
         row().check().unwrap();
-        let bad: Vec<(&str, Box<dyn Fn(&mut KeyRow)>)> = vec![
+        type Edit = Box<dyn Fn(&mut KeyRow)>;
+        let bad: Vec<(&str, Edit)> = vec![
             ("id", Box::new(|r| r.id = "a b".into())),
             ("id", Box::new(|r| r.id = "x".repeat(65))),
             ("KEK backend", Box::new(|r| r.kek_backend = "File".into())),
