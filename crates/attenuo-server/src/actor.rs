@@ -12,8 +12,9 @@
 //! # Verification ([`ActorTrustRegistry::verify`])
 //!
 //! 1. Header and payload decode. A header `typ` naming another kind of token (`attenuo+jwt`,
-//!    `oauth-id-jag+jwt`, `at+jwt`) is refused, so a delegation token, an ID-JAG or an access
-//!    token cannot double as an actor token.
+//!    `oauth-id-jag+jwt`, `at+jwt`, `oauth-wag+jwt`) is refused, so a delegation token, an
+//!    ID-JAG, an access token or a Workload Authorization Grant cannot double as an actor
+//!    token.
 //! 2. The entry is chosen from the unverified `iss` and `sub`: an entry with `issuer` needs the
 //!    same `iss`; an entry with `spiffe_trust_domain` needs `sub` to be a SPIFFE ID in that
 //!    trust domain. No match is refused before any network call.
@@ -53,7 +54,14 @@ pub(crate) const ACTOR_TOKEN_TYPE: &str = attenuo_token::JWT_TOKEN_TYPE_URN;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Header `typ` values that mark a token as something other than an identity assertion.
-const FOREIGN_TYPS: &[&str] = &[attenuo_token::TOKEN_TYPE, "oauth-id-jag+jwt", "at+jwt"];
+/// A Workload Authorization Grant (`crate::idp::wag`) is refused too, configured or not: a WIP
+/// may sign its WAGs with the key and audience of an `[[actor_trust]]` entry (ADR-0042).
+const FOREIGN_TYPS: &[&str] = &[
+    attenuo_token::TOKEN_TYPE,
+    "oauth-id-jag+jwt",
+    "at+jwt",
+    crate::idp::wag::WAG_TYP,
+];
 
 /// A rejected actor token.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -221,6 +229,9 @@ impl Entry {
 /// The configured `[[actor_trust]]` entries, each with its key cache.
 pub struct ActorTrustRegistry {
     entries: Vec<Entry>,
+    /// The `[[wag_issuers]]` `subject_prefix`es: an agent id under one is named only by that
+    /// entry's Workload Authorization Grants, never by an actor token.
+    reserved: Vec<String>,
 }
 
 impl ActorTrustRegistry {
@@ -245,7 +256,18 @@ impl ActorTrustRegistry {
             tracing::info!(trust = %entry.label, algs = ?cfg.allowed_algs, "trusted actor token issuer");
             out.push(entry);
         }
-        Ok(Self { entries: out })
+        Ok(Self {
+            entries: out,
+            reserved: Vec::new(),
+        })
+    }
+
+    /// These entries, refusing an actor token whose agent id starts with one of `prefixes`
+    /// (the `[[wag_issuers]]` `subject_prefix`es) as `actor_token_unmapped_subject`. A `sub`
+    /// or `spiffe_path` mapping can make any agent id, which no check at start can list.
+    pub(crate) fn with_reserved_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        self.reserved = prefixes;
+        self
     }
 
     pub fn is_empty(&self) -> bool {
@@ -302,6 +324,15 @@ impl ActorTrustRegistry {
 
         let (subject, expires_at) = check_claims(&claims, entry, now)?;
         let agent = map_subject(&entry.config.subject_to_agent, &subject)?;
+        if self.reserved.iter().any(|p| agent.starts_with(p.as_str())) {
+            tracing::warn!(
+                trust = %entry.label,
+                agent = ?agent,
+                "actor token refused: its agent id is under the subject_prefix of a \
+                 [[wag_issuers]] entry"
+            );
+            return Err(ActorTokenError::UnmappedSubject(subject));
+        }
         Ok(VerifiedActor {
             agent,
             subject,

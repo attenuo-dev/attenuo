@@ -100,6 +100,11 @@ pub struct Config {
     /// Trusted identity providers for hop-0 intake (OIDC ID tokens and ID-JAG). See [`IdpConfig`].
     #[serde(default)]
     pub idps: Vec<IdpConfig>,
+    /// `[[wag_issuers]]`: Workload Identity Providers whose Workload Authorization Grants are
+    /// accepted at hop 0 (experimental, ADR-0042). See [`WagIssuerConfig`]. Never serialized
+    /// when empty, so the section digests of a config without it are as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wag_issuers: Vec<WagIssuerConfig>,
     /// Agents (OAuth clients) that may present user credentials at `POST /token`. When empty,
     /// every IdP intake request is rejected with `invalid_client`.
     #[serde(default)]
@@ -3554,6 +3559,89 @@ pub struct IdJagCeilingConfig {
     /// capabilities` (`"server:tool"` with globs, or a full table).
     #[serde(default)]
     pub scopes: BTreeMap<String, Vec<CapSpec>>,
+}
+
+/// One `[[wag_issuers]]` entry (experimental, ADR-0042): a Workload Identity Provider whose
+/// Workload Authorization Grants (WAGs) are accepted at `POST /token` as an RFC 7523 JWT bearer
+/// assertion. The run's principal is the workload: `subject_prefix` followed by the WAG's
+/// `sub`. Every check of an entry is made at start (`crate::idp::wag`), which refuses to start
+/// on any mistake; the list is read at start only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WagIssuerConfig {
+    /// The draft revision this entry follows. Required; only the values the server implements
+    /// are accepted.
+    pub profile: String,
+    /// The exact `iss` of the WIP's WAGs: an `https` URL with no query or fragment (plain
+    /// `http` only on a loopback host).
+    pub issuer: String,
+    /// The WIP's public keys, a JWK Set as JSON text, read with the rules of `[[agents]]
+    /// jwks`. Exactly one of this and [`jwks_url`](Self::jwks_url).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks: Option<String>,
+    /// Where the WIP publishes its public keys, fetched with the rules of `[[idps]] jwks_url`.
+    /// Exactly one of this and [`jwks`](Self::jwks). No discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_url: Option<String>,
+    /// PEM file of CA certificates this entry's key fetches trust in addition to the built-in
+    /// roots, as `[[idps]] ca_pem_path`. Only with `jwks_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_pem_path: Option<PathBuf>,
+    /// JWS algorithms accepted from this WIP. Asymmetric only.
+    #[serde(default = "default_wag_algs")]
+    pub allowed_algs: Vec<String>,
+    /// The agent id and originating subject of a run are this followed by the WAG's `sub`.
+    pub subject_prefix: String,
+    /// `"none"`: the WAG alone; `"platform"`: the request must also authenticate as
+    /// [`platform_client`](Self::platform_client). Required, no default.
+    pub client_auth: WagClientAuth,
+    /// The `[[agents]]` id that must authenticate with `client_auth = "platform"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_client: Option<String>,
+    /// For an issuer shared by several WIPs: the claim that tells them apart. With
+    /// [`tenant_value`](Self::tenant_value); both or neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_claim: Option<String>,
+    /// The value [`tenant_claim`](Self::tenant_claim) must have for this entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_value: Option<String>,
+    /// The most a token from this entry may carry, written as `[[root_grants]] capabilities`.
+    pub capabilities: Vec<CapSpec>,
+    /// Claims copied into `originating_user.attributes` when present.
+    #[serde(default)]
+    pub attribute_claims: Vec<String>,
+    /// `exp - iat` of a WAG may be at most this. 1 to 3600; default 300.
+    #[serde(default = "default_wag_seconds")]
+    pub max_assertion_lifetime_seconds: u64,
+    /// The most an issued token may live. Default 300.
+    #[serde(default = "default_wag_seconds")]
+    pub max_token_ttl_seconds: u64,
+    /// Leeway for `exp`, `iat` and `nbf`. Default 60.
+    #[serde(default = "default_clock_skew")]
+    pub clock_skew_seconds: u64,
+    /// How long fetched keys are used. Default 300.
+    #[serde(default = "default_jwks_ttl")]
+    pub jwks_ttl_seconds: u64,
+}
+
+/// `[[wag_issuers]] client_auth`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WagClientAuth {
+    /// The WAG alone authenticates the request.
+    None,
+    /// The request must also authenticate as the entry's `platform_client`.
+    Platform,
+}
+
+/// Default `[[wag_issuers]] allowed_algs`.
+pub const DEFAULT_WAG_ALGS: &[&str] = &["ES256", "EdDSA", "RS256"];
+
+fn default_wag_algs() -> Vec<String> {
+    DEFAULT_WAG_ALGS.iter().map(|s| s.to_string()).collect()
+}
+fn default_wag_seconds() -> u64 {
+    300
 }
 
 fn default_idp_algs() -> Vec<String> {

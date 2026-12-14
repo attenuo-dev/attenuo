@@ -1142,3 +1142,48 @@ async fn refusals_after_the_signature_keep_their_codes_sr110() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{v}");
     assert_eq!(code(&v), ("invalid_client", "client_assertion_replayed"));
 }
+
+/// R5 of the Workload Authorization Grant design (ADR-0042): a WAG is never a client
+/// assertion, also when it is signed by the client's own key and carries every claim a client
+/// assertion needs. Refused for its header `typ`, whether or not `[[wag_issuers]]` is
+/// configured (it is not here).
+#[tokio::test]
+async fn a_workload_authorization_grant_is_never_a_client_assertion() {
+    let h = Harness::start(|_| {}).await;
+    let t = now().unix_timestamp();
+    let claims = json!({"iss": "planner", "sub": "planner", "aud": ISSUER, "iat": t,
+                        "exp": t + 60});
+    let planner = &h.keys.planner;
+    for typ in ["oauth-wag+jwt", "application/oauth-wag+jwt"] {
+        let mut c = claims.clone();
+        c["jti"] = uuid::Uuid::new_v4().to_string().into();
+        let wag = planner
+            .key
+            .sign_jws(&json!({"alg": "EdDSA", "kid": planner.kid, "typ": typ}), &c);
+        let (status, _, v) = answer(
+            h.post(
+                "/token",
+                &intake_body(&h.idp.id_token("alice"), assertion_fields(&wag)),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{typ}: {v}");
+        assert_eq!(code(&v).0, "invalid_client", "{typ}: {v}");
+    }
+    // The same claims and key with the client assertion `typ` are accepted.
+    let mut c = claims;
+    c["jti"] = uuid::Uuid::new_v4().to_string().into();
+    let (status, _, v) = answer(
+        h.post(
+            "/token",
+            &intake_body(
+                &h.idp.id_token("alice"),
+                assertion_fields(&planner.sign(&c)),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+}

@@ -3579,6 +3579,7 @@ mod tests {
             ("encryption/ring.rs", 23, "one tenant's key ring (ADR-0040): the keys it keeps, the handle each is used under and when the key service last answered for it, their key records and whether they were written, their order of use, the count of forgets, the lock that makes one key at a time, and four test hooks; keys, not what the node enforces, and nothing builds a ring yet"),
             ("forwarded.rs", 4, "log counters"),
             ("idp/jwks.rs", 1, "the IdP's keys, fetched from it"),
+            ("idp/wag.rs", 3, "each [[wag_issuers]] entry's count of the live replay markers its grants hold, and the most it may hold (set at start): kept by each process from its start and not read back from the store, so after a restart or a takeover an entry may hold its share again on top of the markers recorded before"),
             (
                 "console_oidc/mod.rs",
                 2,

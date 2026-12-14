@@ -1576,6 +1576,57 @@ async fn an_anonymous_flood_does_not_lock_out_certificate_clients() {
     h.stop().await;
 }
 
+/// A `[[wag_issuers]]` entry with `client_auth = "none"` behind the forwarding listener: its
+/// requests carry no client credential, so they share the proxy's bucket of unauthenticated
+/// requests. A good WAG is served and not counted; once anonymous requests have used the
+/// bucket up, a good WAG is refused `429` before it is read, as every request without a
+/// client credential is. The config reference says so and recommends "platform" there.
+#[tokio::test]
+async fn a_wag_in_none_mode_shares_the_proxys_bucket() {
+    let wip = DpopKey::generate().unwrap();
+    let mut jwk = wip.public_jwk().clone();
+    jwk["kid"] = "wip-1".into();
+    jwk["alg"] = "EdDSA".into();
+    let jwks = json!({ "keys": [jwk] }).to_string();
+    let extra = format!(
+        "[limits]\ntoken_unauthenticated_requests_per_minute = 3\n\n\
+         [[wag_issuers]]\nprofile = \"draft-carleton-workload-authz-grant-02\"\n\
+         issuer = \"https://wip.test\"\njwks = '{jwks}'\nsubject_prefix = \"wag/\"\n\
+         client_auth = \"none\"\ncapabilities = [\"github:read_file\"]\n\n"
+    );
+    let h = Harness::start(Opts {
+        extra: Box::leak(extra.into_boxed_str()),
+        ..Opts::default()
+    })
+    .await;
+    let wag = |sub: &str| {
+        let t = now().unix_timestamp();
+        let claims = json!({"iss": "https://wip.test", "sub": sub, "aud": ISSUER,
+            "iat": t - 5, "exp": t + 120, "jti": uuid::Uuid::new_v4().to_string()});
+        let body = json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion": wip.sign_jws(
+                &json!({"alg": "EdDSA", "kid": "wip-1", "typ": "oauth-wag+jwt"}),
+                &claims,
+            ),
+            "authorization_details": [{"type": "attenuo_capabilities",
+                "capabilities": [{"server": "github", "tool": "read_file"}]}],
+        });
+        body
+    };
+    for sub in ["a", "b", "c", "d"] {
+        let a = h.fwd(None, "/token", &wag(sub), &[]).await;
+        assert_eq!(a.status, StatusCode::OK, "{sub}: {}", a.body);
+    }
+    for _ in 0..3 {
+        let a = h.fwd(None, "/token", &json!({}), &[]).await;
+        assert_ne!(a.status, StatusCode::TOO_MANY_REQUESTS, "{}", a.body);
+    }
+    let a = h.fwd(None, "/token", &wag("e"), &[]).await;
+    assert_eq!(a.status, StatusCode::TOO_MANY_REQUESTS, "{}", a.body);
+    h.stop().await;
+}
+
 /// The other direction: on the native TLS listener the minute stays per peer address, so a
 /// peer that used it up gets no new one by presenting a certificate it made up, nor with a
 /// pinned one.

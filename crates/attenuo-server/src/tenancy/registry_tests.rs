@@ -321,6 +321,37 @@ fn an_unknown_section_or_key_is_refused() {
     );
 }
 
+/// `[[wag_issuers]]` is not accepted in a `tenant.toml` yet, and a tenant's config never
+/// carries the platform's entries (ADR-0042; `spec::as_config`).
+#[test]
+fn wag_issuers_stay_the_platforms() {
+    let f = Fixture::new();
+    f.write(
+        "acme",
+        "[[wag_issuers]]\nprofile = \"draft-carleton-workload-authz-grant-02\"\n",
+    );
+    let e = f.refused("acme");
+    assert!(
+        e.contains(
+            "[[wag_issuers]] (Workload Authorization Grant intake, experimental) is not \
+             accepted in a tenant.toml yet"
+        ),
+        "{e}"
+    );
+
+    let platform = Config {
+        wag_issuers: vec![toml::from_str(
+            "profile = \"draft-carleton-workload-authz-grant-02\"\n\
+             issuer = \"https://wip.example\"\njwks_url = \"https://wip.example/jwks\"\n\
+             subject_prefix = \"wag/\"\nclient_auth = \"none\"\ncapabilities = [\"a:b\"]\n",
+        )
+        .unwrap()],
+        ..Config::default()
+    };
+    let file: spec::TenantFile = toml::from_str("").unwrap();
+    assert!(spec::as_config(&platform, &file).wag_issuers.is_empty());
+}
+
 /// A tenant's `[[operators]]` act in that tenant only: an entry with `scope` or `tenant` (a
 /// platform operator, or one of another tenant) is refused, and so is a role the ADR does not
 /// have; a well-formed entry loads (ADR-0039 section 4).
