@@ -5,7 +5,7 @@
 //! operators and TLS reloads, console sign-ins) are written to the platform chain once the store
 //! is enabled for tenancy (section 3.5). These routes read it, each the twin of a default
 //! chain's audit route and served by the same handler on the platform chain's view
-//! ([`super::admin::ChainView`]): `GET /admin/platform/audit`, `/verify`, `/entries/{seq}`,
+//! (`routes::admin::ChainView`): `GET /admin/platform/audit`, `/verify`, `/entries/{seq}`,
 //! `/records/{id}`, `/checkpoints`, `/checkpoint` and `/export` (format
 //! `attenuo-audit-export-v3`, whose header names the chain), and `GET
 //! /admin/platform/audit/keys`, the platform chain's public keys as a JWK Set, which an offline
@@ -19,14 +19,14 @@
 //!
 //! **When the platform chain is not ready.** A node that runs the store's rules with tenancy
 //! on reads the platform chain once its store is enabled and the node holds the platform key
-//! ([`crate::state::AppState::platform_records`]). Before that (a standby that started while
+//! (`AppState::platform_records`). Before that (a standby that started while
 //! the store was pending) every route answers `503 temporarily_unavailable`
 //! (`platform_chain_not_ready`): nothing of another chain is ever read in its place.
 //!
 //! **Not here.** The platform chain's prune routes and its automatic prune: the store refuses
 //! every prune of the platform chain, since its first record is what binds the platform key
 //! (the tenancy design, section 3.13, "The platform chain is never pruned"). The platform
-//! key's own reload is [`crate::tenancy::platform_keys`].
+//! key's own reload is in `tenancy::platform_keys`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
