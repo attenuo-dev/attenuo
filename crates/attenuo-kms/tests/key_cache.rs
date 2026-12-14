@@ -1073,4 +1073,10 @@ fn the_time_of_the_last_good_answer_is_given_for_a_current_handle() {
     // A handle that is not current has none.
     f.cache.forget_tenant("acme");
     assert_eq!(f.cache.answered_at(&h), None);
+    // Nor once the same key is cached again under a new handle.
+    f.clock.advance(SEC);
+    let later = f.clock.now();
+    let fresh = f.ok(&k);
+    assert_eq!(f.cache.answered_at(&fresh), Some(later));
+    assert_eq!(f.cache.answered_at(&h), None);
 }
