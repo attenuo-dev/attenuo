@@ -411,6 +411,25 @@ The reads of 3.8, the platform key's reload, the chain view of the audit handler
 
 Tests: `a_platform_viewer_reads_the_platform_chain` (every read, a checkpoint signed with the platform key, the export in v3 verifying offline under the served JWK Set as the platform chain and refused as the default chain or a tenant's), `a_tenants_operator_gets_the_unknown_answer_on_every_platform_route` (A's viewer, operator and admin, the default tenant's admin; nothing written or signed; nothing under the prefix), `a_platform_viewer_cannot_reload_the_platform_key`, `the_platform_routes_answer_not_ready_without_the_platform_chain`, `the_platform_routes_do_not_exist_with_tenancy_off`, `a_platform_key_rotation_is_applied_and_recorded_in_the_platform_chain`, `the_platform_keys_reload_refuses_to_drop_a_key`, `the_platform_key_reload_cannot_take_a_tenants_key` (a tenant's key and the default tenant's), `a_platform_key_rotation_whose_record_fails_is_still_applied`, `a_tenants_export_names_its_chain_and_the_defaults_does_not` (`tenancy/admin_scope_tests.rs`); `a_tenants_reads_never_yield_a_platform_row` (conformance, every store the suite runs); `an_imported_chains_export_names_its_form_and_needs_the_source_keys` (`sqlite/imported_chain_tests.rs`); `a_v3_header_names_its_chain_in_fixed_bytes` and `a_header_and_its_format_must_agree_on_the_chain` (`tests/export.rs`); `audit_verify_checks_the_platform_chains_export` and the extended `audit_verify_checks_a_named_tenants_export` (`attenuo-cli/tests/audit_shipped.rs`); `the_chain_flags_name_the_chains_routes` (the CLI). The source guards follow: `ROUTE_ROLES`, the leader-only list, the step-up list, `PLATFORM_TOOLS`, the modules that may name the platform chain's handle and the unscoped stores, and `reader_version.rs`'s list of the files that name the platform tenant. `a_tenant_key_reload_cannot_take_the_platform_key` is `the_platform_keys_reload_refuses_a_tenants_key` and the platform tests of 3.13, already there.
 
+Mutations (each made, a test seen to fail, then put back):
+
+| Mutation | Test that fails |
+|---|---|
+| the platform view falls back to the default chain's handle | `the_platform_routes_answer_not_ready_without_the_platform_chain` |
+| the platform routes mounted with tenancy off | `the_platform_routes_do_not_exist_with_tenancy_off` |
+| the keys reload's role `viewer` | `a_platform_viewer_cannot_reload_the_platform_key` |
+| a platform read classed `Tenant` | `a_tenants_operator_gets_the_unknown_answer_on_every_platform_route` |
+| the current signing key's drop not refused | `the_platform_keys_reload_refuses_to_drop_a_key` |
+| a retired key's drop not refused | `the_platform_keys_reload_refuses_to_drop_a_key` |
+| the check against other chains' keys removed | `the_platform_key_reload_cannot_take_a_tenants_key` |
+| the reload's record sent to the default chain | `a_platform_key_rotation_is_applied_and_recorded_in_the_platform_chain` |
+| the v3 header never written | `a_v3_header_names_its_chain_in_fixed_bytes` |
+| the chain a reader expects not compared | `an_imported_chains_export_names_its_form_and_needs_the_source_keys` |
+| the header's form not compared | `an_imported_chains_export_names_its_form_and_needs_the_source_keys` |
+| an own key taken for the imported section | `an_imported_chains_export_names_its_form_and_needs_the_source_keys` |
+| a v2 header that names a chain taken | `a_header_and_its_format_must_agree_on_the_chain` |
+| the CLI's check of a key in both sets removed | `audit_verify_checks_a_named_tenants_export` |
+
 ## 4. Part three: import, the owed items, and the config accepted (13c)
 
 ### 4.1 Imported chains in the tenant tables (schema 19)
