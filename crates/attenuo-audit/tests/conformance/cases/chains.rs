@@ -740,6 +740,91 @@ pub fn a_tenants_reads_never_yield_another_chains_row(f: &dyn Factory) {
     }
 }
 
+/// The platform chain as the other chain (the tenancy design, section 3.11): a tenant's reads
+/// never yield one of its rows. The platform chain and tenant A hold the same records, ids
+/// included, the platform chain's written first, and the platform chain holds more after A's
+/// head; every read of A answers A's own entries, and the platform chain's reads answer its
+/// own, which name the platform chain.
+pub fn a_tenants_reads_never_yield_a_platform_row(f: &dyn Factory) {
+    let db = f.open();
+    let log = &*db.raw_log;
+    let (a, p) = (tenant("chain-a"), TenantId::platform());
+    let name = f.name();
+    let records = run_records(RUN);
+    for r in &records {
+        log.chain_append(&p, r.clone(), PLAIN).unwrap();
+        log.chain_append(&a, r.clone(), PLAIN).unwrap();
+    }
+    let later = run_records(&[(RecordKind::Decision, Decision::Deny)]);
+    for r in &later {
+        log.chain_append(&p, r.clone(), PLAIN).unwrap();
+    }
+    let own = log.chain_range(&a, 1, 100).unwrap();
+    assert_eq!(seqs(&own), [1, 2, 3, 4], "{name}");
+    let platform = log.chain_range(&p, 1, 100).unwrap();
+    assert_eq!(seqs(&platform), [1, 2, 3, 4, 5], "{name}");
+    for e in &own {
+        assert_eq!(e.record.tenant.as_deref(), Some("chain-a"), "{name}");
+        assert!(
+            platform.iter().all(|q| q.entry_hash != e.entry_hash),
+            "{name}"
+        );
+    }
+    for e in &platform {
+        assert_eq!(e.record.tenant.as_deref(), Some("platform"), "{name}");
+    }
+    let all = EntryFilter::default();
+    let deny = EntryFilter {
+        decision: Some(Decision::Deny),
+        ..EntryFilter::default()
+    };
+    let read = |t: &TenantId, f: &EntryFilter| {
+        log.chain_entries_matching(t, 1, 100, f, Order::Ascending, 100)
+            .unwrap()
+    };
+    assert_eq!(read(&a, &all), own, "{name}");
+    assert_eq!(seqs(&read(&a, &deny)), [3], "{name}");
+    assert_eq!(seqs(&read(&p, &deny)), [3, 5], "{name}");
+    for (i, r) in records.iter().enumerate() {
+        let id = r.id.to_string();
+        assert_eq!(
+            log.chain_entry_by_record_id(&a, &id).unwrap().as_ref(),
+            Some(&own[i]),
+            "{name}"
+        );
+    }
+    for r in &later {
+        let id = r.id.to_string();
+        assert_eq!(
+            log.chain_entry_by_record_id(&a, &id).unwrap(),
+            None,
+            "{name}"
+        );
+    }
+    let tool = records[2].tool.clone();
+    assert_eq!(
+        log.chain_first_entry_after(&a, 3, RecordKind::Decision, &tool, &Decision::Deny)
+            .unwrap(),
+        None,
+        "{name}"
+    );
+    assert_eq!(
+        log.chain_first_entry_after(&p, 3, RecordKind::Decision, &tool, &Decision::Deny)
+            .unwrap()
+            .map(|e| e.seq),
+        Some(5),
+        "{name}"
+    );
+    let (l1, l2) = (LeaseId::new("l1"), LeaseId::new("l2"));
+    assert_eq!(
+        log.chain_issuance_records(&a, "l1", &[&l1, &l2]).unwrap(),
+        own[..2],
+        "{name}"
+    );
+    assert!(log.chain_verify(&a).unwrap().ok, "{name}");
+    assert!(log.chain_verify(&p).unwrap().ok, "{name}");
+}
+
 /// A tenant's filtered and indexed reads start after its own anchor from the commit of its
 /// prune on, before and after the prune's deletes, as the default chain's do; another
 /// tenant's chain, which holds the same records, is read whole.

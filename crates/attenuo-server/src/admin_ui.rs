@@ -411,7 +411,9 @@ pub fn write_routes() -> Router<Arc<AppState>> {
 /// /admin/tenants/{tenant}/access`, a step-up route for a console session). Both are platform
 /// routes: a tenant's operator gets the unknown tenant's `404`.
 pub fn tenancy_routes(allow_write: bool) -> Router<Arc<AppState>> {
-    let reads = Router::new().route("/admin/tenants", get(crate::tenancy::admin::list_tenants));
+    let reads = Router::new()
+        .route("/admin/tenants", get(crate::tenancy::admin::list_tenants))
+        .merge(crate::routes::platform_chain::reads());
     if !allow_write {
         return reads;
     }

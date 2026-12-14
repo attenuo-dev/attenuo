@@ -1478,13 +1478,46 @@ pub(crate) enum AuditCmd {
         /// each file is checked against it.
         #[arg(long, requires = "file")]
         checkpoints: Option<std::path::PathBuf>,
-        /// With `--file`: the files are exports of this tenant's audit chain, not of the
-        /// default chain. The chain starts from the tenant's own genesis, every entry must
-        /// name the tenant, and every checkpoint and prune anchor must be signed for it
-        /// (version 2). Not with `--checkpoints`: shipped items are checked for the default
-        /// chain only.
-        #[arg(long, requires = "file", conflicts_with = "checkpoints")]
+        /// Verify this tenant's audit chain, not the default chain's. Without `--file`, the
+        /// server walks it (`GET /t/<tenant>/admin/audit/verify`, with a token of the tenant's
+        /// operators). With `--file`, the files are exports of it: every entry must name the
+        /// tenant, every checkpoint and prune anchor must be signed for it, and a file whose
+        /// header names another chain is refused. An imported chain (its form is in the
+        /// export's header, format v3) is checked in that form: its imported section under
+        /// `--source-jwks`. Without `--jwks` the keys are fetched from
+        /// `<server>/t/<tenant>/.well-known/jwks.json`. Not with `--checkpoints`: shipped
+        /// items are checked for the default chain only.
+        #[arg(long, conflicts_with_all = ["checkpoints", "platform"])]
         tenant: Option<String>,
+        /// Verify the platform chain (tenancy on), not the default chain. Without `--file`,
+        /// the server walks it (`GET /admin/platform/audit/verify`, a platform operator's
+        /// token). With `--file`, the files are exports of it (`audit export --platform`,
+        /// format v3): a file whose header names another chain is refused. Without `--jwks`
+        /// the keys are fetched from `GET /admin/platform/audit/keys` (needs the admin
+        /// token); keep a copy of that JWK Set off the host for a check that does not trust
+        /// the server. Not with `--checkpoints`.
+        #[arg(long, conflicts_with = "checkpoints")]
+        platform: bool,
+        /// With `--file --tenant`: the JWK Set of the source store of an imported chain (the
+        /// keys that signed what the tenant's chain held before the import). Its keys vouch
+        /// for the imported section only (checkpoints and anchors at or below
+        /// `--imported-through`), never for the tenant's own rows; a checkpoint of the
+        /// imported section signed by a key of `--jwks` alone fails. Needs
+        /// `--imported-through`. Refused for the default chain, which is never imported.
+        #[arg(
+            long,
+            value_name = "PATH",
+            requires_all = ["file", "tenant", "imported_through"]
+        )]
+        source_jwks: Option<std::path::PathBuf>,
+        /// With `--source-jwks`: the last seq of the tenant's imported section, as you know it
+        /// from the import (the source's head seq; the tenant's own rows start one above it,
+        /// with its `tenant.import` record). The export's header also gives the chain's form,
+        /// but nothing signs the header: a file whose header says the import ended later
+        /// would let the source's keys vouch for rows the tenant's chain never held. Each
+        /// file's form must agree with this seq, or the command refuses it.
+        #[arg(long, value_name = "SEQ", requires = "source_jwks")]
+        imported_through: Option<u64>,
     },
     /// Prune the start of the audit log through a checkpoint, after archiving it. Needs
     /// `[audit.retention] prune = "manual"` on the server.
@@ -1642,6 +1675,15 @@ pub(crate) enum AuditCmd {
         /// --decision`. Same verification caveat as `--kind`.
         #[arg(long, value_enum)]
         decision: Option<DecisionArg>,
+        /// Export this tenant's audit chain (`GET /t/<tenant>/admin/audit/export`, with a
+        /// token of the tenant's operators), in format v3: the header names the chain.
+        #[arg(long, conflicts_with = "platform")]
+        tenant: Option<String>,
+        /// Export the platform chain (tenancy on; `GET /admin/platform/audit/export`, a
+        /// platform operator's token), in format v3. Verify it with `audit verify --platform
+        /// --file`.
+        #[arg(long)]
+        platform: bool,
     },
 }
 

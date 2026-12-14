@@ -30,6 +30,30 @@ fn log(issuer: &Issuer, offset: usize) -> SqliteAudit {
     log
 }
 
+fn issuer_named(name: &str) -> Issuer {
+    Issuer::generate(IssuerConfig {
+        issuer: name.into(),
+        audience: "attenuo".into(),
+        max_depth: 4,
+        default_ttl: time::Duration::minutes(5),
+    })
+}
+
+/// The JWK Set of the issuers' public keys.
+fn jwks_of(issuers: &[&Issuer]) -> Value {
+    let keys: Vec<Value> = issuers
+        .iter()
+        .flat_map(|i| i.trusted_public_keys())
+        .map(|(kid, pem)| {
+            let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+            let der = STANDARD.decode(b64).unwrap();
+            json!({"kty": "OKP", "crv": "Ed25519", "kid": kid,
+                   "x": URL_SAFE_NO_PAD.encode(&der[der.len() - 32..])})
+        })
+        .collect();
+    json!({ "keys": keys })
+}
+
 fn export_text(log: &SqliteAudit) -> String {
     let mut out = header_line(&ExportHeader::new(1, 6, "2026-10-23T00:00:00Z".into()));
     for e in log.range(1, 6).unwrap() {
@@ -160,9 +184,9 @@ fn audit_verify_cross_checks_shipped_checkpoints_sr21() {
 }
 
 /// `audit verify --file <export> --tenant <name>` verifies an export of that tenant's chain
-/// (multi-tenancy plan PR 5, part 5c): it passes for its own tenant and fails as the default
-/// chain's or as another tenant's, since the chain starts from the tenant's own genesis and
-/// its checkpoints are signed for it.
+/// (multi-tenancy plan PR 5, part 5c): it passes for its own tenant. The export is in format
+/// v3 and names its chain (step 13b-4), so read as the default chain's, as another tenant's or
+/// as the platform chain's it is refused before any check, with the flag that reads it.
 #[test]
 fn audit_verify_checks_a_named_tenants_export() {
     use attenuo_audit::{AuditChainsIn, ChainOptions};
@@ -227,15 +251,56 @@ fn audit_verify_checks_a_named_tenants_export() {
     assert_eq!(code, Some(0), "{v} {err}");
     assert_eq!(v["ok"], true, "{v}");
     assert_eq!(v["checkpoints"], 3, "{v}");
+    let header: Value = serde_json::from_str(
+        std::fs::read_to_string(path("acme.jsonl"))
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(header["format"], "attenuo-audit-export-v3", "{header}");
+    assert_eq!(header["chain"]["tenant"], "acme", "{header}");
     for other in [
         &[][..],
         &["--tenant", "default"][..],
         &["--tenant", "beta"][..],
+        &["--platform"][..],
     ] {
         let (code, v, err) = run(other);
-        assert_eq!(code, Some(2), "{other:?}: {v} {err}");
-        assert_eq!(v["ok"], false, "{other:?}: {v}");
+        assert_eq!(code, Some(1), "{other:?}: {v} {err}");
+        assert!(err.contains("acme"), "{other:?}: {err}");
     }
+    // `--source-jwks` vouches for an imported section only: a native chain's export is
+    // refused with it, and it needs `--imported-through`.
+    std::fs::write(
+        path("source.json"),
+        jwks_of(&[&issuer_named("https://source.test")]).to_string(),
+    )
+    .unwrap();
+    let source = path("source.json");
+    let source = source.to_str().unwrap();
+    let (code, _, err) = run(&[
+        "--tenant",
+        "acme",
+        "--source-jwks",
+        source,
+        "--imported-through",
+        "6",
+    ]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("not imported"), "{err}");
+    let (code, _, err) = run(&["--tenant", "acme", "--source-jwks", source]);
+    assert_ne!(code, Some(0), "{err}");
+    assert!(err.contains("--imported-through"), "{err}");
+    // And it is for a tenant's chain only.
+    let (code, _, err) = run(&["--source-jwks", path("jwks.json").to_str().unwrap()]);
+    assert_ne!(code, Some(0), "{err}");
+    assert!(err.contains("--tenant"), "{err}");
+    // `--tenant` and `--platform` name one chain.
+    let (code, _, err) = run(&["--tenant", "acme", "--platform"]);
+    assert_ne!(code, Some(0), "{err}");
+    assert!(err.contains("--platform"), "{err}");
     // Shipped items are checked for the default chain only: the two are refused together.
     let (code, _, err) = run(&["--tenant", "acme", "--checkpoints", "x"]);
     assert_ne!(code, Some(0), "{err}");
@@ -244,4 +309,415 @@ fn audit_verify_checks_a_named_tenants_export() {
     let (code, _, err) = run(&["--tenant", "Not A Tenant"]);
     assert_ne!(code, Some(0), "{err}");
     assert!(err.contains("--tenant"), "{err}");
+}
+
+/// `audit verify --platform --file` verifies an export of the platform chain (format v3,
+/// `audit export --platform`) under the platform chain's keys; read as the default chain's or
+/// as a tenant's it is refused, and a file of the platform's form with its header edited to
+/// another chain fails.
+#[test]
+fn audit_verify_checks_the_platform_chains_export() {
+    use attenuo_audit::{AuditChainsIn, ChainOptions};
+    let issuer = Issuer::generate(IssuerConfig {
+        issuer: "https://attenuo.test".into(),
+        audience: "attenuo".into(),
+        max_depth: 4,
+        default_ttl: time::Duration::minutes(5),
+    });
+    let keys: Vec<Value> = issuer
+        .trusted_public_keys()
+        .into_iter()
+        .map(|(kid, pem)| {
+            let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+            let der = STANDARD.decode(b64).unwrap();
+            json!({"kty": "OKP", "crv": "Ed25519", "kid": kid,
+                   "x": URL_SAFE_NO_PAD.encode(&der[der.len() - 32..])})
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let path = |n: &str| dir.path().join(n);
+    std::fs::write(path("jwks.json"), json!({ "keys": keys }).to_string()).unwrap();
+    let platform = attenuo_core::TenantId::platform();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 2);
+    log.start_checkpoint_signer();
+    let plain = ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    for i in 0..4 {
+        log.chain_append(&platform, audit_common::record(i), plain)
+            .unwrap();
+    }
+    log.chain_settle_checkpoints(&platform).unwrap();
+    let mut out = Vec::new();
+    log.chain_retention(&platform)
+        .unwrap()
+        .write_export(1, 4, "2026-12-01T00:00:00Z".into(), &mut out)
+        .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    std::fs::write(path("platform.jsonl"), &text).unwrap();
+    std::fs::write(
+        path("renamed.jsonl"),
+        text.replacen("\"tenant\":\"platform\"", "\"tenant\":\"acme\"", 1),
+    )
+    .unwrap();
+    let run = |file: &str, extra: &[&str]| {
+        let mut c = attenuo();
+        c.args(["audit", "verify", "--file"])
+            .arg(path(file))
+            .arg("--jwks")
+            .arg(path("jwks.json"))
+            .args(extra)
+            .arg("--json");
+        let out = c.output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        (
+            out.status.code(),
+            v,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (code, v, err) = run("platform.jsonl", &["--platform"]);
+    assert_eq!(code, Some(0), "{v} {err}");
+    assert_eq!(v["ok"], true, "{v}");
+    for other in [&[][..], &["--tenant", "acme"][..]] {
+        let (code, v, err) = run("platform.jsonl", other);
+        assert_eq!(code, Some(1), "{other:?}: {v} {err}");
+        assert!(err.contains("--platform"), "{other:?}: {err}");
+    }
+    // The platform chain's rows read as tenant `acme`'s: every entry names the platform
+    // chain, not `acme`, and its checkpoints are signed for the platform chain.
+    let (code, v, err) = run("renamed.jsonl", &["--tenant", "acme"]);
+    assert_eq!(code, Some(2), "{v} {err}");
+    assert_eq!(v["ok"], false, "{v}");
+    let (code, v, err) = run("renamed.jsonl", &["--platform"]);
+    assert_eq!(code, Some(1), "{v} {err}");
+    // Shipped items are the default chain's only.
+    let (code, _, err) = run("platform.jsonl", &["--platform", "--checkpoints", "x"]);
+    assert_ne!(code, Some(0), "{err}");
+    assert!(err.contains("--checkpoints"), "{err}");
+}
+
+/// An imported chain's export verifies with `--source-jwks` only where
+/// `--imported-through` says the import ended, and the header's form must agree with it. A
+/// source store's later export relabelled as the tenant's chain with the import moved past
+/// the source's newer rows is refused; files given in a row must name one form; the report
+/// names the chain and its form; `--tenant default` takes no source keys.
+#[test]
+fn audit_verify_pins_where_an_imported_chain_was_imported() {
+    use attenuo_audit::tenant_import::{import_record, ImportRecord, TenantImportMarker};
+    use attenuo_audit::{
+        AuditChainsIn, ChainImport, ChainOptions, CheckpointKeys, CheckpointTrust,
+    };
+    let (source, target) = (
+        issuer_named("https://source.test"),
+        issuer_named("https://attenuo.test"),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = |n: &str| dir.path().join(n);
+    std::fs::write(path("jwks.json"), jwks_of(&[&target]).to_string()).unwrap();
+    std::fs::write(path("source.json"), jwks_of(&[&source]).to_string()).unwrap();
+    std::fs::write(path("both.json"), jwks_of(&[&source, &target]).to_string()).unwrap();
+    // The source: six rows, imported into `acme`, then four more of its own.
+    let source_log = log(&source, 0);
+    let import = ChainImport {
+        entries: source_log.range(1, 100).unwrap(),
+        checkpoints: source_log.checkpoints_between(0, u64::MAX).unwrap(),
+        anchors: Vec::new(),
+    };
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    let store = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(target.detached_signer(), 100);
+    let source_keys = CheckpointKeys::from_jwks(&jwks_of(&[&source])).unwrap();
+    store.chain_import(&acme, &import, &source_keys).unwrap();
+    let own = CheckpointKeys::from_jwks(&jwks_of(&[&target])).unwrap();
+    store
+        .chain_apply_trust(
+            &acme,
+            CheckpointTrust::of_keys(&own).with_source_keys(&source_keys),
+        )
+        .unwrap();
+    let head = import.entries.last().unwrap();
+    let at = time::OffsetDateTime::now_utc();
+    let marker: TenantImportMarker = serde_json::from_value(json!({
+        "state": attenuo_audit::tenant_import::IMPORT_MARKER_DONE,
+        "source_head_seq": head.seq,
+        "source_head_hash": head.entry_hash,
+        "source_digest": "cd".repeat(32),
+        "source_kids": [source.key_id()],
+        "source_jwks": jwks_of(&[&source]),
+        "operator": "ops",
+        "at": "2026-12-01T00:00:00Z",
+        "tenant_record_id": audit_common::record(100).id,
+        "platform_record_id": audit_common::record(101).id,
+    }))
+    .unwrap();
+    let plain = ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    store
+        .chain_append(
+            &acme,
+            import_record(&marker, &acme, ImportRecord::Tenant, at),
+            plain,
+        )
+        .unwrap();
+    store.chain_checkpoint_signed(&acme, at).unwrap();
+    store
+        .chain_append(&acme, audit_common::record(9), plain)
+        .unwrap();
+    store.chain_checkpoint_signed(&acme, at).unwrap();
+    for i in 6..10 {
+        source_log.append(audit_common::record(i)).unwrap();
+        source_log.settle_checkpoints().unwrap();
+    }
+    let export = |from: u64, to: u64, name: &str| {
+        let mut out = Vec::new();
+        store
+            .chain_retention(&acme)
+            .unwrap()
+            .write_export(from, to, "2026-12-01T00:00:00Z".into(), &mut out)
+            .unwrap();
+        std::fs::write(path(name), out).unwrap();
+    };
+    export(1, 8, "whole.jsonl");
+    export(1, 6, "imported.jsonl");
+    export(7, 8, "own.jsonl");
+    // The source's export of seq 1 to 10, relabelled as `acme`'s chain imported through 10.
+    let mut relabelled = ExportHeader::new(1, 10, "2026-12-01T00:00:00Z".into());
+    relabelled.format = attenuo_audit::EXPORT_FORMAT_V3.into();
+    relabelled.chain = Some(attenuo_audit::ExportChain {
+        tenant: "acme".into(),
+        genesis_version: 1,
+        base_seq: 0,
+        v2_from_seq: 11,
+    });
+    let mut text = header_line(&relabelled);
+    for e in source_log.range(1, 10).unwrap() {
+        text.push_str(&entry_line(&e));
+    }
+    for c in source_log.checkpoints_between(0, 10).unwrap() {
+        text.push_str(&checkpoint_line(&c));
+    }
+    std::fs::write(path("relabelled.jsonl"), text).unwrap();
+    // `own.jsonl` with its header's `base_seq` changed: a form of its own.
+    let own_text = std::fs::read_to_string(path("own.jsonl")).unwrap();
+    let moved = own_text.replacen("\"base_seq\":0", "\"base_seq\":3", 1);
+    assert_ne!(moved, own_text);
+    std::fs::write(path("own-moved.jsonl"), moved).unwrap();
+
+    let run = |files: &[&str], keys: &str, extra: &[&str], json: bool| {
+        let mut c = attenuo();
+        c.args(["audit", "verify"]);
+        for f in files {
+            c.arg("--file").arg(path(f));
+        }
+        c.arg("--jwks").arg(path(keys)).args(extra);
+        if json {
+            c.arg("--json");
+        }
+        let out = c.output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let src = path("source.json");
+    let src = src.to_str().unwrap();
+    let pinned = |through: &str| -> Vec<String> {
+        [
+            "--tenant",
+            "acme",
+            "--source-jwks",
+            src,
+            "--imported-through",
+            through,
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+    };
+    fn args(v: &[String]) -> Vec<&str> {
+        v.iter().map(String::as_str).collect()
+    }
+    // The whole chain, with the import's end as it is: ok, and the report names the form.
+    let (code, out, err) = run(&["whole.jsonl"], "jwks.json", &args(&pinned("6")), true);
+    assert_eq!(code, Some(0), "{out} {err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v["chain"],
+        json!({"name": "acme", "genesis_version": 1, "base_seq": 0, "v2_from_seq": 7}),
+        "{v}"
+    );
+    let (code, out, err) = run(&["whole.jsonl"], "jwks.json", &args(&pinned("6")), false);
+    assert_eq!(code, Some(0), "{out} {err}");
+    assert!(
+        out.contains("chain: acme (genesis_version 1, base_seq 0, v2_from_seq 7)"),
+        "{out}"
+    );
+    // Any other end: refused, saying why.
+    for wrong in ["5", "7"] {
+        let (code, out, err) = run(&["whole.jsonl"], "jwks.json", &args(&pinned(wrong)), true);
+        assert_eq!(code, Some(1), "{wrong}: {out} {err}");
+        assert!(err.contains("not signed"), "{wrong}: {err}");
+    }
+    // The imported rows alone: only with the true end.
+    let (code, out, err) = run(&["imported.jsonl"], "jwks.json", &args(&pinned("6")), true);
+    assert_eq!(code, Some(0), "{out} {err}");
+    let (code, _, err) = run(&["imported.jsonl"], "jwks.json", &args(&pinned("7")), true);
+    assert_eq!(code, Some(1), "{err}");
+    let (code, out, _) = run(
+        &["imported.jsonl"],
+        "jwks.json",
+        &["--tenant", "acme", "--source-jwks", src],
+        true,
+    );
+    assert_ne!(code, Some(0), "{out}");
+    // The relabelled source export: refused under the true end.
+    let (code, out, err) = run(
+        &["relabelled.jsonl"],
+        "jwks.json",
+        &args(&pinned("6")),
+        true,
+    );
+    assert_eq!(code, Some(1), "{out} {err}");
+    assert!(err.contains("ends at seq 10"), "{err}");
+    // Files in a row: one form, or the set fails.
+    let (code, out, err) = run(
+        &["imported.jsonl", "own.jsonl"],
+        "jwks.json",
+        &args(&pinned("6")),
+        true,
+    );
+    assert_eq!(code, Some(0), "{out} {err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["chain"]["v2_from_seq"], 7, "{v}");
+    let (code, out, err) = run(
+        &["imported.jsonl", "own-moved.jsonl"],
+        "jwks.json",
+        &args(&pinned("6")),
+        true,
+    );
+    assert_eq!(code, Some(2), "{out} {err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        v["links"].as_array().unwrap().iter().any(|l| l["reason"]
+            .as_str()
+            .unwrap()
+            .contains("different chains or forms")),
+        "{v}"
+    );
+    // A key given in both sets is refused.
+    let (code, _, err) = run(&["whole.jsonl"], "both.json", &args(&pinned("6")), true);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("--source-jwks alone"), "{err}");
+    // The default chain is never imported: no source keys for it.
+    std::fs::write(path("default.jsonl"), export_text(&log(&target, 0))).unwrap();
+    let (code, out, err) = run(
+        &["default.jsonl"],
+        "jwks.json",
+        &[
+            "--tenant",
+            "default",
+            "--source-jwks",
+            src,
+            "--imported-through",
+            "6",
+        ],
+        true,
+    );
+    assert_eq!(code, Some(1), "{out} {err}");
+    assert!(err.contains("never imported"), "{err}");
+}
+
+/// A server that answers `GET <path>` with `body` and anything else with a 404, until the
+/// test ends.
+fn serving(path: &'static str, body: String) -> String {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if stream.read(&mut byte).unwrap_or(0) == 0 {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let first = head.lines().next().unwrap_or_default().to_string();
+            let (status, body) = if first == format!("GET {path} HTTP/1.1") {
+                ("200 OK", body.clone())
+            } else {
+                ("404 Not Found", "{}".to_owned())
+            };
+            let answer = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(answer.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    url
+}
+
+/// Without `--jwks`, `audit verify --file --tenant <name>` takes the tenant's keys from
+/// `<server>/t/<name>/.well-known/jwks.json`, the tenant's JWKS, and from nowhere else.
+#[test]
+fn audit_verify_fetches_a_tenants_keys_from_its_jwks_url() {
+    use attenuo_audit::{AuditChainsIn, ChainOptions};
+    let issuer = issuer_named("https://attenuo.test");
+    let dir = tempfile::tempdir().unwrap();
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    let log = SqliteAudit::open_in_memory()
+        .unwrap()
+        .with_checkpointing(issuer.detached_signer(), 2);
+    log.start_checkpoint_signer();
+    let plain = ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    for i in 0..4 {
+        log.chain_append(&acme, audit_common::record(i), plain)
+            .unwrap();
+    }
+    log.chain_settle_checkpoints(&acme).unwrap();
+    let mut out = Vec::new();
+    log.chain_retention(&acme)
+        .unwrap()
+        .write_export(1, 4, "2026-12-01T00:00:00Z".into(), &mut out)
+        .unwrap();
+    let file = dir.path().join("acme.jsonl");
+    std::fs::write(&file, out).unwrap();
+    let url = serving(
+        "/t/acme/.well-known/jwks.json",
+        jwks_of(&[&issuer]).to_string(),
+    );
+    let run = |tenant: &str| {
+        let mut c = attenuo();
+        c.args(["--server", &url, "audit", "verify", "--file"])
+            .arg(&file)
+            .args(["--tenant", tenant, "--json"]);
+        c.output().unwrap()
+    };
+    let out = run("acme");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
 }

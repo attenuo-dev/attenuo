@@ -1273,6 +1273,62 @@ pub const ROUTE_ROLES: &[(&str, &str, AdminRole, ScopeKind)] = &[
         AdminRole::Admin,
         ScopeKind::Platform,
     ),
+    // The platform chain's audit reads and its key's reload (the tenancy design, section
+    // 3.8): mounted with tenancy on only, never under a tenant's prefix.
+    (
+        "GET",
+        "/admin/platform/audit",
+        AdminRole::Viewer,
+        ScopeKind::Platform,
+    ),
+    (
+        "GET",
+        "/admin/platform/audit/verify",
+        AdminRole::Viewer,
+        ScopeKind::Platform,
+    ),
+    (
+        "GET",
+        "/admin/platform/audit/entries/{seq}",
+        AdminRole::Viewer,
+        ScopeKind::Platform,
+    ),
+    (
+        "GET",
+        "/admin/platform/audit/records/{id}",
+        AdminRole::Viewer,
+        ScopeKind::Platform,
+    ),
+    (
+        "GET",
+        "/admin/platform/audit/checkpoints",
+        AdminRole::Viewer,
+        ScopeKind::Platform,
+    ),
+    (
+        "GET",
+        "/admin/platform/audit/checkpoint",
+        AdminRole::Viewer,
+        ScopeKind::Platform,
+    ),
+    (
+        "GET",
+        "/admin/platform/audit/export",
+        AdminRole::Viewer,
+        ScopeKind::Platform,
+    ),
+    (
+        "GET",
+        "/admin/platform/audit/keys",
+        AdminRole::Viewer,
+        ScopeKind::Platform,
+    ),
+    (
+        "POST",
+        "/admin/platform/keys/reload",
+        AdminRole::Admin,
+        ScopeKind::Platform,
+    ),
     (
         "POST",
         "/admin/root-token",
@@ -2221,6 +2277,7 @@ mod tests {
                 include_str!("admin_ui.rs"),
                 include_str!("console_oidc/mod.rs"),
                 include_str!("tenancy/admin_routes.rs"),
+                include_str!("routes/platform_chain.rs"),
             ],
             false,
         )
@@ -2311,6 +2368,15 @@ mod tests {
                 "/admin/tenants/{tenant}/retire",
                 "/admin/guard/reload",
                 "/admin/console/sessions/revoke",
+                "/admin/platform/audit",
+                "/admin/platform/audit/verify",
+                "/admin/platform/audit/entries/{seq}",
+                "/admin/platform/audit/records/{id}",
+                "/admin/platform/audit/checkpoints",
+                "/admin/platform/audit/checkpoint",
+                "/admin/platform/audit/export",
+                "/admin/platform/audit/keys",
+                "/admin/platform/keys/reload",
             ]
         );
         // The default chain's keys reload and prune are the default tenant's (D4 and D5 of
