@@ -16,8 +16,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// The fewest `max_cached_keys`: the key ring's own three keys and one opened key.
-pub const MIN_CACHED_KEYS: usize = 4;
+/// The fewest `max_cached_keys`: the key ring's own three keys and the two an open reads
+/// from rows (its data key and its index key).
+pub const MIN_CACHED_KEYS: usize = 5;
 /// The default `dek_max_age_seconds`: one day.
 pub const DEFAULT_DEK_MAX_AGE_SECONDS: u64 = 86_400;
 /// The shortest and longest `dek_max_age_seconds`: one hour to seven days.
@@ -148,7 +149,7 @@ impl EncryptionSection {
             anyhow::bail!(
                 "[encryption] max_cached_keys must be at least {MIN_CACHED_KEYS}: the key ring \
                  keeps three keys of its own (the data key it seals with, its spare and the \
-                 index key) beside the keys it opens with"
+                 index key) beside the two an open reads (its data key and its index key)"
             );
         }
         let (lo, hi) = DEK_MAX_AGE_RANGE;
@@ -259,8 +260,8 @@ mod tests {
                 "max_cached_keys",
             ),
             (
-                "backend = \"file\"\nkey_path = \"/k\"\nmax_cached_keys = 3",
-                "max_cached_keys must be at least 4",
+                "backend = \"file\"\nkey_path = \"/k\"\nmax_cached_keys = 4",
+                "max_cached_keys must be at least 5",
             ),
             (
                 "backend = \"file\"\nkey_path = \"/k\"\ndek_max_age_seconds = 60",
@@ -299,11 +300,11 @@ mod tests {
         vault.check().unwrap();
         assert_eq!(vault.vault.unwrap().mount, "transit");
         let at_the_bound: EncryptionSection =
-            toml::from_str("backend = \"file\"\nkey_path = \"/k\"\nmax_cached_keys = 4").unwrap();
+            toml::from_str("backend = \"file\"\nkey_path = \"/k\"\nmax_cached_keys = 5").unwrap();
         at_the_bound.check().unwrap();
         assert_eq!(
             crate::encryption::ring::RingConfig::from_section(&at_the_bound).max_opened_keys,
-            1
+            2
         );
     }
 
