@@ -1874,7 +1874,7 @@ fn an_open_never_lets_go_of_the_rings_own_dek() {
     drop_in_refreshes(&ring, fx.cache.clone(), 2);
     ring.open_record(sealed.envelope()).unwrap();
     assert_eq!(ring.active_dek().as_deref(), Some(dek.as_str()));
-    assert_eq!(ring.held_for_tests().opened, [dek.clone()]);
+    assert_eq!(ring.held_for_tests().opened, std::slice::from_ref(&dek));
     assert_eq!(fx.rows.row(ACME, &dek).state, KeyRowState::Active);
     // The KEK gives back another key for it: the open fails, and the DEK is still held.
     fx.clock.advance(Duration::from_secs(1000));
