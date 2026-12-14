@@ -1,10 +1,11 @@
 //! Workload Authorization Grant intake at `POST /token` (experimental, ADR-0042): a fake
 //! Workload Identity Provider (WIP) on a loopback port serves an Ed25519 key made at run time
 //! and counts the fetches of its key set; WAGs are signed in the test. One test, or more, per
-//! rule of the design's security rules table (R1 to R24 but R14; R25 to R27 are for a later
-//! change, but for the parts of R27 this change has to keep: nothing changes without an entry).
+//! rule of the design's security rules table (R1 to R27 but R14, which comes with tenancy).
 //!
-//! The per-claim codes and the start-up checks are unit-tested in `src/idp/wag_tests.rs`.
+//! The per-claim codes, the start-up checks and the steps a test can only reach inside the
+//! server (two requests that meet in the replay store, a failed marker write) are unit-tested
+//! in `src/idp/wag_tests.rs`.
 
 // Configs are built field by field from `Config::default()`, as in the other server tests.
 #![allow(clippy::field_reassign_with_default)]
@@ -191,6 +192,9 @@ impl Wip {
             max_token_ttl_seconds: 300,
             clock_skew_seconds: 60,
             jwks_ttl_seconds: 300,
+            scopes: None,
+            require_dpop: false,
+            requests_per_minute: 0,
         }
     }
 }
@@ -1787,13 +1791,20 @@ async fn the_default_ttl_bounds_the_token_too() {
     assert!(e <= 60, "{e}");
 }
 
-/// A WAG whose use cannot be recorded mints nothing: 503 `replay_store_unavailable`.
+/// A WAG whose use cannot be recorded mints nothing: 503 `replay_store_unavailable`. The
+/// store can still be read, so the request gets past the early read of its marker and fails
+/// at the write itself.
 #[tokio::test]
 async fn a_wag_whose_use_cannot_be_recorded_is_refused() {
     let h = Harness::start(|_, _| {}).await;
     h.state
         .unscoped_leases()
-        .with_connection(|c| Ok(c.execute_batch("DROP TABLE used_credentials")?))
+        .with_connection(|c| {
+            Ok(c.execute_batch(
+                "CREATE TRIGGER refuse_markers BEFORE INSERT ON used_credentials \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )?)
+        })
         .unwrap();
     let got = h.read(&h.wip.wag("a")).await;
     assert_eq!(
@@ -1802,4 +1813,452 @@ async fn a_wag_whose_use_cannot_be_recorded_is_refused() {
     );
     assert!(got.1.get("access_token").is_none(), "{}", got.1);
     assert!(h.roots().await.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Refusals after the platform client authenticated, before its assertion is recorded.
+// ---------------------------------------------------------------------------------------------
+
+/// A client assertion of `client`, signed by `key`, with a fresh `jti`.
+fn client_assertion(key: &Key, client: &str) -> String {
+    key.sign(
+        Some("JWT"),
+        &json!({"iss": client, "sub": client, "aud": BASE, "iat": now(),
+                "exp": now() + 60, "jti": uuid::Uuid::new_v4().to_string()}),
+    )
+}
+
+/// When every entry is "platform", every refusal between the client's authentication and the
+/// recording of its assertion answers a used assertion as a replay, uncounted: whoever holds a
+/// used assertion learns nothing about which issuers are trusted, nor which entry a grant
+/// names, and spends nothing. An unused assertion is not recorded by such a refusal, and the
+/// client is counted; so is a client that is no entry's platform.
+#[tokio::test]
+async fn a_used_platform_assertion_learns_nothing_and_spends_nothing() {
+    let pkey = Key::new("platform-key");
+    let pjwks = json!({"keys": [pkey.jwk()]}).to_string();
+    let h = Harness::start(|wip, cfg| {
+        cfg.limits.token_requests_per_minute = 2;
+        cfg.agents
+            .push(AgentConfig::with_jwks("platform-jwt", pjwks.clone()));
+        cfg.agents
+            .push(AgentConfig::with_jwks("second-jwt", pjwks.clone()));
+        let e = &mut cfg.wag_issuers[0];
+        e.client_auth = WagClientAuth::Platform;
+        e.platform_client = Some("platform-jwt".into());
+        let mut second = wip.entry();
+        second.issuer = format!("{}/second", wip.issuer);
+        second.subject_prefix = "wag/second/".into();
+        second.client_auth = WagClientAuth::Platform;
+        second.platform_client = Some("second-jwt".into());
+        cfg.wag_issuers.push(second);
+    })
+    .await;
+    let send = |wag: String, assertion: String| {
+        let h = &h;
+        async move {
+            h.post(
+                &[
+                    ("grant_type", JWT_BEARER),
+                    ("assertion", &wag),
+                    ("scope", "tickets:read_ticket"),
+                    (
+                        "client_assertion_type",
+                        "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                    ),
+                    ("client_assertion", &assertion),
+                ],
+                &[],
+            )
+            .await
+        }
+    };
+    let used = client_assertion(&pkey, "platform-jwt");
+    let got = send(h.wip.wag("a"), used.clone()).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    let stranger = h
+        .wip
+        .wag_with(|c| c["iss"] = "https://stranger.example".into());
+    let second = h
+        .wip
+        .wag_with(|c| c["iss"] = format!("{}/second", h.wip.issuer).into());
+    let cnf = h.wip.wag_with(|c| c["cnf"] = json!({"jkt": "x"}));
+    for (what, wag) in [
+        ("an untrusted issuer", stranger.clone()),
+        ("another entry's grant", second),
+        ("a cnf claim", cnf),
+    ] {
+        let got = send(wag, used.clone()).await;
+        assert_eq!(
+            code(&got),
+            (401, "invalid_client", "client_assertion_replayed"),
+            "{what}"
+        );
+    }
+    // Nor a DPoP proof the server would refuse, checked before the assertion is recorded.
+    let got = h
+        .post(
+            &[
+                ("grant_type", JWT_BEARER),
+                ("assertion", &h.wip.wag("a")),
+                ("scope", "tickets:read_ticket"),
+                (
+                    "client_assertion_type",
+                    "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                ),
+                ("client_assertion", &used),
+            ],
+            &[("DPoP", "not-a-proof".to_string())],
+        )
+        .await;
+    assert_eq!(
+        code(&got),
+        (401, "invalid_client", "client_assertion_replayed"),
+        "a refused proof"
+    );
+    // Not counted: one more request is still under the limit of 2, and is counted.
+    let got = send(stranger, client_assertion(&pkey, "platform-jwt")).await;
+    assert_eq!(code(&got), (400, "invalid_grant", "untrusted_issuer"));
+    let got = send(h.wip.wag("b"), client_assertion(&pkey, "platform-jwt")).await;
+    assert_eq!(code(&got), (429, "rate_limited", "rate_limited"));
+    // A client that is no entry's platform is counted when refused.
+    for _ in 0..2 {
+        let got = h.bearer(h.wip.wag("c"), true).await;
+        assert_eq!(code(&got), (401, "invalid_client", "wag_platform_mismatch"));
+    }
+    let got = h.bearer(h.wip.wag("c"), true).await;
+    assert_eq!(code(&got), (429, "rate_limited", "rate_limited"));
+}
+
+/// A used platform assertion sent with a request refused before it is recorded (a `scope`
+/// claim, here) is answered as a replay and not counted; an unused one is counted.
+#[tokio::test]
+async fn an_early_refusal_counts_the_platform_once_and_never_a_replay() {
+    let pkey = Key::new("platform-key");
+    let pjwks = json!({"keys": [pkey.jwk()]}).to_string();
+    let h = Harness::start(|_, cfg| {
+        cfg.limits.token_requests_per_minute = 2;
+        cfg.agents
+            .push(AgentConfig::with_jwks("platform-jwt", pjwks.clone()));
+        let e = &mut cfg.wag_issuers[0];
+        e.client_auth = WagClientAuth::Platform;
+        e.platform_client = Some("platform-jwt".into());
+    })
+    .await;
+    let send = |wag: String, assertion: String| {
+        let h = &h;
+        async move {
+            h.post(
+                &[
+                    ("grant_type", JWT_BEARER),
+                    ("assertion", &wag),
+                    ("scope", "tickets:read_ticket"),
+                    (
+                        "client_assertion_type",
+                        "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                    ),
+                    ("client_assertion", &assertion),
+                ],
+                &[],
+            )
+            .await
+        }
+    };
+    let used = client_assertion(&pkey, "platform-jwt");
+    assert_eq!(send(h.wip.wag("a"), used.clone()).await.0, StatusCode::OK);
+    let scoped = || h.wip.wag_with(|c| c["scope"] = "x".into());
+    for _ in 0..3 {
+        let got = send(scoped(), used.clone()).await;
+        assert_eq!(
+            code(&got),
+            (401, "invalid_client", "client_assertion_replayed")
+        );
+    }
+    let got = send(scoped(), client_assertion(&pkey, "platform-jwt")).await;
+    assert_eq!(code(&got), (400, "invalid_grant", "wag_scope_unsupported"));
+    let got = send(scoped(), client_assertion(&pkey, "platform-jwt")).await;
+    assert_eq!(code(&got), (429, "rate_limited", "rate_limited"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The grant's scope through [wag_issuers.scopes] (R21), require_dpop, the entry's rate limit
+// (R25) and the metadata (R27).
+// ---------------------------------------------------------------------------------------------
+
+/// The scope map of the tests: `read` and `comment` inside the ceiling, `all` = `*:*`, `logs`
+/// outside it.
+fn scope_map() -> BTreeMap<String, Vec<CapSpec>> {
+    BTreeMap::from([
+        ("read".into(), vec![CapSpec::Short("tickets:read_*".into())]),
+        (
+            "comment".into(),
+            vec![CapSpec::Short("tickets:add_comment".into())],
+        ),
+        ("all".into(), vec![CapSpec::Short("*:*".into())]),
+        ("logs".into(), vec![CapSpec::Short("logs:query".into())]),
+    ])
+}
+
+/// R21 with a scope map: the grant's scopes narrow the ceiling, a scope mapped to more than
+/// the entry allows adds nothing, a scope the map does not hold refuses the grant whole
+/// (before any key fetch), and scopes that leave nothing are `wag_ceiling_empty`. A refusal
+/// uses nothing up (R17). The record names the scopes that narrowed.
+#[tokio::test]
+async fn the_grant_scope_narrows_the_ceiling_r21() {
+    let h = Harness::start(|_, cfg| cfg.wag_issuers[0].scopes = Some(scope_map())).await;
+    let unmapped = h.wip.wag_with(|c| c["scope"] = "read other".into());
+    let got = h.read(&unmapped).await;
+    assert_eq!(code(&got), (400, "invalid_scope", "wag_scope_unmapped"));
+    for bad in [json!(""), json!("read  comment"), json!(["read"])] {
+        let got = h.read(&h.wip.wag_with(|c| c["scope"] = bad.clone())).await;
+        assert_eq!(
+            code(&got),
+            (400, "invalid_grant", "wag_scope_invalid"),
+            "{bad}"
+        );
+    }
+    assert_eq!(h.wip.hits(), 0);
+    let empty = h.wip.wag_with(|c| c["scope"] = "logs".into());
+    let got = h.read(&empty).await;
+    assert_eq!(code(&got), (400, "invalid_scope", "wag_ceiling_empty"));
+
+    let read = h.wip.wag_with(|c| c["scope"] = "read".into());
+    let got = h.redeem(&read, &[("scope", "tickets:add_comment")]).await;
+    assert_eq!(
+        code(&got),
+        (400, "invalid_scope", "scope_exceeds_wag_ceiling")
+    );
+    // `*:*` adds nothing to the entry's ceiling.
+    let all = h.wip.wag_with(|c| c["scope"] = "all".into());
+    let got = h.redeem(&all, &[("scope", "logs:query")]).await;
+    assert_eq!(
+        code(&got),
+        (400, "invalid_scope", "scope_exceeds_wag_ceiling")
+    );
+    let got = h.redeem(&all, &[("scope", "tickets:add_comment")]).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    // The refused WAG works for what its scope allows; resource alone asks for the scope's
+    // part of the ceiling.
+    let got = h.redeem(&read, &[("resource", TICKETS)]).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    let chain = h.chain(got.1["access_token"].as_str().unwrap());
+    let caps: Vec<String> = chain.hops[0]
+        .capabilities
+        .iter()
+        .map(|c| format!("{}:{}", c.server, c.tool))
+        .collect();
+    assert_eq!(caps, ["tickets:read_*"]);
+    let roots = h.roots().await;
+    assert_args(
+        &roots[1]["record"],
+        json!({"agent": format!("{PREFIX}agent-1"), "requested": chain.hops[0].capabilities,
+               "credential": "wag", "idp": h.wip.issuer, "agent_auth": "wag",
+               "dpop_bound": false, "resources": [TICKETS],
+               "wag": {"profile": PROFILE, "sub": "agent-1", "scopes": ["read"]}}),
+    );
+    let both = h.wip.wag_with(|c| c["scope"] = "comment read".into());
+    let got = h.redeem(&both, &[("resource", LOGS)]).await;
+    assert_eq!(code(&got), (400, "invalid_target", "wag_ceiling_empty"));
+    // Without a map the claim stays refused (`a_scope_claim_is_refused`).
+}
+
+/// A limit of a mapped scope is one budget, even over two capabilities of the ceiling that
+/// each have a lower limit of their own.
+#[tokio::test]
+async fn a_scope_limit_is_one_budget() {
+    use attenuo_core::{Capability, Limits};
+    let limited = |tool: &str, calls: u64| {
+        CapSpec::Full(Capability::new("tickets", tool).with_limits(Limits {
+            calls: Some(calls),
+            ..Limits::default()
+        }))
+    };
+    let h = Harness::start(|_, cfg| {
+        let e = &mut cfg.wag_issuers[0];
+        e.capabilities = vec![limited("read_ticket", 3), limited("add_comment", 3)];
+        e.scopes = Some(BTreeMap::from([(
+            "budget".to_string(),
+            vec![limited("*", 5)],
+        )]));
+    })
+    .await;
+    let wag = h.wip.wag_with(|c| c["scope"] = "budget".into());
+    let got = h
+        .redeem(
+            &wag,
+            &[("scope", "tickets:read_ticket tickets:add_comment")],
+        )
+        .await;
+    assert_eq!(code(&got), (400, "invalid_scope", "limit_split_at_root"));
+    let got = h.redeem(&wag, &[("scope", "tickets:read_ticket")]).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+}
+
+/// `require_dpop`: a request without a DPoP proof is refused before anything is used up
+/// (R17), and with one the token is bound to its key.
+#[tokio::test]
+async fn require_dpop_binds_every_token() {
+    let h = Harness::start(|_, cfg| cfg.wag_issuers[0].require_dpop = true).await;
+    let wag = h.wip.wag("a");
+    let got = h.read(&wag).await;
+    assert_eq!(code(&got), (400, "invalid_request", "wag_dpop_required"));
+    assert_eq!(h.wip.hits(), 0);
+    let key = DpopKey::generate().unwrap();
+    let proof = key.proof(
+        "POST",
+        &format!("{BASE}/token"),
+        None,
+        OffsetDateTime::now_utc(),
+    );
+    let got = h
+        .post(
+            &[
+                ("grant_type", JWT_BEARER),
+                ("assertion", &wag),
+                ("scope", "tickets:read_ticket"),
+            ],
+            &[("DPoP", proof)],
+        )
+        .await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    assert_eq!(got.1["token_type"], "DPoP");
+    let roots = h.roots().await;
+    assert_eq!(roots[0]["record"]["dpop_bound"], true, "{}", roots[0]);
+}
+
+/// R25: `requests_per_minute` holds the whole entry, whatever `sub` each grant names, and
+/// refuses with `wag_rate_limited`; another entry goes on.
+#[tokio::test]
+async fn the_entry_rate_limit_holds_every_workload_r25() {
+    let h = Harness::start(|wip, cfg| {
+        cfg.wag_issuers[0].requests_per_minute = 3;
+        let mut b = wip.entry();
+        b.issuer = format!("{}/second", wip.issuer);
+        b.subject_prefix = "second/".into();
+        cfg.wag_issuers.push(b);
+    })
+    .await;
+    for sub in ["a", "b", "c"] {
+        assert_eq!(h.read(&h.wip.wag(sub)).await.0, StatusCode::OK, "{sub}");
+    }
+    let held = h.wip.wag("d");
+    let got = h.read(&held).await;
+    assert_eq!(code(&got), (429, "rate_limited", "wag_rate_limited"));
+    let other = h
+        .wip
+        .wag_with(|c| c["iss"] = format!("{}/second", h.wip.issuer).into());
+    assert_eq!(h.read(&other).await.0, StatusCode::OK);
+    // That the refused grant is not used up is checked in `src/idp/wag_tests.rs`, which can
+    // read the replay store.
+}
+
+/// The entry's limit is counted before its workload's: over `[limits]
+/// token_requests_per_minute` for one workload, the entry's bucket was still counted, and an
+/// entry at its limit refuses a workload that is under its own.
+#[tokio::test]
+async fn the_entry_is_counted_before_the_workload_r25() {
+    let h = Harness::start(|_, cfg| {
+        cfg.limits.token_requests_per_minute = 1;
+        cfg.wag_issuers[0].requests_per_minute = 2;
+    })
+    .await;
+    assert_eq!(h.read(&h.wip.wag("a")).await.0, StatusCode::OK);
+    let got = h.read(&h.wip.wag("a")).await;
+    assert_eq!(code(&got), (429, "rate_limited", "rate_limited"));
+    let got = h.read(&h.wip.wag("b")).await;
+    assert_eq!(code(&got), (429, "rate_limited", "wag_rate_limited"));
+}
+
+/// R27 and draft -02 §8: with an entry, the RFC 8414 document lists the WAG grant profile and
+/// the JWT bearer grant, and `none` as a client authentication method for an entry in
+/// `"none"` mode; without one it lists none of them (no ID-JAG issuer here either).
+#[tokio::test]
+async fn the_metadata_lists_the_profile_only_with_an_entry_r27() {
+    let doc = |h: &Harness| {
+        let url = h.server.url("/.well-known/oauth-authorization-server");
+        let client = h.client.clone();
+        async move {
+            client
+                .get(url)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let h = Harness::start(|_, _| {}).await;
+    let d = doc(&h).await;
+    assert_eq!(
+        d["authorization_grant_profiles_supported"],
+        json!(["urn:ietf:params:oauth:grant-profile:wag"]),
+        "{d}"
+    );
+    assert!(
+        d["grant_types_supported"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(JWT_BEARER)),
+        "{d}"
+    );
+    // An entry in "none" mode takes a grant with no client credential.
+    let none = json!("none");
+    assert!(
+        d["token_endpoint_auth_methods_supported"]
+            .as_array()
+            .unwrap()
+            .contains(&none),
+        "{d}"
+    );
+    let h = Harness::start(|_, cfg| {
+        let e = &mut cfg.wag_issuers[0];
+        e.client_auth = WagClientAuth::Platform;
+        e.platform_client = Some("platform".into());
+    })
+    .await;
+    let d = doc(&h).await;
+    assert!(
+        !d["token_endpoint_auth_methods_supported"]
+            .as_array()
+            .unwrap()
+            .contains(&none),
+        "{d}"
+    );
+    let h = Harness::start(|_, cfg| cfg.wag_issuers.clear()).await;
+    let d = doc(&h).await;
+    assert!(
+        d.get("authorization_grant_profiles_supported").is_none(),
+        "{d}"
+    );
+    assert_eq!(d["grant_types_supported"], json!([EXCHANGE]), "{d}");
+    assert!(
+        !d["token_endpoint_auth_methods_supported"]
+            .as_array()
+            .unwrap()
+            .contains(&none),
+        "{d}"
+    );
+    // With an ID-JAG issuer as well, both profiles.
+    let h = Harness::start(|_, cfg| {
+        let mut idp = idp_entry("https://idp.example", None);
+        idp.credentials = vec![attenuo_server::config::IdpCredential::IdJag];
+        cfg.idps = vec![idp];
+    })
+    .await;
+    let d = doc(&h).await;
+    assert_eq!(
+        d["authorization_grant_profiles_supported"],
+        json!([
+            "urn:ietf:params:oauth:grant-profile:id-jag",
+            "urn:ietf:params:oauth:grant-profile:wag"
+        ]),
+        "{d}"
+    );
+    let grants = d["grant_types_supported"].as_array().unwrap();
+    assert_eq!(
+        grants.iter().filter(|g| **g == json!(JWT_BEARER)).count(),
+        1,
+        "{d}"
+    );
 }
