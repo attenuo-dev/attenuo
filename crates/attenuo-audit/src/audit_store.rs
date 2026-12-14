@@ -802,6 +802,16 @@ impl dyn AuditStore {
         self.sqlite().is_empty()
     }
 
+    /// Tests: [`PostgresAudit::fail_next_chain_trusts`](crate::PostgresAudit::fail_next_chain_trusts).
+    /// Panics when the store is not the Postgres audit store.
+    #[cfg(feature = "postgres")]
+    pub fn fail_next_chain_trusts(&self, n: usize) {
+        self.as_any()
+            .downcast_ref::<crate::PostgresAudit>()
+            .expect("the hook is the Postgres audit store's")
+            .fail_next_chain_trusts(n);
+    }
+
     /// Tests: [`SqliteAudit::fail_prune_at_step`].
     pub fn fail_prune_at_step(&self, step: u8) {
         self.sqlite().fail_prune_at_step(step);

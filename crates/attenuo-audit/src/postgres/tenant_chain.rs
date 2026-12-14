@@ -1263,7 +1263,7 @@ impl AuditChainsIn for PostgresAudit {
         // A store fault from here on puts in force a trust of the chain's signer alone and
         // answers the fault: the keys this plan left out are no longer trusted (fail closed),
         // and the rows other keys signed read as unsigned until the keys are given again.
-        let imported = match self.imported_kids(tenant) {
+        let imported = match self.trust_fault().and_then(|()| self.imported_kids(tenant)) {
             Ok(i) => i,
             Err(e) => return Err(self.fail_closed(tenant, e)),
         };
@@ -2286,6 +2286,30 @@ impl PostgresAudit {
 }
 
 impl PostgresAudit {
+    /// Tests: a store fault in `chain_apply_trust` while one is armed
+    /// ([`PostgresAudit::fail_next_chain_trusts`]); `Ok` otherwise, and always in a build
+    /// without the test hooks.
+    fn trust_fault(&self) -> Result<(), AuditError> {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            let faults = &self.inner.hooks.trust_faults;
+            let mut left = faults.load(SeqCst);
+            while left > 0 {
+                match faults.compare_exchange(left, left - 1, SeqCst, SeqCst) {
+                    Ok(_) => {
+                        return Err(AuditError::Storage(
+                            "a store fault put in by a test while the chain's keys were given"
+                                .into(),
+                        ))
+                    }
+                    Err(now) => left = now,
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Put in force for the chain of `tenant` a trust of its signer alone (of nothing, when it
     /// has no signer: `chain_set_signer` leaves it none on a fault), after the store failed
     /// while its keys were given (fail closed), and give back `e`, logged. A chain given no

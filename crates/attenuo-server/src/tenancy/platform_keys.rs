@@ -30,7 +30,7 @@
 //! passed its checks is applied even when its record cannot be written, since it is how a
 //! failing signer is put right (logged and counted as unaudited); with nothing dropped there
 //! is no flag to apply only with the record. A refusal is audited as a `deny` in the platform
-//! chain.
+//! chain, and so is a swap the store failed after the record (`platform_keys_swap_failed`).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -73,13 +73,17 @@ pub(crate) struct PlatformKeysReloadBody {}
 /// (`platform_chain_not_ready`) on a node that does not hold the platform chain; 503
 /// `not_leader` on a node that may not change anything now; 422 `key_file_unreadable` (a
 /// missing signing key too: a reload never makes the platform key), `key_file_invalid`,
-/// `key_duplicate` or `keys_signer_failed` when the key cannot be read; 422
-/// `tenant_key_shared` for a key of another chain; 422 `keys_reload_drops_current` and
-/// `keys_reload_drops_audit_key` for keys that leave out a key the platform chain signs with
-/// or trusts; 503 `cluster_in_force_unrecorded` when the digests in force could not be
-/// written; 500 `platform_keys_swap_failed` when the store fails at the swap, after the
-/// record: the signer in force before is put back when it can be, and the answer says
-/// whether it was. The 422s are audited as a `deny` in the platform chain.
+/// `key_duplicate`, `keys_signer_failed`, or `tenant_key_shared` (a Vault key named as the
+/// `[issuer.vault]` key), when the key cannot be read or used; 422 `tenant_key_shared` for a
+/// key of another chain, found by the checks under the keyring lock or by the store at the
+/// swap; 422 `keys_reload_drops_current` and `keys_reload_drops_audit_key` for keys that
+/// leave out a key the platform chain signs with or trusts; 503
+/// `cluster_in_force_unrecorded` when the digests in force could not be written; 500
+/// `platform_keys_swap_failed` when the store fails at the swap, after the record: the signer
+/// and the verifying keys in force before are put back when the store allows it, and the
+/// answer says which were. The 422s and the 500 are audited as a `deny` in the platform
+/// chain, with the arguments of the keys read under the keyring lock when the lock was
+/// reached.
 pub(crate) async fn reload_platform_keys(
     State(state): State<Arc<AppState>>,
     Extension(who): Extension<AdminIdentity>,
@@ -141,14 +145,10 @@ pub(crate) async fn reload_platform_keys(
     let old_kids: BTreeSet<String> = crate::tenancy::key_reload::platform_chain_kids(&state);
     let new_signing = new.issuer.key_id();
     let new_kids: BTreeSet<String> = new.kids().into_iter().collect();
-    let refusal_args = json!({
-        "signing_kid": new_signing,
-        "previous_signing_kid": old_signing,
-        "verifying_kids": new.kids(),
-    });
     if let Some(refusal) = drop_refusal(old_signing.as_deref(), &old_kids, &new_signing, &new_kids)
     {
-        return Err(refused(&state, who, refusal_args, refusal, now).await);
+        let args = refusal_args(&new_signing, old_signing.as_deref(), &new);
+        return Err(refused(&state, who, args, refusal, now).await);
     }
     let refusal_who = who.clone();
     let done = state
@@ -156,8 +156,10 @@ pub(crate) async fn reload_platform_keys(
         .await;
     let applied = match done {
         Ok(Ok(a)) => a,
-        Ok(Err(refusal)) => {
-            return Err(refused(&state, refusal_who, refusal_args, refusal, now).await);
+        // A refusal decided under the keyring lock, or a failed swap: its `deny` carries the
+        // arguments of the keys `apply` read under the lock, not those of the first read.
+        Ok(Err(Refusal { error, args })) => {
+            return Err(refused(&state, refusal_who, args, error, now).await);
         }
         Err(e) => return Err(e),
     };
@@ -221,6 +223,23 @@ pub(crate) fn drop_refusal(
     ))
 }
 
+/// The arguments of a refusal's `deny` record: the new keys, and the signing key the
+/// platform chain held when the refusal was decided.
+fn refusal_args(new_signing: &str, old_signing: Option<&str>, new: &IssuerKeys) -> Value {
+    json!({
+        "signing_kid": new_signing,
+        "previous_signing_kid": old_signing,
+        "verifying_kids": new.kids(),
+    })
+}
+
+/// A reload [`apply`] did not put in force: the answer, and the arguments of the `deny` record
+/// that audits it.
+struct Refusal {
+    error: ApiError,
+    args: Value,
+}
+
 /// What [`apply`] did: decided from the keys the platform chain held under the keyring lock.
 struct Applied {
     audit_id: Option<uuid::Uuid>,
@@ -230,10 +249,11 @@ struct Applied {
 }
 
 /// The checks under the keyring lock, the record and the swap, on the blocking pool. `Ok(Err)`
-/// is a refusal to audit as a `deny`; `Err` an error answered as it is. Whether the reload
-/// changes anything, and what its record says, come from the keys the platform chain holds
-/// under the lock, never from the handler's first read: a takeover may have put others on it
-/// in between.
+/// is a refusal, or a swap that failed after the record, to audit as a `deny` with the
+/// arguments it carries; `Err` an error answered as it is. Whether the reload changes
+/// anything, what its record says and what a refusal's `deny` says, come from the keys the
+/// platform chain holds under the lock, never from the handler's first read: a takeover may
+/// have put others on it in between.
 fn apply(
     s: &AppState,
     reloading: tokio::sync::OwnedMutexGuard<()>,
@@ -241,7 +261,7 @@ fn apply(
     new_kids: BTreeSet<String>,
     who: AdminIdentity,
     now: OffsetDateTime,
-) -> Result<Result<Applied, ApiError>, ApiError> {
+) -> Result<Result<Applied, Refusal>, ApiError> {
     let _reloading = reloading;
     #[cfg(test)]
     if let Some(h) = s.tenancy().and_then(|t| {
@@ -258,25 +278,31 @@ fn apply(
     // From the checks to the swap: no tenant's keys reload, nor the default tenant's, can put
     // one of these keys in force meanwhile.
     let (_keyring, clash) = crate::tenancy::key_reload::lock_for_platform_keys(s, &new_kids);
-    if let Some((tenant, kid)) = clash {
-        return Ok(Err(shared(&format!("a key of tenant `{tenant}`"), &kid)));
-    }
-    let others = crate::tenancy::platform::others_now(s, &*audit);
-    if let Some(kid) = new_kids.intersection(&others).next() {
-        return Ok(Err(shared(
-            "a key of the default tenant, of the store's own chain, or of a tenant",
-            kid,
-        )));
-    }
     // The keys the platform chain holds now, read again under the lock: a takeover may have
     // put others on it since the handler's first read.
     let platform = TenantId::platform();
     let old_signing = audit.chain_signer_kid(&platform);
     let old_kids = crate::tenancy::key_reload::platform_chain_kids(s);
     let new_signing = new.issuer.key_id();
-    if let Some(refusal) = drop_refusal(old_signing.as_deref(), &old_kids, &new_signing, &new_kids)
+    let refusal = |error: ApiError| {
+        Ok(Err(Refusal {
+            error,
+            args: refusal_args(&new_signing, old_signing.as_deref(), &new),
+        }))
+    };
+    if let Some((tenant, kid)) = clash {
+        return refusal(shared(&format!("a key of tenant `{tenant}`"), &kid));
+    }
+    let others = crate::tenancy::platform::others_now(s, &*audit);
+    if let Some(kid) = new_kids.intersection(&others).next() {
+        return refusal(shared(
+            "a key of the default tenant, of the store's own chain, or of a tenant",
+            kid,
+        ));
+    }
+    if let Some(refused) = drop_refusal(old_signing.as_deref(), &old_kids, &new_signing, &new_kids)
     {
-        return Ok(Err(refusal));
+        return refusal(refused);
     }
     let changed = old_signing.as_deref() != Some(new_signing.as_str()) || new_kids != old_kids;
     let added: Vec<String> = new_kids.difference(&old_kids).cloned().collect();
@@ -299,7 +325,7 @@ fn apply(
         crate::cluster_status::ReloadRecord {
             actor: who,
             tool: TOOL,
-            arguments: args,
+            arguments: args.clone(),
             now,
             taken: Some(if changed {
                 crate::routes::Slack::Use
@@ -326,21 +352,25 @@ fn apply(
                 Ok(())
             }
         };
-        // A failed swap puts the signer in force before back in the same term: the store's
-        // swap takes the new signer off again when it cannot set the trust, which would leave
-        // the platform chain with no signer.
+        // A failed swap puts the signer and the trust in force before back in the same term:
+        // the store's swap takes the new signer off again when it cannot set the trust, which
+        // would leave the platform chain with no signer, and a store fault inside the trust's
+        // own step leaves the chain trusting its signer's key alone (on Postgres), which the
+        // store's own put-back cannot undo while the fault lasts.
+        let trust_before = audit.chain_trust(&platform);
         let installed = s.leadership.change_memory(|_| {
             crate::tenancy::platform::install_with(&*audit, &new, &before_trust)
                 .map(|()| s.platform_chain().installed(&new))
                 .map_err(|e| {
-                    let back = audit
-                        .chain_set_signer(&TenantId::platform(), s.platform_chain().signer())
+                    let signer = audit
+                        .chain_set_signer(&platform, s.platform_chain().signer())
                         .map(drop);
-                    (e, back)
+                    let trust = audit.chain_apply_trust(&platform, trust_before);
+                    (e, PutBack { signer, trust })
                 })
         })?;
         if let Err((e, back)) = installed {
-            return swap_failed(&e, back);
+            return Ok(Err(swap_failed(&e, &back, args)));
         }
     }
     if let Some(w) = in_force {
@@ -359,42 +389,67 @@ fn apply(
     }))
 }
 
-/// The answer to a swap that failed (`e`), once the signer in force before is put back: the
-/// store's swap takes the new signer off again when it cannot set the trust, which would leave
-/// the platform chain with no signer. A key another chain holds is a refusal (`422
-/// tenant_key_shared`, audited as a `deny`), and nothing is changed but the record written
-/// before the swap. Anything else is a store fault: `500 platform_keys_swap_failed`, which says
-/// whether the signer was put back.
-fn swap_failed(
-    e: &anyhow::Error,
-    back: Result<(), attenuo_audit::AuditError>,
-) -> Result<Result<Applied, ApiError>, ApiError> {
-    if let Err(b) = &back {
+/// What putting back the keys in force before a failed swap gave: the signer's step and the
+/// trust's step, each on its own.
+struct PutBack {
+    signer: Result<(), attenuo_audit::AuditError>,
+    trust: Result<(), attenuo_audit::AuditError>,
+}
+
+/// The refusal of a swap that failed (`e`), once the signer and the trust in force before were
+/// put back as far as the store allowed (`back`), with `args` (the reload's record's) for its
+/// `deny`. A key another chain holds, with both put back, is `422 tenant_key_shared`, and
+/// nothing is changed but the record written before the swap. Anything else is a store fault:
+/// `500 platform_keys_swap_failed`, whose message says what was put back and what was not.
+fn swap_failed(e: &anyhow::Error, back: &PutBack, args: Value) -> Refusal {
+    if let Err(b) = &back.signer {
         tracing::error!(error = %b, "the platform chain's signer could not be put back after a failed swap");
     }
-    if crate::tenancy::platform::is_key_shared(e) && back.is_ok() {
+    if let Err(b) = &back.trust {
+        tracing::error!(error = %b, "the platform chain's verifying keys could not be put back after a failed swap");
+    }
+    let both = back.signer.is_ok() && back.trust.is_ok();
+    if crate::tenancy::platform::is_key_shared(e) && both {
         tracing::warn!(error = %format!("{e:#}"), "the platform keys reload was refused at its swap");
-        return Ok(Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "tenant_key_shared",
-            format!("{e:#}; {UNCHANGED}"),
-        )));
+        return Refusal {
+            error: ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "tenant_key_shared",
+                format!("{e:#}; {UNCHANGED}"),
+            ),
+            args,
+        };
     }
     tracing::error!(error = %format!("{e:#}"), "the platform keys reload failed at its swap");
-    let state = if back.is_ok() {
-        "the signer and the verifying keys in force before were put back"
-    } else {
-        "the platform chain may have no signer now (it writes nothing until it has one): reload \
-         again, or restart the node"
+    let state = match (back.signer.is_ok(), back.trust.is_ok()) {
+        (true, true) => "the signer and the verifying keys in force before were put back",
+        (true, false) => {
+            "the signer in force before was put back, but its verifying keys were not: the \
+             platform chain may trust its signing key alone now, so checkpoints of its retired \
+             keys do not verify: reload again, or restart the node"
+        }
+        (false, true) => {
+            "the verifying keys in force before were put back, but the signer was not: the \
+             platform chain may have no signer now (it writes nothing until it has one): reload \
+             again, or restart the node"
+        }
+        (false, false) => {
+            "neither the signer nor the verifying keys in force before could be put back: the \
+             platform chain may have no signer and trust no key now (it writes nothing until it \
+             has a signer): reload again, or restart the node"
+        }
     };
-    Err(ApiError::new(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "platform_keys_swap_failed",
-        format!(
-            "the platform chain's new keys could not be put in force ({e:#}); {state}. The \
-             reload's record was written before the swap"
+    Refusal {
+        error: ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "platform_keys_swap_failed",
+            format!(
+                "the platform chain's new keys could not be put in force ({e:#}); {state}. The \
+                 reload's record was written before the swap"
+            ),
         ),
-    ))
+        args,
+    }
 }
 
 /// `422 tenant_key_shared` for `kid`, a key of `whose`.

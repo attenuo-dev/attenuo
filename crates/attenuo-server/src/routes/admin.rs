@@ -1709,9 +1709,20 @@ pub(crate) async fn audit_verify_in(
             let mut report = view.audit.verify_chain_signed(&keys)?;
             // A key reload between taking the keys and reading the log can leave a checkpoint
             // signed by a key the snapshot does not hold yet: check once more with the keys
-            // in force.
-            let (now, now_generation) = view.checkpoint_keys(s);
-            if !report.ok && now_generation != generation {
+            // in force. A tenant's reload swaps the keys here before the chain's signer, so a
+            // new generation says so. The platform key's reload puts the signer on the store
+            // first and its keys here right after: a store whose signer the keys here lack
+            // is in that moment, and the check waits for the reload to end.
+            let (mut now, now_generation) = view.checkpoint_keys(s);
+            let behind = view.tenant().is_none()
+                && view
+                    .audit
+                    .checkpoint_signer_kid()
+                    .is_some_and(|kid| !now.contains(&kid));
+            if !report.ok && (now_generation != generation || behind) {
+                if behind {
+                    now = s.platform_chain().checkpoint_keys_settled().0;
+                }
                 report = view.audit.verify_chain_signed(&now)?;
             }
             let span_count_mismatches = match view.tenant() {

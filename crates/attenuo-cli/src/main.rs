@@ -2066,6 +2066,20 @@ fn chain_json(chain: &attenuo_audit::ChainRef) -> Value {
     })
 }
 
+/// Whether a file verified as `chain` vouches for the form its header gives (`report` is
+/// the file's): it starts at the chain's genesis (seq 1, with the genesis value of that form),
+/// or it holds the first of an imported chain's own rows, which must be its `tenant.import`
+/// record under a checkpoint of the tenant's own keys. Otherwise the form is only what the
+/// header states, and nothing signs the header.
+fn form_signed(chain: &attenuo_audit::ChainRef, report: &attenuo_audit::ExportReport) -> bool {
+    let meta = chain.meta();
+    let v2_from = meta.v2_from_seq();
+    let holds_boundary = meta.is_imported()
+        && report.first_seq.is_some_and(|f| f <= v2_from)
+        && report.last_seq.is_some_and(|l| v2_from <= l);
+    report.from_genesis || holds_boundary
+}
+
 /// The key files of `audit verify --file`: `--jwks`, and `--source-jwks` with
 /// `--imported-through` (clap gives neither without the other).
 #[derive(Debug, Clone, Copy)]
@@ -2190,6 +2204,7 @@ async fn audit_verify_files(
             .with_context(|| format!("{}", files[i].display()))?;
         let mut v = serde_json::to_value(&report)?;
         v["chain"] = chain_json(&chains[i]);
+        v["chain"]["form_signed"] = json!(form_signed(&chains[i], &report));
         let mut file_ok = report.report.ok;
         if let Some((checkpoints, anchors)) = &shipped {
             let cross = attenuo_audit::cross_check(export, checkpoints, &keys);
@@ -2402,11 +2417,16 @@ fn export_lines(v: &Value) -> Vec<String> {
         .filter(|c| c.is_object() && c["name"] != attenuo_core::tenant::DEFAULT_TENANT)
     {
         out.push(format!(
-            "chain: {} (genesis_version {}, base_seq {}, v2_from_seq {})",
+            "chain: {} (genesis_version {}, base_seq {}, v2_from_seq {}){}",
             c["name"].as_str().unwrap_or("?"),
             c["genesis_version"],
             c["base_seq"],
-            c["v2_from_seq"]
+            c["v2_from_seq"],
+            if c["form_signed"] == false {
+                ", as the header states, not signed"
+            } else {
+                ""
+            }
         ));
     }
     match (v["first_seq"].as_u64(), v["last_seq"].as_u64()) {
