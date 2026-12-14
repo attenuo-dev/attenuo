@@ -2273,11 +2273,22 @@ fn a_panicking_prune_hook_skips_nothing_after_it() {
 /// at every=10 while one prunes through a checkpoint (both handles take turns), runs the
 /// other's prune steps and timer checkpoints, and the key is swapped under the first. Each
 /// handle's checks see the other's appends, prunes and checkpoints: none of them latches,
-/// and the log verifies. The writers append their 1,500 each at least, and go on until the
-/// pruner has pruned once (up to a limit), so a prune always overlaps the appends however
-/// fast the machine is.
+/// and the log verifies. The writers append their 1,500 each at least, go on until the
+/// pruner has pruned once, and then append 200 more each, so a prune always has appends
+/// before and after it however fast the machine is.
+///
+/// A prune signs with no transaction open and writes nothing when the head moved meanwhile
+/// (`chain_engine::prune_commit`). The appends of the pruning handle wait for it, but the
+/// other handle's do not, so on a machine that appends fast enough a prune here can lose
+/// every time. After `PRUNE_LOSSES` such losses in a row the pruner holds the writers back
+/// for one attempt (`turn`), which that attempt then wins: the losses before it are the
+/// overlap, and the test no longer depends on the machine's speed.
 #[test]
 fn two_handles_pruning_and_appending_under_load_never_latch() {
+    /// Losses in a row after which the pruner holds the writers back for one attempt.
+    const PRUNE_LOSSES: u32 = 20;
+    /// Appends each writer makes after the first prune.
+    const AFTER_PRUNE: i64 = 200;
     let issuer = issuer();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("two.sqlite");
@@ -2296,32 +2307,46 @@ fn two_handles_pruning_and_appending_under_load_never_latch() {
     // Set by the pruner once a prune has gone through; the writers keep appending until then.
     let pruned_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let give_up = Instant::now() + Duration::from_secs(120);
+    // Read by a writer around each append, written by the pruner for one attempt.
+    let turn = Arc::new(std::sync::RwLock::new(()));
+    // Prunes refused because the head moved, and appends made after the first prune.
+    let moved = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let writers: Vec<_> = (0..4_i64)
         .map(|t| {
             let log = if t % 2 == 0 { a.clone() } else { b.clone() };
             let pruned_once = pruned_once.clone();
+            let turn = turn.clone();
             std::thread::spawn(move || {
                 let mut errors = Vec::new();
                 let mut i = 0;
-                while i < 1500
-                    || (!pruned_once.load(std::sync::atomic::Ordering::Relaxed)
-                        && Instant::now() < give_up)
-                {
+                let mut after = 0;
+                while i < 1500 || after < AFTER_PRUNE {
+                    let pruned = pruned_once.load(std::sync::atomic::Ordering::Relaxed);
+                    if i >= 1500 && !pruned && Instant::now() >= give_up {
+                        break;
+                    }
+                    let held = turn.read().unwrap();
                     if let Err(e) = log.append(record(t * 1_000_000 + i)) {
                         errors.push(e.to_string());
                     }
+                    drop(held);
                     i += 1;
+                    if i > 1500 && pruned {
+                        after += 1;
+                    }
                 }
-                errors
+                (errors, after)
             })
         })
         .collect();
     let pruner = {
         let (a, b, stop) = (a.clone(), b.clone(), stop.clone());
         let pruned_once = pruned_once.clone();
+        let (turn, moved) = (turn.clone(), moved.clone());
         std::thread::spawn(move || {
             let mut pruned = 0_u32;
             let mut n = 0_u32;
+            let mut losses = 0_u32;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 n += 1;
                 let (log, other) = if n.is_multiple_of(2) {
@@ -2330,13 +2355,25 @@ fn two_handles_pruning_and_appending_under_load_never_latch() {
                     (&b, &a)
                 };
                 let cps = checkpoint_seqs(log);
-                if cps.len() > 3
-                    && log
-                        .prune_through(cps[cps.len() / 2], None, &limits(), prune_record)
-                        .is_ok()
-                {
-                    pruned += 1;
-                    pruned_once.store(true, std::sync::atomic::Ordering::Relaxed);
+                if cps.len() > 3 {
+                    // After enough losses in a row, the writers wait for this one attempt.
+                    let alone = (losses >= PRUNE_LOSSES).then(|| turn.write().unwrap());
+                    match log.prune_through(cps[cps.len() / 2], None, &limits(), prune_record) {
+                        Ok(_) => {
+                            pruned += 1;
+                            losses = 0;
+                            pruned_once.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Err(e)
+                            if e.to_string()
+                                .contains("changed between the prune's signatures") =>
+                        {
+                            losses += 1;
+                            moved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Err(_) => {}
+                    }
+                    drop(alone);
                 }
                 while let Ok(s) = other.prune_step(200) {
                     if s.done || s.through_seq.is_none() {
@@ -2358,10 +2395,13 @@ fn two_handles_pruning_and_appending_under_load_never_latch() {
             }
         })
     };
-    let errors: Vec<String> = writers
-        .into_iter()
-        .flat_map(|w| w.join().unwrap())
-        .collect();
+    let mut errors = Vec::new();
+    let mut after_prune = 0;
+    for w in writers {
+        let (e, after) = w.join().unwrap();
+        errors.extend(e);
+        after_prune += after;
+    }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let pruned = pruner.join().unwrap();
     swapper.join().unwrap();
@@ -2375,7 +2415,14 @@ fn two_handles_pruning_and_appending_under_load_never_latch() {
     );
     assert!(
         pruned > 0,
-        "no prune ran, though the writers kept appending for up to two minutes"
+        "no prune ran, though the writers kept appending for up to two minutes \
+         ({} prunes lost to a moved head)",
+        moved.load(std::sync::atomic::Ordering::Relaxed)
+    );
+    assert_eq!(
+        after_prune,
+        4 * AFTER_PRUNE,
+        "every writer appends after the first prune"
     );
     for log in [&a, &b] {
         let stats = log.signer_stats();

@@ -18,7 +18,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ## [0.4.1] - 2026-12-14
 
-0.4.1 is a small patch release after 0.4.0. It changes no product behaviour, has no BREAKING entries and no schema change: the database stays at schema version 21, so there is nothing to migrate and nothing to do when you upgrade from 0.4.0. It fixes tests so the suite runs on a machine with one loopback address, such as macOS, and makes one prune test steadier. It points the documentation and the one-command demo at the 0.4.0 release and image. It is also the first release whose npm package is published through trusted publishing, with no stored token.
+0.4.1 is a small patch release after 0.4.0. It changes no product behaviour, has no BREAKING entries and no schema change: the database stays at schema version 21, so there is nothing to migrate and nothing to do when you upgrade from 0.4.0. It fixes tests so the suite runs on a machine with one loopback address, such as macOS, and makes one prune test independent of the machine's speed. It points the documentation and the one-command demo at the 0.4.0 release and image. It is also the first release whose npm package is published through trusted publishing, with no stored token.
 
 ### Changed
 
@@ -28,7 +28,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ### Fixed
 
-- Tests: the suite runs on a machine with one loopback address, such as macOS. The tests that need a second loopback address (`127.0.1.0` and up) skip with one line saying why where the system has only `127.0.0.1`; on Linux they still fail when the address is missing. The test of two log handles pruning and appending at once now keeps appending until a prune has gone through, so a prune always overlaps the appends however fast the machine is.
+- Tests: the suite runs on a machine with one loopback address, such as macOS. The tests that need a second loopback address (`127.0.1.0` and up) skip with one line saying why where the system has only `127.0.0.1`; on Linux they still fail when the address is missing. The test of two log handles pruning and appending at once no longer depends on the machine's speed. A prune writes nothing when the head moved between its signatures and its transaction, and the appends of the other handle do not wait for it, so on a machine that appends fast enough every prune of that test lost. The writers now keep appending until a prune has gone through, the pruner holds them back for one attempt after 20 losses in a row, and every writer appends again after the first prune. A server is the only writer of its file ([ADR-0038](docs/decisions/0038-single-writer-latch.md)), so this was the test's race, not the server's.
 
 ## [0.4.0] - 2026-12-12
 
