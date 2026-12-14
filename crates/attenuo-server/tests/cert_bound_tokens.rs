@@ -4231,6 +4231,26 @@ async fn workload_authorization_grants_with_client_certificates() {
         .await;
     assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
     assert_eq!(a.code(), WITH_DPOP);
+    // Refused before the WAG is read: even a WAG that would fail verification.
+    let t = now().unix_timestamp();
+    let forged = h.idp.key.sign_jws(
+        &json!({"alg": "EdDSA", "kid": "wl-1", "typ": "oauth-wag+jwt"}),
+        &json!({"iss": "https://wip-a.test", "aud": ISSUER, "sub": "w2", "iat": t,
+                "exp": t + 200, "jti": uuid::Uuid::new_v4().to_string()}),
+    );
+    let proof = vec![(
+        "DPoP",
+        key.proof("POST", &format!("{PUBLIC_URL}/token"), None, now()),
+    )];
+    let a = h
+        .token(
+            Via::Native(Some(&c.planner)),
+            &wag_body(&forged, json!({"client_id": "planner"})),
+            &proof,
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    assert_eq!(a.code(), WITH_DPOP);
     assert_eq!(h.count("token.root").await, roots);
 
     // "none": a client id with a certificate is a client credential.

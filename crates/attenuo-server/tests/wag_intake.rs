@@ -1454,7 +1454,15 @@ async fn the_default_ttl_bounds_the_token_too() {
         cfg.wag_issuers[0].max_token_ttl_seconds = 3600;
     })
     .await;
-    let got = h.read(&h.wip.wag("a")).await;
+    let got = h
+        .redeem(
+            &h.wip.wag("a"),
+            &[
+                ("scope", "tickets:read_ticket"),
+                ("requested_ttl_seconds", "3600"),
+            ],
+        )
+        .await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);
     let e = got.1["expires_in"].as_u64().unwrap();
     assert!(e <= 60, "{e}");
