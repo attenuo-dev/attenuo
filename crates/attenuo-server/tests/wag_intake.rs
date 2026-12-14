@@ -2140,7 +2140,10 @@ async fn require_dpop_binds_every_token() {
         OffsetDateTime::now_utc(),
     );
     let got = with_proof(wag.clone(), elsewhere).await;
-    assert_eq!(code(&got), (401, "invalid_dpop_proof", "invalid_dpop_proof"));
+    assert_eq!(
+        code(&got),
+        (401, "invalid_dpop_proof", "invalid_dpop_proof")
+    );
     let proof = key.proof(
         "POST",
         &format!("{BASE}/token"),
@@ -2383,7 +2386,8 @@ async fn the_nonce_round_trip_counts_once() {
         }
     };
     let url = format!("{BASE}/token");
-    let (status, headers, body) = send(key.proof("POST", &url, None, OffsetDateTime::now_utc())).await;
+    let (status, headers, body) =
+        send(key.proof("POST", &url, None, OffsetDateTime::now_utc())).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"], "use_dpop_nonce", "{body}");
     let nonce = headers["dpop-nonce"].to_str().unwrap().to_owned();
@@ -2512,7 +2516,10 @@ async fn a_refused_proof_spends_no_platform_assertion() {
             OffsetDateTime::now_utc(),
         );
         let got = send(vec![("DPoP", elsewhere)]).await;
-        assert_eq!(code(&got), (401, "invalid_dpop_proof", "invalid_dpop_proof"));
+        assert_eq!(
+            code(&got),
+            (401, "invalid_dpop_proof", "invalid_dpop_proof")
+        );
     }
     let got = send(vec![]).await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);

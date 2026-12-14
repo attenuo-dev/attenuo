@@ -140,7 +140,9 @@ async fn main() -> anyhow::Result<()> {
             get(move |Query(q): Query<HashMap<String, String>>| async move {
                 eprintln!(
                     "GET /demo/wag (sub {})",
-                    q.get("sub").map_or("agent-1", String::as_str).escape_debug()
+                    q.get("sub")
+                        .map_or("agent-1", String::as_str)
+                        .escape_debug()
                 );
                 match mint.grant(&q) {
                     Ok(t) => Ok(([(header::CONTENT_TYPE, "text/plain")], t)),
