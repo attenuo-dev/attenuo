@@ -130,7 +130,7 @@
   - [ADR-0039: Multi-tenancy and console SSO](decisions/0039-multi-tenancy-and-console-sso.md)
   - [ADR-0040: Customer-held encryption keys](decisions/0040-customer-held-encryption-keys.md)
   - [ADR-0041: Cloud KMS and HSM signers](decisions/0041-cloud-kms-and-hsm-signers.md)
-  - [ADR-0042: Workload Authorization Grant intake](decisions/0042-workload-authorization-grant-intake.md)
+  - [ADR-0042: Workload Authorization Grant intake (proposed; first part built, experimental)](decisions/0042-workload-authorization-grant-intake.md)
 
 # Research
 

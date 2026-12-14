@@ -20,7 +20,7 @@ The full design, the threat list and the PR split are in [design/wag-intake.md](
 
 ## Decision Drivers
 
-- Nothing changes for a deployment that does not configure it. Off unless configured.
+- Nothing changes for a deployment that does not configure it, except two refusals that apply to every deployment: a token whose header `typ` is `oauth-wag+jwt` is refused as an `actor_token` and as a client assertion. Off unless configured.
 - The draft will change. A server must say which revision it implements, and a config written for one revision must not be read as another.
 - Token type confusion is the main new risk: a WAG, an ID-JAG, an ID token, an actor token and a client assertion can share an issuer, a key and an audience. Each must be accepted only where it is meant to be.
 - P1 of RFC-0001 (a verified originating principal on every hop) must still hold, with no change to the token's wire format in the first version.
@@ -62,7 +62,7 @@ The decision has these parts. Each one says whether it follows the draft or is a
 - Good, because the type confusion fixes (WAG as actor token or client assertion) hold even for deployments that never configure the feature. For those deployments the `/token` intake answers as before; the only change is that a token with this `typ` is refused as an actor token and as a client assertion.
 - Bad, because with `client_auth = "none"` a stolen WAG is a bearer credential until it is used or expires, as the draft says (§10). Single use and the lifetime bound limit that; DPoP on the request binds the attenuo token, not the WAG.
 - Bad, because the workload sits where the user sits in the chain. A policy that assumes a human user (for example `mfa`) treats it as one who did not use a second factor. Policies must be written with that in mind.
-- Bad, because every first-seen agent creates a lease and a replay marker. A per-entry rate limit is not built yet (it comes in a later change); until then only the per-agent and per-address limits of `[limits]` bound it. A cap on new agents per entry is not in the first version.
+- Bad, because every first-seen agent creates a lease and a replay marker. What bounds them: each entry's workloads are counted by `[limits] token_requests_per_minute` in a rate table of the entry's own (`rate_limit_max_keys` divided among the entries, apart from the `[[agents]]` table), so a full table refuses only that entry's new workloads; and the entries together hold at most half of the replay store's markers, each an even part, so an entry at its part is refused `replay_cache_full` while client assertions, actor tokens, other credentials and the other entries go on. The marker count is kept per process from its start, so after a restart or across the nodes of a cluster an entry can hold its part again on top of earlier markers. A per-entry rate limit of its own comes in a later change; a cap on new agents per entry is not in the first version.
 - Neutral, because the draft may change in ways that make this design wrong. The profile pin and the experimental mark are what let attenuo follow it.
 
 ### Confirmation
@@ -98,6 +98,7 @@ The decision has these parts. Each one says whether it follows the draft or is a
 
 ## More Information
 
+- Status: proposed; first part built, experimental. The design page says which parts are built and which come later.
 - Source: draft-carleton-workload-authz-grant-02, its full plain text, read on 14 December 2026. The design's section 1 sums it up, with the draft's section numbers.
 - Related: ADR-0007 (actor tokens), ADR-0022 and ADR-0025 (certificate binding), ADR-0031 (discovery metadata), ADR-0032 (resource indicators), ADR-0039 (tenancy).
 - Revisit when a new revision of the draft is published, when a working group adopts it, or when §9's open issues (proof of possession, replay) are settled.

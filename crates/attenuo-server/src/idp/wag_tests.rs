@@ -328,6 +328,9 @@ fn subject_prefixes_cannot_collide_r19() {
         ("a\nb/", "control character"),
         ("urn:attenuo:x/", "reserved"),
         ("urn:", "reserved"),
+        // As at request time, in any case.
+        ("URN:Attenuo:x/", "reserved"),
+        ("Urn:", "reserved"),
         ("atten", "reserved agent id"),
         ("w\u{202e}/", "invisible formatting character"),
     ] {
@@ -373,13 +376,15 @@ fn subject_prefixes_cannot_collide_r19() {
     }];
     assert!(refusal(&c).contains("[[actor_trust]]"));
 
-    // A SPIFFE `[[actor_trust]]` entry in `sub` or `spiffe_path` mode: its agent ids start
-    // with the trust domain's ID, which a prefix may neither start nor cover.
+    // A SPIFFE `[[actor_trust]]` entry in `sub` mode: its agent ids start with the trust
+    // domain's ID, which a prefix may neither start nor cover. In `spiffe_path` mode they are
+    // the IDs' paths alone, which the start cannot list: the request-time check refuses them.
     for mode in [SubjectToAgent::Sub, SubjectToAgent::SpiffePath] {
+        let sub_mode = mode == SubjectToAgent::Sub;
         for (prefix, refused) in [
-            ("spiffe://example.org/", true),
-            ("spiffe://example.org/ns/", true),
-            ("spiffe://", true),
+            ("spiffe://example.org/", sub_mode),
+            ("spiffe://example.org/ns/", sub_mode),
+            ("spiffe://", sub_mode),
             ("spiffe://example.net/", false),
             ("wag/", false),
         ] {
@@ -835,4 +840,134 @@ fn the_draft_values_are_in_one_place() {
     assert_eq!(PROFILES, [PROFILE_DRAFT_02]);
     assert_eq!(WAG_TYP, "oauth-wag+jwt");
     assert_eq!(GRANT_PROFILE, "urn:ietf:params:oauth:grant-profile:wag");
+}
+
+/// The entries' workload tables: `rate_limit_max_keys` divided among the entries, at least one
+/// key each; none when the limit is off.
+#[test]
+fn each_entry_has_a_workload_table_of_its_own() {
+    let mut limits = crate::config::LimitsSection {
+        token_requests_per_minute: 5,
+        rate_limit_max_keys: 10,
+        ..Default::default()
+    };
+    let t = std::time::Instant::now();
+    let table = workload_table(&limits, 3).unwrap();
+    for i in 0..3 {
+        assert_eq!(
+            table.admit(&format!("w{i}"), t),
+            crate::limits::Verdict::Admit
+        );
+    }
+    assert!(matches!(
+        table.admit("w3", t),
+        crate::limits::Verdict::Full { .. }
+    ));
+    limits.rate_limit_max_keys = 2;
+    let table = workload_table(&limits, 3).unwrap();
+    assert_eq!(table.admit("w0", t), crate::limits::Verdict::Admit);
+    limits.token_requests_per_minute = 0;
+    assert!(workload_table(&limits, 3).is_none());
+}
+
+/// An entry's share of replay markers: half the store's capacity divided among the entries; a
+/// place not kept is given back, a kept one lasts until its marker expires.
+#[test]
+fn an_entry_holds_at_most_its_share_of_markers() {
+    assert_eq!(marker_share(1), crate::replay::DEFAULT_REPLAY_CAPACITY / 2);
+    assert_eq!(marker_share(4), crate::replay::DEFAULT_REPLAY_CAPACITY / 8);
+    let share = Arc::new(MarkerShare::new(2));
+    let a = share.take(100, 10).unwrap();
+    a.keep();
+    let b = share.take(200, 10).unwrap();
+    assert!(share.take(300, 10).is_none());
+    drop(b);
+    assert_eq!(share.held(10), 1);
+    share.take(200, 10).unwrap().keep();
+    assert!(share.take(300, 99).is_none());
+    // At 100 the first marker has expired.
+    share.take(300, 100).unwrap().keep();
+    assert_eq!(share.held(100), 2);
+    assert_eq!(share.held(300), 0);
+}
+
+/// Through `POST /token`: a server with one `[[wag_issuers]]` entry (inline keys), its router
+/// and state, and the entry's WIP.
+fn wag_server(edit: impl FnOnce(&mut Config, &Wip)) -> (axum::Router, Arc<crate::AppState>, Wip) {
+    let wip = Wip::new("k1");
+    let mut cfg = config(vec![entry(&wip)]);
+    cfg.issuer.audience = "attenuo-test".into();
+    cfg.policy.catalog = std::collections::BTreeMap::from([(
+        "tickets".to_string(),
+        std::collections::BTreeMap::from([(
+            "read_ticket".to_string(),
+            attenuo_policy::ToolAttrs::new(),
+        )]),
+    )]);
+    edit(&mut cfg, &wip);
+    let (router, state) = crate::build(&cfg).unwrap();
+    (router, state, wip)
+}
+
+/// A WAG for `sub`, valid now.
+fn live_wag(wip: &Wip, sub: &str) -> String {
+    let t = OffsetDateTime::now_utc().unix_timestamp();
+    let mut c = claims(sub);
+    c["iat"] = (t - 5).into();
+    c["exp"] = (t + 200).into();
+    wip.sign(&c)
+}
+
+/// `POST /token` with `wag`, asking for `tickets:read_ticket`: (status, body).
+async fn redeem(router: &axum::Router, wag: &str) -> (u16, Value) {
+    use tower::ServiceExt as _;
+    let body = serde_urlencoded::to_string([
+        ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+        ("assertion", wag),
+        ("scope", "tickets:read_ticket"),
+    ])
+    .unwrap();
+    let req = axum::http::Request::post("/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// One entry's grants cannot fill the replay store: at its share it is refused `503
+/// replay_cache_full`, a WAG used before is still answered as a replay, and once a grant is
+/// refused for the share nothing of it is used (the same WAG works when room comes back).
+#[tokio::test]
+async fn an_entry_at_its_share_of_markers_is_refused() {
+    let (router, state, wip) = wag_server(|_, _| {});
+    let tenant = state.tenants().default_tenant();
+    let share = Arc::clone(&tenant.wags.entries[0].markers);
+    share.set_cap(2);
+    let first = live_wag(&wip, "a");
+    for wag in [first.clone(), live_wag(&wip, "b")] {
+        let got = redeem(&router, &wag).await;
+        assert_eq!(got.0, 200, "{}", got.1);
+    }
+    let third = live_wag(&wip, "c");
+    let got = redeem(&router, &third).await;
+    assert_eq!(
+        (got.0, got.1["error_description"].as_str()),
+        (503, Some("replay_cache_full")),
+        "{}",
+        got.1
+    );
+    let got = redeem(&router, &first).await;
+    assert_eq!(got.1["error_description"], "replayed", "{}", got.1);
+    assert_eq!(share.held(OffsetDateTime::now_utc().unix_timestamp()), 2);
+    share.set_cap(3);
+    let got = redeem(&router, &third).await;
+    assert_eq!(got.0, 200, "{}", got.1);
 }

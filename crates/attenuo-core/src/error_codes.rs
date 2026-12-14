@@ -123,7 +123,7 @@ const NO_RPC: &[JsonRpc] = &[];
 #[rustfmt::skip]
 pub const ERROR_CODES: &[ErrorCode] = &[
     e("actor_control_character", BAD_REQUEST, NO_RPC, "The exchange's `actor` holds a control character (U+0000 to U+001F, U+007F to U+009F)."),
-    e("actor_mismatch", BAD_REQUEST, NO_RPC, "The authenticated agent or actor token is not the request's `actor`."),
+    e("actor_mismatch", BAD_REQUEST, NO_RPC, "The authenticated agent, actor token or Workload Authorization Grant (`subject_prefix` + `sub`) is not the request's `actor`."),
     e("actor_not_permitted", BAD_REQUEST, NO_RPC, "The actor is not in the parent token's `may_act`."),
     e("actor_token_audience_mismatch", BAD_REQUEST, NO_RPC, "The actor token's audience is not this server."),
     e("actor_token_bad_signature", BAD_REQUEST, NO_RPC, "The actor token's signature does not verify."),
@@ -290,7 +290,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("missing_token", BEARER, &[j(UNAUTHORIZED, 401)], "No credential was sent."),
     e("multiple_client_auth", BAD_REQUEST, NO_RPC, "Client credentials were sent in more than one way (HTTP Basic and the body, or a secret and a client assertion)."),
     e("no_agents_configured", BAD_CLIENT, NO_RPC, "No `[[agents]]` are configured, so no agent can authenticate."),
-    e("no_capabilities_requested", BAD_REQUEST, NO_RPC, "The token request (`POST /token`, `POST /admin/root-token`) asks for no capability (for a Workload Authorization Grant: and names no `resource`)."),
+    e("no_capabilities_requested", BAD_REQUEST, NO_RPC, "The token request (`POST /token`, `POST /admin/root-token`) asks for no capability (for a Workload Authorization Grant: and is not a bare `resource` with no `scope` or `authorization_details`)."),
     e("no_lifetime_left", BAD_REQUEST, NO_RPC, "The new token would expire immediately: a cap on its lifetime (the actor token's `exp`, or the `notAfter` of the TLS client certificate it is bound to) leaves under a second."),
     e("no_peps_configured", BAD_CLIENT, NO_RPC, "No `[[peps]]` are configured, so no PEP can authenticate."),
     e("no_root_grant", &[r(403, "no_root_grant"), r(400, "invalid_scope")], NO_RPC, "No `[[root_grants]]` entry covers the agent and user."),
@@ -390,7 +390,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("wag_cnf_unsupported", BAD_GRANT, NO_RPC, "A Workload Authorization Grant (`[[wag_issuers]]`, experimental) has a `cnf` claim: no binding of a WAG is defined, so it is refused rather than read as a bearer WAG."),
     e("wag_lifetime_invalid", BAD_GRANT, NO_RPC, "A Workload Authorization Grant (`[[wag_issuers]]`, experimental): its `exp` is not after its `iat`."),
     e("wag_lifetime_too_long", BAD_GRANT, NO_RPC, "A Workload Authorization Grant (`[[wag_issuers]]`, experimental): its `exp` minus `iat` is over the entry's `max_assertion_lifetime_seconds`."),
-    e("wag_platform_mismatch", BAD_CLIENT, NO_RPC, "A Workload Authorization Grant from a `[[wag_issuers]]` entry with `client_auth = \"platform\"` (experimental): the client authenticated, but not as the entry's `platform_client`."),
+    e("wag_platform_mismatch", BAD_CLIENT, NO_RPC, "A Workload Authorization Grant from a `[[wag_issuers]]` entry with `client_auth = \"platform\"` (experimental): the client authenticated, but not as the entry's `platform_client` (when every entry is `\"platform\"`: not as any entry's)."),
     e("wag_scope_unsupported", BAD_GRANT, NO_RPC, "A Workload Authorization Grant (`[[wag_issuers]]`, experimental) has a `scope` claim. The entry cannot read scopes yet, so the platform must issue the grant without one."),
     e("wag_subject_invalid", BAD_GRANT, NO_RPC, "A Workload Authorization Grant (`[[wag_issuers]]`, experimental): its `sub` is empty, longer than 255 bytes with the entry's `subject_prefix`, holds a control or invisible formatting character, or starts or ends with white space."),
     e("wrong_user", &[r(403, "wrong_user")], NO_RPC, "The ID token is another user's."),

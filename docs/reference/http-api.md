@@ -52,7 +52,7 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `code` | REST status (`error`) | JSON-RPC (HTTP status) | Deny `reason` | Meaning |
 | --- | --- | --- | --- | --- |
 | `actor_control_character` | 400 `invalid_request` |  |  | The exchange's `actor` holds a control character (U+0000 to U+001F, U+007F to U+009F). |
-| `actor_mismatch` | 400 `invalid_request` |  |  | The authenticated agent or actor token is not the request's `actor`. |
+| `actor_mismatch` | 400 `invalid_request` |  |  | The authenticated agent, actor token or Workload Authorization Grant (`subject_prefix` + `sub`) is not the request's `actor`. |
 | `actor_not_permitted` | 400 `invalid_request` |  |  | The actor is not in the parent token's `may_act`. |
 | `actor_token_audience_mismatch` | 400 `invalid_request` |  |  | The actor token's audience is not this server. |
 | `actor_token_bad_signature` | 400 `invalid_request` |  |  | The actor token's signature does not verify. |
@@ -219,7 +219,7 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `missing_token` | 401 `unauthorized` | `-32001` (401) |  | No credential was sent. |
 | `multiple_client_auth` | 400 `invalid_request` |  |  | Client credentials were sent in more than one way (HTTP Basic and the body, or a secret and a client assertion). |
 | `no_agents_configured` | 401 `invalid_client` |  |  | No `[[agents]]` are configured, so no agent can authenticate. |
-| `no_capabilities_requested` | 400 `invalid_request` |  |  | The token request (`POST /token`, `POST /admin/root-token`) asks for no capability (for a Workload Authorization Grant: and names no `resource`). |
+| `no_capabilities_requested` | 400 `invalid_request` |  |  | The token request (`POST /token`, `POST /admin/root-token`) asks for no capability (for a Workload Authorization Grant: and is not a bare `resource` with no `scope` or `authorization_details`). |
 | `no_lifetime_left` | 400 `invalid_request` |  |  | The new token would expire immediately: a cap on its lifetime (the actor token's `exp`, or the `notAfter` of the TLS client certificate it is bound to) leaves under a second. |
 | `no_peps_configured` | 401 `invalid_client` |  |  | No `[[peps]]` are configured, so no PEP can authenticate. |
 | `no_root_grant` | 403, 400 `invalid_scope` |  |  | No `[[root_grants]]` entry covers the agent and user. |
@@ -319,7 +319,7 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `wag_cnf_unsupported` | 400 `invalid_grant` |  |  | A Workload Authorization Grant (`[[wag_issuers]]`, experimental) has a `cnf` claim: no binding of a WAG is defined, so it is refused rather than read as a bearer WAG. |
 | `wag_lifetime_invalid` | 400 `invalid_grant` |  |  | A Workload Authorization Grant (`[[wag_issuers]]`, experimental): its `exp` is not after its `iat`. |
 | `wag_lifetime_too_long` | 400 `invalid_grant` |  |  | A Workload Authorization Grant (`[[wag_issuers]]`, experimental): its `exp` minus `iat` is over the entry's `max_assertion_lifetime_seconds`. |
-| `wag_platform_mismatch` | 401 `invalid_client` |  |  | A Workload Authorization Grant from a `[[wag_issuers]]` entry with `client_auth = "platform"` (experimental): the client authenticated, but not as the entry's `platform_client`. |
+| `wag_platform_mismatch` | 401 `invalid_client` |  |  | A Workload Authorization Grant from a `[[wag_issuers]]` entry with `client_auth = "platform"` (experimental): the client authenticated, but not as the entry's `platform_client` (when every entry is `"platform"`: not as any entry's). |
 | `wag_scope_unsupported` | 400 `invalid_grant` |  |  | A Workload Authorization Grant (`[[wag_issuers]]`, experimental) has a `scope` claim. The entry cannot read scopes yet, so the platform must issue the grant without one. |
 | `wag_subject_invalid` | 400 `invalid_grant` |  |  | A Workload Authorization Grant (`[[wag_issuers]]`, experimental): its `sub` is empty, longer than 255 bytes with the entry's `subject_prefix`, holds a control or invisible formatting character, or starts or ends with white space. |
 | `wrong_user` | 403 |  |  | The ID token is another user's. |

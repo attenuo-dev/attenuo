@@ -35,7 +35,9 @@
 //!
 //! `nickname` is never read.
 
+use std::collections::BTreeMap;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use attenuo_core::{CapabilitySet, OriginatingUser};
@@ -59,8 +61,8 @@ pub(crate) const PROFILES: &[&str] = &[PROFILE_DRAFT_02];
 pub(crate) const WAG_TYP: &str = "oauth-wag+jwt";
 /// The grant profile a server lists in `authorization_grant_profiles_supported` (draft -02
 /// §8, registered in §11). Not served yet: the RFC 8414 metadata document
-/// (`crate::routes::discovery`) will list it in the change that adds WAG metadata (design
-/// page, section 11, PR 2). Kept here so that every draft value stays in one place.
+/// (`crate::routes::discovery`) will list it once WAG metadata is added. Kept here so that
+/// every draft value stays in one place.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const GRANT_PROFILE: &str = "urn:ietf:params:oauth:grant-profile:wag";
 // The claims a WAG must carry (draft -02 §5.1) are `iss`, `sub`, `aud`, `exp`, `iat` and
@@ -139,6 +141,13 @@ pub(crate) struct WagEntry {
     keys: Keys,
     /// `capabilities`, parsed.
     pub(crate) ceiling: CapabilitySet,
+    /// `[limits] token_requests_per_minute` for this entry's workloads: a table of the entry's
+    /// own, apart from the `[[agents]]` table and from the other entries', of
+    /// `rate_limit_max_keys` divided among the entries (at least one key). `None` when the
+    /// limit is off.
+    pub(crate) workloads: Option<crate::limits::RateLimiter>,
+    /// The live replay markers this entry's grants hold, and the most they may hold.
+    pub(crate) markers: Arc<MarkerShare>,
 }
 
 impl WagEntry {
@@ -202,6 +211,7 @@ impl WagRegistry {
             });
         }
         let shared = jwks::fetch_client(FETCH_TIMEOUT, &[])?;
+        let count = list.len();
         for cfg in list {
             check_entry(cfg, config)?;
             let name = label(cfg);
@@ -280,6 +290,8 @@ impl WagRegistry {
                 algs,
                 keys,
                 ceiling,
+                workloads: workload_table(&config.limits, count),
+                markers: Arc::new(MarkerShare::new(marker_share(count))),
             });
         }
         Ok(Self {
@@ -301,14 +313,22 @@ impl WagRegistry {
     }
 
     /// Whether every entry has `client_auth = "platform"`: then the client is authenticated
-    /// before the WAG names an entry, so a caller without the platform's credentials learns
-    /// nothing about which issuers are trusted.
+    /// before the WAG names an entry, and refused unless it is the `platform_client` of some
+    /// entry, so a caller that is not a platform (without credentials, or an `[[agents]]`
+    /// client that is no entry's platform) learns nothing about which issuers are trusted.
     pub(crate) fn all_platform(&self) -> bool {
         !self.entries.is_empty()
             && self
                 .entries
                 .iter()
                 .all(|e| e.config.client_auth == WagClientAuth::Platform)
+    }
+
+    /// Whether `client` is the `platform_client` of some entry.
+    pub(crate) fn is_platform_client(&self, client: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.config.platform_client.as_deref() == Some(client))
     }
 
     /// The `subject_prefix` of each entry: agent ids under one of them are the WAG path's
@@ -517,6 +537,144 @@ pub(crate) fn audit_member(entry: &WagEntry, wag: &VerifiedWag) -> Value {
     out
 }
 
+/// The table [`WagEntry::workloads`] of one of `count` entries.
+fn workload_table(
+    limits: &crate::config::LimitsSection,
+    count: usize,
+) -> Option<crate::limits::RateLimiter> {
+    let keys = usize::try_from(limits.rate_limit_max_keys).unwrap_or(usize::MAX) / count.max(1);
+    (limits.token_requests_per_minute > 0).then(|| {
+        crate::limits::RateLimiter::new(
+            limits.token_requests_per_minute,
+            crate::limits::RATE_WINDOW,
+            keys.max(1),
+        )
+    })
+}
+
+/// The most live replay markers one of `count` entries may hold: the entries together hold at
+/// most half of the replay store's capacity, each an even part of that half (at least one), so
+/// the other half stays for client assertions, actor tokens, the `[[idps]]` credentials and
+/// the other entries.
+pub(crate) fn marker_share(count: usize) -> usize {
+    (crate::replay::DEFAULT_REPLAY_CAPACITY / 2 / count.max(1)).max(1)
+}
+
+/// The live replay markers of one entry's grants, counted by this process: a grant is
+/// recorded only while the entry holds fewer than its share ([`marker_share`]). The count
+/// starts at zero when the process starts; the markers of grants used before are not read
+/// back from the store.
+pub(crate) struct MarkerShare {
+    cap: std::sync::atomic::AtomicUsize,
+    live: Mutex<MarkerCount>,
+}
+
+#[derive(Default)]
+struct MarkerCount {
+    /// How many markers end at each instant (unix seconds).
+    by_end: BTreeMap<i64, usize>,
+    held: usize,
+}
+
+impl MarkerCount {
+    fn expire(&mut self, now: i64) {
+        let live = self.by_end.split_off(&now.saturating_add(1));
+        let gone: usize = self.by_end.values().sum();
+        self.held = self.held.saturating_sub(gone);
+        self.by_end = live;
+    }
+}
+
+impl MarkerShare {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: std::sync::atomic::AtomicUsize::new(cap.max(1)),
+            live: Mutex::new(MarkerCount::default()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MarkerCount> {
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The most live markers the entry may hold.
+    pub(crate) fn cap(&self) -> usize {
+        self.cap.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Tests: hold at most `cap` markers from now on.
+    #[cfg(test)]
+    pub(crate) fn set_cap(&self, cap: usize) {
+        self.cap
+            .store(cap.max(1), std::sync::atomic::Ordering::Release);
+    }
+
+    /// The live markers held at `now` (unix seconds).
+    #[cfg(test)]
+    pub(crate) fn held(&self, now: i64) -> usize {
+        let mut c = self.lock();
+        c.expire(now);
+        c.held
+    }
+
+    /// A place for one marker that lives until `until`, or `None` when the entry holds its
+    /// share at `now`. The place is given back when the returned value is dropped without
+    /// [`MarkerPlace::keep`].
+    pub(crate) fn take(self: &Arc<Self>, until: i64, now: i64) -> Option<MarkerPlace> {
+        let mut c = self.lock();
+        c.expire(now);
+        if c.held >= self.cap() {
+            return None;
+        }
+        c.held += 1;
+        *c.by_end.entry(until).or_default() += 1;
+        Some(MarkerPlace {
+            share: Arc::clone(self),
+            until,
+            kept: false,
+        })
+    }
+}
+
+/// One place of a [`MarkerShare`], held while the marker is written.
+pub(crate) struct MarkerPlace {
+    share: Arc<MarkerShare>,
+    until: i64,
+    kept: bool,
+}
+
+impl MarkerPlace {
+    /// The marker was recorded: the place stays taken until the marker expires.
+    pub(crate) fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for MarkerPlace {
+    fn drop(&mut self) {
+        if self.kept {
+            return;
+        }
+        let mut c = self.share.lock();
+        if let Some(n) = c.by_end.get_mut(&self.until) {
+            *n -= 1;
+            if *n == 0 {
+                c.by_end.remove(&self.until);
+            }
+            c.held = c.held.saturating_sub(1);
+        }
+    }
+}
+
+/// The agent id `assertion` names for `entry` (`subject_prefix` + its `sub`), read before its
+/// signature is checked: for refusals that need no more than that. `None` without a string
+/// `sub`.
+pub(crate) fn named_principal(entry: &WagEntry, assertion: &str) -> Option<String> {
+    let (_, payload) = peek(assertion).ok()?;
+    let sub = payload.get(CLAIM_SUB)?.as_str()?;
+    Some(format!("{}{sub}", entry.config.subject_prefix))
+}
+
 /// The replay key of a WAG: the entry (its issuer and tenant value, neither of which holds a
 /// newline) and `jti`, in a namespace of its own.
 fn replay_key(cfg: &WagIssuerConfig, jti: &str) -> String {
@@ -673,10 +831,13 @@ fn check_entry(cfg: &WagIssuerConfig, config: &Config) -> anyhow::Result<()> {
                     );
                 }
             }
-            // The agent ids of a SPIFFE entry start with its trust domain's ID. Other agent ids
-            // these modes make cannot be listed here; `crate::actor::ActorTrustRegistry`
+            // In `sub` mode the agent ids of a SPIFFE entry are its SPIFFE IDs, which start
+            // with its trust domain's ID. In `spiffe_path` mode they are the IDs' paths alone,
+            // which could be anything, as could a `sub`-mode id of an entry without a trust
+            // domain: those cannot be listed here, and `crate::actor::ActorTrustRegistry`
             // refuses an actor token whose agent id falls under a prefix.
-            SubjectToAgent::Sub | SubjectToAgent::SpiffePath => {
+            SubjectToAgent::SpiffePath => {}
+            SubjectToAgent::Sub => {
                 if let Some(td) = &t.spiffe_trust_domain {
                     let ids = format!("spiffe://{td}/");
                     if ids.starts_with(prefix) || prefix.starts_with(&ids) {
@@ -752,7 +913,9 @@ fn check_prefix(prefix: &str) -> Result<(), String> {
     if prefix.chars().any(crate::tenancy::access::is_invisible) {
         return Err("holds an invisible formatting character".into());
     }
-    if prefix.starts_with(RESERVED_SUBJECT_PREFIX) || RESERVED_SUBJECT_PREFIX.starts_with(prefix) {
+    // Case-insensitive, as `crate::routes::is_reserved_subject` is at request time.
+    let lower = prefix.to_ascii_lowercase();
+    if lower.starts_with(RESERVED_SUBJECT_PREFIX) || RESERVED_SUBJECT_PREFIX.starts_with(&lower) {
         return Err(format!(
             "subjects under {RESERVED_SUBJECT_PREFIX:?} are reserved for the server's own \
              records"

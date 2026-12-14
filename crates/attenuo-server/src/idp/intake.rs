@@ -146,6 +146,10 @@ pub(crate) async fn handle(
         Some(obj) => clientauth::take_client_assertion(obj)?,
         None => None,
     };
+    // `IntakeRequest` has no `scope` member: a JSON `scope` would be dropped unseen.
+    let asks_capabilities = body
+        .as_object()
+        .is_some_and(|o| o.contains_key("scope") || o.contains_key("authorization_details"));
     let req: IntakeRequest = serde_json::from_value(body)
         .map_err(|e| invalid_request("malformed_request", e.to_string()))?;
     // A requested `may_act` entry with a control character is refused before anything is
@@ -162,6 +166,7 @@ pub(crate) async fn handle(
             assertion: credential,
             actor_token: actor_token.is_some(),
             client_assertion: assertion.as_deref(),
+            asks_capabilities,
         };
         return handle_wag(state, tenant, headers, &req, wag, cert, mark, now).await;
     }
@@ -592,31 +597,38 @@ struct Wag<'a> {
     actor_token: bool,
     /// The request's client assertion, if any.
     client_assertion: Option<&'a str>,
+    /// Whether the body has a `scope` or an `authorization_details` member, whatever it
+    /// holds (a form `scope` arrives as `authorization_details`).
+    asks_capabilities: bool,
 }
 
 /// Hop 0 from a Workload Authorization Grant (ADR-0042, [`super::wag`]). Steps, in order:
-/// when every entry has `client_auth = "platform"`, the client authenticates first, so that a
-/// caller without the platform's credentials learns nothing about the trusted issuers; the
-/// entry from `iss` and the tenant claim (`untrusted_issuer`, `missing_claim`,
-/// `tenant_mismatch`, before any network call); the entry's `client_auth`: with `"none"` no
-/// client credential (`client_auth_not_accepted`), with `"platform"` the client authenticates
-/// (if it has not yet) with today's methods and codes as the entry's `platform_client`
-/// (`wag_platform_mismatch` for another), is counted by `[limits] token_requests_per_minute`,
-/// and its assertion is recorded as for every request; a `cnf` or `scope` claim
-/// (`wag_cnf_unsupported`, `wag_scope_unsupported`); no `actor_token`
-/// (`actor_token_not_accepted`); capabilities or `resource` requested
-/// (`no_capabilities_requested`); the WAG verified ([`super::wag::WagRegistry::verify`]); the
-/// principal (`subject_prefix` + `sub`); `[limits] token_requests_per_minute` for it, which is
-/// also where a `"none"` request is first marked authenticated: until the WAG verifies it is
-/// counted by the per-peer limit of unauthenticated requests; the
-/// DPoP or certificate binding of the token, as for every hop-0 request; the ceiling (the
+/// when every entry has `client_auth = "platform"`, the client authenticates first and is
+/// refused unless it is some entry's `platform_client` (`wag_platform_mismatch`), so that only
+/// a platform learns which issuers are trusted; the entry from `iss` and the tenant claim
+/// (`untrusted_issuer`, `missing_claim`, `tenant_mismatch`, before any network call); the
+/// entry's `client_auth`: with `"none"` no client credential (`client_auth_not_accepted`),
+/// with `"platform"` the client authenticates (if it has not yet) with today's methods and
+/// codes as the entry's `platform_client` (`wag_platform_mismatch` for another); the refusals
+/// that need only the request and the WAG's payload, before anything is used up: a `cnf` or
+/// `scope` claim (`wag_cnf_unsupported`, `wag_scope_unsupported`), an `actor_token`
+/// (`actor_token_not_accepted`), an `actor` other than the named workload (`actor_mismatch`),
+/// no capability asked for (`no_capabilities_requested`; a bare `resource` asks for the
+/// cut-down ceiling); in `"platform"` mode the platform client is then counted by `[limits]
+/// token_requests_per_minute` and its assertion recorded, as for every request; the WAG
+/// verified ([`super::wag::WagRegistry::verify`]); the principal (`subject_prefix` + `sub`);
+/// a WAG used before (`replayed`), not counted; `[limits] token_requests_per_minute` for the
+/// workload, in its entry's own table, which is also where a `"none"` request is first marked
+/// authenticated: until then it is counted by the per-peer limit of unauthenticated requests;
+/// the DPoP or certificate binding of the token, as for every hop-0 request; the ceiling (the
 /// entry's `capabilities`, cut down to the servers of `resource` when it is sent;
 /// `wag_ceiling_empty`, `scope_exceeds_wag_ceiling`, the limit split and conflict codes); the
 /// TTL, at most `[issuer] default_ttl_seconds`, `max_token_ttl_seconds` and the WAG's `exp`
-/// (`credential_expired`); then the WAG is used once (`replayed`), the token issued, its lease
-/// registered and a `token.root` record written, with `credential` = `wag` and a `wag` member.
-/// A refusal before that last step uses the WAG up in no case; the platform client's
-/// assertion, in `"platform"` mode, is used up once it authenticates, as on every request.
+/// (`credential_expired`); then the entry's share of replay markers (`replay_cache_full`), the
+/// WAG used once (`replayed`), the token issued, its lease registered and a `token.root`
+/// record written, with `credential` = `wag` and a `wag` member. A refusal before that last
+/// step uses the WAG up in no case; the platform client's assertion, in `"platform"` mode, is
+/// used up once it is recorded, as on every request.
 #[allow(clippy::too_many_arguments)]
 async fn handle_wag(
     state: &Arc<AppState>,
@@ -637,9 +649,16 @@ async fn handle_wag(
         wag.client_assertion,
         cert,
     )?;
-    // Every entry wants the platform's credentials: check them before the WAG is read.
+    // Every entry wants the platform's credentials: check them before the WAG is read, and
+    // refuse a client that is no entry's platform before the WAG names an entry, so that
+    // only a platform learns which issuers are trusted.
     let mut client = if registry.all_platform() {
-        Some(wag_platform_client(tenant, headers, req, wag.client_assertion, cert, now).await?)
+        let client =
+            wag_platform_client(tenant, headers, req, wag.client_assertion, cert, now).await?;
+        if !registry.is_platform_client(client.id()) {
+            return Err(wag_platform_mismatch());
+        }
+        Some(client)
     } else {
         None
     };
@@ -659,15 +678,46 @@ async fn handle_wag(
                 }
             };
             if entry.config.platform_client.as_deref() != Some(client.id()) {
-                return Err(clientauth::invalid_client(
-                    "wag_platform_mismatch",
-                    "the client authenticated, but not as the platform client of the \
-                     [[wag_issuers]] entry of this WAG's issuer",
-                ));
+                return Err(wag_platform_mismatch());
             }
             Some(client)
         }
     };
+    // The refusals that need no more than the request and the WAG's payload, before the
+    // platform client's assertion is used up: it can be sent again with a corrected request.
+    let requested: CapabilitySet = req
+        .authorization_details
+        .iter()
+        .filter(|d| d.kind == AUTHORIZATION_DETAILS_TYPE)
+        .flat_map(|d| d.capabilities.iter().cloned())
+        .collect();
+    let early = wag_refusals_before_commit(entry, req, &wag, &requested);
+    if let Err(refused) = early {
+        // As for every client refused before its assertion is recorded: a used assertion is
+        // a replay and is not counted; otherwise the platform client is counted.
+        return Err(match &client {
+            Some(client) => {
+                let key = client.replay_key().map(str::to_owned);
+                let (platform, mark) = (client.id().to_owned(), mark.cloned());
+                let tenant_id = tenant.id().clone();
+                state
+                    .blocking(move |s| {
+                        Ok::<_, ApiError>(clientauth::refuse_before_commit(
+                            s,
+                            key.as_deref(),
+                            &tenant_id,
+                            &platform,
+                            mark.as_ref(),
+                            now,
+                            refused,
+                        ))
+                    })
+                    .await
+                    .unwrap_or_else(|e| e)
+            }
+            None => refused,
+        });
+    }
     let agent_auth = client
         .as_ref()
         .map_or(super::wag::CREDENTIAL, |c| c.method().as_str());
@@ -695,31 +745,13 @@ async fn handle_wag(
         // authenticates, before the WAG is verified: its keys may need a fetch.
         state.limits.admit_agent(mark, tenant.id(), &platform)?;
     }
-    super::wag::refuse_unread_claims(wag.assertion)?;
-    if wag.actor_token {
-        return Err(invalid_request(
-            "actor_token_not_accepted",
-            "a Workload Authorization Grant is not presented with an actor_token",
-        ));
-    }
-    let requested: CapabilitySet = req
-        .authorization_details
-        .iter()
-        .filter(|d| d.kind == AUTHORIZATION_DETAILS_TYPE)
-        .flat_map(|d| d.capabilities.iter().cloned())
-        .collect();
-    if requested.is_empty() && req.resource.is_empty() {
-        return Err(invalid_request(
-            "no_capabilities_requested",
-            format!("authorization_details must contain a `{AUTHORIZATION_DETAILS_TYPE}` entry with at least one capability (or use scope, or name a resource)"),
-        ));
-    }
 
     let verified = registry.verify(entry, wag.assertion, now).await?;
     let user = super::wag::originating_user(entry, &verified)?;
     crate::routes::check_subject_text(state.records_refuse_nul(), &user.subject)?;
     if crate::routes::is_reserved_subject(&user.subject) {
-        // Not reached: the prefix is checked at start. Fail closed.
+        // The start refuses a `subject_prefix` that a `sub` could complete into a reserved
+        // subject, in any case; this is the request-time check every intake path makes.
         return Err(ApiError::bad_request(
             "invalid_grant",
             "the credential's subject uses a prefix reserved for the server's own records",
@@ -727,9 +759,25 @@ async fn handle_wag(
         .with_description("reserved_subject"));
     }
     let agent = verified.principal.clone();
-    // `[limits] token_requests_per_minute`, for the workload, before the DPoP proof, the
-    // lease registration, signing and the audit append.
-    state.limits.admit_agent(mark, tenant.id(), &agent)?;
+    // A WAG used before is a replay, answered before the workload is counted, and without
+    // marking the request authenticated: a caller holding a used WAG cannot spend the
+    // workload's minute, and in "none" mode it counts against its peer address.
+    {
+        let (key, until) = (verified.replay_key.clone(), verified.replay_until);
+        let tenant_id = tenant.id().clone();
+        state
+            .blocking(move |s| {
+                s.replay
+                    .refuse_used(&tenant_id, &[(key.as_str(), until)], now)
+                    .map_err(ApiError::from)
+            })
+            .await?;
+    }
+    // `[limits] token_requests_per_minute`, for the workload, in its entry's own table,
+    // before the DPoP proof, the lease registration, signing and the audit append.
+    state
+        .limits
+        .admit_workload(mark, entry.workloads.as_ref(), &agent)?;
     let cnf = crate::cert_binding::bind_root(
         &state.dpop,
         issuing.as_ref(),
@@ -783,6 +831,8 @@ async fn handle_wag(
     let replay_key = verified.replay_key.clone();
     let replay_until = verified.replay_until;
     let (agent_id, idp) = (agent.clone(), verified.issuer.clone());
+    let markers = std::sync::Arc::clone(&entry.markers);
+    let wag_issuer = entry.config.issuer.escape_debug().to_string();
     let issued = tenant
         .blocking(state, move |state, tenant| {
             let issuer_keys = tenant.keys();
@@ -813,7 +863,20 @@ async fn handle_wag(
                 }
                 return Err(e.into());
             }
+            // The entry's share of the replay store: one entry's grants cannot fill it for
+            // the client assertions, actor tokens, other credentials and other entries.
+            let Some(place) = markers.take(replay_until, now.unix_timestamp()) else {
+                state.replay.refuse_used(tenant.id(), &keys, now)?;
+                tracing::warn!(
+                    entry = %wag_issuer,
+                    share = markers.cap(),
+                    "a [[wag_issuers]] entry holds its share of replay markers; refusing its \
+                     grant until some expire"
+                );
+                return Err(crate::replay::ReplayRefusal::Full.into());
+            };
             state.replay.use_all_once(tenant.id(), &keys, now)?;
+            place.keep();
             let unit = tenant.stores.recorded.begin_change();
             register_issued(
                 tenant,
@@ -902,6 +965,53 @@ async fn wag_platform_client(
         cert,
         now,
     )
+}
+
+/// The refusal of a client that authenticated, but is not the platform client of the
+/// [[wag_issuers]] entry (or, when every entry wants a platform, of any entry).
+fn wag_platform_mismatch() -> ApiError {
+    clientauth::invalid_client(
+        "wag_platform_mismatch",
+        "the client authenticated, but not as the platform client of the [[wag_issuers]] \
+         entry of this WAG's issuer",
+    )
+}
+
+/// The refusals of a WAG request to `entry` that need no more than the request and the
+/// WAG's payload, read before its signature is checked: a `cnf` or `scope` claim, an
+/// `actor_token`, an `actor` that is not the workload the WAG names, and no capability asked
+/// for. Only the bare RFC 8707 `resource` asks for the ceiling cut down to its servers: a
+/// request with a `scope` or `authorization_details` member that asks for no capability is
+/// refused, as on the other intake paths.
+fn wag_refusals_before_commit(
+    entry: &super::wag::WagEntry,
+    req: &IntakeRequest,
+    wag: &Wag<'_>,
+    requested: &CapabilitySet,
+) -> Result<(), ApiError> {
+    super::wag::refuse_unread_claims(wag.assertion)?;
+    if wag.actor_token {
+        return Err(invalid_request(
+            "actor_token_not_accepted",
+            "a Workload Authorization Grant is not presented with an actor_token",
+        ));
+    }
+    if let Some(named) = &req.actor {
+        if super::wag::named_principal(entry, wag.assertion).as_deref() != Some(named.as_str()) {
+            return Err(invalid_request(
+                "actor_mismatch",
+                "actor is not the workload the Workload Authorization Grant names \
+                 (subject_prefix + sub)",
+            ));
+        }
+    }
+    if requested.is_empty() && (req.resource.is_empty() || wag.asks_capabilities) {
+        return Err(invalid_request(
+            "no_capabilities_requested",
+            format!("authorization_details must contain a `{AUTHORIZATION_DETAILS_TYPE}` entry with at least one capability (or use scope, or name a resource alone)"),
+        ));
+    }
+    Ok(())
 }
 
 /// The capabilities of a WAG's token: `requested` attenuated against the entry's `ceiling`,

@@ -69,6 +69,7 @@ In:
 - Refusals with specific codes, listed in `ERROR_CODES` and the HTTP API reference.
 - The type confusion fixes in the actor token and client assertion verifiers (they apply with or without the feature).
 - **Later (PR 2):** discovery metadata (§8), the `scope` claim map, `require_dpop`, the per-entry rate limit, `[[wag_issuers]]` in a `tenant.toml`.
+- **Later:** a way for `"none"` requests to get past a full per-peer table and the forwarding proxy's shared bucket (section 10, "Peer-limit lockout").
 
 Out, explicitly:
 
@@ -76,7 +77,7 @@ Out, explicitly:
 - `aud` equal to the token endpoint URL.
 - A WAG sent as an RFC 8693 `subject_token` (the draft defines no such form for the authorization server).
 - A WAG bound to a key (`cnf`): the draft defines none. A WAG with a `cnf` claim is refused, not ignored, so a later binding is never dropped silently.
-- A cap on first-seen agents per entry (§10). Only a rate limit per entry, **later (PR 2)**; until then the per-agent and per-peer limits of `[limits]` apply.
+- A cap on first-seen agents per entry (§10). Only a rate limit per entry, **later (PR 2)**. Built now: each entry's workloads are counted in a rate table of the entry's own, and each entry holds at most its share of replay markers (section 10, "First-seen flood").
 - Agent ownership (§9 open issue 1) and any per-agent state beyond the lease and the replay marker.
 - Mapping `sub` to a configured agent id table, and `[[root_grants]]` for WAG agents.
 - Issuing WAGs. attenuo is only the authorization server here.
@@ -140,22 +141,28 @@ An issuer listed in both `[[idps]]` and `[[wag_issuers]]` is allowed (one provid
 ```
 agent ──POST /token (jwt-bearer, assertion=WAG, resource, [scope], [DPoP])──▶ attenuo
   1. parse; header typ = oauth-wag+jwt (unverified) → WAG path, else ID-JAG path as today
-  2. every entry "platform": authenticate the client first (today's methods and codes)
+  2. every entry "platform": authenticate the client first (today's methods and codes);
+     wag_platform_mismatch unless it is some entry's platform_client
   3. iss (+ tenant claim) → one [[wag_issuers]] entry, or untrusted_issuer; no network call before this
   4. client_auth = "none": no client credential; "platform": authenticate as platform_client
-     (if not done in 2), count it ([limits] token_requests_per_minute), record its assertion
-  5. a cnf or scope claim → wag_cnf_unsupported, wag_scope_unsupported; no actor_token
-  6. later (PR 2): per-entry rate limit; require_dpop
+     (if not done in 2)
+  5. from the request and the unverified payload alone: a cnf or scope claim
+     (wag_cnf_unsupported, wag_scope_unsupported); no actor_token; actor, if sent, is
+     subject_prefix + sub (actor_mismatch); capabilities asked for, or a bare resource
+     (no_capabilities_requested). Nothing is used up before this
+  6. "platform": count the platform client ([limits] token_requests_per_minute), record its
+     assertion. Later (PR 2): per-entry rate limit; require_dpop
   7. alg, key by kid (fetch only from the entry's source), signature
   8. typ (exact), aud (one string), exp, iat, nbf, exp after iat, lifetime bound, jti, sub text rules
-  9. principal = subject_prefix + sub; [limits] token_requests_per_minute for it (until here a
-     "none" request counts against its address as unauthenticated); originating user block
+  9. principal = subject_prefix + sub; a WAG used before → replayed, not counted;
+     [limits] token_requests_per_minute for the workload in the entry's own table (until here
+     a "none" request counts against its address as unauthenticated); originating user block
  10. ceiling = capabilities ∩ resource servers (∩ scope claim map, later PR 2); attenuate
  11. ttl = min(requested, default_ttl, max_token_ttl, exp - now)
- 12. use the WAG once, issue, register the lease, audit
+ 12. the entry's share of replay markers; use the WAG once, issue, register the lease, audit
 ```
 
-Requested capabilities: `authorization_details` or `scope` as for every `/token` request. A request with neither but with `resource` asks for the whole ceiling cut down to those resources' servers (attenuo's choice, so that a client that only knows the draft's request works). A request with neither and no `resource` is `no_capabilities_requested`. `resource` follows [ADR-0032](../decisions/0032-resource-indicators.md): each must be an MCP endpoint attenuo serves.
+Requested capabilities: `authorization_details` or `scope` as for every `/token` request. A request with neither member at all but with `resource` asks for the whole ceiling cut down to those resources' servers (attenuo's choice, so that a client that only knows the draft's request works). A request with neither and no `resource`, or with a `scope` or `authorization_details` member that asks for no capability (an empty form `scope`, a JSON `scope`, entries of another `type` only), is `no_capabilities_requested`. `resource` follows [ADR-0032](../decisions/0032-resource-indicators.md): each must be an MCP endpoint attenuo serves.
 
 The token answer is the usual `/token` answer. No refresh token.
 
@@ -182,17 +189,18 @@ The OAuth `error` follows §7. The `error_description` is attenuo's stable code,
 | 400 `invalid_grant` | `replayed` | The WAG was used before |
 | 400 `invalid_grant` | `credential_expired` | Less than a second left |
 | 401 `invalid_client` | `client_auth_missing`, `client_authentication_failed`, ... | `client_auth = "platform"` and the client did not authenticate, as today |
-| 401 `invalid_client` | `wag_platform_mismatch` (new) | Authenticated, but not as the entry's `platform_client` |
+| 401 `invalid_client` | `wag_platform_mismatch` (new) | Authenticated, but not as the entry's `platform_client` (when every entry is `"platform"`: not as any entry's, before the entry is looked up) |
+| 400 `invalid_request` | `actor_mismatch` | `actor` is sent and is not `subject_prefix` + `sub` |
 | 400 `invalid_request` | `wag_dpop_required` (new, **later, PR 2**) | `require_dpop = true` and no DPoP proof |
-| 400 `invalid_request` | `no_capabilities_requested` | Neither capabilities nor `resource` |
+| 400 `invalid_request` | `no_capabilities_requested` | Neither capabilities nor a bare `resource` |
 | 400 `invalid_scope` | `scope_exceeds_wag_ceiling` (new) | The request asks for more than the ceiling allows |
 | 400 `invalid_target` | `wag_ceiling_empty` (new) | `resource` leaves nothing of the ceiling (with the scope map, **later, PR 2**, the `scope` claim too) |
 | 400 `invalid_scope` | `limit_split_at_root`, `limit_conflict_at_root`, size codes | As for `[[root_grants]]` |
-| 429 `rate_limited` | `rate_limited` | `[limits] token_requests_per_minute` for the platform client or the workload, or the per-peer limit of unauthenticated requests |
+| 429 `rate_limited` | `rate_limited` | `[limits] token_requests_per_minute` for the platform client or the workload (a new workload when its entry's table is full), or the per-peer limit of unauthenticated requests |
 | 429 `rate_limited` | `wag_rate_limited` (new, **later, PR 2**) | The entry's `requests_per_minute` is used up |
-| 503 `temporarily_unavailable` | `jwks_unavailable`, `replay_store_unavailable`, `replay_cache_full` | As today |
+| 503 `temporarily_unavailable` | `jwks_unavailable`, `replay_store_unavailable`, `replay_cache_full` | As today; `replay_cache_full` also when the entry holds its share of replay markers |
 
-Every refusal is answered before the WAG is recorded as used, so a corrected request can send the same WAG again, except `replayed` itself. In `"platform"` mode the platform's client assertion is used up once it authenticates, as on every `/token` request.
+Every refusal is answered before the WAG is recorded as used, so a corrected request can send the same WAG again, except `replayed` itself. In `"platform"` mode the refusals of step 5 come before the platform's client assertion is recorded; from step 6 on it is used up, as on every `/token` request.
 
 ## 8. Audit
 
@@ -219,15 +227,15 @@ Every rule gets a test (in `tests/wag_intake.rs`, which drives the server's rout
 | R13 | `aud` is attenuo's issuer only, a single value | §5.1 | `aud` = token endpoint URL, another server, `[issuer, other]`, `[issuer]`: `audience_mismatch` | Accept arrays |
 | R14 | Under tenancy, `aud` is the tenant's issuer (**later, PR 2**) | ADR-0039 | A WAG for tenant A presented at `/t/b/token` is refused | Use the platform issuer as `aud` |
 | R15 | Lifetime bound | ours (draft: SHOULD be short) | `exp - iat` = bound + 1: `wag_lifetime_too_long`; `iat` in the future beyond skew: `not_yet_valid`; past `exp` + skew: `expired` | Drop the bound; compare with `>=` |
-| R16 | `jti` required, single use | §5.1 REQUIRED; single use ours (§9 open) | No `jti`: `missing_claim`; the same WAG twice: `replayed`, also after a restart; the same `jti` from another entry is accepted (keys are per entry) | Key on `jti` alone; skip the store |
+| R16 | `jti` required, single use | §5.1 REQUIRED; single use ours (§9 open) | No `jti`: `missing_claim`; the same WAG twice: `replayed`, also after a restart; the same `jti` from another entry is accepted (keys are per entry); a used WAG is refused before its workload is counted; an entry at its share of markers: `replay_cache_full` | Key on `jti` alone; skip the store; count before the replay check; drop the share |
 | R17 | Refusals use nothing up | SR-108, SR-111 | After `scope_exceeds_wag_ceiling` and `wag_ceiling_empty`, the same WAG works (after `wag_dpop_required` and `wag_rate_limited`: **later, PR 2**) | Record the WAG before the ceiling check |
 | R18 | `sub` stays inside the prefix | ours | `sub` with a newline, empty, over 255 bytes with the prefix, with a bidirectional control or zero-width character, or white space at an end: `wag_subject_invalid`; the issued chain's agent and subject start with the prefix | Use `sub` without the prefix |
-| R19 | Prefixes cannot collide | ours | A prefix that an `[[agents]]` id, a `[[root_grants]]` agent or an `[[actor_trust]]` table target starts with, that overlaps a SPIFFE trust domain's IDs, or that is a prefix of another entry's, refuses to start; an actor token that maps under a prefix is `actor_token_unmapped_subject` | Drop the start-up check; drop the request-time check |
+| R19 | Prefixes cannot collide | ours | A prefix that an `[[agents]]` id, a `[[root_grants]]` agent or an `[[actor_trust]]` table target starts with, that overlaps a SPIFFE trust domain's IDs, or that is a prefix of another entry's, (the `urn:attenuo:` check in any case) refuses to start; an actor token that maps under a prefix, in `sub` or `spiffe_path` mode, at hop 0 or at an exchange, is `actor_token_unmapped_subject` | Drop the start-up check; drop the request-time check; compare case-sensitively |
 | R20 | `nickname` never decides | §10 MUST | `nickname` in `attribute_claims` refuses to start; a WAG whose `nickname` equals another agent id gets the prefixed `sub` as agent | Copy `nickname` into attributes |
 | R21 | Ceiling | ours (§6.2) | A request beyond `capabilities`, or beyond the cut for `resource`: `scope_exceeds_wag_ceiling`; a `resource` outside it: `wag_ceiling_empty`; a WAG with a `scope` claim: `wag_scope_unsupported`. **Later (PR 2):** a `scope` claim mapped to `*:*` adds nothing; an unmapped scope alone: `wag_ceiling_empty` | Attenuate against the request only; ignore the `scope` claim |
 | R22 | Lifetime of the issued token | §5, stricter | `expires_in` is at most `exp - now` and `max_token_ttl_seconds`; no `refresh_token` member | Drop the clamp |
-| R23 | Platform client | ours (§9 option) | `client_auth = "platform"`: no credentials `client_auth_missing` (before the WAG is read when every entry is `"platform"`); another `[[agents]]` id `wag_platform_mismatch`; counted by `[limits]` before the WAG is verified. `"none"`: any client credential `client_auth_not_accepted` | Accept any authenticated agent |
-| R24 | `cnf` not ignored | ours | A WAG with any `cnf`: `wag_cnf_unsupported`, before anything is used up | Ignore `cnf` |
+| R23 | Platform client | ours (§9 option) | `client_auth = "platform"`: no credentials `client_auth_missing` (before the WAG is read when every entry is `"platform"`); another `[[agents]]` id `wag_platform_mismatch` (before the WAG names an entry when every entry is `"platform"`); counted by `[limits]` before the WAG is verified. `"none"`: any client credential `client_auth_not_accepted` | Accept any authenticated agent |
+| R24 | `cnf` not ignored | ours | A WAG with any `cnf`: `wag_cnf_unsupported`, before anything is used up, the platform client's assertion included (so are `wag_scope_unsupported`, `actor_token_not_accepted`, `actor_mismatch` and `no_capabilities_requested`) | Ignore `cnf`; record the assertion first |
 | R25 | Rate limit per entry (**later, PR 2**) | §10 (cap state) | Over `requests_per_minute`, with a new `sub` on each request: `wag_rate_limited` | Key the limit per agent |
 | R26 | Profile pin | ours | An unknown `profile`, or none, refuses to start | Default the profile |
 | R27 | Off unless configured | ours | With no entry, a WAG gets `typ_mismatch` from the ID-JAG path, as before (section 4); every existing hop-0 test passes unchanged. **Later (PR 2):** the RFC 8414 document has no WAG profile | Route without an entry; always list the profile |
@@ -244,9 +252,10 @@ Every rule gets a test (in `tests/wag_intake.rs`, which drives the server's rout
 | JWKS fetch abuse (SSRF) | A request makes attenuo fetch a URL of the attacker's choice | URLs only from config, never from the assertion or discovery (R9); an unknown issuer makes no network call (R6); tenant egress rule; refetch floor | An operator or tenant admin who writes a bad URL. The tenant egress rule is the fence there |
 | Algorithm confusion | `none`, HMAC with the public key, a header `alg` that does not fit the key | Asymmetric allow-list per entry, refused at start (R11); alg and key type must match (R12) | |
 | Over-long lifetimes | A WIP issues WAGs that live for days | `max_assertion_lifetime_seconds` (R15); the token's own cap (R22) | |
-| Tenant mixing | A shared issuer's WAG for tenant A gets tenant B's ceiling; one WIP names a subject that matches another's | Tenant claim per entry and no overlap (R7, R8); per-tenant `aud` (R14); `subject_prefix` (R18, R19) | Cedar's `User` entity is keyed by subject alone. A human user at an `[[idps]]` issuer whose `sub` starts with a WAG prefix would share that `User`. Pick prefixes no IdP uses; see open question 4 |
-| First-seen flood | A WIP, or a thief of its key, mints WAGs for many new `sub` values | Rate limit per entry (R25, later PR 2); until then `[limits]` per agent and per address; replay store bound | Each accepted WAG costs a lease and a marker; no cap on distinct agents yet |
-| Issuer enumeration | A caller tries issuers to learn which WIPs attenuo trusts | When every entry is `"platform"`, the client authenticates before the WAG is read | In `"none"` mode `untrusted_issuer` tells a caller which issuers are trusted, as the draft itself notes (§10) |
+| Tenant mixing | A shared issuer's WAG for tenant A gets tenant B's ceiling; one WIP names a subject that matches another's | Tenant claim per entry and no overlap (R7, R8); per-tenant `aud` (R14); `subject_prefix` (R18, R19) | Cedar's `User` entity is keyed by subject alone. A human user at an `[[idps]]` issuer whose `sub` starts with a WAG prefix would share that `User`. Pick prefixes no IdP uses; see decision 4 in section 14 |
+| First-seen flood | A WIP, or a thief of its key, mints WAGs for many new `sub` values | `[limits] token_requests_per_minute` per workload, counted in a rate table of the entry's own: `rate_limit_max_keys` divided among the entries, apart from the `[[agents]]` table. A full table refuses only that entry's new workloads (429), never agents or another entry's workloads. Replay markers: the entries together hold at most half of the replay store, each an even part of that half; an entry at its part is refused 503 `replay_cache_full`, never client assertions, actor tokens, other credentials or another entry's grants. A used WAG is refused before its workload is counted | Each accepted WAG costs a lease and a marker, within the entry's part. The marker count is per process from its start: after a restart, or on each node of a cluster, an entry may hold its part again on top of the markers recorded before. The entry's own workloads can still lock each other out; the per-entry rate limit (R25) is later, PR 2 |
+| Peer-limit lockout | A flood of failing requests from many addresses fills the per-peer table, or, behind `[server.forwarded_client_cert]`, uses up the proxy's shared bucket | A `"platform"` request carries client credentials and goes on, as an agent's does (SR-109) | A `"none"` request carries none: it is refused 429 before its WAG is read, as every request without a client credential is (pinned by tests). The config reference recommends `"platform"` where untrusted callers can reach the listener. A better answer is later work (section 3) |
+| Issuer enumeration | A caller tries issuers to learn which WIPs attenuo trusts | When every entry is `"platform"`, the client authenticates before the WAG is read and is refused unless it is some entry's `platform_client`, so neither a caller without credentials nor another `[[agents]]` client learns anything | In `"none"` mode, and with a mix of modes, `untrusted_issuer` tells a caller which issuers are trusted, as the draft itself notes (§10) |
 | Key fetch abuse by made-up `kid`s | In `"none"` mode anyone sends WAGs with random `kid`s to make attenuo refetch, or to make a failed refetch drop the WIP's keys | Refetch floor of 30 s; a failed refetch keeps the keys within their TTL; 5 s backoff after a failure | |
 | Wrong registration | An entry made for the wrong organization's issuer | Not technical: the operator's check, as §10 says | |
 | Trust in claims | A WIP's `roles` decides access | Only through the entry's ceiling and the operator's Cedar policy; claims are not compared across entries (§6.2) | A policy that reads `roles` trusts that WIP's word for it |
