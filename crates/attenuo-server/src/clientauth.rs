@@ -799,12 +799,14 @@ const MAX_JTI_BYTES: usize = 256;
 /// Private-key and symmetric-key members of a JWK (RFC 7518 §6.2.2, §6.3.2, §6.4; RFC 8037
 /// §2). None of them may appear in a client's `jwks`.
 const PRIVATE_MEMBERS: &[&str] = &["d", "p", "q", "dp", "dq", "qi", "oth", "k"];
-/// Header `typ` values that mark a JWT as another kind of token.
+/// Header `typ` values that mark a JWT as another kind of token. A Workload Authorization
+/// Grant (`crate::idp::wag`) is one, configured or not (ADR-0042).
 const FOREIGN_TYPS: &[&str] = &[
     attenuo_token::TOKEN_TYPE,
     "oauth-id-jag+jwt",
     "at+jwt",
     "dpop+jwt",
+    crate::idp::wag::WAG_TYP,
 ];
 
 impl Clients {
@@ -2761,6 +2763,10 @@ pub(crate) struct ClientRules {
     spiffe_bundles: Vec<(String, String)>,
     /// The clock the SPIFFE bundle sources of the lists read.
     clock: ClockInto,
+    /// `[[wag_issuers]]`: each entry's `subject_prefix`, under which no `[[agents]]` id may
+    /// start, and its `platform_client`, which must stay an `[[agents]]` id (ADR-0042). Empty
+    /// without the feature.
+    wag: Vec<(String, Option<String>)>,
 }
 
 /// The clock the lists read ([`ClientRules::with_clock`]). Not a rule: two are always equal.
@@ -2834,7 +2840,36 @@ impl ClientRules {
                 })
                 .collect(),
             clock: ClockInto::default(),
+            wag: config
+                .wag_issuers
+                .iter()
+                .map(|w| (w.subject_prefix.clone(), w.platform_client.clone()))
+                .collect(),
         }
+    }
+
+    /// `[[wag_issuers]]` against `agents`: no agent id starts with an entry's
+    /// `subject_prefix` (a WIP could otherwise name that agent), and each `platform_client` is
+    /// an agent id.
+    fn check_wag(&self, agents: &[AgentConfig]) -> anyhow::Result<()> {
+        for (prefix, platform) in &self.wag {
+            if let Some(a) = agents.iter().find(|a| a.id.starts_with(prefix.as_str())) {
+                anyhow::bail!(
+                    "[[agents]] `{}` starts with the subject_prefix {prefix:?} of a \
+                     [[wag_issuers]] entry: that entry's WIP could name this agent",
+                    shown(&a.id)
+                );
+            }
+            if let Some(p) = platform {
+                if !agents.iter().any(|a| a.id == *p) {
+                    anyhow::bail!(
+                        "[[wag_issuers]] platform_client `{}` is not an [[agents]] id",
+                        shown(p)
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// These rules, with the SPIFFE bundle sources of the lists [`check`](Self::check) builds
@@ -2872,6 +2907,7 @@ impl ClientRules {
     ) -> anyhow::Result<(ClientSets, Vec<String>)> {
         crate::config::check_reserved_client_ids(agents, peps)?;
         check_endpoint_ids(&[("[[agents]]", agents), ("[[peps]]", peps)])?;
+        self.check_wag(agents)?;
         // One read of each CA file and each CRL file for both lists.
         let mut ca_files = Vec::new();
         let mut crls = crate::client_crl::Loading::new(now);
@@ -3644,6 +3680,21 @@ pub(crate) fn x5c_of_jwks(text: &str, certs: bool) -> Result<Vec<Option<[u8; 32]
 fn parse_client_jwks(text: &str, certs: bool) -> Result<Vec<ClientKey>, String> {
     let doc: Value = serde_json::from_str(text).map_err(|e| format!("not JSON ({e})"))?;
     parse_client_jwk_set(&doc, None, certs)
+}
+
+/// The keys of an inline `[[wag_issuers]] jwks` (`crate::idp::wag`), read with the rules of
+/// `[[agents]] jwks` ([`parse_client_jwks`]: public, asymmetric signing keys of
+/// [`CLIENT_ASSERTION_ALGS`], no private member, at most [`MAX_CLIENT_KEYS`]), as the keys the
+/// `[[idps]]` key cache keeps.
+///
+/// # Errors
+///
+/// As [`parse_client_jwks`]: the message says why, and never quotes a key.
+pub(crate) fn inline_signing_keys(text: &str) -> Result<Vec<crate::idp::jwks::CachedKey>, String> {
+    Ok(parse_client_jwks(text, false)?
+        .into_iter()
+        .map(|k| crate::idp::jwks::CachedKey::new(k.kid, Some(k.alg), k.key))
+        .collect())
 }
 
 /// [`parse_client_jwks`] of a parsed document. `fetched` is the label of the cache of a key

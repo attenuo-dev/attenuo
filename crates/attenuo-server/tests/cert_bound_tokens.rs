@@ -4131,3 +4131,164 @@ async fn a_certificate_bound_token_may_be_bound_to_a_resource_adr0032() {
     assert_ne!(a.code(), "resource_without_capability", "{}", a.body);
     h.stop().await;
 }
+
+// --- Workload Authorization Grants (ADR-0042, experimental) ----------------------------------
+
+/// A WAG from `wip`, for `sub`, signed by the workload key of [`Idp`].
+fn wag(idp: &Idp, wip: &str, sub: &str) -> String {
+    let t = now().unix_timestamp();
+    idp.workload.sign_jws(
+        &json!({"alg": "EdDSA", "kid": "wl-1", "typ": "oauth-wag+jwt"}),
+        &json!({"iss": wip, "aud": ISSUER, "sub": sub, "iat": t, "exp": t + 200,
+                "jti": uuid::Uuid::new_v4().to_string()}),
+    )
+}
+
+fn wag_body(wag: &str, extra: Value) -> Value {
+    let mut body = json!({"grant_type": JWT_BEARER, "assertion": wag,
+        "authorization_details": [{"type": "attenuo_capabilities",
+            "capabilities": [{"server": "github", "tool": "read_file"}]}]});
+    for (k, v) in extra.as_object().unwrap() {
+        body[k] = v.clone();
+    }
+    body
+}
+
+/// WAGs with client certificates: in "platform" mode the platform authenticates with its
+/// certificate and the root token is bound to it, a `DPoP` proof as well is refused, and a
+/// platform's client assertion is used once; in "none" mode a client id with a certificate is
+/// a client credential, and refused.
+#[tokio::test]
+async fn workload_authorization_grants_with_client_certificates() {
+    let idp = Idp::start().await;
+    let keys = idp.server.url("/actor-jwks");
+    let entry = |wip: &str, prefix: &str, auth: &str| {
+        format!(
+            "[[wag_issuers]]\nprofile = \"draft-carleton-workload-authz-grant-02\"\n\
+             issuer = \"{wip}\"\njwks_url = \"{keys}\"\nallowed_algs = [\"EdDSA\"]\n\
+             subject_prefix = \"{prefix}\"\n{auth}\ncapabilities = [\"github:read_file\"]\n\n"
+        )
+    };
+    let extra = [
+        entry(
+            "https://wip-a.test",
+            "wag-a/",
+            "client_auth = \"platform\"\nplatform_client = \"planner\"",
+        ),
+        entry("https://wip-b.test", "wag-b/", "client_auth = \"none\""),
+        entry(
+            "https://wip-c.test",
+            "wag-c/",
+            "client_auth = \"platform\"\nplatform_client = \"jwt-agent\"",
+        ),
+    ]
+    .concat();
+    let opts = Opts {
+        extra: Box::leak(extra.into_boxed_str()),
+        ..Opts::default()
+    };
+    let kept = Kept {
+        dir: tempfile::tempdir().unwrap(),
+        ca: Ca::new("cert-bound test server CA"),
+        idp,
+        certs: Certs::new(),
+    };
+    let h = Harness::start_on(opts, Some(kept)).await;
+    let c = &h.certs;
+
+    // "platform": the platform's certificate binds the token.
+    let a = h
+        .token(
+            Via::Native(Some(&c.planner)),
+            &wag_body(
+                &wag(&h.idp, "https://wip-a.test", "w1"),
+                json!({"client_id": "planner"}),
+            ),
+            &[],
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert_eq!(
+        h.x5t(a.body["access_token"].as_str().unwrap()),
+        Some(c.planner.x5t_s256())
+    );
+    // With a `DPoP` proof as well: a second binding, refused before anything is used up.
+    let roots = h.count("token.root").await;
+    let key = DpopKey::generate().unwrap();
+    let proof = vec![(
+        "DPoP",
+        key.proof("POST", &format!("{PUBLIC_URL}/token"), None, now()),
+    )];
+    let a = h
+        .token(
+            Via::Native(Some(&c.planner)),
+            &wag_body(
+                &wag(&h.idp, "https://wip-a.test", "w2"),
+                json!({"client_id": "planner"}),
+            ),
+            &proof,
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    assert_eq!(a.code(), WITH_DPOP);
+    // Refused before the WAG is read: even a WAG that would fail verification.
+    let t = now().unix_timestamp();
+    let forged = h.idp.key.sign_jws(
+        &json!({"alg": "EdDSA", "kid": "wl-1", "typ": "oauth-wag+jwt"}),
+        &json!({"iss": "https://wip-a.test", "aud": ISSUER, "sub": "w2", "iat": t,
+                "exp": t + 200, "jti": uuid::Uuid::new_v4().to_string()}),
+    );
+    let proof = vec![(
+        "DPoP",
+        key.proof("POST", &format!("{PUBLIC_URL}/token"), None, now()),
+    )];
+    let a = h
+        .token(
+            Via::Native(Some(&c.planner)),
+            &wag_body(&forged, json!({"client_id": "planner"})),
+            &proof,
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    assert_eq!(a.code(), WITH_DPOP);
+    assert_eq!(h.count("token.root").await, roots);
+
+    // "none": a client id with a certificate is a client credential.
+    let a = h
+        .token(
+            Via::Native(Some(&c.planner)),
+            &wag_body(
+                &wag(&h.idp, "https://wip-b.test", "w3"),
+                json!({"client_id": "planner"}),
+            ),
+            &[],
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    assert_eq!(a.code(), "client_auth_not_accepted");
+    let a = h
+        .token(
+            Via::Native(None),
+            &wag_body(&wag(&h.idp, "https://wip-b.test", "w3"), json!({})),
+            &[],
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+
+    // "platform" with a client assertion: recorded once it authenticates.
+    let assertion = h.idp.assertion();
+    let with_assertion = |sub: &str| {
+        wag_body(
+            &wag(&h.idp, "https://wip-c.test", sub),
+            json!({"client_id": "jwt-agent", "client_assertion": assertion,
+                   "client_assertion_type":
+                       "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"}),
+        )
+    };
+    let a = h.token(Via::Native(None), &with_assertion("w4"), &[]).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    let a = h.token(Via::Native(None), &with_assertion("w5"), &[]).await;
+    assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{}", a.body);
+    assert_eq!(a.code(), "client_assertion_replayed", "{}", a.body);
+    h.stop().await;
+}

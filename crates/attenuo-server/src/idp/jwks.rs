@@ -460,6 +460,14 @@ pub(crate) struct CachedKey {
     key: DecodingKey,
 }
 
+impl CachedKey {
+    /// A key of an inline key set, as `[[wag_issuers]] jwks` reads it
+    /// ([`crate::clientauth::inline_signing_keys`]).
+    pub(crate) fn new(kid: Option<String>, alg: Option<Algorithm>, key: DecodingKey) -> Self {
+        Self { kid, alg, key }
+    }
+}
+
 /// Turns a fetched JWKS document into the keys a cache keeps, or says why the document is
 /// refused (a fetch failure, so it fails closed). The second argument is the cache's label.
 pub(crate) type ParseKeys<K> = fn(&Value, &str) -> Result<Vec<K>, String>;
@@ -946,7 +954,7 @@ fn truncated(s: &str, max: usize) -> &str {
 }
 
 /// Keep the usable signature keys of a JWKS document.
-fn parse_jwks(doc: &Value, issuer: &str) -> Vec<CachedKey> {
+pub(crate) fn parse_jwks(doc: &Value, issuer: &str) -> Vec<CachedKey> {
     let Some(keys) = doc.get("keys").and_then(Value::as_array) else {
         tracing::warn!(%issuer, "JWKS has no `keys` array");
         return Vec::new();
@@ -992,7 +1000,10 @@ fn parse_jwks(doc: &Value, issuer: &str) -> Vec<CachedKey> {
 }
 
 /// Pick the key for (`kid`, `alg`). `Ok(None)` means "not in this set" (worth a refetch).
-fn select(
+/// Also how an inline `[[wag_issuers]] jwks` is searched (`crate::idp::wag`), so an inline set
+/// and a fetched one choose a key by the same rules (an `alg` that does not fit the key is
+/// refused).
+pub(crate) fn select(
     keys: &[CachedKey],
     kid: Option<&str>,
     alg: Algorithm,

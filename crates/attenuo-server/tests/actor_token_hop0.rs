@@ -587,3 +587,45 @@ async fn intake_without_any_credential_is_invalid_client_in_every_mode() {
         }
     }
 }
+
+/// R4 of the Workload Authorization Grant design (ADR-0042): a WAG is never an actor token,
+/// also when the `[[actor_trust]]` entry's key signs it, for the entry's audience, with every
+/// claim an actor token needs. Refused for its header `typ` alone, whether or not
+/// `[[wag_issuers]]` is configured (it is not here).
+#[tokio::test]
+async fn a_workload_authorization_grant_is_never_an_actor_token() {
+    let h = Harness::start(|_| {}).await;
+    let mut header = Header::new(h.svid.alg);
+    header.kid = Some(h.svid.kid.clone());
+    for typ in [
+        "oauth-wag+jwt",
+        "application/oauth-wag+jwt",
+        "OAUTH-WAG+JWT",
+    ] {
+        header.typ = Some(typ.into());
+        let wag =
+            jsonwebtoken::encode(&header, &h.svid_claims(PLANNER_ID), &h.svid.encoding).unwrap();
+        let (status, v) = h
+            .intake(
+                &h.id_token("alice", "planner"),
+                &wag,
+                &[("actor", "planner")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{typ}: {v}");
+        assert_eq!(
+            code(&v),
+            ("invalid_request", "actor_token_typ_mismatch"),
+            "{typ}"
+        );
+    }
+    // The same claims and key with `typ` `JWT` are accepted: only the type refused it.
+    let (status, v) = h
+        .intake(
+            &h.id_token("alice", "planner"),
+            &h.jwt_svid(PLANNER_ID),
+            &[("actor", "planner")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+}

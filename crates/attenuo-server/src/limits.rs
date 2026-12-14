@@ -753,6 +753,34 @@ impl Limits {
         }
     }
 
+    /// [`admit_agent`](Self::admit_agent) for a workload of a `[[wag_issuers]]` entry of the
+    /// default tenant, counted in `table`, the entry's own (`None` when
+    /// `token_requests_per_minute` is 0), not in the `[[agents]]` table: so the workloads of
+    /// one entry, however many, cannot take the places of agents or of another entry's
+    /// workloads. Marks the request as authenticated.
+    ///
+    /// # Errors
+    ///
+    /// `429` `rate_limited` with `Retry-After` when the workload is over
+    /// `token_requests_per_minute`, or when it is new and the entry's table is full.
+    pub(crate) fn admit_workload(
+        &self,
+        mark: Option<&CallerMark>,
+        table: Option<&RateLimiter>,
+        workload: &str,
+    ) -> Result<(), ApiError> {
+        if let Some(mark) = mark {
+            mark.set_authenticated();
+        }
+        let Some(limiter) = table else {
+            return Ok(());
+        };
+        match limiter.admit(workload, Instant::now()) {
+            Verdict::Admit => Ok(()),
+            refused => Err(self.agent_refused(&refused, workload, None)),
+        }
+    }
+
     /// [`admit_agent`](Self::admit_agent) without counting: refuse the authenticated agent
     /// `agent` when it is over `token_requests_per_minute`, and mark the request as
     /// authenticated. For a request whose credential is used up when it is accepted (a client

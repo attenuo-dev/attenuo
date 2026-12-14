@@ -111,7 +111,7 @@ const INVISIBLE: &[(char, char)] = &[
 ];
 
 /// Whether `c` is one of [`INVISIBLE`].
-fn is_invisible(c: char) -> bool {
+pub(crate) fn is_invisible(c: char) -> bool {
     INVISIBLE.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
 }
 

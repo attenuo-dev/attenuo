@@ -100,7 +100,10 @@ pub const PLATFORM_ONLY: &[&str] = &[
 ];
 
 /// Sections ADR-0039 lists for a `tenant.toml` that no PR has defined yet, with the PR.
-const LATER: &[(&str, &str)] = &[];
+const LATER: &[(&str, &str)] = &[(
+    "wag_issuers",
+    "[[wag_issuers]] (Workload Authorization Grant intake, experimental)",
+)];
 
 /// The most `[[console_roles]]` entries one `tenant.toml` may hold: every console request
 /// reads every tenant's mappings, so each tenant's share of that work is bounded.
@@ -1061,6 +1064,9 @@ pub(crate) fn as_config(platform: &Config, file: &TenantFile) -> Config {
     let mut c = platform.clone();
     c.policy = file.policy.clone();
     c.idps = file.idps.clone();
+    // A tenant file cannot hold `[[wag_issuers]]` yet (`LATER`): the platform's entries are
+    // the platform's alone, never a tenant's.
+    c.wag_issuers = Vec::new();
     c.agents = file.agents.clone();
     c.peps = file.peps.clone();
     c.actor_trust = file.actor_trust.clone();
