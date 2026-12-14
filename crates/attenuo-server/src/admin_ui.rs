@@ -1000,6 +1000,89 @@ mod tests {
         assert!(!unsafe_markup("x.svg", "<svg onload=\"go()\"/>").is_empty());
     }
 
+    /// The text of the console file `path`.
+    fn asset_text(path: &str) -> &'static str {
+        let a = ASSETS.iter().find(|a| a.path == path).unwrap();
+        std::str::from_utf8(a.bytes).unwrap()
+    }
+
+    /// The platform's records panel (`view-platform.js`): every read of the platform chain
+    /// goes with the platform flag (sent as it is, never to a tenant's prefix, and never with
+    /// a tenant operator's token); the panel asks nothing without the platform's viewer role
+    /// (the check comes before its first read and returns); and no console file asks
+    /// `GET /admin/platform/audit/checkpoint`, which signs a checkpoint when the head has none.
+    #[test]
+    fn the_platform_records_are_read_with_the_platform_flag_behind_the_viewer_role() {
+        let text = asset_text("view-platform.js");
+        let mut reads = 0;
+        for (i, _) in text.match_indices("api(") {
+            let call = &text[i..i + text[i..].find(';').unwrap()];
+            if call.contains("/admin/platform/") {
+                reads += 1;
+                assert!(call.contains("platform: true"), "{call}");
+            }
+        }
+        assert_eq!(reads, 3, "the records, the checkpoints and the verify");
+        let panel = &text[text.find("export function platformRecords").unwrap()..];
+        let check = panel
+            .find("if (!platformRoleAllows('viewer')) {")
+            .expect("the role check");
+        let returns = check + panel[check..].find("return panel;").unwrap();
+        assert!(!panel[check..returns].contains("api(") && !panel[check..returns].contains("load"));
+        for first_read in ["load('')", "loadCheckpoint("] {
+            assert!(check < panel.find(first_read).unwrap(), "{first_read}");
+        }
+        for a in ASSETS.iter().filter(|a| a.path.ends_with(".js")) {
+            let t = std::str::from_utf8(a.bytes).unwrap();
+            for (i, m) in t.match_indices("/admin/platform/audit/checkpoint") {
+                assert!(
+                    t[i + m.len()..].starts_with('s'),
+                    "{} asks the platform checkpoint route that signs",
+                    a.path
+                );
+            }
+        }
+    }
+
+    /// The tool groups of the platform records' filter are the platform's tools, each once:
+    /// the tools whose records go to the platform chain, and a platform admin's access.
+    #[test]
+    fn the_platform_records_filter_names_every_platform_tool() {
+        let text = asset_text("view-platform.js");
+        let start = text.find("export const TOOL_GROUPS = [").unwrap();
+        let list = &text[start..start + text[start..].find("];").unwrap()];
+        let mut tools: Vec<&str> = list
+            .split('\'')
+            .skip(1)
+            .step_by(2)
+            .filter(|s| s.contains('.'))
+            .collect();
+        tools.sort_unstable();
+        let mut want: Vec<&str> = crate::routes::PLATFORM_TOOLS.to_vec();
+        want.push(crate::tenancy::access::TOOL);
+        want.sort_unstable();
+        assert_eq!(tools, want);
+    }
+
+    /// The tenant's audit page marks a platform admin's access, and the mark is the server's
+    /// own admin record only: an agent's call to a tool of that name is a decision. Its
+    /// details are made by `accessDetails`, which puts the reason in a text node.
+    #[test]
+    fn the_audit_page_marks_the_servers_access_records() {
+        let audit = asset_text("view-audit.js");
+        assert!(audit.contains("const access = isPlatformAccess(r);"));
+        assert!(audit.contains(
+            "access ? [' ', pill('platform access', 'warn'), accessDetails(r.access)] : null"
+        ));
+        let dom = asset_text("dom.js");
+        assert!(dom.contains(&format!(
+            "record.kind === 'admin' && record.server === '{}' && record.tool === '{}'",
+            crate::routes::AUDIT_SERVER,
+            crate::tenancy::access::TOOL
+        )));
+        assert!(dom.contains("h('span', { class: 'reason-text' }, reason)"));
+    }
+
     #[test]
     fn every_asset_has_a_known_type_and_unique_path() {
         let mut paths: Vec<_> = ASSETS.iter().map(|a| a.path).collect();

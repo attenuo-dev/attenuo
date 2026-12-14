@@ -292,7 +292,8 @@ sso_config "$WORK/sso" "$SSO_UI_PORT" "$SSO_IDP_PORT" true "$SSO_MAIN_PORT"
 sso_config "$WORK/sso-off" "$SSO_OFF_UI_PORT" "$SSO_OFF_IDP_PORT" false "$SSO_OFF_MAIN_PORT"
 
 # The tenancy server (tests/console/tenants.test.cjs): sign-in on, with the platform's mappings
-# (console-admins: the platform's admin; staff: the default tenant's operator) and three
+# (console-admins: the platform's admin; console-viewers: the platform's viewer; staff: the
+# default tenant's operator) and three
 # tenants, each mapping its own group in its tenant.toml: alpha gives admin to team-alpha, beta
 # gives viewer to team-beta, gamma gives admin to team-gamma, which the user is not in. The
 # provider's user starts in staff, team-alpha and team-beta; the test adds console-admins
@@ -348,6 +349,12 @@ claim = "groups"
 value = "console-admins"
 scope = "platform"
 role = "admin"
+
+[[admin_ui.oidc.roles]]
+claim = "groups"
+value = "console-viewers"
+scope = "platform"
+role = "viewer"
 
 [[admin_ui.oidc.roles]]
 claim = "groups"

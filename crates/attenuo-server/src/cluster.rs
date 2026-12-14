@@ -659,8 +659,14 @@ impl Leadership {
     /// Every such change in the server goes through here: `change` gets the [`Changing`]
     /// proof that each write of a set in force takes ([`crate::in_force`]), and a test reads
     /// the sources too. `change` reads no store: what it puts in force is made before (the
-    /// lock is held by every change, and by the end of a takeover). On Postgres it waits for
-    /// nothing either. On SQLite the audit signer swap, which the log does in one step at its
+    /// lock is held by every change, and by the end of a takeover). One exception: the platform
+    /// keys reload (`crate::tenancy::platform_keys`) puts its new keys on the store here (on
+    /// Postgres the trust's step reads the store), and when the store fails it puts back the
+    /// signer and the trust it read before, which reads the store again: a few store calls,
+    /// each of which ends, more of them while the store fails. They run under the same lock,
+    /// so a takeover's changes cannot come between. The term is checked once, at the start:
+    /// a term lost during `change` does not stop it. Apart from that, on Postgres it waits for
+    /// nothing. On SQLite the audit signer swap, which the log does in one step at its
     /// commit ([`attenuo_audit::AuditLog::prepare_checkpoint_signer`]'s default), waits there
     /// for a transaction that stores a checkpoint (a short one): SQLite has one node, so no
     /// takeover waits behind it.
@@ -678,6 +684,16 @@ impl Leadership {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.may_change()?;
         Ok(change(&Changing::new()))
+    }
+
+    /// Tests: whether a change of what this node enforces holds the lock every such change
+    /// holds from its check to its end ([`change_memory`](Self::change_memory)) now.
+    #[cfg(test)]
+    pub(crate) fn changing_is_held_for_tests(&self) -> bool {
+        matches!(
+            self.changing.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
     }
 
     /// `Ok` when the work on this thread may change what this node enforces from memory now
@@ -3612,7 +3628,7 @@ mod tests {
             ("tenancy/egress.rs", 5, "the origins a set of tenant clients is bound to (the key fetches learn more, up to a bound; a learnt origin only lets a client send where the egress rule already allows), the counts of refusals of the server's own listeners, and the snapshot of this host's interface addresses; none is read by a decision of policy, only by the egress check, whose answer for a new address is refused until read"),
             ("tenancy/keys.rs", 1, "a tenant's keys reload lock"),
             ("tenancy/log_limit.rs", 1, "when each kind of log line was last written, so a flood of one is written once a window; read by no decision"),
-            ("tenancy/mod.rs", 19, "the tenants reload lock; the reads of a tenant's chain head for readiness in flight now, so a request meanwhile shares one and a stalled read is not started again; the tenants whose key files a cluster report reads now, so a late read is not started again; and test hooks and test overrides (cfg(test))"),
+            ("tenancy/mod.rs", 21, "the tenants reload lock; the reads of a tenant's chain head for readiness in flight now, so a request meanwhile shares one and a stalled read is not started again; the tenants whose key files a cluster report reads now, so a late read is not started again; and test hooks and test overrides (cfg(test))"),
             ("tenancy/platform.rs", 8, "the platform chain's key as this node installed it, with its JWK Set and the count of installs (what the platform chain's audit reads verify with and the platform keys route shows), the platform keys reload's lock (held around a reload, changes nothing), whether the store is enabled for tenancy, and the record of the digests in force the store's marker names as the last made before the enable (PlatformChain): set at a start, by the takeover's step, by the full rollback check's loader and by the platform keys reload, each where it installs the platform key on the chain itself, the last once, from the marker; they choose the chain the platform's records go to and the key the digests in force are signed and checked with, never what a request is allowed; and test hooks the platform chain's verify runs after it took the keys and before it waits for a reload to end (cfg(test))"),
             ("tenancy/spec.rs", 1, "when a tenant route last logged why the egress rule refused a URL, so a flood is written once a window; read by no decision"),
             ("tenant.rs", 21, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), the platform guard (changed through change_memory by the guard reload, and put back by a failed takeover), the keyring lock (held around those changes, changes nothing), and the states built for the other tenants with the locks held while one is built (plan PR 8: a cache of what a tenant's spec and keys give, keyed by those very allocations, so it follows each change of them and changes nothing itself); each tenant's holds, one per name for the process's lifetime (they only refuse a lease or an approval, never allow one); the count of reloads, which only lets a failed build be tried again sooner; the MCP proxy router of a tenant's state, set once when the state is built and before it is kept (its tables are the proxy's, listed under proxy/), never changed; the notifiers and export sinks running for each tenant (plan PR 12: started and stopped by crate::tenancy::workers::reconcile under the lock of forget_unserved, after each change of the tenants in force; they decide nothing, and a state built with others is built again); whether the shutdown took them, after which no reconcile puts workers in place (set and read with their map locked); and the build hook and build count of the tests (cfg(test))"),

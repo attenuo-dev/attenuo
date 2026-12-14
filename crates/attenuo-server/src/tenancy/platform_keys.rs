@@ -14,7 +14,12 @@
 //! newest checkpoint of the platform chain in the sink must still verify under the keys that
 //! stay, or no node could take over (the platform chain is never served unjudged, section
 //! 3.3); neither is built for the platform chain yet. A dropped key leaves the files only
-//! with a restart, which holds the key to the start's rules.
+//! with a restart, which holds the key to the start's rules. One case takes keys out of the
+//! store's trust without a reload asking for it: a swap the store failed whose trust could not
+//! be put back (`platform_keys_swap_failed` says so) may leave the platform chain trusting its
+//! signing key alone. The platform key this node installed still holds the retired keys, and
+//! the next reload is judged against the store's keys and those together, so it cannot leave
+//! one out either; a reload of the same keys puts the trust back.
 //!
 //! **The checks**, under the keyring lock that every change of a tenant's or the platform's
 //! keys holds: no `kid` of the new keys is the default tenant's, a key of the store's own chain
@@ -55,7 +60,7 @@ pub(crate) const TOOL: &str = "admin.platform.keys.reload";
 /// What the answer of a refusal says is unchanged.
 const UNCHANGED: &str = "the platform chain's signing key and verifying keys are unchanged";
 
-/// The body: empty, or `{}`. No flag is taken: this reload never drops a key.
+/// The body: empty, or `{}`. No flag is taken: this reload never asks to drop a key.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PlatformKeysReloadBody {}
@@ -142,7 +147,7 @@ pub(crate) async fn reload_platform_keys(
     // A first read of the keys the platform chain holds, to refuse a reload that drops one
     // before the keyring lock; `apply` reads them again under it and decides from that read.
     let old_signing = audit.chain_signer_kid(&platform);
-    let old_kids: BTreeSet<String> = crate::tenancy::key_reload::platform_chain_kids(&state);
+    let old_kids: BTreeSet<String> = crate::tenancy::key_reload::platform_kids_held(&state);
     let new_signing = new.issuer.key_id();
     let new_kids: BTreeSet<String> = new.kids().into_iter().collect();
     if let Some(refusal) = drop_refusal(old_signing.as_deref(), &old_kids, &new_signing, &new_kids)
@@ -279,10 +284,15 @@ fn apply(
     // one of these keys in force meanwhile.
     let (_keyring, clash) = crate::tenancy::key_reload::lock_for_platform_keys(s, &new_kids);
     // The keys the platform chain holds now, read again under the lock: a takeover may have
-    // put others on it since the handler's first read.
+    // put others on it since the handler's first read. What it must not drop is judged
+    // against the store's keys and the platform key this node installed together (`held`):
+    // after a swap whose trust could not be put back, the store may trust the signing key
+    // alone. Whether anything changes is the store's alone (`old_kids`), so a reload of the
+    // same keys puts such a trust right.
     let platform = TenantId::platform();
     let old_signing = audit.chain_signer_kid(&platform);
     let old_kids = crate::tenancy::key_reload::platform_chain_kids(s);
+    let held = crate::tenancy::key_reload::platform_kids_held(s);
     let new_signing = new.issuer.key_id();
     let refusal = |error: ApiError| {
         Ok(Err(Refusal {
@@ -300,8 +310,7 @@ fn apply(
             kid,
         ));
     }
-    if let Some(refused) = drop_refusal(old_signing.as_deref(), &old_kids, &new_signing, &new_kids)
-    {
+    if let Some(refused) = drop_refusal(old_signing.as_deref(), &held, &new_signing, &new_kids) {
         return refusal(refused);
     }
     let changed = old_signing.as_deref() != Some(new_signing.as_str()) || new_kids != old_kids;
@@ -344,6 +353,8 @@ fn apply(
         #[cfg(not(test))]
         let fault = false;
         let before_trust = || {
+            #[cfg(test)]
+            run_hook(s, |t| &t.during_platform_keys_swap);
             if fault {
                 Err(attenuo_audit::AuditError::Storage(
                     "a store fault put in by a test".into(),
@@ -362,6 +373,8 @@ fn apply(
             crate::tenancy::platform::install_with(&*audit, &new, &before_trust)
                 .map(|()| s.platform_chain().installed(&new))
                 .map_err(|e| {
+                    #[cfg(test)]
+                    run_hook(s, |t| &t.before_platform_keys_put_back);
                     let signer = audit
                         .chain_set_signer(&platform, s.platform_chain().signer())
                         .map(drop);
@@ -387,6 +400,23 @@ fn apply(
         added,
         previous_signing_kid: old_signing,
     }))
+}
+
+/// Where a test hook of [`crate::tenancy::Tenancy`] is kept.
+#[cfg(test)]
+type HookSlot = std::sync::Mutex<Option<crate::tenancy::TestHook>>;
+
+/// Tests: run the hook `which` of the tenancy, with `platform`, when one is set.
+#[cfg(test)]
+fn run_hook(s: &AppState, which: impl Fn(&crate::tenancy::Tenancy) -> &HookSlot) {
+    if let Some(h) = s.tenancy().and_then(|t| {
+        which(t)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }) {
+        h(attenuo_core::tenant::PLATFORM);
+    }
 }
 
 /// What putting back the keys in force before a failed swap gave: the signer's step and the
@@ -445,12 +475,19 @@ fn swap_failed(e: &anyhow::Error, back: &PutBack, args: Value) -> Refusal {
             "platform_keys_swap_failed",
             format!(
                 "the platform chain's new keys could not be put in force ({e:#}); {state}. The \
-                 reload's record was written before the swap"
+                 reload's record was written before the swap. {KEEP_NEW_KEY}"
             ),
         ),
         args,
     }
 }
+
+/// What every `platform_keys_swap_failed` says: the new signer was on the store for a moment,
+/// so a checkpoint it signed then may be in the platform chain, and only the new key verifies
+/// it.
+const KEEP_NEW_KEY: &str = "A checkpoint signed with the new key between the swap's steps \
+     stays in the platform chain: keep the new key in the platform key's files (as the signing \
+     key, or in `previous/`) until a reload succeeds";
 
 /// `422 tenant_key_shared` for `kid`, a key of `whose`.
 fn shared(whose: &str, kid: &str) -> ApiError {
@@ -491,4 +528,75 @@ async fn refused(
         })
         .await;
     refusal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What putting back the signer and the trust gave: each step done or failed.
+    fn put_back(signer: bool, trust: bool) -> PutBack {
+        let step = |done: bool| {
+            if done {
+                Ok(())
+            } else {
+                Err(attenuo_audit::AuditError::Storage(
+                    "the store is down".into(),
+                ))
+            }
+        };
+        PutBack {
+            signer: step(signer),
+            trust: step(trust),
+        }
+    }
+
+    /// A key another chain holds answers `422 tenant_key_shared` only with both steps put
+    /// back; with either one failed it is a store fault (`500`), whose message says which
+    /// step was put back. Every `500` says to keep the new key.
+    #[test]
+    fn a_failed_swap_answers_what_was_put_back() {
+        let shared = crate::tenancy::platform::key_shared_for_tests("the key is a tenant's");
+        let refusal = swap_failed(&shared, &put_back(true, true), json!({}));
+        assert_eq!(refusal.error.stable_code(), "tenant_key_shared");
+        assert_eq!(refusal.error.status, StatusCode::UNPROCESSABLE_ENTITY);
+        for (signer, trust) in [(true, false), (false, true), (false, false)] {
+            let refusal = swap_failed(&shared, &put_back(signer, trust), json!({}));
+            assert_eq!(
+                refusal.error.stable_code(),
+                "platform_keys_swap_failed",
+                "signer put back {signer}, trust put back {trust}"
+            );
+        }
+        let fault = anyhow::anyhow!("a store fault");
+        for (signer, trust, says) in [
+            (
+                true,
+                true,
+                "the signer and the verifying keys in force before were put back",
+            ),
+            (
+                true,
+                false,
+                "the signer in force before was put back, but its verifying keys were not",
+            ),
+            (
+                false,
+                true,
+                "the verifying keys in force before were put back, but the signer was not",
+            ),
+            (
+                false,
+                false,
+                "neither the signer nor the verifying keys in force before could be put back",
+            ),
+        ] {
+            let refusal = swap_failed(&fault, &put_back(signer, trust), json!({}));
+            assert_eq!(refusal.error.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(refusal.error.stable_code(), "platform_keys_swap_failed");
+            let detail = &refusal.error.detail;
+            assert!(detail.contains(says), "{signer} {trust}: {detail}");
+            assert!(detail.contains(KEEP_NEW_KEY), "{detail}");
+        }
+    }
 }

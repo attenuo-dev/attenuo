@@ -127,6 +127,13 @@ export function platformRole() {
   return typeof r === 'string' && r in ROLE_RANK ? r : null;
 }
 
+/** Whether the caller's role on the platform reaches `min` (`viewer`, `operator` or `admin`);
+ * false with no platform role, or with tenancy off. */
+export function platformRoleAllows(min) {
+  const r = platformRole();
+  return r !== null && min in ROLE_RANK && ROLE_RANK[r] >= ROLE_RANK[min];
+}
+
 /** The selected tenant's name, or null. */
 export function selectedTenant() {
   return tenant;

@@ -582,11 +582,16 @@ fn audit_verify_pins_where_an_imported_chain_was_imported() {
     assert_eq!(code, Some(0), "{out} {err}");
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["chain"]["form_signed"], false, "{v}");
-    for held in ["imported.jsonl", "own.jsonl"] {
-        let (code, out, err) = run(&[held], "jwks.json", &args(&pinned("6")), false);
-        assert_eq!(code, Some(0), "{held}: {out} {err}");
-        assert!(!out.contains("as the header states"), "{held}: {out}");
-    }
+    // The tenant's own rows, from its `tenant.import` record: they vouch for the form.
+    let (code, out, err) = run(&["own.jsonl"], "jwks.json", &args(&pinned("6")), false);
+    assert_eq!(code, Some(0), "{out} {err}");
+    assert!(!out.contains("as the header states"), "{out}");
+    // The imported rows alone start at seq 1 but end below the tenant's first own row: they
+    // verify, but say nothing of where the import ended, so the form is the header's.
+    let (code, out, err) = run(&["imported.jsonl"], "jwks.json", &args(&pinned("6")), true);
+    assert_eq!(code, Some(0), "{out} {err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["chain"]["form_signed"], false, "{v}");
     // Any other end: refused, saying why.
     for wrong in ["5", "7"] {
         let (code, out, err) = run(&["whole.jsonl"], "jwks.json", &args(&pinned(wrong)), true);
