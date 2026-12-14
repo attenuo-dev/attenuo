@@ -1011,6 +1011,74 @@ fn the_number_of_entries_is_bounded() {
     assert!(marker_share(MAX_ENTRIES, false) >= MIN_ENTRY_MARKERS);
 }
 
+/// What `f` logs, and its result.
+fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let w = buf.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || w.clone())
+        .with_ansi(false)
+        .finish();
+    // A dispatcher that lives as long as the process, so that tracing's cached callsite
+    // interest, rebuilt when another test drops its own, keeps this test's events on.
+    static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+    let out = tracing::subscriber::with_default(sub, f);
+    let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
+
+/// With tenancy on, the entries' half of the markers comes from the default tenant's reserve,
+/// so 32 entries leave each fewer than [`MIN_ENTRY_MARKERS`]: the start warns. With tenancy
+/// off, or with few entries, it does not.
+#[test]
+fn a_small_share_of_markers_is_warned_about() {
+    let wip = Wip::new("k1");
+    let many = |n: usize| {
+        (0..n)
+            .map(|i| {
+                let mut e = entry(&wip);
+                e.issuer = format!("{WIP}/{i}");
+                e.subject_prefix = format!("wag/{i}/");
+                e
+            })
+            .collect::<Vec<_>>()
+    };
+    const WARNING: &str = "each holds a small part of the replay markers";
+    assert!(marker_share(MAX_ENTRIES, true) < MIN_ENTRY_MARKERS);
+    let tenancy = || {
+        Some(crate::config::TenancySection {
+            enabled: true,
+            ..Default::default()
+        })
+    };
+    let mut c = config(many(MAX_ENTRIES));
+    c.tenancy = tenancy();
+    let (reg, logs) = logged(|| WagRegistry::from_config(&c));
+    reg.unwrap();
+    assert!(logs.contains(WARNING), "{logs}");
+    c.tenancy = None;
+    let (reg, logs) = logged(|| WagRegistry::from_config(&c));
+    reg.unwrap();
+    assert!(!logs.contains(WARNING), "{logs}");
+    let mut c = config(many(2));
+    c.tenancy = tenancy();
+    let (reg, logs) = logged(|| WagRegistry::from_config(&c));
+    reg.unwrap();
+    assert!(!logs.contains(WARNING), "{logs}");
+}
+
 #[test]
 fn the_draft_values_are_in_one_place() {
     assert_eq!(PROFILES, [PROFILE_DRAFT_02]);

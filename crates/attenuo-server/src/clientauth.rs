@@ -2766,7 +2766,20 @@ pub(crate) struct ClientRules {
     /// `[[wag_issuers]]`: each entry's `subject_prefix`, under which no `[[agents]]` id may
     /// start, and its `platform_client`, which must stay an `[[agents]]` id (ADR-0042). Empty
     /// without the feature.
-    wag: Vec<(String, Option<String>)>,
+    wag: Vec<WagRule>,
+}
+
+/// What [`ClientRules`] checks the agents list against for one `[[wag_issuers]]` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WagRule {
+    /// `subject_prefix`: no `[[agents]]` id may start with it.
+    prefix: String,
+    /// `platform_client`: it must stay an `[[agents]]` id.
+    platform: Option<String>,
+    /// `require_dpop` with `[token] tls_client_certificate_bound_access_tokens` on: the
+    /// platform client must be able to authenticate with something other than a TLS client
+    /// certificate, since a token bound to the certificate takes no DPoP proof as well.
+    dpop_without_cert: bool,
 }
 
 /// The clock the lists read ([`ClientRules::with_clock`]). Not a rule: two are always equal.
@@ -2843,27 +2856,49 @@ impl ClientRules {
             wag: config
                 .wag_issuers
                 .iter()
-                .map(|w| (w.subject_prefix.clone(), w.platform_client.clone()))
+                .map(|w| WagRule {
+                    prefix: w.subject_prefix.clone(),
+                    platform: w.platform_client.clone(),
+                    dpop_without_cert: w.require_dpop
+                        && config.token.tls_client_certificate_bound_access_tokens,
+                })
                 .collect(),
         }
     }
 
     /// `[[wag_issuers]]` against `agents`: no agent id starts with an entry's
-    /// `subject_prefix` (a WIP could otherwise name that agent), and each `platform_client` is
-    /// an agent id.
+    /// `subject_prefix` (a WIP could otherwise name that agent), each `platform_client` is an
+    /// agent id, and, for an entry with `require_dpop` while certificate-bound tokens are on,
+    /// the platform client has a secret or keys: with only TLS client certificates it could
+    /// never meet `require_dpop` (its token would be bound to the certificate, which takes no
+    /// DPoP proof as well).
     fn check_wag(&self, agents: &[AgentConfig]) -> anyhow::Result<()> {
-        for (prefix, platform) in &self.wag {
-            if let Some(a) = agents.iter().find(|a| a.id.starts_with(prefix.as_str())) {
+        for rule in &self.wag {
+            let prefix = rule.prefix.as_str();
+            if let Some(a) = agents.iter().find(|a| a.id.starts_with(prefix)) {
                 anyhow::bail!(
                     "[[agents]] `{}` starts with the subject_prefix {prefix:?} of a \
                      [[wag_issuers]] entry: that entry's WIP could name this agent",
                     shown(&a.id)
                 );
             }
-            if let Some(p) = platform {
-                if !agents.iter().any(|a| a.id == *p) {
+            if let Some(p) = &rule.platform {
+                let Some(agent) = agents.iter().find(|a| a.id == *p) else {
                     anyhow::bail!(
                         "[[wag_issuers]] platform_client `{}` is not an [[agents]] id",
+                        shown(p)
+                    );
+                };
+                let other_method = agent.secret_sha256.is_some()
+                    || agent.jwks.is_some()
+                    || agent.jwks_url.is_some();
+                if rule.dpop_without_cert && !other_method {
+                    anyhow::bail!(
+                        "[[wag_issuers]] require_dpop = true, but its platform_client `{}` can \
+                         authenticate only with a TLS client certificate, and with [token] \
+                         tls_client_certificate_bound_access_tokens on its token is bound to \
+                         that certificate, which takes no DPoP proof as well: give the agent a \
+                         secret or keys, or set require_dpop = false",
                         shown(p)
                     );
                 }
