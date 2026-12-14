@@ -3546,6 +3546,18 @@ async fn the_platform_routes_answer_not_ready_without_a_platform_key() {
     let (app, state) = enabled_server(&f, &f.config, None);
     assert!(state.platform_records().is_some());
     state.platform_chain().forget_key();
+    // A platform record no checkpoint covers yet, which a read that signs would cover.
+    crate::routes::audit_platform(
+        &state,
+        &crate::operators::AdminIdentity::legacy(),
+        "admin.tenants.reload",
+        attenuo_core::Decision::Allow,
+        crate::routes::REASON_ADMIN_ACTION,
+        Vec::new(),
+        json!({}),
+        state.now(),
+    )
+    .unwrap();
     let checkpoints = || {
         state
             .stores_of(attenuo_core::TenantId::platform())
