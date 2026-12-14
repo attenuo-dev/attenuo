@@ -16,6 +16,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// The fewest `max_cached_keys`: the key ring's own three keys and one opened key.
+pub const MIN_CACHED_KEYS: usize = 4;
 /// The default `dek_max_age_seconds`: one day.
 pub const DEFAULT_DEK_MAX_AGE_SECONDS: u64 = 86_400;
 /// The shortest and longest `dek_max_age_seconds`: one hour to seven days.
@@ -56,7 +58,7 @@ pub struct EncryptionSection {
     /// read. Default 900; 30 to 3600, and at least `cache_seconds`.
     #[serde(default = "default_max_unavailable_seconds")]
     pub max_unavailable_seconds: u64,
-    /// The most unwrapped keys kept per tenant. Default 1024; at least 1.
+    /// The most unwrapped keys kept per tenant. Default 1024; at least [`MIN_CACHED_KEYS`].
     #[serde(default = "default_max_cached_keys")]
     pub max_cached_keys: usize,
     /// How long one data key (DEK) seals before the next one is used. Default 86400; 3600 to
@@ -133,7 +135,8 @@ impl EncryptionSection {
     }
 
     /// The checks of the section's values, for the test-only use until plan PR 7: the cache
-    /// bounds (as `attenuo_kms::CacheConfig` takes them), the two key ages, and exactly the
+    /// bounds (as `attenuo_kms::CacheConfig` takes them, and `max_cached_keys` at least
+    /// [`MIN_CACHED_KEYS`]), the two key ages, and exactly the
     /// backend's own keys (`key_path` with `file`, `[encryption.vault]` with `vault`).
     ///
     /// # Errors
@@ -141,6 +144,13 @@ impl EncryptionSection {
     /// The first rule broken; the message names the key.
     pub fn check(&self) -> anyhow::Result<()> {
         self.cache_config()?;
+        if self.max_cached_keys < MIN_CACHED_KEYS {
+            anyhow::bail!(
+                "[encryption] max_cached_keys must be at least {MIN_CACHED_KEYS}: the key ring \
+                 keeps three keys of its own (the data key it seals with, its spare and the \
+                 index key) beside the keys it opens with"
+            );
+        }
         let (lo, hi) = DEK_MAX_AGE_RANGE;
         if !(lo..=hi).contains(&self.dek_max_age_seconds) {
             anyhow::bail!("[encryption] dek_max_age_seconds must be from {lo} to {hi}");
@@ -249,6 +259,10 @@ mod tests {
                 "max_cached_keys",
             ),
             (
+                "backend = \"file\"\nkey_path = \"/k\"\nmax_cached_keys = 3",
+                "max_cached_keys must be at least 4",
+            ),
+            (
                 "backend = \"file\"\nkey_path = \"/k\"\ndek_max_age_seconds = 60",
                 "dek_max_age_seconds",
             ),
@@ -284,6 +298,13 @@ mod tests {
         .unwrap();
         vault.check().unwrap();
         assert_eq!(vault.vault.unwrap().mount, "transit");
+        let at_the_bound: EncryptionSection =
+            toml::from_str("backend = \"file\"\nkey_path = \"/k\"\nmax_cached_keys = 4").unwrap();
+        at_the_bound.check().unwrap();
+        assert_eq!(
+            crate::encryption::ring::RingConfig::from_section(&at_the_bound).max_opened_keys,
+            1
+        );
     }
 
     #[test]

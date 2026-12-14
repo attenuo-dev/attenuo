@@ -216,7 +216,9 @@ fn resolve(schema: &Json, variable: &str) -> Result<Target, String> {
     }
     if segments[0].eq_ignore_ascii_case("encryption") {
         return Err(
-            "[encryption] keys cannot be set from the environment: where the key that wraps              the stored data's keys is, and how long keys are used, are set in the config              file, where a review sees them"
+            "[encryption] keys cannot be set from the environment: where the key that wraps \
+             the stored data's keys is, and how long keys are used, are set in the config \
+             file, where a review sees them"
                 .into(),
         );
     }
@@ -909,7 +911,9 @@ mod tests {
             let e = refused(file, &[(var, value)]);
             assert!(
                 e.contains(&format!(
-                    "{var}: [encryption] keys cannot be set from the environment"
+                    "{var}: [encryption] keys cannot be set from the environment: where the \
+                     key that wraps the stored data's keys is, and how long keys are used, are \
+                     set in the config file, where a review sees them"
                 )),
                 "{e}"
             );
