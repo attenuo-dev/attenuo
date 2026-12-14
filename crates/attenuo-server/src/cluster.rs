@@ -3578,7 +3578,7 @@ mod tests {
             ("early_close.rs", 1, "one response's own state"),
             ("forwarded.rs", 4, "log counters"),
             ("idp/jwks.rs", 1, "the IdP's keys, fetched from it"),
-            ("idp/wag.rs", 3, "each [[wag_issuers]] entry's count of the live replay markers its grants hold, and the most it may hold (set at start): kept by each process from its start and not read back from the store, so after a restart or a takeover an entry may hold its share again on top of the markers recorded before"),
+            ("idp/wag.rs", 4, "each [[wag_issuers]] entry's count of the live replay markers its grants hold, and the most it may hold (set at start): kept by each process from its start and not read back from the store, so after a restart or a takeover an entry may hold its share again on top of the markers recorded before; and a test hook"),
             (
                 "console_oidc/mod.rs",
                 2,

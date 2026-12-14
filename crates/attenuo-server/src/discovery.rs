@@ -379,9 +379,19 @@ fn authorization_server(config: &Config, base: &str) -> Value {
         .idps
         .iter()
         .any(|i| i.credentials.contains(&IdpCredential::IdJag));
+    // `[[wag_issuers]]` (experimental, ADR-0042): with at least one entry, the WAG grant
+    // profile, and with it the JWT bearer grant (draft -02 §8). Without one, nothing changes.
+    let wag = !config.wag_issuers.is_empty();
     let mut grants = vec![TOKEN_EXCHANGE_GRANT_TYPE];
-    if id_jag {
+    if id_jag || wag {
         grants.push(JWT_BEARER_GRANT_TYPE);
+    }
+    let mut profiles = Vec::new();
+    if id_jag {
+        profiles.push(ID_JAG_GRANT_PROFILE);
+    }
+    if wag {
+        profiles.push(crate::idp::wag::GRANT_PROFILE);
     }
     let mut doc = Map::new();
     doc.insert("issuer".into(), json!(config.issuer.issuer.as_str()));
@@ -391,10 +401,10 @@ fn authorization_server(config: &Config, base: &str) -> Value {
         json!(format!("{base}/.well-known/jwks.json")),
     );
     doc.insert("grant_types_supported".into(), json!(grants));
-    if id_jag {
+    if !profiles.is_empty() {
         doc.insert(
             "authorization_grant_profiles_supported".into(),
-            json!([ID_JAG_GRANT_PROFILE]),
+            json!(profiles),
         );
     }
     let methods = token_endpoint_auth_methods(config);
@@ -450,7 +460,13 @@ fn token_endpoint_auth_methods(config: &Config) -> Vec<&'static str> {
         ActorAuth::Either => !config.actor_trust.is_empty(),
         ActorAuth::Secret => false,
     };
-    if actor_token_alone || !token.require_actor_auth {
+    // A `[[wag_issuers]]` entry with `client_auth = "none"` takes a grant with no client
+    // credential (draft -02 §5).
+    let wag_alone = config
+        .wag_issuers
+        .iter()
+        .any(|e| e.client_auth == crate::config::WagClientAuth::None);
+    if actor_token_alone || !token.require_actor_auth || wag_alone {
         methods.push("none");
     }
     methods

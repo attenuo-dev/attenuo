@@ -77,6 +77,9 @@ fn entry(wip: &Wip) -> WagIssuerConfig {
         max_token_ttl_seconds: 300,
         clock_skew_seconds: 60,
         jwks_ttl_seconds: 300,
+        scopes: None,
+        require_dpop: false,
+        requests_per_minute: 0,
     }
 }
 
@@ -137,8 +140,8 @@ fn the_profile_is_pinned_r26() {
     assert!(err.contains("profile"), "{err}");
 }
 
-/// `client_auth` is required, with no default, and only two values exist; the keys of a later
-/// change (`scopes`, `require_dpop`, `requests_per_minute`) are refused, not ignored.
+/// `client_auth` is required, with no default, and only two values exist; an unknown key is
+/// refused, not ignored; `scopes`, `require_dpop` and `requests_per_minute` are read.
 #[test]
 fn client_auth_is_required_and_unknown_keys_are_refused() {
     let base = format!(
@@ -154,14 +157,16 @@ fn client_auth_is_required_and_unknown_keys_are_refused() {
     assert!(
         toml::from_str::<WagIssuerConfig>(&format!("{base}client_auth = \"secret\"\n")).is_err()
     );
-    for later in [
-        "require_dpop = true",
-        "requests_per_minute = 600",
-        "[scopes]\n\"s\" = [\"a:b\"]",
-    ] {
-        let text = format!("{base}client_auth = \"none\"\n{later}\n");
-        assert!(toml::from_str::<WagIssuerConfig>(&text).is_err(), "{later}");
-    }
+    let text = format!("{base}client_auth = \"none\"\nrequire_dpop_proofs = true\n");
+    assert!(toml::from_str::<WagIssuerConfig>(&text).is_err());
+    let text = format!(
+        "{base}client_auth = \"none\"\nrequire_dpop = true\nrequests_per_minute = 600\n\
+         [scopes]\n\"s\" = [\"a:b\"]\n"
+    );
+    let e = toml::from_str::<WagIssuerConfig>(&text).unwrap();
+    assert!(e.require_dpop);
+    assert_eq!(e.requests_per_minute, 600);
+    assert_eq!(e.scopes.unwrap().len(), 1);
 }
 
 #[test]
@@ -545,7 +550,7 @@ async fn a_good_wag_verifies_to_the_prefixed_principal() {
     assert_eq!(user.attributes["mfa"], json!(false));
     // R20: nickname is never copied.
     assert!(!user.attributes.contains_key("nickname"));
-    let member = audit_member(&reg.entries[0], &v);
+    let member = audit_member(&reg.entries[0], &v, None);
     assert_eq!(
         member,
         json!({"profile": PROFILE_DRAFT_02, "sub": "agent-7"})
@@ -773,7 +778,7 @@ async fn entry_match_is_exact_r6_r8() {
     let w = verify(&reg, &wip.sign(&c)).await.unwrap();
     assert_eq!(w.principal, "a/x");
     assert_ne!(v.replay_key, w.replay_key);
-    let member = audit_member(reg.find(&wip.sign(&c)).unwrap(), &w);
+    let member = audit_member(reg.find(&wip.sign(&c)).unwrap(), &w, None);
     assert_eq!(member["tenant"], "acme");
 }
 
@@ -799,40 +804,211 @@ async fn keys_only_from_the_entry_r9_r12() {
     assert_eq!(code(verify(&reg, &t).await), "unsupported_alg");
 }
 
-/// R24: a `cnf` of any value is refused.
+/// The only entry of a registry made from `entries`.
+fn first(reg: &WagRegistry) -> &WagEntry {
+    &reg.entries[0]
+}
+
+/// R24: a `cnf` of any value is refused, with or without a scope map.
 #[test]
 fn cnf_is_refused_r24() {
     let wip = Wip::new("k1");
-    for cnf in [json!({"jkt": "x"}), json!(null), json!({})] {
-        let mut c = claims("a");
-        c["cnf"] = cnf.clone();
-        assert_eq!(
-            refuse_unread_claims(&wip.sign(&c))
-                .unwrap_err()
-                .description(),
-            "wag_cnf_unsupported",
-            "{cnf}"
-        );
+    let mut mapped = entry(&wip);
+    mapped.scopes = Some(BTreeMap::from([(
+        "read".to_string(),
+        vec![CapSpec::Short("tickets:read_*".into())],
+    )]));
+    for e in [entry(&wip), mapped] {
+        let reg = WagRegistry::from_config(&config(vec![e])).unwrap();
+        for cnf in [json!({"jkt": "x"}), json!(null), json!({})] {
+            let mut c = claims("a");
+            c["cnf"] = cnf.clone();
+            c["scope"] = "read".into();
+            assert_eq!(
+                refuse_unread_claims(first(&reg), &wip.sign(&c))
+                    .unwrap_err()
+                    .description(),
+                "wag_cnf_unsupported",
+                "{cnf}"
+            );
+        }
+        refuse_unread_claims(first(&reg), &wip.sign(&claims("a"))).unwrap();
     }
-    refuse_unread_claims(&wip.sign(&claims("a"))).unwrap();
 }
 
-/// R21 (the grant's scope): a `scope` claim of any value is refused until an entry can map
-/// scopes, so a grant's own limit is never ignored.
+/// R21 (the grant's scope), without `[wag_issuers.scopes]`: a `scope` claim of any value is
+/// refused, so a grant's own limit is never ignored.
 #[test]
-fn a_scope_claim_is_refused() {
+fn a_scope_claim_is_refused_without_a_map() {
     let wip = Wip::new("k1");
+    let reg = WagRegistry::from_config(&config(vec![entry(&wip)])).unwrap();
     for scope in [json!("tickets.read"), json!(""), json!(null), json!(["a"])] {
         let mut c = claims("a");
         c["scope"] = scope.clone();
         assert_eq!(
-            refuse_unread_claims(&wip.sign(&c))
+            refuse_unread_claims(first(&reg), &wip.sign(&c))
                 .unwrap_err()
                 .description(),
             "wag_scope_unsupported",
             "{scope}"
         );
     }
+}
+
+/// R21 (the grant's scope), with `[wag_issuers.scopes]`: the claim is a string of scopes
+/// separated by single spaces, every one of them mapped; the capabilities are the union of
+/// what each stands for, repeated scopes read once, and the names come back sorted.
+#[test]
+fn a_scope_claim_is_read_through_the_map() {
+    let wip = Wip::new("k1");
+    let mut e = entry(&wip);
+    e.scopes = Some(BTreeMap::from([
+        (
+            "read".to_string(),
+            vec![CapSpec::Short("tickets:read_*".into())],
+        ),
+        (
+            "comment".to_string(),
+            vec![CapSpec::Short("tickets:add_comment".into())],
+        ),
+    ]));
+    let reg = WagRegistry::from_config(&config(vec![e])).unwrap();
+    let read = |scope: Value| {
+        let mut c = claims("a");
+        c["scope"] = scope;
+        granted_scopes(first(&reg), c.as_object().unwrap())
+    };
+    let (names, caps) = read(json!("read comment read")).unwrap().unwrap();
+    assert_eq!(names, ["comment", "read"]);
+    assert_eq!(
+        caps,
+        crate::config::capability_set(&[
+            CapSpec::Short("tickets:read_*".into()),
+            CapSpec::Short("tickets:add_comment".into()),
+        ])
+        .unwrap()
+    );
+    assert!(
+        granted_scopes(first(&reg), claims("a").as_object().unwrap())
+            .unwrap()
+            .is_none()
+    );
+    for (scope, says) in [
+        (json!("read other"), "wag_scope_unmapped"),
+        (json!("Read"), "wag_scope_unmapped"),
+        (json!("read\tcomment"), "wag_scope_unmapped"),
+        (json!(""), "wag_scope_invalid"),
+        (json!("read  comment"), "wag_scope_invalid"),
+        (json!(" read"), "wag_scope_invalid"),
+        (json!("read "), "wag_scope_invalid"),
+        (json!(null), "wag_scope_invalid"),
+        (json!(["read"]), "wag_scope_invalid"),
+    ] {
+        assert_eq!(
+            read(scope.clone()).unwrap_err().description(),
+            says,
+            "{scope}"
+        );
+        // The same refusal before anything is used up.
+        let mut c = claims("a");
+        c["scope"] = scope.clone();
+        assert_eq!(
+            refuse_unread_claims(first(&reg), &wip.sign(&c))
+                .unwrap_err()
+                .description(),
+            says,
+            "{scope}"
+        );
+    }
+}
+
+/// `[wag_issuers.scopes]` is checked at start as `[idps.id_jag_ceiling] scopes` is, and an
+/// empty table is refused.
+#[test]
+fn the_scope_map_is_checked_at_start() {
+    let wip = Wip::new("k1");
+    let map = |pairs: &[(&str, &[&str])]| {
+        Some(
+            pairs
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string(),
+                        v.iter().map(|c| CapSpec::Short(c.to_string())).collect(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>(),
+        )
+    };
+    refused_with(&wip, |e| e.scopes = map(&[]), "maps no scope");
+    refused_with(
+        &wip,
+        |e| e.scopes = map(&[("a b", &["t:x"])]),
+        "not a scope token",
+    );
+    refused_with(
+        &wip,
+        |e| e.scopes = map(&[("", &["t:x"])]),
+        "not a scope token",
+    );
+    refused_with(
+        &wip,
+        |e| e.scopes = map(&[("a", &[])]),
+        "maps to no capability",
+    );
+    refused_with(
+        &wip,
+        |e| e.scopes = map(&[("a", &["nocolon"])]),
+        "[wag_issuers.scopes] `a`",
+    );
+    let mut e = entry(&wip);
+    e.scopes = map(&[("all", &["*:*"])]);
+    WagRegistry::from_config(&config(vec![e])).unwrap();
+}
+
+/// `require_dpop` needs DPoP on (`[token] dpop` not `"off"`); `requests_per_minute` is at most
+/// 1000000.
+#[test]
+fn require_dpop_and_the_entry_rate_are_checked_at_start() {
+    let wip = Wip::new("k1");
+    let mut e = entry(&wip);
+    e.require_dpop = true;
+    let mut c = config(vec![e]);
+    WagRegistry::from_config(&c).unwrap();
+    c.token.dpop = crate::config::DpopMode::Off;
+    assert!(refusal(&c).contains("require_dpop"), "{}", refusal(&c));
+    refused_with(
+        &wip,
+        |e| e.requests_per_minute = 1_000_001,
+        "requests_per_minute",
+    );
+    let mut e = entry(&wip);
+    e.requests_per_minute = 1_000_000;
+    let reg = WagRegistry::from_config(&config(vec![e])).unwrap();
+    assert!(first(&reg).bucket.is_some());
+    let reg = WagRegistry::from_config(&config(vec![entry(&wip)])).unwrap();
+    assert!(first(&reg).bucket.is_none());
+}
+
+/// At most [`MAX_ENTRIES`] entries: each holds an even part of the markers and of the rate
+/// limit keys, and past that a part is too small.
+#[test]
+fn the_number_of_entries_is_bounded() {
+    let wip = Wip::new("k1");
+    let many = |n: usize| {
+        (0..n)
+            .map(|i| {
+                let mut e = entry(&wip);
+                e.issuer = format!("{WIP}/{i}");
+                e.subject_prefix = format!("wag/{i}/");
+                e
+            })
+            .collect::<Vec<_>>()
+    };
+    WagRegistry::from_config(&config(many(MAX_ENTRIES))).unwrap();
+    let err = refusal(&config(many(MAX_ENTRIES + 1)));
+    assert!(err.contains("more than 32"), "{err}");
+    assert!(marker_share(MAX_ENTRIES, false) >= MIN_ENTRY_MARKERS);
 }
 
 #[test]
@@ -874,8 +1050,31 @@ fn each_entry_has_a_workload_table_of_its_own() {
 /// place not kept is given back, a kept one lasts until its marker expires.
 #[test]
 fn an_entry_holds_at_most_its_share_of_markers() {
-    assert_eq!(marker_share(1), crate::replay::DEFAULT_REPLAY_CAPACITY / 2);
-    assert_eq!(marker_share(4), crate::replay::DEFAULT_REPLAY_CAPACITY / 8);
+    assert_eq!(
+        marker_share(1, false),
+        crate::replay::DEFAULT_REPLAY_CAPACITY / 2
+    );
+    assert_eq!(
+        marker_share(4, false),
+        crate::replay::DEFAULT_REPLAY_CAPACITY / 8
+    );
+    // With tenancy on, the entries' half comes out of the default tenant's reserve, which the
+    // other tenants together cannot take.
+    let whole = crate::replay::DEFAULT_REPLAY_CAPACITY;
+    let reserve = whole - usize::try_from(crate::config::tenants_total(whole as u64)).unwrap();
+    assert_eq!(marker_share(1, true), reserve / 2);
+    assert_eq!(marker_share(4, true), reserve / 8);
+    let wip = Wip::new("k1");
+    let mut c = config(vec![entry(&wip)]);
+    c.tenancy = Some(crate::config::TenancySection {
+        enabled: true,
+        ..Default::default()
+    });
+    let reg = WagRegistry::from_config(&c).unwrap();
+    assert_eq!(first(&reg).markers.cap(), reserve / 2);
+    c.tenancy = None;
+    let reg = WagRegistry::from_config(&c).unwrap();
+    assert_eq!(first(&reg).markers.cap(), whole / 2);
     let share = Arc::new(MarkerShare::new(2));
     let a = share.take(100, 10).unwrap();
     a.keep();
@@ -970,4 +1169,149 @@ async fn an_entry_at_its_share_of_markers_is_refused() {
     share.set_cap(3);
     let got = redeem(&router, &third).await;
     assert_eq!(got.0, 200, "{}", got.1);
+}
+
+/// A hook that makes `n` callers wait for each other, for at most ten seconds.
+fn rendezvous(n: usize) -> impl Fn() + Send + Sync + 'static {
+    let met = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+    move || {
+        let (count, all) = &*met;
+        let mut c = count.lock().unwrap();
+        *c += 1;
+        all.notify_all();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while *c < n {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "the other request never came");
+            c = all.wait_timeout(c, left).unwrap().0;
+        }
+    }
+}
+
+/// One WAG sent twice at once: both requests pass the early read of the replay store before
+/// either records it (they meet in the entry's share), and exactly one gets a token: the
+/// store's single-use write decides. The loser's place in the share is given back.
+#[tokio::test]
+async fn one_wag_sent_twice_at_once_mints_one_token() {
+    let (router, state, wip) = wag_server(|_, _| {});
+    let share = Arc::clone(&state.tenants().default_tenant().wags.entries[0].markers);
+    share.set_hook(rendezvous(2));
+    let wag = live_wag(&wip, "a");
+    let (a, b) = tokio::join!(redeem(&router, &wag), redeem(&router, &wag));
+    share.set_hook(|| {});
+    let mut got = [
+        (a.0, a.1["error_description"].clone()),
+        (b.0, b.1["error_description"].clone()),
+    ];
+    got.sort_by_key(|g| g.0);
+    assert_eq!(
+        got,
+        [(200, Value::Null), (400, json!("replayed"))],
+        "{a:?} {b:?}"
+    );
+    assert_eq!(share.held(OffsetDateTime::now_utc().unix_timestamp()), 1);
+}
+
+/// A WAG whose use cannot be recorded (the store's write fails; its read works) mints nothing,
+/// and its place in the entry's share is given back: with room for one marker, the same WAG
+/// gets its token once the store records again.
+#[tokio::test]
+async fn a_failed_write_gives_the_place_back() {
+    let (router, state, wip) = wag_server(|_, _| {});
+    let share = Arc::clone(&state.tenants().default_tenant().wags.entries[0].markers);
+    share.set_cap(1);
+    let refuse = "CREATE TRIGGER refuse_markers BEFORE INSERT ON used_credentials \
+                  BEGIN SELECT RAISE(ABORT, 'refused'); END;";
+    state
+        .unscoped_leases()
+        .with_connection(|c| Ok(c.execute_batch(refuse)?))
+        .unwrap();
+    let wag = live_wag(&wip, "a");
+    let got = redeem(&router, &wag).await;
+    assert_eq!(
+        (got.0, got.1["error_description"].as_str()),
+        (503, Some("replay_store_unavailable")),
+        "{}",
+        got.1
+    );
+    assert_eq!(share.held(OffsetDateTime::now_utc().unix_timestamp()), 0);
+    state
+        .unscoped_leases()
+        .with_connection(|c| Ok(c.execute_batch("DROP TRIGGER refuse_markers")?))
+        .unwrap();
+    let got = redeem(&router, &wag).await;
+    assert_eq!(got.0, 200, "{}", got.1);
+}
+
+/// An entry at its share still answers a used WAG as a replay, also when the WAG was used
+/// after the early read (by a request that ran in between): the share's refusal reads the
+/// store first.
+#[tokio::test]
+async fn a_full_share_answers_a_grant_used_meanwhile_as_a_replay() {
+    let (router, state, wip) = wag_server(|_, _| {});
+    let tenant = state.tenants().default_tenant();
+    let entry = &tenant.wags.entries[0];
+    let share = Arc::clone(&entry.markers);
+    share.set_cap(1);
+    let got = redeem(&router, &live_wag(&wip, "a")).await;
+    assert_eq!(got.0, 200, "{}", got.1);
+    let jti = uuid::Uuid::new_v4().to_string();
+    let t = OffsetDateTime::now_utc().unix_timestamp();
+    let mut c = claims("b");
+    c["iat"] = (t - 5).into();
+    c["exp"] = (t + 200).into();
+    c["jti"] = jti.clone().into();
+    let wag = wip.sign(&c);
+    let key = replay_key(&entry.config, &jti);
+    let weak = Arc::downgrade(&state);
+    share.set_hook(move || {
+        if let Some(state) = weak.upgrade() {
+            let _ = state.replay.use_once(
+                &attenuo_core::TenantId::default_tenant(),
+                &key,
+                t + 1_000,
+                OffsetDateTime::now_utc(),
+            );
+        }
+    });
+    let got = redeem(&router, &wag).await;
+    share.set_hook(|| {});
+    assert_eq!(
+        (got.0, got.1["error_description"].as_str()),
+        (400, Some("replayed")),
+        "{}",
+        got.1
+    );
+}
+
+/// A grant refused by its entry's `requests_per_minute` is not used up: its marker is not
+/// written.
+#[tokio::test]
+async fn a_grant_refused_by_the_entry_rate_is_not_used_up() {
+    let (router, state, wip) = wag_server(|c, _| c.wag_issuers[0].requests_per_minute = 1);
+    let got = redeem(&router, &live_wag(&wip, "a")).await;
+    assert_eq!(got.0, 200, "{}", got.1);
+    let jti = uuid::Uuid::new_v4().to_string();
+    let t = OffsetDateTime::now_utc().unix_timestamp();
+    let mut c = claims("b");
+    c["iat"] = (t - 5).into();
+    c["exp"] = (t + 200).into();
+    c["jti"] = jti.clone().into();
+    let got = redeem(&router, &wip.sign(&c)).await;
+    assert_eq!(
+        (got.0, got.1["error_description"].as_str()),
+        (429, Some("wag_rate_limited")),
+        "{}",
+        got.1
+    );
+    let tenant = state.tenants().default_tenant();
+    let key = replay_key(&tenant.wags.entries[0].config, &jti);
+    assert!(!state
+        .replay
+        .is_used(
+            &attenuo_core::TenantId::default_tenant(),
+            &key,
+            OffsetDateTime::now_utc()
+        )
+        .unwrap());
 }

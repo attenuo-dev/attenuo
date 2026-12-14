@@ -49,6 +49,7 @@ const NAME_TABLES: &[(&str, Option<&str>)] = &[
     ("idps.client_ids", None),
     ("idps.id_jag_ceiling.resources", None),
     ("idps.id_jag_ceiling.scopes", None),
+    ("wag_issuers.scopes", None),
     ("root_grants.attributes", None),
 ];
 
@@ -251,6 +252,9 @@ max_assertion_lifetime_seconds = 300
 max_token_ttl_seconds = 300
 clock_skew_seconds = 60
 jwks_ttl_seconds = 300
+require_dpop = true
+requests_per_minute = 600
+scopes = { "tickets.read" = ["github:read_file"] }
 
 [[agents]]
 id = "planner"

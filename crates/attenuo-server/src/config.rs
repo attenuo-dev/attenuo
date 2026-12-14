@@ -3611,6 +3611,26 @@ pub struct WagIssuerConfig {
     /// How long fetched keys are used. Default 300.
     #[serde(default = "default_jwks_ttl")]
     pub jwks_ttl_seconds: u64,
+    /// `[wag_issuers.scopes]`: each scope a WAG's `scope` claim may carry, mapped to the
+    /// capabilities it stands for, written as in `[[root_grants]] capabilities`. Unset: a WAG
+    /// with a `scope` claim is refused (`wag_scope_unsupported`). Set: the claim narrows the
+    /// ceiling, and a WAG whose claim names a scope that is not mapped is refused
+    /// (`wag_scope_unmapped`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<BTreeMap<String, Vec<CapSpec>>>,
+    /// `true`: the request must carry a DPoP proof, and the token is bound to its key
+    /// (`wag_dpop_required` without one). Default `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_dpop: bool,
+    /// Token requests per minute for the whole entry, across all its workloads, counted once
+    /// a WAG verifies and before its workload is counted (`wag_rate_limited`). 0 (the default)
+    /// turns it off; at most 1000000.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub requests_per_minute: u64,
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
 }
 
 /// `[[wag_issuers]] client_auth`.
