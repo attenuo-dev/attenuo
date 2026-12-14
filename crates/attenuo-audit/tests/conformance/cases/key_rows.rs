@@ -219,6 +219,58 @@ pub fn a_row_is_retired_once(f: &dyn Factory) {
     );
 }
 
+/// A spare-only retire changes a row only while it is `spare`: an active row, a retired row
+/// and a missing row are left as they are, and another tenant's spare of that id too.
+pub fn a_spare_only_retire_leaves_other_rows(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let t = db.tenant.clone();
+    let keys = &db.raw;
+    let at: OffsetDateTime = datetime!(2026-12-02 00:00:00 UTC);
+    keys.insert_key_row(&t, &row("dek-a", 9, KeyRowState::Active))
+        .unwrap();
+    keys.insert_key_row(&t, &row("dek-s", 10, KeyRowState::Spare))
+        .unwrap();
+    keys.insert_key_row(&t, &row("dek-r", 11, KeyRowState::Spare))
+        .unwrap();
+    assert!(keys.retire_key_row(&t, "dek-r", at).unwrap(), "{name}");
+    let other = if t.is_default() {
+        tenant("tenant-x")
+    } else {
+        TenantId::default_tenant()
+    };
+    keys.insert_key_row(&other, &row("dek-s", 12, KeyRowState::Spare))
+        .unwrap();
+    let later = at + time::Duration::hours(1);
+    assert!(
+        !keys.retire_spare_row(&t, "dek-a", later).unwrap(),
+        "{name}"
+    );
+    assert!(
+        !keys.retire_spare_row(&t, "dek-r", later).unwrap(),
+        "{name}"
+    );
+    assert!(
+        !keys.retire_spare_row(&t, "dek-none", later).unwrap(),
+        "{name}"
+    );
+    assert!(keys.retire_spare_row(&t, "dek-s", later).unwrap(), "{name}");
+    assert!(
+        !keys.retire_spare_row(&t, "dek-s", later).unwrap(),
+        "{name}"
+    );
+    let state = |tenant: &TenantId, id: &str| keys.key_row(tenant, id).unwrap().unwrap();
+    assert_eq!(state(&t, "dek-a").state, KeyRowState::Active, "{name}");
+    assert_eq!(state(&t, "dek-r").retired_at, Some(at), "{name}");
+    let s = state(&t, "dek-s");
+    assert_eq!(
+        (s.state, s.retired_at),
+        (KeyRowState::Retired, Some(later)),
+        "{name}"
+    );
+    assert_eq!(state(&other, "dek-s").state, KeyRowState::Spare, "{name}");
+}
+
 /// Every method keeps to the tenant it names: two tenants (the case's own, another, the
 /// platform) hold rows of one id with other contents, each reads its own, and a write in one
 /// tenant never changes another's row.

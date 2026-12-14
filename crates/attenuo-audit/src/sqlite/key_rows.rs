@@ -164,4 +164,21 @@ impl KeyRowsIn for SqliteLeaseStore {
             Ok(n == 1)
         })
     }
+
+    fn retire_spare_row(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        at: OffsetDateTime,
+    ) -> Result<bool, AuditError> {
+        let at = utc_text(at)?;
+        self.key_write(|tx| {
+            let n = tx.execute(
+                "UPDATE encryption_keys SET state = 'retired', retired_at = ?3 \
+                 WHERE tenant = ?1 AND dek_id = ?2 AND state = 'spare'",
+                params![tenant.as_str(), id, at],
+            )?;
+            Ok(n == 1)
+        })
+    }
 }

@@ -338,6 +338,19 @@ pub trait KeyRowsIn: Send + Sync {
         id: &str,
         at: OffsetDateTime,
     ) -> Result<bool, AuditError>;
+
+    /// Retire the row `id` of `tenant` at `at` only while it is `spare`: a spare that another
+    /// process took into use since it was read stays `active`. Returns whether it changed.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    fn retire_spare_row(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        at: OffsetDateTime,
+    ) -> Result<bool, AuditError>;
 }
 
 /// The key rows of [`MemoryLeaseStore`](crate::MemoryLeaseStore).
@@ -409,6 +422,23 @@ impl KeyRowsIn for MemoryKeyRows {
         let mut rows = self.0.lock()?;
         match rows.get_mut(&(tenant.clone(), id.to_owned())) {
             Some(r) if r.state != KeyRowState::Retired => {
+                r.state = KeyRowState::Retired;
+                r.retired_at = Some(at.to_offset(time::UtcOffset::UTC));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn retire_spare_row(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        at: OffsetDateTime,
+    ) -> Result<bool, AuditError> {
+        let mut rows = self.0.lock()?;
+        match rows.get_mut(&(tenant.clone(), id.to_owned())) {
+            Some(r) if r.state == KeyRowState::Spare => {
                 r.state = KeyRowState::Retired;
                 r.retired_at = Some(at.to_offset(time::UtcOffset::UTC));
                 Ok(true)

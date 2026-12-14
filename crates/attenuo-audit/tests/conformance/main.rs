@@ -336,6 +336,7 @@ macro_rules! with_cases {
             key_rows_insert_and_read_back => cases::key_rows::insert_and_read_back, [];
             key_rows_a_spare_moves_only_for_its_claim => cases::key_rows::a_spare_moves_only_for_its_claim, [];
             key_rows_a_row_is_retired_once => cases::key_rows::a_row_is_retired_once, [];
+            key_rows_a_spare_only_retire_leaves_other_rows => cases::key_rows::a_spare_only_retire_leaves_other_rows, [];
             key_rows_each_tenant_keeps_its_rows => cases::key_rows::each_tenant_keeps_its_rows, [];
             key_rows_a_second_handle_sees_them => cases::key_rows::a_second_handle_sees_them, [SecondHandle];
             key_rows_a_row_not_of_the_stored_form_is_a_store_error => cases::key_rows::a_row_not_of_the_stored_form_is_a_store_error, [RawKeyRows];

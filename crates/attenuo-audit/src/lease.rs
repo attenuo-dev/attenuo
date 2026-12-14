@@ -2940,6 +2940,15 @@ impl crate::key_rows::KeyRowsIn for MemoryLeaseStore {
     ) -> Result<bool, AuditError> {
         self.key_rows.retire_key_row(tenant, id, at)
     }
+
+    fn retire_spare_row(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        at: OffsetDateTime,
+    ) -> Result<bool, AuditError> {
+        self.key_rows.retire_spare_row(tenant, id, at)
+    }
 }
 
 impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
