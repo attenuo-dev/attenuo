@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use attenuo_kms::testing::{FakeWrapper, ManualClock};
 use attenuo_kms::{
-    CacheConfig, CacheConfigError, ErrorClass, KeyCache, KeyHandle, KeyPurpose, KeyWrapper,
+    CacheConfig, CacheConfigError, Clock, ErrorClass, KeyCache, KeyHandle, KeyPurpose, KeyWrapper,
     UnwrappedKey, WrapContext, WrapError, WrapErrorKind, Wrapped, KEY_LEN,
 };
 use common::assert_no_key_in;
@@ -888,6 +888,59 @@ fn with_key_runs_only_while_the_handle_is_current() {
     assert!(!ran);
 }
 
+/// `with_current` runs only while every handle it is given is current: a withdrawal of the
+/// tenant, or one key reaching its bound or pushed out, stops it, and an empty list never
+/// runs.
+#[test]
+fn with_current_runs_only_while_every_handle_is_current() {
+    let f = Fixture::with(CacheConfig::new(300, 900, 2).unwrap());
+    let dek = f.key("acme", "dek-1");
+    let ix = f.key_for("acme", "ix-1", KeyPurpose::Index);
+    let hd = f.ok(&dek);
+    let hi = f.ok(&ix);
+    assert_eq!(f.cache.with_current(&[&hd, &hi], || 7), Some(7));
+    let mut ran = false;
+    assert!(f.cache.with_current(&[], || ran = true).is_none());
+    assert!(!ran, "an empty list checks nothing, so it never runs");
+
+    // One key pushed out by the size bound: the pair no longer runs, the other alone does.
+    let third = f.key("acme", "dek-3");
+    f.ok(&f.key("acme", "dek-2"));
+    f.ok(&third);
+    let one_gone = [f.cache.is_current(&hd), f.cache.is_current(&hi)];
+    assert!(one_gone.contains(&false), "{one_gone:?}");
+    assert!(f.cache.with_current(&[&hd, &hi], || ran = true).is_none());
+    assert!(!ran);
+
+    // One key past its bound while the other was refreshed: the pair does not run.
+    let f = Fixture::new();
+    let hd = f.ok(&dek_in(&f, "dek-1"));
+    f.clock.advance(BOUND - SEC);
+    let fresh = f.key_for("acme", "ix-1", KeyPurpose::Index);
+    let hi = f.ok(&fresh);
+    assert!(f.cache.with_current(&[&hd, &hi], || ()).is_some());
+    f.clock.advance(2 * SEC);
+    assert!(f.cache.is_current(&hi));
+    assert!(f.cache.with_current(&[&hd, &hi], || ran = true).is_none());
+    assert!(f.cache.with_current(&[&hi], || ()).is_some());
+
+    // A withdrawal of the tenant stops every handle of it.
+    let f = Fixture::new();
+    let a = f.key("acme", "dek-1");
+    let b = f.key_for("acme", "ix-1", KeyPurpose::Index);
+    let c = f.key("acme", "dek-2");
+    let (ha, hb) = (f.ok(&a), f.ok(&b));
+    f.kms.fail_tenant("acme", Some(WrapErrorKind::KeyDisabled));
+    assert!(f.get(&c).is_err());
+    assert!(f.cache.with_current(&[&ha, &hb], || ran = true).is_none());
+    assert!(!ran);
+}
+
+/// A new key `id` of `acme` wrapped by `f`'s key service.
+fn dek_in(f: &Fixture, id: &str) -> Key {
+    f.key("acme", id)
+}
+
 #[test]
 fn an_old_handle_stays_stale_after_a_forget_and_a_fresh_unwrap() {
     let f = Fixture::new();
@@ -996,4 +1049,34 @@ fn a_sweep_during_a_first_call_keeps_the_tenant() {
     });
     assert!(cache.is_current(&got));
     assert_eq!(cache.cached_keys("acme"), 1);
+}
+
+#[test]
+fn the_time_of_the_last_good_answer_is_given_for_a_current_handle() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    let start = f.clock.now();
+    let h = f.ok(&k);
+    assert_eq!(f.cache.answered_at(&h), Some(start));
+    // A hit and a failed call leave it; a good call moves it to that call's start.
+    f.clock.advance(CACHE - SEC);
+    f.ok(&k);
+    assert_eq!(f.cache.answered_at(&h), Some(start));
+    f.clock.advance(SEC);
+    f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+    f.ok(&k);
+    assert_eq!(f.cache.answered_at(&h), Some(start));
+    f.kms.fail_all(None);
+    let again = f.clock.now();
+    f.ok(&k);
+    assert_eq!(f.cache.answered_at(&h), Some(again));
+    // A handle that is not current has none.
+    f.cache.forget_tenant("acme");
+    assert_eq!(f.cache.answered_at(&h), None);
+    // Nor once the same key is cached again under a new handle.
+    f.clock.advance(SEC);
+    let later = f.clock.now();
+    let fresh = f.ok(&k);
+    assert_eq!(f.cache.answered_at(&fresh), Some(later));
+    assert_eq!(f.cache.answered_at(&h), None);
 }

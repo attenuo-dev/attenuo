@@ -1,0 +1,182 @@
+//! The key rows of customer-held encryption keys (`encryption_keys`, schema 21) on Postgres:
+//! [`KeyRowsIn`] for [`PostgresLeaseStore`], as on SQLite (`sqlite/key_rows.rs`).
+//!
+//! Every statement runs in a transaction scoped to the tenant it names, so row-level security
+//! holds it to that tenant's rows as well as its `WHERE`. A write is one write transaction
+//! behind the leader fence, committed with `synchronous_commit = on`, and changes only the
+//! columns the runtime role may change (`state`, `claimed_by`, `claimed_epoch`, `retired_at`)
+//! or inserts a row; it never deletes one. A read is a snapshot, not fenced: reading a key row
+//! gives no authority, and a standby reads them too.
+
+use attenuo_core::TenantId;
+use time::OffsetDateTime;
+use tokio_postgres::Row;
+
+use super::{big, fmt_time, get, parse_time, PostgresLeaseStore};
+use crate::error::AuditError;
+use crate::key_rows::{sort_rows, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn};
+
+fn read_row(r: &Row) -> Result<KeyRow, AuditError> {
+    let purpose: String = get(r, 1)?;
+    let version: i64 = get(r, 4)?;
+    let state: String = get(r, 7)?;
+    let epoch: Option<i64> = get(r, 9)?;
+    let created: String = get(r, 10)?;
+    let retired: Option<String> = get(r, 11)?;
+    let row = KeyRow {
+        id: get(r, 0)?,
+        purpose: KeyRowPurpose::parse(&purpose)?,
+        kek_backend: get(r, 2)?,
+        kek_ref: get(r, 3)?,
+        kek_version: u32::try_from(version)
+            .map_err(|_| AuditError::Storage(format!("a key row's KEK version is {version}")))?,
+        wrapped: get(r, 5)?,
+        commitment: get(r, 6)?,
+        state: KeyRowState::parse(&state)?,
+        claimed_by: get(r, 8)?,
+        claimed_epoch: epoch
+            .map(|e| {
+                u64::try_from(e)
+                    .map_err(|_| AuditError::Storage(format!("a key row's epoch is {e}")))
+            })
+            .transpose()?,
+        created_at: parse_time(&created)?,
+        retired_at: retired.as_deref().map(parse_time).transpose()?,
+    };
+    row.check()?;
+    Ok(row)
+}
+
+fn utc_text(at: OffsetDateTime) -> Result<String, AuditError> {
+    fmt_time(at.to_offset(time::UtcOffset::UTC))
+}
+
+impl KeyRowsIn for PostgresLeaseStore {
+    fn insert_key_row(&self, tenant: &TenantId, row: &KeyRow) -> Result<bool, AuditError> {
+        row.check()?;
+        let created = utc_text(row.created_at)?;
+        let retired = row.retired_at.map(utc_text).transpose()?;
+        let epoch = row
+            .claimed_epoch
+            .map(|e| big(e, "a key row's epoch"))
+            .transpose()?;
+        let version = i64::from(row.kek_version);
+        let t = tenant.as_str();
+        self.tenant_write(tenant, |tx| {
+            tx.batch("SET LOCAL synchronous_commit = on")?;
+            let n = tx.execute(
+                "INSERT INTO encryption_keys (tenant, dek_id, purpose, kek_backend, kek_ref, \
+                 kek_version, wrapped, commitment, state, claimed_by, claimed_epoch, created_at, \
+                 retired_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+                 ON CONFLICT (tenant, dek_id) DO NOTHING",
+                &[
+                    &t,
+                    &row.id,
+                    &row.purpose.as_str(),
+                    &row.kek_backend,
+                    &row.kek_ref,
+                    &version,
+                    &row.wrapped,
+                    &row.commitment,
+                    &row.state.as_str(),
+                    &row.claimed_by,
+                    &epoch,
+                    &created,
+                    &retired,
+                ],
+            )?;
+            Ok(n == 1)
+        })
+    }
+
+    fn key_row(&self, tenant: &TenantId, id: &str) -> Result<Option<KeyRow>, AuditError> {
+        let t = tenant.as_str();
+        self.tenant_snapshot(tenant, |tx| {
+            tx.query_opt(
+                "SELECT dek_id, purpose, kek_backend, kek_ref, kek_version, wrapped, commitment, \
+                 state, claimed_by, claimed_epoch, created_at, retired_at FROM encryption_keys \
+                 WHERE tenant = $1 AND dek_id = $2",
+                &[&t, &id],
+            )?
+            .map(|r| read_row(&r))
+            .transpose()
+        })
+    }
+
+    fn key_rows(&self, tenant: &TenantId) -> Result<Vec<KeyRow>, AuditError> {
+        let t = tenant.as_str();
+        let mut rows = self.tenant_snapshot(tenant, |tx| {
+            tx.query(
+                "SELECT dek_id, purpose, kek_backend, kek_ref, kek_version, wrapped, commitment, \
+                 state, claimed_by, claimed_epoch, created_at, retired_at FROM encryption_keys \
+                 WHERE tenant = $1",
+                &[&t],
+            )?
+            .iter()
+            .map(read_row)
+            .collect::<Result<Vec<_>, _>>()
+        })?;
+        sort_rows(&mut rows);
+        Ok(rows)
+    }
+
+    fn activate_spare(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        node: &str,
+        epoch: u64,
+    ) -> Result<bool, AuditError> {
+        let Ok(epoch) = i64::try_from(epoch) else {
+            return Ok(false);
+        };
+        let t = tenant.as_str();
+        self.tenant_write(tenant, |tx| {
+            tx.batch("SET LOCAL synchronous_commit = on")?;
+            let n = tx.execute(
+                "UPDATE encryption_keys SET state = 'active' WHERE tenant = $1 AND dek_id = $2 \
+                 AND state = 'spare' AND claimed_by = $3 AND claimed_epoch = $4",
+                &[&t, &id, &node, &epoch],
+            )?;
+            Ok(n == 1)
+        })
+    }
+
+    fn retire_key_row(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        at: OffsetDateTime,
+    ) -> Result<bool, AuditError> {
+        let at = utc_text(at)?;
+        let t = tenant.as_str();
+        self.tenant_write(tenant, |tx| {
+            tx.batch("SET LOCAL synchronous_commit = on")?;
+            let n = tx.execute(
+                "UPDATE encryption_keys SET state = 'retired', retired_at = $3 \
+                 WHERE tenant = $1 AND dek_id = $2 AND state <> 'retired'",
+                &[&t, &id, &at],
+            )?;
+            Ok(n == 1)
+        })
+    }
+
+    fn retire_spare_row(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        at: OffsetDateTime,
+    ) -> Result<bool, AuditError> {
+        let at = utc_text(at)?;
+        let t = tenant.as_str();
+        self.tenant_write(tenant, |tx| {
+            tx.batch("SET LOCAL synchronous_commit = on")?;
+            let n = tx.execute(
+                "UPDATE encryption_keys SET state = 'retired', retired_at = $3 \
+                 WHERE tenant = $1 AND dek_id = $2 AND state = 'spare'",
+                &[&t, &id, &at],
+            )?;
+            Ok(n == 1)
+        })
+    }
+}

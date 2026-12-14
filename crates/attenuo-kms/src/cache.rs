@@ -617,9 +617,27 @@ impl KeyCache {
         self.current_in(&mut inner, handle, &now)
     }
 
+    /// When the backend last gave back the key of `handle` (the start of that call), if the
+    /// handle is current; `None` otherwise. While the backend cannot be reached the cache
+    /// keeps the key up to `max_unavailable_seconds` after this time. It makes no call.
+    pub fn answered_at(&self, handle: &KeyHandle) -> Option<ClockReading> {
+        let now = self.clock.now();
+        let mut inner = self.lock();
+        if !self.current_in(&mut inner, handle, &now) {
+            return None;
+        }
+        inner
+            .tenants
+            .get(&handle.tenant)
+            .and_then(|s| s.keys.get(&handle.id))
+            .map(|e| e.good_at)
+    }
+
     /// Run `f` on the key of `handle` if, and only if, the handle is current
     /// ([`KeyCache::is_current`]); `None` otherwise. This is how a caller uses a key it kept
-    /// across requests. `f` runs with the cache's lock held, so it must not call this cache.
+    /// across requests. `f` runs with the cache's lock held, which every other use of the
+    /// cache waits for: keep it short (build a key object, seal or open one value), never do
+    /// I/O in it, and it must not call this cache.
     pub fn with_key<R>(
         &self,
         handle: &KeyHandle,
@@ -629,6 +647,26 @@ impl KeyCache {
         let mut inner = self.lock();
         if self.current_in(&mut inner, handle, &now) {
             Some(f(handle.key.expose()))
+        } else {
+            None
+        }
+    }
+
+    /// Run `f` if, and only if, every handle of `handles` is current, all checked under one
+    /// hold of the cache's lock, so that none of them can be withdrawn, reach its bound or be
+    /// pushed out between the check and `f`; `None` otherwise, and `None` for an empty list.
+    /// This is how a caller uses two kept keys together (a DEK and the index key a record is
+    /// sealed with) through key objects built from them, which is why `f` is given no key
+    /// bytes. Like [`KeyCache::with_key`], `f` runs with the lock held: keep it short (an
+    /// encryption, not I/O), and it must not call this cache.
+    pub fn with_current<R>(&self, handles: &[&KeyHandle], f: impl FnOnce() -> R) -> Option<R> {
+        if handles.is_empty() {
+            return None;
+        }
+        let now = self.clock.now();
+        let mut inner = self.lock();
+        if handles.iter().all(|h| self.current_in(&mut inner, h, &now)) {
+            Some(f())
         } else {
             None
         }

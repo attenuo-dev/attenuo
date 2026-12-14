@@ -40,6 +40,7 @@ pub mod enable;
 pub mod error;
 pub mod export;
 pub mod fsutil;
+pub mod key_rows;
 pub mod lease;
 pub mod log;
 pub mod memory;
@@ -99,6 +100,7 @@ pub use export::{
     verify_export_with, Export, ExportChain, ExportFileReport, ExportHeader, ExportReport,
     LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3,
 };
+pub use key_rows::{valid_node_id, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn};
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use lease::IssuedRecords;

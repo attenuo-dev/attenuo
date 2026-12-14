@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use attenuo_audit::{
     AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, AuditTenancy, ConsoleSessionStore,
-    LeasePrune, LeaseStore, LeaseTree, LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker,
-    NoticeOutbox, NoticeOutboxIn, PendingRecords, RecordedChanges, RecordedChangesIn,
+    KeyRowsIn, LeasePrune, LeaseStore, LeaseTree, LeaseTreeIn, MemoryAudit, MemoryLeaseStore,
+    NodeMarker, NoticeOutbox, NoticeOutboxIn, PendingRecords, RecordedChanges, RecordedChangesIn,
     ReplayOutcome, ReplayStore, RunStatePrune, SessionPrune, SqliteAudit, SqliteLeaseStore,
     StoreRetention, TenantAuditStore, TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
 };
@@ -50,12 +50,15 @@ pub enum Cap {
     /// records commit together, or neither does. Postgres only; the others apply each write
     /// and append the records after it.
     AtomicRecords,
+    /// [`Factory::plant_bad_key_row`]: leave a key row in a form the store's own checks
+    /// refuse, as someone with write access to the database could.
+    RawKeyRows,
 }
 
 impl Cap {
     /// Every capability, so that a check over all of them cannot miss a new one (the match
     /// below fails to compile when one is added and not listed).
-    pub const ALL: [Cap; 8] = [
+    pub const ALL: [Cap; 9] = [
         Cap::SecondHandle,
         Cap::Outbox,
         Cap::SignedLog,
@@ -64,6 +67,7 @@ impl Cap {
         Cap::NodeMarker,
         Cap::LeaseTree,
         Cap::AtomicRecords,
+        Cap::RawKeyRows,
     ];
 
     #[allow(dead_code)]
@@ -76,17 +80,23 @@ impl Cap {
             | Cap::PendingRecords
             | Cap::NodeMarker
             | Cap::LeaseTree
-            | Cap::AtomicRecords => {}
+            | Cap::AtomicRecords
+            | Cap::RawKeyRows => {}
         }
     }
 }
 
 /// The unscoped lease store a backend implements: every tenant's rows, each call naming its
-/// tenant, the replay markers, and the console's sign-ins and sessions (platform rows).
-pub trait RawLeases: LeaseStore + ReplayStore + LeaseTreeIn + ConsoleSessionStore + Debug {}
+/// tenant, the replay markers, the console's sign-ins and sessions (platform rows), and the
+/// key rows of customer-held encryption keys.
+pub trait RawLeases:
+    LeaseStore + ReplayStore + LeaseTreeIn + ConsoleSessionStore + KeyRowsIn + Debug
+{
+}
 
-impl<T: LeaseStore + ReplayStore + LeaseTreeIn + ConsoleSessionStore + Debug + ?Sized> RawLeases
-    for T
+impl<
+        T: LeaseStore + ReplayStore + LeaseTreeIn + ConsoleSessionStore + KeyRowsIn + Debug + ?Sized,
+    > RawLeases for T
 {
 }
 
@@ -473,6 +483,15 @@ pub trait Factory: Sync {
     /// Change stored audit rows of `db` ([`Cap::RawEdit`] only).
     fn edit(&self, db: &Db, edit: Edit);
 
+    /// Leave the key row `id` of `db`'s tenant in a form that the store's checks at insert
+    /// refuse, past those checks ([`Cap::RawKeyRows`] only).
+    fn plant_bad_key_row(&self, _db: &Db, _id: &str) {
+        panic!(
+            "{} cannot change key rows behind the store (no Cap::RawKeyRows)",
+            self.name()
+        )
+    }
+
     /// Whether this backend has `cap`.
     fn has(&self, cap: Cap) -> bool {
         self.caps().contains(&cap)
@@ -503,6 +522,10 @@ impl<F: Factory + ?Sized> Factory for &F {
 
     fn edit(&self, db: &Db, edit: Edit) {
         (**self).edit(db, edit);
+    }
+
+    fn plant_bad_key_row(&self, db: &Db, id: &str) {
+        (**self).plant_bad_key_row(db, id);
     }
 
     fn tenant_run(&self) -> bool {
@@ -537,6 +560,10 @@ impl<F: Factory> Factory for OtherTenant<F> {
 
     fn edit(&self, db: &Db, edit: Edit) {
         self.0.edit(db, edit);
+    }
+
+    fn plant_bad_key_row(&self, db: &Db, id: &str) {
+        self.0.plant_bad_key_row(db, id);
     }
 
     fn tenant_run(&self) -> bool {
@@ -791,6 +818,7 @@ impl Factory for Sqlite {
             Cap::RawEdit,
             Cap::NodeMarker,
             Cap::LeaseTree,
+            Cap::RawKeyRows,
         ]
     }
 
@@ -807,6 +835,26 @@ impl Factory for Sqlite {
 
     fn edit(&self, db: &Db, edit: Edit) {
         sqlite_edit(db, edit);
+    }
+
+    /// A commitment in capitals, which the table's own check refuses; a writer of the file
+    /// sets `ignore_check_constraints`. The log's connection reaches the lease store's
+    /// table: both are on the one file.
+    fn plant_bad_key_row(&self, db: &Db, id: &str) {
+        let tenant = db.tenant.as_str().to_string();
+        db.raw_audit()
+            .with_connection(|c| {
+                c.execute_batch("PRAGMA ignore_check_constraints = ON")?;
+                let changed = c.execute(
+                    "UPDATE encryption_keys SET commitment = upper(commitment) \
+                     WHERE tenant = ?1 AND dek_id = ?2",
+                    rusqlite::params![tenant, id],
+                )?;
+                c.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
+                assert_eq!(changed, 1, "the key row {id} of {tenant}");
+                Ok(())
+            })
+            .expect("change the key row");
     }
 }
 
@@ -858,6 +906,7 @@ pub const POSTGRES_CAPS: &[Cap] = &[
     Cap::NodeMarker,
     Cap::LeaseTree,
     Cap::AtomicRecords,
+    Cap::RawKeyRows,
 ];
 
 #[cfg(feature = "postgres")]
@@ -1132,6 +1181,28 @@ mod pg {
                     ))
                 })
                 .expect("edit the Postgres database");
+        }
+
+        /// A creation time of the stored form that is no time (30 February): the form is a
+        /// table check, the cast that refuses it is a trigger, which a superuser turns off
+        /// (`session_replication_role = replica`).
+        fn plant_bad_key_row(&self, db: &Db, id: &str) {
+            let schema = db.pg.clone().expect("a Postgres handle has its schema");
+            let sql = format!(
+                "DO $edit$ BEGIN UPDATE encryption_keys SET created_at = \
+                 '2026-02-30T00:00:00Z' WHERE tenant = {} AND dek_id = {}; IF NOT FOUND THEN \
+                 RAISE EXCEPTION 'the edit changed nothing'; END IF; END $edit$",
+                lit(db.tenant.as_str()),
+                lit(id)
+            );
+            schema
+                .admin
+                .with_write_tx(|_, tx| {
+                    tx.batch(&format!(
+                        "SET LOCAL session_replication_role = replica; {sql}"
+                    ))
+                })
+                .expect("change the key row");
         }
     }
 }

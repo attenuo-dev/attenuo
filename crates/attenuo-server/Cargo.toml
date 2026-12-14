@@ -46,6 +46,9 @@ attenuo-core = { workspace = true }
 attenuo-token = { workspace = true }
 attenuo-policy = { workspace = true }
 attenuo-audit = { workspace = true }
+# The key wrapper and key cache of customer-held encryption keys (ADR-0040): the key ring
+# (`src/encryption/`) and the `[encryption]` cache bounds.
+attenuo-kms = { workspace = true }
 attenuo-proxy = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
@@ -101,6 +104,8 @@ rustix = { workspace = true, features = ["process"] }
 criterion = { workspace = true }
 # `SqliteLeaseStore::write_turns`, for the write count of the `allowed_call` bench and tests.
 attenuo-audit = { workspace = true, features = ["testing"] }
+# The fake key service and the clock moved by hand, for the key ring's tests.
+attenuo-kms = { workspace = true, features = ["testing"] }
 attenuo-proxy = { workspace = true, features = ["testing"] }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }

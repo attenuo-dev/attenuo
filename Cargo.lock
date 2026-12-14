@@ -335,6 +335,7 @@ dependencies = [
  "async-trait",
  "attenuo-audit",
  "attenuo-core",
+ "attenuo-kms",
  "attenuo-policy",
  "attenuo-proxy",
  "attenuo-token",

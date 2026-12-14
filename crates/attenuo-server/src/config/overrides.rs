@@ -25,6 +25,8 @@
 //! - `[tenancy]` keys are refused, also when the file has the section: which tenants exist,
 //!   where their keys are and which hosts their URLs may reach are set in the file, where a
 //!   review sees them.
+//! - `[encryption]` keys are refused, also when the file has the section: where the key that
+//!   wraps the stored data's keys is, and how long its keys are used, are set in the file.
 //! - Anything else is an error that stops the server and names the variable, never its value:
 //!   an unknown key, a value of the wrong type, an empty value, two variables for one key, and
 //!   a variable that sets the same key as `ATTENUO_ADMIN_TOKEN` or `ATTENUO_LOG_FORMAT`.
@@ -209,6 +211,14 @@ fn resolve(schema: &Json, variable: &str) -> Result<Target, String> {
             "[tenancy] keys cannot be set from the environment: whether tenancy is on, where \
              the tenants and their keys are and which hosts tenant URLs may reach are set in \
              the config file, where a review sees them"
+                .into(),
+        );
+    }
+    if segments[0].eq_ignore_ascii_case("encryption") {
+        return Err(
+            "[encryption] keys cannot be set from the environment: where the key that wraps \
+             the stored data's keys is, and how long keys are used, are set in the config \
+             file, where a review sees them"
                 .into(),
         );
     }
@@ -880,6 +890,41 @@ mod tests {
         let t = cfg.tenancy.expect("the section");
         assert!(!t.enabled);
         assert_eq!(t.egress_allow, ["10.0.0.0/8"]);
+    }
+
+    /// `[encryption]` keys cannot be set from the environment, with the section in the file
+    /// or not (ADR-0040): where the key encryption key is stays in the reviewed file.
+    #[test]
+    fn encryption_keys_are_refused_even_when_the_file_has_the_section() {
+        const ENCRYPTION: &str = "[encryption]\nbackend = \"file\"\nkey_path = \"/run/kek\"\n";
+        for (file, var, value) in [
+            (ENCRYPTION, "ATTENUO__ENCRYPTION__KEY_PATH", "/tmp/other"),
+            (ENCRYPTION, "attenuo__encryption__backend", "vault"),
+            (ENCRYPTION, "ATTENUO__ENCRYPTION__CACHE_SECONDS", "3600"),
+            (
+                ENCRYPTION,
+                "ATTENUO__ENCRYPTION__VAULT__ADDRESS",
+                "https://v",
+            ),
+            ("", "ATTENUO__ENCRYPTION__DEK_MAX_AGE_SECONDS", "3600"),
+        ] {
+            let e = refused(file, &[(var, value)]);
+            assert!(
+                e.contains(&format!(
+                    "{var}: [encryption] keys cannot be set from the environment: where the \
+                     key that wraps the stored data's keys is, and how long keys are used, are \
+                     set in the config file, where a review sees them"
+                )),
+                "{e}"
+            );
+            assert!(!e.contains(value), "{e}");
+        }
+        let (cfg, applied) = load(ENCRYPTION, &[]).unwrap();
+        assert!(applied.is_empty());
+        assert_eq!(
+            cfg.encryption.expect("the section").key_path,
+            Some("/run/kek".into())
+        );
     }
 
     #[test]
