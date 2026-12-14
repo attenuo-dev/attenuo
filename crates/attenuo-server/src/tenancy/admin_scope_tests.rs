@@ -3348,6 +3348,160 @@ async fn a_store_fault_at_the_platform_key_swap_puts_the_signer_back() {
     );
 }
 
+/// A platform key reload whose swap the store failed after the reload's `allow` record (which
+/// says `changed: true`) is followed by a `deny` with the reason `platform_keys_swap_failed`
+/// and the record's arguments, so the chain does not read as if the rotation were in force.
+#[tokio::test]
+async fn a_failed_platform_key_swap_is_audited_as_a_deny() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    rotate_platform_key_files(&f);
+    let tenancy = state.tenancy().unwrap();
+    tenancy
+        .fail_platform_keys_trust
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, body) = post(
+        &app,
+        "/admin/platform/keys/reload",
+        &platform_op("admin"),
+        json!({}),
+    )
+    .await;
+    tenancy
+        .fail_platform_keys_trust
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let records = platform_records_of(&state, crate::tenancy::platform_keys::TOOL);
+    let [allow, deny] = records.as_slice() else {
+        panic!("{records:?}");
+    };
+    assert_eq!(allow.decision, attenuo_core::Decision::Allow);
+    assert_eq!(deny.decision, attenuo_core::Decision::Deny);
+    assert_eq!(deny.reason, "platform_keys_swap_failed");
+    assert_eq!(deny.arguments_digest, allow.arguments_digest);
+}
+
+/// A refusal decided under the keyring lock is audited with the
+/// arguments of the keys read there: its `deny` names the signing key in force then, which a
+/// takeover put on the platform chain after the handler's first read, not the first read's.
+#[tokio::test]
+async fn a_refusal_under_the_keyring_lock_is_audited_with_the_keys_read_there() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    rotate_platform_key_files(&f);
+    let tenancy = Arc::clone(state.tenancy().unwrap());
+    let (third_pem, third) = new_key_pem(&f.config);
+    let meanwhile = Arc::clone(&state);
+    let config = f.config.clone();
+    *tenancy.before_platform_keys_lock.lock().unwrap() = Some(Arc::new(move |_: &str| {
+        let issuer = attenuo_token::Issuer::from_pem(
+            crate::state::issuer_config(&config).unwrap(),
+            &third_pem,
+        )
+        .unwrap();
+        let keys = crate::issuer_keys::IssuerKeys::new(issuer).unwrap();
+        crate::tenancy::platform::install(&**meanwhile.unscoped_audit(), &keys).unwrap();
+        meanwhile.platform_chain().installed(&keys);
+    }));
+    let (status, body) = post(
+        &app,
+        "/admin/platform/keys/reload",
+        &platform_op("admin"),
+        json!({}),
+    )
+    .await;
+    *tenancy.before_platform_keys_lock.lock().unwrap() = None;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "keys_reload_drops_current", "{body}");
+    let new = crate::tenancy::platform::read_key(
+        tenancy.key_source(),
+        tenancy.platform(),
+        &state.metrics,
+    )
+    .unwrap()
+    .unwrap();
+    let args = json!({
+        "signing_kid": new.issuer.key_id(),
+        "previous_signing_kid": third,
+        "verifying_kids": new.kids(),
+    });
+    let records = platform_records_of(&state, crate::tenancy::platform_keys::TOOL);
+    let [deny] = records.as_slice() else {
+        panic!("{records:?}");
+    };
+    assert_eq!(deny.decision, attenuo_core::Decision::Deny);
+    assert_eq!(deny.reason, "keys_reload_drops_current");
+    assert_eq!(
+        deny.arguments_digest,
+        attenuo_core::ToolCall::new(
+            crate::routes::AUDIT_SERVER,
+            crate::tenancy::platform_keys::TOOL,
+            args
+        )
+        .arguments_digest()
+    );
+}
+
+/// `GET /admin/platform/audit/verify` that took the platform chain's
+/// keys while a reload had put the new signer on the store but not yet its keys on this node
+/// (the generation is still the one it took) sees the store's signer missing from its keys,
+/// waits for the reload to end and verifies again with the keys it installed: the answer is
+/// ok, not a failed checkpoint.
+#[tokio::test]
+async fn the_platform_verify_waits_for_a_reload_that_swapped_the_store_first() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    rotate_platform_key_files(&f);
+    let meanwhile = Arc::clone(&state);
+    *state.platform_chain().after_verify_keys.lock().unwrap() = Some(Box::new(move || {
+        let s = Arc::clone(&meanwhile);
+        // As the reload: its lock held, the new signer on the store, a checkpoint signed
+        // with it; the keys go on this node only later.
+        let reloading = Arc::clone(&s.platform_chain().reload)
+            .try_lock_owned()
+            .unwrap();
+        let t = s.tenancy().unwrap();
+        let keys = crate::tenancy::platform::read_key(t.key_source(), t.platform(), &s.metrics)
+            .unwrap()
+            .unwrap();
+        crate::tenancy::platform::install(&**s.unscoped_audit(), &keys).unwrap();
+        crate::routes::audit_platform(
+            &s,
+            &crate::operators::AdminIdentity::legacy(),
+            "admin.tenants.reload",
+            attenuo_core::Decision::Allow,
+            crate::routes::REASON_ADMIN_ACTION,
+            Vec::new(),
+            json!({}),
+            s.now(),
+        )
+        .unwrap();
+        attenuo_audit::AuditChainsIn::chain_checkpoint_signed(
+            &**s.unscoped_audit(),
+            &attenuo_core::TenantId::platform(),
+            s.now(),
+        )
+        .unwrap();
+        let ending = Arc::clone(&s);
+        *s.platform_chain().before_settled_keys.lock().unwrap() = Some(Box::new(move || {
+            // The reload ends on its own thread: the keys on this node, then its lock.
+            std::thread::spawn(move || {
+                ending.platform_chain().installed(&keys);
+                drop(reloading);
+            });
+        }));
+    }));
+    let (status, body) = get(&app, "/admin/platform/audit/verify", &platform_op("admin")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert!(state
+        .platform_chain()
+        .before_settled_keys
+        .lock()
+        .unwrap()
+        .is_none());
+}
+
 /// Whether the reload changes anything, and what it answers, come
 /// from the keys the platform chain holds under the keyring lock. A takeover that put the new
 /// keys on the chain between the handler's first read and the lock leaves nothing to change.
@@ -3392,9 +3546,22 @@ async fn the_platform_routes_answer_not_ready_without_a_platform_key() {
     let (app, state) = enabled_server(&f, &f.config, None);
     assert!(state.platform_records().is_some());
     state.platform_chain().forget_key();
+    // A platform record no checkpoint covers yet, which a read that signs would cover.
+    crate::routes::audit_platform(
+        &state,
+        &crate::operators::AdminIdentity::legacy(),
+        "admin.tenants.reload",
+        attenuo_core::Decision::Allow,
+        crate::routes::REASON_ADMIN_ACTION,
+        Vec::new(),
+        json!({}),
+        state.now(),
+    )
+    .unwrap();
     let checkpoints = || {
         state
-            .unscoped_audit()
+            .stores_of(attenuo_core::TenantId::platform())
+            .audit
             .checkpoints_before(u64::MAX, 10)
             .unwrap()
             .len()
@@ -3446,6 +3613,35 @@ async fn the_console_serves_the_platform_reads_and_not_the_keys_reload() {
         "{status} {body}"
     );
     assert_eq!(state.unscoped_audit().chain_signer_kid(&platform), first);
+    // A tenant's operator reaches none of the platform reads on the console either: its token
+    // is no credential off its tenant's path. Nothing is signed or written.
+    tenant(&state, "alpha").await;
+    let head = || state.stores_of(platform.clone()).audit.head().unwrap();
+    let checkpoints = || {
+        state
+            .stores_of(platform.clone())
+            .audit
+            .checkpoints_before(u64::MAX, 100)
+            .unwrap()
+            .len()
+    };
+    let (head_before, checkpoints_before) = (head(), checkpoints());
+    for role in ROLES {
+        let token = tenant_op("alpha", role);
+        // The same token is a credential on its tenant's own path here.
+        let (status, body) = get(&console, "/t/alpha/admin/whoami", &token).await;
+        assert_eq!(status, StatusCode::OK, "{role}: {body}");
+        for (method, route) in platform_chain_routes(&uuid::Uuid::new_v4().to_string()) {
+            if method != "GET" {
+                continue;
+            }
+            let (status, body) = get(&console, &route, &token).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{role} {route}: {body}");
+            assert_eq!(body["code"], "invalid_token", "{role} {route}: {body}");
+        }
+    }
+    assert_eq!(head(), head_before);
+    assert_eq!(checkpoints(), checkpoints_before);
 }
 
 /// The checks under the keyring lock see what a takeover put on the platform chain after

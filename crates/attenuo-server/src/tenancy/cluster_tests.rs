@@ -4846,3 +4846,91 @@ async fn a_standby_checks_the_digests_in_force_with_the_platform_key_of_its_file
     assert_eq!(report["in_force_verified"], true, "{report}");
     assert_eq!(report["drift"], json!([]), "{report}");
 }
+
+/// The platform key's files with a rotation made on `node`'s shared keys directory: the
+/// signing key moved to `previous/<n>.pem`, a new one written. The new key's `kid`.
+fn rotate_platform_key(db: &Db, node: &Node, n: u32) -> String {
+    let signing = db.platform_key();
+    let previous = signing.parent().unwrap().join(super::keys::PREVIOUS_DIR);
+    std::fs::create_dir_all(&previous).unwrap();
+    std::fs::rename(&signing, previous.join(format!("{n}.pem"))).unwrap();
+    let key = attenuo_token::Issuer::generate(
+        crate::state::issuer_config(node.state().tenancy().unwrap().platform()).unwrap(),
+    );
+    std::fs::write(&signing, key.private_key_pem()).unwrap();
+    key.key_id()
+}
+
+/// Every `kid` the platform chain signs with or trusts on `node`.
+fn platform_trust(node: &Node) -> std::collections::BTreeSet<String> {
+    crate::tenancy::key_reload::platform_chain_kids(node.state())
+}
+
+/// A store fault inside the platform chain's trust step at a platform key rotation leaves
+/// the Postgres store trusting the chain's signing key alone, and while the fault lasts the
+/// store's own put-back cannot undo that. The reload puts back the verifying keys in force
+/// before as well as the signer, and its answer says what it put back: both when it could,
+/// and that the verifying keys were not when the fault outlasted that too. The next reload
+/// puts the rotation in force with every retired key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_fault_in_the_platform_trust_step_puts_the_verifying_keys_back() {
+    let Some(db) =
+        Db::new("a_store_fault_in_the_platform_trust_step_puts_the_verifying_keys_back").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let a = db.start("a", &url).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let platform = attenuo_core::TenantId::platform();
+    let first = a.state().platform_chain().signer().expect("a key").kid();
+    // A first rotation, applied: the first key is a retired key from now on.
+    let second = rotate_platform_key(&db, &a, 1);
+    let body = reload_platform_keys_on(&a).await.expect("reloaded");
+    assert_eq!(body["changed"], true, "{body}");
+    let before = platform_trust(&a);
+    assert!(
+        before.contains(&first) && before.contains(&second),
+        "{before:?}"
+    );
+
+    // A second rotation, with the store failing in the trust step of the swap and of the
+    // store's own put-back.
+    let third = rotate_platform_key(&db, &a, 2);
+    a.state().unscoped_audit().fail_next_chain_trusts(2);
+    let e = reload_platform_keys_on(&a).await.unwrap_err();
+    assert_eq!(e.code, "platform_keys_swap_failed", "{}", e.detail);
+    assert!(
+        e.detail
+            .contains("the signer and the verifying keys in force before were put back"),
+        "{}",
+        e.detail
+    );
+    assert_eq!(platform_trust(&a), before);
+    assert_eq!(
+        a.state().unscoped_audit().chain_signer_kid(&platform),
+        Some(second.clone())
+    );
+
+    // A fault that outlasts the put-back too: the answer says the verifying keys were not
+    // put back, not that they were.
+    a.state().unscoped_audit().fail_next_chain_trusts(3);
+    let e = reload_platform_keys_on(&a).await.unwrap_err();
+    assert_eq!(e.code, "platform_keys_swap_failed", "{}", e.detail);
+    assert!(
+        e.detail.contains("but its verifying keys were not"),
+        "{}",
+        e.detail
+    );
+    assert!(!e.detail.contains("were put back"), "{}", e.detail);
+    assert!(!platform_trust(&a).contains(&first));
+
+    // The store is back: the reload puts the rotation in force, every retired key with it.
+    let body = reload_platform_keys_on(&a).await.expect("reloaded");
+    assert_eq!(body["signing_kid"], third.as_str(), "{body}");
+    let now = platform_trust(&a);
+    for kid in [&first, &second, &third] {
+        assert!(now.contains(kid), "{kid} not in {now:?}");
+    }
+}

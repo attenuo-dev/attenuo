@@ -12,16 +12,19 @@
 //! `attenuo audit verify --platform` needs.
 //!
 //! **Who reaches them.** Every route is a [`crate::operators::ScopeKind::Platform`] route
-//! (role `viewer`): a credential whose scope does not cover the platform gets the unknown
-//! tenant's whole answer, as every out-of-scope route does. Mounted only with tenancy on, on
-//! the admin API and the console listener, never under `/t/{tenant}/` and never on the
+//! (role `viewer`). A tenant's operator is tried on its own tenant's path only, so its token
+//! is no credential here: `401 invalid_token`. The default tenant's own operator, whose scope
+//! does not cover the platform, gets the unknown tenant's whole answer (`404
+//! tenant_unknown`), as on every out-of-scope route. Mounted only with tenancy on, on the
+//! admin API and the console listener, never under `/t/{tenant}/` and never on the
 //! forwarding listener; without tenancy the paths are unknown paths.
 //!
-//! **When the platform chain is not ready.** A node that runs the store's rules with tenancy
-//! on reads the platform chain once its store is enabled and the node holds the platform key
-//! (`AppState::platform_records`). Before that (a standby that started while
-//! the store was pending) every route answers `503 temporarily_unavailable`
-//! (`platform_chain_not_ready`): nothing of another chain is ever read in its place.
+//! **When the platform chain is not ready.** Every route is leader-only: a standby answers
+//! `503 not_leader` before anything else. A node that runs the store's rules with tenancy on
+//! reads the platform chain once its store is enabled and the node holds the platform key
+//! (`AppState::platform_records`). Before that every route answers `503
+//! temporarily_unavailable` (`platform_chain_not_ready`): nothing of another chain is ever
+//! read in its place.
 //!
 //! **Not here.** The platform chain's prune routes and its automatic prune: the store refuses
 //! every prune of the platform chain, since its first record is what binds the platform key
