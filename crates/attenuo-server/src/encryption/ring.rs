@@ -1813,9 +1813,12 @@ impl KeyRing {
         (retired, first)
     }
 
-    /// The timer's work: keep or drop the keys the ring holds ([`KeyRing::keep_or_drop`]
-    /// above), retire any other spare row of the tenant at `dek_max_age`, and make a spare
-    /// when none is held and one is due.
+    /// The timer's work: ask the cache for the active DEK, the spare and the index key
+    /// again, so an idle ring keeps them while the KEK answers, and let go of each one the
+    /// KEK cannot give back (a sealing DEK's row retired); drop every opened key whose handle
+    /// is no longer current; retire the spare and the index key at their ages, and any other
+    /// spare row of the tenant at `dek_max_age`; and make a spare when none is held and one
+    /// is due.
     ///
     /// # Errors
     ///
