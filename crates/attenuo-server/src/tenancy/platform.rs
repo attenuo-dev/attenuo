@@ -100,6 +100,10 @@ pub(crate) struct PlatformChain {
     /// between.
     #[cfg(test)]
     pub(crate) after_verify_keys: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Tests: run once by [`PlatformChain::checkpoint_keys_settled`] before it waits for a
+    /// running reload to end.
+    #[cfg(test)]
+    pub(crate) before_settled_keys: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl PlatformChain {
@@ -132,6 +136,27 @@ impl PlatformChain {
             keys,
             self.generation.load(std::sync::atomic::Ordering::Acquire),
         )
+    }
+
+    /// [`checkpoint_keys_now`](Self::checkpoint_keys_now) once no platform keys reload runs.
+    /// A reload puts its keys on the store first and here right after, so a read that found
+    /// the store's signer missing from the keys it took waits for the reload to end, then
+    /// takes the keys it installed. Blocking: never call it from async code, nor while
+    /// holding the reload's lock.
+    pub(crate) fn checkpoint_keys_settled(&self) -> (attenuo_audit::CheckpointKeys, u64) {
+        #[cfg(test)]
+        {
+            let hook = self
+                .before_settled_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(h) = hook {
+                h();
+            }
+        }
+        drop(self.reload.blocking_lock());
+        self.checkpoint_keys_now()
     }
 
     /// The JWK Set of the platform key installed: public keys only. `None` while none is.

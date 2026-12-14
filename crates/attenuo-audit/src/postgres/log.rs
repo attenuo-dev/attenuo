@@ -220,6 +220,9 @@ pub(super) struct TestHooks {
     /// Run once in the next append's transaction, after its rows, before its admission
     /// check and its `COMMIT`.
     pub(super) before_append_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// How many of the next `chain_apply_trust` calls fail with a store fault, after the
+    /// plan's checks (where a fault puts the chain's signer alone in force).
+    pub(super) trust_faults: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -944,6 +947,17 @@ impl PostgresAudit {
             .unit_commits_to_skip
             .store(n.saturating_sub(1), std::sync::atomic::Ordering::SeqCst);
         set_hook(&self.inner.hooks.before_unit_commit, f);
+    }
+
+    /// Tests: the next `n` calls of `chain_apply_trust` fail with a store fault once the plan
+    /// passed its checks, as a database that went away while the chain's keys were read: the
+    /// chain is then left with a trust of its signer alone.
+    #[doc(hidden)]
+    pub fn fail_next_chain_trusts(&self, n: usize) {
+        self.inner
+            .hooks
+            .trust_faults
+            .store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Tests: run `f` once in the next append's transaction (a drain of pending records
