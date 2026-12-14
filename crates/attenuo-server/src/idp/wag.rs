@@ -9,9 +9,8 @@
 //! the draft's names is here.
 //!
 //! **The draft.** Every value taken from draft-carleton-workload-authz-grant-02 is one of the
-//! constants below, each naming its section: a correction after the draft's text is rechecked
-//! is a change of one line. The draft was read through extracts, not its raw text (see the
-//! design page, section 1).
+//! constants below, each naming its section, so a correction for a later revision is a change
+//! of one line. They were checked against the draft's full text (design page, section 1).
 //!
 //! **Off unless configured.** With no `[[wag_issuers]]` entry nothing here runs: a JWT bearer
 //! assertion goes to the ID-JAG verifier as before, whatever its `typ`
@@ -24,14 +23,15 @@
 //! 2. [`WagRegistry::find`]: the unverified `iss` (exact, byte for byte) and, for an issuer
 //!    shared by several entries, the entry's tenant claim select one entry, or
 //!    `untrusted_issuer`, `missing_claim` or `tenant_mismatch`, before any network call.
-//! 3. [`refuse_cnf`]: a `cnf` claim, of any value, is `wag_cnf_unsupported`.
+//! 3. [`refuse_unread_claims`]: a `cnf` claim, of any value, is `wag_cnf_unsupported`; a
+//!    `scope` claim, of any value, is `wag_scope_unsupported` (no scope map yet).
 //! 4. [`WagRegistry::verify`]: `typ` again (exact media type, `typ_mismatch`); `alg` in the
 //!    entry's `allowed_algs` (asymmetric only); the key by `kid`, only from the entry's `jwks`
 //!    or `jwks_url` (never from the header's `jku`, `jwk`, `x5u` or `x5c`, which are not
 //!    read); the signature; `sub` text rules (`wag_subject_invalid`); `iss`, `aud` (this
-//!    server's issuer, a string or a one-element array), `exp`, `iat`, `nbf` with the entry's
-//!    clock skew; `exp - iat` at most `max_assertion_lifetime_seconds`
-//!    (`wag_lifetime_too_long`); `jti` required.
+//!    server's issuer, as a single string), `exp`, `iat`, `nbf` with the entry's clock skew;
+//!    `exp` after `iat` (`wag_lifetime_invalid`) and `exp - iat` at most
+//!    `max_assertion_lifetime_seconds` (`wag_lifetime_too_long`); `jti` required.
 //!
 //! `nickname` is never read.
 
@@ -58,16 +58,23 @@ pub(crate) const PROFILES: &[&str] = &[PROFILE_DRAFT_02];
 /// The header `typ` of a WAG (draft -02 §5.1; media type registered in §11).
 pub(crate) const WAG_TYP: &str = "oauth-wag+jwt";
 /// The grant profile a server lists in `authorization_grant_profiles_supported` (draft -02
-/// §8, registered in §11). The RFC 8414 metadata that lists it comes in a later change.
+/// §8, registered in §11). Not served yet: the RFC 8414 metadata document
+/// (`crate::routes::discovery`) will list it in the change that adds WAG metadata (design
+/// page, section 11, PR 2). Kept here so that every draft value stays in one place.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const GRANT_PROFILE: &str = "urn:ietf:params:oauth:grant-profile:wag";
 // The claims a WAG must carry (draft -02 §5.1) are `iss`, `sub`, `aud`, `exp`, `iat` and
 // `jti`: the first five are the ones `super::check_claims` requires of every hop-0 credential;
-// `sub` and `jti` are read by name below.
-/// The WAG's `sub`: the agent, unique per WIP (draft -02 §4, §5.1).
+// `sub` and `jti` are read by name below. `aud` is a single value (§5.1).
+/// The WAG's `sub`: the agent, unique within its provider (draft -02 §4, §5.1).
 const CLAIM_SUB: &str = "sub";
-/// The WAG's `jti` (draft -02 §5.1).
+/// The WAG's `jti` (draft -02 §5.1). The draft does not require single use (§9, an open
+/// issue); attenuo does.
 const CLAIM_JTI: &str = "jti";
+/// The WAG's optional `scope` (draft -02 §5.1): space-separated scopes the server may grant a
+/// subset of. Not read yet: a WAG that carries one is refused (`wag_scope_unsupported`) until
+/// an entry can map scopes to capabilities.
+const CLAIM_SCOPE: &str = "scope";
 /// The WAG's optional display name (draft -02 §5.1), which must never decide anything (§10).
 /// Never read; named only so that `attribute_claims` can refuse it.
 pub(crate) const CLAIM_NICKNAME: &str = "nickname";
@@ -83,6 +90,12 @@ const CLAIM_CNF: &str = "cnf";
 pub(crate) const CREDENTIAL: &str = "wag";
 /// The most bytes a WAG's `sub` may have.
 pub(crate) const MAX_SUB_BYTES: usize = 255;
+/// The most bytes of `subject_prefix` + `sub`, the agent id and originating subject a WAG
+/// names. attenuo has no other limit on agent ids; this is the WAG path's own.
+pub(crate) const MAX_PRINCIPAL_BYTES: usize = 255;
+/// The most bytes an entry's `subject_prefix` may have, so that a `sub` of a useful length
+/// still fits in [`MAX_PRINCIPAL_BYTES`].
+pub(crate) const MAX_PREFIX_BYTES: usize = 128;
 /// The highest `max_assertion_lifetime_seconds` an entry may set.
 pub(crate) const MAX_ASSERTION_LIFETIME_CAP: u64 = 3600;
 /// Claims `attribute_claims` may not name: the ones the verifier reads, the WAG's `scope`,
@@ -96,7 +109,7 @@ const NOT_ATTRIBUTES: &[&str] = &[
     "iat",
     "nbf",
     "jti",
-    "scope",
+    CLAIM_SCOPE,
     super::claims::MFA_ATTRIBUTE,
 ];
 /// Timeout for JWKS requests, as for `[[idps]]`.
@@ -209,11 +222,21 @@ impl WagRegistry {
                     let client =
                         jwks::entry_client(&shared, cfg.ca_pem_path.as_deref(), FETCH_TIMEOUT)
                             .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
-                    Keys::Fetched(JwksCache::new(
+                    // As for `[[agents]] jwks_url`: in `client_auth = "none"` anyone may send
+                    // a WAG, so a made-up `kid` must not cost the WIP's real keys. A failed
+                    // refetch for an unknown `kid` keeps the keys still within their TTL, and
+                    // a failed fetch holds the next one back.
+                    Keys::Fetched(JwksCache::with_parser(
                         client,
                         cfg.issuer.clone(),
                         Some(url.clone()),
                         Duration::from_secs(cfg.jwks_ttl_seconds),
+                        jwks::FailurePolicy {
+                            backoff: crate::clientauth::CLIENT_JWKS_FAILURE_BACKOFF,
+                            keep_fresh_keys: true,
+                            warn: false,
+                        },
+                        |doc, issuer| Ok(jwks::parse_jwks(doc, issuer)),
                     ))
                 }
                 _ => anyhow::bail!("{name}: set exactly one of jwks and jwks_url"),
@@ -274,6 +297,26 @@ impl WagRegistry {
                 Keys::Fetched(cache) => Some(cache.bound_to()),
                 Keys::Inline(_) => None,
             })
+            .collect()
+    }
+
+    /// Whether every entry has `client_auth = "platform"`: then the client is authenticated
+    /// before the WAG names an entry, so a caller without the platform's credentials learns
+    /// nothing about which issuers are trusted.
+    pub(crate) fn all_platform(&self) -> bool {
+        !self.entries.is_empty()
+            && self
+                .entries
+                .iter()
+                .all(|e| e.config.client_auth == WagClientAuth::Platform)
+    }
+
+    /// The `subject_prefix` of each entry: agent ids under one of them are the WAG path's
+    /// alone (`crate::actor::ActorTrustRegistry` refuses an actor token that maps to one).
+    pub(crate) fn prefixes(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .map(|e| e.config.subject_prefix.clone())
             .collect()
     }
 
@@ -362,7 +405,7 @@ impl WagRegistry {
             .claims;
         // Before the common checks, which would call an empty `sub` a missing one.
         if let Some(Value::String(sub)) = claims.get(CLAIM_SUB) {
-            check_sub(sub)?;
+            check_sub(sub, &cfg.subject_prefix)?;
         }
         let sub = check_claims(
             &claims,
@@ -371,15 +414,17 @@ impl WagRegistry {
             now,
             cfg.clock_skew_seconds,
         )?;
-        // `aud` names this server alone: an array of more than one could be redeemed at each.
-        if let Some(Value::Array(list)) = claims.get("aud") {
-            if list.len() != 1 {
-                return Err(IntakeError::AudienceMismatch(self.our_issuer.clone()));
-            }
+        // `aud` is a single value (draft -02 §5.1): this server's issuer as a string, which
+        // `check_claims` compared. An array, even of one element, is refused.
+        if !matches!(claims.get("aud"), Some(Value::String(_))) {
+            return Err(IntakeError::AudienceMismatch(self.our_issuer.clone()));
         }
         // `check_claims` required both.
         let exp = numeric_date(&claims, "exp").ok_or(IntakeError::MissingClaim("exp"))?;
         let iat = numeric_date(&claims, "iat").ok_or(IntakeError::MissingClaim("iat"))?;
+        if exp <= iat {
+            return Err(IntakeError::WagLifetimeInvalid);
+        }
         let lifetime = exp.saturating_sub(iat);
         if lifetime > i64::try_from(cfg.max_assertion_lifetime_seconds).unwrap_or(i64::MAX) {
             return Err(IntakeError::WagLifetimeTooLong {
@@ -404,16 +449,23 @@ impl WagRegistry {
     }
 }
 
-/// Refuse a WAG with a `cnf` claim, of any value (even `null`), from its unverified payload:
-/// before anything is used up, and again after the signature check would change nothing.
+/// Refuse a WAG with a claim this server cannot honour yet, of any value (even `null`), from
+/// its unverified payload: before anything is used up, and again after the signature check
+/// would change nothing. A `cnf` claim (the draft defines no binding, and one must never be
+/// dropped), and a `scope` claim (no entry can map scopes to capabilities yet, and the
+/// grant's own limit must never be ignored).
 ///
 /// # Errors
 ///
-/// `wag_cnf_unsupported`, or `malformed_token` when the payload does not decode.
-pub(crate) fn refuse_cnf(assertion: &str) -> Result<(), IntakeError> {
+/// `wag_cnf_unsupported`, `wag_scope_unsupported`, or `malformed_token` when the payload does
+/// not decode.
+pub(crate) fn refuse_unread_claims(assertion: &str) -> Result<(), IntakeError> {
     let (_, payload) = peek(assertion)?;
     if payload.contains_key(CLAIM_CNF) {
         return Err(IntakeError::WagCnfUnsupported);
+    }
+    if payload.contains_key(CLAIM_SCOPE) {
+        return Err(IntakeError::WagScopeUnsupported);
     }
     Ok(())
 }
@@ -475,16 +527,32 @@ fn replay_key(cfg: &WagIssuerConfig, jti: &str) -> String {
     )
 }
 
-/// The `sub` rules: not empty, at most [`MAX_SUB_BYTES`] bytes, no control character.
-fn check_sub(sub: &str) -> Result<(), IntakeError> {
+/// The `sub` rules: not empty, at most [`MAX_SUB_BYTES`] bytes and, with `prefix`, at most
+/// [`MAX_PRINCIPAL_BYTES`]; no control character, no invisible formatting character
+/// (bidirectional controls, zero-width characters, line and paragraph separators, and the
+/// rest of `crate::tenancy::access`'s list), and no white space at either end, so that an
+/// agent id reads as what it is in logs, records and policies.
+fn check_sub(sub: &str, prefix: &str) -> Result<(), IntakeError> {
     if sub.is_empty() {
         return Err(IntakeError::WagSubjectInvalid("empty"));
     }
-    if sub.len() > MAX_SUB_BYTES {
-        return Err(IntakeError::WagSubjectInvalid("longer than 255 bytes"));
+    if sub.len() > MAX_SUB_BYTES || prefix.len() + sub.len() > MAX_PRINCIPAL_BYTES {
+        return Err(IntakeError::WagSubjectInvalid(
+            "longer than 255 bytes with the entry's subject_prefix",
+        ));
     }
     if sub.chars().any(char::is_control) {
         return Err(IntakeError::WagSubjectInvalid("holds a control character"));
+    }
+    if sub.chars().any(crate::tenancy::access::is_invisible) {
+        return Err(IntakeError::WagSubjectInvalid(
+            "holds an invisible formatting character",
+        ));
+    }
+    if sub.trim() != sub {
+        return Err(IntakeError::WagSubjectInvalid(
+            "starts or ends with white space",
+        ));
     }
     Ok(())
 }
@@ -554,6 +622,16 @@ fn check_entry(cfg: &WagIssuerConfig, config: &Config) -> anyhow::Result<()> {
                     p.escape_debug()
                 );
             }
+            // The platform client authenticates with its client credentials, which `[token]
+            // actor_auth = "actor_token"` refuses for every other request: the two together
+            // would open a way in that setting closes.
+            if config.token.actor_auth == crate::config::ActorAuth::ActorToken {
+                anyhow::bail!(
+                    "{name}: client_auth = \"platform\" authenticates the platform with client \
+                     credentials, which [token] actor_auth = \"actor_token\" refuses; use \
+                     client_auth = \"none\", or another actor_auth"
+                );
+            }
         }
     }
     match (&cfg.tenant_claim, &cfg.tenant_value) {
@@ -585,13 +663,30 @@ fn check_entry(cfg: &WagIssuerConfig, config: &Config) -> anyhow::Result<()> {
         }
     }
     for t in &config.actor_trust {
-        if let SubjectToAgent::Map(m) = &t.subject_to_agent {
-            if let Some(agent) = m.values().find(|a| a.starts_with(prefix)) {
-                anyhow::bail!(
-                    "{name}: subject_prefix {prefix:?} is the start of the agent `{}` an \
-                     [[actor_trust]] subject_to_agent maps to",
-                    agent.escape_debug()
-                );
+        match &t.subject_to_agent {
+            SubjectToAgent::Map(m) => {
+                if let Some(agent) = m.values().find(|a| a.starts_with(prefix)) {
+                    anyhow::bail!(
+                        "{name}: subject_prefix {prefix:?} is the start of the agent `{}` an \
+                         [[actor_trust]] subject_to_agent maps to",
+                        agent.escape_debug()
+                    );
+                }
+            }
+            // The agent ids of a SPIFFE entry start with its trust domain's ID. Other agent ids
+            // these modes make cannot be listed here; `crate::actor::ActorTrustRegistry`
+            // refuses an actor token whose agent id falls under a prefix.
+            SubjectToAgent::Sub | SubjectToAgent::SpiffePath => {
+                if let Some(td) = &t.spiffe_trust_domain {
+                    let ids = format!("spiffe://{td}/");
+                    if ids.starts_with(prefix) || prefix.starts_with(&ids) {
+                        anyhow::bail!(
+                            "{name}: subject_prefix {prefix:?} overlaps {ids:?}, where the agent \
+                             ids of the [[actor_trust]] entry of trust domain `{}` start",
+                            td.escape_debug()
+                        );
+                    }
+                }
             }
         }
     }
@@ -639,7 +734,8 @@ fn check_issuer(issuer: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `subject_prefix`: not empty, no control character, not under the reserved
+/// `subject_prefix`: not empty, at most [`MAX_PREFIX_BYTES`] bytes, no control or invisible
+/// formatting character, not under the reserved
 /// `urn:attenuo:`, and no prefix that a WAG's `sub` could complete into a reserved subject
 /// or the reserved agent id `attenuo`.
 fn check_prefix(prefix: &str) -> Result<(), String> {
@@ -647,8 +743,14 @@ fn check_prefix(prefix: &str) -> Result<(), String> {
     if prefix.is_empty() {
         return Err("must not be empty".into());
     }
+    if prefix.len() > MAX_PREFIX_BYTES {
+        return Err(format!("is longer than {MAX_PREFIX_BYTES} bytes"));
+    }
     if prefix.chars().any(char::is_control) {
         return Err("holds a control character".into());
+    }
+    if prefix.chars().any(crate::tenancy::access::is_invisible) {
+        return Err("holds an invisible formatting character".into());
     }
     if prefix.starts_with(RESERVED_SUBJECT_PREFIX) || RESERVED_SUBJECT_PREFIX.starts_with(prefix) {
         return Err(format!(

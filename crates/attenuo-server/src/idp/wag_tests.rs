@@ -253,6 +253,10 @@ fn client_auth_and_platform_client_go_together() {
     let mut c = config(vec![e]);
     c.agents = vec![AgentConfig::with_secret_sha256("platform", "0".repeat(64))];
     WagRegistry::from_config(&c).unwrap();
+    // `[token] actor_auth = "actor_token"` refuses client credentials: not with "platform".
+    let mut strict = c.clone();
+    strict.token.actor_auth = crate::config::ActorAuth::ActorToken;
+    assert!(refusal(&strict).contains("[token] actor_auth = \"actor_token\""));
     // An agents reload that drops the platform client is refused too.
     let rules = crate::clientauth::ClientRules::from_config(&c);
     rules.check(&c.agents, &[], now()).unwrap();
@@ -325,9 +329,18 @@ fn subject_prefixes_cannot_collide_r19() {
         ("urn:attenuo:x/", "reserved"),
         ("urn:", "reserved"),
         ("atten", "reserved agent id"),
+        ("w\u{202e}/", "invisible formatting character"),
     ] {
         refused_with(&wip, |e| e.subject_prefix = bad.into(), says);
     }
+    refused_with(
+        &wip,
+        |e| e.subject_prefix = "p".repeat(MAX_PREFIX_BYTES + 1),
+        "longer than 128 bytes",
+    );
+    let mut e = entry(&wip);
+    e.subject_prefix = "p".repeat(MAX_PREFIX_BYTES);
+    WagRegistry::from_config(&config(vec![e])).unwrap();
     let mut other = entry(&wip);
     other.issuer = "https://other.example.com".into();
     other.subject_prefix = format!("{PREFIX}x/");
@@ -359,6 +372,42 @@ fn subject_prefixes_cannot_collide_r19() {
         clock_skew_seconds: 0,
     }];
     assert!(refusal(&c).contains("[[actor_trust]]"));
+
+    // A SPIFFE `[[actor_trust]]` entry in `sub` or `spiffe_path` mode: its agent ids start
+    // with the trust domain's ID, which a prefix may neither start nor cover.
+    for mode in [SubjectToAgent::Sub, SubjectToAgent::SpiffePath] {
+        for (prefix, refused) in [
+            ("spiffe://example.org/", true),
+            ("spiffe://example.org/ns/", true),
+            ("spiffe://", true),
+            ("spiffe://example.net/", false),
+            ("wag/", false),
+        ] {
+            let mut e = entry(&wip);
+            e.subject_prefix = prefix.into();
+            let mut c = config(vec![e]);
+            c.actor_trust = vec![ActorTrustConfig {
+                issuer: None,
+                jwks_url: None,
+                spiffe_trust_domain: Some("example.org".into()),
+                spiffe_bundle_url: Some("https://example.org/bundle".into()),
+                ca_pem_path: None,
+                audience: OURS.into(),
+                subject_to_agent: mode.clone(),
+                allowed_algs: vec!["ES256".into()],
+                jwks_ttl_seconds: 300,
+                clock_skew_seconds: 0,
+            }];
+            let got = WagRegistry::from_config(&c);
+            assert_eq!(got.is_err(), refused, "{prefix} {mode:?}");
+            if let Err(err) = got {
+                assert!(
+                    err.to_string().contains("trust domain `example.org`"),
+                    "{err}"
+                );
+            }
+        }
+    }
 
     // `[[agents]]`: at start and at each agents reload.
     let mut c = config(vec![entry(&wip)]);
@@ -564,6 +613,7 @@ async fn aud_is_this_server_alone_r13() {
         json!(format!("{OURS}/token")),
         json!("https://other.example"),
         json!([OURS, "https://other.example"]),
+        json!([OURS]),
         json!([]),
         json!(null),
     ] {
@@ -575,9 +625,7 @@ async fn aud_is_this_server_alone_r13() {
             "{aud}"
         );
     }
-    let mut c = claims("a");
-    c["aud"] = json!([OURS]);
-    verify(&reg, &wip.sign(&c)).await.unwrap();
+    verify(&reg, &wip.sign(&claims("a"))).await.unwrap();
 }
 
 /// R15: the lifetime bound, and the clock skew both ways.
@@ -630,6 +678,18 @@ async fn lifetime_and_time_claims_r15() {
     }
     let empty_jti = with(&|c| c["jti"] = json!(""));
     assert_eq!(code(verify(&reg, &empty_jti).await), "missing_claim");
+    // `exp` must be after `iat`.
+    for (iat, exp) in [(1_000_030, 1_000_030), (1_000_030, 1_000_020)] {
+        let t = with(&|c| {
+            c["iat"] = json!(iat);
+            c["exp"] = json!(exp);
+        });
+        assert_eq!(
+            code(verify(&reg, &t).await),
+            "wag_lifetime_invalid",
+            "{iat} {exp}"
+        );
+    }
 }
 
 /// R18: `sub` text rules.
@@ -637,11 +697,20 @@ async fn lifetime_and_time_claims_r15() {
 async fn sub_text_rules_r18() {
     let wip = Wip::new("k1");
     let reg = WagRegistry::from_config(&config(vec![entry(&wip)])).unwrap();
+    let room = MAX_PRINCIPAL_BYTES - PREFIX.len();
     for bad in [
         String::new(),
         "a\nb".into(),
         "\u{0}".into(),
+        "x".repeat(room + 1),
         "x".repeat(256),
+        "agent\u{202e}gpj".into(),
+        "a\u{200b}b".into(),
+        "a\u{2028}b".into(),
+        "a\u{feff}".into(),
+        " agent".into(),
+        "agent ".into(),
+        "agent\u{3000}".into(),
     ] {
         assert_eq!(
             code(verify(&reg, &wip.sign(&claims(&bad))).await),
@@ -649,7 +718,11 @@ async fn sub_text_rules_r18() {
             "{bad:?}"
         );
     }
-    verify(&reg, &wip.sign(&claims(&"x".repeat(255))))
+    let v = verify(&reg, &wip.sign(&claims(&"x".repeat(room))))
+        .await
+        .unwrap();
+    assert_eq!(v.principal.len(), MAX_PRINCIPAL_BYTES);
+    verify(&reg, &wip.sign(&claims("db agent 7")))
         .await
         .unwrap();
 }
@@ -729,12 +802,32 @@ fn cnf_is_refused_r24() {
         let mut c = claims("a");
         c["cnf"] = cnf.clone();
         assert_eq!(
-            refuse_cnf(&wip.sign(&c)).unwrap_err().description(),
+            refuse_unread_claims(&wip.sign(&c))
+                .unwrap_err()
+                .description(),
             "wag_cnf_unsupported",
             "{cnf}"
         );
     }
-    refuse_cnf(&wip.sign(&claims("a"))).unwrap();
+    refuse_unread_claims(&wip.sign(&claims("a"))).unwrap();
+}
+
+/// R21 (the grant's scope): a `scope` claim of any value is refused until an entry can map
+/// scopes, so a grant's own limit is never ignored.
+#[test]
+fn a_scope_claim_is_refused() {
+    let wip = Wip::new("k1");
+    for scope in [json!("tickets.read"), json!(""), json!(null), json!(["a"])] {
+        let mut c = claims("a");
+        c["scope"] = scope.clone();
+        assert_eq!(
+            refuse_unread_claims(&wip.sign(&c))
+                .unwrap_err()
+                .description(),
+            "wag_scope_unsupported",
+            "{scope}"
+        );
+    }
 }
 
 #[test]

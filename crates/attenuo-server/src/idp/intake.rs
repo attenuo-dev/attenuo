@@ -595,21 +595,28 @@ struct Wag<'a> {
 }
 
 /// Hop 0 from a Workload Authorization Grant (ADR-0042, [`super::wag`]). Steps, in order:
-/// the entry from `iss` and the tenant claim (`untrusted_issuer`, `missing_claim`,
-/// `tenant_mismatch`, before any network call); a `cnf` claim (`wag_cnf_unsupported`); no
-/// `actor_token` (`actor_token_not_accepted`); the entry's `client_auth`: with `"none"` no
+/// when every entry has `client_auth = "platform"`, the client authenticates first, so that a
+/// caller without the platform's credentials learns nothing about the trusted issuers; the
+/// entry from `iss` and the tenant claim (`untrusted_issuer`, `missing_claim`,
+/// `tenant_mismatch`, before any network call); the entry's `client_auth`: with `"none"` no
 /// client credential (`client_auth_not_accepted`), with `"platform"` the client authenticates
-/// with today's methods and codes as the entry's `platform_client` (`wag_platform_mismatch`
-/// for another), its assertion recorded as for every request; capabilities or `resource`
-/// requested (`no_capabilities_requested`); the WAG verified ([`super::wag::WagRegistry::verify`]);
-/// the principal (`subject_prefix` + `sub`); `[limits] token_requests_per_minute` for it; the
+/// (if it has not yet) with today's methods and codes as the entry's `platform_client`
+/// (`wag_platform_mismatch` for another), is counted by `[limits] token_requests_per_minute`,
+/// and its assertion is recorded as for every request; a `cnf` or `scope` claim
+/// (`wag_cnf_unsupported`, `wag_scope_unsupported`); no `actor_token`
+/// (`actor_token_not_accepted`); capabilities or `resource` requested
+/// (`no_capabilities_requested`); the WAG verified ([`super::wag::WagRegistry::verify`]); the
+/// principal (`subject_prefix` + `sub`); `[limits] token_requests_per_minute` for it, which is
+/// also where a `"none"` request is first marked authenticated: until the WAG verifies it is
+/// counted by the per-peer limit of unauthenticated requests; the
 /// DPoP or certificate binding of the token, as for every hop-0 request; the ceiling (the
 /// entry's `capabilities`, cut down to the servers of `resource` when it is sent;
 /// `wag_ceiling_empty`, `scope_exceeds_wag_ceiling`, the limit split and conflict codes); the
 /// TTL, at most `[issuer] default_ttl_seconds`, `max_token_ttl_seconds` and the WAG's `exp`
 /// (`credential_expired`); then the WAG is used once (`replayed`), the token issued, its lease
 /// registered and a `token.root` record written, with `credential` = `wag` and a `wag` member.
-/// A refusal before that last step uses the WAG up in no case.
+/// A refusal before that last step uses the WAG up in no case; the platform client's
+/// assertion, in `"platform"` mode, is used up once it authenticates, as on every request.
 #[allow(clippy::too_many_arguments)]
 async fn handle_wag(
     state: &Arc<AppState>,
@@ -623,14 +630,6 @@ async fn handle_wag(
 ) -> Result<Response, ApiError> {
     use crate::config::WagClientAuth;
     let registry = &tenant.wags;
-    let entry = registry.find(wag.assertion)?;
-    super::wag::refuse_cnf(wag.assertion)?;
-    if wag.actor_token {
-        return Err(invalid_request(
-            "actor_token_not_accepted",
-            "a Workload Authorization Grant is not presented with an actor_token",
-        ));
-    }
     let presented = clientauth::presented(
         headers,
         req.client_id.as_deref(),
@@ -638,6 +637,13 @@ async fn handle_wag(
         wag.client_assertion,
         cert,
     )?;
+    // Every entry wants the platform's credentials: check them before the WAG is read.
+    let mut client = if registry.all_platform() {
+        Some(wag_platform_client(tenant, headers, req, wag.client_assertion, cert, now).await?)
+    } else {
+        None
+    };
+    let entry = registry.find(wag.assertion)?;
     let client = match entry.config.client_auth {
         WagClientAuth::None if presented => return Err(invalid_request(
             "client_auth_not_accepted",
@@ -645,28 +651,13 @@ async fn handle_wag(
         )),
         WagClientAuth::None => None,
         WagClientAuth::Platform => {
-            let clients = tenant.clients.snapshot();
-            let mut fetched = clients.agents.fetch_key(wag.client_assertion).await;
-            if let Some(id) = clientauth::certificate_client(
-                headers,
-                req.client_id.as_deref(),
-                req.client_secret.as_deref(),
-                wag.client_assertion,
-                cert,
-            ) {
-                clients
-                    .agents
-                    .fetch_certificate(&mut fetched, &[id], cert, now)
-                    .await;
-            }
-            let client = authenticate_client(
-                &clients.agents,
-                headers,
-                req,
-                (wag.client_assertion, &fetched),
-                cert,
-                now,
-            )?;
+            let client = match client.take() {
+                Some(c) => c,
+                None => {
+                    wag_platform_client(tenant, headers, req, wag.client_assertion, cert, now)
+                        .await?
+                }
+            };
             if entry.config.platform_client.as_deref() != Some(client.id()) {
                 return Err(clientauth::invalid_client(
                     "wag_platform_mismatch",
@@ -696,9 +687,20 @@ async fn handle_wag(
             now,
         )?;
         let id = tenant.id().clone();
+        let platform = client.id().to_owned();
         state
             .blocking(move |s| client.commit(&s.replay, &id, now))
             .await?;
+        // `[limits] token_requests_per_minute` for the platform client, as for any agent that
+        // authenticates, before the WAG is verified: its keys may need a fetch.
+        state.limits.admit_agent(mark, tenant.id(), &platform)?;
+    }
+    super::wag::refuse_unread_claims(wag.assertion)?;
+    if wag.actor_token {
+        return Err(invalid_request(
+            "actor_token_not_accepted",
+            "a Workload Authorization Grant is not presented with an actor_token",
+        ));
     }
     let requested: CapabilitySet = req
         .authorization_details
@@ -868,6 +870,40 @@ async fn handle_wag(
     Ok(out)
 }
 
+/// The client of a WAG request to an entry with `client_auth = "platform"`, authenticated
+/// with today's methods and codes (its key fetched first, for an agent with `jwks_url`).
+async fn wag_platform_client(
+    tenant: &TenantCtx,
+    headers: &HeaderMap,
+    req: &IntakeRequest,
+    assertion: Option<&str>,
+    cert: Option<&ClientCertificate>,
+    now: OffsetDateTime,
+) -> Result<Authenticated, ApiError> {
+    let clients = tenant.clients.snapshot();
+    let mut fetched = clients.agents.fetch_key(assertion).await;
+    if let Some(id) = clientauth::certificate_client(
+        headers,
+        req.client_id.as_deref(),
+        req.client_secret.as_deref(),
+        assertion,
+        cert,
+    ) {
+        clients
+            .agents
+            .fetch_certificate(&mut fetched, &[id], cert, now)
+            .await;
+    }
+    authenticate_client(
+        &clients.agents,
+        headers,
+        req,
+        (assertion, &fetched),
+        cert,
+        now,
+    )
+}
+
 /// The capabilities of a WAG's token: `requested` attenuated against the entry's `ceiling`,
 /// and, when the request names resources, against the ceiling cut down to their `servers`
 /// ([`super::ceiling::meet`] with `<server>:*` for each). A request that names resources and no
@@ -900,11 +936,13 @@ fn wag_narrow(
             .collect();
         let cut = super::ceiling::meet(ceiling, &named);
         if cut.is_empty() {
-            return Err(invalid_scope(
-                "wag_ceiling_empty",
+            // A refused `resource` is `invalid_target` (draft -02 §7, RFC 8707).
+            return Err(ApiError::bad_request(
+                "invalid_target",
                 "the request's resource leaves nothing of the [[wag_issuers]] entry's \
                  capabilities",
-            ));
+            )
+            .with_description("wag_ceiling_empty"));
         }
         Some(cut)
     };

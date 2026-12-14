@@ -67,7 +67,7 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `actor_token_typ_mismatch` | 400 `invalid_request` |  |  | The actor token's `typ` header is not accepted. |
 | `actor_token_type_unsupported` | 400 `invalid_request` |  |  | `actor_token_type` is not `urn:ietf:params:oauth:token-type:jwt`. |
 | `actor_token_unknown_kid` | 400 `invalid_request` |  |  | The actor token's `kid` is not in its issuer's keys. |
-| `actor_token_unmapped_subject` | 400 `invalid_request` |  |  | The actor token's subject maps to no agent. |
+| `actor_token_unmapped_subject` | 400 `invalid_request` |  |  | The actor token's subject maps to no agent, or to an agent id under the `subject_prefix` of a `[[wag_issuers]]` entry, which only that entry's Workload Authorization Grants may name. |
 | `actor_token_unsupported_alg` | 400 `invalid_request` |  |  | The actor token's algorithm is not accepted. |
 | `actor_token_untrusted_issuer` | 400 `invalid_request` |  |  | The actor token's issuer is not an `[[actor_trust]]` entry. |
 | `admin_action_not_audited` | 500 `server_error`, 503 `temporarily_unavailable` |  |  | A policy reload, a TLS certificate reload, an operators or agents reload that adds or widens anything (one that only takes away is applied, see [Operators reload](#operators-reload)), a budget refund on the experimental Postgres store ([Budget refund](#budget-refund)), a keys reload that drops an audit key on the leader of a cluster on that store ([leader fencing](#leader-fencing)), a tenants reload ([Tenants](#tenants)), a tenant name's retire ([Tenant names](#tenant-names)), or a console sign-in or step-up ([Step-up](#step-up): the new session is deleted before its cookie is sent, a raised session is put back as it was), passed its checks but its audit record could not be written, so the change was not applied: what was in force stays in force. 503 when the audit log is at its bound of unsigned entries and the external signer cannot sign (retry later); 500 when the log itself fails. The cause is in the server log. |
@@ -313,11 +313,13 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `upstream_timeout` |  | `-32005` (504) |  | The upstream did not answer in time; it may have acted on the request. |
 | `upstream_unreachable` |  | `-32005` (502) |  | The upstream could not be reached; nothing was sent. |
 | `use_dpop_nonce` | 401 | `-32001` (401) |  | The DPoP proof lacks the current server nonce; retry with `DPoP-Nonce`. |
-| `wag_ceiling_empty` | 400 `invalid_scope` |  |  | A Workload Authorization Grant (`[[wag_issuers]]`, experimental): the request's `resource` leaves nothing of the entry's `capabilities`. |
+| `wag_ceiling_empty` | 400 `invalid_target` |  |  | A Workload Authorization Grant (`[[wag_issuers]]`, experimental): the request's `resource` leaves nothing of the entry's `capabilities`. |
 | `wag_cnf_unsupported` | 400 `invalid_grant` |  |  | A Workload Authorization Grant (`[[wag_issuers]]`, experimental) has a `cnf` claim: no binding of a WAG is defined, so it is refused rather than read as a bearer WAG. |
+| `wag_lifetime_invalid` | 400 `invalid_grant` |  |  | A Workload Authorization Grant (`[[wag_issuers]]`, experimental): its `exp` is not after its `iat`. |
 | `wag_lifetime_too_long` | 400 `invalid_grant` |  |  | A Workload Authorization Grant (`[[wag_issuers]]`, experimental): its `exp` minus `iat` is over the entry's `max_assertion_lifetime_seconds`. |
 | `wag_platform_mismatch` | 401 `invalid_client` |  |  | A Workload Authorization Grant from a `[[wag_issuers]]` entry with `client_auth = "platform"` (experimental): the client authenticated, but not as the entry's `platform_client`. |
-| `wag_subject_invalid` | 400 `invalid_grant` |  |  | A Workload Authorization Grant (`[[wag_issuers]]`, experimental): its `sub` is empty, longer than 255 bytes, or holds a control character. |
+| `wag_scope_unsupported` | 400 `invalid_grant` |  |  | A Workload Authorization Grant (`[[wag_issuers]]`, experimental) has a `scope` claim. The entry cannot read scopes yet, so the platform must issue the grant without one. |
+| `wag_subject_invalid` | 400 `invalid_grant` |  |  | A Workload Authorization Grant (`[[wag_issuers]]`, experimental): its `sub` is empty, longer than 255 bytes with the entry's `subject_prefix`, holds a control or invisible formatting character, or starts or ends with white space. |
 | `wrong_user` | 403 |  |  | The ID token is another user's. |
 <!-- error-codes:end -->
 

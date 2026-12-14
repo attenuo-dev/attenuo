@@ -179,6 +179,13 @@ pub enum IntakeError {
     /// A WAG with a `cnf` claim: the draft defines no binding, and one must never be dropped.
     #[error("the WAG has a cnf claim, which this server does not accept")]
     WagCnfUnsupported,
+    /// A WAG with a `scope` claim: no entry can map scopes to capabilities yet, and the
+    /// grant's own limit must never be ignored.
+    #[error("the WAG has a scope claim, which this server cannot read yet")]
+    WagScopeUnsupported,
+    /// A WAG whose `exp` is not after its `iat`.
+    #[error("the WAG's exp is not after its iat")]
+    WagLifetimeInvalid,
 }
 
 impl IntakeError {
@@ -210,6 +217,8 @@ impl IntakeError {
             IntakeError::WagLifetimeTooLong { .. } => "wag_lifetime_too_long",
             IntakeError::WagSubjectInvalid(_) => "wag_subject_invalid",
             IntakeError::WagCnfUnsupported => "wag_cnf_unsupported",
+            IntakeError::WagScopeUnsupported => "wag_scope_unsupported",
+            IntakeError::WagLifetimeInvalid => "wag_lifetime_invalid",
         }
     }
 }

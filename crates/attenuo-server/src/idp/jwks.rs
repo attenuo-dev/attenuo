@@ -954,7 +954,7 @@ fn truncated(s: &str, max: usize) -> &str {
 }
 
 /// Keep the usable signature keys of a JWKS document.
-fn parse_jwks(doc: &Value, issuer: &str) -> Vec<CachedKey> {
+pub(crate) fn parse_jwks(doc: &Value, issuer: &str) -> Vec<CachedKey> {
     let Some(keys) = doc.get("keys").and_then(Value::as_array) else {
         tracing::warn!(%issuer, "JWKS has no `keys` array");
         return Vec::new();

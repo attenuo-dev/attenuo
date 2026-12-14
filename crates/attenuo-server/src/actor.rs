@@ -229,6 +229,9 @@ impl Entry {
 /// The configured `[[actor_trust]]` entries, each with its key cache.
 pub struct ActorTrustRegistry {
     entries: Vec<Entry>,
+    /// The `[[wag_issuers]]` `subject_prefix`es: an agent id under one is named only by that
+    /// entry's Workload Authorization Grants, never by an actor token.
+    reserved: Vec<String>,
 }
 
 impl ActorTrustRegistry {
@@ -253,7 +256,18 @@ impl ActorTrustRegistry {
             tracing::info!(trust = %entry.label, algs = ?cfg.allowed_algs, "trusted actor token issuer");
             out.push(entry);
         }
-        Ok(Self { entries: out })
+        Ok(Self {
+            entries: out,
+            reserved: Vec::new(),
+        })
+    }
+
+    /// These entries, refusing an actor token whose agent id starts with one of `prefixes`
+    /// (the `[[wag_issuers]]` `subject_prefix`es) as `actor_token_unmapped_subject`. A `sub`
+    /// or `spiffe_path` mapping can make any agent id, which no check at start can list.
+    pub(crate) fn with_reserved_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        self.reserved = prefixes;
+        self
     }
 
     pub fn is_empty(&self) -> bool {
@@ -310,6 +324,15 @@ impl ActorTrustRegistry {
 
         let (subject, expires_at) = check_claims(&claims, entry, now)?;
         let agent = map_subject(&entry.config.subject_to_agent, &subject)?;
+        if self.reserved.iter().any(|p| agent.starts_with(p.as_str())) {
+            tracing::warn!(
+                trust = %entry.label,
+                agent = ?agent,
+                "actor token refused: its agent id is under the subject_prefix of a \
+                 [[wag_issuers]] entry"
+            );
+            return Err(ActorTokenError::UnmappedSubject(subject));
+        }
         Ok(VerifiedActor {
             agent,
             subject,

@@ -10,7 +10,11 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ### Added
 
-- Workload Authorization Grant intake at `POST /token` (experimental; [config reference](docs/reference/config.md#wagissuers); [design](docs/design/wag-intake.md)). A `[[wag_issuers]]` entry trusts one workload identity platform. A jwt-bearer `assertion` whose header `typ` is `oauth-wag+jwt` is then checked against the entry's keys and mints a root token for the workload, with `subject_prefix` + `sub` as the agent id, capabilities cut to the entry's ceiling, a lifetime no longer than the grant's, and each grant used once. With no entry, nothing changes: such an assertion is refused as before. New codes: `scope_exceeds_wag_ceiling`, `wag_ceiling_empty`, `wag_cnf_unsupported`, `wag_lifetime_too_long`, `wag_platform_mismatch`, `wag_subject_invalid`.
+- Workload Authorization Grant intake at `POST /token` (experimental; [config reference](docs/reference/config.md#wagissuers); [design](docs/design/wag-intake.md)). A `[[wag_issuers]]` entry trusts one workload identity platform. A jwt-bearer `assertion` whose header `typ` is `oauth-wag+jwt` is then checked against the entry's keys and mints a root token for the workload, with `subject_prefix` + `sub` as the agent id, capabilities cut to the entry's ceiling, a lifetime no longer than the grant's, and each grant used once. A grant that carries a `scope` claim is refused until an entry can map scopes. With no entry, the `/token` intake answers as before: such an assertion goes to the ID-JAG path and is refused there. Separately, this `typ` is now refused as an actor token and as a client assertion (see Security). New codes: `scope_exceeds_wag_ceiling`, `wag_ceiling_empty`, `wag_cnf_unsupported`, `wag_lifetime_invalid`, `wag_lifetime_too_long`, `wag_platform_mismatch`, `wag_scope_unsupported`, `wag_subject_invalid`.
+
+### Changed
+
+- BREAKING (Rust API): `attenuo_server::config::Config` has a new public field, `wag_issuers` (`Vec<WagIssuerConfig>`, empty by default), with the new public types `attenuo_server::config::WagIssuerConfig` and `WagClientAuth`. Code that builds a `Config` literally must set it or end with `..Default::default()`. The config file is not affected: without `[[wag_issuers]]` it reads as before.
 
 ### Security
 

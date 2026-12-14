@@ -87,7 +87,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 
 ### Every BREAKING change since 0.4.1
 
-None yet.
+- `attenuo_server::config::Config` has the new field `wag_issuers` (the experimental `[[wag_issuers]]` list): a struct literal of `Config` must set it or end with `..Default::default()`. Config files need no change.
 
 ## Upgrading from 0.4.0 to 0.4.1
 

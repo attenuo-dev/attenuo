@@ -141,7 +141,8 @@ fn build_checked(
             // here so that a later change only has to fill it, with the tenant's issuer as the
             // `aud` and its egress rule around the key fetches.
             let wags = crate::idp::wag::WagRegistry::from_config(&c)?;
-            let actor_trust = crate::actor::ActorTrustRegistry::from_config(&c.actor_trust)?;
+            let actor_trust = crate::actor::ActorTrustRegistry::from_config(&c.actor_trust)?
+                .with_reserved_prefixes(wags.prefixes());
             let client_rules = crate::clientauth::ClientRules::from_config(&c)
                 .with_metrics(state.metrics.clone())
                 .with_clock(state.clock.clone());
