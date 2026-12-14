@@ -617,6 +617,22 @@ impl KeyCache {
         self.current_in(&mut inner, handle, &now)
     }
 
+    /// When the backend last gave back the key of `handle` (the start of that call), if the
+    /// handle is current; `None` otherwise. While the backend cannot be reached the cache
+    /// keeps the key up to `max_unavailable_seconds` after this time. It makes no call.
+    pub fn answered_at(&self, handle: &KeyHandle) -> Option<ClockReading> {
+        let now = self.clock.now();
+        let mut inner = self.lock();
+        if !self.current_in(&mut inner, handle, &now) {
+            return None;
+        }
+        inner
+            .tenants
+            .get(&handle.tenant)
+            .and_then(|s| s.keys.get(&handle.id))
+            .map(|e| e.good_at)
+    }
+
     /// Run `f` on the key of `handle` if, and only if, the handle is current
     /// ([`KeyCache::is_current`]); `None` otherwise. This is how a caller uses a key it kept
     /// across requests. `f` runs with the cache's lock held, which every other use of the

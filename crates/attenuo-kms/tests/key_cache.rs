@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use attenuo_kms::testing::{FakeWrapper, ManualClock};
 use attenuo_kms::{
-    CacheConfig, CacheConfigError, ErrorClass, KeyCache, KeyHandle, KeyPurpose, KeyWrapper,
+    CacheConfig, CacheConfigError, Clock, ErrorClass, KeyCache, KeyHandle, KeyPurpose, KeyWrapper,
     UnwrappedKey, WrapContext, WrapError, WrapErrorKind, Wrapped, KEY_LEN,
 };
 use common::assert_no_key_in;
@@ -1049,4 +1049,28 @@ fn a_sweep_during_a_first_call_keeps_the_tenant() {
     });
     assert!(cache.is_current(&got));
     assert_eq!(cache.cached_keys("acme"), 1);
+}
+
+#[test]
+fn the_time_of_the_last_good_answer_is_given_for_a_current_handle() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    let start = f.clock.now();
+    let h = f.ok(&k);
+    assert_eq!(f.cache.answered_at(&h), Some(start));
+    // A hit and a failed call leave it; a good call moves it to that call's start.
+    f.clock.advance(CACHE - SEC);
+    f.ok(&k);
+    assert_eq!(f.cache.answered_at(&h), Some(start));
+    f.clock.advance(SEC);
+    f.kms.fail_all(Some(WrapErrorKind::Unavailable));
+    f.ok(&k);
+    assert_eq!(f.cache.answered_at(&h), Some(start));
+    f.kms.fail_all(None);
+    let again = f.clock.now();
+    f.ok(&k);
+    assert_eq!(f.cache.answered_at(&h), Some(again));
+    // A handle that is not current has none.
+    f.cache.forget_tenant("acme");
+    assert_eq!(f.cache.answered_at(&h), None);
 }
