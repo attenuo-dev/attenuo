@@ -462,6 +462,9 @@ struct Kept<K> {
     commitment: Commitment,
     /// When this process made or read the key.
     made: ClockReading,
+    /// When the KEK last gave the key back, as the cache says ([`KeyCache::answered_at`]):
+    /// the cache's bound for the key while the KEK cannot be reached runs from this.
+    good: Mutex<ClockReading>,
     /// When the key was made: by this node's clock for a key made here, else as the chain
     /// says ([`ChainKey::made_at`]).
     born: OffsetDateTime,
@@ -509,10 +512,37 @@ struct State {
     index: Option<Arc<HeldIndex>>,
     opened: HashMap<(KeyRowPurpose, String), Arc<Kept<OpenKey>>>,
     uses: u64,
-    /// Moved on by every drop of all the keys ([`KeyRing::forget`], a key-class refusal).
-    generation: u64,
-    /// When making a key last failed after its wrap ([`MAKE_BACKOFF`]).
-    make_failed: Option<ClockReading>,
+    /// When making a key last failed, and how ([`MAKE_BACKOFF`]).
+    make_failed: Option<(ClockReading, MakeFailure)>,
+}
+
+/// How making a key failed, to answer the same during the back-off.
+#[derive(Debug, Clone)]
+enum MakeFailure {
+    Unavailable(WrapError),
+    Withdrawn(WrapErrorKind),
+    Mismatch(String),
+}
+
+impl MakeFailure {
+    /// The failures that hold back the next key: the KEK out of reach or refusing, or giving
+    /// back another key. Not a key dropped from the cache, nor a store fault.
+    fn of(e: &RingError) -> Option<Self> {
+        match e {
+            RingError::Unavailable(w) => Some(Self::Unavailable(w.clone())),
+            RingError::Withdrawn(k) => Some(Self::Withdrawn(*k)),
+            RingError::CommitmentMismatch(id) => Some(Self::Mismatch(id.clone())),
+            _ => None,
+        }
+    }
+
+    fn error(&self) -> RingError {
+        match self {
+            Self::Unavailable(w) => RingError::Unavailable(w.clone()),
+            Self::Withdrawn(k) => RingError::Withdrawn(*k),
+            Self::Mismatch(id) => RingError::CommitmentMismatch(id.clone()),
+        }
+    }
 }
 
 /// Test only: what the ring holds.
@@ -603,6 +633,8 @@ pub(crate) struct Hooks {
     pub(crate) after_unwrap: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Run once as the spare is taken into use, after it was asked for again.
     pub(crate) before_activate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once before a seal waits for the lock that makes one key at a time.
+    pub(crate) before_making: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// The key ring of one tenant. See the module docs.
@@ -616,6 +648,9 @@ pub struct KeyRing {
     node: NodeClaim,
     config: RingConfig,
     state: Mutex<State>,
+    /// Moved on, under the state lock, by every drop of all the keys ([`KeyRing::forget`], a
+    /// refusal of the ring's own key). Read without the lock inside a seal or an open.
+    generation: AtomicU64,
     /// Held while a key is made: one at a time.
     making: Mutex<()>,
     #[cfg(test)]
@@ -692,6 +727,7 @@ impl KeyRing {
             node: parts.node,
             config: parts.config,
             state: Mutex::new(State::default()),
+            generation: AtomicU64::new(0),
             making: Mutex::new(()),
             #[cfg(test)]
             hooks: Hooks::default(),
@@ -733,6 +769,17 @@ impl KeyRing {
         }
     }
 
+    /// Run the test hook before the wait for the lock that makes keys.
+    fn before_making(&self) {
+        #[cfg(test)]
+        {
+            let hook = lock(&self.hooks.before_making).take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+    }
+
     /// Run the test hook as the spare is taken into use.
     fn before_activate(&self) {
         #[cfg(test)]
@@ -746,32 +793,55 @@ impl KeyRing {
 
     /// The ring's generation, read when an operation starts.
     fn generation(&self) -> u64 {
-        self.state().generation
+        self.generation.load(Ordering::SeqCst)
     }
 
     /// Run `f` on the state if no drop of all the keys happened since `generation`; whether
     /// it ran.
     fn install(&self, generation: u64, f: impl FnOnce(&mut State)) -> bool {
         let mut st = self.state();
-        if st.generation != generation {
+        if self.generation() != generation {
             return false;
         }
         f(&mut st);
         true
     }
 
-    /// Whether making a key is held back after a recent failure.
+    /// Whether making a key is held back after a recent failure: then that failure again,
+    /// of the same class.
     fn backing_off(&self) -> Result<(), RingError> {
         let now = self.clock.now();
-        match self.state().make_failed {
-            Some(at) if now.since(&at) < MAKE_BACKOFF => {
-                Err(RingError::Unavailable(WrapError::new(
-                    WrapErrorKind::Unavailable,
-                    "a key made a moment ago could not be used; no key is made until the \
-                     back-off has passed",
-                )))
-            }
+        match &self.state().make_failed {
+            Some((at, failure)) if now.since(at) < MAKE_BACKOFF => Err(failure.error()),
             _ => Ok(()),
+        }
+    }
+
+    /// Hold back the next key after making one failed with `e`, when `e` is a failure of
+    /// the KEK ([`MakeFailure::of`]); `e` is given back.
+    fn hold_back(&self, e: RingError) -> RingError {
+        if let Some(failure) = MakeFailure::of(&e) {
+            self.state().make_failed = Some((self.clock.now(), failure));
+            tracing::warn!(
+                tenant = self.tenant.as_str(),
+                error = %e,
+                "a new key could not be made; no key is made for the back-off"
+            );
+        }
+        e
+    }
+
+    /// Whether the cache's bound for `kept` has passed: `max_unavailable_seconds` since the
+    /// KEK last gave it back.
+    fn past_bound<K>(&self, kept: &Kept<K>) -> bool {
+        let good = *lock(&kept.good);
+        self.clock.now().since(&good) >= self.cache.config().max_unavailable()
+    }
+
+    /// Note when the KEK last gave back the key of `kept`, after a good refresh.
+    fn mark_good<K>(&self, kept: &Kept<K>) {
+        if let Some(at) = self.cache.answered_at(&kept.handle()) {
+            *lock(&kept.good) = at;
         }
     }
 
@@ -784,7 +854,7 @@ impl KeyRing {
     fn drop_all(&self) {
         let sealing = {
             let mut st = self.state();
-            st.generation = st.generation.wrapping_add(1);
+            self.generation.fetch_add(1, Ordering::SeqCst);
             st.index = None;
             st.opened.clear();
             [st.active.take(), st.spare.take()]
@@ -794,8 +864,8 @@ impl KeyRing {
         }
     }
 
-    /// The error for a key error of the cache or the KEK. A key-class error drops every key
-    /// object of the ring.
+    /// The error for a key error of the cache or the KEK on one of the ring's own keys. A
+    /// key-class error drops every key object of the ring.
     fn wrap_error(&self, e: WrapError) -> RingError {
         if e.class().withdraws_keys() {
             self.drop_all();
@@ -806,12 +876,11 @@ impl KeyRing {
     }
 
     /// The error for a handle that is no longer current, from the tenant's failing state.
+    /// It drops nothing: a key-class failure may be of a key read from a row, and the ring's
+    /// own keys are judged by their own refresh, which the caller asks for again.
     fn not_current(&self) -> RingError {
         match self.cache.failing(self.tenant.as_str()) {
-            Some(kind) if kind.class().withdraws_keys() => {
-                self.drop_all();
-                RingError::Withdrawn(kind)
-            }
+            Some(kind) if kind.class().withdraws_keys() => RingError::Withdrawn(kind),
             Some(kind) => RingError::Unavailable(WrapError::new(
                 kind,
                 "the key service could not be used and the key passed its bound",
@@ -847,6 +916,7 @@ impl KeyRing {
                 .map_err(|e| self.wrap_error(e))?;
             self.after_unwrap();
             if self.cache.is_current(&kept.handle()) {
+                self.mark_good(kept);
                 return Ok(());
             }
             match self.cache.with_key(&fresh, |bytes| {
@@ -854,6 +924,7 @@ impl KeyRing {
             }) {
                 Some(true) => {
                     return if self.install(generation, |_| *lock(&kept.handle) = fresh) {
+                        self.mark_good(kept);
                         Ok(())
                     } else {
                         Err(RingError::Dropped)
@@ -861,7 +932,7 @@ impl KeyRing {
                 }
                 Some(false) => return Err(RingError::CommitmentMismatch(id.to_owned())),
                 None => match self.not_current() {
-                    RingError::Dropped if tries < ATTEMPTS => {}
+                    RingError::Dropped | RingError::Withdrawn(_) if tries < ATTEMPTS => {}
                     e => return Err(e),
                 },
             }
@@ -879,6 +950,16 @@ impl KeyRing {
                 }
                 self.wrap_error(e)
             })
+    }
+
+    /// Wrap a new key; a KEK out of reach or refusing attenuo's credential holds back the
+    /// next key, so that seals queued behind this one answer at once instead of each calling
+    /// the KEK in turn.
+    fn wrap_new(&self, material: &KeyMaterial, ctx: &WrapContext) -> Result<Wrapped, RingError> {
+        self.wrap(material, ctx).map_err(|e| match e {
+            RingError::Unavailable(_) => self.hold_back(e),
+            e => e,
+        })
     }
 
     /// The row of a key this ring made.
@@ -941,18 +1022,30 @@ impl KeyRing {
         }
     }
 
-    /// Unwrap a key this ring just stored, through the cache, and build its object from what
-    /// the KEK gave back with `build`, inside [`KeyCache::with_key`].
+    /// Unwrap a key through the cache, and build its object from what the KEK gave back
+    /// with `build`, inside [`KeyCache::with_key`]. `own` for a key this ring just made: a
+    /// key-class refusal of it drops every key object of the ring. A refusal of a key read
+    /// from a row fails only this use: the row may be damaged, and the ring's own keys are
+    /// judged at their own refresh.
     fn unwrap_and_build<K>(
         &self,
         wrapped: &Wrapped,
         ctx: &WrapContext,
+        own: bool,
         build: impl FnOnce(KeyMaterial) -> Result<K, SealError>,
     ) -> Result<(K, KeyHandle), RingError> {
         let handle = self
             .cache
             .unwrap(&*self.wrapper, wrapped, ctx, self.deadline())
-            .map_err(|e| self.wrap_error(e))?;
+            .map_err(|e| {
+                if own {
+                    self.wrap_error(e)
+                } else if e.class().withdraws_keys() {
+                    RingError::Withdrawn(e.kind())
+                } else {
+                    RingError::Unavailable(e)
+                }
+            })?;
         let built = self
             .cache
             .with_key(&handle, |bytes| {
@@ -970,7 +1063,8 @@ impl KeyRing {
 
     /// After the wrap of a new key: commit its row and unwrap the key again through the
     /// cache with `build`. When the key does not come back, its row is retired, since
-    /// nothing will use it, and no key is made again for [`MAKE_BACKOFF`].
+    /// nothing will use it, and a failure of the KEK holds back the next key for
+    /// [`MAKE_BACKOFF`].
     fn commit_and_check<K>(
         &self,
         row: &KeyRow,
@@ -979,22 +1073,18 @@ impl KeyRing {
         build: impl FnOnce(KeyMaterial) -> Result<K, SealError>,
     ) -> Result<(K, KeyHandle), RingError> {
         self.insert(row)?;
-        let failed = match self.unwrap_and_build(wrapped, ctx, build) {
-            Ok(made) => {
-                self.state().make_failed = None;
-                return Ok(made);
-            }
+        let failed = match self.unwrap_and_build(wrapped, ctx, true, build) {
+            Ok(made) => return Ok(made),
             Err(e) => e,
         };
-        self.retire(&row.id);
-        self.state().make_failed = Some(self.clock.now());
         tracing::warn!(
             tenant = self.tenant.as_str(),
             key_id = %row.id,
             error = %failed,
-            "a new key could not be used; no key is made for the back-off"
+            "a new key could not be had back from the key service; its row is retired"
         );
-        Err(failed)
+        self.retire(&row.id);
+        Err(self.hold_back(failed))
     }
 
     /// Make a DEK: generate it, wrap it, commit its row with `state`, and unwrap it again
@@ -1006,7 +1096,7 @@ impl KeyRing {
         let tenant = self.tenant.as_str();
         let (dek, material) = SealingDek::generate(tenant, &id).map_err(RingError::Seal)?;
         let ctx = self.context(&id, KeyPurpose::Dek)?;
-        let wrapped = self.wrap(&material, &ctx)?;
+        let wrapped = self.wrap_new(&material, &ctx)?;
         drop(material);
         let commitment = dek.commitment();
         let now = self.clock.now();
@@ -1015,6 +1105,7 @@ impl KeyRing {
         let ((), handle) = self.commit_and_check(&row, &wrapped, &ctx, |m| {
             OpenOnlyDek::new(tenant, &id, m, &commitment).map(|_| ())
         })?;
+        let good = self.cache.answered_at(&handle).unwrap_or(now);
         let record = self.record(KeyEvent::DekCreated, &id, &commitment, &wrapped, born);
         tracing::info!(
             tenant,
@@ -1031,6 +1122,7 @@ impl KeyRing {
                 wrapped,
                 commitment,
                 made: now,
+                good: Mutex::new(good),
                 born,
                 used: AtomicU64::new(0),
             },
@@ -1046,7 +1138,7 @@ impl KeyRing {
         let tenant = self.tenant.as_str();
         let (ix, material) = IndexKey::generate(tenant, &id).map_err(RingError::Seal)?;
         let ctx = self.context(&id, KeyPurpose::Index)?;
-        let wrapped = self.wrap(&material, &ctx)?;
+        let wrapped = self.wrap_new(&material, &ctx)?;
         drop(material);
         let commitment = ix.commitment();
         let now = self.clock.now();
@@ -1062,6 +1154,7 @@ impl KeyRing {
         let ((), handle) = self.commit_and_check(&row, &wrapped, &ctx, |m| {
             IndexKey::new(tenant, &id, m, &commitment).map(|_| ())
         })?;
+        let good = self.cache.answered_at(&handle).unwrap_or(now);
         let record = self.record(KeyEvent::IndexKeyCreated, &id, &commitment, &wrapped, born);
         tracing::info!(tenant, key_id = %id, node = self.node.node(), "made an index key");
         Ok(Arc::new(HeldIndex {
@@ -1072,6 +1165,7 @@ impl KeyRing {
                 wrapped,
                 commitment,
                 made: now,
+                good: Mutex::new(good),
                 born,
                 used: AtomicU64::new(0),
             },
@@ -1107,7 +1201,7 @@ impl KeyRing {
         let ctx = self.context(id, kms_purpose(purpose))?;
         let wrapped = Wrapped::new(row.kek_version, row.wrapped.clone());
         let tenant = self.tenant.as_str();
-        let (key, handle) = self.unwrap_and_build(&wrapped, &ctx, |m| match purpose {
+        let (key, handle) = self.unwrap_and_build(&wrapped, &ctx, false, |m| match purpose {
             KeyRowPurpose::Dek => {
                 OpenOnlyDek::new(tenant, id, m, &committed).map(|d| OpenKey::Dek(Box::new(d)))
             }
@@ -1115,13 +1209,16 @@ impl KeyRing {
                 IndexKey::new(tenant, id, m, &committed).map(|k| OpenKey::Index(Box::new(k)))
             }
         })?;
+        let now = self.clock.now();
+        let good = self.cache.answered_at(&handle).unwrap_or(now);
         Ok(Kept {
             key,
             handle: Mutex::new(handle),
             ctx,
             wrapped,
             commitment: committed,
-            made: self.clock.now(),
+            made: now,
+            good: Mutex::new(good),
             born: made_at,
             used: AtomicU64::new(0),
         })
@@ -1206,9 +1303,10 @@ impl KeyRing {
     }
 
     /// After a refresh of the sealing DEK `held` failed with `e` (in a seal or a run of the
-    /// timer, never an open): let go of the key, its row retired. That includes the KEK out
-    /// of reach, since the cache no longer holds the key then. `Ok` when a new key may be
-    /// made in its place: the key was dropped from the cache with no failure, twice.
+    /// timer, never an open): let go of the key, its row retired, unless the failure leaves
+    /// it usable later. The KEK out of reach within the cache's bound for the key keeps it
+    /// (this seal fails); past the bound it is let go. `Ok` when a new key may be made in its
+    /// place: the key was dropped from the cache with no failure, twice.
     fn lost_dek(
         &self,
         held: &Arc<HeldDek>,
@@ -1216,7 +1314,11 @@ impl KeyRing {
         generation: u64,
     ) -> Result<(), RingError> {
         if matches!(e, RingError::Withdrawn(_)) {
-            // Every key was dropped, and the rows retired.
+            // A refusal of the ring's own key dropped every key and retired the rows; one
+            // seen only in the cache's state is judged at the next refresh.
+            return Err(e);
+        }
+        if matches!(e, RingError::Unavailable(_)) && !self.past_bound(&held.kept) {
             return Err(e);
         }
         if self.generation() != generation {
@@ -1249,13 +1351,20 @@ impl KeyRing {
                 self.retire_active(&a);
             }
         }
+        self.before_making();
         let _making = lock(&self.making);
         if let Some(a) = self.state().active.clone() {
             if self.dek_usable(&a, &self.clock.now()) {
                 return Ok(a);
             }
         }
-        let spare = self.state().spare.take();
+        let spare = {
+            let mut st = self.state();
+            if self.generation() != generation {
+                return Err(RingError::Dropped);
+            }
+            st.spare.take()
+        };
         if let Some(s) = spare {
             if let Some(taken) = self.take_spare(s, generation)? {
                 return Ok(taken);
@@ -1285,6 +1394,17 @@ impl KeyRing {
             return Ok(None);
         }
         if let Err(e) = self.refresh(&s.kept, generation) {
+            if matches!(e, RingError::Unavailable(_)) && !self.past_bound(&s.kept) {
+                // Kept for when the KEK answers again, within the cache's bound.
+                if !self.install(generation, |st| {
+                    if st.spare.is_none() {
+                        st.spare = Some(s.clone());
+                    }
+                }) {
+                    self.retire(&id);
+                }
+                return Err(e);
+            }
             self.retire(&id);
             return match e {
                 RingError::Dropped if self.generation() == generation => Ok(None),
@@ -1400,6 +1520,9 @@ impl KeyRing {
             if young(ix.kept.born) {
                 match self.refresh(&ix.kept, generation) {
                     Ok(()) => return Ok(ix),
+                    Err(e @ RingError::Unavailable(_)) if !self.past_bound(&ix.kept) => {
+                        return Err(e)
+                    }
                     Err(e) => {
                         // The KEK out of reach past the bound, another key, or a drop of all
                         // the keys: the object goes. Its row is read again when the KEK
@@ -1414,6 +1537,7 @@ impl KeyRing {
                 self.let_go_index(&ix, true);
             }
         }
+        self.before_making();
         let _making = lock(&self.making);
         if let Some(ix) = self.state().index.clone() {
             if young(ix.kept.born) {
@@ -1444,6 +1568,7 @@ impl KeyRing {
                                 wrapped: kept.wrapped,
                                 commitment: kept.commitment,
                                 made: kept.made,
+                                good: kept.good,
                                 born: kept.born,
                                 used: AtomicU64::new(0),
                             },
@@ -1458,8 +1583,12 @@ impl KeyRing {
                     }
                 }
                 Ok(_) => {}
-                Err(e @ (RingError::Unavailable(_) | RingError::Withdrawn(_))) => return Err(e),
-                Err(e @ RingError::Store(_)) => return Err(e),
+                // The KEK out of reach, a store fault or a drop of all the keys ends the
+                // search; a row whose key is refused or does not match is skipped (a refusal
+                // of the KEK itself shows at the wrap of the new key).
+                Err(e @ (RingError::Unavailable(_) | RingError::Store(_) | RingError::Dropped)) => {
+                    return Err(e)
+                }
                 Err(e) => tracing::warn!(
                     tenant = self.tenant.as_str(),
                     key_id = %row.id,
@@ -1518,26 +1647,29 @@ impl KeyRing {
             let dek = self.sealing_dek(generation)?;
             let handles = [dek.kept.handle(), ix.kept.handle()];
             self.before_use();
+            // The generation is checked with the keys: a forgotten ring never seals.
             let out = self.cache.with_current(&[&handles[0], &handles[1]], || {
-                dek.kept.key.seal_record(&ix.kept.key, record)
+                (self.generation() == generation)
+                    .then(|| dek.kept.key.seal_record(&ix.kept.key, record))
             });
             match out {
-                Some(Ok(envelope)) => {
+                Some(Some(Ok(envelope))) => {
                     return Ok(SealedRecord {
                         key_records: Self::pending(Some(&ix), &dek),
                         envelope,
                     })
                 }
-                Some(Err(SealError::UseLimitReached)) => {
+                Some(Some(Err(SealError::UseLimitReached))) => {
                     self.retire_active(&dek);
                     last = RingError::Seal(SealError::UseLimitReached);
                 }
-                Some(Err(e)) => return Err(RingError::Seal(e)),
+                Some(Some(Err(e))) => return Err(RingError::Seal(e)),
+                Some(None) => return Err(RingError::Dropped),
                 None => {
-                    // A key pushed out or forgotten is asked for again by the next
-                    // attempt's refresh; a withdrawal already dropped every key.
+                    // A key pushed out, forgotten or refused is asked for again by the next
+                    // attempt's refresh, which judges the ring's own keys.
                     let e = self.not_current();
-                    if !matches!(e, RingError::Dropped) {
+                    if !matches!(e, RingError::Dropped | RingError::Withdrawn(_)) {
                         return Err(e);
                     }
                     last = e;
@@ -1560,26 +1692,27 @@ impl KeyRing {
             let dek = self.sealing_dek(generation)?;
             let handle = dek.kept.handle();
             self.before_use();
-            let out = self
-                .cache
-                .with_current(&[&handle], || dek.kept.key.seal_value(cell, plaintext));
+            let out = self.cache.with_current(&[&handle], || {
+                (self.generation() == generation).then(|| dek.kept.key.seal_value(cell, plaintext))
+            });
             match out {
-                Some(Ok(envelope)) => {
+                Some(Some(Ok(envelope))) => {
                     return Ok(SealedValue {
                         key_records: Self::pending(None, &dek),
                         envelope,
                     })
                 }
-                Some(Err(SealError::UseLimitReached)) => {
+                Some(Some(Err(SealError::UseLimitReached))) => {
                     self.retire_active(&dek);
                     last = RingError::Seal(SealError::UseLimitReached);
                 }
-                Some(Err(e)) => return Err(RingError::Seal(e)),
+                Some(Some(Err(e))) => return Err(RingError::Seal(e)),
+                Some(None) => return Err(RingError::Dropped),
                 None => {
-                    // A key pushed out or forgotten is asked for again by the next
-                    // attempt's refresh; a withdrawal already dropped every key.
+                    // A key pushed out, forgotten or refused is asked for again by the next
+                    // attempt's refresh, which judges the ring's own keys.
                     let e = self.not_current();
-                    if !matches!(e, RingError::Dropped) {
+                    if !matches!(e, RingError::Dropped | RingError::Withdrawn(_)) {
                         return Err(e);
                     }
                     last = e;
@@ -1644,6 +1777,7 @@ impl KeyRing {
         if let Some(h) = own {
             match self.refresh(&h.kept, generation) {
                 Ok(()) => return Ok(IndexRef::Own(h)),
+                Err(e @ RingError::Unavailable(_)) if !self.past_bound(&h.kept) => return Err(e),
                 Err(e) => {
                     self.forget_index(&h);
                     if !matches!(e, RingError::Dropped) || self.generation() != generation {
@@ -1678,15 +1812,16 @@ impl KeyRing {
             let handles = [dek.handle(), ix.handle()];
             self.before_use();
             let out = self.cache.with_current(&[&handles[0], &handles[1]], || {
-                dek.open_record(index, envelope)
+                (self.generation() == generation).then(|| dek.open_record(index, envelope))
             });
             match out {
-                Some(r) => return r.map_err(RingError::Seal),
+                Some(Some(r)) => return r.map_err(RingError::Seal),
+                Some(None) => return Err(RingError::Dropped),
                 None => {
-                    // A key pushed out or forgotten is asked for again by the next
-                    // attempt's refresh; a withdrawal already dropped every key.
+                    // A key pushed out, forgotten or refused is asked for again by the next
+                    // attempt's refresh, which judges the ring's own keys.
                     let e = self.not_current();
-                    if !matches!(e, RingError::Dropped) {
+                    if !matches!(e, RingError::Dropped | RingError::Withdrawn(_)) {
                         return Err(e);
                     }
                     last = e;
@@ -1712,16 +1847,17 @@ impl KeyRing {
             let dek = self.dek_for_open(envelope.dek(), generation)?;
             let handle = dek.handle();
             self.before_use();
-            let out = self
-                .cache
-                .with_current(&[&handle], || dek.open_value(cell, envelope));
+            let out = self.cache.with_current(&[&handle], || {
+                (self.generation() == generation).then(|| dek.open_value(cell, envelope))
+            });
             match out {
-                Some(r) => return r.map_err(RingError::Seal),
+                Some(Some(r)) => return r.map_err(RingError::Seal),
+                Some(None) => return Err(RingError::Dropped),
                 None => {
-                    // A key pushed out or forgotten is asked for again by the next
-                    // attempt's refresh; a withdrawal already dropped every key.
+                    // A key pushed out, forgotten or refused is asked for again by the next
+                    // attempt's refresh, which judges the ring's own keys.
                     let e = self.not_current();
-                    if !matches!(e, RingError::Dropped) {
+                    if !matches!(e, RingError::Dropped | RingError::Withdrawn(_)) {
                         return Err(e);
                     }
                     last = e;
@@ -1769,8 +1905,13 @@ impl KeyRing {
             if !self.dek_usable(&a, &now) {
                 self.retire_active(&a);
             } else if let Err(e) = self.refresh(&a.kept, generation) {
-                if let Err(e) = self.lost_dek(&a, e, generation) {
-                    first.get_or_insert(e);
+                match self.lost_dek(&a, e, generation) {
+                    // The ring's own key was refused: nothing more to ask for in this run.
+                    Err(e @ RingError::Withdrawn(_)) => return (retired, Some(e)),
+                    Err(e) => {
+                        first.get_or_insert(e);
+                    }
+                    Ok(()) => {}
                 }
             }
         }
@@ -1790,7 +1931,10 @@ impl KeyRing {
             if age(wall, ix.kept.born) >= self.config.index_key_max_age {
                 self.let_go_index(&ix, true);
             } else if let Err(e) = self.refresh(&ix.kept, generation) {
-                self.let_go_index(&ix, false);
+                let keep = matches!(e, RingError::Unavailable(_)) && !self.past_bound(&ix.kept);
+                if !keep {
+                    self.let_go_index(&ix, false);
+                }
                 if !matches!(e, RingError::Dropped) {
                     first.get_or_insert(e);
                 }
@@ -1840,7 +1984,7 @@ impl KeyRing {
             if r.state == KeyRowState::Spare
                 && held.as_deref() != Some(r.id.as_str())
                 && age(wall, r.created_at) >= self.config.dek_max_age
-                && self.store.retire_key_row(&self.tenant, &r.id, wall)?
+                && self.store.retire_spare_row(&self.tenant, &r.id, wall)?
             {
                 out.retired += 1;
             }
@@ -1857,6 +2001,13 @@ impl KeyRing {
             }
         }
         Ok(out)
+    }
+
+    /// Test only: drop every key object, as a refusal of the ring's own key does, leaving
+    /// the cache as it is.
+    #[cfg(test)]
+    pub(crate) fn drop_all_for_tests(&self) {
+        self.drop_all();
     }
 
     /// Test only: what the ring holds.
@@ -1884,6 +2035,9 @@ impl KeyRing {
     /// Drop every key object the ring keeps (on a forget of the tenant); the rows of its
     /// sealing DEKs are retired.
     pub fn forget(&self) {
+        // The cache first (its lock alone), so a use already holding a handle fails at its
+        // check; then the ring's generation and objects (the state lock alone).
+        self.cache.forget_tenant(self.tenant.as_str());
         self.drop_all();
     }
 

@@ -86,8 +86,12 @@ impl ChainCommitments for Chain {
     }
 }
 
+/// A hook the store runs once.
+type RowsHook = Mutex<Option<Box<dyn FnOnce(&MemoryLeaseStore) + Send>>>;
+
 /// The memory store, with switches that fail inserts, spare activations and the next
-/// retires, and a way to change a row as an attacker with write access to the table would.
+/// retires, a way to change a row as an attacker with write access to the table would, and
+/// hooks run once after the next read of all the rows and at the next spare activation.
 #[derive(Default)]
 struct Rows {
     inner: MemoryLeaseStore,
@@ -95,6 +99,17 @@ struct Rows {
     fail_activate: AtomicBool,
     fail_retires: Mutex<u64>,
     changed: Mutex<HashMap<(String, String), KeyRow>>,
+    after_rows: RowsHook,
+    on_activate: RowsHook,
+}
+
+impl Rows {
+    fn run(&self, hook: &RowsHook) {
+        let hook = hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook(&self.inner);
+        }
+    }
 }
 
 impl Rows {
@@ -156,6 +171,8 @@ impl KeyRowsIn for Rows {
             })
             .collect();
         rows.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        drop(changed);
+        self.run(&self.after_rows);
         Ok(rows)
     }
 
@@ -166,6 +183,7 @@ impl KeyRowsIn for Rows {
         node: &str,
         epoch: u64,
     ) -> Result<bool, AuditError> {
+        self.run(&self.on_activate);
         if self.fail_activate.load(Ordering::SeqCst) {
             return Err(AuditError::Storage("the test failed the activation".into()));
         }
@@ -188,6 +206,15 @@ impl KeyRowsIn for Rows {
             return Err(AuditError::Storage("the test failed the retire".into()));
         }
         self.inner.retire_key_row(tenant, id, at)
+    }
+
+    fn retire_spare_row(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        at: OffsetDateTime,
+    ) -> Result<bool, AuditError> {
+        self.inner.retire_spare_row(tenant, id, at)
     }
 }
 
@@ -1736,6 +1763,7 @@ fn a_forget_during_a_call_to_the_kek_keeps_no_key_under_the_new_handle() {
     fx.clock.advance(Duration::from_secs(1000));
     forget_on_call(&fx, &ring, 1);
     let rows = fx.rows.all(ACME).len();
+    let lookups = fx.chain.lookups.load(Ordering::SeqCst);
     assert!(matches!(
         ring.seal_record(&record(ACME)),
         Err(RingError::Dropped)
@@ -1743,6 +1771,11 @@ fn a_forget_during_a_call_to_the_kek_keeps_no_key_under_the_new_handle() {
     fx.wrapper.on_unwrap(None);
     assert_eq!(ring.held_for_tests(), HeldView::default());
     assert_eq!(fx.rows.all(ACME).len(), rows, "no key made");
+    assert_eq!(
+        fx.chain.lookups.load(Ordering::SeqCst),
+        lookups,
+        "no index row read after the forget"
+    );
     assert_eq!(
         fx.rows.row(ACME, &dek_of(&first)).state,
         KeyRowState::Retired
@@ -2044,8 +2077,14 @@ fn a_forget_drops_every_key_and_retires_the_sealing_rows() {
     let mut fx = Fx::new();
     let (ring, ours, theirs) = full_ring(&mut fx);
     let held = ring.held_for_tests();
+    assert!(fx.cache.cached_keys(ACME) > 0);
     ring.forget();
     assert_eq!(ring.held_for_tests(), HeldView::default());
+    assert_eq!(
+        fx.cache.cached_keys(ACME),
+        0,
+        "the tenant's cache is forgotten too"
+    );
     let state = |id: &str| fx.rows.row(ACME, id).state;
     assert_eq!(state(held.active.as_deref().unwrap()), KeyRowState::Retired);
     assert_eq!(state(held.spare.as_deref().unwrap()), KeyRowState::Retired);
@@ -2106,4 +2145,464 @@ fn a_key_made_while_the_ring_is_forgotten_is_not_kept_and_its_row_is_retired() {
         let made = fx.rows.of(ACME, purpose).pop().unwrap();
         assert_eq!(made.state, KeyRowState::Retired, "{purpose:?}");
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// The cache's bound from the last good answer, a forget after the keys are checked, the
+// back-off, keys read from rows that the KEK refuses, and the spare under a forget.
+
+/// Records of `n` other processes, each under a DEK of its own and the index key they share.
+fn records_of_other_processes(fx: &mut Fx, n: usize) -> Vec<SealedRecord> {
+    let mut out = Vec::new();
+    for _ in 0..n {
+        fx.restart();
+        let other = fx.ring_with(ACME, node(), at_the_smallest_cache());
+        out.push(fx.seal_and_write(&other, ACME));
+    }
+    fx.restart();
+    out
+}
+
+#[test]
+fn one_failed_call_for_a_key_pushed_out_of_the_cache_keeps_the_key() {
+    let mut fx = Fx::with_cache(CacheConfig::new(300, 900, MIN_CACHED_KEYS).unwrap());
+    let theirs = records_of_other_processes(&mut fx, 4);
+    let ring = fx.ring_with(ACME, node(), at_the_smallest_cache());
+    let dek = dek_of(&fx.seal_and_write(&ring, ACME));
+    // Opens of four DEKs read from rows push the ring's own DEK out of the cache.
+    for t in &theirs {
+        ring.open_record(t.envelope()).unwrap();
+    }
+    let held = ring.held_for_tests();
+    let rows = fx.rows.all(ACME);
+    // One call to the KEK fails, well within `max_unavailable_seconds` of its last answer.
+    fx.wrapper.fail_all(Some(WrapErrorKind::Unavailable));
+    let unwraps = fx.wrapper.unwraps();
+    assert!(matches!(
+        ring.seal_value(&cell(ACME), b"value"),
+        Err(RingError::Unavailable(_))
+    ));
+    assert!(fx.wrapper.unwraps() > unwraps, "the DEK was asked for");
+    assert!(matches!(ring.maintain(), Err(RingError::Unavailable(_))));
+    assert_eq!(ring.active_dek().as_deref(), Some(dek.as_str()));
+    assert_eq!(ring.held_for_tests().index, held.index);
+    assert!(fx.rows.all(ACME) == rows, "no row made or retired");
+    // The next good call seals under the same DEK.
+    fx.wrapper.fail_all(None);
+    assert_eq!(
+        ring.seal_value(&cell(ACME), b"value")
+            .unwrap()
+            .envelope
+            .dek(),
+        dek
+    );
+    assert_eq!(dek_of(&fx.seal_and_write(&ring, ACME)), dek);
+    assert_eq!(fx.rows.row(ACME, &dek).state, KeyRowState::Active);
+    assert_eq!(fx.rows.all(ACME).len(), rows.len(), "no key made");
+}
+
+#[test]
+fn the_cache_bound_runs_from_the_kek_s_last_good_answer() {
+    let fx = Fx::new();
+    let ring = fx.ring(ACME);
+    let dek = dek_of(&fx.seal_and_write(&ring, ACME));
+    // A good answer at 600 s, then the key leaves the cache and the KEK goes away.
+    fx.clock.advance(Duration::from_secs(600));
+    ring.seal_value(&cell(ACME), b"value").unwrap();
+    fx.cache.forget_tenant(ACME);
+    fx.wrapper.fail_all(Some(WrapErrorKind::Unavailable));
+    // At 1000 s the key is older than the bound but its last answer is not: kept.
+    fx.clock.advance(Duration::from_secs(400));
+    assert!(matches!(
+        ring.seal_value(&cell(ACME), b"value"),
+        Err(RingError::Unavailable(_))
+    ));
+    assert_eq!(ring.active_dek().as_deref(), Some(dek.as_str()));
+    assert_eq!(fx.rows.row(ACME, &dek).state, KeyRowState::Active);
+    // At 1500 s the last answer is 900 s old: the key is let go and its row retired.
+    fx.clock.advance(Duration::from_secs(500));
+    assert!(matches!(
+        ring.seal_value(&cell(ACME), b"value"),
+        Err(RingError::Unavailable(_))
+    ));
+    assert_eq!(ring.active_dek(), None);
+    assert_eq!(fx.rows.row(ACME, &dek).state, KeyRowState::Retired);
+}
+
+#[test]
+fn a_forget_after_the_keys_are_checked_stops_every_use() {
+    type Use = Box<dyn Fn(&KeyRing, &SealedRecord, &attenuo_audit::seal::ValueEnvelope) -> bool>;
+    let uses: Vec<(&str, Use)> = vec![
+        (
+            "seal_record",
+            Box::new(|r, _, _| r.seal_record(&record(ACME)).is_ok()),
+        ),
+        (
+            "seal_value",
+            Box::new(|r, _, _| r.seal_value(&cell(ACME), b"value").is_ok()),
+        ),
+        (
+            "open_record",
+            Box::new(|r, s, _| r.open_record(s.envelope()).is_ok()),
+        ),
+        (
+            "open_value",
+            Box::new(|r, _, v| r.open_value(&cell(ACME), v).is_ok()),
+        ),
+    ];
+    for (name, used) in uses {
+        let fx = Fx::new();
+        let ring = Arc::new(fx.ring(ACME));
+        let sealed = fx.seal_and_write(&ring, ACME);
+        let value = ring.seal_value(&cell(ACME), b"value").unwrap().envelope;
+        // Every key object dropped, the cache left as it is: the handles are still current,
+        // and only the ring's generation stops the use.
+        let weak = Arc::downgrade(&ring);
+        *ring.hooks.before_use.lock().unwrap() = Some(Box::new(move || {
+            weak.upgrade().unwrap().drop_all_for_tests();
+        }));
+        assert!(!used(&ring, &sealed, &value), "{name} ran after a forget");
+        assert!(ring.hooks.before_use.lock().unwrap().is_none(), "{name}");
+        assert_eq!(ring.held_for_tests(), HeldView::default(), "{name}");
+    }
+}
+
+#[test]
+fn seals_behind_a_failed_wrap_make_one_call_to_the_kek() {
+    let fx = Fx::new();
+    let ring = fx.ring(ACME);
+    fx.wrapper.fail_all(Some(WrapErrorKind::Unavailable));
+    std::thread::scope(|s| {
+        let seals: Vec<_> = (0..8)
+            .map(|_| s.spawn(|| ring.seal_value(&cell(ACME), b"value")))
+            .collect();
+        for seal in seals {
+            assert!(matches!(
+                seal.join().unwrap(),
+                Err(RingError::Unavailable(_))
+            ));
+        }
+    });
+    for _ in 0..8 {
+        assert!(matches!(
+            ring.seal_record(&record(ACME)),
+            Err(RingError::Unavailable(_))
+        ));
+    }
+    assert_eq!(fx.wrapper.wraps(), 1);
+    assert_eq!(fx.wrapper.unwraps(), 0);
+    assert!(fx.rows.all(ACME).is_empty());
+    // After the back-off, one more try; the KEK answers.
+    fx.wrapper.fail_all(None);
+    fx.clock.advance(MAKE_BACKOFF);
+    fx.seal_and_write(&ring, ACME);
+}
+
+#[test]
+fn the_back_off_answers_the_failure_that_armed_it() {
+    let fx = Fx::new();
+    let ring = fx.ring(ACME);
+    fx.wrapper.refuse_unwrap(Some(WrapErrorKind::KeyDisabled));
+    assert!(matches!(
+        ring.seal_value(&cell(ACME), b"value"),
+        Err(RingError::Withdrawn(WrapErrorKind::KeyDisabled))
+    ));
+    let calls = fx.wrapper.calls();
+    for _ in 0..3 {
+        assert!(matches!(
+            ring.seal_value(&cell(ACME), b"value"),
+            Err(RingError::Withdrawn(WrapErrorKind::KeyDisabled))
+        ));
+    }
+    assert_eq!(fx.wrapper.calls(), calls, "held back");
+}
+
+#[test]
+fn a_key_dropped_from_the_cache_as_it_is_made_does_not_hold_back_the_next() {
+    let fx = Fx::new();
+    let ring = fx.ring(ACME);
+    // The cache forgets the tenant while it unwraps the new index key: the key does not come
+    // back current, with no failure of the KEK.
+    let cache = fx.cache.clone();
+    let once = AtomicBool::new(false);
+    fx.wrapper.on_unwrap(Some(Box::new(move || {
+        if !once.swap(true, Ordering::SeqCst) {
+            cache.forget_tenant(ACME);
+        }
+    })));
+    assert!(matches!(
+        ring.seal_record(&record(ACME)),
+        Err(RingError::Dropped)
+    ));
+    fx.wrapper.on_unwrap(None);
+    let rows = fx.rows.all(ACME);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, KeyRowState::Retired);
+    // No back-off: the next seal makes its keys at once.
+    fx.seal_and_write(&ring, ACME);
+}
+
+/// Give the row of key `id` the wrapped bytes of key `from`: its commitment is unchanged,
+/// so it passes the check against the chain, and the KEK refuses to unwrap it.
+fn swap_wrapped(fx: &Fx, id: &str, from: &str) {
+    let mut row = fx.rows.row(ACME, id);
+    row.wrapped = fx.rows.row(ACME, from).wrapped;
+    fx.rows.change(ACME, row);
+}
+
+#[test]
+fn an_open_of_a_key_whose_row_the_kek_refuses_keeps_the_rings_own_keys() {
+    let mut fx = Fx::new();
+    let other = fx.ring(ACME);
+    let theirs = fx.seal_and_write(&other, ACME);
+    drop(other);
+    fx.restart();
+    let ring = fx.ring(ACME);
+    let ours = fx.seal_and_write(&ring, ACME);
+    fx.clock.advance(RingConfig::default().dek_max_age / 2);
+    assert!(ring.maintain().unwrap().spare_made);
+    let held = ring.held_for_tests();
+    swap_wrapped(&fx, &dek_of(&theirs), &dek_of(&ours));
+    assert!(matches!(
+        ring.open_record(theirs.envelope()),
+        Err(RingError::Withdrawn(WrapErrorKind::UnwrapRefused))
+    ));
+    assert_eq!(ring.held_for_tests(), held);
+    let state = |id: &Option<String>| fx.rows.row(ACME, id.as_deref().unwrap()).state;
+    assert_eq!(state(&held.active), KeyRowState::Active);
+    assert_eq!(state(&held.spare), KeyRowState::Spare);
+    // The ring's own keys are asked for again and still given back.
+    let rows = fx.rows.all(ACME).len();
+    assert_eq!(dek_of(&fx.seal_and_write(&ring, ACME)), dek_of(&ours));
+    assert!(!ring.maintain().unwrap().spare_made);
+    assert_eq!(ring.held_for_tests(), held);
+    assert_eq!(fx.rows.all(ACME).len(), rows, "no key made");
+}
+
+#[test]
+fn an_index_row_the_kek_refuses_is_skipped_and_retires_nothing() {
+    let mut fx = Fx::new();
+    let first = fx.ring(ACME);
+    let sealed = fx.seal_and_write(&first, ACME);
+    let (ix, first_dek) = (index_of(&sealed), dek_of(&sealed));
+    drop(first);
+    swap_wrapped(&fx, &ix, &first_dek);
+    fx.restart();
+    let ring = fx.ring(ACME);
+    let sealed = fx.seal_and_write(&ring, ACME);
+    assert_ne!(index_of(&sealed), ix, "the refused row is skipped");
+    let dek = dek_of(&sealed);
+    for _ in 0..3 {
+        assert_eq!(dek_of(&fx.seal_and_write(&ring, ACME)), dek);
+    }
+    // A second new process skips it too, and retires no DEK of its own.
+    fx.restart();
+    let next = fx.ring(ACME);
+    let theirs = dek_of(&fx.seal_and_write(&next, ACME));
+    fx.seal_and_write(&next, ACME);
+    for id in [&first_dek, &dek, &theirs] {
+        assert_eq!(fx.rows.row(ACME, id).state, KeyRowState::Active, "{id}");
+    }
+    assert_eq!(fx.rows.of(ACME, KeyRowPurpose::Dek).len(), 3);
+}
+
+#[test]
+fn a_key_dropped_from_the_cache_in_the_index_search_ends_the_search() {
+    let mut fx = Fx::new();
+    let first = fx.ring(ACME);
+    let ix = index_of(&fx.seal_and_write(&first, ACME));
+    drop(first);
+    fx.restart();
+    let ring = fx.ring(ACME);
+    let cache = fx.cache.clone();
+    let once = AtomicBool::new(false);
+    fx.wrapper.on_unwrap(Some(Box::new(move || {
+        if !once.swap(true, Ordering::SeqCst) {
+            cache.forget_tenant(ACME);
+        }
+    })));
+    let wraps = fx.wrapper.wraps();
+    assert!(matches!(
+        ring.seal_record(&record(ACME)),
+        Err(RingError::Dropped)
+    ));
+    fx.wrapper.on_unwrap(None);
+    assert_eq!(fx.wrapper.wraps(), wraps, "no key made");
+    assert_eq!(index_of(&fx.seal_and_write(&ring, ACME)), ix);
+}
+
+#[test]
+fn a_kek_out_of_reach_for_an_index_row_ends_the_search() {
+    let mut fx = Fx::new();
+    let first = fx.ring(ACME);
+    let ix = index_of(&fx.seal_and_write(&first, ACME));
+    drop(first);
+    fx.restart();
+    let ring = fx.ring(ACME);
+    // Wraps would work; the unwrap of the row does not.
+    fx.wrapper.refuse_unwrap(Some(WrapErrorKind::Unavailable));
+    let rows = fx.rows.all(ACME).len();
+    assert!(matches!(
+        ring.seal_record(&record(ACME)),
+        Err(RingError::Unavailable(_))
+    ));
+    assert_eq!(fx.wrapper.wraps(), 2, "the first process's two keys only");
+    assert_eq!(fx.rows.all(ACME).len(), rows, "no key made");
+    fx.wrapper.refuse_unwrap(None);
+    assert_eq!(index_of(&fx.seal_and_write(&ring, ACME)), ix);
+}
+
+#[test]
+fn a_refusal_of_the_active_dek_ends_the_timers_run() {
+    let mut fx = Fx::new();
+    let (ring, _, _) = full_ring(&mut fx);
+    fx.wrapper
+        .fail_tenant(ACME, Some(WrapErrorKind::KeyDisabled));
+    past_cache(&fx);
+    let unwraps = fx.wrapper.unwraps();
+    assert!(matches!(
+        ring.maintain(),
+        Err(RingError::Withdrawn(WrapErrorKind::KeyDisabled))
+    ));
+    assert_eq!(
+        fx.wrapper.unwraps(),
+        unwraps + 1,
+        "one call, for the active DEK"
+    );
+    assert_eq!(ring.held_for_tests(), HeldView::default());
+}
+
+#[test]
+fn the_timer_does_not_retire_a_spare_row_taken_into_use_as_it_runs() {
+    let mut fx = Fx::new();
+    let other = fx.ring_with(
+        ACME,
+        NodeClaim::for_process("node-b", 1).unwrap(),
+        RingConfig::default(),
+    );
+    assert!(other.maintain().unwrap().spare_made);
+    let spare = other.spare_dek().unwrap();
+    let claimed = fx.rows.row(ACME, &spare);
+    fx.restart();
+    let ring = fx.ring(ACME);
+    fx.clock.advance(RingConfig::default().dek_max_age);
+    // Between the timer's read of the rows and its retire, the other process takes its
+    // spare into use.
+    let t = tenant(ACME);
+    *fx.rows.after_rows.lock().unwrap() = Some(Box::new(move |inner: &MemoryLeaseStore| {
+        let (node, epoch) = (claimed.claimed_by.unwrap(), claimed.claimed_epoch.unwrap());
+        assert!(inner.activate_spare(&t, &claimed.id, &node, epoch).unwrap());
+    }));
+    let done = ring.maintain().unwrap();
+    assert_eq!(done.retired, 0);
+    assert_eq!(fx.rows.row(ACME, &spare).state, KeyRowState::Active);
+}
+
+#[test]
+fn a_seal_that_started_before_a_forget_does_not_take_the_new_spare() {
+    let fx = Fx::new();
+    let ring = Arc::new(fx.ring(ACME));
+    // The seal finds no DEK; before it waits to make one the ring is forgotten and the
+    // timer makes a spare.
+    let weak = Arc::downgrade(&ring);
+    *ring.hooks.before_making.lock().unwrap() = Some(Box::new(move || {
+        let ring = weak.upgrade().unwrap();
+        ring.forget();
+        assert!(ring.maintain().unwrap().spare_made);
+    }));
+    assert!(matches!(
+        ring.seal_value(&cell(ACME), b"value"),
+        Err(RingError::Dropped)
+    ));
+    let spare = ring.spare_dek().expect("the spare is still held");
+    assert_eq!(fx.rows.row(ACME, &spare).state, KeyRowState::Spare);
+    assert_eq!(fx.rows.all(ACME).len(), 1, "no key made by the old seal");
+}
+
+#[test]
+fn a_forget_during_the_active_deks_refresh_makes_no_key() {
+    let fx = Fx::new();
+    let ring = Arc::new(fx.ring(ACME));
+    let dek = dek_of(&fx.seal_and_write(&ring, ACME));
+    past_cache(&fx);
+    forget_on_call(&fx, &ring, 1);
+    let (rows, wraps) = (fx.rows.all(ACME).len(), fx.wrapper.wraps());
+    assert!(matches!(
+        ring.seal_value(&cell(ACME), b"value"),
+        Err(RingError::Dropped)
+    ));
+    fx.wrapper.on_unwrap(None);
+    assert_eq!(fx.wrapper.wraps(), wraps, "no key made");
+    assert_eq!(fx.rows.all(ACME).len(), rows);
+    assert_eq!(fx.rows.row(ACME, &dek).state, KeyRowState::Retired);
+}
+
+#[test]
+fn a_forget_during_a_failed_spare_activation_lets_the_spare_go() {
+    let fx = Fx::new();
+    let ring = Arc::new(fx.ring(ACME));
+    let spare = spare_due_at_next_seal(&fx, &ring);
+    fx.rows.fail_activate.store(true, Ordering::SeqCst);
+    let weak = Arc::downgrade(&ring);
+    *fx.rows.on_activate.lock().unwrap() = Some(Box::new(move |_: &MemoryLeaseStore| {
+        weak.upgrade().unwrap().forget();
+    }));
+    assert!(matches!(
+        ring.seal_record(&record(ACME)),
+        Err(RingError::Store(_))
+    ));
+    assert_eq!(ring.held_for_tests(), HeldView::default());
+    assert_eq!(fx.rows.row(ACME, &spare).state, KeyRowState::Retired);
+}
+
+#[test]
+fn a_dek_made_while_a_seal_waited_is_used_by_that_seal() {
+    let fx = Fx::new();
+    let ring = Arc::new(fx.ring(ACME));
+    let weak = Arc::downgrade(&ring);
+    *ring.hooks.before_making.lock().unwrap() = Some(Box::new(move || {
+        weak.upgrade()
+            .unwrap()
+            .seal_value(&cell(ACME), b"value")
+            .unwrap();
+    }));
+    let value = ring.seal_value(&cell(ACME), b"value").unwrap();
+    assert!(ring.hooks.before_making.lock().unwrap().is_none());
+    let deks = fx.rows.of(ACME, KeyRowPurpose::Dek);
+    assert_eq!(deks.len(), 1);
+    assert_eq!(value.envelope.dek(), deks[0].id);
+}
+
+#[test]
+fn an_index_key_made_while_a_seal_waited_is_used_by_that_seal() {
+    let fx = Fx::new();
+    let ring = Arc::new(fx.ring(ACME));
+    let weak = Arc::downgrade(&ring);
+    *ring.hooks.before_making.lock().unwrap() = Some(Box::new(move || {
+        weak.upgrade().unwrap().seal_record(&record(ACME)).unwrap();
+    }));
+    let sealed = ring.seal_record(&record(ACME)).unwrap();
+    assert!(ring.hooks.before_making.lock().unwrap().is_none());
+    let ixs = fx.rows.of(ACME, KeyRowPurpose::Index);
+    assert_eq!(ixs.len(), 1);
+    assert_eq!(index_of(&sealed), ixs[0].id);
+    assert_eq!(fx.rows.of(ACME, KeyRowPurpose::Dek).len(), 1);
+}
+
+#[test]
+fn a_forget_during_the_index_keys_refresh_in_an_open_reads_no_row() {
+    let fx = Fx::new();
+    let ring = Arc::new(fx.ring(ACME));
+    let sealed = fx.seal_and_write(&ring, ACME);
+    past_cache(&fx);
+    // The DEK's refresh is the first call; the forget comes in the index key's.
+    forget_on_call(&fx, &ring, 2);
+    let lookups = fx.chain.lookups.load(Ordering::SeqCst);
+    assert!(matches!(
+        ring.open_record(sealed.envelope()),
+        Err(RingError::Dropped)
+    ));
+    fx.wrapper.on_unwrap(None);
+    assert_eq!(fx.chain.lookups.load(Ordering::SeqCst), lookups);
+    assert_eq!(ring.held_for_tests(), HeldView::default());
 }

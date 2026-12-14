@@ -144,7 +144,6 @@ impl EncryptionSection {
     ///
     /// The first rule broken; the message names the key.
     pub fn check(&self) -> anyhow::Result<()> {
-        self.cache_config()?;
         if self.max_cached_keys < MIN_CACHED_KEYS {
             anyhow::bail!(
                 "[encryption] max_cached_keys must be at least {MIN_CACHED_KEYS}: the key ring \
@@ -152,6 +151,7 @@ impl EncryptionSection {
                  index key) beside the two an open reads (its data key and its index key)"
             );
         }
+        self.cache_config()?;
         let (lo, hi) = DEK_MAX_AGE_RANGE;
         if !(lo..=hi).contains(&self.dek_max_age_seconds) {
             anyhow::bail!("[encryption] dek_max_age_seconds must be from {lo} to {hi}");
@@ -257,7 +257,7 @@ mod tests {
             ),
             (
                 "backend = \"file\"\nkey_path = \"/k\"\nmax_cached_keys = 0",
-                "max_cached_keys",
+                "max_cached_keys must be at least 5",
             ),
             (
                 "backend = \"file\"\nkey_path = \"/k\"\nmax_cached_keys = 4",
