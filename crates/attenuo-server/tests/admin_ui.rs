@@ -460,6 +460,25 @@ async fn console_scripts_fetch_only_paths_the_console_listener_serves() {
     assert_eq!(h.get("/readyz").await.status(), StatusCode::NOT_FOUND);
 }
 
+/// With tenancy off the console mounts none of the platform chain's reads, and `whoami` has
+/// no `roles`, so the page draws no Platform page and its records panel asks nothing.
+#[tokio::test]
+async fn without_tenancy_the_console_serves_no_platform_chain_read() {
+    let h = Harness::start(true).await;
+    for path in [
+        "/admin/platform/audit?order=desc&limit=50",
+        "/admin/platform/audit/verify",
+        "/admin/platform/audit/checkpoints?limit=1",
+        "/admin/platform/audit/checkpoint",
+    ] {
+        let r = h.admin_get(path).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_security_headers(r.headers());
+    }
+    let who: Value = h.admin_get("/admin/whoami").await.json().await.unwrap();
+    assert!(who.get("roles").is_none(), "{who}");
+}
+
 /// The dry run is mounted read-only, needs JSON, and writes nothing.
 #[tokio::test]
 async fn policy_evaluate_is_a_json_only_dry_run_on_the_console() {

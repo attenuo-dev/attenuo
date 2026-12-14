@@ -5,18 +5,52 @@
 // and, for a console session, needs a recent sign-in (a step-up). The accesses held now, with
 // their end, come from `whoami`, and the tenant picker lists those tenants until then.
 //
-// Every value from the server (a tenant's name, its display name, a refusal's text) is shown
-// as text only.
+// The platform's own records (`/admin/platform/audit*`, the platform's viewer role): the newest
+// records, filtered by a group of tools, a verify of the whole platform chain on request, and
+// the newest checkpoint. Without the platform's viewer role the page asks for none of them.
+// An access record shows its tenant, reason and end. Nothing here asks the platform's
+// checkpoint route, which signs a checkpoint when the head has none: only the stored ones are
+// read.
+//
+// Every value from the server (a tenant's name, its display name, a reason, a record's
+// fields, a refusal's text) is shown as text only.
 'use strict';
 
-import { h, append, replace, mono, kv, table, time, empty, loading, pill } from './dom.js';
 import {
-  api, writesAllowed, platformRole, tenantsOf, tenantNameOk, showNotice, WRITES_OFF,
-  DEFAULT_TENANT,
+  h, append, replace, mono, short, kv, table, time, empty, loading, pill, decisionPill,
+  isPlatformAccess, accessDetails,
+} from './dom.js';
+import {
+  api, qs, writesAllowed, platformRole, platformRoleAllows, tenantsOf, tenantNameOk, showNotice,
+  WRITES_OFF, DEFAULT_TENANT,
 } from './api.js';
 
 /** The longest reason the server takes, in characters. */
 const MAX_REASON = 500;
+
+/** The newest platform records shown. */
+const PAGE = 50;
+
+/**
+ * The filter of the platform records: each group of the platform's tools (the tenancy design,
+ * section 3.8). A group of several tools is read once per tool and merged.
+ */
+export const TOOL_GROUPS = [
+  ['tenants', 'Tenants and guard reloads', ['admin.tenants.reload', 'admin.guard.reload']],
+  ['access', 'Accesses to a tenant', ['platform.access']],
+  ['takeover', 'Takeovers', ['cluster.promote']],
+  ['reloads', 'Operators and TLS reloads', ['admin.operators.reload', 'admin.tls.reload']],
+  ['console', 'Console sign-ins', ['admin.console.login', 'admin.console.logout', 'admin.console.step_up', 'admin.console.sessions.revoke']],
+  ['keys', 'Platform key reloads', ['admin.platform.keys.reload']],
+];
+
+/** The answers a platform read may give that the panel shows in place (not in the status line). */
+const QUIET = [400, 403, 404, 409, 500, 503];
+
+/** A refusal or failure of the server, as text: its code and its message. */
+function failed(what, e) {
+  return h('p', { class: 'callout bad', role: 'alert' }, what, ' ', mono(String(e.code)), ` ${e.message}`);
+}
 
 export async function platformView(root, refreshIdentity, setBusy = () => {}) {
   let held = accessHeld();
@@ -39,9 +73,7 @@ export async function platformView(root, refreshIdentity, setBusy = () => {}) {
       h('header', null, h('h2', { id: 'platform-tenants-title' }, 'Tenants')), listBox),
     h('section', { class: 'panel', id: 'platform-access', 'aria-labelledby': 'platform-access-title' },
       h('header', null, h('h2', { id: 'platform-access-title' }, 'Access to a tenant')), accessBox),
-    h('section', { class: 'panel', id: 'platform-records' },
-      h('header', null, h('h2', null, 'Platform records')),
-      h('p', null, 'The platform’s own records (tenants reloads, accesses, the guard) are kept in the default tenant’s audit log until the platform has a log of its own. Each access is also recorded in the log of the tenant it opens, so the tenant sees who entered, when and until when.')),
+    platformRecords(),
   ]);
   if (platformRole() !== 'admin') {
     replace(listBox, h('p', { class: 'muted' }, 'Listing the tenants needs the platform’s admin role.'));
@@ -122,7 +154,170 @@ function accessForm(names, afterAccess, setBusy) {
   },
   h('p', null, 'An access gives you the tenant’s admin role for one hour. It is written to the tenant’s own audit log first, then to the platform’s; if either cannot be written, nothing is opened. A second access within the hour starts a new hour.'),
   h('div', { class: 'field' }, h('label', { for: 'access-tenant' }, 'Tenant'), select),
-  h('div', { class: 'field' }, h('label', { for: 'access-reason' }, 'Reason (kept in the record as a digest)'), reason),
+  h('div', { class: 'field' }, h('label', { for: 'access-reason' }, 'Reason (the tenant and the platform’s record readers see it)'), reason),
   h('div', { class: 'buttons' }, go));
   return h('div', { class: 'stack' }, form, out);
+}
+
+/**
+ * The platform's records panel. Without the platform's viewer role it says so and sends
+ * nothing; with it, it reads the newest records and the newest checkpoint, and verifies the
+ * platform chain on request.
+ */
+export function platformRecords() {
+  const panel = h('section', { class: 'panel', id: 'platform-records', 'aria-labelledby': 'platform-records-title' },
+    h('header', null, h('h2', { id: 'platform-records-title' }, 'Platform records')));
+  if (!platformRoleAllows('viewer')) {
+    append(panel, [h('p', { class: 'muted', id: 'platform-records-role' }, 'Reading the platform’s records needs the platform’s viewer role.')]);
+    return panel;
+  }
+  const listBox = h('div', { class: 'stack', id: 'platform-records-list', 'aria-live': 'polite' }, loading());
+  const checkpointBox = h('div', { class: 'stack', id: 'platform-checkpoint' }, loading());
+  const verifyOut = h('div', { class: 'stack', id: 'platform-verify', 'aria-live': 'polite' });
+  const group = h('select', { id: 'platform-records-group', name: 'group' },
+    h('option', { value: '' }, 'every tool'),
+    TOOL_GROUPS.map(([key, label]) => h('option', { value: key }, label)));
+  // Only the answer of the newest choice is drawn.
+  let asked = 0;
+  const load = (key) => {
+    const mine = ++asked;
+    loadRecords(listBox, key, () => mine === asked);
+  };
+  group.addEventListener('change', () => load(group.value));
+  const verifyBtn = h('button', { type: 'button', class: 'primary', id: 'platform-verify-run' }, 'Verify the platform chain');
+  verifyBtn.addEventListener('click', () => runVerify(verifyBtn, verifyOut));
+  append(panel, [
+    h('p', { class: 'small muted' }, 'The platform’s own records: tenants and guard reloads, accesses to a tenant, takeovers, operators and TLS reloads, console sign-ins and the platform key’s reloads. Each access is also recorded in the log of the tenant it opens, with the same reason, so the tenant sees who entered, when, why and until when.'),
+    h('div', { class: 'row' }, h('div', { class: 'field' }, h('label', { for: 'platform-records-group' }, 'Tools'), group)),
+    listBox,
+    h('h3', null, 'Verification'),
+    h('div', { class: 'row' }, verifyBtn),
+    verifyOut,
+    h('p', { class: 'small muted' }, 'Walks every record of the platform chain and checks each stored checkpoint signature against the platform key this node holds.'),
+    h('h3', null, 'Newest checkpoint'),
+    checkpointBox,
+  ]);
+  load('');
+  loadCheckpoint(checkpointBox);
+  return panel;
+}
+
+/** The newest records of the group `key` (every tool for ''), newest first. */
+async function readRecords(key) {
+  const found = TOOL_GROUPS.find(([k]) => k === key);
+  const tools = found ? found[2] : [null];
+  const pages = await Promise.all(tools.map((tool) => api(
+    `/admin/platform/audit${qs({ order: 'desc', limit: PAGE, tool: tool ?? undefined })}`,
+    { platform: true, quiet: QUIET },
+  )));
+  const bySeq = new Map();
+  for (const page of pages) {
+    for (const e of Array.isArray(page && page.entries) ? page.entries : []) {
+      if (e && Number.isInteger(e.seq) && e.record && typeof e.record === 'object') bySeq.set(e.seq, e);
+    }
+  }
+  return [...bySeq.values()].sort((a, b) => b.seq - a.seq).slice(0, PAGE);
+}
+
+/** Text of a record's field: a string as it is, anything else as a muted 'none'. */
+function field(v) {
+  return typeof v === 'string' ? v : h('span', { class: 'muted' }, 'none');
+}
+
+async function loadRecords(box, key, current) {
+  replace(box, loading());
+  let entries;
+  try {
+    entries = await readRecords(key);
+  } catch (e) {
+    if (e.status === 401 || !current()) return;
+    replace(box, failed('The platform’s records could not be read:', e));
+    return;
+  }
+  if (!current()) return;
+  if (!entries.length) {
+    replace(box, empty(key ? 'No record of these tools among the newest.' : 'The platform chain holds no record yet.'));
+    return;
+  }
+  replace(box, table(['Seq', 'Time', 'Decision', 'Tool', 'Who', 'Reason', 'Access'], entries.map((e) => {
+    const r = e.record;
+    const access = isPlatformAccess(r);
+    return h('tr', { class: access ? 'platform-access' : null },
+      h('td', { class: 'num' }, mono(String(e.seq))),
+      h('td', null, time(typeof r.at === 'string' ? r.at : null)),
+      h('td', null, decisionPill(typeof r.decision === 'string' ? r.decision : '')),
+      h('td', { class: 'wrap' }, mono(typeof r.tool === 'string' ? r.tool : ''), access ? [' ', pill('platform access', 'warn')] : null),
+      h('td', { class: 'wrap' }, field(r.originating_subject)),
+      h('td', null, mono(typeof r.reason === 'string' ? r.reason : '')),
+      h('td', { class: 'wrap' }, access
+        ? accessDetails(r.access) ?? h('span', { class: 'muted' }, 'kept as a digest only')
+        : h('span', { class: 'muted' }, 'none')));
+  })));
+}
+
+async function loadCheckpoint(box) {
+  let page;
+  try {
+    page = await api('/admin/platform/audit/checkpoints?limit=1', { platform: true, quiet: QUIET });
+  } catch (e) {
+    if (e.status === 401) return;
+    replace(box, failed('The platform’s checkpoints could not be read:', e));
+    return;
+  }
+  const c = Array.isArray(page && page.checkpoints) ? page.checkpoints[0] : null;
+  const delivery = h('p', { class: 'small muted', id: 'platform-checkpoint-delivery' },
+    'Delivery: this server does not report yet whether the platform chain’s checkpoints reached the audit sink. Keep a copy off the host with ',
+    mono('attenuo audit export --platform'), ' and check it with ', mono('attenuo audit verify --platform'), '.');
+  if (!c || typeof c !== 'object') {
+    replace(box, empty('No checkpoint of the platform chain is stored yet.'), delivery);
+    return;
+  }
+  replace(box, kv([
+    ['Seq', mono(String(c.seq))],
+    ['Signed at', time(typeof c.at === 'string' ? c.at : null)],
+    ['Key id', mono(typeof c.kid === 'string' ? c.kid : '')],
+    ['Head hash', short(typeof c.head_hash === 'string' ? c.head_hash : '', 16)],
+  ]), delivery);
+}
+
+/**
+ * Verify the platform chain. Only an answer whose `ok` is `true` reads as verified; any other
+ * answer is a failed verify, shown as failed. A refusal or a failure to run is shown as text.
+ */
+async function runVerify(btn, out) {
+  btn.disabled = true;
+  replace(out, loading());
+  try {
+    const r = await api('/admin/platform/audit/verify', { platform: true, quiet: QUIET });
+    const report = r && typeof r === 'object' ? r : {};
+    const verified = report.ok === true;
+    const bad = Array.isArray(report.bad_checkpoints) ? report.bad_checkpoints : [];
+    const badAnchors = Array.isArray(report.bad_anchors) ? report.bad_anchors : [];
+    const num = (v) => (Number.isInteger(v) ? mono(String(v)) : h('span', { class: 'muted' }, 'none'));
+    replace(out,
+      h('div', { class: 'row' },
+        verified ? pill('verified', 'ok', true) : pill('failed', 'bad', true),
+        h('span', { class: 'small muted' }, `checked at ${new Date().toLocaleTimeString()}`)),
+      verified ? null : h('p', { class: 'callout bad', id: 'platform-verify-failed' }, 'The platform chain did not verify: a record or a checkpoint does not match. See the first bad seq and the bad checkpoints below.'),
+      kv([
+        ['Entries', num(report.entries)],
+        ['First bad seq', num(report.first_bad_seq)],
+        ['Checkpoints', num(report.checkpoints)],
+        ['Last signed seq', num(report.last_signed_seq)],
+        ['Unsigned tail', num(report.unsigned_tail)],
+      ]),
+      bad.length
+        ? table(['Checkpoint seq', 'Problem'], bad.map((b) => h('tr', null,
+          h('td', { class: 'num' }, num(b && b.seq)), h('td', { class: 'wrap' }, field(b && b.reason)))), { short: true })
+        : null,
+      badAnchors.length
+        ? table(['Anchor through seq', 'Problem'], badAnchors.map((b) => h('tr', null,
+          h('td', { class: 'num' }, num(b && b.through_seq)), h('td', { class: 'wrap' }, field(b && b.reason)))), { short: true })
+        : null);
+  } catch (e) {
+    if (e.status !== 401) replace(out, failed('The verification could not run:', e));
+    else replace(out);
+  } finally {
+    btn.disabled = false;
+  }
 }

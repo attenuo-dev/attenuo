@@ -172,6 +172,11 @@ async function problemsBut(p, allowed) {
   return (await p.allProblems()).filter((x) => !aborted.test(x) && !allowed.some((re) => re.test(x)));
 }
 
+/** The answers of this server's platform chain routes: its store is not enabled for tenancy. */
+const NOT_READY = /^HTTP 503: GET \S+\/admin\/platform\/audit(\/checkpoints)?\?/;
+/** The browser's own line for each of those answers. */
+const NOT_READY_LOG = /^console\.error: Failed to load resource: the server responded with a status of 503 \(Service Unavailable\) \(\S+\/admin\/platform\/audit(\/checkpoints)?\?\S+\)$/;
+
 /** Nothing in Web Storage: the selected tenant lives in the page's memory only. */
 async function noStorage(p) {
   assert.deepEqual(await p.page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
@@ -455,6 +460,10 @@ test('the platform\'s admin lists the tenants as text and opens an access to gam
     for (const row of await rows.all()) cells.push((await row.locator('td').allInnerTexts()).slice(0, 2));
     assert.deepEqual(cells, TENANTS.map((t) => [t, `Team ${t} <b>bold</b>`]));
     assert.equal(await p.page.locator('#platform-tenants b').count(), 0, 'a display name was parsed as HTML');
+    // This server's store is not enabled for tenancy (the example cannot enable it), so the
+    // platform chain is not ready: the records panel says so, as text.
+    await p.page.locator('#platform-records-list .callout.bad', { hasText: 'platform_chain_not_ready' }).waitFor();
+    await p.page.locator('#platform-checkpoint .callout.bad', { hasText: 'platform_chain_not_ready' }).waitFor();
     await bothThemes(p, 'tenants-platform');
 
     const before = (await asOperator('gamma', '/admin/audit?order=desc&limit=1')).entries[0].seq;
@@ -476,8 +485,12 @@ test('the platform\'s admin lists the tenants as text and opens an access to gam
     await p.page.locator('#main', { hasText: data.gamma.tool }).waitFor();
     const text = await p.page.locator('#main').innerText();
     assert.ok(!text.includes(data.alpha.tool) && !text.includes(data.beta.tool), 'another tenant\'s data on gamma\'s page');
+    // The access is marked in gamma's log. This store keeps its reason as a digest only.
+    const marked = p.page.locator('#main tr.platform-access');
+    assert.ok(await marked.count() >= 1, 'the access is not marked in the tenant\'s log');
+    assert.match(await marked.first().innerText(), /attenuo \/ platform\.access\s+platform access/i);
     await noStorage(p);
-    assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/]), []);
+    assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/, NOT_READY, NOT_READY_LOG]), []);
   } finally {
     await p.close();
     await setGroups(BASE_GROUPS);
@@ -754,6 +767,13 @@ test('a tenant\'s own operator logs in with its token and sees its tenant only; 
     await p.page.locator('#main', { hasText: 'alpha-permit' }).waitFor();
     const text = await pageText(p);
     for (const t of ['beta', 'gamma']) assert.ok(!text.includes(data[t].tool) && !text.includes(`${t}-permit`), `${t} shows`);
+    // The records panel, drawn by hand: a tenant's operator has no platform role, so it
+    // asks nothing.
+    await p.page.evaluate(async () => {
+      const { platformRecords } = await import('/admin/ui/view-platform.js');
+      document.getElementById('main').append(platformRecords());
+    });
+    await p.page.locator('#platform-records-role').waitFor();
     for (const r of requests) assert.ok(r.path.startsWith('/t/alpha/admin/'), `a request outside alpha: ${r.path}`);
     // Lock with a read in flight: it is aborted.
     const hold = await holdRequests(p.page, (x) => x === '/t/alpha/admin/audit');
@@ -814,7 +834,7 @@ test('an access that ends moves the page off the tenant, its cached policies for
     const text = await p.page.locator('#main').innerText();
     assert.ok(!text.includes('gamma-permit'), 'gamma\'s cached policies were shown for the default tenant');
     assert.equal(await p.page.locator('#whoami').innerText(), `${NAME} · operator`);
-    assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/, /404.*\/t\/gamma\/admin\/approvals/]), []);
+    assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/, /404.*\/t\/gamma\/admin\/approvals/, NOT_READY, NOT_READY_LOG]), []);
   } finally {
     await p.close();
     await setGroups(BASE_GROUPS);
@@ -891,5 +911,223 @@ test('the Platform page shows why a tenant\'s console roles give no role, as tex
     await p.close();
     await setGroups(BASE_GROUPS);
     await editTenant('beta', () => old);
+  }
+});
+
+/** A record of the platform chain as `GET /admin/platform/audit` gives it. */
+function platformEntry(seq, record) {
+  return {
+    seq,
+    entry_hash: `${seq}`.padStart(64, '0'),
+    record: {
+      id: `00000000-0000-4000-8000-${`${seq}`.padStart(12, '0')}`, at: '2026-12-01T10:00:00Z',
+      kind: 'admin', decision: 'allow', reason: 'admin_action', originating_subject: 'urn:attenuo:admin:ops',
+      agents: [], leases: [], server: 'attenuo', tenant: 'platform', ...record,
+    },
+  };
+}
+
+/** Markup in a value from the server: shown as text, it creates no element and runs nothing. */
+const HOSTILE = '<img src=x onerror="window.__pwned=1"><b>bold</b>';
+
+/** The platform chain this test serves in place of the server's (whose store is not enabled). */
+const PLATFORM_ENTRIES = [
+  platformEntry(7, {
+    tool: 'platform.access',
+    access: {
+      tenant: 'gamma', reason: `${HOSTILE} look at gamma`, expires_at: '2026-12-01T11:00:00Z',
+      tenant_record_id: '00000000-0000-4000-8000-000000000071', platform_record_id: '00000000-0000-4000-8000-000000000007',
+    },
+  }),
+  platformEntry(6, { tool: 'admin.console.login', originating_subject: HOSTILE }),
+  platformEntry(5, { tool: 'cluster.promote' }),
+  platformEntry(4, { tool: 'admin.tenants.reload', decision: 'deny', reason: 'tenants_reload_refused' }),
+  // An agent's call to a tool of the same name, on an upstream named like the server: a
+  // decision, never an access.
+  platformEntry(3, { tool: 'platform.access', kind: 'decision', access: { tenant: 'alpha', reason: 'forged', expires_at: '2026-12-01T11:00:00Z' } }),
+  platformEntry(2, { tool: 'admin.console.step_up' }),
+  // A record of that tool from another server: not an access either.
+  platformEntry(1, { tool: 'platform.access', server: 'github', access: { tenant: 'beta', reason: 'forged', expires_at: '2026-12-01T11:00:00Z' } }),
+];
+
+/**
+ * Serve `/admin/platform/*` from the fixture above; `verifies` are the verify answers, in
+ * order (`{status, body}`). Returns the paths the page asked for and a function that removes
+ * the route.
+ */
+async function servePlatformChain(page, verifies) {
+  const asked = [];
+  const pred = (u) => u.pathname.startsWith('/admin/platform/');
+  const handler = async (route) => {
+    const u = new URL(route.request().url());
+    asked.push(`${u.pathname}${u.search}`);
+    const json = (body, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+    if (u.pathname === '/admin/platform/audit') {
+      const tool = u.searchParams.get('tool');
+      const entries = PLATFORM_ENTRIES.filter((e) => tool === null || e.record.tool === tool);
+      return json({ entries, head: 7, first: 1, next_cursor: null });
+    }
+    if (u.pathname === '/admin/platform/audit/checkpoints') {
+      return json({ checkpoints: [{ seq: 7, head_hash: 'ab'.repeat(32), at: '2026-12-01T10:05:00Z', kid: `${HOSTILE}kid`, signature: 'c2ln', tenant: 'platform' }], next_cursor: null });
+    }
+    if (u.pathname === '/admin/platform/audit/verify' && verifies.length) {
+      const next = verifies.shift();
+      return json(next.body, next.status);
+    }
+    return json({ code: 'not_found', detail: 'not served by the test' }, 404);
+  };
+  await page.route(pred, handler);
+  return { asked, unroute: () => page.unroute(pred, handler) };
+}
+
+/** No element the server's values could have made, and nothing they ran. */
+async function nothingParsed(p, where) {
+  assert.equal(await p.page.locator(`${where} img, ${where} b, ${where} script`).count(), 0, `markup from the server was parsed in ${where}`);
+  assert.equal(await p.page.evaluate(() => window.__pwned), undefined, 'a value from the server ran');
+}
+
+test('the platform records show the platform chain as text, by tool group, and a failed verify as failed', async () => {
+  await setGroups([...BASE_GROUPS, 'console-admins']);
+  const p = await Console.open(UI);
+  const failedReport = {
+    ok: false, entries: 7, first_bad_seq: 3, checkpoints: 1, last_signed_seq: 7, unsigned_tail: 0,
+    bad_checkpoints: [{ seq: 7, reason: HOSTILE }], bad_anchors: [], span_counts_ok: true, span_count_mismatches: [],
+  };
+  const served = await servePlatformChain(p.page, [
+    { status: 200, body: failedReport },
+    { status: 500, body: { error: 'server_error', code: 'server_error', detail: `${HOSTILE} the store failed` } },
+    // An `ok` that is not the value true is not a verified chain.
+    { status: 200, body: { ...failedReport, ok: 'true', bad_checkpoints: [] } },
+    { status: 200, body: { ...failedReport, ok: true, first_bad_seq: null, bad_checkpoints: [] } },
+  ]);
+  try {
+    await signIn(p);
+    // From a tenant other than the default: the platform's reads still go as they are.
+    await select(p, 'alpha');
+    await p.go('#/platform');
+    const rows = p.page.locator('#platform-records-list tbody tr');
+    await rows.first().waitFor();
+    assert.equal(await rows.count(), PLATFORM_ENTRIES.length);
+    // The access: marked, with its tenant, reason and end as text. The agent's call of a tool
+    // of that name is not marked.
+    const access = p.page.locator('#platform-records-list tr.platform-access');
+    assert.equal(await access.count(), 1, 'only the access record is marked');
+    assert.equal(await access.locator('.reason-text').innerText(), `${HOSTILE} look at gamma`);
+    assert.match(await access.innerText(), /Tenant\s+gamma/);
+    assert.equal(await access.locator('.access time').getAttribute('datetime'), '2026-12-01T11:00:00Z');
+    assert.ok((await p.page.locator('#platform-records-list').innerText()).includes(HOSTILE), 'the subject is not shown as text');
+    // The newest checkpoint, its key id as text, and what is said of its delivery.
+    await p.page.locator('#platform-checkpoint-delivery').waitFor();
+    assert.ok((await p.page.locator('#platform-checkpoint').innerText()).includes(`${HOSTILE}kid`));
+    await nothingParsed(p, '#platform-records');
+    await bothThemes(p, 'tenants-platform-records');
+
+    // A group of several tools: one read per tool, merged newest first.
+    served.asked.length = 0;
+    await p.page.locator('#platform-records-group').selectOption('console');
+    await p.page.locator('#platform-records-list tbody tr').nth(1).waitFor();
+    await p.page.locator('#platform-records-list tbody tr').nth(2).waitFor({ state: 'detached' });
+    assert.deepEqual(await p.page.locator('#platform-records-list tbody tr td:first-child').allInnerTexts(), ['6', '2']);
+    assert.deepEqual(served.asked.slice().sort(), [
+      '/admin/platform/audit?order=desc&limit=50&tool=admin.console.login',
+      '/admin/platform/audit?order=desc&limit=50&tool=admin.console.logout',
+      '/admin/platform/audit?order=desc&limit=50&tool=admin.console.sessions.revoke',
+      '/admin/platform/audit?order=desc&limit=50&tool=admin.console.step_up',
+    ]);
+    await p.page.locator('#platform-records-group').selectOption('access');
+    await p.page.locator('#platform-records-list tbody tr td:first-child', { hasText: '7' }).waitFor();
+    assert.deepEqual(await p.page.locator('#platform-records-list tbody tr td:first-child').allInnerTexts(), ['7', '3', '1']);
+
+    // Verify: a failed verify reads as failed, with the bad checkpoint's reason as text.
+    const run = p.page.locator('#platform-verify-run');
+    const out = p.page.locator('#platform-verify');
+    await run.click();
+    await out.locator('.pill.big').waitFor();
+    assert.equal(await out.locator('.pill.big').textContent(), 'failed');
+    await out.locator('#platform-verify-failed').waitFor();
+    assert.ok((await out.innerText()).includes(HOSTILE), 'the bad checkpoint\'s reason is not shown as text');
+    await nothingParsed(p, '#platform-verify');
+    // A refusal of the server: its code and its text, as text, and no verdict.
+    await run.click();
+    await out.locator('.callout.bad', { hasText: 'server_error' }).waitFor();
+    assert.ok((await out.innerText()).includes(`${HOSTILE} the store failed`));
+    assert.equal(await out.locator('.pill').count(), 0, 'a verdict for a verify that did not run');
+    await nothingParsed(p, '#platform-verify');
+    // An `ok` that is not the value true: failed.
+    await run.click();
+    await out.locator('.pill.big').waitFor();
+    assert.equal(await out.locator('.pill.big').textContent(), 'failed');
+    await run.click();
+    await out.locator('.pill.big', { hasText: 'verified' }).waitFor();
+    assert.equal(await out.locator('#platform-verify-failed').count(), 0);
+    // Nothing here signs a checkpoint.
+    assert.ok(!served.asked.some((a) => a.split('?')[0] === '/admin/platform/audit/checkpoint'), 'a checkpoint was signed');
+    assert.deepEqual(await problemsBut(p, [/401.*\/admin\/whoami/, /500.*\/admin\/platform\/audit\/verify/]), []);
+  } finally {
+    await served.unroute();
+    await p.close();
+    await setGroups(BASE_GROUPS);
+  }
+});
+
+test('without the platform\'s viewer role the platform records ask nothing; the viewer reads them', async () => {
+  // No platform role: no page, and the panel drawn by hand sends nothing.
+  const p = await Console.open(UI);
+  try {
+    const requests = recordAdminRequests(p.page);
+    await signIn(p);
+    assert.equal(await p.page.locator('#nav-platform').isHidden(), true);
+    await p.go('#/platform');
+    await p.page.locator('#main h1', { hasText: 'Not found' }).waitFor();
+    await p.page.evaluate(async () => {
+      const { platformRecords } = await import('/admin/ui/view-platform.js');
+      document.getElementById('main').append(platformRecords());
+    });
+    await p.page.locator('#platform-records-role').waitFor();
+    assert.deepEqual(requests.filter((r) => r.path.startsWith('/admin/platform/')), []);
+  } finally {
+    await p.close();
+  }
+  // The platform's viewer: the records, but not the tenants list, which needs admin.
+  await setGroups([...BASE_GROUPS, 'console-viewers']);
+  const v = await Console.open(UI);
+  const served = await servePlatformChain(v.page, []);
+  try {
+    const requests = recordAdminRequests(v.page);
+    await signIn(v);
+    await v.go('#/platform');
+    await v.page.locator('#platform-records-list tbody tr').first().waitFor();
+    await v.page.locator('#platform-tenants', { hasText: 'Listing the tenants needs the platform’s admin role.' }).waitFor();
+    assert.ok(!requests.some((r) => r.path === '/admin/tenants'), 'a viewer asked for the tenants list');
+    assert.deepEqual(await problemsBut(v, [/401.*\/admin\/whoami/]), []);
+  } finally {
+    await served.unroute();
+    await v.close();
+    await setGroups(BASE_GROUPS);
+  }
+});
+
+test('the tenant\'s audit page marks a platform access and shows its reason as text', async () => {
+  await select(c, 'default');
+  const pred = (u) => u.pathname === '/admin/audit';
+  const entries = PLATFORM_ENTRIES.filter((e) => e.record.tool === 'platform.access')
+    .map((e) => ({ ...e, record: { ...e.record, tenant: undefined, chain_id: null } }));
+  const handler = (route) => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: JSON.stringify({ entries, head: 7, first: 1, next_cursor: null }),
+  });
+  await c.page.route(pred, handler);
+  try {
+    await c.go('#/verify');
+    await c.go('#/audit');
+    const marked = c.page.locator('#main tr.platform-access');
+    await marked.first().waitFor();
+    assert.equal(await marked.count(), 1, 'only the server\'s access record is marked');
+    assert.equal(await marked.locator('.pill', { hasText: 'platform access' }).count(), 1);
+    assert.equal(await marked.locator('.reason-text').innerText(), `${HOSTILE} look at gamma`);
+    assert.equal(await c.page.locator('#main .pill', { hasText: 'platform access' }).count(), 1, 'the agent\'s call is marked');
+    await nothingParsed(c, '#main');
+  } finally {
+    await c.page.unroute(pred, handler);
   }
 });

@@ -120,6 +120,15 @@ pub struct Tenancy {
     /// once the new signer is set and before the trust is.
     #[cfg(test)]
     pub(crate) fail_platform_keys_trust: std::sync::atomic::AtomicBool,
+    /// Tests: run with `platform` in the swap of `POST /admin/platform/keys/reload`, once the
+    /// new signer is set and before the trust is (before the fault of
+    /// `fail_platform_keys_trust`), so a test can sign a checkpoint with the new key there.
+    #[cfg(test)]
+    pub(crate) during_platform_keys_swap: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: run with `platform` right before a failed swap of
+    /// `POST /admin/platform/keys/reload` puts back the signer and the trust in force before.
+    #[cfg(test)]
+    pub(crate) before_platform_keys_put_back: std::sync::Mutex<Option<TestHook>>,
     /// The tenants whose chain head a readiness read is reading now, each with its read
     /// ([`readiness::read_head`]): at most one read per tenant runs at a time, and a caller
     /// meanwhile waits for it.
@@ -224,6 +233,10 @@ impl Tenancy {
             before_platform_keys_lock: std::sync::Mutex::new(None),
             #[cfg(test)]
             fail_platform_keys_trust: Default::default(),
+            #[cfg(test)]
+            during_platform_keys_swap: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_platform_keys_put_back: std::sync::Mutex::new(None),
             head_reads: std::sync::Mutex::default(),
             report_key_reads: std::sync::Mutex::default(),
             #[cfg(test)]

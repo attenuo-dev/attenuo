@@ -150,6 +150,32 @@ export function recordPill(record, big = false) {
   return decisionPill(record.decision, big);
 }
 
+/**
+ * Whether `record` is a platform admin's access to a tenant: the admin record the server
+ * itself writes (`attenuo` / `platform.access`). A call an agent makes to a tool of that name
+ * is a decision record, never this.
+ */
+export function isPlatformAccess(record) {
+  return Boolean(record) && record.kind === 'admin' && record.server === 'attenuo' && record.tool === 'platform.access';
+}
+
+/**
+ * The `access` member of an access record as text: the tenant, the reason and the end. Null
+ * when there is none: a store not enabled for tenancy keeps them as a digest only. The reason
+ * is the platform admin's own text and is only ever a text node.
+ */
+export function accessDetails(access) {
+  if (!access || typeof access !== 'object') return null;
+  const text = (v) => (typeof v === 'string' ? v : null);
+  const missing = () => h('span', { class: 'muted' }, 'not given');
+  const tenant = text(access.tenant);
+  const reason = text(access.reason);
+  return h('div', { class: 'access' },
+    h('div', null, h('span', { class: 'muted' }, 'Tenant '), tenant !== null ? mono(tenant) : missing()),
+    h('div', { class: 'access-reason' }, h('span', { class: 'muted' }, 'Reason '), reason !== null ? h('span', { class: 'reason-text' }, reason) : missing()),
+    h('div', null, h('span', { class: 'muted' }, 'Until '), time(text(access.expires_at))));
+}
+
 /** Lease state from a registry row or tree node: active, revoked or expired. */
 export function leaseState(row) {
   if (!row || row.known === false) return { label: 'unknown', kind: '' };

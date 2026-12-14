@@ -2067,17 +2067,22 @@ fn chain_json(chain: &attenuo_audit::ChainRef) -> Value {
 }
 
 /// Whether a file verified as `chain` vouches for the form its header gives (`report` is
-/// the file's): it starts at the chain's genesis (seq 1, with the genesis value of that form),
-/// or it holds the first of an imported chain's own rows, which must be its `tenant.import`
-/// record under a checkpoint of the tenant's own keys. Otherwise the form is only what the
-/// header states, and nothing signs the header.
+/// the file's): only a file that verified, and for a chain started here one that starts at its
+/// genesis (seq 1, with the genesis value of that form). For an imported chain the file must
+/// hold the first of the chain's own rows, which must be its `tenant.import` record under a
+/// checkpoint of the tenant's own keys: a file that starts at seq 1 with the source's genesis
+/// value but ends below that row says nothing of where the import ended. Otherwise the form is
+/// only what the header states, and nothing signs the header.
 fn form_signed(chain: &attenuo_audit::ChainRef, report: &attenuo_audit::ExportReport) -> bool {
     let meta = chain.meta();
     let v2_from = meta.v2_from_seq();
-    let holds_boundary = meta.is_imported()
-        && report.first_seq.is_some_and(|f| f <= v2_from)
-        && report.last_seq.is_some_and(|l| v2_from <= l);
-    report.from_genesis || holds_boundary
+    let vouched = if meta.is_imported() {
+        report.first_seq.is_some_and(|f| f <= v2_from)
+            && report.last_seq.is_some_and(|l| v2_from <= l)
+    } else {
+        report.from_genesis
+    };
+    report.report.ok && vouched
 }
 
 /// The key files of `audit verify --file`: `--jwks`, and `--source-jwks` with
@@ -3056,6 +3061,62 @@ mod tests {
                 "token       t\\u{7}\\r",
             ]
         );
+    }
+
+    /// A file's report, as `verify_export_in` gives it, with `ok`, its first and last seq,
+    /// and whether it starts at its chain's genesis.
+    fn file_report(
+        ok: bool,
+        first: u64,
+        last: u64,
+        from_genesis: bool,
+    ) -> attenuo_audit::ExportReport {
+        serde_json::from_value(json!({
+            "entries": last - first + 1, "ok": ok, "first_bad_seq": null, "checkpoints": 1,
+            "last_signed_seq": last, "unsigned_tail": 0, "bad_checkpoints": [],
+            "first_seq": first, "last_seq": last, "from_genesis": from_genesis,
+            "truncated": false, "outside_range": 0, "unsigned_tail_rejected": false,
+        }))
+        .unwrap()
+    }
+
+    /// A file vouches for the form its header gives only when it verified; a chain started
+    /// here needs the file to start at its genesis; an imported chain needs the file to hold
+    /// the first of its own rows, so a file from the source's genesis that ends below it does
+    /// not vouch for where the import ended.
+    #[test]
+    fn a_file_vouches_for_its_form_only_when_it_verified_and_holds_what_pins_it() {
+        let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+        let native = attenuo_audit::ChainRef::of(&alpha);
+        // Imported rows 1 to 4, the tenant's own rows from 5.
+        let imported = attenuo_audit::ChainRef::with_meta(
+            &alpha,
+            attenuo_audit::ChainMeta::imported(0, 5).unwrap(),
+        )
+        .unwrap();
+        let (n, i, r) = (&native, &imported, file_report);
+        for (chain, report, want, case) in [
+            (n, r(true, 1, 9, true), true, "native, from genesis"),
+            (n, r(false, 1, 9, true), false, "native, failed"),
+            (n, r(true, 3, 9, false), false, "native, not from genesis"),
+            (
+                i,
+                r(true, 1, 4, true),
+                false,
+                "imported, below the boundary",
+            ),
+            (i, r(true, 1, 9, true), true, "imported, from seq 1 over it"),
+            (
+                i,
+                r(true, 4, 6, false),
+                true,
+                "imported, holds the boundary",
+            ),
+            (i, r(false, 4, 6, false), false, "imported, failed"),
+            (i, r(true, 6, 9, false), false, "imported, above it"),
+        ] {
+            assert_eq!(form_signed(chain, &report), want, "{case}");
+        }
     }
 
     #[test]
