@@ -409,6 +409,12 @@ jobs:
       # the dev mint off, one exchange, one allowed and one denied call. Same checks as above.
       - name: IdP exchange demo
         run: bash examples/idp-exchange-demo/run.sh
+      # Hop 0 from a Workload Authorization Grant (experimental): a mock WIP (the server's
+      # mock_wip example), POST /token with no client credentials and the dev mint off, the
+      # ceiling, a Cedar denial on the grant's roles, replay, lifetime and actor token refusals.
+      # Same checks as above.
+      - name: Workload Authorization Grant demo
+        run: bash examples/wag-demo/run.sh
       # The admin console listener against the real binary: page and CSP, admin token, no dev mint.
       - name: Admin console smoke test
         run: bash scripts/admin-ui-smoke.sh

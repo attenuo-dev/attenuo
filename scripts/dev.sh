@@ -14,7 +14,8 @@ clippy() { cargo clippy --workspace --all-targets -- -D warnings; }
 test_()  { cargo test --workspace; }
 demo()   {
   bash examples/github-leak-demo/run.sh && bash examples/multi-hop-demo/run.sh \
-    && bash examples/spend-limit-demo/run.sh && bash examples/idp-exchange-demo/run.sh
+    && bash examples/spend-limit-demo/run.sh && bash examples/idp-exchange-demo/run.sh \
+    && bash examples/wag-demo/run.sh
 }
 guide()  { bash scripts/check-getting-started.sh; }
 walkthrough() { bash scripts/check-doc-commands.sh docs/guides/walkthrough.md; }
