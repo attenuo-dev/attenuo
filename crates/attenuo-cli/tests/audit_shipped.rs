@@ -487,6 +487,7 @@ fn audit_verify_pins_where_an_imported_chain_was_imported() {
     export(1, 8, "whole.jsonl");
     export(1, 6, "imported.jsonl");
     export(7, 8, "own.jsonl");
+    export(8, 8, "tail.jsonl");
     // The source's export of seq 1 to 10, relabelled as `acme`'s chain imported through 10.
     let mut relabelled = ExportHeader::new(1, 10, "2026-12-01T00:00:00Z".into());
     relabelled.format = attenuo_audit::EXPORT_FORMAT_V3.into();
@@ -551,15 +552,41 @@ fn audit_verify_pins_where_an_imported_chain_was_imported() {
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(
         v["chain"],
-        json!({"name": "acme", "genesis_version": 1, "base_seq": 0, "v2_from_seq": 7}),
+        json!({
+            "name": "acme",
+            "genesis_version": 1,
+            "base_seq": 0,
+            "v2_from_seq": 7,
+            "form_signed": true,
+        }),
         "{v}"
     );
     let (code, out, err) = run(&["whole.jsonl"], "jwks.json", &args(&pinned("6")), false);
     assert_eq!(code, Some(0), "{out} {err}");
     assert!(
-        out.contains("chain: acme (genesis_version 1, base_seq 0, v2_from_seq 7)"),
+        out.contains("chain: acme (genesis_version 1, base_seq 0, v2_from_seq 7)\n"),
         "{out}"
     );
+    // A file that neither starts at seq 1 nor holds the tenant's first own row: nothing in it
+    // vouches for the form, so the report gives it as the header states it, not as a fact.
+    let (code, out, err) = run(&["tail.jsonl"], "jwks.json", &["--tenant", "acme"], false);
+    assert_eq!(code, Some(0), "{out} {err}");
+    assert!(
+        out.contains(
+            "chain: acme (genesis_version 1, base_seq 0, v2_from_seq 7), as the header states, \
+             not signed"
+        ),
+        "{out}"
+    );
+    let (code, out, err) = run(&["tail.jsonl"], "jwks.json", &["--tenant", "acme"], true);
+    assert_eq!(code, Some(0), "{out} {err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["chain"]["form_signed"], false, "{v}");
+    for held in ["imported.jsonl", "own.jsonl"] {
+        let (code, out, err) = run(&[held], "jwks.json", &args(&pinned("6")), false);
+        assert_eq!(code, Some(0), "{held}: {out} {err}");
+        assert!(!out.contains("as the header states"), "{held}: {out}");
+    }
     // Any other end: refused, saying why.
     for wrong in ["5", "7"] {
         let (code, out, err) = run(&["whole.jsonl"], "jwks.json", &args(&pinned(wrong)), true);
