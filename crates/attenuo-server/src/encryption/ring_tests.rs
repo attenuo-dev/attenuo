@@ -2664,3 +2664,21 @@ fn a_forget_while_the_kek_cannot_give_the_spare_back_lets_the_spare_go() {
     assert_eq!(ring.held_for_tests(), HeldView::default());
     assert_eq!(fx.rows.row(ACME, &spare).state, KeyRowState::Retired);
 }
+
+#[test]
+fn a_forget_during_a_failed_refresh_of_the_active_dek_answers_that_the_keys_were_dropped() {
+    let fx = Fx::new();
+    let ring = Arc::new(fx.ring(ACME));
+    let dek = dek_of(&fx.seal_and_write(&ring, ACME));
+    fx.wrapper.fail_all(Some(WrapErrorKind::Unavailable));
+    fx.clock.advance(Duration::from_secs(1000));
+    forget_on_call(&fx, &ring, 1);
+    let rows = fx.rows.all(ACME).len();
+    assert!(matches!(
+        ring.seal_value(&cell(ACME), b"value"),
+        Err(RingError::Dropped)
+    ));
+    fx.wrapper.on_unwrap(None);
+    assert_eq!(fx.rows.all(ACME).len(), rows, "no key made");
+    assert_eq!(fx.rows.row(ACME, &dek).state, KeyRowState::Retired);
+}
