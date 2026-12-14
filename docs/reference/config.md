@@ -273,6 +273,8 @@ The server refuses to start on a rule above that is broken, on a secret that is 
 
 **Reload.** `[[audit.export]]` is read at start only. Changing it needs a restart. At shutdown each sink keeps delivering for the same grace as `[audit.sink]` (5 s), and what it does not deliver goes out after the next start.
 
+**Which chain.** The platform config's sinks stream the default chain. With tenancy on, a tenant's own sinks stream its chain, and the platform chain has no sink yet: a `chain` key in `[[audit.export]]` is not taken (an unknown key, refused at start). Read the platform chain with `GET /admin/platform/audit/export` or `attenuo audit export --platform` ([The platform chain](http-api.md#the-platform-chain)).
+
 **Watching it.** `GET /admin/audit/export/sinks` ([HTTP API](http-api.md#admin)), the `audit_export_*` [metrics](http-api.md#metrics), and `checks.audit_export` in `/readyz`, which reports `"degraded"` but never makes readiness fail and names no sink. The server logs a warning when a sink becomes degraded and a line when it recovers. A prune a sink holds back increments `audit_export_prune_holds_total{sink}` and sets the sink's `prune_held_at`.
 
 ## `[store]`

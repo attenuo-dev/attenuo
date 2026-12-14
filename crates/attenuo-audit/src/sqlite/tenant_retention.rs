@@ -663,7 +663,7 @@ impl AuditRetention for TenantRetention<'_> {
         // fails an export that reaches into it, as on Postgres: the export would carry the
         // source's signatures as if the store had checked them. A range wholly in the
         // tenant's own section holds nothing of it.
-        {
+        let stored = {
             let conn = self.audit.read_conn()?;
             let stored = stored_chain(&conn, &self.tenant)?;
             if from < stored.meta().v2_from_seq() {
@@ -677,7 +677,8 @@ impl AuditRetention for TenantRetention<'_> {
                     ));
                 }
             }
-        }
+            stored
+        };
         let anchor = self.newest_anchor()?.map(|a| a.anchor);
         let floor = anchor.as_ref().map(|a| a.through_seq);
         if floor.is_some_and(|f| from <= f) {
@@ -687,8 +688,9 @@ impl AuditRetention for TenantRetention<'_> {
             )));
         }
         let header_anchor = anchor.filter(|a| from == a.through_seq + 1);
-        let header =
-            crate::ExportHeader::new(from, through, exported_at).with_anchor(header_anchor);
+        // The archive of a tenant's chain names the chain and its form (format v3).
+        let header = crate::ExportHeader::new_in(&stored, from, through, exported_at)
+            .with_anchor(header_anchor);
         out.write_all(crate::header_line(&header).as_bytes())
             .map_err(io)?;
         let mut next = from;

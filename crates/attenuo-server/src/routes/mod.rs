@@ -8,6 +8,7 @@ pub mod extract;
 pub mod keys;
 pub mod ops;
 pub mod page;
+pub mod platform_chain;
 pub mod policies;
 pub mod renew;
 pub mod retention;
@@ -325,7 +326,7 @@ pub fn is_reserved_subject(subject: &str) -> bool {
 /// off they stay in the default chain, as before. `platform.access` is not among them: its
 /// tenant's record goes to the tenant's chain and its second record to the platform chain
 /// (`crate::tenancy::access`).
-pub(crate) const PLATFORM_TOOLS: [&str; 9] = [
+pub(crate) const PLATFORM_TOOLS: [&str; 10] = [
     "admin.operators.reload",
     "admin.tls.reload",
     "admin.tenants.reload",
@@ -335,6 +336,7 @@ pub(crate) const PLATFORM_TOOLS: [&str; 9] = [
     "admin.console.logout",
     "admin.console.step_up",
     "admin.console.sessions.revoke",
+    "admin.platform.keys.reload",
 ];
 
 /// Whether `tool` is one of [`PLATFORM_TOOLS`].

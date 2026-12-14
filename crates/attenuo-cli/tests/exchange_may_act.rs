@@ -203,7 +203,10 @@ async fn no_delegation_makes_a_token_nobody_may_exchange() {
         let out = run(v).await;
         let err = String::from_utf8_lossy(&out.stderr).to_string();
         assert!(err.contains("the export is filtered"), "{name}: {err}");
-        refusals.push((out.status.code(), err));
+        // The message names the file it is about; the rest must be the same for all three.
+        let file = path.display().to_string();
+        assert!(err.contains(&file), "{name}: {err}");
+        refusals.push((out.status.code(), err.replace(&file, "<file>")));
     }
     assert!(refusals.windows(2).all(|w| w[0] == w[1]), "{refusals:?}");
     let (c, path) = verify_file("all.jsonl", &[]);

@@ -4774,3 +4774,75 @@ async fn a_retire_on_postgres_commits_its_record_and_its_row_together() {
         1
     );
 }
+
+/// `POST /admin/platform/keys/reload` on the leader `node`, as a request of the term it
+/// serves, by the operator of the tests.
+async fn reload_platform_keys_on(node: &Node) -> Result<Value, crate::error::ApiError> {
+    let state = Arc::clone(node.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        async move {
+            super::platform_keys::reload_platform_keys(
+                axum::extract::State(state),
+                axum::Extension(crate::operators::AdminIdentity::legacy()),
+                crate::routes::extract::Body(axum::body::Bytes::new()),
+            )
+            .await
+            .map(|j| j.0)
+        },
+    )
+    .await
+}
+
+/// After a rotation of the platform key on the leader, a standby
+/// (which does not reload, so it holds the key it started with) checks the digests in force
+/// with the platform key its files hold now: its report has them verified and no drift, not
+/// every set drifting until it restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standby_checks_the_digests_in_force_with_the_platform_key_of_its_files() {
+    let Some(db) =
+        Db::new("a_standby_checks_the_digests_in_force_with_the_platform_key_of_its_files").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let a = db.start("a", &url).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let b = db.start("b", &url).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    let report = db.report_of(&b).await;
+    assert_eq!(report["in_force_verified"], true, "{report}");
+    assert_eq!(report["drift"], json!([]), "{report}");
+    let first = b
+        .state()
+        .platform_chain()
+        .signer()
+        .expect("the platform key")
+        .kid();
+    // The rotation, on the files both nodes read, then the leader's reload.
+    let signing = db.platform_key();
+    let previous = signing.parent().unwrap().join(super::keys::PREVIOUS_DIR);
+    std::fs::create_dir_all(&previous).unwrap();
+    std::fs::rename(&signing, previous.join("1.pem")).unwrap();
+    let key = attenuo_token::Issuer::generate(
+        crate::state::issuer_config(a.state().tenancy().unwrap().platform()).unwrap(),
+    );
+    std::fs::write(&signing, key.private_key_pem()).unwrap();
+    let body = reload_platform_keys_on(&a).await.expect("reloaded");
+    assert_eq!(body["changed"], true, "{body}");
+    // The reload's own record is signed with the key in force before it; the leader's next
+    // one with the new key.
+    assert_eq!(newest_in_force(&db).await.kid, first);
+    reload_tenants_on(&a).await.expect("reloaded");
+    assert_eq!(newest_in_force(&db).await.kid, key.key_id());
+    // The standby still holds the first key in memory.
+    assert_eq!(
+        b.state().platform_chain().signer().map(|s| s.kid()),
+        Some(first)
+    );
+    let report = db.report_of(&b).await;
+    assert_eq!(report["in_force_verified"], true, "{report}");
+    assert_eq!(report["drift"], json!([]), "{report}");
+}

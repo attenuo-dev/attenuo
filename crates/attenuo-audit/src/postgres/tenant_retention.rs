@@ -638,12 +638,13 @@ impl AuditRetention for PgTenantRetention<'_> {
         // leave them out. A range wholly in the tenant's own section holds nothing of it.
         let inner = &self.audit.inner;
         let chain_trust = inner.trust_of(&self.tenant);
-        inner.store.tenant_fenced_snapshot(&self.tenant, |tx| {
+        let stored = inner.store.tenant_fenced_snapshot(&self.tenant, |tx| {
             let stored = super::tenant_chain::stored_in(tx, &self.tenant)?;
             if from >= stored.meta().v2_from_seq() {
-                return Ok(());
+                return Ok(stored);
             }
-            trust::refuse_imported_unverified(tx, &chain_trust, &stored, "an export")
+            trust::refuse_imported_unverified(tx, &chain_trust, &stored, "an export")?;
+            Ok(stored)
         })?;
         let anchor = self.newest_anchor()?.map(|a| a.anchor);
         let floor = anchor.as_ref().map(|a| a.through_seq);
@@ -654,8 +655,9 @@ impl AuditRetention for PgTenantRetention<'_> {
             )));
         }
         let header_anchor = anchor.filter(|a| from == a.through_seq + 1);
-        let header =
-            crate::ExportHeader::new(from, through, exported_at).with_anchor(header_anchor);
+        // The archive of a tenant's chain names the chain and its form (format v3).
+        let header = crate::ExportHeader::new_in(&stored, from, through, exported_at)
+            .with_anchor(header_anchor);
         out.write_all(crate::header_line(&header).as_bytes())
             .map_err(io)?;
         let mut next = from;

@@ -320,3 +320,68 @@ fn parser_rejects_garbage_unknown_lines_and_foreign_formats() {
     let r = verify_export(&e, &keys).unwrap();
     assert!(r.report.ok && !r.truncated);
 }
+
+/// Format v3: a chain other than the default one is named in the header, in fixed bytes
+/// (canonical JSON, members sorted); the default chain's header is the v2 header with no
+/// `chain` member, byte for byte as `ExportHeader::new` writes it.
+#[test]
+fn a_v3_header_names_its_chain_in_fixed_bytes() {
+    let at = "2026-12-01T00:00:00Z";
+    let platform = attenuo_audit::ChainRef::of(&attenuo_core::TenantId::platform());
+    let line = header_line(&ExportHeader::new_in(&platform, 1, 5, at.into()));
+    assert_eq!(
+        line,
+        "{\"chain\":{\"base_seq\":0,\"genesis_version\":2,\"tenant\":\"platform\",\
+         \"v2_from_seq\":1},\"exported_at\":\"2026-12-01T00:00:00Z\",\
+         \"format\":\"attenuo-audit-export-v3\",\"from\":1,\"to\":5,\"type\":\"header\"}\n"
+    );
+    let default = attenuo_audit::ChainRef::default_chain();
+    assert_eq!(
+        header_line(&ExportHeader::new_in(&default, 1, 5, at.into())),
+        header_line(&ExportHeader::new(1, 5, at.into()))
+    );
+    assert_eq!(
+        header_line(&ExportHeader::new(1, 5, at.into())),
+        "{\"exported_at\":\"2026-12-01T00:00:00Z\",\"format\":\"attenuo-audit-export-v2\",\
+         \"from\":1,\"to\":5,\"type\":\"header\"}\n"
+    );
+}
+
+/// The format and the `chain` member go together: a v2 header that names a chain, a v3
+/// header that names none, a chain that is not a tenant's name, and an unknown member of
+/// `chain` are each refused as the file is read. A v3 export is read only as the chain it
+/// names.
+#[test]
+fn a_header_and_its_format_must_agree_on_the_chain() {
+    let v3 = "{\"chain\":{\"base_seq\":0,\"genesis_version\":2,\"tenant\":\"alpha\",\
+              \"v2_from_seq\":1},\"exported_at\":\"2026-12-01T00:00:00Z\",\
+              \"format\":\"attenuo-audit-export-v3\",\"from\":1,\"to\":0,\"type\":\"header\"}\n";
+    let export = parse_export(v3).unwrap();
+    let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+    let beta = attenuo_core::TenantId::parse("beta").unwrap();
+    assert_eq!(
+        attenuo_audit::chain_of_export(&export, Some(&alpha)).unwrap(),
+        attenuo_audit::ChainRef::of(&alpha)
+    );
+    assert!(attenuo_audit::chain_of_export(&export, Some(&beta)).is_err());
+    assert!(attenuo_audit::chain_of_export(&export, None).is_err());
+    for bad in [
+        v3.replace("attenuo-audit-export-v3", "attenuo-audit-export-v2"),
+        "{\"exported_at\":\"2026-12-01T00:00:00Z\",\"format\":\"attenuo-audit-export-v3\",\
+         \"from\":1,\"to\":0,\"type\":\"header\"}\n"
+            .to_owned(),
+        v3.replace("\"alpha\"", "\"default\""),
+        v3.replace("\"alpha\"", "\"Not A Name\""),
+        v3.replace("\"base_seq\":0,", "\"base_seq\":0,\"extra\":1,"),
+    ] {
+        assert!(parse_export(&bad).is_err(), "{bad}");
+    }
+    // A v2 export (no `chain`) is the default chain's, or the native chain the reader names.
+    let v2 = "{\"exported_at\":\"2026-12-01T00:00:00Z\",\"format\":\"attenuo-audit-export-v2\",\
+              \"from\":1,\"to\":0,\"type\":\"header\"}\n";
+    let export = parse_export(v2).unwrap();
+    assert_eq!(
+        attenuo_audit::chain_of_export(&export, None).unwrap(),
+        attenuo_audit::ChainRef::default_chain()
+    );
+}

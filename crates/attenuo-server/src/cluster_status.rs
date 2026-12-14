@@ -706,6 +706,12 @@ pub(crate) struct OnDisk {
     /// `key_duplicate`, `keys_signer_failed`; its keys digest is [`UNREADABLE`]). A code
     /// only: no path, no `kid`, no key.
     pub(crate) key_errors: BTreeMap<String, &'static str>,
+    /// The public keys of the platform key as its files hold them now (signing and retired),
+    /// what a record of the digests in force is checked with in this node's report: a standby
+    /// does not reload, so the key in its memory is the one it started with. `None` when they
+    /// were not read (tenancy off, a Vault key, a read not ended in time) or cannot be.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) platform_keys: Option<attenuo_audit::CheckpointKeys>,
 }
 
 impl OnDisk {
@@ -823,6 +829,7 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
     let mut tenant_errors = BTreeMap::new();
     let mut guard_error = None;
     let mut key_errors = BTreeMap::new();
+    let mut platform_keys = None;
     if let Some(tenancy) = state.tenancy().cloned() {
         // The platform guard: the bytes of `guard_policies` as a guard reload reads them (the
         // same path checks and bound), nothing parsed. A guard file that cannot be read is
@@ -843,7 +850,8 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
             .blocking(move |_| reading.files_states())
             .await
             .map_err(|e| format!("tenants: {e}"))?;
-        let keys = keys_on_disk(state, &tenancy, &found).await;
+        let (keys, platform_read) = keys_on_disk(state, &tenancy, &found).await;
+        platform_keys = platform_read;
         d.0.retain(|k, _| !k.starts_with(TENANT_PREFIX) && !k.starts_with(TENANT_KEYS_PREFIX));
         for (name, state) in found {
             let digest = state.map(|(digest, _)| digest).unwrap_or_else(|e| {
@@ -882,6 +890,7 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
         tenant_errors,
         guard_error,
         key_errors,
+        platform_keys,
     })
 }
 
@@ -898,12 +907,16 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
 /// time and all within [`crate::tenancy::key_reload::KEY_READ_DEADLINE`]; a read not ended by
 /// then is [`UNCHECKED`], and goes on on its thread. A tenant whose files a read of an earlier
 /// report still reads is [`UNCHECKED`] too, and not read again, so late reads never pile up.
-/// A key is never made here, and only `kid`s leave a read, never a key.
+/// A key is never made here, and only `kid`s and public keys leave a read, never a private
+/// key. With the digests, the public keys of the platform key read, if it was.
 async fn keys_on_disk(
     state: &Arc<AppState>,
     tenancy: &Arc<crate::tenancy::Tenancy>,
     found: &crate::tenancy::FilesStates,
-) -> BTreeMap<String, Result<String, &'static str>> {
+) -> (
+    BTreeMap<String, Result<String, &'static str>>,
+    Option<attenuo_audit::CheckpointKeys>,
+) {
     use crate::tenancy::key_reload::{KEY_READS_AT_ONCE, KEY_READ_DEADLINE};
     let (mut out, to_read) = keys_to_read(tenancy.key_source(), found);
     #[cfg(not(test))]
@@ -931,10 +944,17 @@ async fn keys_on_disk(
         });
     }
     let until = tokio::time::Instant::now() + deadline;
+    let mut platform = None;
     loop {
         match tokio::time::timeout_at(until, reads.join_next()).await {
-            Ok(Some(Ok((name, digest)))) => {
-                out.insert(name, digest);
+            Ok(Some(Ok((name, read)))) => {
+                out.insert(
+                    name,
+                    read.map(|(digest, keys)| {
+                        platform = platform.take().or(keys);
+                        digest
+                    }),
+                );
             }
             // A read that panicked: its tenant stays not read.
             Ok(Some(Err(_))) => {}
@@ -945,7 +965,7 @@ async fn keys_on_disk(
             }
         }
     }
-    out
+    (out, platform)
 }
 
 /// The keys digests of [`keys_on_disk`] that need no read, and the names whose key files it
@@ -1012,8 +1032,12 @@ impl ReportKeyRead {
     }
 
     /// Read the key files (blocking): their keys digest, [`NOKEY`] with no signing key file, or
-    /// the error code of why they cannot be read.
-    fn read(&self, metrics: &Arc<crate::metrics::Metrics>) -> Result<String, &'static str> {
+    /// the error code of why they cannot be read; with the digest, the platform key's public
+    /// keys when these are the platform chain's files.
+    fn read(
+        &self,
+        metrics: &Arc<crate::metrics::Metrics>,
+    ) -> Result<(String, Option<attenuo_audit::CheckpointKeys>), &'static str> {
         #[cfg(test)]
         {
             let hook = self
@@ -1038,9 +1062,13 @@ impl ReportKeyRead {
                 .read_files_for_report(&tenant, config)
                 .unwrap_or(Ok(None))
         };
+        let platform = self.name == attenuo_core::tenant::PLATFORM;
         match read {
-            Ok(None) => Ok(NOKEY.to_owned()),
-            Ok(Some(keys)) => Ok(keys_digest(&keys)),
+            Ok(None) => Ok((NOKEY.to_owned(), None)),
+            Ok(Some(keys)) => Ok((
+                keys_digest(&keys),
+                platform.then(|| keys.checkpoint_keys.clone()),
+            )),
             Err(e) => Err(e.code()),
         }
     }
@@ -2513,14 +2541,27 @@ pub(crate) fn check_in_force(
     row: &attenuo_audit::InForceRecord,
     issuer: &attenuo_audit::CheckpointKeys,
 ) -> Result<(), InForceCheck> {
+    check_in_force_with(state, row, issuer, None)
+}
+
+/// [`check_in_force`] under `platform`, the platform key's public keys as its files hold them
+/// now, in place of the key in memory (the node's report); the key in memory when `None`.
+#[cfg(feature = "postgres")]
+fn check_in_force_with(
+    state: &AppState,
+    row: &attenuo_audit::InForceRecord,
+    issuer: &attenuo_audit::CheckpointKeys,
+    platform: Option<&attenuo_audit::CheckpointKeys>,
+) -> Result<(), InForceCheck> {
     let chain = state.platform_chain();
     if !chain.is_enabled() {
         return row.verify(issuer).map_err(InForceCheck::Unverified);
     }
+    let memory = chain.checkpoint_keys();
     check_enabled(
         row,
         issuer,
-        chain.checkpoint_keys().as_ref(),
+        platform.or(memory.as_ref()),
         chain.pre_enable_in_force(),
     )
 }
@@ -2823,10 +2864,12 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Vec<String>) {
     let mut verified: Option<bool> = None;
     #[cfg(feature = "postgres")]
     if let (Ok(f), Some(row)) = (&files, &in_force) {
+        // Under the keys the files hold now, the platform key's too: a standby does not
+        // reload, and a leader's rotation signs the record with the new key.
         let ok = f
             .keys
             .as_ref()
-            .is_some_and(|k| check_in_force(state, row, k).is_ok());
+            .is_some_and(|k| check_in_force_with(state, row, k, f.platform_keys.as_ref()).is_ok());
         verified = Some(ok);
         match Digests::parse(&row.digests) {
             Some(old) if ok => drift = f.digests.drift(&old),
@@ -3248,6 +3291,7 @@ mod tests {
             tenant_errors: BTreeMap::new(),
             guard_error: None,
             key_errors: BTreeMap::new(),
+            platform_keys: None,
         };
         let leadership = crate::cluster::Leadership::manual(None);
         let read = files("1");
