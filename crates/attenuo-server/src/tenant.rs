@@ -1029,6 +1029,9 @@ mod tests {
         "tenant.rs",
         "tenancy/admin.rs",
         "tenancy/key_reload.rs",
+        // The platform chain's keys reload (`POST /admin/platform/keys/reload`), a platform
+        // route: it reads the platform chain's keys and puts new ones on it, in the store.
+        "tenancy/platform_keys.rs",
         // The store's tenancy rules at a start and at a takeover, and the platform key.
         "tenancy/platform.rs",
         // The platform guard's reload (plan PR 9), a platform route (`POST /admin/guard/reload`),
@@ -1139,6 +1142,9 @@ mod tests {
         // The store's tenancy rules at a start and at a takeover: platform code that reads the
         // store's tenancy state and writes the platform chain, never for a request.
         "tenancy/platform.rs",
+        // The platform chain's keys reload (`POST /admin/platform/keys/reload`), a platform
+        // route: it reads the keys the platform chain holds and installs new ones in the store.
+        "tenancy/platform_keys.rs",
         // The name guard: the table of tenant names is the platform's (no tenant's handle
         // reads it), and what a retired name would take over is counted across a tenant that
         // is not served. Its route is a platform admin's, for a tenant with no `TenantState`.

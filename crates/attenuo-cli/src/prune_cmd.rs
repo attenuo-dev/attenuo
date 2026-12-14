@@ -327,6 +327,7 @@ async fn export_archive(client: &Client, from: u64, through: u64, tmp: &Path) ->
 
     let file = create_partial(tmp, true)?;
     let path = crate::export_path(
+        &crate::AuditChain::Default,
         Some(from),
         Some(through),
         &attenuo_audit::RecordFilter::default(),

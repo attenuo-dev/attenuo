@@ -143,6 +143,24 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> TenantScoped<S> {
         let kids: Vec<String> = kids.into_iter().map(str::to_owned).collect();
         self.inner.chain_check_kids(&self.tenant, &kids)
     }
+
+    /// This handle's chain in the form the store holds it ([`AuditChainsIn::chain_meta`]):
+    /// the default chain for the default tenant; a tenant's chain (or the platform chain) as
+    /// its `chain_meta` row gives it, or as the store starts it while it has none. What an
+    /// export of the chain names in its header ([`crate::ExportHeader::new_in`]).
+    ///
+    /// # Errors
+    ///
+    /// A store fault, or [`AuditError::ChainNotServed`] for a stored form no chain may have.
+    pub fn chain(&self) -> Result<crate::ChainRef, AuditError> {
+        let Some(t) = self.other_chain() else {
+            return Ok(crate::ChainRef::default_chain());
+        };
+        match self.inner.chain_meta(t)? {
+            None => Ok(crate::ChainRef::of(t)),
+            Some(meta) => crate::ChainRef::with_meta(t, meta).map_err(AuditError::ChainNotServed),
+        }
+    }
 }
 
 impl<S: LeaseRegistryIn + ?Sized> TenantScoped<S> {

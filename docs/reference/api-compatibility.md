@@ -1,6 +1,6 @@
 # API compatibility before 1.0
 
-attenuo is pre-alpha at version 0.4.0. Versions follow SemVer 2.0, and before 1.0 a minor release may break things ([CONTRIBUTING](https://github.com/attenuo-dev/attenuo/blob/main/CONTRIBUTING.md#releases)). This page says what that means for each surface a client, a policy author or an operator codes against: what we try not to break, what may still change, how a change is announced, and what is not versioned at all yet. It describes what the code does on `main`, and where the code and this page disagree, the code is right.
+attenuo is pre-alpha at version 0.4.1. Versions follow SemVer 2.0, and before 1.0 a minor release may break things ([CONTRIBUTING](https://github.com/attenuo-dev/attenuo/blob/main/CONTRIBUTING.md#releases)). This page says what that means for each surface a client, a policy author or an operator codes against: what we try not to break, what may still change, how a change is announced, and what is not versioned at all yet. It describes what the code does on `main`, and where the code and this page disagree, the code is right.
 
 ## The rules
 
@@ -44,7 +44,7 @@ These constructions carry a version, and a verifier refuses any other value:
 | Signed checkpoint | domain string `attenuo-checkpoint-v1` | `crates/attenuo-audit/src/checkpoint.rs` |
 | Checkpoint and anchor of a tenant's chain | domain strings `attenuo-checkpoint-v2` and `attenuo-audit-anchor-v2`, also the first element of the signed array, which names the tenant next; a version 1 checkpoint is refused for a tenant's chain and a version 2 one for the default chain | `crates/attenuo-audit/src/checkpoint.rs` (`CHECKPOINT_CONTEXT_V2`, `ANCHOR_CONTEXT_V2`, `version_problem`) |
 | Genesis of a tenant's chain | tag `attenuo-genesis-v2`: the first entry's `prev_hash` is SHA-256 of `["attenuo-genesis-v2","<tenant>"]`; `chain_meta.genesis_version` = 2 | `crates/attenuo-audit/src/chain.rs` (`genesis_v2`, `CHAIN_GENESIS_VERSION`) |
-| Audit export | header `format: attenuo-audit-export-v2`; a `v1` export is refused with a message saying why | `crates/attenuo-audit/src/export.rs` |
+| Audit export | header `format: attenuo-audit-export-v2` for the default chain; `attenuo-audit-export-v3`, with a `chain` member naming the chain and its form, for any other chain (tenancy on); a `v1` export is refused with a message saying why | `crates/attenuo-audit/src/export.rs` |
 | Shipped checkpoint | `format: attenuo-shipped-checkpoint-v1` | `crates/attenuo-audit/src/shipped.rs` |
 | Token type | `typ: attenuo+jwt`, `typ: attenuo-approval+jwt` | `crates/attenuo-token` |
 | AuthZEN routes | `/access/v1/evaluation(s)`, `/access/v1/search/action` | prefix from AuthZEN 1.0 |

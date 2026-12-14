@@ -198,6 +198,7 @@ pub const STEP_UP_ROUTES: &[(&str, &str)] = &[
     ("POST", "/admin/tls/reload"),
     ("POST", "/admin/tenants/reload"),
     ("POST", "/admin/guard/reload"),
+    ("POST", "/admin/platform/keys/reload"),
     ("POST", "/admin/tenants/{tenant}/access"),
     ("POST", "/admin/tenants/{tenant}/retire"),
     ("POST", "/admin/budgets/refund"),

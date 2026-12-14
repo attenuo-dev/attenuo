@@ -48,6 +48,70 @@ pub const MAX_AUDIT_PAGE: usize = 1000;
 /// Page size of `GET /admin/audit` and `GET /admin/audit/checkpoints` without `limit`.
 pub const DEFAULT_AUDIT_PAGE: usize = 100;
 
+/// The chain an audit read route reads (the tenancy design, section 3.8): the chain's handle on
+/// the audit log, and whose chain it is, which gives the keys it is verified with. The default
+/// tenant's and every tenant's audit routes read through the view of their tenant
+/// ([`ChainView::of_tenant`]), the platform's audit routes through the platform chain's
+/// ([`crate::routes::platform_chain`]). The handlers read nothing else of a tenant: so one
+/// handler serves every chain, and the platform routes answer what their twins answer.
+#[derive(Clone)]
+pub(crate) struct ChainView {
+    /// The chain's handle: every call names the chain to the store.
+    pub(crate) audit: Arc<attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>>,
+    /// The tenant whose chain it is; `None` for the platform chain.
+    tenant: Option<Arc<TenantState>>,
+}
+
+impl ChainView {
+    /// The view of `tenant`'s chain.
+    pub(crate) fn of_tenant(tenant: &TenantCtx) -> Self {
+        Self {
+            audit: Arc::clone(&tenant.stores.audit),
+            tenant: Some(Arc::clone(tenant.state())),
+        }
+    }
+
+    /// The view of the platform chain, through its handle (`audit`, whose chain must be the
+    /// platform's).
+    pub(crate) fn of_platform(
+        audit: Arc<attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>>,
+    ) -> Self {
+        Self {
+            audit,
+            tenant: None,
+        }
+    }
+
+    /// The tenant whose chain this is; `None` for the platform chain.
+    pub(crate) fn tenant(&self) -> Option<&TenantState> {
+        self.tenant.as_deref()
+    }
+
+    /// The keys the chain's checkpoints and anchors are verified with, and their generation
+    /// (a keys reload swaps them): the tenant's checkpoint keys, or the platform key this node
+    /// installed on the platform chain (none while it holds none: every checkpoint is then
+    /// reported signed by an unknown key).
+    pub(crate) fn checkpoint_keys(&self, state: &AppState) -> (attenuo_audit::CheckpointKeys, u64) {
+        match &self.tenant {
+            Some(t) => {
+                let keys = t.keys();
+                (keys.checkpoint_keys.clone(), keys.generation())
+            }
+            None => state.platform_chain().checkpoint_keys_now(),
+        }
+    }
+
+    /// [`AppState::blocking`] with this view: `f` gets the server's state and the view.
+    pub(crate) async fn blocking<R, F>(&self, state: &Arc<AppState>, f: F) -> R
+    where
+        F: FnOnce(&AppState, &ChainView) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let view = self.clone();
+        state.blocking(move |s| f(s, &view)).await
+    }
+}
+
 /// Middleware: the request must carry `Authorization: Bearer <token>` with the token of an
 /// admin credential whose role is at least the one the route needs.
 ///
@@ -1469,6 +1533,16 @@ pub async fn audit_range(
     tenant: TenantCtx,
     Query(q): Query<AuditQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    audit_range_in(&state, ChainView::of_tenant(&tenant), q).await
+}
+
+/// [`audit_range`] on the chain `view`: the tenant's, or the platform's
+/// (`GET /admin/platform/audit`).
+pub(crate) async fn audit_range_in(
+    state: &Arc<AppState>,
+    tenant: ChainView,
+    q: AuditQuery,
+) -> Result<Json<Value>, ApiError> {
     if q.before.is_some() {
         return Err(page::removed(
             "before",
@@ -1501,13 +1575,13 @@ pub async fn audit_range(
         MAX_AUDIT_SCAN - 1
     };
     let (entries, next, head, first) = tenant
-        .blocking(&state, move |_, tenant| {
+        .blocking(state, move |_, tenant| {
             // Read before the entries: entries appended after it are outside this page.
-            let head = tenant.stores.audit.head()?.map_or(0, |h| h.seq);
+            let head = tenant.audit.head()?.map_or(0, |h| h.seq);
             let end = hi.min(head);
             // Nothing below the first retained seq is read: a range or cursor below a prune
             // boundary starts there (ascending) or ends there (descending).
-            let first = tenant.stores.audit.first_retained_seq()?;
+            let first = tenant.audit.first_retained_seq()?;
             let lo = lo.max(first);
             // One more than the page, to tell whether anything follows it.
             let fetch = limit + 1;
@@ -1520,7 +1594,6 @@ pub async fn audit_range(
                     } else {
                         let stop = start.saturating_add(span).min(end);
                         let entries = tenant
-                            .stores
                             .audit
                             .entries_matching(start, stop, &filter, order, fetch)?;
                         let next = match entries.get(limit) {
@@ -1538,7 +1611,6 @@ pub async fn audit_range(
                     } else {
                         let bottom = top.saturating_sub(span).max(lo);
                         let entries = tenant
-                            .stores
                             .audit
                             .entries_matching(bottom, top, &filter, order, fetch)?;
                         let next = match entries.get(limit) {
@@ -1610,24 +1682,42 @@ pub async fn audit_verify(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
 ) -> Result<Json<VerifyAnswer>, ApiError> {
-    let answer = tenant
-        .blocking(&state, move |_, tenant| {
-            let keys = tenant.keys();
-            let mut report = tenant
-                .stores
-                .audit
-                .verify_chain_signed(&keys.checkpoint_keys)?;
+    audit_verify_in(&state, ChainView::of_tenant(&tenant)).await
+}
+
+/// [`audit_verify`] on the chain `view`. The platform chain is verified under the platform
+/// key this node installed; it has no runs, so its span counts are always in agreement.
+pub(crate) async fn audit_verify_in(
+    state: &Arc<AppState>,
+    view: ChainView,
+) -> Result<Json<VerifyAnswer>, ApiError> {
+    let answer = view
+        .blocking(state, move |s, view| {
+            let (keys, generation) = view.checkpoint_keys(s);
+            #[cfg(test)]
+            if view.tenant().is_none() {
+                let hook = s
+                    .platform_chain()
+                    .after_verify_keys
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(h) = hook {
+                    h();
+                }
+            }
+            let mut report = view.audit.verify_chain_signed(&keys)?;
             // A key reload between taking the keys and reading the log can leave a checkpoint
             // signed by a key the snapshot does not hold yet: check once more with the keys
             // in force.
-            let now = tenant.keys();
-            if !report.ok && now.generation() != keys.generation() {
-                report = tenant
-                    .stores
-                    .audit
-                    .verify_chain_signed(&now.checkpoint_keys)?;
+            let (now, now_generation) = view.checkpoint_keys(s);
+            if !report.ok && now_generation != generation {
+                report = view.audit.verify_chain_signed(&now)?;
             }
-            let span_count_mismatches = tenant.stores.leases.span_count_mismatches()?;
+            let span_count_mismatches = match view.tenant() {
+                Some(tenant) => tenant.stores.leases.span_count_mismatches()?,
+                None => Vec::new(),
+            };
             Ok::<_, attenuo_audit::AuditError>(VerifyAnswer {
                 report,
                 span_counts_ok: span_count_mismatches.is_empty(),
@@ -1656,10 +1746,16 @@ pub async fn audit_checkpoint(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
 ) -> Result<Json<Value>, ApiError> {
-    let cp = tenant
-        .blocking(&state, |s, tenant| {
-            tenant.stores.audit.checkpoint_signed(s.now())
-        })
+    audit_checkpoint_in(&state, ChainView::of_tenant(&tenant)).await
+}
+
+/// [`audit_checkpoint`] on the chain `view`.
+pub(crate) async fn audit_checkpoint_in(
+    state: &Arc<AppState>,
+    view: ChainView,
+) -> Result<Json<Value>, ApiError> {
+    let cp = view
+        .blocking(state, |s, view| view.audit.checkpoint_signed(s.now()))
         .await?;
     let mut v = serde_json::to_value(&cp).map_err(ApiError::internal)?;
     v["hash"] = Value::String(cp.head_hash.clone());
@@ -1670,15 +1766,18 @@ pub async fn audit_checkpoint(
 const POLICY_RELOAD_TOOL: &str = "admin.policies.reload";
 
 /// The body of the single-entry routes; the shape is described on [`audit_entry`].
-fn entry_view(
-    state: &AppState,
-    tenant: &TenantState,
-    entry: AuditEntry,
-) -> Result<Value, ApiError> {
+fn entry_view(state: &AppState, view: &ChainView, entry: AuditEntry) -> Result<Value, ApiError> {
     let fmt = |t: time::OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
     let now = state.now();
     let mut lease_states = Vec::with_capacity(entry.record.leases.len());
-    for lease in &entry.record.leases {
+    // The platform chain's records name no lease of any tenant: no lease store is read for
+    // them, and `lease_states` stays empty.
+    let leases = view
+        .tenant()
+        .map(|t| (t, entry.record.leases.as_slice()))
+        .into_iter()
+        .flat_map(|(t, leases)| leases.iter().map(move |l| (t, l)));
+    for (tenant, lease) in leases {
         let state_of = match tenant.stores.leases.get(lease)? {
             None => json!({
                 "lease_id": lease,
@@ -1704,9 +1803,8 @@ fn entry_view(
         };
         lease_states.push(state_of);
     }
-    let covered = tenant.stores.audit.checkpoint_covering(entry.seq)?;
-    let reloaded = tenant
-        .stores
+    let covered = view.audit.checkpoint_covering(entry.seq)?;
+    let reloaded = view
         .audit
         .first_entry_after(
             entry.seq,
@@ -1745,7 +1843,16 @@ fn entry_view(
 pub async fn audit_entry(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
-    Path(mut params): Path<HashMap<String, String>>,
+    Path(params): Path<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    audit_entry_in(&state, ChainView::of_tenant(&tenant), params).await
+}
+
+/// [`audit_entry`] on the chain `view`.
+pub(crate) async fn audit_entry_in(
+    state: &Arc<AppState>,
+    tenant: ChainView,
+    mut params: HashMap<String, String>,
 ) -> Result<Json<Value>, ApiError> {
     let seq: u64 = param(&mut params, "seq")?.parse().map_err(|_| {
         ApiError::bad_request(
@@ -1754,9 +1861,9 @@ pub async fn audit_entry(
         )
     })?;
     tenant
-        .blocking(&state, move |s, tenant| {
-            let Some(entry) = tenant.stores.audit.entry_at(seq)? else {
-                return Err(match tenant.stores.audit.newest_anchor()? {
+        .blocking(state, move |s, tenant| {
+            let Some(entry) = tenant.audit.entry_at(seq)? else {
+                return Err(match tenant.audit.newest_anchor()? {
                     Some(a) if seq <= a.anchor.through_seq => ApiError::audit_pruned(
                         format!(
                             "the audit entry at seq {seq} was pruned: the log starts at seq {} \
@@ -1787,17 +1894,26 @@ pub async fn audit_entry(
 pub async fn audit_record(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
-    Path(mut params): Path<HashMap<String, String>>,
+    Path(params): Path<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    audit_record_in(&state, ChainView::of_tenant(&tenant), params).await
+}
+
+/// [`audit_record`] on the chain `view`.
+pub(crate) async fn audit_record_in(
+    state: &Arc<AppState>,
+    tenant: ChainView,
+    mut params: HashMap<String, String>,
 ) -> Result<Json<Value>, ApiError> {
     let id = param(&mut params, "id")?;
     let id = uuid::Uuid::parse_str(&id)
         .map_err(|_| ApiError::bad_request("invalid_request", "the record id must be a UUID"))?;
     tenant
-        .blocking(&state, move |s, tenant| {
+        .blocking(state, move |s, tenant| {
             // Records store the hyphenated lower-case form.
-            let Some(entry) = tenant.stores.audit.entry_by_record_id(&id.to_string())? else {
+            let Some(entry) = tenant.audit.entry_by_record_id(&id.to_string())? else {
                 // A record id carries no time, so a pruned id cannot be told from an unknown one.
-                return Err(match tenant.stores.audit.newest_anchor()? {
+                return Err(match tenant.audit.newest_anchor()? {
                     Some(a) => ApiError::not_found(format!(
                         "no audit record with id {id}; the log was pruned through seq {} at {}: \
                          a record written before then is not in the log and may be in the \
@@ -1839,6 +1955,15 @@ pub async fn audit_checkpoints(
     tenant: TenantCtx,
     Query(q): Query<CheckpointsQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    audit_checkpoints_in(&state, ChainView::of_tenant(&tenant), q).await
+}
+
+/// [`audit_checkpoints`] on the chain `view`.
+pub(crate) async fn audit_checkpoints_in(
+    state: &Arc<AppState>,
+    tenant: ChainView,
+    q: CheckpointsQuery,
+) -> Result<Json<Value>, ApiError> {
     if q.before.is_some() {
         return Err(page::removed(
             "before",
@@ -1849,9 +1974,8 @@ pub async fn audit_checkpoints(
     let limit = page::limit(q.limit, DEFAULT_AUDIT_PAGE, MAX_AUDIT_PAGE)?;
     let before = page::decode(q.cursor.as_deref(), page::List::Checkpoints, dir)?;
     let mut checkpoints = tenant
-        .blocking(&state, move |_, tenant| {
+        .blocking(state, move |_, tenant| {
             tenant
-                .stores
                 .audit
                 .checkpoints_before(before.unwrap_or(u64::MAX), limit + 1)
         })
@@ -1934,6 +2058,19 @@ pub async fn audit_export(
     tenant: TenantCtx,
     Query(q): Query<ExportQuery>,
 ) -> Result<Response, ApiError> {
+    audit_export_in(state, ChainView::of_tenant(&tenant), q).await
+}
+
+/// [`audit_export`] on the chain `view`. The default chain's export is format
+/// `attenuo-audit-export-v2`, byte for byte as before tenants; the export of any other chain
+/// (a tenant's, or the platform's at `GET /admin/platform/audit/export`) is format
+/// `attenuo-audit-export-v3`, whose header names the chain and its form as the store holds it
+/// (`chain`: `tenant`, `genesis_version`, `base_seq`, `v2_from_seq`), read with the head.
+pub(crate) async fn audit_export_in(
+    state: Arc<AppState>,
+    tenant: ChainView,
+    q: ExportQuery,
+) -> Result<Response, ApiError> {
     use futures_util::stream;
 
     if q.from == Some(0) {
@@ -1942,11 +2079,12 @@ pub async fn audit_export(
             "`from` must be at least 1",
         ));
     }
-    let (head, anchor) = tenant
+    let (head, anchor, chain) = tenant
         .blocking(&state, move |_, tenant| {
             Ok::<_, AuditError>((
-                tenant.stores.audit.head()?,
-                tenant.stores.audit.newest_anchor()?,
+                tenant.audit.head()?,
+                tenant.audit.newest_anchor()?,
+                tenant.audit.chain()?,
             ))
         })
         .await?;
@@ -2002,7 +2140,7 @@ pub async fn audit_export(
     // From the first retained seq, the header carries the anchor that seq continues from.
     let header_anchor = anchor.filter(|a| from == a.through_seq + 1);
     let header = attenuo_audit::header_line(
-        &attenuo_audit::ExportHeader::new(from, to, exported_at)
+        &attenuo_audit::ExportHeader::new_in(&chain, from, to, exported_at)
             .with_filter(filter.clone())
             .with_anchor(header_anchor),
     );
@@ -2027,12 +2165,8 @@ pub async fn audit_export(
                         let f = filter.clone();
                         let page = tenant
                             .blocking(&state, move |_, tenant| {
-                                let entries =
-                                    tenant.stores.audit.range_filtered(next, to, &f, want)?;
-                                Ok::<_, AuditError>((
-                                    entries,
-                                    tenant.stores.audit.pruned_through()?,
-                                ))
+                                let entries = tenant.audit.range_filtered(next, to, &f, want)?;
+                                Ok::<_, AuditError>((entries, tenant.audit.pruned_through()?))
                             })
                             .await;
                         // A prune that commits during the export hides the rows it covers
@@ -2075,7 +2209,7 @@ pub async fn audit_export(
                     ExportPhase::Checkpoints => {
                         let cps = tenant
                             .blocking(&state, move |_, tenant| {
-                                tenant.stores.audit.checkpoints_between(from, to)
+                                tenant.audit.checkpoints_between(from, to)
                             })
                             .await;
                         let item = cps

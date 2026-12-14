@@ -1,5 +1,6 @@
-# Publishes the SDKs: the Python package `attenuo` to PyPI and `@attenuo/sdk` to npm. Not yet
-# exercised: it has not run on GitHub yet, so this file was checked locally only.
+# Publishes the SDKs: the Python package `attenuo` to PyPI and `@attenuo/sdk` to npm. It first
+# published both at 0.4.0, the npm package with a token. The npm job has not yet published
+# through trusted publishing: the next release is its first run.
 #
 # Triggers
 #   - push of a `v*` tag: a DRY RUN only. Both packages are built, tested and checked, and
@@ -15,9 +16,11 @@
 #   - PyPI: trusted publishing (OIDC), no token. The PyPI project must list this repository,
 #     workflow `release-packages.yml` and environment `pypi` as a trusted publisher. The
 #     upload job builds nothing: it uploads the files the check job built and checked.
-#   - npm: `npm publish --provenance --access public` with `NODE_AUTH_TOKEN` from the `npm`
-#     environment's `NPM_TOKEN` secret. The provenance statement is signed with the job's OIDC
-#     token (`id-token: write`).
+#   - npm: trusted publishing (OIDC), no token. The npm package must list this repository,
+#     workflow `release-packages.yml` and environment `npm` as a trusted publisher. npm takes
+#     the job's OIDC token (`id-token: write`) in place of a secret and signs the provenance
+#     statement with it. This needs npm 11.5.1 or newer, so the publish job runs Node 24 and
+#     checks the npm version first.
 #   Both publish jobs run in a GitHub environment (`pypi`, `npm`), so a required reviewer can be
 #   set on each. One-time setup and the manual fallback: docs/release/0.1.0.md, "Publish the SDKs".
 #
@@ -30,7 +33,7 @@
 #     `[build-system] requires` from the index. The tests and their unpinned dev dependencies
 #     run in the separate `python` job, which builds nothing that is published.
 #   - npm: `npm ci --ignore-scripts` in both npm jobs, so no dependency's install script runs,
-#     least of all in `typescript-publish`, which holds `id-token: write` and `NPM_TOKEN`. The
+#     least of all in `typescript-publish`, which holds `id-token: write`. The
 #     package's own `prepack` (the build) still runs at publish.
 #   How to regenerate the hashed file: CONTRIBUTING.md, "Release tooling".
 #
@@ -209,7 +212,7 @@ jobs:
       url: https://www.npmjs.com/package/@attenuo/sdk
     permissions:
       contents: read
-      id-token: write # npm provenance
+      id-token: write # npm trusted publishing and provenance
     defaults:
       run:
         working-directory: sdk/typescript
@@ -220,13 +223,21 @@ jobs:
       # No npm cache here: what is published is built from a clean install of the lockfile.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "24"
           registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or newer. An older npm would fail at the upload
+      # with an authentication error that does not say why, so fail here with the reason.
+      - name: npm is new enough for trusted publishing
+        run: |
+          have=$(npm --version)
+          if [ "$(printf '%s\n' 11.5.1 "$have" | sort -V | head -n 1)" != 11.5.1 ]; then
+            echo "::error::npm $have is older than 11.5.1, which trusted publishing needs"
+            exit 1
+          fi
       # --ignore-scripts: no dependency's install script runs in a job that holds
-      # `id-token: write` and, below, NPM_TOKEN (SR-83). None needs one: esbuild's postinstall
+      # `id-token: write` (SR-83). None needs one: esbuild's postinstall
       # only checks its platform binary, which comes in an optional dependency.
       - run: npm ci --ignore-scripts
       # `prepack` runs the build, so the tarball holds a fresh dist/.
+      # No token: npm exchanges the job's OIDC token for a short-lived publish credential.
       - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
