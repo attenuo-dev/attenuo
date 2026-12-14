@@ -190,6 +190,9 @@ pub struct TenantState {
     pub root_grants: Vec<RootGrant>,
     /// Trusted IdPs for hop-0 intake.
     pub idps: IdpRegistry,
+    /// `[[wag_issuers]]` (experimental, ADR-0042): empty without the feature, and always for a
+    /// tenant other than the default, whose file cannot hold the list yet.
+    pub(crate) wags: crate::idp::wag::WagRegistry,
     /// The agents allowed to authenticate at `POST /token` (`[[agents]]`) and the PEPs allowed
     /// to send unsigned chains or see diagnostics at AuthZEN (`[[peps]]`), validated, with
     /// their `private_key_jwt` keys. `POST /admin/agents/reload` swaps both at once; a request
@@ -245,6 +248,7 @@ pub(crate) struct TenantParts {
     pub(crate) client_rules: ClientRules,
     pub(crate) root_grants: Vec<RootGrant>,
     pub(crate) idps: IdpRegistry,
+    pub(crate) wags: crate::idp::wag::WagRegistry,
     pub(crate) clients: SharedClients,
     pub(crate) actor_trust: ActorTrustRegistry,
     pub(crate) oauth_discovery: Option<Arc<crate::discovery::Discovery>>,
@@ -282,6 +286,7 @@ impl TenantState {
             client_rules: p.client_rules,
             root_grants: p.root_grants,
             idps: p.idps,
+            wags: p.wags,
             clients: p.clients,
             actor_trust: p.actor_trust,
             oauth_discovery: p.oauth_discovery,

@@ -641,6 +641,57 @@ resources = { "https://mcp.example.com/github" = ["github"] }
 scopes = { "repo.read" = ["github:read_file", "github:list_*"] }
 ```
 
+## `[[wag_issuers]]`
+
+**Experimental.** It may change in any release; every change is announced in the CHANGELOG. Off unless at least one entry is set. See [ADR-0042](../decisions/0042-workload-authorization-grant-intake.md) and the [design](../design/wag-intake.md).
+
+Each entry trusts one Workload Identity Provider (WIP) that signs Workload Authorization Grants (WAGs), as described in draft-carleton-workload-authz-grant-02. An agent sends a WAG to `POST /token` with `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` and `assertion=<WAG>`, and gets a short-lived attenuo token for the workload, with no `[[agents]]` entry or `[[root_grants]]` entry of its own. The header `typ` `oauth-wag+jwt` sends the assertion to this path; any other `typ` goes to the ID-JAG path as before. Without an entry, nothing changes: such an assertion goes to the ID-JAG path too and is refused there (`typ_mismatch`).
+
+The run's agent id and originating subject are `subject_prefix` followed by the WAG's `sub`. The originating user block names the workload: `issuer` is the WAG's `iss`, `authenticated_at` its `iat`, and `attributes` holds the `attribute_claims` that are present plus `mfa = false`. A policy that expects a human user reads such a run as one without a second factor.
+
+The token holds at most the entry's `capabilities`. The request asks for capabilities with `authorization_details` or `scope`, as every `/token` request does. A request that sends only `resource` asks for the whole ceiling cut down to the servers of those resources. A request beyond the ceiling is refused with `invalid_scope` / `scope_exceeds_wag_ceiling`; a `resource` that leaves nothing of it with `invalid_scope` / `wag_ceiling_empty`. The token lives at most `[issuer] default_ttl_seconds`, `max_token_ttl_seconds` and until the WAG's `exp`, whichever is first. No refresh token is issued.
+
+Each WAG is used once: a second use of its `jti` from the same entry is refused with `replayed`, also after a restart on the same database. A refused request uses nothing up, so a corrected request can send the same WAG again. A WAG with a `cnf` claim is refused (`wag_cnf_unsupported`). An `actor_token` on a WAG request is refused (`actor_token_not_accepted`). A DPoP proof on the request binds the issued token to its key, as for every hop-0 request.
+
+The list is read at start only; a change needs a restart. A `tenant.toml` cannot hold it yet.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `profile` | | Required. The draft revision the entry follows. The only value is `draft-carleton-workload-authz-grant-02`; any other, or none, refuses to start. |
+| `issuer` | | Required. The exact `iss` of the WIP's WAGs, compared byte for byte (no trailing `/` added or removed, case kept). An `https://` URL with no query and no fragment; plain `http://` only for a loopback host. |
+| `jwks` | unset | The WIP's public keys, a JWK Set as JSON text, read with the rules of [`[[agents]] jwks`](#agents). Exactly one of `jwks` and `jwks_url`. |
+| `jwks_url` | unset | Where the WIP publishes its public keys, fetched with the rules of [`[[idps]] jwks_url`](#idps): `https://` (plain `http://` only to a loopback host), no redirects, at most one early refetch per 30 seconds on an unknown `kid`. No discovery: keys come only from here or from `jwks`, never from the WAG's header (`jku`, `jwk`, `x5u` and `x5c` are not read). |
+| `ca_pem_path` | unset | As [`[[idps]] ca_pem_path`](#idps), for this entry's `jwks_url` only. |
+| `allowed_algs` | `ES256`, `EdDSA`, `RS256` | Accepted signature algorithms. HMAC and `none` refuse to start. |
+| `subject_prefix` | | Required. Put before the WAG's `sub` to make the agent id and the subject. Must not be empty, hold a control character, start with `urn:attenuo:` (or be a start of it, or of `attenuo`), or be a start of another entry's prefix (or the other way round). No `[[agents]]` id, `[[root_grants]] agent` or `[[actor_trust]] subject_to_agent` target may start with it. |
+| `client_auth` | | Required, no default. `"none"`: the WAG alone; a request that also sends client credentials is refused (`client_auth_not_accepted`). `"platform"`: the request must also authenticate, with today's client methods and codes, as `platform_client` (`wag_platform_mismatch` for another client). |
+| `platform_client` | unset | With `client_auth = "platform"` only, and then required: an `[[agents]]` id. An agents reload that removes it is refused. |
+| `tenant_claim` | unset | For an issuer shared by several WIPs: the claim that tells them apart. With `tenant_value`. Entries with the same `issuer` must all set it, with the same claim name. A WAG without the claim is refused with `missing_claim`; one with another value with `tenant_mismatch`. |
+| `tenant_value` | unset | The value of `tenant_claim` for this entry. Different for each entry of one issuer, not empty. |
+| `capabilities` | | Required, not empty. The most a token from this entry may carry, written as in [`[[root_grants]] capabilities`](#rootgrants), with the same limit split and conflict rules. |
+| `attribute_claims` | `[]` | Claims of the WAG copied into `originating_user.attributes` when present. `nickname` may not be named (it is for display only), nor `iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, `jti`, `scope` or `mfa`. |
+| `max_assertion_lifetime_seconds` | `300` | A WAG's `exp` minus `iat` must be at most this, else `wag_lifetime_too_long`. Between 1 and 3600. |
+| `max_token_ttl_seconds` | `300` | The most the issued token may live. Positive. |
+| `clock_skew_seconds` | `60` | Leeway for `exp`, `iat` and `nbf`. |
+| `jwks_ttl_seconds` | `300` | How long fetched keys are used. Positive. |
+
+A WAG must carry `iss`, `sub`, `aud`, `exp`, `iat` and `jti`. `aud` must be `[issuer] issuer`, as a string or a one-element array; the token endpoint URL is not accepted. `sub` must not be empty, longer than 255 bytes, or hold a control character (`wag_subject_invalid`). `nickname` is never read, logged or recorded.
+
+Each issued token gets one `token.root` audit record, with `credential` = `wag`, `idp` = the WAG's `iss`, `agent_auth` = `wag` (or the platform client's method), and a `wag` member in its arguments: the `profile`, the raw `sub`, and the `tenant` value when the entry has one. Refusals are not audited.
+
+The server refuses to start when two entries could match one WAG (the same `issuer` without `tenant_claim`, with different claim names, or with the same value), and on any rule in the table above. Each entry logs a warning at start that the feature is experimental. An issuer may be both an `[[idps]]` entry and a `[[wag_issuers]]` entry; the header `typ` keeps the two kinds of credential apart.
+
+```toml
+[[wag_issuers]]
+profile = "draft-carleton-workload-authz-grant-02"
+issuer = "https://agents.example.com"
+jwks_url = "https://agents.example.com/.well-known/jwks.json"
+subject_prefix = "wag/agents.example.com/"
+client_auth = "none"
+capabilities = ["tickets:read_*", "tickets:add_comment"]
+attribute_claims = ["roles"]
+```
+
 ## `[[agents]]`
 
 Agents (OAuth clients) that may present user credentials at `POST /token`, and that authenticate as the `actor` of an exchange with client credentials. With none configured, every request that authenticates with client credentials is rejected (`no_agents_configured`); an agent that authenticates with an `actor_token` from `[[actor_trust]]` needs no entry here.

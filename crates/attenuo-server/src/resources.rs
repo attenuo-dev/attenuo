@@ -156,6 +156,11 @@ impl ResourceIndicators {
         Ok(())
     }
 
+    /// The server whose canonical URL `resource` is, if it is one.
+    pub(crate) fn server_of(&self, resource: &str) -> Option<&str> {
+        self.servers.get(resource).map(String::as_str)
+    }
+
     /// Check that the new token's capabilities name the server of each resource asked for
     /// ([`CapabilitySet::names_server`]): a token bound to an endpoint it can do nothing at is
     /// a mistake the caller should hear about. Only for resources [`Self::check_request`]

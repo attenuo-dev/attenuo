@@ -134,15 +134,19 @@ fn build_checked(
 
     // Every client of the tenant is made under the egress rule.
     let egress = tenancy.egress().clone();
-    let (idps, actor_trust, client_rules, clients) =
+    let (idps, wags, actor_trust, client_rules, clients) =
         crate::idp::jwks::with_egress(&egress, name, || -> anyhow::Result<_> {
             let idps = crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
+            // Empty: a tenant file cannot hold `[[wag_issuers]]` yet (`spec::as_config`). Built
+            // here so that a later change only has to fill it, with the tenant's issuer as the
+            // `aud` and its egress rule around the key fetches.
+            let wags = crate::idp::wag::WagRegistry::from_config(&c)?;
             let actor_trust = crate::actor::ActorTrustRegistry::from_config(&c.actor_trust)?;
             let client_rules = crate::clientauth::ClientRules::from_config(&c)
                 .with_metrics(state.metrics.clone())
                 .with_clock(state.clock.clone());
             let (clients, _warnings) = client_rules.check(&c.agents, &c.peps, now)?;
-            Ok((idps, actor_trust, client_rules, clients))
+            Ok((idps, wags, actor_trust, client_rules, clients))
         })?;
     // Every key source of the tenant fetches under its egress rule, bound to it: one made
     // outside `with_egress` (on another thread, or lazily later) would be the platform's,
@@ -151,6 +155,7 @@ fn build_checked(
         name,
         idps.bound_to()
             .into_iter()
+            .chain(wags.bound_to())
             .chain(actor_trust.bound_to())
             .chain(clients.bound_to()),
     )?;
@@ -200,6 +205,7 @@ fn build_checked(
         client_rules,
         root_grants: c.root_grants.clone(),
         idps,
+        wags,
         clients: crate::clientauth::SharedClients::new(clients),
         actor_trust,
         oauth_discovery,

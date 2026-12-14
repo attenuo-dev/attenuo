@@ -155,6 +155,16 @@ pub(crate) async fn handle(
     // RFC 8707 `resource` (ADR-0032): before anything is verified or used up, as a malformed
     // request is refused.
     tenant.resource_indicators.check_request(&req.resource)?;
+    // A Workload Authorization Grant (ADR-0042): only with `[[wag_issuers]]` configured, and
+    // only for an assertion whose header `typ` says so. Without an entry nothing changes.
+    if req.grant_type == JWT_BEARER_GRANT_TYPE && tenant.wags.takes(credential) {
+        let wag = Wag {
+            assertion: credential,
+            actor_token: actor_token.is_some(),
+            client_assertion: assertion.as_deref(),
+        };
+        return handle_wag(state, tenant, headers, &req, wag, cert, mark, now).await;
+    }
 
     // The actor token is verified before anything else touches the request: it may need a
     // JWKS fetch, and it decides which agent this is.
@@ -572,6 +582,341 @@ pub(crate) async fn handle(
     let mut out = Json(ExchangeResponse::from_issued(&issued, now)).into_response();
     no_store(out.headers_mut());
     Ok(out)
+}
+
+/// What a WAG request carries besides its fields, for [`handle_wag`].
+struct Wag<'a> {
+    /// The WAG (`assertion`).
+    assertion: &'a str,
+    /// Whether the request also sent an `actor_token`.
+    actor_token: bool,
+    /// The request's client assertion, if any.
+    client_assertion: Option<&'a str>,
+}
+
+/// Hop 0 from a Workload Authorization Grant (ADR-0042, [`super::wag`]). Steps, in order:
+/// the entry from `iss` and the tenant claim (`untrusted_issuer`, `missing_claim`,
+/// `tenant_mismatch`, before any network call); a `cnf` claim (`wag_cnf_unsupported`); no
+/// `actor_token` (`actor_token_not_accepted`); the entry's `client_auth`: with `"none"` no
+/// client credential (`client_auth_not_accepted`), with `"platform"` the client authenticates
+/// with today's methods and codes as the entry's `platform_client` (`wag_platform_mismatch`
+/// for another), its assertion recorded as for every request; capabilities or `resource`
+/// requested (`no_capabilities_requested`); the WAG verified ([`super::wag::WagRegistry::verify`]);
+/// the principal (`subject_prefix` + `sub`); `[limits] token_requests_per_minute` for it; the
+/// DPoP or certificate binding of the token, as for every hop-0 request; the ceiling (the
+/// entry's `capabilities`, cut down to the servers of `resource` when it is sent;
+/// `wag_ceiling_empty`, `scope_exceeds_wag_ceiling`, the limit split and conflict codes); the
+/// TTL, at most `[issuer] default_ttl_seconds`, `max_token_ttl_seconds` and the WAG's `exp`
+/// (`credential_expired`); then the WAG is used once (`replayed`), the token issued, its lease
+/// registered and a `token.root` record written, with `credential` = `wag` and a `wag` member.
+/// A refusal before that last step uses the WAG up in no case.
+#[allow(clippy::too_many_arguments)]
+async fn handle_wag(
+    state: &Arc<AppState>,
+    tenant: &TenantCtx,
+    headers: &HeaderMap,
+    req: &IntakeRequest,
+    wag: Wag<'_>,
+    cert: Option<&ClientCertificate>,
+    mark: Option<&crate::limits::CallerMark>,
+    now: OffsetDateTime,
+) -> Result<Response, ApiError> {
+    use crate::config::WagClientAuth;
+    let registry = &tenant.wags;
+    let entry = registry.find(wag.assertion)?;
+    super::wag::refuse_cnf(wag.assertion)?;
+    if wag.actor_token {
+        return Err(invalid_request(
+            "actor_token_not_accepted",
+            "a Workload Authorization Grant is not presented with an actor_token",
+        ));
+    }
+    let presented = clientauth::presented(
+        headers,
+        req.client_id.as_deref(),
+        req.client_secret.as_deref(),
+        wag.client_assertion,
+        cert,
+    )?;
+    let client = match entry.config.client_auth {
+        WagClientAuth::None if presented => return Err(invalid_request(
+            "client_auth_not_accepted",
+            "this [[wag_issuers]] entry takes no client authentication (client_auth = \"none\")",
+        )),
+        WagClientAuth::None => None,
+        WagClientAuth::Platform => {
+            let clients = tenant.clients.snapshot();
+            let mut fetched = clients.agents.fetch_key(wag.client_assertion).await;
+            if let Some(id) = clientauth::certificate_client(
+                headers,
+                req.client_id.as_deref(),
+                req.client_secret.as_deref(),
+                wag.client_assertion,
+                cert,
+            ) {
+                clients
+                    .agents
+                    .fetch_certificate(&mut fetched, &[id], cert, now)
+                    .await;
+            }
+            let client = authenticate_client(
+                &clients.agents,
+                headers,
+                req,
+                (wag.client_assertion, &fetched),
+                cert,
+                now,
+            )?;
+            if entry.config.platform_client.as_deref() != Some(client.id()) {
+                return Err(clientauth::invalid_client(
+                    "wag_platform_mismatch",
+                    "the client authenticated, but not as the platform client of the \
+                     [[wag_issuers]] entry of this WAG's issuer",
+                ));
+            }
+            Some(client)
+        }
+    };
+    let agent_auth = client
+        .as_ref()
+        .map_or(super::wag::CREDENTIAL, |c| c.method().as_str());
+    let client_cert = client.as_ref().and_then(Authenticated::client_cert_audit);
+    let issuing =
+        crate::cert_binding::issuing_cert(state.cert_bound_tokens, client.as_ref()).cloned();
+    if issuing.is_some() && crate::dpop::header_proof(headers)?.is_some() {
+        return Err(crate::cert_binding::CertFailure::WithDpop { issuing: true }.into());
+    }
+    if let Some(client) = client {
+        client.check_before_commit(
+            state,
+            headers,
+            tenant.id(),
+            &tenant.path("/token"),
+            mark,
+            now,
+        )?;
+        let id = tenant.id().clone();
+        state
+            .blocking(move |s| client.commit(&s.replay, &id, now))
+            .await?;
+    }
+    let requested: CapabilitySet = req
+        .authorization_details
+        .iter()
+        .filter(|d| d.kind == AUTHORIZATION_DETAILS_TYPE)
+        .flat_map(|d| d.capabilities.iter().cloned())
+        .collect();
+    if requested.is_empty() && req.resource.is_empty() {
+        return Err(invalid_request(
+            "no_capabilities_requested",
+            format!("authorization_details must contain a `{AUTHORIZATION_DETAILS_TYPE}` entry with at least one capability (or use scope, or name a resource)"),
+        ));
+    }
+
+    let verified = registry.verify(entry, wag.assertion, now).await?;
+    let user = super::wag::originating_user(entry, &verified)?;
+    crate::routes::check_subject_text(state.records_refuse_nul(), &user.subject)?;
+    if crate::routes::is_reserved_subject(&user.subject) {
+        // Not reached: the prefix is checked at start. Fail closed.
+        return Err(ApiError::bad_request(
+            "invalid_grant",
+            "the credential's subject uses a prefix reserved for the server's own records",
+        )
+        .with_description("reserved_subject"));
+    }
+    let agent = verified.principal.clone();
+    // `[limits] token_requests_per_minute`, for the workload, before the DPoP proof, the
+    // lease registration, signing and the audit append.
+    state.limits.admit_agent(mark, tenant.id(), &agent)?;
+    let cnf = crate::cert_binding::bind_root(
+        &state.dpop,
+        issuing.as_ref(),
+        crate::dpop::header_proof(headers)?,
+        &state.dpop.expected_url_for(headers, &tenant.path("/token")),
+        tenant.id(),
+        now,
+    )?;
+    let binding = crate::cert_binding::Binding::of(cnf.as_ref());
+    let dpop_bound = binding.dpop();
+    let cert_not_after = crate::cert_binding::bound_not_after(cnf.as_ref(), issuing.as_ref(), now)
+        .map_err(crate::error::mint_refusal)?;
+
+    // The ceiling: the entry's capabilities, cut down to the servers of `resource` when the
+    // request names any. CPU work on the request: on the blocking pool (SR-123).
+    let servers: Vec<String> = req
+        .resource
+        .iter()
+        .filter_map(|r| tenant.resource_indicators.server_of(r).map(str::to_owned))
+        .collect();
+    let ceiling = entry.ceiling.clone();
+    let capabilities = state
+        .blocking(move |_| wag_narrow(&ceiling, &servers, &requested))
+        .await?;
+    tenant
+        .resource_indicators
+        .check_capabilities(&req.resource, &capabilities)?;
+    let resources = req.resource.clone();
+    let may_act = crate::config::resolve_may_act(None, req.may_act.clone())
+        .map_err(|e| invalid_request("may_act_exceeds_grant", e))?;
+
+    // The token never outlives the WAG, nor the entry's cap, nor the default TTL.
+    let default_ttl = tenant.keys().issuer.config().default_ttl;
+    let requested_ttl = req
+        .requested_ttl_seconds
+        .map(|s| Duration::seconds(i64::try_from(s).unwrap_or(i64::MAX)))
+        .unwrap_or(default_ttl);
+    let remaining = Duration::seconds(verified.expires_at - now.unix_timestamp());
+    if remaining < Duration::seconds(1) {
+        return Err(ApiError::bad_request(
+            "invalid_grant",
+            "the credential expires now; present a fresh one",
+        )
+        .with_description("credential_expired"));
+    }
+    let cap =
+        Duration::seconds(i64::try_from(entry.config.max_token_ttl_seconds).unwrap_or(i64::MAX));
+    let ttl = Some(requested_ttl.min(default_ttl).min(cap).min(remaining));
+
+    let wag_member = super::wag::audit_member(entry, &verified);
+    let replay_key = verified.replay_key.clone();
+    let replay_until = verified.replay_until;
+    let (agent_id, idp) = (agent.clone(), verified.issuer.clone());
+    let issued = tenant
+        .blocking(state, move |state, tenant| {
+            let issuer_keys = tenant.keys();
+            let issued = issuer_keys
+                .issuer
+                .issue_root_with(
+                    user,
+                    AgentId::new(agent_id.clone()),
+                    capabilities,
+                    ttl,
+                    now,
+                    &attenuo_token::IssueOptions {
+                        may_act,
+                        not_after: cert_not_after,
+                        cnf,
+                        resources,
+                    },
+                )
+                .map_err(crate::error::mint_refusal)?;
+            let keys = [(replay_key.as_str(), replay_until)];
+            if let Err(e) = tenant
+                .stores
+                .leases
+                .check_quota(attenuo_audit::QuotaKind::LiveLeases, now)
+            {
+                if matches!(e, attenuo_audit::AuditError::TenantQuotaExceeded { .. }) {
+                    state.replay.refuse_used(tenant.id(), &keys, now)?;
+                }
+                return Err(e.into());
+            }
+            state.replay.use_all_once(tenant.id(), &keys, now)?;
+            let unit = tenant.stores.recorded.begin_change();
+            register_issued(
+                tenant,
+                &*unit,
+                &issuer_keys.verifier,
+                &issued.token,
+                &issued.lease,
+                None,
+                issued.expires_at,
+                now,
+            )
+            .map_err(IssueError::of_root)?;
+            let mut args = json!({
+                "agent": agent_id,
+                "requested": issued.chain.hops[0].capabilities,
+                "credential": super::wag::CREDENTIAL,
+                "idp": idp,
+                "agent_auth": agent_auth,
+                "dpop_bound": dpop_bound,
+                "wag": wag_member,
+            });
+            binding.add_to(&mut args);
+            if !issued.resources.is_empty() {
+                args["resources"] = json!(issued.resources);
+            }
+            if let Some(c) = client_cert {
+                args["client_cert"] = c;
+            }
+            let record = issuance_record("token.root", &issued.chain, args, binding, None, now);
+            crate::routes::commit_issuance(
+                state,
+                tenant,
+                unit,
+                vec![record],
+                &issued.lease,
+                issued.expires_at,
+                now,
+            )?;
+            Ok::<_, ApiError>(issued)
+        })
+        .await?;
+    tracing::info!(
+        // Caller-controlled strings are Debug-formatted (SR-18). `nickname` is never logged.
+        subject = ?tenant.pipeline.subject_log().show(&agent),
+        idp = ?verified.issuer,
+        credential = super::wag::CREDENTIAL,
+        agent = ?agent,
+        agent_auth,
+        lease = %issued.lease.0,
+        "root token issued from IdP credential"
+    );
+    let mut out = Json(ExchangeResponse::from_issued(&issued, now)).into_response();
+    no_store(out.headers_mut());
+    Ok(out)
+}
+
+/// The capabilities of a WAG's token: `requested` attenuated against the entry's `ceiling`,
+/// and, when the request names resources, against the ceiling cut down to their `servers`
+/// ([`super::ceiling::meet`] with `<server>:*` for each). A request that names resources and no
+/// capability asks for that cut-down ceiling. As for a root grant, no limit may be split
+/// across two capabilities and each capability carries every limit over it.
+fn wag_narrow(
+    ceiling: &CapabilitySet,
+    servers: &[String],
+    requested: &CapabilitySet,
+) -> Result<CapabilitySet, ApiError> {
+    const WHERE: &str = "the [[wag_issuers]] entry";
+    let map = |e: attenuo_core::AttenuationError| match e {
+        attenuo_core::AttenuationError::LimitSplit { first, second } => invalid_scope(
+            LIMIT_SPLIT_AT_ROOT,
+            limit_split_detail(&first, &second, WHERE),
+        ),
+        attenuo_core::AttenuationError::LimitConflict { requested } => invalid_scope(
+            LIMIT_CONFLICT_AT_ROOT,
+            limit_conflict_detail(&requested, WHERE),
+        ),
+        attenuo_core::AttenuationError::TooLarge(e) => invalid_scope(size_code(&e), e.to_string()),
+        e => invalid_scope("scope_exceeds_wag_ceiling", e.to_string()),
+    };
+    let cut = if servers.is_empty() {
+        None
+    } else {
+        let named: CapabilitySet = servers
+            .iter()
+            .map(|s| attenuo_core::Capability::new(s.clone(), "*"))
+            .collect();
+        let cut = super::ceiling::meet(ceiling, &named);
+        if cut.is_empty() {
+            return Err(invalid_scope(
+                "wag_ceiling_empty",
+                "the request's resource leaves nothing of the [[wag_issuers]] entry's \
+                 capabilities",
+            ));
+        }
+        Some(cut)
+    };
+    let requested = match (&cut, requested.is_empty()) {
+        (Some(cut), true) => cut.clone(),
+        _ => requested.clone(),
+    };
+    let narrowed = ceiling.attenuate_root(&requested).map_err(map)?;
+    match cut {
+        Some(cut) => cut.attenuate_root(&narrowed).map_err(map),
+        None => Ok(narrowed),
+    }
 }
 
 /// The `detail` of a `limit_split_at_root` refusal at the ceiling when the two capabilities

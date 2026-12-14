@@ -755,6 +755,7 @@ impl AppState {
         }
         let pipeline = Arc::new(pipeline);
         let idps = IdpRegistry::from_config(&config.idps, &config.issuer.issuer)?;
+        let wags = crate::idp::wag::WagRegistry::from_config(config)?;
         let actor_trust = ActorTrustRegistry::from_config(&config.actor_trust)?;
         let actor_auth = config.token.actor_auth;
         if actor_auth == ActorAuth::ActorToken && actor_trust.is_empty() {
@@ -826,6 +827,7 @@ impl AppState {
             client_rules,
             root_grants: config.root_grants.clone(),
             idps,
+            wags,
             clients: SharedClients::new(clients),
             actor_trust,
             oauth_discovery,

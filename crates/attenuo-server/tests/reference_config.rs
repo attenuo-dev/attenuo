@@ -54,7 +54,7 @@ const NAME_TABLES: &[(&str, Option<&str>)] = &[
 
 /// Keys whose value has a shape of its own that the page explains in prose, not keys of a
 /// section: a capability is a string or the token's capability object.
-const OPAQUE: &[&str] = &["root_grants.capabilities"];
+const OPAQUE: &[&str] = &["root_grants.capabilities", "wag_issuers.capabilities"];
 
 /// A config that sets every section and every key, so that the walk sees all of them.
 const FULL: &str = r#"
@@ -232,6 +232,25 @@ credentials = ["id-jag"]
 [idps.id_jag_ceiling]
 resources = { "https://mcp.example/github" = ["github"] }
 scopes = { "repo.read" = ["github:read_file"] }
+
+[[wag_issuers]]
+profile = "draft-carleton-workload-authz-grant-02"
+issuer = "https://agents.example"
+jwks = "{}"
+jwks_url = "https://agents.example/jwks"
+ca_pem_path = "wip-ca.pem"
+allowed_algs = ["ES256"]
+subject_prefix = "wag/agents.example/"
+client_auth = "platform"
+platform_client = "planner"
+tenant_claim = "tenant"
+tenant_value = "acme"
+capabilities = ["github:read_file"]
+attribute_claims = ["roles"]
+max_assertion_lifetime_seconds = 300
+max_token_ttl_seconds = 300
+clock_skew_seconds = 60
+jwks_ttl_seconds = 300
 
 [[agents]]
 id = "planner"

@@ -61,6 +61,7 @@ pub(crate) mod ceiling;
 pub(crate) mod claims;
 pub(crate) mod intake;
 pub(crate) mod jwks;
+pub(crate) mod wag;
 
 use std::str::FromStr;
 use std::time::Duration;
@@ -166,6 +167,18 @@ pub enum IntakeError {
     CertMismatch,
     #[error("cannot fetch the issuer's keys: {0}")]
     JwksUnavailable(String),
+    /// A WAG whose `iss` (and tenant claim) matches no `[[wag_issuers]]` entry.
+    #[error("issuer `{0}` is not a trusted [[wag_issuers]] entry")]
+    WagUntrustedIssuer(String),
+    /// A WAG whose `exp - iat` is over its entry's `max_assertion_lifetime_seconds`.
+    #[error("the WAG's lifetime (exp - iat) is {lifetime} s, over the entry's {max} s")]
+    WagLifetimeTooLong { lifetime: i64, max: u64 },
+    /// A WAG whose `sub` is empty, too long, or holds a control character.
+    #[error("the WAG's sub is not usable: {0}")]
+    WagSubjectInvalid(&'static str),
+    /// A WAG with a `cnf` claim: the draft defines no binding, and one must never be dropped.
+    #[error("the WAG has a cnf claim, which this server does not accept")]
+    WagCnfUnsupported,
 }
 
 impl IntakeError {
@@ -193,6 +206,10 @@ impl IntakeError {
             IntakeError::CertRequired(_) => "credential_cert_required",
             IntakeError::CertMismatch => "credential_cert_mismatch",
             IntakeError::JwksUnavailable(_) => "jwks_unavailable",
+            IntakeError::WagUntrustedIssuer(_) => "untrusted_issuer",
+            IntakeError::WagLifetimeTooLong { .. } => "wag_lifetime_too_long",
+            IntakeError::WagSubjectInvalid(_) => "wag_subject_invalid",
+            IntakeError::WagCnfUnsupported => "wag_cnf_unsupported",
         }
     }
 }
@@ -1106,6 +1123,53 @@ mod tests {
                 .expect("must refuse")
                 .to_string();
             assert!(err.contains(named), "{err}");
+        }
+    }
+
+    /// R3 of the Workload Authorization Grant design (ADR-0042): a WAG is never an ID token,
+    /// for hop 0 or for an approval, from an issuer in `[[idps]]`: refused for its `typ`
+    /// before the issuer is looked up or a key fetched.
+    #[tokio::test]
+    async fn a_workload_authorization_grant_is_never_an_id_token() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let enc = |v: Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v).unwrap());
+        let now = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
+        let cfg = IdpConfig {
+            issuer: "https://idp.example".into(),
+            audience: String::new(),
+            // Never fetched: the refusal comes first.
+            jwks_url: Some("https://idp.example/jwks".into()),
+            allowed_algs: vec!["EdDSA".into()],
+            attribute_claims: vec![],
+            jwks_ttl_seconds: 300,
+            clock_skew_seconds: 60,
+            tenant: None,
+            ca_pem_path: None,
+            client_ids: Default::default(),
+            id_jag_ceiling: None,
+            credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+        };
+        let reg = IdpRegistry::from_config(&[cfg], "https://attenuo.example").unwrap();
+        for typ in [wag::WAG_TYP, "application/oauth-wag+jwt"] {
+            let token = format!(
+                "{}.{}.{}",
+                enc(json!({"alg": "EdDSA", "kid": "k1", "typ": typ})),
+                enc(
+                    json!({"iss": "https://idp.example", "sub": "alice", "aud": "planner",
+                           "iat": 999_990, "exp": 1_000_100, "jti": "j"})
+                ),
+                enc(json!("sig")),
+            );
+            let intake = reg
+                .verify(&token, CredentialKind::IdToken, "planner", now)
+                .await
+                .unwrap_err();
+            assert_eq!(intake.description(), "typ_mismatch", "{typ}");
+            let approval = reg
+                .verify_approval(&token, None, "planner", now)
+                .await
+                .unwrap_err();
+            assert_eq!(approval.description(), "typ_mismatch", "{typ}");
         }
     }
 

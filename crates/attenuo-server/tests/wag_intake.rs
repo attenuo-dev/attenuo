@@ -1,0 +1,1214 @@
+//! Workload Authorization Grant intake at `POST /token` (experimental, ADR-0042): a fake
+//! Workload Identity Provider (WIP) on a loopback port serves an Ed25519 key made at run time
+//! and counts the fetches of its key set; WAGs are signed in the test. One test, or more, per
+//! rule of the design's security rules table (R1 to R24 but R14; R25 to R27 are for a later
+//! change, but for the parts of R27 this change has to keep: nothing changes without an entry).
+//!
+//! The per-claim codes and the start-up checks are unit-tested in `src/idp/wag_tests.rs`.
+
+// Configs are built field by field from `Config::default()`, as in the other server tests.
+#![allow(clippy::field_reassign_with_default)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use attenuo_policy::ToolAttrs;
+use attenuo_proxy::testing::{spawn_router, FakeMcpServer, Spawned};
+use attenuo_proxy::UpstreamConfig;
+use attenuo_server::config::{
+    AgentConfig, CapSpec, IdpConfig, WagClientAuth, WagIssuerConfig, DEFAULT_IDP_CREDENTIALS,
+};
+use attenuo_server::{AppState, Config};
+use attenuo_token::DpopKey;
+use axum::response::Redirect;
+use axum::routing::get;
+use axum::{Json, Router};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+use time::OffsetDateTime;
+
+use common::sha256_hex;
+
+const ADMIN: &str = "wag-test-admin";
+const BASE: &str = "https://attenuo.example";
+const TICKETS: &str = "https://attenuo.example/mcp/tickets";
+const LOGS: &str = "https://attenuo.example/mcp/logs";
+const PREFIX: &str = "wag/agents/";
+const PROFILE: &str = "draft-carleton-workload-authz-grant-02";
+const WAG_TYP: &str = "oauth-wag+jwt";
+const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+const EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+const ID_TOKEN: &str = "urn:ietf:params:oauth:token-type:id_token";
+const JWT: &str = "urn:ietf:params:oauth:token-type:jwt";
+
+fn now() -> i64 {
+    OffsetDateTime::now_utc().unix_timestamp()
+}
+
+fn secret(agent: &str) -> String {
+    format!("{agent}-secret-for-tests")
+}
+
+/// A signing key made at run time, with its public JWK under `kid`.
+struct Key {
+    key: DpopKey,
+    kid: &'static str,
+}
+
+impl Key {
+    fn new(kid: &'static str) -> Self {
+        Self {
+            key: DpopKey::generate().unwrap(),
+            kid,
+        }
+    }
+
+    fn jwk(&self) -> Value {
+        let mut jwk = self.key.public_jwk().clone();
+        jwk["kid"] = self.kid.into();
+        jwk["alg"] = "EdDSA".into();
+        jwk
+    }
+
+    fn sign_with(&self, header: &Value, claims: &Value) -> String {
+        self.key.sign_jws(header, claims)
+    }
+
+    fn sign(&self, typ: Option<&str>, claims: &Value) -> String {
+        let mut h = json!({"alg": "EdDSA", "kid": self.kid});
+        if let Some(t) = typ {
+            h["typ"] = t.into();
+        }
+        self.sign_with(&h, claims)
+    }
+}
+
+/// The fake WIP: `/jwks` serves its key, `/moved` redirects there, `/jku` is a key set no
+/// one should ever fetch. Every path counts its hits.
+struct Wip {
+    issuer: String,
+    key: Key,
+    jwks_hits: Arc<AtomicUsize>,
+    jku_hits: Arc<AtomicUsize>,
+    server: Spawned,
+}
+
+impl Wip {
+    async fn start() -> Self {
+        let key = Key::new("wip-1");
+        let doc = json!({ "keys": [key.jwk()] });
+        let (jwks_hits, jku_hits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (a, b) = (jwks_hits.clone(), jku_hits.clone());
+        let d = doc.clone();
+        let app = Router::new()
+            .route(
+                "/jwks",
+                get(move || {
+                    a.fetch_add(1, Ordering::SeqCst);
+                    let d = d.clone();
+                    async move { Json(d) }
+                }),
+            )
+            .route("/moved", get(|| async { Redirect::temporary("/jwks") }))
+            .route(
+                "/jku",
+                get(move || {
+                    b.fetch_add(1, Ordering::SeqCst);
+                    let d = doc.clone();
+                    async move { Json(d) }
+                }),
+            );
+        let server = spawn_router(app).await.unwrap();
+        Self {
+            issuer: server.url("").trim_end_matches('/').to_owned(),
+            key,
+            jwks_hits,
+            jku_hits,
+            server,
+        }
+    }
+
+    fn hits(&self) -> usize {
+        self.jwks_hits.load(Ordering::SeqCst)
+    }
+
+    /// WAG claims for `sub`, valid now for 200 s, for this server.
+    fn claims(&self, sub: &str) -> Value {
+        json!({
+            "iss": self.issuer, "sub": sub, "aud": BASE, "iat": now() - 5, "exp": now() + 200,
+            "jti": uuid::Uuid::new_v4().to_string(), "roles": ["databases-team"],
+        })
+    }
+
+    fn wag(&self, sub: &str) -> String {
+        self.key.sign(Some(WAG_TYP), &self.claims(sub))
+    }
+
+    fn wag_with(&self, edit: impl FnOnce(&mut Value)) -> String {
+        let mut c = self.claims("agent-1");
+        edit(&mut c);
+        self.key.sign(Some(WAG_TYP), &c)
+    }
+
+    /// The default entry: `client_auth = "none"`, keys from `/jwks`, a ceiling over
+    /// `tickets`.
+    fn entry(&self) -> WagIssuerConfig {
+        WagIssuerConfig {
+            profile: PROFILE.into(),
+            issuer: self.issuer.clone(),
+            jwks: None,
+            jwks_url: Some(self.server.url("/jwks")),
+            ca_pem_path: None,
+            allowed_algs: vec!["ES256".into(), "EdDSA".into(), "RS256".into()],
+            subject_prefix: PREFIX.into(),
+            client_auth: WagClientAuth::None,
+            platform_client: None,
+            tenant_claim: None,
+            tenant_value: None,
+            capabilities: vec![
+                CapSpec::Short("tickets:read_*".into()),
+                CapSpec::Short("tickets:add_comment".into()),
+            ],
+            attribute_claims: vec!["roles".into()],
+            max_assertion_lifetime_seconds: 300,
+            max_token_ttl_seconds: 300,
+            clock_skew_seconds: 60,
+            jwks_ttl_seconds: 300,
+        }
+    }
+}
+
+struct Harness {
+    wip: Wip,
+    _dir: tempfile::TempDir,
+    _upstreams: Vec<(FakeMcpServer, Spawned)>,
+    server: Spawned,
+    state: Arc<AppState>,
+    client: reqwest::Client,
+}
+
+/// The config of [`Harness::start`]: two upstreams, discovery on, the agents `planner` and
+/// `platform`, and `wags` as `[[wag_issuers]]`.
+fn config(
+    dir: &std::path::Path,
+    upstreams: &[(FakeMcpServer, Spawned)],
+    wags: Vec<WagIssuerConfig>,
+) -> Config {
+    let mut cfg = Config::default();
+    let policy = dir.join("policies.cedar");
+    std::fs::write(&policy, "permit(principal, action, resource);\n").unwrap();
+    cfg.policy.policies_path = Some(policy);
+    cfg.policy.catalog = BTreeMap::from([
+        (
+            "tickets".to_string(),
+            ["read_ticket", "add_comment", "delete_ticket"]
+                .map(|t| (t.to_string(), ToolAttrs::new()))
+                .into(),
+        ),
+        (
+            "logs".to_string(),
+            BTreeMap::from([("query".to_string(), ToolAttrs::new())]),
+        ),
+    ]);
+    cfg.server.public_url = Some(BASE.into());
+    cfg.issuer.issuer = BASE.into();
+    cfg.issuer.audience = "attenuo-test".into();
+    cfg.admin.token = Some(ADMIN.into());
+    cfg.upstreams = vec![
+        UpstreamConfig::new("tickets", upstreams[0].1.url("/mcp")),
+        UpstreamConfig::new("logs", upstreams[1].1.url("/mcp")),
+    ];
+    cfg.agents = common::agent_configs(&["planner", "platform"], secret);
+    cfg.wag_issuers = wags;
+    cfg
+}
+
+async fn upstreams() -> Vec<(FakeMcpServer, Spawned)> {
+    let mut out = Vec::new();
+    for tools in [
+        &["read_ticket", "add_comment", "delete_ticket"][..],
+        &["query"][..],
+    ] {
+        let up = FakeMcpServer::new(tools);
+        let task = up.spawn().await.unwrap();
+        out.push((up, task));
+    }
+    out
+}
+
+impl Harness {
+    /// One entry for the WIP ([`Wip::entry`]), changed by `tweak`.
+    async fn start(tweak: impl FnOnce(&Wip, &mut Config)) -> Self {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
+        let wip = Wip::start().await;
+        let ups = upstreams().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path(), &ups, vec![wip.entry()]);
+        tweak(&wip, &mut cfg);
+        let (router, state) = attenuo_server::build(&cfg).unwrap();
+        Self {
+            wip,
+            _dir: dir,
+            _upstreams: ups,
+            server: spawn_router(router).await.unwrap(),
+            state,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    async fn post(
+        &self,
+        pairs: &[(&str, &str)],
+        headers: &[(&str, String)],
+    ) -> (StatusCode, Value) {
+        let mut req = self
+            .client
+            .post(self.server.url("/token"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(serde_urlencoded::to_string(pairs).unwrap());
+        for (k, v) in headers {
+            req = req.header(*k, v);
+        }
+        let resp = req.send().await.unwrap();
+        let status = resp.status();
+        (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    /// A WAG request with `extra` form fields.
+    async fn redeem(&self, wag: &str, extra: &[(&str, &str)]) -> (StatusCode, Value) {
+        let mut pairs = vec![("grant_type", JWT_BEARER), ("assertion", wag)];
+        pairs.extend_from_slice(extra);
+        self.post(&pairs, &[]).await
+    }
+
+    /// A JWT bearer request for `tickets:read_ticket`, with the agent `planner`'s credentials
+    /// when `planner`.
+    async fn bearer(&self, assertion: String, planner: bool) -> (StatusCode, Value) {
+        let creds = if planner {
+            vec![basic("planner")]
+        } else {
+            vec![]
+        };
+        self.post(
+            &[
+                ("grant_type", JWT_BEARER),
+                ("assertion", &assertion),
+                ("scope", "tickets:read_ticket"),
+            ],
+            &creds,
+        )
+        .await
+    }
+
+    /// A WAG request for `tickets:read_ticket`.
+    async fn read(&self, wag: &str) -> (StatusCode, Value) {
+        self.redeem(wag, &[("scope", "tickets:read_ticket")]).await
+    }
+
+    fn chain(&self, token: &str) -> attenuo_core::DelegationChain {
+        self.state
+            .tenants()
+            .default_tenant()
+            .keys()
+            .verifier
+            .verify_ignoring_resources(token, OffsetDateTime::now_utc())
+            .unwrap()
+            .chain
+    }
+
+    async fn audit(&self) -> Vec<Value> {
+        let v: Value = self
+            .client
+            .get(self.server.url("/admin/audit?from=1&limit=1000"))
+            .bearer_auth(ADMIN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v["entries"].as_array().unwrap().clone()
+    }
+
+    async fn roots(&self) -> Vec<Value> {
+        self.audit()
+            .await
+            .into_iter()
+            .filter(|e| e["record"]["tool"] == "token.root")
+            .collect()
+    }
+
+    async fn call(&self, token: &str, tool: &str) -> Value {
+        let resp = self
+            .client
+            .post(self.server.url("/mcp/tickets"))
+            .bearer_auth(token)
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": tool, "arguments": {}}}))
+            .send()
+            .await
+            .unwrap();
+        resp.json().await.unwrap()
+    }
+}
+
+fn code(got: &(StatusCode, Value)) -> (u16, &str, &str) {
+    (
+        got.0.as_u16(),
+        got.1["error"].as_str().unwrap_or_default(),
+        got.1["error_description"].as_str().unwrap_or_default(),
+    )
+}
+
+/// The record's `arguments_digest` is the digest of `args` (the arguments themselves are not
+/// stored).
+fn assert_args(rec: &Value, args: Value) {
+    assert_eq!(
+        rec["arguments_digest"],
+        attenuo_core::ToolCall::new("attenuo", "token.root", args).arguments_digest(),
+        "{rec}"
+    );
+}
+
+fn basic(agent: &str) -> (&'static str, String) {
+    (
+        "authorization",
+        format!(
+            "Basic {}",
+            STANDARD.encode(format!("{agent}:{}", secret(agent)))
+        ),
+    )
+}
+
+fn build_err(cfg: &Config) -> String {
+    match attenuo_server::build(cfg) {
+        Ok(_) => panic!("the server must refuse to start"),
+        Err(e) => format!("{e:#}"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The way through.
+// ---------------------------------------------------------------------------------------------
+
+/// A WAG for an agent the server has never seen: a short-lived token for the prefixed
+/// principal, within the ceiling, with a lease and one `token.root` record. R18 (the chain
+/// starts with the prefix), R22 (TTL, no refresh token).
+#[tokio::test]
+async fn a_wag_yields_a_token_for_the_prefixed_workload() {
+    let h = Harness::start(|_, _| {}).await;
+    let got = h.read(&h.wip.wag("db-agent-17")).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    let body = &got.1;
+    assert_eq!(body["issued_token_type"], JWT);
+    assert_eq!(body["token_type"], "Bearer");
+    assert!(body.get("refresh_token").is_none(), "{body}");
+    let expires_in = body["expires_in"].as_u64().unwrap();
+    assert!(expires_in <= 200 && expires_in > 150, "{expires_in}");
+
+    let token = body["access_token"].as_str().unwrap();
+    let chain = h.chain(token);
+    let user = &chain.originating_user;
+    assert_eq!(user.subject, format!("{PREFIX}db-agent-17"));
+    assert_eq!(user.issuer, h.wip.issuer);
+    assert_eq!(user.attributes["roles"], json!(["databases-team"]));
+    assert_eq!(user.attributes["mfa"], json!(false));
+    assert_eq!(chain.hops.len(), 1);
+    assert_eq!(chain.hops[0].agent.0, format!("{PREFIX}db-agent-17"));
+    assert_eq!(chain.hops[0].capabilities.len(), 1);
+
+    // Within the ceiling: allowed; outside the token's capabilities: denied.
+    let allowed = h.call(token, "read_ticket").await;
+    assert!(allowed.get("error").is_none(), "{allowed}");
+    let denied = h.call(token, "delete_ticket").await;
+    assert!(denied.get("error").is_some(), "{denied}");
+
+    let roots = h.roots().await;
+    assert_eq!(roots.len(), 1);
+    let rec = &roots[0]["record"];
+    assert_eq!(rec["reason"], "token_issued");
+    assert_eq!(rec["originating_subject"], format!("{PREFIX}db-agent-17"));
+    assert_args(
+        rec,
+        json!({"agent": format!("{PREFIX}db-agent-17"), "requested": chain.hops[0].capabilities,
+               "credential": "wag", "idp": h.wip.issuer, "agent_auth": "wag",
+               "dpop_bound": false, "wag": {"profile": PROFILE, "sub": "db-agent-17"}}),
+    );
+    assert!(!rec.to_string().contains("nickname"));
+}
+
+/// A request that names only `resource` gets the ceiling cut down to that server; one that
+/// names a server outside the ceiling gets nothing (R21).
+#[tokio::test]
+async fn resource_alone_asks_for_the_cut_down_ceiling_r21() {
+    let h = Harness::start(|_, cfg| {
+        cfg.wag_issuers[0]
+            .capabilities
+            .push(CapSpec::Short("logs:query".into()));
+    })
+    .await;
+    let got = h.redeem(&h.wip.wag("a"), &[("resource", TICKETS)]).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    let chain = h.chain(got.1["access_token"].as_str().unwrap());
+    let caps: Vec<String> = chain.hops[0]
+        .capabilities
+        .iter()
+        .map(|c| format!("{}:{}", c.server, c.tool))
+        .collect();
+    assert_eq!(caps, ["tickets:add_comment", "tickets:read_*"]);
+    // With a resource named, the cut-down ceiling bounds the request too: `logs:query` is in
+    // the entry's capabilities, but not at the server of `resource`.
+    let got = h
+        .redeem(
+            &h.wip.wag("c"),
+            &[
+                ("resource", TICKETS),
+                ("scope", "tickets:read_ticket logs:query"),
+            ],
+        )
+        .await;
+    assert_eq!(
+        code(&got),
+        (400, "invalid_scope", "scope_exceeds_wag_ceiling")
+    );
+
+    // A ceiling with nothing at `logs` but `logs:query`... and one without `logs` at all.
+    let h = Harness::start(|_, _| {}).await;
+    let wag = h.wip.wag("a");
+    let got = h.redeem(&wag, &[("resource", LOGS)]).await;
+    assert_eq!(code(&got), (400, "invalid_scope", "wag_ceiling_empty"));
+    // Nothing was used up (R17).
+    let got = h.redeem(&wag, &[("resource", TICKETS)]).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    let got = h.redeem(&h.wip.wag("b"), &[]).await;
+    assert_eq!(
+        code(&got),
+        (400, "invalid_request", "no_capabilities_requested")
+    );
+}
+
+/// R21 and R17: a request beyond the ceiling is refused, uses nothing up, and the same WAG
+/// then works.
+#[tokio::test]
+async fn the_ceiling_bounds_the_request_and_a_refusal_uses_nothing_r21_r17() {
+    let h = Harness::start(|_, _| {}).await;
+    let wag = h.wip.wag("a");
+    for scope in [
+        "tickets:delete_ticket",
+        "tickets:*",
+        "logs:query",
+        "tickets:read_ticket logs:query",
+    ] {
+        let got = h.redeem(&wag, &[("scope", scope)]).await;
+        assert_eq!(
+            code(&got),
+            (400, "invalid_scope", "scope_exceeds_wag_ceiling"),
+            "{scope}"
+        );
+    }
+    let got = h
+        .redeem(
+            &wag,
+            &[("scope", "tickets:read_ticket tickets:add_comment")],
+        )
+        .await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    assert_eq!(h.roots().await.len(), 1);
+}
+
+/// R22: the token lives no longer than the WAG, the entry's cap or the default TTL.
+#[tokio::test]
+async fn the_token_lifetime_is_clamped_r22() {
+    let h = Harness::start(|_, cfg| cfg.wag_issuers[0].max_token_ttl_seconds = 60).await;
+    let got = h
+        .redeem(
+            &h.wip.wag("a"),
+            &[
+                ("scope", "tickets:read_ticket"),
+                ("requested_ttl_seconds", "3600"),
+            ],
+        )
+        .await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    let e = got.1["expires_in"].as_u64().unwrap();
+    assert!(e <= 60 && e > 50, "{e}");
+    assert!(got.1.get("refresh_token").is_none());
+
+    let h = Harness::start(|_, _| {}).await;
+    let short = h.wip.wag_with(|c| c["exp"] = json!(now() + 30));
+    let got = h.read(&short).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    let e = got.1["expires_in"].as_u64().unwrap();
+    assert!(e <= 30, "{e}");
+}
+
+/// A DPoP proof binds the issued token, as for every hop-0 request.
+#[tokio::test]
+async fn a_dpop_proof_binds_the_token() {
+    let h = Harness::start(|_, _| {}).await;
+    let key = DpopKey::generate().unwrap();
+    let proof = key.proof(
+        "POST",
+        &format!("{BASE}/token"),
+        None,
+        OffsetDateTime::now_utc(),
+    );
+    let got = h
+        .post(
+            &[
+                ("grant_type", JWT_BEARER),
+                ("assertion", &h.wip.wag("a")),
+                ("scope", "tickets:read_ticket"),
+            ],
+            &[("DPoP", proof)],
+        )
+        .await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    assert_eq!(got.1["token_type"], "DPoP");
+    let roots = h.roots().await;
+    assert_eq!(roots[0]["record"]["dpop_bound"], true, "{}", roots[0]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Off unless configured (R27, the parts this change keeps).
+// ---------------------------------------------------------------------------------------------
+
+/// Without `[[wag_issuers]]` a JWT bearer assertion with the WAG `typ` goes to the ID-JAG
+/// path, as before, and is refused there: `typ_mismatch` for an authenticated agent,
+/// `client_auth_missing` without credentials. The WIP's keys are never fetched, and no record
+/// is written. The config's serialization, and so its section digests, has no trace of the
+/// list.
+#[tokio::test]
+async fn without_an_entry_nothing_changes_r27() {
+    let h = Harness::start(|_, cfg| {
+        cfg.wag_issuers.clear();
+        cfg.idps = vec![idp_entry("https://idp.example", None)];
+    })
+    .await;
+    let wag = h.wip.wag("a");
+    let got = h
+        .post(
+            &[
+                ("grant_type", JWT_BEARER),
+                ("assertion", &wag),
+                ("scope", "tickets:read_ticket"),
+            ],
+            &[basic("planner")],
+        )
+        .await;
+    assert_eq!(
+        got.1,
+        json!({"error": "invalid_grant", "code": "typ_mismatch", "detail": "typ_mismatch",
+               "error_description": "typ_mismatch"}),
+        "{}",
+        got.1
+    );
+    assert_eq!(got.0, StatusCode::BAD_REQUEST);
+    let got = h.read(&wag).await;
+    assert_eq!(code(&got), (401, "invalid_client", "client_auth_missing"));
+    assert_eq!(h.wip.hits(), 0);
+    assert!(h.roots().await.is_empty());
+
+    let cfg = Config::default();
+    let v = serde_json::to_value(&cfg).unwrap();
+    assert!(v.get("wag_issuers").is_none());
+    let digests = format!("{:?}", cfg.section_digests().unwrap());
+    assert!(!digests.contains("wag"), "{digests}");
+}
+
+fn idp_entry(issuer: &str, jwks_url: Option<String>) -> IdpConfig {
+    IdpConfig {
+        issuer: issuer.into(),
+        audience: String::new(),
+        jwks_url,
+        allowed_algs: vec!["EdDSA".into()],
+        attribute_claims: vec![],
+        jwks_ttl_seconds: 300,
+        clock_skew_seconds: 60,
+        tenant: None,
+        id_jag_ceiling: None,
+        credentials: DEFAULT_IDP_CREDENTIALS.to_vec(),
+        ca_pem_path: None,
+        client_ids: BTreeMap::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Type confusion (R1 to R3; R4 and R5 are in actor_token_hop0.rs and private_key_jwt.rs).
+// ---------------------------------------------------------------------------------------------
+
+/// R1, R2: only the WAG `typ` reaches the WAG verifier, and every other JWT is the ID-JAG
+/// verifier's to refuse; an ID-JAG dressed as a WAG is refused by the WAG path.
+#[tokio::test]
+async fn typ_routes_and_both_verifiers_check_it_r1_r2() {
+    let idp_key = Key::new("idp-1");
+    let idp_jwks = json!({ "keys": [idp_key.jwk()] });
+    let keys = spawn_router(Router::new().route(
+        "/jwks",
+        get(move || {
+            let d = idp_jwks.clone();
+            async move { Json(d) }
+        }),
+    ))
+    .await
+    .unwrap();
+    let idp = "https://idp.example".to_string();
+    let idp_url = keys.url("/jwks");
+    let h = Harness::start(|wip, cfg| {
+        // One IdP that is also the WIP, with its own key, and one that is not.
+        cfg.idps = vec![
+            idp_entry(&idp, Some(idp_url.clone())),
+            idp_entry(&wip.issuer, Some(idp_url.clone())),
+        ];
+    })
+    .await;
+    let creds = [basic("planner")];
+    // With the agent's credentials: what the ID-JAG path needs to get to the verifier.
+    let post = |assertion: String| h.bearer(assertion, true);
+    // A WAG with another typ: the ID-JAG path, which refuses its typ.
+    for typ in [Some("JWT"), Some("oauth-id-jag+jwt"), Some("at+jwt"), None] {
+        let wag = h.wip.key.sign(typ, &h.wip.claims("a"));
+        let got = post(wag).await;
+        assert_eq!(got.0, StatusCode::BAD_REQUEST, "{typ:?}: {}", got.1);
+        assert_eq!(got.1["error"], "invalid_grant", "{typ:?}: {}", got.1);
+        assert_ne!(got.1["error_description"], "replayed");
+    }
+    let jag_claims = |iss: &str| {
+        json!({"iss": iss, "sub": "alice", "aud": BASE, "client_id": "planner",
+               "iat": now(), "exp": now() + 200, "jti": uuid::Uuid::new_v4().to_string()})
+    };
+    // An ID-JAG with the WAG typ, from an issuer that is no WAG issuer: untrusted there.
+    let got = h
+        .bearer(idp_key.sign(Some(WAG_TYP), &jag_claims(&idp)), false)
+        .await;
+    assert_eq!(code(&got), (400, "invalid_grant", "untrusted_issuer"));
+    // From the issuer that is both, signed by its IdP key: not the WIP's key.
+    let got = h
+        .bearer(
+            idp_key.sign(Some(WAG_TYP), &jag_claims(&h.wip.issuer)),
+            false,
+        )
+        .await;
+    assert!(
+        matches!(
+            code(&got).2,
+            "bad_signature" | "unknown_kid" | "unsupported_alg"
+        ),
+        "{}",
+        got.1
+    );
+    assert_eq!(code(&got).1, "invalid_grant");
+    // A WAG with the ID-JAG typ: the ID-JAG verifier, which refuses it.
+    let got = post(h.wip.key.sign(Some("oauth-id-jag+jwt"), &h.wip.claims("a"))).await;
+    assert_eq!(code(&got).1, "invalid_grant", "{}", got.1);
+    assert!(h.roots().await.is_empty());
+
+    // An attenuo token and a client assertion as the assertion: the ID-JAG path refuses them.
+    let ok = h.read(&h.wip.wag("a")).await;
+    let token = ok.1["access_token"].as_str().unwrap().to_owned();
+    let got = post(token.clone()).await;
+    assert_eq!(code(&got), (400, "invalid_grant", "typ_mismatch"));
+    // And a WAG is no subject token of an exchange.
+    let got = h
+        .post(
+            &[
+                ("grant_type", EXCHANGE),
+                ("subject_token", &h.wip.wag("a")),
+                ("subject_token_type", JWT),
+                ("actor", "planner"),
+                ("scope", "tickets:read_ticket"),
+            ],
+            &creds,
+        )
+        .await;
+    assert_eq!(got.0, StatusCode::BAD_REQUEST, "{}", got.1);
+    assert_eq!(h.roots().await.len(), 1);
+}
+
+/// R3: a WAG is never an ID token, also from an issuer that is in `[[idps]]` with the same
+/// key.
+#[tokio::test]
+async fn a_wag_is_never_an_id_token_r3() {
+    let h = Harness::start(|wip, cfg| {
+        cfg.idps = vec![idp_entry(&wip.issuer, Some(wip.server.url("/jwks")))];
+    })
+    .await;
+    let wag = h.wip.wag_with(|c| c["aud"] = "planner".into());
+    let got = h
+        .post(
+            &[
+                ("grant_type", EXCHANGE),
+                ("subject_token", &wag),
+                ("subject_token_type", ID_TOKEN),
+                ("scope", "tickets:read_ticket"),
+            ],
+            &[basic("planner")],
+        )
+        .await;
+    assert_eq!(code(&got), (400, "invalid_grant", "typ_mismatch"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The entry and its keys (R6 to R12).
+// ---------------------------------------------------------------------------------------------
+
+/// R6: `iss` is compared exactly; an unknown one costs no key fetch.
+#[tokio::test]
+async fn iss_is_exact_and_no_fetch_for_an_unknown_one_r6() {
+    let h = Harness::start(|_, _| {}).await;
+    let iss = h.wip.issuer.clone();
+    for bad in [
+        format!("{iss}/"),
+        iss.to_uppercase(),
+        iss.replace("http://", "https://"),
+    ] {
+        let got = h
+            .read(&h.wip.wag_with(|c| c["iss"] = bad.clone().into()))
+            .await;
+        assert_eq!(
+            code(&got),
+            (400, "invalid_grant", "untrusted_issuer"),
+            "{bad}"
+        );
+    }
+    let got = h
+        .read(&h.wip.wag_with(|c| {
+            c.as_object_mut().unwrap().remove("iss");
+        }))
+        .await;
+    assert_eq!(code(&got), (400, "invalid_grant", "missing_claim"));
+    assert_eq!(h.wip.hits(), 0);
+}
+
+/// R7, R19, R20, R10, R11: what refuses to start, through the server's own build.
+#[tokio::test]
+async fn bad_entries_refuse_to_start() {
+    let wip = Wip::start().await;
+    let ups = upstreams().await;
+    let dir = tempfile::tempdir().unwrap();
+    let with = |edit: &dyn Fn(&mut Config)| {
+        let mut cfg = config(dir.path(), &ups, vec![wip.entry()]);
+        edit(&mut cfg);
+        build_err(&cfg)
+    };
+    // R7: two entries for one issuer without a tenant claim.
+    let err = with(&|c| {
+        let mut b = wip.entry();
+        b.subject_prefix = "other/".into();
+        c.wag_issuers.push(b);
+    });
+    assert!(err.contains("could match both entries"), "{err}");
+    // R19: an `[[agents]]` id under the prefix; overlapping prefixes.
+    let err = with(&|c| {
+        c.agents.push(AgentConfig::with_secret_sha256(
+            format!("{PREFIX}x"),
+            sha256_hex("s"),
+        ));
+    });
+    assert!(err.contains("starts with the subject_prefix"), "{err}");
+    let err = with(&|c| {
+        let mut b = wip.entry();
+        b.issuer = "https://other.example".into();
+        b.subject_prefix = "wag/".into();
+        c.wag_issuers.push(b);
+    });
+    assert!(err.contains("overlap"), "{err}");
+    // R20: nickname as an attribute.
+    let err = with(&|c| c.wag_issuers[0].attribute_claims.push("nickname".into()));
+    assert!(err.contains("must never decide anything"), "{err}");
+    // R10: a key URL that is plain http off loopback.
+    let err = with(&|c| c.wag_issuers[0].jwks_url = Some("http://keys.example/jwks".into()));
+    assert!(err.contains("jwks_url"), "{err}");
+    // R11: HMAC.
+    let err = with(&|c| c.wag_issuers[0].allowed_algs = vec!["HS256".into()]);
+    assert!(err.contains("symmetric algorithm"), "{err}");
+    // R26 (start): the profile.
+    let err = with(&|c| c.wag_issuers[0].profile = "draft-carleton-workload-authz-grant-03".into());
+    assert!(err.contains("not one this server implements"), "{err}");
+    assert_eq!(wip.hits(), 0);
+}
+
+/// R8: a shared issuer's entries are told apart by the tenant claim.
+#[tokio::test]
+async fn a_shared_issuer_needs_its_tenant_claim_r8() {
+    let h = Harness::start(|_, cfg| {
+        let e = &mut cfg.wag_issuers[0];
+        e.tenant_claim = Some("org".into());
+        e.tenant_value = Some("beta".into());
+    })
+    .await;
+    let got = h.read(&h.wip.wag("a")).await;
+    assert_eq!(code(&got), (400, "invalid_grant", "missing_claim"));
+    let got = h.read(&h.wip.wag_with(|c| c["org"] = "acme".into())).await;
+    assert_eq!(code(&got), (400, "invalid_grant", "tenant_mismatch"));
+    assert_eq!(h.wip.hits(), 0);
+    let got = h.read(&h.wip.wag_with(|c| c["org"] = "beta".into())).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    let chain = h.chain(got.1["access_token"].as_str().unwrap());
+    let roots = h.roots().await;
+    assert_args(
+        &roots[0]["record"],
+        json!({"agent": format!("{PREFIX}agent-1"), "requested": chain.hops[0].capabilities,
+               "credential": "wag", "idp": h.wip.issuer, "agent_auth": "wag",
+               "dpop_bound": false,
+               "wag": {"profile": PROFILE, "sub": "agent-1", "tenant": "beta"}}),
+    );
+}
+
+/// R9: a key in the header, or a `jku`, is never used, and the `jku` is never fetched.
+#[tokio::test]
+async fn keys_only_from_the_entry_r9() {
+    let h = Harness::start(|_, _| {}).await;
+    let other = Key::new("wip-1");
+    let claims = h.wip.claims("a");
+    let with_jwk = other.sign_with(
+        &json!({"alg": "EdDSA", "kid": "wip-1", "typ": WAG_TYP, "jwk": other.jwk()}),
+        &claims,
+    );
+    let got = h.read(&with_jwk).await;
+    assert_eq!(code(&got), (400, "invalid_grant", "bad_signature"));
+    let with_jku = other.sign_with(
+        &json!({"alg": "EdDSA", "kid": "other", "typ": WAG_TYP,
+                "jku": h.wip.server.url("/jku"), "x5u": h.wip.server.url("/jku")}),
+        &h.wip.claims("a"),
+    );
+    let got = h.read(&with_jku).await;
+    assert_eq!(code(&got), (400, "invalid_grant", "unknown_kid"));
+    assert_eq!(h.wip.jku_hits.load(Ordering::SeqCst), 0);
+}
+
+/// R10: a redirect is never followed; an unknown `kid` refetches once per 30 s at most.
+#[tokio::test]
+async fn key_fetch_rules_r10() {
+    let h = Harness::start(|wip, cfg| cfg.wag_issuers[0].jwks_url = Some(wip.server.url("/moved")))
+        .await;
+    let got = h.read(&h.wip.wag("a")).await;
+    assert_eq!(
+        code(&got),
+        (503, "temporarily_unavailable", "jwks_unavailable")
+    );
+    assert_eq!(h.wip.hits(), 0);
+
+    let h = Harness::start(|_, _| {}).await;
+    let got = h.read(&h.wip.wag("a")).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    assert_eq!(h.wip.hits(), 1);
+    let unknown = |sub: &str| {
+        h.wip.key.sign_with(
+            &json!({"alg": "EdDSA", "kid": "rotated", "typ": WAG_TYP}),
+            &h.wip.claims(sub),
+        )
+    };
+    let got = h.read(&unknown("b")).await;
+    assert_eq!(code(&got), (400, "invalid_grant", "unknown_kid"));
+    assert_eq!(h.wip.hits(), 2);
+    let got = h.read(&unknown("c")).await;
+    assert_eq!(code(&got), (400, "invalid_grant", "unknown_kid"));
+    assert_eq!(
+        h.wip.hits(),
+        2,
+        "a second unknown kid within 30 s fetches nothing"
+    );
+}
+
+/// R11: `none`, and HMAC with the public key as the secret, are refused.
+#[tokio::test]
+async fn none_and_hmac_are_refused_r11() {
+    let h = Harness::start(|_, _| {}).await;
+    let claims = h.wip.claims("a");
+    let enc = |v: &Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(v).unwrap());
+    let none = format!(
+        "{}.{}.",
+        enc(&json!({"alg": "none", "typ": WAG_TYP})),
+        enc(&claims)
+    );
+    let got = h.read(&none).await;
+    assert_eq!(code(&got), (400, "invalid_grant", "unsupported_alg"));
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+    header.kid = Some("wip-1".into());
+    header.typ = Some(WAG_TYP.into());
+    let public = json!({ "keys": [h.wip.key.jwk()] }).to_string();
+    let hs = jsonwebtoken::encode(
+        &header,
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(public.as_bytes()),
+    )
+    .unwrap();
+    let got = h.read(&hs).await;
+    assert_eq!(code(&got), (400, "invalid_grant", "unsupported_alg"));
+}
+
+/// R13: `aud` is this server's issuer, alone.
+#[tokio::test]
+async fn aud_is_this_server_alone_r13() {
+    let h = Harness::start(|_, _| {}).await;
+    for aud in [
+        json!(format!("{BASE}/token")),
+        json!("https://other.example"),
+        json!([BASE, "https://other.example"]),
+    ] {
+        let got = h.read(&h.wip.wag_with(|c| c["aud"] = aud.clone())).await;
+        assert_eq!(
+            code(&got),
+            (400, "invalid_grant", "audience_mismatch"),
+            "{aud}"
+        );
+    }
+    let got = h.read(&h.wip.wag_with(|c| c["aud"] = json!([BASE]))).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Time, single use, subject (R15, R16, R18, R20).
+// ---------------------------------------------------------------------------------------------
+
+/// R15: the lifetime bound and the time claims, with the entry's skew.
+#[tokio::test]
+async fn lifetime_bound_and_time_claims_r15() {
+    let h = Harness::start(|_, _| {}).await;
+    let t = now();
+    let over = h.wip.wag_with(|c| {
+        c["iat"] = json!(t - 10);
+        c["exp"] = json!(t + 291);
+    });
+    let got = h.read(&over).await;
+    assert_eq!(code(&got), (400, "invalid_grant", "wag_lifetime_too_long"));
+    let future = h.wip.wag_with(|c| {
+        c["iat"] = json!(t + 120);
+        c["exp"] = json!(t + 200);
+    });
+    assert_eq!(
+        code(&h.read(&future).await),
+        (400, "invalid_grant", "not_yet_valid")
+    );
+    let expired = h.wip.wag_with(|c| {
+        c["iat"] = json!(t - 200);
+        c["exp"] = json!(t - 61);
+    });
+    assert_eq!(
+        code(&h.read(&expired).await),
+        (400, "invalid_grant", "expired")
+    );
+    let at_bound = h.wip.wag_with(|c| {
+        c["iat"] = json!(t - 10);
+        c["exp"] = json!(t + 290);
+    });
+    assert_eq!(h.read(&at_bound).await.0, StatusCode::OK);
+}
+
+/// R16: `jti` is required, and a WAG is used once, per entry, also after a restart on the
+/// same database.
+#[tokio::test]
+async fn single_use_r16() {
+    let h = Harness::start(|_, cfg| {
+        let mut b = cfg.wag_issuers[0].clone();
+        b.issuer = format!("{}/second", cfg.wag_issuers[0].issuer);
+        b.subject_prefix = "second/".into();
+        cfg.wag_issuers.push(b);
+    })
+    .await;
+    let got = h
+        .read(&h.wip.wag_with(|c| {
+            c.as_object_mut().unwrap().remove("jti");
+        }))
+        .await;
+    assert_eq!(code(&got), (400, "invalid_grant", "missing_claim"));
+    let jti = uuid::Uuid::new_v4().to_string();
+    let wag = h.wip.wag_with(|c| c["jti"] = jti.clone().into());
+    assert_eq!(h.read(&wag).await.0, StatusCode::OK);
+    assert_eq!(
+        code(&h.read(&wag).await),
+        (400, "invalid_grant", "replayed")
+    );
+    // Another WAG with the same jti from the same entry: replayed too.
+    let again = h.wip.wag_with(|c| {
+        c["jti"] = jti.clone().into();
+        c["sub"] = "other".into();
+    });
+    assert_eq!(
+        code(&h.read(&again).await),
+        (400, "invalid_grant", "replayed")
+    );
+    // The same jti from the other entry is that entry's own.
+    let second = format!("{}/second", h.wip.issuer);
+    let other = h.wip.wag_with(|c| {
+        c["jti"] = jti.clone().into();
+        c["iss"] = second.clone().into();
+    });
+    let got = h.read(&other).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    assert_eq!(h.roots().await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_wag_used_before_a_restart_is_refused_after_it_r16() {
+    let wip = Wip::start().await;
+    let ups = upstreams().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path(), &ups, vec![wip.entry()]);
+    cfg.audit.sqlite_path = dir
+        .path()
+        .join("attenuo.sqlite")
+        .to_string_lossy()
+        .into_owned();
+    let client = reqwest::Client::new();
+    let redeem = |server: &common::Running, wag: &str| {
+        let req = client
+            .post(server.url("/token"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(
+                serde_urlencoded::to_string([
+                    ("grant_type", JWT_BEARER),
+                    ("assertion", wag),
+                    ("scope", "tickets:read_ticket"),
+                ])
+                .unwrap(),
+            );
+        async move {
+            let resp = req.send().await.unwrap();
+            let status = resp.status();
+            (status, resp.json::<Value>().await.unwrap())
+        }
+    };
+    let wag = wip.wag("a");
+    let (router, state) = attenuo_server::build(&cfg).unwrap();
+    let server = common::Running::start(cfg.clone(), state.clone(), router).await;
+    let got = redeem(&server, &wag).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    server.stop(state).await;
+
+    let (router, state) = attenuo_server::build(&cfg).unwrap();
+    let server = common::Running::start(cfg.clone(), state.clone(), router).await;
+    let got = redeem(&server, &wag).await;
+    assert_eq!(code(&got), (400, "invalid_grant", "replayed"));
+    let got = redeem(&server, &wip.wag("a")).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    server.stop(state).await;
+}
+
+/// R18: `sub` stays inside the prefix and holds text a record can carry.
+#[tokio::test]
+async fn sub_text_rules_r18() {
+    let h = Harness::start(|_, _| {}).await;
+    for bad in [String::new(), "a\nb".into(), "x".repeat(256)] {
+        let got = h.read(&h.wip.wag(&bad)).await;
+        assert_eq!(
+            code(&got),
+            (400, "invalid_grant", "wag_subject_invalid"),
+            "{bad:?}"
+        );
+    }
+    let got = h.read(&h.wip.wag("../planner")).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    let chain = h.chain(got.1["access_token"].as_str().unwrap());
+    assert_eq!(chain.hops[0].agent.0, format!("{PREFIX}../planner"));
+}
+
+/// R20: `nickname` never decides: one that names another agent changes nothing.
+#[tokio::test]
+async fn nickname_never_decides_r20() {
+    let h =
+        Harness::start(|_, cfg| cfg.wag_issuers[0].attribute_claims.push("display".into())).await;
+    let got = h
+        .read(&h.wip.wag_with(|c| {
+            c["sub"] = "w-1".into();
+            c["nickname"] = "planner".into();
+        }))
+        .await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    let chain = h.chain(got.1["access_token"].as_str().unwrap());
+    assert_eq!(chain.hops[0].agent.0, format!("{PREFIX}w-1"));
+    assert!(!chain.originating_user.attributes.contains_key("nickname"));
+    let roots = h.roots().await;
+    assert!(!roots[0].to_string().contains("nickname"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Client authentication and cnf (R23, R24).
+// ---------------------------------------------------------------------------------------------
+
+/// R23: `client_auth = "platform"` takes the platform client only; `"none"` takes no client
+/// credential at all.
+#[tokio::test]
+async fn client_auth_modes_r23() {
+    let h = Harness::start(|_, cfg| {
+        let e = &mut cfg.wag_issuers[0];
+        e.client_auth = WagClientAuth::Platform;
+        e.platform_client = Some("platform".into());
+    })
+    .await;
+    let wag = h.wip.wag("a");
+    let form = [
+        ("grant_type", JWT_BEARER),
+        ("assertion", wag.as_str()),
+        ("scope", "tickets:read_ticket"),
+    ];
+    let got = h.post(&form, &[]).await;
+    assert_eq!(code(&got), (401, "invalid_client", "client_auth_missing"));
+    let got = h.post(&form, &[basic("planner")]).await;
+    assert_eq!(code(&got), (401, "invalid_client", "wag_platform_mismatch"));
+    let wrong = [(
+        "authorization",
+        format!("Basic {}", STANDARD.encode("platform:nope")),
+    )];
+    let got = h.post(&form, &wrong).await;
+    assert_eq!(
+        code(&got),
+        (401, "invalid_client", "client_authentication_failed")
+    );
+    // Nothing used up: the same WAG works for the platform.
+    let got = h.post(&form, &[basic("platform")]).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    let chain = h.chain(got.1["access_token"].as_str().unwrap());
+    let roots = h.roots().await;
+    assert_args(
+        &roots[0]["record"],
+        json!({"agent": format!("{PREFIX}a"), "requested": chain.hops[0].capabilities,
+               "credential": "wag", "idp": h.wip.issuer, "agent_auth": "client_secret",
+               "dpop_bound": false, "wag": {"profile": PROFILE, "sub": "a"}}),
+    );
+
+    let h = Harness::start(|_, _| {}).await;
+    let wag = h.wip.wag("a");
+    let form = [
+        ("grant_type", JWT_BEARER),
+        ("assertion", wag.as_str()),
+        ("scope", "tickets:read_ticket"),
+    ];
+    let got = h.post(&form, &[basic("platform")]).await;
+    assert_eq!(
+        code(&got),
+        (400, "invalid_request", "client_auth_not_accepted")
+    );
+    let mut with_actor = form.to_vec();
+    with_actor.push(("actor_token", "x.y.z"));
+    with_actor.push(("actor_token_type", JWT));
+    let got = h.post(&with_actor, &[]).await;
+    assert_eq!(
+        code(&got),
+        (400, "invalid_request", "actor_token_not_accepted")
+    );
+    assert_eq!(h.post(&form, &[]).await.0, StatusCode::OK);
+}
+
+/// R24: a WAG with `cnf` is refused before anything is used up or fetched.
+#[tokio::test]
+async fn cnf_is_refused_r24() {
+    let h = Harness::start(|_, _| {}).await;
+    let wag = h.wip.wag_with(|c| c["cnf"] = json!({"jkt": "abc"}));
+    for _ in 0..2 {
+        let got = h.read(&wag).await;
+        assert_eq!(code(&got), (400, "invalid_grant", "wag_cnf_unsupported"));
+    }
+    assert_eq!(h.wip.hits(), 0);
+    assert!(h.roots().await.is_empty());
+}

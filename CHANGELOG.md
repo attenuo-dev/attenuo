@@ -8,6 +8,14 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ## [Unreleased]
 
+### Added
+
+- Workload Authorization Grant intake at `POST /token` (experimental; [config reference](docs/reference/config.md#wagissuers); [design](docs/design/wag-intake.md)). A `[[wag_issuers]]` entry trusts one workload identity platform. A jwt-bearer `assertion` whose header `typ` is `oauth-wag+jwt` is then checked against the entry's keys and mints a root token for the workload, with `subject_prefix` + `sub` as the agent id, capabilities cut to the entry's ceiling, a lifetime no longer than the grant's, and each grant used once. With no entry, nothing changes: such an assertion is refused as before. New codes: `scope_exceeds_wag_ceiling`, `wag_ceiling_empty`, `wag_cnf_unsupported`, `wag_lifetime_too_long`, `wag_platform_mismatch`, `wag_subject_invalid`.
+
+### Security
+
+- A token whose header `typ` is `oauth-wag+jwt` is refused as an `actor_token` (`actor_token_typ_mismatch`) and as a client assertion (`client_assertion_malformed`), as the other token kinds are, so a Workload Authorization Grant cannot be used in place of either.
+
 ## [0.4.1] - 2026-12-14
 
 0.4.1 is a small patch release after 0.4.0. It changes no product behaviour, has no BREAKING entries and no schema change: the database stays at schema version 21, so there is nothing to migrate and nothing to do when you upgrade from 0.4.0. It fixes tests so the suite runs on a machine with one loopback address, such as macOS, and makes one prune test steadier. It points the documentation and the one-command demo at the 0.4.0 release and image. It is also the first release whose npm package is published through trusted publishing, with no stored token.
