@@ -964,7 +964,7 @@ fn verifies(
         .is_ok_and(|r| r.report.ok)
 }
 
-/// Review 13b-4 finding 1: a source store's export whose header is relabelled as a tenant's
+/// A source store's export whose header is relabelled as a tenant's
 /// chain, with `v2_from_seq` moved past the rows the source went on to write, does not pass
 /// as the tenant's chain under the source's keys: the operator states where the import ended
 /// and the header's form must agree. Moved so that the file holds the boundary, the entry

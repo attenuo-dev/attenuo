@@ -3299,7 +3299,7 @@ fn rotate_platform_key_files(f: &Fixture) -> String {
     second
 }
 
-/// Review 13b-4 finding 2: a store fault at the platform key's swap (after the new signer is
+/// A store fault at the platform key's swap (after the new signer is
 /// set, before the trust) leaves the platform chain with the signer it had, not with none,
 /// and answers `500 platform_keys_swap_failed`, not a `422 tenant_key_shared` that says
 /// nothing changed. Once the store is back, the same reload goes through.
@@ -3348,7 +3348,7 @@ async fn a_store_fault_at_the_platform_key_swap_puts_the_signer_back() {
     );
 }
 
-/// Review 13b-4 finding 4: whether the reload changes anything, and what it answers, come
+/// Whether the reload changes anything, and what it answers, come
 /// from the keys the platform chain holds under the keyring lock. A takeover that put the new
 /// keys on the chain between the handler's first read and the lock leaves nothing to change.
 #[tokio::test]
@@ -3383,7 +3383,7 @@ async fn a_platform_key_reload_decides_from_the_keys_under_the_lock() {
     );
 }
 
-/// Review 13b-4 finding 6: a node whose store is enabled for tenancy but that holds no
+/// A node whose store is enabled for tenancy but that holds no
 /// platform key answers every platform chain route `platform_chain_not_ready`, the reads as
 /// much as the keys and the reload.
 #[tokio::test]

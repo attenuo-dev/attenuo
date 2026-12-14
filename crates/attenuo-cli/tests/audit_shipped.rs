@@ -400,7 +400,7 @@ fn audit_verify_checks_the_platform_chains_export() {
     assert!(err.contains("--checkpoints"), "{err}");
 }
 
-/// Review 13b-4 finding 1: an imported chain's export verifies with `--source-jwks` only where
+/// An imported chain's export verifies with `--source-jwks` only where
 /// `--imported-through` says the import ended, and the header's form must agree with it. A
 /// source store's later export relabelled as the tenant's chain with the import moved past
 /// the source's newer rows is refused; files given in a row must name one form; the report

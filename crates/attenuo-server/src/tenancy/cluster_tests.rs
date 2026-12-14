@@ -4795,7 +4795,7 @@ async fn reload_platform_keys_on(node: &Node) -> Result<Value, crate::error::Api
     .await
 }
 
-/// Review 13b-4 finding 3: after a rotation of the platform key on the leader, a standby
+/// After a rotation of the platform key on the leader, a standby
 /// (which does not reload, so it holds the key it started with) checks the digests in force
 /// with the platform key its files hold now: its report has them verified and no drift, not
 /// every set drifting until it restarts.
