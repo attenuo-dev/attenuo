@@ -326,12 +326,21 @@ fn apply(
                 Ok(())
             }
         };
+        // A failed swap puts the signer in force before back in the same term: the store's
+        // swap takes the new signer off again when it cannot set the trust, which would leave
+        // the platform chain with no signer.
         let installed = s.leadership.change_memory(|_| {
             crate::tenancy::platform::install_with(&*audit, &new, &before_trust)
                 .map(|()| s.platform_chain().installed(&new))
+                .map_err(|e| {
+                    let back = audit
+                        .chain_set_signer(&TenantId::platform(), s.platform_chain().signer())
+                        .map(drop);
+                    (e, back)
+                })
         })?;
-        if let Err(e) = installed {
-            return swap_failed(s, &*audit, &e);
+        if let Err((e, back)) = installed {
+            return swap_failed(&e, back);
         }
     }
     if let Some(w) = in_force {
@@ -357,14 +366,9 @@ fn apply(
 /// before the swap. Anything else is a store fault: `500 platform_keys_swap_failed`, which says
 /// whether the signer was put back.
 fn swap_failed(
-    s: &AppState,
-    audit: &dyn attenuo_audit::AuditStore,
     e: &anyhow::Error,
+    back: Result<(), attenuo_audit::AuditError>,
 ) -> Result<Result<Applied, ApiError>, ApiError> {
-    let platform = TenantId::platform();
-    let back = audit
-        .chain_set_signer(&platform, s.platform_chain().signer())
-        .map(drop);
     if let Err(b) = &back {
         tracing::error!(error = %b, "the platform chain's signer could not be put back after a failed swap");
     }
