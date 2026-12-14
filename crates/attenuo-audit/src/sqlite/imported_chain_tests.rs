@@ -1100,6 +1100,12 @@ fn an_honest_imported_export_passes_only_with_the_true_end() {
         &source,
         &as_source
     ));
+    // Even with an end stated that a native form agrees with (no imported row at all).
+    let at_zero = checkpoint_keys(&[&m.source])
+        .as_source()
+        .with_imported_through(0);
+    let default = crate::chain::ChainRef::default_chain();
+    assert!(!verifies(&default, &source, &at_zero));
     assert!(verifies(
         &crate::chain::ChainRef::default_chain(),
         &source,
