@@ -68,11 +68,12 @@
 //!   ([`OpenOnlyDek::new`], [`IndexKey::new`]). The key object is kept for the next reads, so
 //!   the commitment is checked once per key while the cache holds it. The row is not hashed
 //!   into the chain, so the chain's commitment, not the row's, is what a key must match. An
-//!   open never retires a row: when the ring's own sealing DEK cannot be used to open, the
-//!   open fails or reads the key from its row, and the next seal or the timer lets it go. A
-//!   key read from a row that the KEK refuses (its wrapped key changed, say) fails only that
-//!   use: the ring's own keys are judged by their own next refresh, and the index search
-//!   skips such a row.
+//!   open retires no row unless the KEK refuses one of the ring's own keys: when the ring's
+//!   own sealing DEK cannot be used to open, the open fails or reads the key from its row,
+//!   and the next seal or the timer lets it go. A key that the KEK refuses as it is first
+//!   read from a row (its wrapped key changed, say) fails only that use: the ring's own keys
+//!   are judged by their own next refresh, and the index search skips such a row. The plan's
+//!   "As built" for this step lists where this does not hold yet.
 //!
 //! # The cache's bounds hold for what the ring keeps
 //!
