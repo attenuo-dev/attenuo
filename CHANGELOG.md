@@ -23,6 +23,20 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 - CLI: `attenuo audit verify --file --tenant <name>` without `--jwks` fetched the issuer's keys (`/.well-known/jwks.json`), which never verify a tenant's chain; it now fetches the tenant's (`/t/<name>/.well-known/jwks.json`). Tenancy still cannot be turned on, so no server served a tenant's export.
 
+## [0.4.1] - 2026-12-14
+
+0.4.1 is a small patch release after 0.4.0. It changes no product behaviour, has no BREAKING entries and no schema change: the database stays at schema version 21, so there is nothing to migrate and nothing to do when you upgrade from 0.4.0. It fixes tests so the suite runs on a machine with one loopback address, such as macOS, and makes one prune test independent of the machine's speed. It points the documentation and the one-command demo at the 0.4.0 release and image. It is also the first release whose npm package is published through trusted publishing, with no stored token.
+
+### Changed
+
+- CI: `@attenuo/sdk` is published to npm through trusted publishing, with no stored token. The publish job of `release-packages.yml` no longer reads the `NPM_TOKEN` secret: npm takes the job's OIDC token, which only this repository's `release-packages.yml` in the `npm` environment can present. The job runs Node 24 and stops with a clear error when its npm is older than 11.5.1, the first version that supports this. Not yet exercised: 0.4.0 was published with a token, so the next release is the first to use it.
+- The one-command demo (`scripts/try.sh`) is pinned to the commit whose demo files use the 0.4.0 image.
+- Docs: the version pins, the status page and the README point at release 0.4.0, and the SDK pages give the `pip install attenuo` and `npm install @attenuo/sdk` lines now that both packages are published.
+
+### Fixed
+
+- Tests: the suite runs on a machine with one loopback address, such as macOS. The tests that need a second loopback address (`127.0.1.0` and up) skip with one line saying why where the system has only `127.0.0.1`; on Linux they still fail when the address is missing. The test of two log handles pruning and appending at once no longer depends on the machine's speed. A prune writes nothing when the head moved between its signatures and its transaction, and the appends of the other handle do not wait for it, so on a machine that appends fast enough every prune of that test lost. The writers now keep appending until a prune has gone through, the pruner holds them back for one attempt after 20 losses in a row, and every writer appends again after the first prune. A server is the only writer of its file ([ADR-0038](docs/decisions/0038-single-writer-latch.md)), so this was the test's race, not the server's.
+
 ## [0.4.0] - 2026-12-12
 
 Upgrading from 0.3.0 migrates the database from schema version 20 to 21, and that cannot be undone: back up the database first. Many entries below are marked BREAKING; read them and the [upgrade notes](docs/release/0.4.0.md#upgrade-from-030) before you upgrade. Most of this release hardens the MCP proxy and `attenuo connect` against an MCP server that is hostile or broken, and the Security section has fixes that change what some clients and MCP servers see. Multi-tenancy and customer-held encryption keys are still partly built and cannot be turned on in this release. Postgres with high availability, and console sign-in through an identity provider, are experimental. attenuo is still pre-alpha and has not been used in production.
@@ -1084,7 +1098,8 @@ The injection-suite figures in the docs come from synthetic, model-free cases wr
 - RFC-0001 section 7 now says what the audit log implements today (hash over `(seq, prev_hash, record)`, no automatic checkpoints, no `kind` field) next to the design target.
 - Documentation site: the `docs/` tree is built with mdBook (`book.toml`, `docs/SUMMARY.md`) and deployed to GitHub Pages by `.github/workflows/docs.yml` (mdBook 0.4.52, pinned). New concept pages in `docs/concepts/` (delegation chain, capabilities and attenuation, leases and revocation, audit log, enforcement points) and reference pages in `docs/reference/` (CLI commands, config keys, HTTP endpoints). Links from `docs/` to files outside it are now absolute GitHub URLs. Preview steps are in CONTRIBUTING.md.
 
-[Unreleased]: https://github.com/attenuo-dev/attenuo/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/attenuo-dev/attenuo/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/attenuo-dev/attenuo/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/attenuo-dev/attenuo/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/attenuo-dev/attenuo/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/attenuo-dev/attenuo/compare/v0.2.0...v0.2.1
