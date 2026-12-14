@@ -28,12 +28,15 @@
 //!   that ended within the bound or a full cache costs a call to the KEK, never a new key.
 //!   The timer asks for the ring's own keys at each run, so an idle ring keeps them while
 //!   the KEK answers.
-//! - **A key the KEK cannot give back past the bound is dropped.** When the KEK cannot be
-//!   reached and the cache no longer holds a key (its bound passed, or it was pushed out),
+//! - **A key the KEK cannot give back past the bound is dropped.** The ring keeps, with each
+//!   key object, when the KEK last gave the key back ([`KeyCache::answered_at`]), and dates
+//!   the cache's bound (`max_unavailable_seconds`) from it. When the KEK cannot be reached
+//!   within the bound, the use fails and the object is kept, even when the cache already let
+//!   the key go (pushed out, or forgotten): one failed call costs no new key. Past the bound
 //!   the ring drops its object too: the next seal or the next run of the timer does it, so
-//!   no key object outlives the cache's bound by more than one run of the timer. A sealing
-//!   DEK dropped so has its row retired, and the next seal once the KEK answers makes a new
-//!   one; an index key or an opened key is read from its row again.
+//!   no key object outlives the bound by more than one run of the timer and that run's own
+//!   length. A sealing DEK dropped so has its row retired, and the next seal once the KEK
+//!   answers makes a new one; an index key or an opened key is read from its row again.
 //! - **At most one spare per process.** [`KeyRing::maintain`], run on a timer, makes a spare
 //!   DEK when one is due and none is held: made, wrapped, committed with state `spare` and
 //!   claimed by this node, and held in this process. Only this process uses it, and only once
@@ -66,7 +69,10 @@
 //!   the commitment is checked once per key while the cache holds it. The row is not hashed
 //!   into the chain, so the chain's commitment, not the row's, is what a key must match. An
 //!   open never retires a row: when the ring's own sealing DEK cannot be used to open, the
-//!   open fails or reads the key from its row, and the next seal or the timer lets it go.
+//!   open fails or reads the key from its row, and the next seal or the timer lets it go. A
+//!   key read from a row that the KEK refuses (its wrapped key changed, say) fails only that
+//!   use: the ring's own keys are judged by their own next refresh, and the index search
+//!   skips such a row.
 //!
 //! # The cache's bounds hold for what the ring keeps
 //!
@@ -79,23 +85,31 @@
 //! current, with no call. The use itself runs inside [`KeyCache::with_current`], so the keys
 //! cannot be withdrawn, reach their bound or be pushed out between that check and the seal
 //! or open. The closure is one seal or one open of one value: no I/O, and short, since every
-//! other use of the cache waits for it. A key-class refusal drops every key object of the
-//! ring. The cache must hold the ring's own three keys (the active DEK, the spare, the index
-//! key) and the two an open reads from rows (its DEK and its index key):
-//! `max_opened_keys` is at most the cache's `max_cached_keys` less [`RESERVED_KEYS`], and at
-//! least two.
+//! other use of the cache, for every tenant, waits for it. A key-class refusal of one of the
+//! ring's own keys drops every key object of the ring. The cache must hold the ring's own
+//! three keys (the active DEK, the spare, the index key) and the two an open reads from rows
+//! (its DEK and its index key): `max_opened_keys` is at most the cache's `max_cached_keys`
+//! less [`RESERVED_KEYS`], and at least two. That minimum fits one open at a time: opens that
+//! overlap at a small cache push each other's keys out, which costs more calls to the KEK
+//! and can fail an open closed with an error a retry clears. A cache above the number of
+//! opens that run at once times two, plus three, avoids it.
 //!
 //! # A forget stops what is under way
 //!
-//! [`KeyRing::forget`] (and a key-class refusal) moves the ring to a new generation. Every
-//! seal, open and run of the timer reads the generation when it starts, and checks it under
-//! the state lock before it keeps a key under a new handle or installs a key it made, took
-//! into use or read. A mismatch installs nothing, retires a row the operation made or took
-//! into use, and fails with [`RingError::Dropped`].
+//! [`KeyRing::forget`] (and a key-class refusal of the ring's own key) moves the ring to a
+//! new generation; a forget first forgets the tenant in the cache. Every seal, open and run
+//! of the timer reads the generation when it starts, and checks it under the state lock
+//! before it keeps a key under a new handle, installs a key it made, took into use or read,
+//! or takes the spare. Every seal and open checks it again inside
+//! [`KeyCache::with_current`], so a use that already holds its keys does not run after a
+//! forget. A mismatch installs nothing, retires a row the operation made or took into use,
+//! and fails with [`RingError::Dropped`].
 //!
 //! # Locks and I/O
 //!
-//! The ring's state lock is never held across a call to the KEK or the store. Making a key
+//! The ring's state lock is never held across a call to the KEK or the store, and never
+//! together with the cache's lock: the generation a use checks under the cache's lock is
+//! read without the state lock. Making a key
 //! (wrap, insert the row, unwrap) is serialized by a second lock, so two seals that find no
 //! DEK make one. The ring calls the KEK to wrap before the store's fenced insert: on a node
 //! that does not lead, the insert is refused after that call (plan PR 7 checks leadership
@@ -140,8 +154,10 @@ pub const CLOCK_SKEW: Duration = Duration::from_secs(300);
 pub const MAX_INDEX_CANDIDATES: usize = 8;
 
 /// How long the ring makes no new key after the KEK did not give back a key it had just
-/// wrapped and whose row was committed (that row is retired). A KEK that wraps but does not
-/// unwrap so costs at most one row and two calls per this time, not one of each per seal.
+/// wrapped and whose row was committed (that row is retired), or could not be reached to
+/// wrap one. A KEK that wraps but does not unwrap so costs at most one row and two calls per
+/// this time, not one of each per seal, and seals that wait to make a key behind a failed
+/// wrap answer at once. Meanwhile the ring answers the failure that started it.
 pub const MAKE_BACKOFF: Duration = Duration::from_secs(30);
 
 /// The node a ring runs on and its epoch, as key rows name them (`claimed_by`,
