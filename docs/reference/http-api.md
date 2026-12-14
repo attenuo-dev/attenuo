@@ -232,6 +232,7 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `overloaded` | 503 `temporarily_unavailable` | `-32006` (503) |  | `[limits] max_in_flight` requests are already running; retry after `Retry-After`. |
 | `parse_error` |  | `-32700` (400) |  | The body is not JSON. |
 | `platform_chain_not_ready` | 503 `temporarily_unavailable` |  |  | With tenancy on: a platform chain route (`/admin/platform/audit/*`, `POST /admin/platform/keys/reload`) on a node that does not hold the platform chain yet: the store is not enabled for tenancy as this node read it, or the node has no platform key. Nothing is read or changed. Retry, or ask the leader. |
+| `platform_keys_swap_failed` | 500 |  |  | With tenancy on: `POST /admin/platform/keys/reload` passed its checks and wrote its record, then the store failed as the new keys were put in force. The signer and verifying keys in force before are put back when the store allows it, and the message says whether they were; if not, the platform chain may have no signer (it writes nothing until it has one): reload again, or restart the node. The cause is in the server log. |
 | `policy_deny` |  | `-32003` (200) | yes | The Cedar policy denies the call. |
 | `policy_error` |  | `-32003` (200) | yes | The call could not be evaluated safely (fail closed). |
 | `policy_invalid` | 422 |  |  | The policy set does not parse or validate. |

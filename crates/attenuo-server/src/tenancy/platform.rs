@@ -95,6 +95,11 @@ pub(crate) struct PlatformChain {
     /// the store was enabled, the only one an `[issuer]` signature vouches for once it is
     /// (D16 of the tenancy design). Set with `enabled`, from the immutable marker.
     pre_enable_in_force: std::sync::OnceLock<Option<attenuo_audit::InForceMark>>,
+    /// Tests: run once by `GET /admin/platform/audit/verify` right after it took the platform
+    /// chain's keys and before it reads the chain, so a test can put other keys in force in
+    /// between.
+    #[cfg(test)]
+    pub(crate) after_verify_keys: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl PlatformChain {
@@ -165,6 +170,28 @@ impl PlatformChain {
     /// Whether the store is enabled for tenancy, as this node last read it.
     pub(crate) fn is_enabled(&self) -> bool {
         self.enabled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether a platform key is installed: with none, every platform chain route answers
+    /// `platform_chain_not_ready`.
+    pub(crate) fn holds_key(&self) -> bool {
+        self.keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Tests: forget the platform key installed, as a node that never installed one.
+    #[cfg(test)]
+    pub(crate) fn forget_key(&self) {
+        *self
+            .keys
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .jwks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// The signer of the platform key installed, if any.
@@ -346,15 +373,45 @@ pub(crate) fn default_kids(audit: &dyn AuditStore, keys: &BTreeSet<String>) -> B
 /// trusts, one it keeps under a ceiling after dropping it included, refuses the keys and
 /// nothing is set (the signer and the trust in force before stay). Setting the signer alone
 /// would let such a key through, and putting the trust in force would take it from that
-/// chain, whose rows it signed would then read as unsigned. Then [`set_keys`].
+/// chain, whose rows it signed would then read as unsigned. Then the signer and the trust
+/// are set, as `set_keys` says.
 ///
 /// # Errors
 ///
 /// `platform_key_shared` when the store holds the key for another chain; a store fault.
 pub(crate) fn install(audit: &dyn AuditStore, keys: &IssuerKeys) -> anyhow::Result<()> {
+    install_with(audit, keys, &|| Ok(()))
+}
+
+/// [`install`], with `before_trust` run between the signer and the trust (tests: a store
+/// fault there).
+pub(crate) fn install_with(
+    audit: &dyn AuditStore,
+    keys: &IssuerKeys,
+    before_trust: &dyn Fn() -> Result<(), AuditError>,
+) -> anyhow::Result<()> {
     let kids: Vec<String> = kids_of(keys).into_iter().collect();
     let checked = audit.chain_check_kids(&TenantId::platform(), &kids);
-    shared_or(checked).and_then(|()| set_keys(audit, keys))
+    shared_or(checked).and_then(|()| set_keys_with(audit, keys, before_trust))
+}
+
+/// [`install`]'s refusal of a key another chain holds, as against a store fault: its text is
+/// `platform_key_shared: <why>`.
+#[derive(Debug)]
+pub(crate) struct KeyShared(String);
+
+impl std::fmt::Display for KeyShared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{PLATFORM_KEY_SHARED}: {}", self.0)
+    }
+}
+
+impl std::error::Error for KeyShared {}
+
+/// Whether [`install`] failed because another chain holds one of the keys ([`KeyShared`]),
+/// not for a store fault.
+pub(crate) fn is_key_shared(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<KeyShared>().is_some()
 }
 
 /// The signer, then the trust, of [`install`]. When the trust cannot be set (another chain
@@ -369,18 +426,29 @@ pub(crate) fn install(audit: &dyn AuditStore, keys: &IssuerKeys) -> anyhow::Resu
 /// # Errors
 ///
 /// As [`install`].
+#[cfg(test)]
 pub(crate) fn set_keys(audit: &dyn AuditStore, keys: &IssuerKeys) -> anyhow::Result<()> {
+    set_keys_with(audit, keys, &|| Ok(()))
+}
+
+fn set_keys_with(
+    audit: &dyn AuditStore,
+    keys: &IssuerKeys,
+    before_trust: &dyn Fn() -> Result<(), AuditError>,
+) -> anyhow::Result<()> {
     let platform = TenantId::platform();
     let trust_before = audit.chain_trust(&platform);
     let set = audit
         .chain_set_signer(&platform, Some(keys.issuer.detached_signer()))
         .map(drop)
         .and_then(|()| {
-            audit
-                .chain_apply_trust(
-                    &platform,
-                    attenuo_audit::CheckpointTrust::of_keys(&keys.checkpoint_keys),
-                )
+            before_trust()
+                .and_then(|()| {
+                    audit.chain_apply_trust(
+                        &platform,
+                        attenuo_audit::CheckpointTrust::of_keys(&keys.checkpoint_keys),
+                    )
+                })
                 .inspect_err(|_| {
                     let undone = audit
                         .chain_set_signer(&platform, None)
@@ -401,7 +469,7 @@ pub(crate) fn set_keys(audit: &dyn AuditStore, keys: &IssuerKeys) -> anyhow::Res
 fn shared_or(r: Result<(), AuditError>) -> anyhow::Result<()> {
     match r {
         Ok(()) => Ok(()),
-        Err(AuditError::KeyOfAnotherChain(why)) => Err(refused(PLATFORM_KEY_SHARED, why)),
+        Err(AuditError::KeyOfAnotherChain(why)) => Err(anyhow::Error::new(KeyShared(why))),
         Err(e) => Err(anyhow::Error::new(e).context("the platform chain's key was not set")),
     }
 }

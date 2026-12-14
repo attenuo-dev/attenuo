@@ -111,6 +111,15 @@ pub struct Tenancy {
     /// a test can reload the tenants in between.
     #[cfg(test)]
     pub(crate) before_access_grant: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: run with `platform` on the blocking thread of `POST /admin/platform/keys/reload`,
+    /// right before it takes the keyring lock, so a test can change the platform chain's keys
+    /// between the handler's first read of them and the checks under the lock.
+    #[cfg(test)]
+    pub(crate) before_platform_keys_lock: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: make the swap of `POST /admin/platform/keys/reload` fail as a store fault does,
+    /// once the new signer is set and before the trust is.
+    #[cfg(test)]
+    pub(crate) fail_platform_keys_trust: std::sync::atomic::AtomicBool,
     /// The tenants whose chain head a readiness read is reading now, each with its read
     /// ([`readiness::read_head`]): at most one read per tenant runs at a time, and a caller
     /// meanwhile waits for it.
@@ -211,6 +220,10 @@ impl Tenancy {
             fail_access_grant: Default::default(),
             #[cfg(test)]
             before_access_grant: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_platform_keys_lock: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            fail_platform_keys_trust: Default::default(),
             head_reads: std::sync::Mutex::default(),
             report_key_reads: std::sync::Mutex::default(),
             #[cfg(test)]

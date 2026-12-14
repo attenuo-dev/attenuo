@@ -70,10 +70,18 @@ pub(crate) fn reads() -> axum::Router<Arc<AppState>> {
         .route("/admin/platform/audit/keys", get(keys))
 }
 
-/// The platform chain's view, once this node holds it.
+/// Whether this node holds the platform chain: the store is enabled for tenancy as it read
+/// it, and a platform key is installed. Every platform chain route answers
+/// `platform_chain_not_ready` otherwise.
+pub(crate) fn holds_platform_chain(state: &AppState) -> bool {
+    state.platform_records().is_some() && state.platform_chain().holds_key()
+}
+
+/// The platform chain's view, once this node holds it ([`holds_platform_chain`]).
 fn view(state: &AppState) -> Result<ChainView, ApiError> {
     state
         .platform_records()
+        .filter(|_| state.platform_chain().holds_key())
         .map(ChainView::of_platform)
         .ok_or_else(not_ready)
 }

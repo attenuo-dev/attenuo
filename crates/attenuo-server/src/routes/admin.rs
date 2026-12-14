@@ -1694,6 +1694,18 @@ pub(crate) async fn audit_verify_in(
     let answer = view
         .blocking(state, move |s, view| {
             let (keys, generation) = view.checkpoint_keys(s);
+            #[cfg(test)]
+            if view.tenant().is_none() {
+                let hook = s
+                    .platform_chain()
+                    .after_verify_keys
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(h) = hook {
+                    h();
+                }
+            }
             let mut report = view.audit.verify_chain_signed(&keys)?;
             // A key reload between taking the keys and reading the log can leave a checkpoint
             // signed by a key the snapshot does not hold yet: check once more with the keys
