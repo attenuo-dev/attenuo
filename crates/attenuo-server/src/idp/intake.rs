@@ -826,8 +826,9 @@ async fn handle_wag(
             .await?;
     }
     // A workload over `[limits] token_requests_per_minute` (or new while its entry's table is
-    // full) is refused before the entry is counted, and counts nothing: one holder of a valid
-    // grant cannot use up the entry's minute for every other workload of the entry.
+    // full) is refused before the entry is counted, and counts nothing: one workload takes
+    // at most its own limit out of the entry's minute. An entry limit at or under the workload
+    // limit can still be used up by one workload.
     state
         .limits
         .check_workload(mark, entry.workloads.as_ref(), &agent)?;
