@@ -1283,7 +1283,7 @@ The metrics of the notifiers and the sinks carry a `tenant` label for a tenant o
 
 **Not accepted at start yet.** Sealing the stored content under a key you hold ([ADR-0040](../decisions/0040-customer-held-encryption-keys.md), proposed) is being built in steps ([the plan](../design/byok-plan.md)). This release reads the section, but a server whose config has it refuses to start (`[encryption] is not accepted yet`), whatever it holds. Without the section nothing changes. The keys below are what the section will take; this table is their reference.
 
-The key encryption key (KEK) wraps the data keys (DEKs) that seal records and values, and the index keys that make the search tags. It never leaves its backend: the server asks the backend to wrap and unwrap. An unwrapped key is kept in memory for `cache_seconds`, then the backend is asked again, which is how a withdrawn key is found. While the backend cannot be reached, a key is kept up to `max_unavailable_seconds` after the last good answer. A key the backend refuses (disabled, deleted, access taken away) is dropped at once.
+The key encryption key (KEK) wraps the data keys (DEKs) that seal records and values, and the index keys that make the search tags. It never leaves its backend: the server asks the backend to wrap and unwrap. An unwrapped key is kept in memory for `cache_seconds`, then the backend is asked again, which is how a withdrawn key is found. While the backend cannot be reached, a key is kept up to `max_unavailable_seconds` after the last good answer. A key the backend refuses (disabled, deleted, access taken away) is dropped at once. A key that no use asked for within `max_unavailable_seconds` is dropped from memory too, and asked for again at its next use.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -1291,8 +1291,8 @@ The key encryption key (KEK) wraps the data keys (DEKs) that seal records and va
 | `key_path` | unset | With `file`, required: a file of 32 random bytes in base64. It must be owned by the server's account and open to nobody else (mode `0600` or `0400`), or owned by root and at most readable by its group. Replace it with a rename, never by writing it in place. Refused with `vault`. |
 | `cache_seconds` | `300` | How long an unwrapped key is used before the backend is asked again: 30 to 3600. |
 | `max_unavailable_seconds` | `900` | How long a key is kept while the backend cannot be reached or refuses the server's own credential, after the last good answer: 30 to 3600, and at least `cache_seconds`. It bounds the time from a withdrawal to the last read. |
-| `max_cached_keys` | `1024` | The most unwrapped keys kept per tenant: at least 1. |
-| `dek_max_age_seconds` | `86400` | How long one DEK seals before the next one is used: 3600 to 604800. Each process makes its own DEK at its first seal, and a DEK is also replaced after 2^28 seals. |
+| `max_cached_keys` | `1024` | The most unwrapped keys kept per tenant: at least 4. The key ring keeps three of them for its own keys (the data key it seals with, its spare and the index key), and up to the rest for the keys it opens with. A key pushed out is asked for from the backend again at its next use. |
+| `dek_max_age_seconds` | `86400` | How long one DEK seals before the next one is used: 3600 to 604800. Each process makes its own DEK at its first seal and uses it until this age or 2^28 seals, whichever comes first, through idle times and outages the cache rides out; a DEK whose key is withdrawn is not used again. A spare DEK is made ahead of need when the one in use has made half its seals, and at most once per half this age for each node name. |
 | `index_key_max_age_seconds` | `2592000` | How long one index key makes tags before a new one is made: 86400 to 31536000. |
 
 ### `[encryption.vault]`
