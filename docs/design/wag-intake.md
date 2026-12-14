@@ -1,6 +1,6 @@
 # Workload Authorization Grant intake (proposed, experimental)
 
-- Status: proposed. Nothing here is built.
+- Status: PR 1 built (experimental, off unless configured). PR 2 and PR 3 are not built yet.
 - Date: 2026-12-13
 - Decision: [ADR-0042](../decisions/0042-workload-authorization-grant-intake.md)
 - Source: [draft-carleton-workload-authz-grant-02](https://datatracker.ietf.org/doc/draft-carleton-workload-authz-grant/), 2 November 2026
@@ -84,7 +84,7 @@ Out, explicitly:
 
 ## 4. Gating and versioning
 
-- **Off unless configured.** No `[[wag_issuers]]` entry: the WAG path still recognises the `typ` and answers `untrusted_issuer`, so a WAG is never handed to the ID-JAG verifier, and nothing else changes. Metadata lists the WAG profile only when an entry exists.
+- **Off unless configured.** No `[[wag_issuers]]` entry: nothing changes. The jwt-bearer assertion goes to the ID-JAG path as before, which refuses its `typ` (`typ_mismatch`, or `client_auth_missing` when the agent sent no credentials) before any key fetch. As built in PR 1, this replaces the earlier plan to answer `untrusted_issuer` here: the rule that a server with no entry behaves byte for byte as today wins. Metadata lists the WAG profile only when an entry exists.
 - **Pinned to a revision.** `profile` is required on each entry. The server accepts only the profile values it implements (today `draft-carleton-workload-authz-grant-02`) and refuses to start on any other. When the draft moves, the code gets a new profile value; the old one stays, deprecated with a warning, for at least one minor release where the two can live side by side, and is removed under the usual `BREAKING` CHANGELOG and upgrading guide rules.
 - **Marked experimental.** A warning at start for each entry. The API compatibility page lists `[[wag_issuers]]`, the WAG codes and the `wag` audit member as experimental: they may change in any release, always announced.
 - **One module.** As `idp::claims::map_id_jag` does for the ID-JAG, everything that reads the draft's claim names lives in one function, so a new revision changes one place.
@@ -162,7 +162,7 @@ The OAuth `error` follows §7. The `error_description` is attenuo's stable code,
 | --- | --- | --- |
 | 400 `invalid_request` | `malformed_request` | No `assertion` |
 | 400 `invalid_grant` | `malformed_token` | Not a three-part JWT |
-| 400 `invalid_grant` | `untrusted_issuer` | No entry matches `iss` (also when there is no entry at all) |
+| 400 `invalid_grant` | `untrusted_issuer` | No entry matches `iss` (with no entry at all, the request takes the ID-JAG path and gets `typ_mismatch`, see section 4) |
 | 400 `invalid_grant` | `tenant_mismatch` | The entry's tenant claim has another value |
 | 400 `invalid_grant` | `missing_claim` | `iss`, `sub`, `aud`, `exp`, `iat`, `jti` or the tenant claim is missing or not the right type |
 | 400 `invalid_grant` | `typ_mismatch` | `typ` is not `oauth-wag+jwt` on the WAG path |
@@ -222,7 +222,7 @@ Every rule gets a test through `attenuo_server::run` (in `tests/wag_intake.rs` u
 | R24 | `cnf` not ignored | ours | A WAG with any `cnf`: `wag_cnf_unsupported`, before anything is used up | Ignore `cnf` |
 | R25 | Rate limit per entry | §10 (cap state) | Over `requests_per_minute`, with a new `sub` on each request: `wag_rate_limited` | Key the limit per agent |
 | R26 | Profile pin | ours | An unknown `profile`, or none, refuses to start | Default the profile |
-| R27 | Off unless configured | ours | With no entry, a WAG gets `untrusted_issuer` and the RFC 8414 document has no WAG profile; every existing hop-0 test passes unchanged | Always list the profile |
+| R27 | Off unless configured | ours | With no entry, a WAG gets `typ_mismatch` from the ID-JAG path, as before (section 4), and the RFC 8414 document has no WAG profile; every existing hop-0 test passes unchanged | Always list the profile |
 
 ## 10. Threats
 
@@ -270,18 +270,18 @@ Follows the draft: the grant type and parameters; `typ`; the required claims; `a
 
 Ours: the separate config list; dispatch by `typ`; the profile pin; no key discovery; no token endpoint audience; mandatory single use; the lifetime bound and its default; the token's TTL cap; the explicit `client_auth` choice and the platform client; `subject_prefix` and the workload as originating principal; the ceiling per entry; resource-only requests asking for the cut-down ceiling; `cnf` refused; the per-entry rate limit; `require_dpop`; the error code names; the audit member.
 
-## 14. Open questions for the owner
+## 14. Decisions
 
-1. **Client authentication default.** Keep `client_auth` required with no default, or default to `"platform"`?
-2. **Token endpoint audience.** The draft lets a server accept its token endpoint URL as `aud`. Add it later, or never?
-3. **Key discovery.** Add RFC 8414 or OIDC Discovery at the issuer, as the draft allows, or keep keys configured?
-4. **Subject collisions.** Is `subject_prefix` enough, or should Cedar's `User` entity be keyed by issuer and subject? That is a wider change that affects every policy.
-5. **Telling workloads apart in Cedar.** Add a declared `workload` attribute (or a `principal_kind`) to the schema, or leave policies to test the issuer and agent prefix?
-6. **`resource` required?** The draft lets a server refuse a request without it (`invalid_target`). Require it per entry?
-7. **`nickname`.** Keep it out of logs and records, or log it, capped and escaped, for operators?
-8. **New-agent cap.** Is a per-entry cap on distinct first-seen agents worth the state it needs?
-9. **`error_description`.** attenuo uses it for the stable code; the draft wants it to say who must act. Keep the code there and put the words in `detail`, or move the code?
-10. **When to build.** Build PR 1 now behind the experimental gate, or wait for a working group to adopt the draft?
-11. **Defaults.** 300 seconds for the assertion bound and the token cap, 600 requests per minute per entry: right for the platforms you expect?
-12. **P1 wording.** Widening P1 to "a user, or a workload" avoids a wire change. Would you rather have a separate chain member for a workload principal, with an RFC first?
-13. **Source check.** The draft was read through extracts. Who rechecks the raw text (and §6.3's claim name) before PR 1?
+1. `client_auth` stays required, with no default.
+2. The token endpoint URL is not accepted as `aud`.
+3. No key discovery: keys come only from the entry.
+4. `subject_prefix` is enough for now.
+5. No new Cedar attribute.
+6. `resource` is not required.
+7. `nickname` stays out of logs and records.
+8. No new-agent cap in this version; the rate limit comes in PR 2.
+9. `error_description` keeps the stable code; the words go in the existing `detail` field.
+10. Build now, behind the experimental gate.
+11. Defaults as proposed.
+12. P1 wording is widened in PR 3, with no wire change.
+13. The maintainer rechecks the raw draft text before merge.
