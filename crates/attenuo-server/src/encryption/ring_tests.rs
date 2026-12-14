@@ -2682,3 +2682,22 @@ fn a_forget_during_a_failed_refresh_of_the_active_dek_answers_that_the_keys_were
     assert_eq!(fx.rows.all(ACME).len(), rows, "no key made");
     assert_eq!(fx.rows.row(ACME, &dek).state, KeyRowState::Retired);
 }
+
+#[test]
+fn a_refusal_of_a_key_the_ring_just_made_drops_every_key() {
+    let fx = Fx::new();
+    let config = RingConfig {
+        max_seals_per_dek: 2,
+        ..RingConfig::default()
+    };
+    let ring = fx.ring_with(ACME, node(), config);
+    fx.seal_and_write(&ring, ACME);
+    fx.seal_and_write(&ring, ACME);
+    // The DEK is used up; the key service wraps the next one and refuses to give it back.
+    fx.wrapper.refuse_unwrap(Some(WrapErrorKind::KeyDisabled));
+    assert!(matches!(
+        ring.seal_value(&cell(ACME), b"value"),
+        Err(RingError::Withdrawn(WrapErrorKind::KeyDisabled))
+    ));
+    assert_eq!(ring.held_for_tests(), HeldView::default());
+}
