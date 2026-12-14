@@ -179,10 +179,16 @@ pub enum IntakeError {
     /// A WAG with a `cnf` claim: the draft defines no binding, and one must never be dropped.
     #[error("the WAG has a cnf claim, which this server does not accept")]
     WagCnfUnsupported,
-    /// A WAG with a `scope` claim: no entry can map scopes to capabilities yet, and the
-    /// grant's own limit must never be ignored.
-    #[error("the WAG has a scope claim, which this server cannot read yet")]
+    /// A WAG with a `scope` claim to an entry without `[wag_issuers.scopes]`: the grant's own
+    /// limit must never be ignored.
+    #[error("the WAG has a scope claim, and its [[wag_issuers]] entry maps no scopes")]
     WagScopeUnsupported,
+    /// A WAG whose `scope` claim is not a string of scopes separated by single spaces.
+    #[error("the WAG's scope claim is not a list of scopes separated by single spaces")]
+    WagScopeInvalid,
+    /// A WAG whose `scope` claim names a scope its entry's `[wag_issuers.scopes]` does not map.
+    #[error("the WAG's scope claim names a scope its [[wag_issuers]] entry does not map")]
+    WagScopeUnmapped,
     /// A WAG whose `exp` is not after its `iat`.
     #[error("the WAG's exp is not after its iat")]
     WagLifetimeInvalid,
@@ -218,6 +224,8 @@ impl IntakeError {
             IntakeError::WagSubjectInvalid(_) => "wag_subject_invalid",
             IntakeError::WagCnfUnsupported => "wag_cnf_unsupported",
             IntakeError::WagScopeUnsupported => "wag_scope_unsupported",
+            IntakeError::WagScopeInvalid => "wag_scope_invalid",
+            IntakeError::WagScopeUnmapped => "wag_scope_unmapped",
             IntakeError::WagLifetimeInvalid => "wag_lifetime_invalid",
         }
     }
@@ -237,6 +245,8 @@ impl From<IntakeError> for ApiError {
                     "the identity provider's keys cannot be fetched; try again later",
                 )
             }
+            // A scope of the WAG that its entry does not map is a refused scope (draft -02 §7).
+            IntakeError::WagScopeUnmapped => ApiError::bad_request("invalid_scope", d),
             // The verifier's text names the issuer, the expected audience, the client ids and
             // the signature library's complaint: log it at debug level and return only the
             // stable sub-code, as `detail` and `error_description` (SR-17).

@@ -131,40 +131,7 @@ impl IdJagCeiling {
             }
             resources.insert(resource.clone(), set);
         }
-        let mut scopes = BTreeMap::new();
-        for (scope, specs) in &cfg.scopes {
-            if scope.is_empty() || scope.chars().any(char::is_whitespace) {
-                return Err(format!(
-                    "id_jag_ceiling.scopes: {scope:?} is not a scope token (empty, or with whitespace)"
-                ));
-            }
-            if specs.is_empty() {
-                return Err(format!(
-                    "id_jag_ceiling.scopes: `{scope}` maps to no capability; name one or remove it"
-                ));
-            }
-            let mut set = CapabilitySet::new();
-            for spec in specs {
-                let cap = CapSpec::to_capability(spec)
-                    .map_err(|e| format!("id_jag_ceiling.scopes `{scope}`: {e}"))?;
-                cap.validate()
-                    .map_err(|e| format!("id_jag_ceiling.scopes `{scope}`: {e}"))?;
-                // As for an `authorization_details` capability: limits no token may carry
-                // would otherwise fail every intake that keeps this capability (SR-125).
-                cap.validate_limits()
-                    .map_err(|e| format!("id_jag_ceiling.scopes `{scope}`: {e}"))?;
-                cap.validate_size()
-                    .map_err(|e| format!("id_jag_ceiling.scopes `{scope}`: {e}"))?;
-                if cap.server != "*" {
-                    check_server_name(&cap.server)
-                        .map_err(|e| format!("id_jag_ceiling.scopes `{scope}`: {e}"))?;
-                }
-                set.insert(cap);
-            }
-            set.validate_size()
-                .map_err(|e| format!("id_jag_ceiling.scopes `{scope}`: {e}"))?;
-            scopes.insert(scope.clone(), set);
-        }
+        let scopes = scope_map("id_jag_ceiling.scopes", &cfg.scopes)?;
         Ok(Self { resources, scopes })
     }
 
@@ -227,6 +194,52 @@ impl IdJagCeiling {
                 .filter_map(|token| self.scopes.get(token)),
         )
     }
+}
+
+/// A table of scope tokens to capabilities, checked: every token is non-empty without
+/// whitespace and maps to at least one valid capability (names, limits and size). `what`
+/// names the table in the messages (`id_jag_ceiling.scopes`, `[wag_issuers.scopes]`).
+///
+/// # Errors
+///
+/// A message naming the first entry that breaks a rule.
+pub(crate) fn scope_map(
+    what: &str,
+    cfg: &BTreeMap<String, Vec<CapSpec>>,
+) -> Result<BTreeMap<String, CapabilitySet>, String> {
+    let mut scopes = BTreeMap::new();
+    for (scope, specs) in cfg {
+        if scope.is_empty() || scope.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "{what}: {scope:?} is not a scope token (empty, or with whitespace)"
+            ));
+        }
+        if specs.is_empty() {
+            return Err(format!(
+                "{what}: `{scope}` maps to no capability; name one or remove it"
+            ));
+        }
+        let mut set = CapabilitySet::new();
+        for spec in specs {
+            let cap = CapSpec::to_capability(spec).map_err(|e| format!("{what} `{scope}`: {e}"))?;
+            cap.validate()
+                .map_err(|e| format!("{what} `{scope}`: {e}"))?;
+            // As for an `authorization_details` capability: limits no token may carry
+            // would otherwise fail every intake that keeps this capability (SR-125).
+            cap.validate_limits()
+                .map_err(|e| format!("{what} `{scope}`: {e}"))?;
+            cap.validate_size()
+                .map_err(|e| format!("{what} `{scope}`: {e}"))?;
+            if cap.server != "*" {
+                check_server_name(&cap.server).map_err(|e| format!("{what} `{scope}`: {e}"))?;
+            }
+            set.insert(cap);
+        }
+        set.validate_size()
+            .map_err(|e| format!("{what} `{scope}`: {e}"))?;
+        scopes.insert(scope.clone(), set);
+    }
+    Ok(scopes)
 }
 
 /// Whether a capability of `set` carries limits.

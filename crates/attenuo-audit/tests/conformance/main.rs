@@ -332,6 +332,14 @@ macro_rules! with_cases {
             names_a_name_is_served_once_and_retired_only_from_served => cases::names::a_name_is_served_once_and_retired_only_from_served, [];
             names_a_retired_name_is_served_again_only_where_the_store_may => cases::names::a_retired_name_is_served_again_only_where_the_store_may, [];
             names_a_retire_marks_only_its_tenants_cursors_and_counts_its_own_rows => cases::names::a_retire_marks_only_its_tenants_cursors_and_counts_its_own_rows, [SignedLog];
+            // The key rows of customer-held encryption keys (ADR-0040 plan PR 4, schema 21).
+            key_rows_insert_and_read_back => cases::key_rows::insert_and_read_back, [];
+            key_rows_a_spare_moves_only_for_its_claim => cases::key_rows::a_spare_moves_only_for_its_claim, [];
+            key_rows_a_row_is_retired_once => cases::key_rows::a_row_is_retired_once, [];
+            key_rows_a_spare_only_retire_leaves_other_rows => cases::key_rows::a_spare_only_retire_leaves_other_rows, [];
+            key_rows_each_tenant_keeps_its_rows => cases::key_rows::each_tenant_keeps_its_rows, [];
+            key_rows_a_second_handle_sees_them => cases::key_rows::a_second_handle_sees_them, [SecondHandle];
+            key_rows_a_row_not_of_the_stored_form_is_a_store_error => cases::key_rows::a_row_not_of_the_stored_form_is_a_store_error, [RawKeyRows];
             // The DPoP restart fence's node marker (beside the plan's items: a trait method of
             // every server store).
             node_marker_never_goes_back => cases::node_marker::never_goes_back, [NodeMarker];

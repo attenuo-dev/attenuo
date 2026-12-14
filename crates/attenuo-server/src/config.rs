@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod console_oidc;
+mod encryption;
 mod overrides;
 mod store;
 mod tenancy;
@@ -26,6 +27,10 @@ mod tenancy;
 pub use console_oidc::{
     check_roles, claim_name_ok, roles_from_toml, CheckedOidc, ConsoleOidcSection,
     ConsoleRoleMapping, CALLBACK_PATH, MAX_IDLE_MINUTES, MAX_SESSION_HOURS, MAX_STEP_UP_SECONDS,
+};
+pub use encryption::{
+    EncryptionBackend, EncryptionSection, EncryptionVaultSection, DEFAULT_DEK_MAX_AGE_SECONDS,
+    DEFAULT_INDEX_KEY_MAX_AGE_SECONDS, DEK_MAX_AGE_RANGE, INDEX_KEY_MAX_AGE_RANGE, MIN_CACHED_KEYS,
 };
 pub use overrides::{EnvOverride, OVERRIDE_PREFIX};
 pub use store::{
@@ -163,6 +168,12 @@ pub struct Config {
     /// digests of a config without it are as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenancy: Option<TenancySection>,
+    /// `[encryption]`: stored content sealed under a key the customer holds (ADR-0040).
+    /// Absent by default, and then nothing changes; any `[encryption]` section is refused at
+    /// start until a later release accepts it ([`EncryptionSection::refuse_at_start`]). Never
+    /// serialized when absent, so the section digests of a config without it are as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption: Option<EncryptionSection>,
     /// The file this configuration was read from: set by [`Config::load`] and
     /// [`Config::load_with_env`], `None` for a configuration built in code or parsed from text.
     /// Not a key of the file. `POST /admin/operators/reload` re-reads `[[admin.operators]]`
@@ -3611,6 +3622,26 @@ pub struct WagIssuerConfig {
     /// How long fetched keys are used. Default 300.
     #[serde(default = "default_jwks_ttl")]
     pub jwks_ttl_seconds: u64,
+    /// `[wag_issuers.scopes]`: each scope a WAG's `scope` claim may carry, mapped to the
+    /// capabilities it stands for, written as in `[[root_grants]] capabilities`. Unset: a WAG
+    /// with a `scope` claim is refused (`wag_scope_unsupported`). Set: the claim narrows the
+    /// ceiling, and a WAG whose claim names a scope that is not mapped is refused
+    /// (`wag_scope_unmapped`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<BTreeMap<String, Vec<CapSpec>>>,
+    /// `true`: the request must carry a DPoP proof, and the token is bound to its key
+    /// (`wag_dpop_required` without one). Default `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_dpop: bool,
+    /// Token requests per minute for the whole entry, across all its workloads, counted once
+    /// a WAG verifies and before its workload is counted (`wag_rate_limited`). 0 (the default)
+    /// turns it off; at most 1000000.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub requests_per_minute: u64,
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
 }
 
 /// `[[wag_issuers]] client_auth`.

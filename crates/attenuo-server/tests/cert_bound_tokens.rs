@@ -4155,7 +4155,8 @@ fn wag_body(wag: &str, extra: Value) -> Value {
 }
 
 /// WAGs with client certificates: in "platform" mode the platform authenticates with its
-/// certificate and the root token is bound to it, a `DPoP` proof as well is refused, and a
+/// certificate and the root token is bound to it, a `DPoP` proof as well is refused (and the
+/// platform counted by `[limits] token_requests_per_minute`), and a
 /// platform's client assertion is used once; in "none" mode a client id with a certificate is
 /// a client credential, and refused.
 #[tokio::test]
@@ -4170,6 +4171,7 @@ async fn workload_authorization_grants_with_client_certificates() {
         )
     };
     let extra = [
+        "[limits]\ntoken_requests_per_minute = 3\n\n".to_string(),
         entry(
             "https://wip-a.test",
             "wag-a/",
@@ -4252,6 +4254,19 @@ async fn workload_authorization_grants_with_client_certificates() {
     assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
     assert_eq!(a.code(), WITH_DPOP);
     assert_eq!(h.count("token.root").await, roots);
+    // Each of those refusals counted the platform client, as every refusal after it
+    // authenticated does: its fourth request in the minute is over the limit of 3.
+    let a = h
+        .token(
+            Via::Native(Some(&c.planner)),
+            &wag_body(
+                &wag(&h.idp, "https://wip-a.test", "w2"),
+                json!({"client_id": "planner"}),
+            ),
+            &[],
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::TOO_MANY_REQUESTS, "{}", a.body);
 
     // "none": a client id with a certificate is a client credential.
     let a = h

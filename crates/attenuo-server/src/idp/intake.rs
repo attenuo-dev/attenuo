@@ -649,6 +649,10 @@ async fn handle_wag(
         wag.client_assertion,
         cert,
     )?;
+    // Every refusal from here until the platform client's assertion is recorded goes through
+    // `refuse_platform`: a used assertion is answered as a replay and not counted, an unused
+    // one is not recorded and the platform client is counted, so that a caller holding a used
+    // assertion learns nothing else (which issuers are trusted, say) and spends nothing.
     // Every entry wants the platform's credentials: check them before the WAG is read, and
     // refuse a client that is no entry's platform before the WAG names an entry, so that
     // only a platform learns which issuers are trusted.
@@ -656,13 +660,26 @@ async fn handle_wag(
         let client =
             wag_platform_client(tenant, headers, req, wag.client_assertion, cert, now).await?;
         if !registry.is_platform_client(client.id()) {
-            return Err(wag_platform_mismatch());
+            return Err(refuse_platform(
+                state,
+                tenant,
+                Some(&client),
+                mark,
+                now,
+                wag_platform_mismatch(),
+            )
+            .await);
         }
         Some(client)
     } else {
         None
     };
-    let entry = registry.find(wag.assertion)?;
+    let entry = match registry.find(wag.assertion) {
+        Ok(entry) => entry,
+        Err(e) => {
+            return Err(refuse_platform(state, tenant, client.as_ref(), mark, now, e.into()).await)
+        }
+    };
     let client = match entry.config.client_auth {
         WagClientAuth::None if presented => return Err(invalid_request(
             "client_auth_not_accepted",
@@ -678,7 +695,15 @@ async fn handle_wag(
                 }
             };
             if entry.config.platform_client.as_deref() != Some(client.id()) {
-                return Err(wag_platform_mismatch());
+                return Err(refuse_platform(
+                    state,
+                    tenant,
+                    Some(&client),
+                    mark,
+                    now,
+                    wag_platform_mismatch(),
+                )
+                .await);
             }
             Some(client)
         }
@@ -691,32 +716,8 @@ async fn handle_wag(
         .filter(|d| d.kind == AUTHORIZATION_DETAILS_TYPE)
         .flat_map(|d| d.capabilities.iter().cloned())
         .collect();
-    let early = wag_refusals_before_commit(entry, req, &wag, &requested);
-    if let Err(refused) = early {
-        // As for every client refused before its assertion is recorded: a used assertion is
-        // a replay and is not counted; otherwise the platform client is counted.
-        return Err(match &client {
-            Some(client) => {
-                let key = client.replay_key().map(str::to_owned);
-                let (platform, mark) = (client.id().to_owned(), mark.cloned());
-                let tenant_id = tenant.id().clone();
-                state
-                    .blocking(move |s| {
-                        Ok::<_, ApiError>(clientauth::refuse_before_commit(
-                            s,
-                            key.as_deref(),
-                            &tenant_id,
-                            &platform,
-                            mark.as_ref(),
-                            now,
-                            refused,
-                        ))
-                    })
-                    .await
-                    .unwrap_or_else(|e| e)
-            }
-            None => refused,
-        });
+    if let Err(refused) = wag_refusals_before_commit(entry, req, headers, &wag, &requested) {
+        return Err(refuse_platform(state, tenant, client.as_ref(), mark, now, refused).await);
     }
     let agent_auth = client
         .as_ref()
@@ -724,18 +725,31 @@ async fn handle_wag(
     let client_cert = client.as_ref().and_then(Authenticated::client_cert_audit);
     let issuing =
         crate::cert_binding::issuing_cert(state.cert_bound_tokens, client.as_ref()).cloned();
-    if issuing.is_some() && crate::dpop::header_proof(headers)?.is_some() {
-        return Err(crate::cert_binding::CertFailure::WithDpop { issuing: true }.into());
+    let proof = match crate::dpop::header_proof(headers) {
+        Ok(proof) => proof,
+        Err(e) => {
+            return Err(refuse_platform(state, tenant, client.as_ref(), mark, now, e.into()).await)
+        }
+    };
+    if issuing.is_some() && proof.is_some() {
+        let refused = crate::cert_binding::CertFailure::WithDpop { issuing: true }.into();
+        return Err(refuse_platform(state, tenant, client.as_ref(), mark, now, refused).await);
     }
     if let Some(client) = client {
-        client.check_before_commit(
+        // Its rate limit (checked, not counted) and a DPoP proof that will be refused: a used
+        // assertion is still answered as a replay, so these answers say nothing more about the
+        // entry the WAG named; an unused one is answered as they say, uncounted (SR-108,
+        // SR-111).
+        if let Err(refused) = client.check_before_commit(
             state,
             headers,
             tenant.id(),
             &tenant.path("/token"),
             mark,
             now,
-        )?;
+        ) {
+            return Err(replay_first(state, tenant, &client, now, refused).await);
+        }
         let id = tenant.id().clone();
         let platform = client.id().to_owned();
         state
@@ -773,6 +787,10 @@ async fn handle_wag(
             })
             .await?;
     }
+    // The entry's own `requests_per_minute`, across all its workloads, before the workload is
+    // counted: a WIP, or a thief of its key, that mints grants for ever new `sub` values is
+    // held to it.
+    entry_rate_limit(entry)?;
     // `[limits] token_requests_per_minute`, for the workload, in its entry's own table,
     // before the DPoP proof, the lease registration, signing and the audit append.
     state
@@ -781,18 +799,29 @@ async fn handle_wag(
     let cnf = crate::cert_binding::bind_root(
         &state.dpop,
         issuing.as_ref(),
-        crate::dpop::header_proof(headers)?,
+        proof,
         &state.dpop.expected_url_for(headers, &tenant.path("/token")),
         tenant.id(),
         now,
     )?;
     let binding = crate::cert_binding::Binding::of(cnf.as_ref());
     let dpop_bound = binding.dpop();
+    // `require_dpop`: the token is bound to the proof's key, or not issued. A request without
+    // a proof was refused before anything was used up; this holds whatever binding did.
+    if entry.config.require_dpop && !dpop_bound {
+        return Err(wag_dpop_required());
+    }
     let cert_not_after = crate::cert_binding::bound_not_after(cnf.as_ref(), issuing.as_ref(), now)
         .map_err(crate::error::mint_refusal)?;
 
-    // The ceiling: the entry's capabilities, cut down to the servers of `resource` when the
-    // request names any. CPU work on the request: on the blocking pool (SR-123).
+    // The ceiling: the entry's capabilities, narrowed by the WAG's `scope` claim through the
+    // entry's scope map, and cut down to the servers of `resource` when the request names
+    // any. CPU work on the request: on the blocking pool (SR-123).
+    let scoped = super::wag::verified_scopes(entry, &verified)?;
+    let (scope_names, scope_caps) = match scoped {
+        Some((names, caps)) => (Some(names), Some(caps)),
+        None => (None, None),
+    };
     let servers: Vec<String> = req
         .resource
         .iter()
@@ -800,7 +829,7 @@ async fn handle_wag(
         .collect();
     let ceiling = entry.ceiling.clone();
     let capabilities = state
-        .blocking(move |_| wag_narrow(&ceiling, &servers, &requested))
+        .blocking(move |_| wag_narrow(&ceiling, scope_caps.as_ref(), &servers, &requested))
         .await?;
     tenant
         .resource_indicators
@@ -827,7 +856,7 @@ async fn handle_wag(
         Duration::seconds(i64::try_from(entry.config.max_token_ttl_seconds).unwrap_or(i64::MAX));
     let ttl = Some(requested_ttl.min(default_ttl).min(cap).min(remaining));
 
-    let wag_member = super::wag::audit_member(entry, &verified);
+    let wag_member = super::wag::audit_member(entry, &verified, scope_names.as_deref());
     let replay_key = verified.replay_key.clone();
     let replay_until = verified.replay_until;
     let (agent_id, idp) = (agent.clone(), verified.issuer.clone());
@@ -967,6 +996,102 @@ async fn wag_platform_client(
     )
 }
 
+/// The answer to a WAG request refused after `client` (the platform client, when the request
+/// authenticated one) authenticated and before its assertion was recorded: as
+/// [`clientauth::refuse_before_commit`], a used assertion is a replay and is not counted,
+/// otherwise the platform client is counted and the request refused with `refused`. Without
+/// a client, `refused` as it is.
+async fn refuse_platform(
+    state: &Arc<AppState>,
+    tenant: &TenantCtx,
+    client: Option<&Authenticated>,
+    mark: Option<&crate::limits::CallerMark>,
+    now: OffsetDateTime,
+    refused: ApiError,
+) -> ApiError {
+    let Some(client) = client else {
+        return refused;
+    };
+    let key = client.replay_key().map(str::to_owned);
+    let (platform, mark) = (client.id().to_owned(), mark.cloned());
+    let tenant_id = tenant.id().clone();
+    state
+        .blocking(move |s| {
+            clientauth::refuse_before_commit(
+                s,
+                key.as_deref(),
+                &tenant_id,
+                &platform,
+                mark.as_ref(),
+                now,
+                refused,
+            )
+        })
+        .await
+}
+
+/// `refused`, unless `client`'s assertion was already used: then `client_assertion_replayed`,
+/// as [`Authenticated::commit`] would answer. Nothing is counted or recorded. A store read
+/// on the blocking pool.
+async fn replay_first(
+    state: &Arc<AppState>,
+    tenant: &TenantCtx,
+    client: &Authenticated,
+    now: OffsetDateTime,
+    refused: ApiError,
+) -> ApiError {
+    let Some(key) = client.replay_key().map(str::to_owned) else {
+        return refused;
+    };
+    let tenant_id = tenant.id().clone();
+    state
+        .blocking(move |s| match s.replay.is_used(&tenant_id, &key, now) {
+            Ok(true) => clientauth::AssertionError::Replayed.into(),
+            Ok(false) => refused,
+            Err(r) => r.into(),
+        })
+        .await
+}
+
+/// `requests_per_minute` of `entry`: one bucket for the whole entry.
+///
+/// # Errors
+///
+/// `429` `rate_limited` / `wag_rate_limited`, with `Retry-After`.
+fn entry_rate_limit(entry: &super::wag::WagEntry) -> Result<(), ApiError> {
+    let Some(bucket) = &entry.bucket else {
+        return Ok(());
+    };
+    let verdict = bucket.admit("", std::time::Instant::now());
+    let Some(retry) = crate::limits::refused_after(verdict) else {
+        return Ok(());
+    };
+    if matches!(verdict, crate::limits::Verdict::Limited { first: true, .. }) {
+        tracing::warn!(
+            entry = %entry.config.issuer.escape_debug(),
+            limit = entry.config.requests_per_minute,
+            retry_after_seconds = retry,
+            "a [[wag_issuers]] entry is over its requests_per_minute; its grants are refused \
+             until the minute ends"
+        );
+    }
+    Err(ApiError::new(
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        crate::limits::RATE_LIMITED,
+        "too many token requests for this [[wag_issuers]] entry; retry later",
+    )
+    .with_description("wag_rate_limited")
+    .with_retry_after(retry))
+}
+
+/// The refusal of a WAG request without a DPoP proof to an entry with `require_dpop = true`.
+fn wag_dpop_required() -> ApiError {
+    invalid_request(
+        "wag_dpop_required",
+        "this [[wag_issuers]] entry needs a DPoP proof on the request (require_dpop = true)",
+    )
+}
+
 /// The refusal of a client that authenticated, but is not the platform client of the
 /// [[wag_issuers]] entry (or, when every entry wants a platform, of any entry).
 fn wag_platform_mismatch() -> ApiError {
@@ -978,18 +1103,20 @@ fn wag_platform_mismatch() -> ApiError {
 }
 
 /// The refusals of a WAG request to `entry` that need no more than the request and the
-/// WAG's payload, read before its signature is checked: a `cnf` or `scope` claim, an
-/// `actor_token`, an `actor` that is not the workload the WAG names, and no capability asked
-/// for. Only the bare RFC 8707 `resource` asks for the ceiling cut down to its servers: a
-/// request with a `scope` or `authorization_details` member that asks for no capability is
-/// refused, as on the other intake paths.
+/// WAG's payload, read before its signature is checked: a `cnf` claim, a `scope` claim the
+/// entry cannot read or map, an `actor_token`, an `actor` that is not the workload the WAG
+/// names, no DPoP proof for an entry with `require_dpop`, and no capability asked for. Only
+/// the bare RFC 8707 `resource` asks for the ceiling cut down to its servers: a request with a
+/// `scope` or `authorization_details` member that asks for no capability is refused, as on the
+/// other intake paths.
 fn wag_refusals_before_commit(
     entry: &super::wag::WagEntry,
     req: &IntakeRequest,
+    headers: &HeaderMap,
     wag: &Wag<'_>,
     requested: &CapabilitySet,
 ) -> Result<(), ApiError> {
-    super::wag::refuse_unread_claims(wag.assertion)?;
+    super::wag::refuse_unread_claims(entry, wag.assertion)?;
     if wag.actor_token {
         return Err(invalid_request(
             "actor_token_not_accepted",
@@ -1005,6 +1132,9 @@ fn wag_refusals_before_commit(
             ));
         }
     }
+    if entry.config.require_dpop && crate::dpop::header_proof(headers)?.is_none() {
+        return Err(wag_dpop_required());
+    }
     if requested.is_empty() && (req.resource.is_empty() || wag.asks_capabilities) {
         return Err(invalid_request(
             "no_capabilities_requested",
@@ -1014,13 +1144,23 @@ fn wag_refusals_before_commit(
     Ok(())
 }
 
-/// The capabilities of a WAG's token: `requested` attenuated against the entry's `ceiling`,
-/// and, when the request names resources, against the ceiling cut down to their `servers`
-/// ([`super::ceiling::meet`] with `<server>:*` for each). A request that names resources and no
-/// capability asks for that cut-down ceiling. As for a root grant, no limit may be split
-/// across two capabilities and each capability carries every limit over it.
+/// The capabilities of a WAG's token. The ceiling starts as the entry's `ceiling`. When the
+/// WAG has a `scope` claim, `scoped` is what its scopes stand for, and the ceiling becomes
+/// [`super::ceiling::meet`]`(ceiling, scoped)` (`invalid_scope` / `wag_ceiling_empty` when
+/// nothing is left); a scope mapped to more than the entry allows adds nothing. When the
+/// request names resources, the ceiling is cut down to their `servers` (`meet` with
+/// `<server>:*` for each; `invalid_target` / `wag_ceiling_empty` when nothing is left). A
+/// request that names resources and no capability asks for that cut-down ceiling.
+///
+/// The request is attenuated in turn against each set the ceiling was formed from, the
+/// entry's `ceiling` first, then `scoped`, then each step's result: `meet` may keep a
+/// capability of one side under a single limited capability of the other with its own limits
+/// only, so a limit of `scoped` is checked against `scoped` itself. As for a root grant, no
+/// limit may be split across two capabilities, and each capability carries every limit over
+/// it.
 fn wag_narrow(
     ceiling: &CapabilitySet,
+    scoped: Option<&CapabilitySet>,
     servers: &[String],
     requested: &CapabilitySet,
 ) -> Result<CapabilitySet, ApiError> {
@@ -1037,14 +1177,28 @@ fn wag_narrow(
         attenuo_core::AttenuationError::TooLarge(e) => invalid_scope(size_code(&e), e.to_string()),
         e => invalid_scope("scope_exceeds_wag_ceiling", e.to_string()),
     };
-    let cut = if servers.is_empty() {
-        None
-    } else {
+    let mut steps = vec![ceiling.clone()];
+    let mut top = ceiling.clone();
+    if let Some(scoped) = scoped {
+        let narrowed = super::ceiling::meet(&top, scoped);
+        if narrowed.is_empty() {
+            // A refused scope is `invalid_scope` (draft -02 §7).
+            return Err(invalid_scope(
+                "wag_ceiling_empty",
+                "the scopes of the Workload Authorization Grant leave nothing of the \
+                 [[wag_issuers]] entry's capabilities",
+            ));
+        }
+        steps.push(scoped.clone());
+        steps.push(narrowed.clone());
+        top = narrowed;
+    }
+    if !servers.is_empty() {
         let named: CapabilitySet = servers
             .iter()
             .map(|s| attenuo_core::Capability::new(s.clone(), "*"))
             .collect();
-        let cut = super::ceiling::meet(ceiling, &named);
+        let cut = super::ceiling::meet(&top, &named);
         if cut.is_empty() {
             // A refused `resource` is `invalid_target` (draft -02 §7, RFC 8707).
             return Err(ApiError::bad_request(
@@ -1054,17 +1208,18 @@ fn wag_narrow(
             )
             .with_description("wag_ceiling_empty"));
         }
-        Some(cut)
-    };
-    let requested = match (&cut, requested.is_empty()) {
-        (Some(cut), true) => cut.clone(),
-        _ => requested.clone(),
-    };
-    let narrowed = ceiling.attenuate_root(&requested).map_err(map)?;
-    match cut {
-        Some(cut) => cut.attenuate_root(&narrowed).map_err(map),
-        None => Ok(narrowed),
+        steps.push(cut.clone());
+        top = cut;
     }
+    let mut narrowed = if requested.is_empty() && !servers.is_empty() {
+        top
+    } else {
+        requested.clone()
+    };
+    for step in &steps {
+        narrowed = step.attenuate_root(&narrowed).map_err(map)?;
+    }
+    Ok(narrowed)
 }
 
 /// The `detail` of a `limit_split_at_root` refusal at the ceiling when the two capabilities
