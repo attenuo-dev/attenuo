@@ -1,6 +1,6 @@
 # Publishes the SDKs: the Python package `attenuo` to PyPI and `@attenuo/sdk` to npm. It first
 # published both at 0.4.0, the npm package with a token. Since 0.4.1 (2026-12-14) both are
-# published through trusted publishing, with no stored token.
+# published through trusted publishing, with no stored token; 0.5.0 (2026-12-15) was the second such run.
 #
 # Triggers
 #   - push of a `v*` tag: a DRY RUN only. Both packages are built, tested and checked, and
