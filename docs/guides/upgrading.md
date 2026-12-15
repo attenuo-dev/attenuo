@@ -24,7 +24,7 @@ What that means in practice:
 | 0.2.1 | 2026-11-25 | 5 |
 | 0.3.0 | 2026-12-11 | 20 |
 | 0.4.0 | 2026-12-12 | 21 |
-| 0.4.1 | prepared on `main`, not tagged yet | 21 |
+| 0.4.1 | 2026-12-14 | 21 |
 
 The schema versions come from `SCHEMA_VERSION` in `crates/attenuo-audit/src/sqlite/migrations.rs` at each tag.
 
