@@ -1,0 +1,74 @@
+# attenuo-server config for the Workload Authorization Grant demo (see README.md).
+#
+# run.sh copies this file, rewrites the server's port, the mock WIP's URL and the policy path,
+# and starts the server from the copy. Nothing here is secret: the admin token is a demo value
+# that is accepted only because the server listens on loopback.
+
+[server]
+listen = "127.0.0.1:18092"
+# The base of the MCP endpoints' resource identifiers (RFC 8707): a grant is redeemed with
+# resource = <public_url>/mcp/db.
+public_url = "http://127.0.0.1:18092"
+
+[issuer]
+# Also the `aud` every grant must carry.
+issuer = "http://127.0.0.1:18092"
+audience = "attenuo"
+default_ttl_seconds = 900
+
+[policy]
+policies_path = "examples/wag-demo/policy.cedar"  # run.sh points it at its rewritten copy
+
+[policy.catalog.db.query]
+readonly = true
+inputs = { sql = "string" }
+
+[policy.catalog.db.create_table]
+inputs = { name = "string" }
+
+[policy.catalog.db.drop_database]
+inputs = { name = "string" }
+
+[audit]
+sqlite_path = ":memory:"
+
+[[upstreams]]
+name = "db"
+url = "http://127.0.0.1:13004/mcp"
+
+[admin]
+# A placeholder is accepted only because listen is loopback (the server warns). Never reuse it.
+token = "demo-admin-token"
+
+# The mock Workload Identity Provider (crates/attenuo-server/examples/mock_wip.rs), which
+# run.sh starts on a free loopback port; run.sh replaces its URL below. Plain http:// is
+# accepted only because the host is loopback; a real WIP must be https://.
+# Experimental: draft-carleton-workload-authz-grant-02, pinned by `profile`.
+[[wag_issuers]]
+profile = "draft-carleton-workload-authz-grant-02"
+issuer = "http://127.0.0.1:19002"
+jwks_url = "http://127.0.0.1:19002/jwks"
+allowed_algs = ["ES256"]
+# Every workload of this WIP becomes the agent and subject "wag/wip/<sub>".
+subject_prefix = "wag/wip/"
+# The grant alone, as the draft allows: no client registration at all.
+client_auth = "none"
+# The most any token from this WIP may carry: reads and new tables, never drop_database.
+capabilities = ["db:query", "db:create_table"]
+# The grant's `roles` claim reaches the policy as context.originating_user.attributes.roles.
+attribute_claims = ["roles"]
+max_assertion_lifetime_seconds = 300
+
+# The same WIP's key also trusted for actor tokens, to show that a grant is never taken as one:
+# the header typ oauth-wag+jwt is refused there.
+[[actor_trust]]
+issuer = "http://127.0.0.1:19002"
+jwks_url = "http://127.0.0.1:19002/jwks"
+audience = "http://127.0.0.1:18092"
+allowed_algs = ["ES256"]
+subject_to_agent = { "db-agent-7" = "helper" }
+
+# No dev shortcut: POST /admin/root-token is not mounted, so the only way to a root token is
+# POST /token with a grant from the WIP above.
+[dev]
+allow_root_mint = false

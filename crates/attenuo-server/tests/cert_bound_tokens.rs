@@ -4307,3 +4307,50 @@ async fn workload_authorization_grants_with_client_certificates() {
     assert_eq!(a.code(), "client_assertion_replayed", "{}", a.body);
     h.stop().await;
 }
+
+/// `require_dpop` on a "platform" entry whose platform client can authenticate only with a TLS
+/// client certificate cannot be met with certificate-bound tokens on (the token is bound to the
+/// certificate, which takes no DPoP proof as well): the server refuses to start. A platform
+/// client with a secret as well starts; with the setting off, so does the certificate-only one.
+#[tokio::test]
+async fn require_dpop_with_a_certificate_only_platform_refuses_to_start() {
+    let idp = Idp::start().await;
+    let keys = idp.server.url("/actor-jwks");
+    let certs = Certs::new();
+    let upstream = FakeMcpServer::new(&["read_file"]).spawn().await.unwrap();
+    let entry = |platform: &str| {
+        format!(
+            "[[wag_issuers]]\nprofile = \"draft-carleton-workload-authz-grant-02\"\n\
+             issuer = \"https://wip-a.test\"\njwks_url = \"{keys}\"\nallowed_algs = [\"EdDSA\"]\n\
+             subject_prefix = \"wag-a/\"\nclient_auth = \"platform\"\n\
+             platform_client = \"{platform}\"\nrequire_dpop = true\n\
+             capabilities = [\"github:read_file\"]\n\n"
+        )
+    };
+    for (platform, bound, refused) in [
+        ("planner", true, true),
+        ("both", true, false),
+        ("planner", false, false),
+    ] {
+        let opts = Opts {
+            bound,
+            extra: Box::leak(entry(platform).into_boxed_str()),
+            ..Opts::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Ca::new("startup CA");
+        let files = ca.write_server_files(dir.path(), &["127.0.0.1"]);
+        let path = write_config(dir.path(), &files, &idp, &certs, free_port(), opts);
+        let built = load(&path, dir.path(), &upstream)
+            .and_then(|cfg| attenuo_server::build(&cfg).map(|_| ()));
+        match (refused, built) {
+            (true, Err(err)) => {
+                let msg = format!("{err:#}");
+                assert!(msg.contains("require_dpop"), "{msg}");
+                assert!(msg.contains("only with a TLS client certificate"), "{msg}");
+            }
+            (false, Ok(())) => {}
+            (want, got) => panic!("{platform} bound={bound}: refused {want}, got {got:?}"),
+        }
+    }
+}

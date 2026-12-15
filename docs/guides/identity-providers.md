@@ -8,6 +8,7 @@ attenuo does not log users in. It trusts your identity provider (IdP) for that, 
 - [examples/idp-exchange-demo](https://github.com/attenuo-dev/attenuo/blob/main/examples/idp-exchange-demo/README.md) runs hop 0 end to end, with the dev mint off: OIDC discovery, the JWKS fetch, an ES256 ID token exchanged at `POST /token`, the replay refusal, then a delegation and two proxied calls. Its identity provider is a local mock, for demonstration only, not a real provider.
 - **Keycloak is the one provider run for real**: Keycloak 26.8.2 in dev mode (`start-dev`: plain HTTP on 127.0.0.1 and the built-in dev database), on 2026-11-14, with [`scripts/live-keycloak-smoke.sh`](https://github.com/attenuo-dev/attenuo/blob/main/scripts/live-keycloak-smoke.sh). The [Keycloak section](#keycloak-tested-2682-dev-mode) says which of its statements that run checked. A production Keycloak (HTTPS, a real database, several nodes) and other Keycloak versions were not tried.
 - **SPIRE was run too**: SPIRE 1.16.0 (server, agent and OIDC Discovery Provider from the release tarball, `join_token` node attestor, `unix` workload attestor, 127.0.0.1 only), on 2026-11-14, with [`scripts/live-spire-smoke.sh`](https://github.com/attenuo-dev/attenuo/blob/main/scripts/live-spire-smoke.sh). The [SPIRE section](#spire-tested-1160-join-token-attestor) says which of its statements that run checked. X.509-SVIDs with the bundle from SPIRE's bundle endpoint were run on 2026-11-29 with [`scripts/live-spire-x509-smoke.sh`](https://github.com/attenuo-dev/attenuo/blob/main/scripts/live-spire-x509-smoke.sh) ([that section](#x509-svids-with-the-bundle-from-spire)). A production SPIRE (a real node attestor such as `k8s_psat` or `aws_iid`, the Kubernetes workload attestor, federation, several servers) was not tried.
+- [examples/wag-demo](https://github.com/attenuo-dev/attenuo/blob/main/examples/wag-demo/README.md) runs the [Workload Authorization Grant](#workload-authorization-grant-experimental) intake end to end, with a local mock Workload Identity Provider, for demonstration only. No real WIP was tried.
 - **No other provider-specific setup in this guide was run against a live provider.** The Auth0, Okta, Entra ID and Google sections and ID-JAG are marked **untested**. Their issuer formats, claim names and console steps come from the providers' public conventions and may be out of date or wrong for your tenant. Check each against your tenant before relying on it, using [Checking your setup](#checking-your-setup).
 
 ## How hop 0 works
@@ -777,6 +778,55 @@ curl -s -X POST https://attenuo.example.com/token -u planner:$SECRET \
 ```
 
 Status: **untested against any real provider.** The server's tests use assertions it signs itself. Okta and Descope are the providers named in [the standards note](../research/standards.md) as shipping ID-JAG. attenuo has not been run against either.
+
+## Workload Authorization Grant (experimental)
+
+Everything above starts a chain from a user. A Workload Authorization Grant (WAG) starts one from a workload, an agent acting for itself, with no user and no client registration for the agent. attenuo has experimental support for **draft-carleton-workload-authz-grant-02** (2 November 2026, an individual Internet-Draft). It is off unless you configure it, it may change in any release (every change is announced in the CHANGELOG), and the [API compatibility page](../reference/api-compatibility.md#experimental) lists what is experimental. The decision is [ADR-0042](../decisions/0042-workload-authorization-grant-intake.md); the [design](../design/wag-intake.md) has the draft's rules side by side with attenuo's.
+
+**How it works.** The platform that runs your agents has a Workload Identity Provider (WIP). The WIP signs a short-lived JWT, the grant, with header `typ` `oauth-wag+jwt` and a `sub` naming one agent. The agent sends it to attenuo's `POST /token` as an RFC 7523 JWT bearer grant. attenuo checks it against the one `[[wag_issuers]]` entry for its issuer and issues a root token whose agent and originating subject are the entry's `subject_prefix` followed by `sub`. You register the WIP once; you do not register each agent.
+
+```toml
+[[wag_issuers]]
+profile = "draft-carleton-workload-authz-grant-02"     # the draft revision; required
+issuer = "https://agents.example.com"                  # the exact iss of its grants
+jwks_url = "https://agents.example.com/.well-known/jwks.json"   # or an inline jwks
+subject_prefix = "wag/agents.example.com/"             # agent id and subject = prefix + sub
+client_auth = "platform"                               # or "none": the grant alone
+platform_client = "agent-platform"                     # an [[agents]] id, with "platform"
+capabilities = ["tickets:read_*", "tickets:add_comment"]   # the ceiling of every token
+attribute_claims = ["roles"]                           # into originating_user.attributes
+requests_per_minute = 600                              # for the whole entry; 0: off
+```
+
+```sh
+curl -s -X POST https://attenuo.example.com/token -u agent-platform:$SECRET \
+  --data-urlencode grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer \
+  --data-urlencode assertion=$WAG \
+  --data-urlencode resource=https://attenuo.example.com/mcp/tickets
+```
+
+A request that names only `resource`, as here, asks for the entry's ceiling cut down to that server; `scope` or `authorization_details` ask for less, as on every `/token` request. Without `-u` (and with `client_auth = "none"`) the grant alone is the credential.
+
+What attenuo checks, beyond the draft where noted:
+
+- The header `typ` is `oauth-wag+jwt`; it is what sends a JWT bearer assertion here instead of to the [ID-JAG](#id-jag) path. A grant is never taken as an ID token, an actor token or a client assertion.
+- `iss` matches one entry exactly (with `tenant_claim` and `tenant_value` for an issuer shared by several WIPs); keys come only from that entry's `jwks` or `jwks_url`, never from the grant's header.
+- `alg` is an asymmetric algorithm the entry allows; `aud` is attenuo's `[issuer] issuer`, as one string; `exp`, `iat`, `nbf` with the entry's clock skew; `exp - iat` at most `max_assertion_lifetime_seconds` (300 by default; the draft says only "short-lived").
+- `jti` is present and each grant is used once (the draft leaves single use open). `sub` has no control or invisible characters and fits in 255 bytes with the prefix.
+- A grant with a `cnf` claim is refused: the draft defines no binding. A grant with a `scope` claim is refused unless the entry maps scopes (`[wag_issuers.scopes]`); then the scopes narrow the ceiling.
+- `nickname` is never read, logged or recorded.
+
+The token lives at most `max_token_ttl_seconds`, `[issuer] default_ttl_seconds` and until the grant's `exp`; no refresh token. Every refusal has a specific code in the [HTTP API errors](../reference/http-api.md#errors); a refused request does not use the grant up.
+
+**The workload as principal.** The originating user block names the workload: `subject` is `subject_prefix` + `sub`, `issuer` the WIP, `attributes` the entry's `attribute_claims` plus `mfa = false`. A policy that expects a human treats it as one without a second factor. A claim like `roles` is the WIP's word: a policy that reads it should check `context.originating_user.issuer` too, since another WIP's `roles` need not mean the same. Pick a `subject_prefix` that no IdP's `sub` can start with, so a human user and a workload never share a Cedar `User`.
+
+**Choosing `client_auth`.** With `"none"` the grant is a bearer credential until it is used or expires, and a `"none"` request carries no client credential, so a flood of failing requests from many addresses can lock it out with the per-peer limit. With `"platform"` the request must also authenticate as the entry's `platform_client`, one `[[agents]]` entry for the whole platform; every request then carries the platform's credentials, and when every entry is `"platform"` a caller that is not a platform learns nothing about which issuers are trusted. Use `"platform"` where untrusted callers can reach the listener. `require_dpop = true` makes the request carry a DPoP proof and binds the token to its key; it does not bind the grant itself.
+
+**Limits.** `requests_per_minute` holds the whole entry, whatever `sub` each grant names; `[limits] token_requests_per_minute` holds each workload, in a table of the entry's own; set both. Each entry holds an even part of half the replay store's markers, so one WIP cannot fill it for everyone else. The [configuration reference](../reference/config.md#wagissuers) has every key and rule.
+
+**Try it.** [examples/wag-demo](https://github.com/attenuo-dev/attenuo/blob/main/examples/wag-demo/README.md) runs the whole flow on loopback against a mock WIP: a grant for a new workload, the token, an allowed call, a call outside the ceiling, a Cedar denial on the grant's `roles`, a replay, a grant that lives too long and a grant refused as an actor token.
+
+Status: **experimental, and untested against any real WIP.** The server's tests and the demo use grants signed locally.
 
 ## Workload identity for sub-agents
 

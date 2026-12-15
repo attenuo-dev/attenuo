@@ -603,32 +603,47 @@ struct Wag<'a> {
 }
 
 /// Hop 0 from a Workload Authorization Grant (ADR-0042, [`super::wag`]). Steps, in order:
-/// when every entry has `client_auth = "platform"`, the client authenticates first and is
-/// refused unless it is some entry's `platform_client` (`wag_platform_mismatch`), so that only
-/// a platform learns which issuers are trusted; the entry from `iss` and the tenant claim
-/// (`untrusted_issuer`, `missing_claim`, `tenant_mismatch`, before any network call); the
-/// entry's `client_auth`: with `"none"` no client credential (`client_auth_not_accepted`),
-/// with `"platform"` the client authenticates (if it has not yet) with today's methods and
-/// codes as the entry's `platform_client` (`wag_platform_mismatch` for another); the refusals
-/// that need only the request and the WAG's payload, before anything is used up: a `cnf` or
-/// `scope` claim (`wag_cnf_unsupported`, `wag_scope_unsupported`), an `actor_token`
-/// (`actor_token_not_accepted`), an `actor` other than the named workload (`actor_mismatch`),
-/// no capability asked for (`no_capabilities_requested`; a bare `resource` asks for the
-/// cut-down ceiling); in `"platform"` mode the platform client is then counted by `[limits]
-/// token_requests_per_minute` and its assertion recorded, as for every request; the WAG
-/// verified ([`super::wag::WagRegistry::verify`]); the principal (`subject_prefix` + `sub`);
-/// a WAG used before (`replayed`), not counted; `[limits] token_requests_per_minute` for the
-/// workload, in its entry's own table, which is also where a `"none"` request is first marked
-/// authenticated: until then it is counted by the per-peer limit of unauthenticated requests;
-/// the DPoP or certificate binding of the token, as for every hop-0 request; the ceiling (the
-/// entry's `capabilities`, cut down to the servers of `resource` when it is sent;
-/// `wag_ceiling_empty`, `scope_exceeds_wag_ceiling`, the limit split and conflict codes); the
-/// TTL, at most `[issuer] default_ttl_seconds`, `max_token_ttl_seconds` and the WAG's `exp`
-/// (`credential_expired`); then the entry's share of replay markers (`replay_cache_full`), the
-/// WAG used once (`replayed`), the token issued, its lease registered and a `token.root`
-/// record written, with `credential` = `wag` and a `wag` member. A refusal before that last
-/// step uses the WAG up in no case; the platform client's assertion, in `"platform"` mode, is
-/// used up once it is recorded, as on every request.
+///
+/// 1. When every entry has `client_auth = "platform"`, the client authenticates first and is
+///    refused unless it is some entry's `platform_client` (`wag_platform_mismatch`), so that
+///    only a platform learns which issuers are trusted.
+/// 2. The entry from `iss` and the tenant claim (`untrusted_issuer`, `missing_claim`,
+///    `tenant_mismatch`), before any network call.
+/// 3. The entry's `client_auth`: with `"none"` no client credential
+///    (`client_auth_not_accepted`); with `"platform"` the client authenticates (if it has not
+///    yet) with today's methods and codes as the entry's `platform_client`
+///    (`wag_platform_mismatch` for another).
+/// 4. In `"platform"` mode, the refusals that need only the request and the WAG's payload
+///    ([`wag_refusals_before_commit`]): a `cnf` claim, a `scope` claim the entry cannot read
+///    or map, an `actor_token`, an `actor` other than the named workload, no DPoP proof for
+///    `require_dpop`, no capability asked for. Then a DPoP proof with a certificate binding,
+///    the platform client's own rate limit and a DPoP proof that will be refused; then the
+///    platform client's assertion is recorded and the client counted by `[limits]
+///    token_requests_per_minute`, as for every request. Each refusal from step 1 to here
+///    answers a used assertion as a replay and counts nothing ([`refuse_platform`],
+///    [`replay_first`]).
+/// 5. The WAG verified ([`super::wag::WagRegistry::verify`]). In `"none"` mode the refusals
+///    of step 4 come now, so a caller with no valid grant learns nothing of the entry's scope
+///    map or `require_dpop`. A DPoP proof that will be refused is refused now when step 4 did
+///    not check it, before anything is counted.
+/// 6. The principal (`subject_prefix` + `sub`); a WAG used before (`replayed`), not counted; a
+///    workload over `[limits] token_requests_per_minute`, checked without counting; the
+///    entry's `requests_per_minute` (`wag_rate_limited`), counted; the workload counted, in its
+///    entry's own table, which is also where a `"none"` request is first marked authenticated:
+///    until then it is counted by the per-peer limit of unauthenticated requests.
+/// 7. The DPoP or certificate binding of the token, as for every hop-0 request, and
+///    `require_dpop` checked again on the binding.
+/// 8. The ceiling (the entry's `capabilities`, narrowed by the `scope` claim through the scope
+///    map, cut down to the servers of `resource` when it is sent; `wag_ceiling_empty`,
+///    `scope_exceeds_wag_ceiling`, the limit split and conflict codes); the TTL, at most
+///    `[issuer] default_ttl_seconds`, `max_token_ttl_seconds` and the WAG's `exp`
+///    (`credential_expired`).
+/// 9. The entry's share of replay markers (`replay_cache_full`), the WAG used once
+///    (`replayed`), the token issued, its lease registered and a `token.root` record written,
+///    with `credential` = `wag` and a `wag` member.
+///
+/// A refusal before step 9 uses the WAG up in no case; the platform client's assertion, in
+/// `"platform"` mode, is used up once it is recorded in step 4, as on every request.
 #[allow(clippy::too_many_arguments)]
 async fn handle_wag(
     state: &Arc<AppState>,
@@ -708,17 +723,26 @@ async fn handle_wag(
             Some(client)
         }
     };
-    // The refusals that need no more than the request and the WAG's payload, before the
-    // platform client's assertion is used up: it can be sent again with a corrected request.
+    // The refusals that need no more than the request and the WAG's payload. In "platform"
+    // mode they come here, before the platform client's assertion is used up, so it can be
+    // sent again with a corrected request; only an authenticated platform learns from them
+    // what the entry holds. In "none" mode they come once the WAG verifies (below): before
+    // that, a caller with no valid grant could read the entry's scope map and `require_dpop`
+    // from them.
     let requested: CapabilitySet = req
         .authorization_details
         .iter()
         .filter(|d| d.kind == AUTHORIZATION_DETAILS_TYPE)
         .flat_map(|d| d.capabilities.iter().cloned())
         .collect();
-    if let Err(refused) = wag_refusals_before_commit(entry, req, headers, &wag, &requested) {
-        return Err(refuse_platform(state, tenant, client.as_ref(), mark, now, refused).await);
+    if client.is_some() {
+        if let Err(refused) = wag_refusals_before_commit(entry, req, headers, &wag, &requested) {
+            return Err(refuse_platform(state, tenant, client.as_ref(), mark, now, refused).await);
+        }
     }
+    // Whether the DPoP proof was checked before anything was used up: with a client assertion,
+    // `check_before_commit` does it before the assertion is recorded.
+    let proof_checked = client.as_ref().is_some_and(|c| c.replay_key().is_some());
     let agent_auth = client
         .as_ref()
         .map_or(super::wag::CREDENTIAL, |c| c.method().as_str());
@@ -761,6 +785,20 @@ async fn handle_wag(
     }
 
     let verified = registry.verify(entry, wag.assertion, now).await?;
+    if entry.config.client_auth == WagClientAuth::None {
+        wag_refusals_before_commit(entry, req, headers, &wag, &requested)?;
+    }
+    if !proof_checked {
+        // A DPoP proof the binding will refuse (`use_dpop_nonce` above all) is refused before
+        // the entry and the workload are counted, so the nonce round trip of `[token]
+        // dpop_nonce = "required"` counts them once, not twice. It only refuses: the binding
+        // checks the proof again and records it.
+        state.dpop.check_header_first(
+            proof,
+            &state.dpop.expected_url_for(headers, &tenant.path("/token")),
+            now,
+        )?;
+    }
     let user = super::wag::originating_user(entry, &verified)?;
     crate::routes::check_subject_text(state.records_refuse_nul(), &user.subject)?;
     if crate::routes::is_reserved_subject(&user.subject) {
@@ -787,6 +825,13 @@ async fn handle_wag(
             })
             .await?;
     }
+    // A workload over `[limits] token_requests_per_minute` (or new while its entry's table is
+    // full) is refused before the entry is counted, and counts nothing: one workload takes
+    // at most its own limit out of the entry's minute. An entry limit at or under the workload
+    // limit can still be used up by one workload.
+    state
+        .limits
+        .check_workload(mark, entry.workloads.as_ref(), &agent)?;
     // The entry's own `requests_per_minute`, across all its workloads, before the workload is
     // counted: a WIP, or a thief of its key, that mints grants for ever new `sub` values is
     // held to it.
@@ -808,9 +853,7 @@ async fn handle_wag(
     let dpop_bound = binding.dpop();
     // `require_dpop`: the token is bound to the proof's key, or not issued. A request without
     // a proof was refused before anything was used up; this holds whatever binding did.
-    if entry.config.require_dpop && !dpop_bound {
-        return Err(wag_dpop_required());
-    }
+    require_dpop_bound(entry.config.require_dpop, dpop_bound)?;
     let cert_not_after = crate::cert_binding::bound_not_after(cnf.as_ref(), issuing.as_ref(), now)
         .map_err(crate::error::mint_refusal)?;
 
@@ -1084,6 +1127,18 @@ fn entry_rate_limit(entry: &super::wag::WagEntry) -> Result<(), ApiError> {
     .with_retry_after(retry))
 }
 
+/// The second `require_dpop` check, once the token's binding is known: `wag_dpop_required`
+/// unless it is bound to a DPoP key. A request without a proof is refused before anything is
+/// used up; with one, the binding is a DPoP key under every setting the start accepts with
+/// `require_dpop` (`[token] dpop` is not `"off"`, and a proof with a certificate binding is
+/// refused before), so this holds should either change.
+fn require_dpop_bound(require_dpop: bool, dpop_bound: bool) -> Result<(), ApiError> {
+    if require_dpop && !dpop_bound {
+        return Err(wag_dpop_required());
+    }
+    Ok(())
+}
+
 /// The refusal of a WAG request without a DPoP proof to an entry with `require_dpop = true`.
 fn wag_dpop_required() -> ApiError {
     invalid_request(
@@ -1103,7 +1158,8 @@ fn wag_platform_mismatch() -> ApiError {
 }
 
 /// The refusals of a WAG request to `entry` that need no more than the request and the
-/// WAG's payload, read before its signature is checked: a `cnf` claim, a `scope` claim the
+/// WAG's payload (in `"platform"` mode read before its signature is checked, in `"none"` mode
+/// after it is, see [`handle_wag`]): a `cnf` claim, a `scope` claim the
 /// entry cannot read or map, an `actor_token`, an `actor` that is not the workload the WAG
 /// names, no DPoP proof for an entry with `require_dpop`, and no capability asked for. Only
 /// the bare RFC 8707 `resource` asks for the ceiling cut down to its servers: a request with a
@@ -2192,6 +2248,19 @@ mod tests {
         }
         assert!(!verified_binding(&claims::IdJagCnf::None, None, &b).unwrap());
         assert!(!verified_binding(&claims::IdJagCnf::None, Some(&x5t(&bound)), &b).unwrap());
+    }
+
+    /// The second `require_dpop` check: an entry with `require_dpop` gets no token that is not
+    /// bound to a DPoP key, whatever the binding came out as. Not reachable over HTTP with a
+    /// config the start accepts (the first check, or a binding refusal, comes first), so it is
+    /// checked here.
+    #[test]
+    fn require_dpop_holds_on_the_binding() {
+        let got = require_dpop_bound(true, false).unwrap_err();
+        assert_eq!(got.description, Some("wag_dpop_required"));
+        assert!(require_dpop_bound(true, true).is_ok());
+        assert!(require_dpop_bound(false, false).is_ok());
+        assert!(require_dpop_bound(false, true).is_ok());
     }
 
     #[test]

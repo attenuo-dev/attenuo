@@ -285,6 +285,16 @@ impl Harness {
         pairs: &[(&str, &str)],
         headers: &[(&str, String)],
     ) -> (StatusCode, Value) {
+        let (status, _, body) = self.post_with_headers(pairs, headers).await;
+        (status, body)
+    }
+
+    /// [`post`](Self::post), with the response's headers.
+    async fn post_with_headers(
+        &self,
+        pairs: &[(&str, &str)],
+        headers: &[(&str, String)],
+    ) -> (StatusCode, reqwest::header::HeaderMap, Value) {
         let mut req = self
             .client
             .post(self.server.url("/token"))
@@ -295,7 +305,8 @@ impl Harness {
         }
         let resp = req.send().await.unwrap();
         let status = resp.status();
-        (status, resp.json().await.unwrap_or(Value::Null))
+        let headers = resp.headers().clone();
+        (status, headers, resp.json().await.unwrap_or(Value::Null))
     }
 
     /// A WAG request with `extra` form fields.
@@ -1278,7 +1289,9 @@ async fn client_auth_modes_r23() {
     assert_eq!(h.post(&form, &[]).await.0, StatusCode::OK);
 }
 
-/// R24: a WAG with `cnf` is refused before anything is used up or fetched.
+/// R24: a WAG with `cnf` is refused before anything is used up. In "none" mode that is once it
+/// verifies (one key fetch); in "platform" mode before any fetch
+/// (`platform_refusals_before_the_assertion_is_used_r24`).
 #[tokio::test]
 async fn cnf_is_refused_r24() {
     let h = Harness::start(|_, _| {}).await;
@@ -1287,7 +1300,7 @@ async fn cnf_is_refused_r24() {
         let got = h.read(&wag).await;
         assert_eq!(code(&got), (400, "invalid_grant", "wag_cnf_unsupported"));
     }
-    assert_eq!(h.wip.hits(), 0);
+    assert_eq!(h.wip.hits(), 1);
     assert!(h.roots().await.is_empty());
 }
 
@@ -1296,8 +1309,8 @@ async fn cnf_is_refused_r24() {
 // the order of refusals in "platform" mode, and the guards around issuing.
 // ---------------------------------------------------------------------------------------------
 
-/// A WAG with a `scope` claim is refused, before its keys are fetched: no entry can map scopes
-/// yet, and the grant's own limit must never be ignored.
+/// Without a scope map, a WAG with a `scope` claim is refused: the grant's own limit must
+/// never be ignored. In "none" mode once it verifies (one key fetch).
 #[tokio::test]
 async fn a_scope_claim_is_refused() {
     let h = Harness::start(|_, _| {}).await;
@@ -1311,7 +1324,7 @@ async fn a_scope_claim_is_refused() {
             "{scope}"
         );
     }
-    assert_eq!(h.wip.hits(), 0);
+    assert_eq!(h.wip.hits(), 1);
     assert!(h.roots().await.is_empty());
 }
 
@@ -2000,8 +2013,8 @@ fn scope_map() -> BTreeMap<String, Vec<CapSpec>> {
 }
 
 /// R21 with a scope map: the grant's scopes narrow the ceiling, a scope mapped to more than
-/// the entry allows adds nothing, a scope the map does not hold refuses the grant whole
-/// (before any key fetch), and scopes that leave nothing are `wag_ceiling_empty`. A refusal
+/// the entry allows adds nothing, a scope the map does not hold refuses the grant whole, and
+/// scopes that leave nothing are `wag_ceiling_empty`. A refusal
 /// uses nothing up (R17). The record names the scopes that narrowed.
 #[tokio::test]
 async fn the_grant_scope_narrows_the_ceiling_r21() {
@@ -2017,7 +2030,8 @@ async fn the_grant_scope_narrows_the_ceiling_r21() {
             "{bad}"
         );
     }
-    assert_eq!(h.wip.hits(), 0);
+    // In "none" mode, once the grant verifies (`payload_refusals_wait_for_the_signature`).
+    assert_eq!(h.wip.hits(), 1);
     let empty = h.wip.wag_with(|c| c["scope"] = "logs".into());
     let got = h.read(&empty).await;
     assert_eq!(code(&got), (400, "invalid_scope", "wag_ceiling_empty"));
@@ -2102,28 +2116,73 @@ async fn require_dpop_binds_every_token() {
     let wag = h.wip.wag("a");
     let got = h.read(&wag).await;
     assert_eq!(code(&got), (400, "invalid_request", "wag_dpop_required"));
-    assert_eq!(h.wip.hits(), 0);
     let key = DpopKey::generate().unwrap();
+    let with_proof = |wag: String, proof: String| {
+        let h = &h;
+        async move {
+            h.post(
+                &[
+                    ("grant_type", JWT_BEARER),
+                    ("assertion", &wag),
+                    ("scope", "tickets:read_ticket"),
+                ],
+                &[("DPoP", proof)],
+            )
+            .await
+        }
+    };
+    // An invalid proof is refused, and uses the grant up no more than a missing one: a proof
+    // for another URL, then a proof used before.
+    let elsewhere = key.proof(
+        "POST",
+        &format!("{BASE}/other"),
+        None,
+        OffsetDateTime::now_utc(),
+    );
+    let got = with_proof(wag.clone(), elsewhere).await;
+    assert_eq!(
+        code(&got),
+        (401, "invalid_dpop_proof", "invalid_dpop_proof")
+    );
     let proof = key.proof(
         "POST",
         &format!("{BASE}/token"),
         None,
         OffsetDateTime::now_utc(),
     );
-    let got = h
-        .post(
-            &[
-                ("grant_type", JWT_BEARER),
-                ("assertion", &wag),
-                ("scope", "tickets:read_ticket"),
-            ],
-            &[("DPoP", proof)],
-        )
-        .await;
+    let got = with_proof(wag.clone(), proof.clone()).await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);
     assert_eq!(got.1["token_type"], "DPoP");
+    // The token is bound to the proof's key.
+    let token = got.1["access_token"].as_str().unwrap();
+    let claims = h
+        .state
+        .tenants()
+        .default_tenant()
+        .keys()
+        .verifier
+        .verify_ignoring_resources(token, OffsetDateTime::now_utc())
+        .unwrap()
+        .claims;
+    assert_eq!(
+        claims.cnf.as_ref().and_then(|c| c.key_thumbprint()),
+        Some(key.thumbprint())
+    );
     let roots = h.roots().await;
     assert_eq!(roots[0]["record"]["dpop_bound"], true, "{}", roots[0]);
+    // The same proof again, with a fresh grant: refused, and the grant is not used up.
+    let fresh = h.wip.wag("b");
+    let got = with_proof(fresh.clone(), proof).await;
+    assert_eq!(got.0, StatusCode::UNAUTHORIZED, "{}", got.1);
+    assert_eq!(h.roots().await.len(), 1);
+    let again = key.proof(
+        "POST",
+        &format!("{BASE}/token"),
+        None,
+        OffsetDateTime::now_utc(),
+    );
+    let got = with_proof(fresh, again).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
 }
 
 /// R25: `requests_per_minute` holds the whole entry, whatever `sub` each grant names, and
@@ -2152,21 +2211,318 @@ async fn the_entry_rate_limit_holds_every_workload_r25() {
     // read the replay store.
 }
 
-/// The entry's limit is counted before its workload's: over `[limits]
-/// token_requests_per_minute` for one workload, the entry's bucket was still counted, and an
-/// entry at its limit refuses a workload that is under its own.
+/// A workload over `[limits] token_requests_per_minute` is refused without counting its
+/// entry: one holder of a valid grant cannot use up the entry's minute for the other
+/// workloads. A workload under its own limit is counted by the entry, and an entry at its
+/// limit refuses it, with `Retry-After`.
 #[tokio::test]
-async fn the_entry_is_counted_before_the_workload_r25() {
+async fn an_over_limit_workload_does_not_count_the_entry_r25() {
     let h = Harness::start(|_, cfg| {
         cfg.limits.token_requests_per_minute = 1;
         cfg.wag_issuers[0].requests_per_minute = 2;
     })
     .await;
     assert_eq!(h.read(&h.wip.wag("a")).await.0, StatusCode::OK);
-    let got = h.read(&h.wip.wag("a")).await;
-    assert_eq!(code(&got), (429, "rate_limited", "rate_limited"));
-    let got = h.read(&h.wip.wag("b")).await;
+    for _ in 0..3 {
+        let got = h.read(&h.wip.wag("a")).await;
+        assert_eq!(code(&got), (429, "rate_limited", "rate_limited"));
+    }
+    assert_eq!(h.read(&h.wip.wag("b")).await.0, StatusCode::OK);
+    let (status, headers, body) = h
+        .post_with_headers(
+            &[
+                ("grant_type", JWT_BEARER),
+                ("assertion", &h.wip.wag("c")),
+                ("scope", "tickets:read_ticket"),
+            ],
+            &[],
+        )
+        .await;
+    assert_eq!(
+        code(&(status, body)),
+        (429, "rate_limited", "wag_rate_limited")
+    );
+    let retry: u64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((1..=60).contains(&retry), "{retry}");
+}
+
+/// Forged grants, and grants used before, are refused before the entry's
+/// `requests_per_minute` is counted: they cannot use up the entry's minute.
+#[tokio::test]
+async fn forged_and_used_grants_do_not_count_the_entry_r25() {
+    let h = Harness::start(|_, cfg| cfg.wag_issuers[0].requests_per_minute = 2).await;
+    let used = h.wip.wag("a");
+    assert_eq!(h.read(&used).await.0, StatusCode::OK);
+    for i in 0..3 {
+        let forged = Key::new("wip-1").sign(Some(WAG_TYP), &h.wip.claims(&format!("f{i}")));
+        assert_eq!(
+            code(&h.read(&forged).await),
+            (400, "invalid_grant", "bad_signature")
+        );
+        assert_eq!(
+            code(&h.read(&used).await),
+            (400, "invalid_grant", "replayed")
+        );
+    }
+    assert_eq!(h.read(&h.wip.wag("b")).await.0, StatusCode::OK);
+    let got = h.read(&h.wip.wag("c")).await;
     assert_eq!(code(&got), (429, "rate_limited", "wag_rate_limited"));
+}
+
+/// In "none" mode the refusals read from a grant's payload wait for its signature: a caller
+/// without a valid grant learns nothing of the entry's scope map or `require_dpop`, only that
+/// its grant does not verify. Once it verifies, they come before anything is counted. In
+/// "platform" mode they come before the key fetch, to the authenticated platform alone.
+#[tokio::test]
+async fn payload_refusals_wait_for_the_signature() {
+    let h = Harness::start(|_, cfg| {
+        cfg.wag_issuers[0].scopes = Some(scope_map());
+        cfg.wag_issuers[0].require_dpop = true;
+        cfg.wag_issuers[0].requests_per_minute = 1;
+    })
+    .await;
+    let forger = Key::new("wip-1");
+    let forged = |edit: &dyn Fn(&mut Value)| {
+        let mut c = h.wip.claims("x");
+        edit(&mut c);
+        forger.sign(Some(WAG_TYP), &c)
+    };
+    for (what, wag) in [
+        ("unmapped scope", forged(&|c| c["scope"] = "other".into())),
+        ("mapped scope", forged(&|c| c["scope"] = "read".into())),
+        ("no DPoP proof", forged(&|_| {})),
+        ("a cnf claim", forged(&|c| c["cnf"] = json!({"jkt": "x"}))),
+    ] {
+        assert_eq!(
+            code(&h.read(&wag).await),
+            (400, "invalid_grant", "bad_signature"),
+            "{what}"
+        );
+    }
+    let real = h.wip.wag_with(|c| c["scope"] = "other".into());
+    assert_eq!(
+        code(&h.read(&real).await),
+        (400, "invalid_scope", "wag_scope_unmapped")
+    );
+    let real = h.wip.wag_with(|c| c["scope"] = "read".into());
+    assert_eq!(
+        code(&h.read(&real).await),
+        (400, "invalid_request", "wag_dpop_required")
+    );
+    // None of these counted the entry: its one request a minute is still there.
+    let key = DpopKey::generate().unwrap();
+    let proof = key.proof(
+        "POST",
+        &format!("{BASE}/token"),
+        None,
+        OffsetDateTime::now_utc(),
+    );
+    let got = h
+        .post(
+            &[
+                ("grant_type", JWT_BEARER),
+                ("assertion", &real),
+                ("scope", "tickets:read_ticket"),
+            ],
+            &[("DPoP", proof)],
+        )
+        .await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+
+    // "platform": refused before any key fetch.
+    let h = Harness::start(|_, cfg| {
+        let e = &mut cfg.wag_issuers[0];
+        e.scopes = Some(scope_map());
+        e.require_dpop = true;
+        e.client_auth = WagClientAuth::Platform;
+        e.platform_client = Some("platform".into());
+    })
+    .await;
+    let post = |wag: String| {
+        let h = &h;
+        async move {
+            h.post(
+                &[
+                    ("grant_type", JWT_BEARER),
+                    ("assertion", &wag),
+                    ("scope", "tickets:read_ticket"),
+                ],
+                &[basic("platform")],
+            )
+            .await
+        }
+    };
+    let got = post(h.wip.wag_with(|c| c["scope"] = "other".into())).await;
+    assert_eq!(code(&got), (400, "invalid_scope", "wag_scope_unmapped"));
+    let got = post(h.wip.wag("a")).await;
+    assert_eq!(code(&got), (400, "invalid_request", "wag_dpop_required"));
+    assert_eq!(h.wip.hits(), 0);
+}
+
+/// With `[token] dpop_nonce = "required"` the first proof, without a nonce, is refused before
+/// the entry and the workload are counted: the round trip counts them once.
+#[tokio::test]
+async fn the_nonce_round_trip_counts_once() {
+    let h = Harness::start(|_, cfg| {
+        cfg.token.dpop_nonce = attenuo_server::config::DpopNonceMode::Required;
+        cfg.limits.token_requests_per_minute = 1;
+        cfg.wag_issuers[0].requests_per_minute = 1;
+    })
+    .await;
+    let key = DpopKey::generate().unwrap();
+    let wag = h.wip.wag("a");
+    let send = |proof: String| {
+        let (h, wag) = (&h, wag.clone());
+        async move {
+            h.post_with_headers(
+                &[
+                    ("grant_type", JWT_BEARER),
+                    ("assertion", &wag),
+                    ("scope", "tickets:read_ticket"),
+                ],
+                &[("DPoP", proof)],
+            )
+            .await
+        }
+    };
+    let url = format!("{BASE}/token");
+    let (status, headers, body) =
+        send(key.proof("POST", &url, None, OffsetDateTime::now_utc())).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "use_dpop_nonce", "{body}");
+    let nonce = headers["dpop-nonce"].to_str().unwrap().to_owned();
+    let proof = key.proof_with_nonce("POST", &url, None, Some(&nonce), OffsetDateTime::now_utc());
+    let (status, _, body) = send(proof).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A malformed or doubled `DPoP` header is refused, and uses nothing up: the same grant works
+/// with one good header. In "platform" mode a used client assertion sent with it is answered
+/// as a replay.
+#[tokio::test]
+async fn a_bad_dpop_header_uses_nothing_up() {
+    let h = Harness::start(|_, _| {}).await;
+    let key = DpopKey::generate().unwrap();
+    let url = format!("{BASE}/token");
+    let wag = h.wip.wag("a");
+    let pairs = [
+        ("grant_type", JWT_BEARER),
+        ("assertion", wag.as_str()),
+        ("scope", "tickets:read_ticket"),
+    ];
+    let now = OffsetDateTime::now_utc;
+    for headers in [
+        vec![
+            ("DPoP", key.proof("POST", &url, None, now())),
+            ("DPoP", key.proof("POST", &url, None, now())),
+        ],
+        vec![("DPoP", "not-a-proof".to_string())],
+    ] {
+        let got = h.post(&pairs, &headers).await;
+        assert_eq!(
+            code(&got),
+            (401, "invalid_dpop_proof", "invalid_dpop_proof")
+        );
+    }
+    let got = h
+        .post(&pairs, &[("DPoP", key.proof("POST", &url, None, now()))])
+        .await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+
+    let pkey = Key::new("platform-key");
+    let pjwks = json!({"keys": [pkey.jwk()]}).to_string();
+    let h = Harness::start(|_, cfg| {
+        cfg.agents
+            .push(AgentConfig::with_jwks("platform-jwt", pjwks.clone()));
+        let e = &mut cfg.wag_issuers[0];
+        e.client_auth = WagClientAuth::Platform;
+        e.platform_client = Some("platform-jwt".into());
+    })
+    .await;
+    let used = client_assertion(&pkey, "platform-jwt");
+    let send = |wag: String, headers: Vec<(&'static str, String)>| {
+        let (h, used) = (&h, used.clone());
+        async move {
+            h.post(
+                &[
+                    ("grant_type", JWT_BEARER),
+                    ("assertion", &wag),
+                    ("scope", "tickets:read_ticket"),
+                    (
+                        "client_assertion_type",
+                        "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                    ),
+                    ("client_assertion", &used),
+                ],
+                &headers,
+            )
+            .await
+        }
+    };
+    assert_eq!(send(h.wip.wag("a"), vec![]).await.0, StatusCode::OK);
+    let doubled = vec![
+        ("DPoP", key.proof("POST", &url, None, now())),
+        ("DPoP", key.proof("POST", &url, None, now())),
+    ];
+    let got = send(h.wip.wag("b"), doubled).await;
+    assert_eq!(
+        code(&got),
+        (401, "invalid_client", "client_assertion_replayed")
+    );
+}
+
+/// A DPoP proof that will be refused, sent with an unused platform assertion, is refused before
+/// the assertion is recorded or the platform counted: the same assertion then works.
+#[tokio::test]
+async fn a_refused_proof_spends_no_platform_assertion() {
+    let pkey = Key::new("platform-key");
+    let pjwks = json!({"keys": [pkey.jwk()]}).to_string();
+    let h = Harness::start(|_, cfg| {
+        cfg.limits.token_requests_per_minute = 1;
+        cfg.agents
+            .push(AgentConfig::with_jwks("platform-jwt", pjwks.clone()));
+        let e = &mut cfg.wag_issuers[0];
+        e.client_auth = WagClientAuth::Platform;
+        e.platform_client = Some("platform-jwt".into());
+    })
+    .await;
+    let assertion = client_assertion(&pkey, "platform-jwt");
+    let wag = h.wip.wag("a");
+    let send = |headers: Vec<(&'static str, String)>| {
+        let (h, assertion, wag) = (&h, assertion.clone(), wag.clone());
+        async move {
+            h.post(
+                &[
+                    ("grant_type", JWT_BEARER),
+                    ("assertion", &wag),
+                    ("scope", "tickets:read_ticket"),
+                    (
+                        "client_assertion_type",
+                        "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                    ),
+                    ("client_assertion", &assertion),
+                ],
+                &headers,
+            )
+            .await
+        }
+    };
+    let key = DpopKey::generate().unwrap();
+    for _ in 0..2 {
+        let elsewhere = key.proof(
+            "POST",
+            &format!("{BASE}/other"),
+            None,
+            OffsetDateTime::now_utc(),
+        );
+        let got = send(vec![("DPoP", elsewhere)]).await;
+        assert_eq!(
+            code(&got),
+            (401, "invalid_dpop_proof", "invalid_dpop_proof")
+        );
+    }
+    let got = send(vec![]).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
 }
 
 /// R27 and draft -02 §8: with an entry, the RFC 8414 document lists the WAG grant profile and

@@ -124,8 +124,10 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// the replay store's markers and of `[limits] rate_limit_max_keys`: past this many, an
 /// entry's part of the markers would fall under [`MIN_ENTRY_MARKERS`].
 pub(crate) const MAX_ENTRIES: usize = 32;
-/// The fewest replay markers one entry is meant to hold (with tenancy off): half the replay
-/// store's capacity divided among [`MAX_ENTRIES`] entries is above it.
+/// The fewest replay markers one entry is meant to hold with tenancy off: half the replay
+/// store's capacity divided among [`MAX_ENTRIES`] entries is above it. With tenancy on the
+/// entries' half comes from the default tenant's reserve, and many entries can leave each
+/// less: the server warns at start.
 pub(crate) const MIN_ENTRY_MARKERS: usize = 1_000;
 const _: () =
     assert!(crate::replay::DEFAULT_REPLAY_CAPACITY / 2 / MAX_ENTRIES >= MIN_ENTRY_MARKERS);
@@ -241,6 +243,18 @@ impl WagRegistry {
             );
         }
         let tenancy_on = config.tenancy.as_ref().is_some_and(|t| t.enabled);
+        let share = marker_share(count, tenancy_on);
+        if share < MIN_ENTRY_MARKERS {
+            // With tenancy on the entries' half comes from the default tenant's reserve, which
+            // is smaller than the whole store: many entries leave each a small part.
+            tracing::warn!(
+                entries = count,
+                share,
+                "[[wag_issuers]] has so many entries that each holds a small part of the replay \
+                 markers: an entry at its part refuses its grants (replay_cache_full) until \
+                 some expire; use fewer entries, or shorter max_assertion_lifetime_seconds"
+            );
+        }
         let shared = jwks::fetch_client(FETCH_TIMEOUT, &[])?;
         for cfg in list {
             check_entry(cfg, config)?;
@@ -343,7 +357,7 @@ impl WagRegistry {
                 keys,
                 ceiling,
                 workloads,
-                markers: Arc::new(MarkerShare::new(marker_share(count, tenancy_on))),
+                markers: Arc::new(MarkerShare::new(share)),
                 scopes,
                 bucket: (cfg.requests_per_minute > 0).then(|| {
                     crate::limits::RateLimiter::new(
