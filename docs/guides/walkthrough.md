@@ -50,7 +50,7 @@ curl -s $SRV/healthz
 ```
 
 ```json
-{"status":"ok","version":"0.4.1"}
+{"status":"ok","version":"0.5.0"}
 ```
 
 ### Hop 0 from your identity provider
