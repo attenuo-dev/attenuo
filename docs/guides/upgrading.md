@@ -25,6 +25,7 @@ What that means in practice:
 | 0.3.0 | 2026-12-11 | 20 |
 | 0.4.0 | 2026-12-12 | 21 |
 | 0.4.1 | 2026-12-14 | 21 |
+| 0.5.0 | prepared on `main`, not tagged yet | 21 |
 
 The schema versions come from `SCHEMA_VERSION` in `crates/attenuo-audit/src/sqlite/migrations.rs` at each tag.
 
@@ -81,15 +82,31 @@ On the experimental Postgres store (`[store] backend = "postgres"`) with two or 
 | **The CLI** | Use the CLI of the server's version for the commands that open the database file (`audit backup`, `audit compact`): they refuse a file at another schema version. |
 | **HTTP API and errors** | Additive within a version; breaking changes are announced ([rules](../reference/api-compatibility.md#the-rules)). |
 
-## Upgrading from 0.4.1 to the next release
+## Upgrading from 0.5.0 to the next release
 
 The CHANGELOG's Unreleased section is the full record. The list below has one line for every entry there marked `BREAKING`, with what you must do. `scripts/check-upgrading.py` (run in CI with the link check) fails when the CHANGELOG's Unreleased section has a `BREAKING` entry more or fewer than this list, so a new one cannot be added without a line here.
 
-### Every BREAKING change since 0.4.1
+### Every BREAKING change since 0.5.0
+
+None yet.
+
+## Upgrading from 0.4.1 to 0.5.0
+
+The CHANGELOG's 0.5.0 section is the full record, and the [0.5.0 release notes](../release/0.5.0.md#upgrade-from-041) have the steps. The list below has one line for every entry there marked `BREAKING`, with what you must do. `scripts/check-upgrading.py` checks this list against that section too.
+
+**No schema change.** The database stays at schema 21, as in 0.4.0 and 0.4.1, so starting 0.5.0 migrates nothing. All three `BREAKING` entries are in the Rust API: a config file, the HTTP API and the SDKs need no change for them. Back up the database and the issuer key before you upgrade all the same ([Before you upgrade](#before-you-upgrade)).
+
+### Every BREAKING change in 0.5.0
 
 - Rust API: `attenuo_audit::ExportHeader` has a new public field, `chain`. Code that builds the header with a struct literal sets `chain: None` (or uses `ExportHeader::new`); nothing changes for the default chain's exports.
 - Rust API: a source store's keys given to `attenuo_audit::verify_export_in` or `verify_export_file_in` count only with `CheckpointKeys::with_imported_through(<the import's last seq>)`. Add it where you verify an imported chain's export; nothing changes for the default chain or a native chain.
 - Rust API: `attenuo_server::config::Config` has the new field `wag_issuers` (the experimental `[[wag_issuers]]` list): a struct literal of `Config` must set it or end with `..Default::default()`. Config files need no change.
+
+### Other changes in 0.5.0
+
+- **Workload Authorization Grant intake (experimental)** is off unless a `[[wag_issuers]]` entry is configured. Without one, `POST /token` answers as before. With one, read the [identity providers guide](identity-providers.md#workload-authorization-grant-experimental) first: it was run only with grants signed locally, never against a real workload identity platform.
+- **A token whose header `typ` is `oauth-wag+jwt`** is now refused as an `actor_token` (`actor_token_typ_mismatch`) and as a client assertion (`client_assertion_malformed`), as the other token kinds are.
+- **Export format v3** is written only for a chain other than the default one, so only with tenancy on, which is still refused at start. The default chain's export stays in format v2, and the Python and TypeScript SDKs refuse v3 exports for now.
 
 ## Upgrading from 0.4.0 to 0.4.1
 
