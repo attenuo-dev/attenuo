@@ -60,7 +60,7 @@
     "rfc8693"
   ],
   "devDependencies": {
-    "@eslint/js": "^9.39.5",
+    "@eslint/js": "^10.0.1",
     "@types/node": "^20.19.43",
     "eslint": "^9.39.5",
     "prettier": "^3.9.10",
