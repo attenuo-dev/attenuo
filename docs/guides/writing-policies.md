@@ -223,14 +223,14 @@ A forbid like this only ever removes access; something has to permit the sensiti
 
 Every result an upstream returns is recorded, and unless the catalog marks the tool `output = "trusted"`, it taints the delegation run: every later call made with any token of that run sees `context.session.tainted == true` and the source in `context.session.tainted_by`. A run whose taint state cannot be read counts as tainted. A denied call reads nothing, so it taints nothing.
 
-What an upstream sends to the client on its own taints the run the same way: a request such as `sampling/createMessage` or `elicitation/create`, or a notification such as `notifications/message` or `notifications/progress`, on the listen stream or in the answer to any `POST`. The source is `<server>/<method>`, and the message's `params` are matched against later arguments like a result. So a session that has only done `initialize` and opened its listen stream can be tainted before its first call. To keep one method of one upstream from tainting, mark it in the catalog under its method name:
+What an upstream sends to the client on its own taints the run the same way: a request such as `sampling/createMessage` or `elicitation/create`, or a notification such as `notifications/message` or `notifications/progress`, on the listen stream or in the answer to any `POST`. The source is `<server>/<method>` when the method is one the MCP specification defines as sent to the client or has a catalog entry on that upstream, and `<server>/(other method)` for every other method of that upstream, which share it. The message's `params` are matched against later arguments like a result. So a session that has only done `initialize` and opened its listen stream can be tainted before its first call. To keep one method of one upstream from tainting, mark it in the catalog under its method name:
 
 ```toml
 [policy.catalog.github."notifications/progress"]
 output = "trusted"
 ```
 
-Only an entry whose name is an MCP method name (it has a `/`) does this; a message whose method is a plain tool name never takes that tool's label.
+Trusting a method trusts every text that upstream puts into a message of it, so mark only a method whose content you would let into the run unseen; `notifications/progress` carries a progress figure and a free-text `message`. Only an entry whose name is an MCP method name (it has a `/`) does this; a message whose method is a plain tool name never takes that tool's label, and `ping`, which has no `/`, cannot be marked trusted. A `ping` that carries nothing (no `params`) does not taint the run at all. Messages of untrusted methods are recorded up to `[limits] upstream_messages_per_minute` per run and upstream (default 600); past it they are withheld until the minute ends ([configuration](../reference/config.md#limits)).
 
 ```cedar
 @id("confirm_destructive_after_untrusted_read")
