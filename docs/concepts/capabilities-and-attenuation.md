@@ -22,7 +22,7 @@ A constraint is `{op, value}`, and `op` is one of:
 
 An argument has at most one constraint, so kinds do not combine: "between 1 and 100 but not 13" is a Cedar rule. Arguments with no constraint are free. A call that leaves out a constrained argument is denied.
 
-A `range` reads the argument the way Cedar does: a JSON integer, or a float with no fractional part (`5.0` is `5`). A fraction, a numeric string such as `"5"`, or a number too large for a Cedar `long` is outside every range, so the call is denied.
+A `range` reads the argument as a Cedar `long`: a JSON integer, or a float with no fractional part (`5.0` is `5`). A fraction, a numeric string such as `"5"`, or a number too large for a Cedar `long` is outside every range, so the call is denied. A range is stricter than Cedar in one case: a float with no fractional part above 922337203685477 in magnitude (`1e15`) is outside every range, although Cedar reads it as a `long`. Write such a number as an integer (`1000000000000000`).
 
 Example: `github:create_issue` with `repo` prefix `acme/` lets the holder open issues only in repositories under `acme/`.
 

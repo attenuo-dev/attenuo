@@ -323,14 +323,16 @@ pub enum RangeError {
     },
 }
 
-/// Largest magnitude of a float that counts as a whole number, as the Cedar translation in
-/// `attenuo-policy` reads it (its `DECIMAL_MAX`, inside Cedar's `decimal` range and below
-/// 2^53, so every such float is exactly one integer).
+/// Largest magnitude of a float that counts as a whole number in a `range` (inside Cedar's
+/// `decimal` range and below 2^53, so every such float is exactly one integer). The Cedar
+/// translation in `attenuo-policy` reads every whole float in the `i64` range as a `long`, so
+/// a range is stricter than a policy for a whole float above this.
 const WHOLE_FLOAT_MAX: f64 = 922_337_203_685_477.0;
 
-/// A JSON value as the Cedar `long` the policy engine would see, or `None` when it is not one:
-/// an integer that fits in `i64`, or a float with no fractional part and a magnitude of at
-/// most 922337203685477 (`5.0` is `5`). A fraction, a string, a larger number, `null` or
+/// A JSON value as a Cedar `long`, or `None` when it is not one: an integer that fits in
+/// `i64`, or a float with no fractional part and a magnitude of at most 922337203685477
+/// (`5.0` is `5`). The policy engine also reads a larger whole float in the `i64` range as a
+/// `long` (`1e15`); here it is `None`, so a range refuses it. A fraction, a string, a larger number, `null` or
 /// anything else is `None`, and satisfies no `range`.
 pub fn as_long(value: &Value) -> Option<i64> {
     let n = value.as_number()?;
