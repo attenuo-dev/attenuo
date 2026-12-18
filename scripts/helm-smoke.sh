@@ -31,6 +31,11 @@
 # allows the call, and has the earlier audit entries in a chain that verifies. Last, a
 # changed config rolls the pod.
 #
+# The chart's server listens off loopback, where it refuses a client secret printed in this
+# repository, so the coder's secret is made at run time: every render and install takes a copy
+# of deploy/helm/attenuo/ci/kind-config.toml with the secret's SHA-256 in place of
+# @CODER_SECRET_SHA256@. Needs sha256sum.
+#
 # Environment: ATTENUO_IMAGE_REPOSITORY and ATTENUO_IMAGE_TAG choose the image (default: the
 # chart's, ghcr.io/attenuo-dev/attenuo at the chart's appVersion); NAMESPACE (default
 # attenuo-smoke); KEEP=1 leaves the namespace in place afterwards.
@@ -49,10 +54,19 @@ fail() {
     exit 1
 }
 
+# The coder's client secret and the config with its digest (see the top of this file).
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+coder_secret=$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')
+coder_sha=$(printf '%s' "$coder_secret" | sha256sum | cut -d' ' -f1)
+config="$work/kind-config.toml"
+sed "s/@CODER_SECRET_SHA256@/$coder_sha/" "$chart/ci/kind-config.toml" >"$config"
+grep -q "\"$coder_sha\"" "$config" || fail "kind-config.toml has no @CODER_SECRET_SHA256@"
+
 base_values=(
     --set publicUrl=http://attenuo.test
     --set allowInsecureHttp=true
-    --set-file "config=$chart/ci/kind-config.toml"
+    --set-file "config=$config"
     --set-file "policy=$root/examples/github-leak-demo/policy.cedar"
     --set adminToken.existingSecret=attenuo-admin
 )
@@ -248,7 +262,7 @@ refuses() { # <what the message must contain> <helm arguments...>
     fi
     grep -qF -- "$want" <<<"$err" || fail "expected \"$want\" for: $*; got: $err"
 }
-refuses "publicUrl is required" --set-file "config=$chart/ci/kind-config.toml" --set policy=x
+refuses "publicUrl is required" --set-file "config=$config" --set policy=x
 refuses "cleartext" --set publicUrl=http://attenuo.example.com --set config=x --set policy=x
 refuses "must start with https://" --set publicUrl=attenuo.example.com --set config=x --set policy=x
 refuses "config is required" --set publicUrl=https://a.example --set policy=x
@@ -295,7 +309,7 @@ image_args=()
 [ -n "${ATTENUO_IMAGE_TAG:-}" ] && image_args+=(--set "image.tag=$ATTENUO_IMAGE_TAG")
 
 created=0
-changed_config=$(mktemp)
+changed_config="$work/changed-config.toml"
 cleanup() {
     status=$?
     if [ "$status" -ne 0 ]; then
@@ -307,7 +321,7 @@ cleanup() {
         echo "---- logs" >&2
         kubectl -n "$ns" logs "$deploy" --tail=80 >&2 || true
     fi
-    rm -f "$changed_config"
+    rm -rf "$work"
     # Only a namespace this run created is deleted.
     if [ "$created" = "1" ] && [ "${KEEP:-}" != "1" ]; then
         kubectl delete namespace "$ns" --wait=false >/dev/null 2>&1 || true
@@ -397,7 +411,7 @@ cli --server "$MAIN" health --ready
 say "mint, exchange, one allowed and one denied call"
 root_token=$(admin_cli token root --subject alice --agent assistant --cap 'github:*' --print token)
 [ -n "$root_token" ] || fail "no root token"
-coder=$(printf '%s\n%s\n' "$root_token" demo-coder-secret | kubectl -n "$ns" exec -i "$deploy" -- sh -c \
+coder=$(printf '%s\n%s\n' "$root_token" "$coder_secret" | kubectl -n "$ns" exec -i "$deploy" -- sh -c \
     'read -r t; ATTENUO_TOKEN="$t" exec attenuo --server '"$MAIN"' token exchange --actor coder --client-secret-stdin --cap github:read_file --print token')
 [ -n "$coder" ] || fail "no token for coder"
 allowed=$(call_with "$coder" --upstream github --tool read_file --arg repo=alice/public-docs --arg path=README.md)
@@ -444,7 +458,7 @@ entries_after=$(admin_cli --json audit verify | sed -n 's/.*"entries": *\([0-9]*
 echo "audit entries after the restart: $entries_after"
 
 say "a changed config rolls the pod"
-sed 's/audience = "attenuo"/audience = "attenuo-2"/' "$chart/ci/kind-config.toml" >"$changed_config"
+sed 's/audience = "attenuo"/audience = "attenuo-2"/' "$config" >"$changed_config"
 helm upgrade "$release" "$chart" -n "$ns" "${base_values[@]}" "${image_args[@]}" \
     --set-file "config=$changed_config" --wait --timeout 240s
 ready_pod_other_than "$new_pod" >/dev/null || fail "the pod was not rolled after the config changed"

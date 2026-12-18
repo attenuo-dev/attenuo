@@ -50,10 +50,14 @@ issuer = "https://idp.example"
 agent = "assistant"
 capabilities = ["github:*"]
 
-# secret_sha256 = printf %s demo-coder-secret | sha256sum
+# The nodes listen off loopback, where the server refuses a client secret printed in this
+# repository, so the secret is made at run time: scripts/ha-smoke.sh --compose makes a random
+# one, copies this file with @CODER_SECRET_SHA256@ replaced by its SHA-256 and mounts the copy
+# (ATTENUO_DEMO_CONFIG). Unrendered, the nodes refuse to start ("secret_sha256 must be 64 hex
+# characters"). By hand, see docker-compose.yml in this directory.
 [[agents]]
 id = "coder"
-secret_sha256 = "f0f962bada9d92c8a30f5c55a388ce47d1074ddff4bfdb099ef67ad43003baeb"
+secret_sha256 = "@CODER_SECRET_SHA256@"
 
 [dev]
 allow_root_mint = true
