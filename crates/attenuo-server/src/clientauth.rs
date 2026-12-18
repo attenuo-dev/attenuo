@@ -2767,6 +2767,12 @@ pub(crate) struct ClientRules {
     /// start, and its `platform_client`, which must stay an `[[agents]]` id (ADR-0042). Empty
     /// without the feature.
     wag: Vec<WagRule>,
+    /// The first listener off loopback, with its key (`Config::listener_off_loopback`), or
+    /// `None` when the server listens on loopback only: an entry holding a published example
+    /// secret is refused when it is `Some`, and only warned about otherwise
+    /// ([`crate::config::check_client_secrets`]). Listeners are not reloaded, so the value
+    /// taken at startup is the one in force.
+    off_loopback: Option<(&'static str, std::net::SocketAddr)>,
 }
 
 /// What [`ClientRules`] checks the agents list against for one `[[wag_issuers]]` entry.
@@ -2863,6 +2869,7 @@ impl ClientRules {
                         && config.token.tls_client_certificate_bound_access_tokens,
                 })
                 .collect(),
+            off_loopback: config.listener_off_loopback(),
         }
     }
 
@@ -2928,7 +2935,9 @@ impl ClientRules {
     ///
     /// # Errors
     ///
-    /// As [`crate::config::check_reserved_client_ids`] and [`Clients::from_config`], when
+    /// As [`crate::config::check_reserved_client_ids`], [`crate::config::check_client_secrets`]
+    /// (a published example secret while a listener is off loopback) and
+    /// [`Clients::from_config`], when
     /// `[authzen] allow_unsigned_chain = true` and `peps` is empty, and when an entry has
     /// `tls_client_cert_sha256` or `tls_client_ca_pem_path` while no listener takes a client
     /// certificate (no `[server.tls]` with `client_certificates = "optional"`, and no
@@ -2943,6 +2952,7 @@ impl ClientRules {
         crate::config::check_reserved_client_ids(agents, peps)?;
         check_endpoint_ids(&[("[[agents]]", agents), ("[[peps]]", peps)])?;
         self.check_wag(agents)?;
+        let published = crate::config::check_client_secrets(agents, peps, self.off_loopback)?;
         // One read of each CA file and each CRL file for both lists.
         let mut ca_files = Vec::new();
         let mut crls = crate::client_crl::Loading::new(now);
@@ -2988,7 +2998,7 @@ impl ClientRules {
                 }
             }
         }
-        let mut warnings = Vec::new();
+        let mut warnings: Vec<String> = published.into_iter().collect();
         for list in [&agent_list, &pep_list] {
             for c in &list.list {
                 let prefix = format!("{} `{}`", list.kind.section(), shown(&c.id));

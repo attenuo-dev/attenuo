@@ -92,6 +92,61 @@ pub fn is_placeholder_client_secret(secret_sha256: &str) -> bool {
         .any(|s| hex::encode(sha2::Sha256::digest(s.as_bytes())).eq_ignore_ascii_case(written))
 }
 
+/// The `[[agents]]` and `[[peps]]` entries whose `secret_sha256` is the digest of a published
+/// example secret ([`is_placeholder_client_secret`]), in file order, each as its section and
+/// its id (escaped).
+pub fn placeholder_client_secrets(agents: &[AgentConfig], peps: &[AgentConfig]) -> Vec<String> {
+    [("[[agents]]", agents), ("[[peps]]", peps)]
+        .into_iter()
+        .flat_map(|(section, list)| {
+            list.iter()
+                .filter(|a| {
+                    a.secret_sha256
+                        .as_deref()
+                        .is_some_and(is_placeholder_client_secret)
+                })
+                .map(move |a| format!("{section} `{}`", a.id.escape_debug()))
+        })
+        .collect()
+}
+
+/// Refuse an `[[agents]]` or `[[peps]]` entry whose `secret_sha256` is the digest of a
+/// published example secret ([`PLACEHOLDER_CLIENT_SECRETS`]) when `off_loopback` names a
+/// listener that is not loopback (the one `Config::listener_off_loopback` finds, so the
+/// listeners the admin token check looks at). On loopback only, such an entry is accepted and
+/// the warning to log is returned. Run at start and by `POST /admin/agents/reload`, both
+/// through `ClientRules::check`.
+///
+/// # Errors
+///
+/// When such an entry exists and `off_loopback` is `Some`. The message names the entries,
+/// never a digest.
+pub(crate) fn check_client_secrets(
+    agents: &[AgentConfig],
+    peps: &[AgentConfig],
+    off_loopback: Option<(&str, SocketAddr)>,
+) -> anyhow::Result<Option<String>> {
+    let found = placeholder_client_secrets(agents, peps);
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let problem = format!(
+        "{}: secret_sha256 is the digest of a published example secret",
+        found.join(", ")
+    );
+    let Some((key, addr)) = off_loopback else {
+        return Ok(Some(format!(
+            "{problem}; accepted because the server only listens on loopback. Give each \
+             agent a random secret before binding another address."
+        )));
+    };
+    anyhow::bail!(
+        "{problem}, and {key} = {addr} is not loopback. Give each such entry a random \
+         secret (`openssl rand -hex 32`) and set secret_sha256 to its digest \
+         (`printf %s \"$SECRET\" | sha256sum`)."
+    )
+}
+
 /// The whole configuration file.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4699,7 +4754,7 @@ impl Config {
 
     /// The first of `[server] listen`, `[admin] listen` and an enabled `[admin_ui] listen`
     /// that is not a loopback address, with its key, or `None` when all are loopback.
-    fn listener_off_loopback(&self) -> Option<(&'static str, SocketAddr)> {
+    pub(crate) fn listener_off_loopback(&self) -> Option<(&'static str, SocketAddr)> {
         // The console listener serves the admin API too, so it counts as exposure.
         let console = self
             .admin_ui
@@ -4712,58 +4767,6 @@ impl Config {
             .chain(admin)
             .chain(console)
             .find(|(_, addr)| !addr.ip().is_loopback())
-    }
-
-    /// The `[[agents]]` and `[[peps]]` entries whose `secret_sha256` is the digest of a
-    /// published example secret ([`is_placeholder_client_secret`]), in file order, each as
-    /// its section and its id (escaped).
-    pub fn placeholder_client_secrets(&self) -> Vec<String> {
-        [("[[agents]]", &self.agents), ("[[peps]]", &self.peps)]
-            .into_iter()
-            .flat_map(|(section, list)| {
-                list.iter()
-                    .filter(|a| {
-                        a.secret_sha256
-                            .as_deref()
-                            .is_some_and(is_placeholder_client_secret)
-                    })
-                    .map(move |a| format!("{section} `{}`", a.id.escape_debug()))
-            })
-            .collect()
-    }
-
-    /// Refuse an `[[agents]]` or `[[peps]]` entry whose `secret_sha256` is the digest of a
-    /// published example secret ([`PLACEHOLDER_CLIENT_SECRETS`]) unless the server listens on
-    /// loopback only, where it is a warning. The listeners that count are the ones
-    /// [`check_admin_token`](Self::check_admin_token) looks at.
-    ///
-    /// # Errors
-    ///
-    /// When such an entry exists and `[server] listen`, `[admin] listen` or an enabled
-    /// `[admin_ui] listen` is not a loopback address. The message names the entries, never a
-    /// digest.
-    pub fn check_client_secrets(&self) -> anyhow::Result<()> {
-        let found = self.placeholder_client_secrets();
-        if found.is_empty() {
-            return Ok(());
-        }
-        let problem = format!(
-            "{}: secret_sha256 is the digest of a published example secret",
-            found.join(", ")
-        );
-        let Some((key, addr)) = self.listener_off_loopback() else {
-            tracing::warn!(
-                listen = %self.server.listen,
-                "{problem}; accepted because the server only listens on loopback. Give each \
-                 agent a random secret before binding another address."
-            );
-            return Ok(());
-        };
-        anyhow::bail!(
-            "{problem}, and {key} = {addr} is not loopback. Give each such entry a random \
-             secret (`openssl rand -hex 32`) and set secret_sha256 to its digest \
-             (`printf %s \"$SECRET\" | sha256sum`)."
-        )
     }
 
     /// Check `[[admin.operators]]` (ADR-0016): every name passes
@@ -6339,6 +6342,21 @@ mod tests {
         cfg
     }
 
+    /// The published-secret rule as start and an agents reload run it: through
+    /// `ClientRules::check`, with the rules taken from `cfg`. `Ok` holds the warnings.
+    fn secrets_check(cfg: &Config) -> anyhow::Result<Vec<String>> {
+        crate::clientauth::ClientRules::from_config(cfg)
+            .check(&cfg.agents, &cfg.peps, time::OffsetDateTime::now_utc())
+            .map(|(_, warnings)| warnings)
+    }
+
+    /// Whether `warnings` hold the loopback warning about a published example secret.
+    fn warns_published(warnings: &[String]) -> bool {
+        warnings.iter().any(|w| {
+            w.contains("published example secret") && w.contains("only listens on loopback")
+        })
+    }
+
     /// An `[[agents]]` or `[[peps]]` secret that a shipped config, example or doc publishes
     /// is refused off loopback, in any case, and only warns on loopback; another secret is
     /// accepted anywhere. The refusal names the entry and leaves out the digest.
@@ -6371,7 +6389,7 @@ mod tests {
                         ),
                         (with_client_secrets(listen, &other, written), "[[peps]] `p`"),
                     ] {
-                        let err = cfg.check_client_secrets().unwrap_err().to_string();
+                        let err = secrets_check(&cfg).unwrap_err().to_string();
                         assert!(err.contains(entry), "{secret} {listen}: {err}");
                         assert!(err.contains("published example secret"), "{err}");
                         assert!(err.contains("is not loopback"), "{err}");
@@ -6379,16 +6397,18 @@ mod tests {
                     }
                 }
                 for listen in ["127.0.0.1:8080", "[::1]:8080"] {
-                    with_client_secrets(listen, written, written)
-                        .check_client_secrets()
-                        .unwrap();
+                    let warnings =
+                        secrets_check(&with_client_secrets(listen, written, written)).unwrap();
+                    assert!(
+                        warns_published(&warnings),
+                        "{secret} {listen}: {warnings:?}"
+                    );
                 }
             }
         }
         for listen in ["0.0.0.0:8080", "127.0.0.1:8080"] {
-            with_client_secrets(listen, &other, &other)
-                .check_client_secrets()
-                .unwrap();
+            let warnings = secrets_check(&with_client_secrets(listen, &other, &other)).unwrap();
+            assert!(!warns_published(&warnings), "{listen}: {warnings:?}");
         }
     }
 
@@ -6400,16 +6420,16 @@ mod tests {
         let digest = client_digest(PLACEHOLDER_CLIENT_SECRETS[0]);
         let other = client_digest(&format!("not-{}", PLACEHOLDER_CLIENT_SECRETS[0]));
         let mut cfg = with_client_secrets("127.0.0.1:8080", &digest, &other);
-        cfg.check_client_secrets().unwrap();
+        assert!(warns_published(&secrets_check(&cfg).unwrap()));
         cfg.admin.listen = Some("0.0.0.0:9102".parse().unwrap());
-        let err = cfg.check_client_secrets().unwrap_err().to_string();
+        let err = secrets_check(&cfg).unwrap_err().to_string();
         assert!(err.contains("[admin] listen = 0.0.0.0:9102"), "{err}");
         cfg.admin.listen = Some("127.0.0.1:9102".parse().unwrap());
-        cfg.check_client_secrets().unwrap();
+        secrets_check(&cfg).unwrap();
         cfg.admin_ui.listen = "0.0.0.0:9103".parse().unwrap();
-        cfg.check_client_secrets().unwrap();
+        secrets_check(&cfg).unwrap();
         cfg.admin_ui.enabled = true;
-        let err = cfg.check_client_secrets().unwrap_err().to_string();
+        let err = secrets_check(&cfg).unwrap_err().to_string();
         assert!(err.contains("[admin_ui] listen = 0.0.0.0:9103"), "{err}");
     }
 
@@ -6434,10 +6454,10 @@ mod tests {
         ] {
             let mut cfg = Config::from_toml(text).unwrap();
             assert!(cfg.server.listen.ip().is_loopback());
-            assert_eq!(cfg.placeholder_client_secrets(), ids);
-            cfg.check_client_secrets().unwrap();
+            assert_eq!(placeholder_client_secrets(&cfg.agents, &cfg.peps), ids);
+            assert!(warns_published(&secrets_check(&cfg).unwrap()));
             cfg.server.listen = "0.0.0.0:8080".parse().unwrap();
-            let err = cfg.check_client_secrets().unwrap_err().to_string();
+            let err = secrets_check(&cfg).unwrap_err().to_string();
             for id in ids {
                 assert!(err.contains(id), "{err}");
             }
@@ -6449,8 +6469,8 @@ mod tests {
             include_str!("../../../deploy/helm/attenuo/ci/kind-config.toml"),
         ] {
             let cfg = Config::from_toml(text).unwrap();
-            assert!(cfg.placeholder_client_secrets().is_empty());
-            cfg.check_client_secrets().unwrap();
+            assert!(placeholder_client_secrets(&cfg.agents, &cfg.peps).is_empty());
+            assert!(!warns_published(&secrets_check(&cfg).unwrap()));
         }
     }
 

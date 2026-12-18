@@ -507,7 +507,6 @@ impl AppState {
             .dev
             .check(config.admin.api_listen(config.server.listen))?;
         config.check_admin_token()?;
-        config.check_client_secrets()?;
         config.check_admin_operators()?;
         let admin_credentials = crate::operators::AdminCredentials::from_config(&config.admin)?;
         // An entry that has expired is kept (its token is refused), so an old entry does not

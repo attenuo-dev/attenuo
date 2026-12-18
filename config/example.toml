@@ -293,7 +293,8 @@ attribute_claims = ["email", "groups", "amr"]
 # (an agent with an actor_token from [[actor_trust]] needs no entry). Read at startup, and
 # again with [[peps]] by `attenuo admin agent reload` (POST /admin/agents/reload), which puts
 # changed lists in force without a restart; tokens already issued are not revoked by it.
-# The two secrets below are published: off loopback the server refuses to start with them.
+# The two secrets below are published: off loopback the server refuses them, at start and
+# on an agents reload.
 [[agents]]
 id = "planner"
 secret_sha256 = "a93d472e76b73bffcef69973eb463fb679b1365377e183a459d7f33c2ee97b7a"   # "planner-secret-change-me"
