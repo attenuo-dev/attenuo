@@ -148,8 +148,9 @@
 //! `context has session_id`. The same goes for every `null` inside `input` and
 //! `originating_user.attributes`: null-valued members are dropped, so write
 //! `context.input has repo && context.input.repo like "acme/*"`. Integers (and floats with no
-//! fractional part, so `5.0` is `5`) are Cedar `Long`, other floats are Cedar `decimal` rounded
-//! to four fractional digits, and argument keys beginning with `__` are rejected (Cedar
+//! fractional part in the `i64` range, so `5.0` is `5` and `1e15` is `1000000000000000`) are
+//! Cedar `Long`, other floats are Cedar `decimal` rounded to four fractional digits (a string
+//! beyond the `decimal` range), and argument keys beginning with `__` are rejected (Cedar
 //! reserves them for escapes). An argument the catalog declares [`ArgType::Decimal`] is a Cedar
 //! `decimal` whole or not (`100` is `decimal("100.0")`), never rounded: a number with more than
 //! four fractional digits is denied with `input_type_mismatch`.
