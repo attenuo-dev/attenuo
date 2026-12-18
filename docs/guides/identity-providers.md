@@ -61,7 +61,7 @@ clock_skew_seconds = 60                           # default
 | `credentials` | Which credentials this issuer's users may be brought in with at hop 0: `"id_token"`, `"id-jag"` or both (the default). A kind not listed is refused with `credential_type_not_accepted` before it is checked or used up. Set `["id-jag"]` with [the ceiling](#id-jag) so that an ID token cannot get past it. |
 | `id_jag_ceiling` | Optional table: the ID-JAG's own claims as a ceiling under the root grant ([ID-JAG](#id-jag)). |
 
-You can list several IdPs. The unverified `iss` selects the entry. An issuer that is not listed is rejected without any network call.
+You can list several IdPs. The unverified `iss` selects the entry. An issuer that is not listed is rejected without any network call. A policy's `User::"<sub>"` is the `sub` alone, so with several IdPs it names the user with that `sub` at each of them: check `context.originating_user.issuer` too when a rule is meant for one IdP's user ([Users with the same `sub` at two issuers](writing-policies.md#users-with-the-same-sub-at-two-issuers)).
 
 ### Private CAs for key URLs
 

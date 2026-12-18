@@ -88,7 +88,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 
 ### Every BREAKING change since 0.5.0
 
-None yet.
+- Rust API: `attenuo_policy::LintOptions` has the new field `many_user_issuers` (`bool`, set it to `false`, or keep `..Default::default()`). Config files, policies and the HTTP API need no change.
 
 ## Upgrading from 0.4.1 to 0.5.0
 

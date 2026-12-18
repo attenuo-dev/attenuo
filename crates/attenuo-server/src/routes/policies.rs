@@ -92,7 +92,8 @@ pub async fn get_policies(tenant: TenantCtx) -> Result<Json<Value>, ApiError> {
 /// schema of the running engine, without loading it. With tenancy on (plan PR 9) it applies the
 /// id rules a reload applies there, from the engine in force: an id only the platform guard
 /// may use, or one that is not printable ASCII or has a space at either end, is an error
-/// (stage `ids`).
+/// (stage `ids`). When the tenant trusts more than one issuer of originating users, each
+/// `User::"<sub>"` is a warning (stage `users`), since the `User` id is the `sub` alone.
 ///
 /// Answers `{path, sha256, loaded_sha256, differs_from_loaded, ok, error_count, warning_count,
 /// issues, policy_ids}`, where `issues` and `policy_ids` are an `attenuo_policy::LintReport`
@@ -130,6 +131,8 @@ pub async fn check_policies(tenant: TenantCtx) -> Result<Json<Value>, ApiError> 
                 // The id rules a reload applies with tenancy on (plan PR 9), from the engine
                 // in force, so `ok` is what the reload would answer.
                 platform_ids_reserved: engine.platform_ids_reserved(),
+                // `User::"<sub>"` names a user at every issuer this tenant trusts.
+                many_user_issuers: user_issuer_count(&tenant) > 1,
             },
         )
     };
@@ -148,6 +151,17 @@ pub async fn check_policies(tenant: TenantCtx) -> Result<Json<Value>, ApiError> 
         "issues": report.issues,
         "policy_ids": report.policy_ids,
     })))
+}
+
+/// The distinct issuers whose users can be this tenant's originating user: its `[[idps]]` and
+/// `[[wag_issuers]]` entries, compared byte for byte as `iss` is.
+fn user_issuer_count(tenant: &TenantCtx) -> usize {
+    tenant
+        .idps
+        .issuers()
+        .chain(tenant.wags.issuers())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
 }
 
 /// `POST /admin/policies/evaluate`: what the loaded policies would decide for one call, without

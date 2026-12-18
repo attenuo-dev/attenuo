@@ -405,6 +405,11 @@ impl WagRegistry {
             .any(|e| e.config.platform_client.as_deref() == Some(client))
     }
 
+    /// The `issuer` of each entry, in order.
+    pub(crate) fn issuers(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|e| e.config.issuer.as_str())
+    }
+
     /// The `subject_prefix` of each entry: agent ids under one of them are the WAG path's
     /// alone (`crate::actor::ActorTrustRegistry` refuses an actor token that maps to one).
     pub(crate) fn prefixes(&self) -> Vec<String> {
