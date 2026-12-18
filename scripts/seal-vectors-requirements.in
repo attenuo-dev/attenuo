@@ -1,3 +1,3 @@
 # The one package scripts/check-seal-vectors.py needs, for the CI job that runs it.
 # Compile scripts/seal-vectors-requirements.txt from this file (see its header).
-cryptography==50.0.1
+cryptography==51.0.1
