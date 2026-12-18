@@ -7,6 +7,7 @@ attenuo writes one record for every decision it makes. The records are chained b
 - Every `tools/call` decision, allow or deny. The proxy also treats `resources/read`, `prompts/get` and a few other methods as calls, so they are recorded too.
 - Every allowed call stopped before the forward because its leases were no longer live when checked again after its allow was written, as a second `deny` that names the allow (see [Calls stopped after their allow](#calls-stopped-after-their-allow)).
 - The upstream's answer to every allowed `tools/call`, `resources/read`, `prompts/get` and `completion/complete`, as a `tool_result` record (a digest, not the content).
+- Every request or notification an upstream sends to the client on its own, unless the catalog marks its method trusted on that upstream, as a `tool_result` record with no `decision_id` (see [Tool results and labels](#tool-results-and-labels)).
 - Every AuthZEN evaluation.
 - Every token issued, at hop 0 and at each exchange.
 - Every successful lease renewal.
@@ -48,7 +49,7 @@ Two top-level fields let you filter and join an export without reading anything 
 | `kind` | Written when | `tool` |
 | --- | --- | --- |
 | `decision` | a tool call or AuthZEN evaluation was decided (allow or deny, including refusals before the policy ran), a token exchange or lease renewal was refused, or the proxy ended a response stream on revocation or expiry | the tool called; `token.exchange` for a refused exchange, `lease.renew` for a refused renewal, `stream.end` for an ended stream |
-| `tool_result` | the proxy relayed the upstream's answer to an allowed call | the tool called |
+| `tool_result` | the proxy relayed the upstream's answer to an allowed call, or a request or notification the upstream sent on its own | the tool called; for a message of the upstream's own, its method, or `(invalid method)` when the method is not an MCP method name |
 | `approval_request` | a gated call opened an approval | the tool called |
 | `approval_grant` | the user or the operator granted or declined an approval | the tool called |
 | `exchange` | a token exchange issued a new hop (a refused one is a `decision`) | `token.exchange` |
@@ -85,6 +86,8 @@ A `tool_result` record is written after every allowed mediated call that gets an
 | `fingerprints` | number of span fingerprints kept in the run's index for argument matching; `0` for a trusted result |
 
 The content is not stored. If the record cannot be written, the agent gets a `label_error` denial instead of the answer.
+
+A request or notification the upstream sends to the client on its own (`sampling/createMessage`, `elicitation/create`, `notifications/message`, any method), in the answer to a `POST`, on the `GET` listen stream or in the answer to a `DELETE`, gets the same record before the proxy relays it, for the run of the request whose body carries it. Its `tool` is the method, or `(invalid method)` when the method is not an MCP method name (segments of letters, digits, `_`, `.` and `-` joined by single `/`, at most 128 bytes); it has no `decision_id` and no `arguments_digest` of a call (the digest of `{}`). `digest`, `size` and `fingerprints` are of the message's `params`, or of the whole message when it has members other than `jsonrpc`, `id`, `method` and `params`. `label` is always `untrusted`: a method the catalog marks trusted on that upstream (`[policy.catalog.<server>."<method>"]` with `output = "trusted"`) writes no record. If the record cannot be written, the message is not relayed.
 
 An untrusted result taints the run (see [Writing policies](../guides/writing-policies.md#asking-for-approval-after-untrusted-output)). A decision record of a call on a tainted run has `labels: {tainted_by: [seq, ...]}`, the `seq` of the first `tool_result` record of each source, so an auditor can see what the run had read before a call. When an argument of the call copied a value or span of an untrusted result, `labels.untrusted_args: [{arg, seq, kind}]` names it, the `tool_result` record it matched and how (`leaf`, `entity`, `kgram`, or `unreadable` when the index could not be read; then without `seq`), at most 64 entries. A call charged against run limits records `budget: {charged: [{hop, cap, kind, arg, used_after, max}]}`, one entry per counter (`arg` absent for `calls`). `decision_id`, `result`, `labels`, `approval`, `budget`, `search` and `id_jag_ceiling` are omitted when absent, so records without them hash exactly as before.
 

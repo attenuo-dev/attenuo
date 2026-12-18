@@ -550,7 +550,7 @@ Every line starts with the sequence number and the time. Decisions, token issuan
 #8    2026-10-24T08:45:19Z  search  github/authzen.search  assistant for alice  evaluated=4 permitted=3  id=c2e1...
 ```
 
-- `tool_result`: `decision=` is the call it answers, `label=` is `untrusted` or `trusted`, `size=` the bytes of the canonical result; ` error` follows when the upstream answered with a JSON-RPC error. The content is not stored.
+- `tool_result`: `decision=` is the call it answers (`-` for a request or notification the upstream sent on its own, whose tool is its method), `label=` is `untrusted` or `trusted`, `size=` the bytes of the canonical result; ` error` follows when the upstream answered with a JSON-RPC error. The content is not stored.
 - `approval_request`: `decision=` is the gated decision, `expires=` when the approval stops being usable.
 - `approval_grant`: `outcome=` is `grant` or `decline`, `by=` is `user` or `operator`.
 - `search`: one AuthZEN action search. `evaluated=` is how many candidate tools it evaluated, `permitted=` how many it returned. It is not a decision.
