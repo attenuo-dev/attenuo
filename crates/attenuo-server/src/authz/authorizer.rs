@@ -637,6 +637,34 @@ impl Authorizer for ServerAuthorizer {
         .map(|_| ())
     }
 
+    async fn record_upstream_message(
+        &self,
+        message: &ResultCall,
+        value: &Value,
+        now: OffsetDateTime,
+    ) -> Result<(), String> {
+        // A trusted method records nothing: no digest or fingerprints to work out.
+        if self
+            .pipeline
+            .message_label_of(&message.server, &message.tool)
+            == OutputLabel::Trusted
+        {
+            return Ok(());
+        }
+        // As for a result: only the digest and the fingerprints go to the blocking pool.
+        let digest = result_digest(value).map_err(|e| {
+            tracing::error!(error = %e, "upstream message has no canonical form; withholding it");
+            REASON_LABEL_ERROR.to_string()
+        })?;
+        let spans = fingerprints(value);
+        let message = message.clone();
+        on_blocking_pool(&self.pipeline, move |p| {
+            p.record_upstream_message(&message, digest, &spans, now)
+        })
+        .await
+        .map(|_| ())
+    }
+
     fn observe_tool_hints(
         &self,
         server: &str,

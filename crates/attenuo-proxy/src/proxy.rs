@@ -37,8 +37,8 @@ use crate::jsonrpc::{
 };
 use crate::label::{
     chain_names_too_long, label_stream, AwaitedCall, AwaitedResults, BodyAnswers, Forwarded, Hold,
-    IdRefused, Labeller, PendingResult, ResultScope, LABELLED_METHODS, MAX_AWAITED_CHAIN_BYTES,
-    MAX_AWAITED_RESULTS_PER_SESSION, MAX_REQUEST_ID_BYTES,
+    IdRefused, Labeller, MessageOrigin, PendingResult, ResultScope, LABELLED_METHODS,
+    MAX_AWAITED_CHAIN_BYTES, MAX_AWAITED_RESULTS_PER_SESSION, MAX_REQUEST_ID_BYTES,
 };
 use crate::listed::ListedTools;
 use crate::records::{Admission, RecordWindow};
@@ -257,6 +257,7 @@ async fn buffer_scanned(
     server: &str,
     resp: reqwest::Response,
     deadline: tokio::time::Instant,
+    origin: &MessageOrigin,
 ) -> Response {
     let status = resp.status();
     let headers = resp.headers().clone();
@@ -278,6 +279,7 @@ async fn buffer_scanned(
                 state.max_upstream_body,
                 Some(answer_free(state.authorizer.clone())),
             );
+            let events = label_stream(events, origin_labeller(state, origin));
             build_response(status, &headers, Body::from_stream(events))
         }
         Media::Json if !bytes.is_empty() => {
@@ -293,6 +295,9 @@ async fn buffer_scanned(
                 }
             };
             answer_free(state.authorizer.clone())(&mut value);
+            if !value.is_null() {
+                origin_labeller(state, origin).label_value(&mut value).await;
+            }
             if value.is_null() {
                 return build_response(status, &headers, Body::empty());
             }
@@ -301,6 +306,24 @@ async fn buffer_scanned(
         }
         _ => build_response(status, &headers, Body::from(bytes)),
     }
+}
+
+/// Who gets what upstream `server` sends on its own in the body of a request authenticated as
+/// `who`, in session `session_id`.
+fn message_origin(
+    server: &str,
+    chain: &DelegationChain,
+    session_id: Option<&str>,
+    who: &Authenticated,
+) -> MessageOrigin {
+    MessageOrigin::new(server, Arc::new(ChainNames::of(chain)), session_id, who)
+}
+
+/// The labeller of a body that answers no request (the answer to a `DELETE`, an error answer
+/// to a `GET`): it records only the messages the upstream sends on its own, for `origin`.
+fn origin_labeller(state: &AppState, origin: &MessageOrigin) -> Labeller {
+    let none = Arc::new(BodyAnswers::post(Vec::new(), Vec::new(), Vec::new()));
+    Labeller::new(state.authorizer.clone(), none).with_origin(origin.clone())
 }
 
 /// The filter of a body that answers no request: the answer to a `DELETE`, or an error
@@ -1909,6 +1932,8 @@ async fn passthrough_request(
         tracing::debug!(%method, "forwarding transparently");
         let is_delete = method == Method::DELETE;
         let limit = state.max_upstream_body;
+        // Who gets what the upstream sends on its own in the answer (a `DELETE`'s, a `GET`'s).
+        let origin = message_origin(&server, &chain, session_id.as_deref(), &who);
         let version = protocol_version_of(&headers);
         let mut req_headers =
             upstream_request_headers(&headers, session_id.as_deref(), version.as_ref());
@@ -1946,9 +1971,9 @@ async fn passthrough_request(
                     && (upstream.credential.is_some()
                         || media_of_headers(resp.headers()) == Media::Json) =>
             {
-                buffer_scanned(&state, &upstream, &server, resp, deadline).await
+                buffer_scanned(&state, &upstream, &server, resp, deadline, &origin).await
             }
-            Ok(resp) if is_delete => stream_response(&state, resp, None, limit, None),
+            Ok(resp) if is_delete => stream_response(&state, resp, None, limit, None, &origin),
             // The listen stream lives as long as the client keeps it open: re-check it
             // (SR-28), count its end, and bound its `stream.end` records per chain and
             // reason. List answers on it (replayed on a resumed stream) are filtered, and
@@ -1960,7 +1985,8 @@ async fn passthrough_request(
                 // alone: an answer to it here is dropped.
                 let scope = ResultScope::new(&server, session_id.as_deref(), &chain);
                 let answers = Arc::new(BodyAnswers::listen(state.awaited.clone(), scope));
-                let labeller = Labeller::new(state.authorizer.clone(), answers.clone());
+                let labeller = Labeller::new(state.authorizer.clone(), answers.clone())
+                    .with_origin(origin.clone());
                 let guard = state
                     .stream_guard(&who, &server, session_id.as_deref())
                     .listen(state.stream_end_records.clone());
@@ -1988,7 +2014,7 @@ async fn passthrough_request(
                 if upstream.credential.is_some()
                     || media_of_headers(resp.headers()) == Media::Json =>
             {
-                buffer_scanned(&state, &upstream, &server, resp, deadline).await
+                buffer_scanned(&state, &upstream, &server, resp, deadline, &origin).await
             }
             Ok(resp) => stream_response(
                 &state,
@@ -1996,6 +2022,7 @@ async fn passthrough_request(
                 Some(state.stream_guard(&who, &server, session_id.as_deref())),
                 limit,
                 state.echo_check(&upstream, &server),
+                &origin,
             ),
             Err(f) => return upstream_error(f),
         };
@@ -2818,7 +2845,10 @@ async fn handle_post_inner(
             BodyAnswers::post(own_ids, own_calls, screened.list_requests.clone()).held(hold),
         );
         let lists = answers.clone();
-        let labeller = Some(Labeller::new(state.authorizer.clone(), answers.clone()));
+        let labeller = Some(
+            Labeller::new(state.authorizer.clone(), answers.clone())
+                .with_origin(MessageOrigin::new(server, names, session_id, who)),
+        );
         let content_type = resp
             .headers()
             .get(header::CONTENT_TYPE)
@@ -3595,30 +3625,31 @@ async fn buffer_and_rewrite(
     if upstream.echoes_secret_in_value(&value) {
         return withheld(Some(&value));
     }
+    // Nothing in the body answers a request awaited here, or nothing is left of it, as if it
+    // were empty: the request's own calls fail closed, the proxy's own replies are the answer,
+    // and an error status stays without the body.
+    let nothing_left = || match labeller {
+        Some(l) if l.has_own_calls() => label_failure(screened, l, is_batch),
+        _ if !screened.replies.is_empty() => own_replies(screened, is_batch),
+        _ if !status.is_success() => build_response(status, &headers, Body::empty()),
+        _ => {
+            let body = attenuo_error(
+                Value::Null,
+                CODE_UPSTREAM,
+                REASON_UPSTREAM_INVALID_RESPONSE,
+                "attenuo: upstream answered with no response to a request it was sent",
+                None,
+            );
+            json_response(StatusCode::BAD_GATEWAY, &body)
+        }
+    };
     if !admit_answers(
         lists,
         &mut value,
         state.authorizer.as_ref(),
         DroppedResponsesOn::Post,
     ) {
-        // Nothing in the body answers a request awaited here, as if it were empty: the
-        // request's own calls fail closed, the proxy's own replies are the answer, and an
-        // error status stays without the body.
-        return match labeller {
-            Some(l) if l.has_own_calls() => label_failure(screened, l, is_batch),
-            _ if !screened.replies.is_empty() => own_replies(screened, is_batch),
-            _ if !status.is_success() => build_response(status, &headers, Body::empty()),
-            _ => {
-                let body = attenuo_error(
-                    Value::Null,
-                    CODE_UPSTREAM,
-                    REASON_UPSTREAM_INVALID_RESPONSE,
-                    "attenuo: upstream answered with no response to a request it was sent",
-                    None,
-                );
-                json_response(StatusCode::BAD_GATEWAY, &body)
-            }
-        };
+        return nothing_left();
     }
 
     // A chain with no hops has no capabilities: list nothing.
@@ -3654,6 +3685,10 @@ async fn buffer_and_rewrite(
     }
     // The answers admitted are relayed now (those the proxy replaced are spent already).
     lists.commit();
+    if value.is_null() {
+        // Only messages the upstream sent on its own were left, and none could be labelled.
+        return nothing_left();
+    }
 
     if !screened.replies.is_empty() || (is_batch && !value.is_array()) {
         let mut items = match value {
@@ -3765,6 +3800,7 @@ fn stream_response(
     guard: Option<StreamGuard>,
     limit: usize,
     echo: Option<EchoCheck>,
+    origin: &MessageOrigin,
 ) -> Response {
     let status = resp.status();
     let headers = resp.headers().clone();
@@ -3774,9 +3810,16 @@ fn stream_response(
             limit,
             Some(answer_free(state.authorizer.clone())),
         );
+        // What the upstream sends on its own is recorded before it is relayed, after the
+        // credential check, as on every SSE path.
+        let labeller = origin_labeller(state, origin);
         match guard {
-            Some(guard) => Body::from_stream(guard_stream(scan_events(framed, echo), guard, true)),
-            None => Body::from_stream(framed),
+            Some(guard) => Body::from_stream(guard_stream(
+                label_stream(scan_events(framed, echo), labeller),
+                guard,
+                true,
+            )),
+            None => Body::from_stream(label_stream(framed, labeller)),
         }
     } else {
         let raw = resp

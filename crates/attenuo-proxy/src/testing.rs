@@ -186,6 +186,9 @@ pub struct FakeMcpServer {
     listen: bool,
     /// Messages replayed on a `GET` that carries `Last-Event-ID`.
     replay: Vec<Value>,
+    /// What every listen stream sends first, one event each ([`Self::with_listen_messages`]);
+    /// `None`: one `notifications/message`.
+    listen_messages: Option<Vec<Value>>,
     /// `Last-Event-ID` of every `GET` that carried one, in order.
     last_event_ids: Arc<Mutex<Vec<String>>>,
     /// Every request received, with its headers, in order.
@@ -232,6 +235,7 @@ impl FakeMcpServer {
             tool_errors: Vec::new(),
             listen: false,
             replay: Vec::new(),
+            listen_messages: None,
             last_event_ids: Arc::new(Mutex::new(Vec::new())),
             lookalike_tools: Vec::new(),
             hanging_tools: Vec::new(),
@@ -281,6 +285,14 @@ impl FakeMcpServer {
     pub fn with_replay(mut self, messages: Vec<Value>) -> Self {
         self.listen = true;
         self.replay = messages;
+        self
+    }
+
+    /// Serve a `GET` listen stream that sends `messages` first (one SSE event each, in order)
+    /// instead of its one `notifications/message`, then stays open.
+    pub fn with_listen_messages(mut self, messages: Vec<Value>) -> Self {
+        self.listen = true;
+        self.listen_messages = Some(messages);
         self
     }
 
@@ -870,11 +882,17 @@ async fn fake_listen(
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let mut events = vec![format!(
-        "event: message\ndata: {}\n\n",
-        json!({"jsonrpc": "2.0", "method": "notifications/message",
-               "params": {"level": "info", "data": "listening"}})
-    )];
+    let mut events: Vec<String> = match &server.listen_messages {
+        Some(messages) => messages
+            .iter()
+            .map(|m| format!("event: message\ndata: {m}\n\n"))
+            .collect(),
+        None => vec![format!(
+            "event: message\ndata: {}\n\n",
+            json!({"jsonrpc": "2.0", "method": "notifications/message",
+                   "params": {"level": "info", "data": "listening"}})
+        )],
+    };
     if let Some(id) = resumed {
         server
             .last_event_ids
@@ -965,6 +983,19 @@ pub struct StaticAuthorizer {
     revoke_after_allow: Arc<Mutex<Option<String>>>,
     /// `recheck_allowed` answers no denial at all for a dead chain.
     no_recheck_denials: Arc<std::sync::atomic::AtomicBool>,
+    messages: Arc<Mutex<Vec<RecordedMessage>>>,
+    /// Methods whose messages [`Authorizer::record_upstream_message`] fails to record.
+    fail_messages: Arc<Mutex<std::collections::HashSet<String>>>,
+}
+
+/// A message reported through [`Authorizer::record_upstream_message`] to a
+/// [`StaticAuthorizer`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedMessage {
+    /// The message as its record names it (its `tool` is the method).
+    pub message: attenuo_core::ResultCall,
+    /// The value recorded: the message's `params`, or the whole message.
+    pub value: Value,
 }
 
 /// A session reported through [`Authorizer::record_session`] to a [`StaticAuthorizer`]:
@@ -1111,6 +1142,23 @@ impl StaticAuthorizer {
     /// included).
     pub fn recorded_results(&self) -> Vec<RecordedResult> {
         self.results.lock().expect("results mutex").clone()
+    }
+
+    /// Every message reported through [`Authorizer::record_upstream_message`], in order
+    /// (failed ones included).
+    pub fn recorded_messages(&self) -> Vec<RecordedMessage> {
+        self.messages.lock().expect("messages mutex").clone()
+    }
+
+    /// Make [`Authorizer::record_upstream_message`] fail with `label_error` for messages whose
+    /// method is `method` (`fail`), or succeed again.
+    pub fn fail_messages(&self, method: &str, fail: bool) {
+        let mut failing = self.fail_messages.lock().expect("fail messages mutex");
+        if fail {
+            failing.insert(method.to_owned());
+        } else {
+            failing.remove(method);
+        }
     }
 
     /// Make [`Authorizer::record_result`] fail with `label_error` (or succeed again).
@@ -1394,6 +1442,27 @@ impl Authorizer for StaticAuthorizer {
                 is_error,
             });
         if self.fail_results.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(crate::auth::REASON_LABEL_ERROR.to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn record_upstream_message(
+        &self,
+        message: &attenuo_core::ResultCall,
+        value: &Value,
+        _now: OffsetDateTime,
+    ) -> Result<(), String> {
+        self.messages
+            .lock()
+            .expect("messages mutex")
+            .push(RecordedMessage {
+                message: message.clone(),
+                value: value.clone(),
+            });
+        let failing = self.fail_messages.lock().expect("fail messages mutex");
+        if failing.contains(&message.tool) {
             Err(crate::auth::REASON_LABEL_ERROR.to_owned())
         } else {
             Ok(())

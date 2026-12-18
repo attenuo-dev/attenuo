@@ -171,6 +171,12 @@ pub fn check_call_name(name: &str) -> Result<(), NameError> {
     Ok(())
 }
 
+/// Is `name` an MCP method name: a call name ([`check_call_name`]) with at least one `/`
+/// (`sampling/createMessage`, `notifications/message`)? A tool name never is.
+pub fn is_method_name(name: &str) -> bool {
+    name.contains('/') && check_call_name(name).is_ok()
+}
+
 /// Check a capability's server pattern: `*`, `<prefix>*`, or a server name.
 ///
 /// # Errors
@@ -326,6 +332,30 @@ mod tests {
         }
         for bad in ["/*", "a//*", "a*b*", "/x", ""] {
             assert!(check_call_pattern(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_method_name_is_a_call_name_with_a_slash() {
+        for good in [
+            "sampling/createMessage",
+            "notifications/message",
+            "vendor/x.y-z",
+        ] {
+            assert!(is_method_name(good), "{good}");
+        }
+        let long = format!("a/{}", "b".repeat(MAX_NAME_LEN));
+        for bad in [
+            "read_file",
+            "",
+            "/a",
+            "a/",
+            "a//b",
+            "a/b c",
+            "a/\0",
+            long.as_str(),
+        ] {
+            assert!(!is_method_name(bad), "{bad}");
         }
     }
 }

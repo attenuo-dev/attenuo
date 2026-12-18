@@ -1904,48 +1904,7 @@ impl Pipeline {
             REASON_LABEL_ERROR.to_string()
         };
         let entry = if label == OutputLabel::Untrusted {
-            // The record, the run's label naming its seq and the span index commit together
-            // (one transaction on Postgres). The run's root is held first, as the span index
-            // holds it, so that no unit waits for the log's head while holding a run another
-            // waits for.
-            let chain_id = call
-                .chain
-                .chain_id
-                .clone()
-                .ok_or_else(|| REASON_LABEL_ERROR.to_string())?;
-            let chain_id = LeaseId::new(chain_id);
-            let unit = self.recorded.begin_change();
-            unit.hold_run(&chain_id).map_err(|e| {
-                tracing::error!(error = %e, "run label write failed; withholding the result");
-                REASON_LABEL_ERROR.to_string()
-            })?;
-            let entry = self
-                .metrics
-                .time_audit_append(|| {
-                    unit.chain(vec![record], ChainOptions::default())
-                        .and_then(|mut entries| {
-                            entries.pop().ok_or_else(|| {
-                                attenuo_audit::AuditError::Storage("no entry for the record".into())
-                            })
-                        })
-                })
-                .map_err(append_failed)?;
-            let run_label = RunLabel {
-                source: format!("{}/{}", call.server, call.tool),
-                decision_id: decision_id.to_string(),
-                seq: entry.seq,
-                at: now,
-            };
-            unit.add_label(&chain_id, &run_label).map_err(|e| {
-                tracing::error!(error = %e, "run label write failed; withholding the result");
-                REASON_LABEL_ERROR.to_string()
-            })?;
-            unit.add_spans(&chain_id, entry.seq, spans).map_err(|e| {
-                tracing::error!(error = %e, "span index write failed; withholding the result");
-                REASON_LABEL_ERROR.to_string()
-            })?;
-            unit.commit().map_err(|f| append_failed(f.error))?;
-            entry
+            self.append_labelled(call, record, decision_id.to_string(), spans, now)?
         } else {
             self.metrics
                 .time_audit_append(|| self.audit.append(record))
@@ -1964,6 +1923,131 @@ impl Pipeline {
             "result recorded"
         );
         Ok(entry.seq)
+    }
+
+    /// Append `record`, the `tool_result` record of an untrusted result or message of `call`'s
+    /// run, label the run with source `<server>/<tool>` and the record's `seq`, and add `spans`
+    /// to the run's span index under that `seq`. The three commit together (one transaction on
+    /// Postgres). `decision_id` is what the label names: the call's decision, or empty for a
+    /// message the upstream sent on its own.
+    ///
+    /// # Errors
+    ///
+    /// [`REASON_LABEL_ERROR`] when the chain names no run, or any of the writes fails.
+    fn append_labelled(
+        &self,
+        call: &ResultCall,
+        record: DecisionRecord,
+        decision_id: String,
+        spans: &[Fingerprint],
+        now: OffsetDateTime,
+    ) -> Result<attenuo_audit::AuditEntry, String> {
+        let append_failed = |e: attenuo_audit::AuditError| {
+            tracing::error!(error = %e, "tool_result append failed; withholding the result");
+            self.metrics.audit_append_error();
+            REASON_LABEL_ERROR.to_string()
+        };
+        // The run's root is held first, as the span index holds it, so that no unit waits for
+        // the log's head while holding a run another waits for.
+        let chain_id = call
+            .chain
+            .chain_id
+            .clone()
+            .ok_or_else(|| REASON_LABEL_ERROR.to_string())?;
+        let chain_id = LeaseId::new(chain_id);
+        let unit = self.recorded.begin_change();
+        unit.hold_run(&chain_id).map_err(|e| {
+            tracing::error!(error = %e, "run label write failed; withholding the result");
+            REASON_LABEL_ERROR.to_string()
+        })?;
+        let entry = self
+            .metrics
+            .time_audit_append(|| {
+                unit.chain(vec![record], ChainOptions::default())
+                    .and_then(|mut entries| {
+                        entries.pop().ok_or_else(|| {
+                            attenuo_audit::AuditError::Storage("no entry for the record".into())
+                        })
+                    })
+            })
+            .map_err(append_failed)?;
+        let run_label = RunLabel {
+            source: format!("{}/{}", call.server, call.tool),
+            decision_id,
+            seq: entry.seq,
+            at: now,
+        };
+        unit.add_label(&chain_id, &run_label).map_err(|e| {
+            tracing::error!(error = %e, "run label write failed; withholding the result");
+            REASON_LABEL_ERROR.to_string()
+        })?;
+        unit.add_spans(&chain_id, entry.seq, spans).map_err(|e| {
+            tracing::error!(error = %e, "span index write failed; withholding the result");
+            REASON_LABEL_ERROR.to_string()
+        })?;
+        unit.commit().map_err(|f| append_failed(f.error))?;
+        Ok(entry)
+    }
+
+    /// How the catalog labels what upstream `server` sends on its own with `method`
+    /// ([`ResultCall::upstream_message`] names it as the tool): as the results of a catalog
+    /// entry of that name ([`output_label_of`]) when it is an MCP method name, so a deployment
+    /// may mark one method of one upstream trusted (`[policy.catalog.<server>."<method>"]
+    /// output = "trusted"`); untrusted otherwise, so a message never takes a tool's label.
+    ///
+    /// [`output_label_of`]: Self::output_label_of
+    pub fn message_label_of(&self, server: &str, method: &str) -> OutputLabel {
+        if attenuo_core::names::is_method_name(method) {
+            self.output_label_of(server, method)
+        } else {
+            OutputLabel::Untrusted
+        }
+    }
+
+    /// Record a request or notification the upstream sent on its own (`message`, as
+    /// [`ResultCall::upstream_message`] names it) before the proxy relays it (ADR-0009). Unless
+    /// the catalog marks the method trusted ([`message_label_of`]), as for an untrusted result:
+    /// a `tool_result` record with no `decision_id` (digest and size from [`result_digest`] of
+    /// what is recorded, the fingerprint count), a label `{source: "<server>/<method>", seq}` in
+    /// the run's taint state, and `spans` in the run's span index under the record's `seq`. A
+    /// trusted method records nothing, as before messages were labelled. Returns the record's
+    /// `seq`, `None` when nothing was recorded.
+    ///
+    /// [`message_label_of`]: Self::message_label_of
+    /// [`result_digest`]: super::result_digest
+    ///
+    /// # Errors
+    ///
+    /// [`REASON_LABEL_ERROR`] when the chain names no run, or a write fails; the caller must
+    /// then withhold the message.
+    pub fn record_upstream_message(
+        &self,
+        message: &ResultCall,
+        digest: (String, u64),
+        spans: &[Fingerprint],
+        now: OffsetDateTime,
+    ) -> Result<Option<u64>, String> {
+        if self.message_label_of(&message.server, &message.tool) == OutputLabel::Trusted {
+            return Ok(None);
+        }
+        let (digest, size) = digest;
+        let info = ResultInfo {
+            digest,
+            size,
+            error: false,
+            label: OutputLabel::Untrusted,
+            fingerprints: spans.len() as u64,
+        };
+        let record = DecisionRecord::upstream_message(now, message, info);
+        let entry = self.append_labelled(message, record, String::new(), spans, now)?;
+        // The method is the upstream's: Debug-format it (SR-18).
+        tracing::debug!(
+            server = ?message.server,
+            method = ?message.tool,
+            seq = entry.seq,
+            "upstream message recorded"
+        );
+        Ok(Some(entry.seq))
     }
 
     /// Append a `deny` record for a request refused before any decision (the proxy's

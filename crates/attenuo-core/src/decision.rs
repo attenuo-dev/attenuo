@@ -188,7 +188,8 @@ pub struct DecisionRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cert_bound: bool,
     /// The id of another record this one is about. For a [`RecordKind::ToolResult`] record:
-    /// the decision record of the call the result answers. For an approval request or grant:
+    /// the decision record of the call the result answers (absent for a message the upstream
+    /// sent on its own, [`DecisionRecord::upstream_message`]). For an approval request or grant:
     /// the gated decision. For a [`RecordKind::Decision`] record: the allow that this `deny`
     /// stopped, when the lease re-check after the append found the chain no longer live
     /// before the call was forwarded (ADR-0037 section 11); the allow stays in the log, and
@@ -807,6 +808,15 @@ impl DecisionRecord {
         self
     }
 
+    /// The [`RecordKind::ToolResult`] record of a message the upstream sent to the client on
+    /// its own (a request or a notification), `message` as [`ResultCall::upstream_message`]
+    /// names it. It answers no call, so it has no `decision_id`.
+    pub fn upstream_message(at: OffsetDateTime, message: &ResultCall, result: ResultInfo) -> Self {
+        let mut record = Self::tool_result(at, message, Uuid::nil(), result);
+        record.decision_id = None;
+        record
+    }
+
     /// The [`RecordKind::ToolResult`] record for the upstream's answer to `call`, which was
     /// allowed by decision `decision_id`. It names the chain and the call as the decision
     /// record does.
@@ -926,7 +936,40 @@ impl ResultCall {
     pub fn of(chain: &DelegationChain, call: &ToolCall) -> Self {
         Self::new(std::sync::Arc::new(ChainNames::of(chain)), call)
     }
+
+    /// A message that upstream `server` sent to a client of the chain named `chain` on its own
+    /// (a request or a notification, with string `method`), as its record names it: `tool` is
+    /// the method when it is an MCP method name ([`crate::names::is_method_name`]), else
+    /// [`INVALID_METHOD`], so the upstream cannot name a tool or write a name of any length.
+    /// No arguments: the digest is that of `{}`, as for the proxy's own refusals.
+    pub fn upstream_message(
+        chain: std::sync::Arc<ChainNames>,
+        server: &str,
+        method: &str,
+        session_id: Option<&str>,
+        dpop_bound: bool,
+        cert_bound: bool,
+    ) -> Self {
+        let tool = if crate::names::is_method_name(method) {
+            method
+        } else {
+            INVALID_METHOD
+        };
+        Self {
+            chain,
+            server: server.to_owned(),
+            tool: tool.to_owned(),
+            arguments_digest: crate::digest::sha256_json(&serde_json::json!({})),
+            session_id: session_id.map(str::to_owned),
+            dpop_bound,
+            cert_bound,
+        }
+    }
 }
+
+/// The `tool` of the record of a message an upstream sent on its own whose `method` is not an
+/// MCP method name ([`ResultCall::upstream_message`]). No call name looks like it.
+pub const INVALID_METHOD: &str = "(invalid method)";
 
 /// `reason` of every [`RecordKind::ApprovalRequest`] record.
 pub const REASON_APPROVAL_REQUESTED: &str = "approval_requested";

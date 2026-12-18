@@ -7,6 +7,15 @@
 //! run. When that fails, the response is replaced by a JSON-RPC error with reason
 //! `label_error`: the call ran upstream, but its result never reaches the agent.
 //!
+//! Every request and notification the upstream sends on its own (a message with a string
+//! `method`, whatever the method) in a body the proxy relays is handed to
+//! [`Authorizer::record_upstream_message`] before it is relayed, for the chain of the request
+//! whose body carries it (`MessageOrigin`): on the `GET` listen stream, in the answer to a
+//! `POST`, and in the answer to a `DELETE` or an error answer to a `GET`. The server's
+//! authorizer labels the run with it as with an untrusted result, unless the catalog trusts the
+//! method. When that fails, the message is withheld: dropped from its batch or its event, never
+//! relayed unrecorded.
+//!
 //! A client routes a response by its id, whatever body or stream it arrives in, and some
 //! clients match ids loosely (a JavaScript client reads `1.0` as `1`). So the proxy relays a
 //! response (a message with a `result` or an `error`, or with an `id` and no string `method`,
@@ -1620,13 +1629,74 @@ fn result_part(msg: &Value) -> (&Value, bool) {
     }
 }
 
+/// What the value of a message the upstream sent on its own is, as it is recorded: its
+/// `params` (`null` without), or the whole message when it has any other member than
+/// `jsonrpc`, `id`, `method` and `params`, so nothing a client may read in it goes unrecorded.
+fn message_part(msg: &Value) -> &Value {
+    match msg.as_object() {
+        Some(o)
+            if o.keys()
+                .all(|k| matches!(k.as_str(), "jsonrpc" | "id" | "method" | "params")) =>
+        {
+            o.get("params").unwrap_or(&Value::Null)
+        }
+        _ => msg,
+    }
+}
+
+/// Who gets the messages an upstream sends on its own in one body (a `POST` answer, the `GET`
+/// listen stream, the answer to a `DELETE`): the upstream, the chain of the request that opened
+/// the body, and its session. Each such message is recorded under this chain's run before it
+/// is relayed ([`Authorizer::record_upstream_message`]).
+#[derive(Debug, Clone)]
+pub(crate) struct MessageOrigin {
+    server: String,
+    chain: Arc<ChainNames>,
+    session_id: Option<String>,
+    dpop_bound: bool,
+    cert_bound: bool,
+}
+
+impl MessageOrigin {
+    /// The messages of a body that `server` sends to the holder of the request authenticated
+    /// as `who` (whose chain is named `chain`), in session `session_id`.
+    pub(crate) fn new(
+        server: &str,
+        chain: Arc<ChainNames>,
+        session_id: Option<&str>,
+        who: &crate::auth::Authenticated,
+    ) -> Self {
+        Self {
+            server: server.to_owned(),
+            chain,
+            session_id: session_id.map(str::to_owned),
+            dpop_bound: who.dpop_bound,
+            cert_bound: who.cert_bound,
+        }
+    }
+
+    fn message(&self, method: &str) -> ResultCall {
+        ResultCall::upstream_message(
+            self.chain.clone(),
+            &self.server,
+            method,
+            self.session_id.as_deref(),
+            self.dpop_bound,
+            self.cert_bound,
+        )
+    }
+}
+
 /// Labels the responses to allowed calls in one body: each as the call its [`BodyAnswers`]
 /// admitted it for (one of the `POST`'s own, an earlier call of the scope, or one on the
-/// listen stream), and no other.
+/// listen stream), and no other. With a [`MessageOrigin`], it also records every request and
+/// notification the upstream sends on its own in the body, before it is relayed, and withholds
+/// one that cannot be recorded.
 #[derive(Clone)]
 pub(crate) struct Labeller {
     authorizer: Arc<dyn Authorizer>,
     answers: Arc<BodyAnswers>,
+    origin: Option<Arc<MessageOrigin>>,
 }
 
 impl Labeller {
@@ -1636,6 +1706,45 @@ impl Labeller {
         Self {
             authorizer,
             answers,
+            origin: None,
+        }
+    }
+
+    /// Record the messages the upstream sends on its own in this body for `origin`.
+    pub(crate) fn with_origin(mut self, origin: MessageOrigin) -> Self {
+        self.origin = Some(Arc::new(origin));
+        self
+    }
+
+    /// Is `msg` a message the upstream sent on its own (a string `method`), to be recorded?
+    fn is_upstream_message(&self, msg: &Value) -> bool {
+        self.origin.is_some() && jsonrpc::method_of(msg).is_some()
+    }
+
+    /// Record `msg`, a request or notification the upstream sent on its own. When that fails,
+    /// `msg` becomes `null`: it is withheld, never relayed unrecorded. Returns whether it was.
+    async fn record_message(&self, msg: &mut Value) -> bool {
+        let (Some(origin), Some(method)) = (&self.origin, jsonrpc::method_of(msg)) else {
+            return false;
+        };
+        let message = origin.message(method);
+        let recorded = self
+            .authorizer
+            .record_upstream_message(&message, message_part(msg), OffsetDateTime::now_utc())
+            .await;
+        match recorded {
+            Ok(()) => false,
+            Err(reason) => {
+                // The method is the upstream's: Debug-format it (SR-18).
+                tracing::error!(
+                    server = ?message.server,
+                    method = ?message.tool,
+                    reason = ?reason,
+                    "upstream message could not be labelled; withheld"
+                );
+                *msg = Value::Null;
+                true
+            }
         }
     }
 
@@ -1659,23 +1768,30 @@ impl Labeller {
         self.claim(msg, false).is_some()
     }
 
-    /// Could any event of this body answer a call? False while the `POST` has no call of its
-    /// own and the body claimed none, so its events are relayed without being parsed again.
+    /// Could any event of this body need labelling? False while the `POST` has no call of its
+    /// own, the body claimed none and the labeller records no message the upstream sends on its
+    /// own, so its events are relayed without being parsed again.
     fn may_answer(&self) -> bool {
-        self.answers.has_own_calls() || self.answers.any_claimed_call()
+        self.origin.is_some() || self.answers.has_own_calls() || self.answers.any_claimed_call()
     }
 
-    /// Does `body` (a message or a batch) hold a response to a call?
+    /// Does `body` (a message or a batch) hold a response to a call, or a message the upstream
+    /// sent on its own?
     fn answers_any(&self, body: &Value) -> bool {
+        let labelled = |m: &Value| self.is_upstream_message(m) || self.matches(m);
         match body {
-            Value::Array(items) => items.iter().any(|m| self.matches(m)),
-            other => self.matches(other),
+            Value::Array(items) => items.iter().any(labelled),
+            other => labelled(other),
         }
     }
 
     /// Record one message if it answers a call; replace it with a `label_error` denial when
-    /// that fails. Returns whether it was replaced.
+    /// that fails. A message the upstream sent on its own is recorded as such, and becomes
+    /// `null` when that fails. Returns whether it was replaced or withheld.
     async fn label_message(&self, msg: &mut Value) -> bool {
+        if self.is_upstream_message(msg) {
+            return self.record_message(msg).await;
+        }
         let Some(pending) = self.claim(msg, true) else {
             return false;
         };
@@ -1726,13 +1842,21 @@ impl Labeller {
         }
     }
 
-    /// Label every response in `body` (a message or a batch). Returns how many were replaced.
+    /// Label every message in `body` (a message or a batch), in order. Returns how many were
+    /// replaced or withheld. A message withheld leaves a batch; a single one, or a batch with
+    /// none left, makes `body` `null`.
     pub(crate) async fn label_value(&self, body: &mut Value) -> usize {
         match body {
             Value::Array(items) => {
                 let mut replaced = 0;
                 for m in items.iter_mut() {
                     replaced += usize::from(self.label_message(m).await);
+                }
+                if replaced > 0 {
+                    items.retain(|m| !m.is_null());
+                    if items.is_empty() {
+                        *body = Value::Null;
+                    }
                 }
                 replaced
             }
@@ -1741,8 +1865,9 @@ impl Labeller {
     }
 
     /// Label the events of an SSE chunk that holds whole events. An event whose data answers
-    /// a pending call is recorded; if any of its messages had to be replaced it is emitted
-    /// again as one `message` event with the new data, otherwise byte for byte. An event with
+    /// a pending call, or holds a message the upstream sent on its own, is recorded; if any of
+    /// its messages had to be replaced or withheld it is emitted again as one `message` event
+    /// with the new data (not at all when none is left), otherwise byte for byte. An event with
     /// data the proxy cannot parse is dropped (SR-79).
     pub(crate) async fn label_events(&self, chunk: &[u8]) -> Vec<u8> {
         if !self.may_answer() {
@@ -1753,7 +1878,9 @@ impl Labeller {
             match crate::sse::event_json(event) {
                 Some(mut v) if self.answers_any(&v) => {
                     if self.label_value(&mut v).await > 0 {
-                        out.extend_from_slice(&crate::sse::message_event(&v));
+                        if !v.is_null() {
+                            out.extend_from_slice(&crate::sse::message_event(&v));
+                        }
                     } else {
                         out.extend_from_slice(event);
                     }
