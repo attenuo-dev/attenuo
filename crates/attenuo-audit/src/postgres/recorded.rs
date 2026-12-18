@@ -735,6 +735,16 @@ impl ChangeUnit for PgUnit<'_> {
             .add_spans_on(self, self.t()?, chain_id, seq, spans)
     }
 
+    fn add_message_spans(
+        &self,
+        chain_id: &LeaseId,
+        seq: u64,
+        spans: &[Fingerprint],
+    ) -> Result<usize, AuditError> {
+        self.store()
+            .add_message_spans_on(self, self.t()?, chain_id, seq, spans)
+    }
+
     fn create_approval(&self, approval: &Approval) -> Result<(Approval, bool), AuditError> {
         self.quota_write_first(crate::QuotaKind::PendingApprovals)?;
         super::approvals::create_on(self, self.t()?, approval)

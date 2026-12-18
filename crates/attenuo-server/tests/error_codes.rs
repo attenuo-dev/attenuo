@@ -170,6 +170,9 @@ const NOT_ERROR_CODES: &[&str] = &[
     "search_answered",
     "token_issued",
     "tool_result",
+    // The reason of the audit record written when an upstream's own messages are withheld
+    // past their budget; nothing is answered with it.
+    "upstream_messages_withheld",
 ];
 
 /// Constants that hold an error code but are not named `REASON_...`.

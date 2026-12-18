@@ -177,6 +177,38 @@ pub fn is_method_name(name: &str) -> bool {
     name.contains('/') && check_call_name(name).is_ok()
 }
 
+/// Every method an MCP server may send to its client on its own: the `method` names of the
+/// `ServerRequest` and `ServerNotification` types of the MCP schema (`schema.ts`) in the
+/// revisions the proxy implements, 2025-03-26, 2025-06-18 and 2025-11-25. `elicitation/create`
+/// came in 2025-06-18; the `tasks/*` methods, `notifications/tasks/status` and
+/// `notifications/elicitation/complete` came in 2025-11-25. A message with any other method
+/// is not one the specification defines, and is recorded under one shared name per upstream
+/// ([`crate::OTHER_METHOD`]) unless the catalog names the method for that upstream.
+pub const SERVER_TO_CLIENT_METHODS: &[&str] = &[
+    "elicitation/create",
+    "notifications/cancelled",
+    "notifications/elicitation/complete",
+    "notifications/message",
+    "notifications/progress",
+    "notifications/prompts/list_changed",
+    "notifications/resources/list_changed",
+    "notifications/resources/updated",
+    "notifications/tasks/status",
+    "notifications/tools/list_changed",
+    "ping",
+    "roots/list",
+    "sampling/createMessage",
+    "tasks/cancel",
+    "tasks/get",
+    "tasks/list",
+    "tasks/result",
+];
+
+/// Is `name` one of [`SERVER_TO_CLIENT_METHODS`], compared exactly?
+pub fn is_server_to_client_method(name: &str) -> bool {
+    SERVER_TO_CLIENT_METHODS.contains(&name)
+}
+
 /// Check a capability's server pattern: `*`, `<prefix>*`, or a server name.
 ///
 /// # Errors
@@ -356,6 +388,24 @@ mod tests {
             long.as_str(),
         ] {
             assert!(!is_method_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_server_to_client_methods_are_exact_names() {
+        assert!(SERVER_TO_CLIENT_METHODS.windows(2).all(|w| w[0] < w[1]));
+        for m in SERVER_TO_CLIENT_METHODS {
+            assert!(check_call_name(m).is_ok(), "{m}");
+            assert!(is_server_to_client_method(m), "{m}");
+        }
+        for other in [
+            "Ping",
+            "ping ",
+            "notifications/Progress",
+            "tools/call",
+            "x/y",
+        ] {
+            assert!(!is_server_to_client_method(other), "{other}");
         }
     }
 }

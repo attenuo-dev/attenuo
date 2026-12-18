@@ -250,7 +250,8 @@ fn secret_echo_response(server: &str, authorizer: &dyn Authorizer) -> Response {
 /// [`answer_free`]), or any from an upstream with a credential, which is searched for the
 /// secret (ADR-0030, [`Upstream::echoes_secret_in_body`]) and replaced by the `502` of
 /// [`secret_echo_response`] when it holds it. JSON that does not parse is dropped, the status
-/// kept; an SSE body is relayed as every SSE body is ([`sse_events`]).
+/// kept; an SSE body is relayed as every SSE body is ([`sse_events`]); a body of any other
+/// media type is dropped, the status kept.
 async fn buffer_scanned(
     state: &AppState,
     upstream: &Upstream,
@@ -304,7 +305,17 @@ async fn buffer_scanned(
             let body = serde_json::to_vec(&value).unwrap_or_default();
             build_response(status, &headers, Body::from(body))
         }
-        _ => build_response(status, &headers, Body::from(bytes)),
+        // Empty, or of another media type: the proxy can label nothing in it, so nothing of
+        // it is relayed but the status.
+        _ => {
+            if !bytes.is_empty() {
+                tracing::warn!(
+                    status = %status,
+                    "upstream body of another media type to a DELETE or a GET error dropped"
+                );
+            }
+            build_response(status, &headers, Body::empty())
+        }
     }
 }
 
@@ -3792,7 +3803,8 @@ fn media_of_headers(headers: &HeaderMap) -> Media {
 /// With a `guard`, the stream is re-checked and ended when the check fails (SR-28). An SSE
 /// body is relayed event by event ([`sse_events`]), so the proxy's final event never lands
 /// inside a partial upstream event, with the responses in it dropped ([`answer_free`]). Any
-/// other (not JSON, which [`buffer_scanned`] reads) is relayed as it comes.
+/// other (not JSON, which [`buffer_scanned`] reads) is not relayed: the status stays and the
+/// body is dropped, as the proxy can label nothing in it.
 /// `limit` bounds one buffered SSE event (`max_upstream_body_bytes`).
 fn stream_response(
     state: &AppState,
@@ -3822,12 +3834,20 @@ fn stream_response(
             None => Body::from_stream(label_stream(framed, labeller)),
         }
     } else {
-        let raw = resp
-            .bytes_stream()
-            .map(|r| r.map_err(std::io::Error::other));
+        // Neither JSON nor SSE: the proxy cannot find the messages in it, so it can neither
+        // drop the responses nor record what the upstream says on its own. It is not relayed:
+        // the status stays, the body is dropped unread.
+        if resp.content_length() != Some(0) {
+            tracing::warn!(
+                status = %status,
+                "upstream body of another media type to a DELETE or a GET error dropped"
+            );
+        }
+        drop(resp);
+        let none = futures_util::stream::empty::<Result<Bytes, std::io::Error>>();
         match guard {
-            Some(guard) => Body::from_stream(guard_stream(raw, guard, false)),
-            None => Body::from_stream(raw),
+            Some(guard) => Body::from_stream(guard_stream(none, guard, false)),
+            None => Body::empty(),
         }
     };
     build_response(status, &headers, body)

@@ -165,6 +165,7 @@ macro_rules! with_cases {
             run_state_spans_evict_the_oldest_past_the_cap => cases::spans::run_is_capped_and_oldest_results_go_first, [];
             run_state_revoking_the_run_ends_its_index => cases::spans::revoking_the_run_ends_its_index_and_a_child_does_not, [];
             run_state_span_counts_match_their_index => cases::spans::span_counts_match_their_index, [];
+            run_state_message_spans_evict_nothing => cases::spans::message_spans_evict_nothing_and_keep_to_their_room, [];
             // Item 5. Approvals.
             approvals_granted_then_consumed_once => cases::approvals::approval_is_granted_then_consumed_once, [];
             approvals_declined_cannot_be_used_or_granted => cases::approvals::declined_approval_cannot_be_used_or_granted, [];

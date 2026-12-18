@@ -817,6 +817,30 @@ impl DecisionRecord {
         record
     }
 
+    /// The [`RecordKind::Decision`] record that says messages `message`'s upstream sent on its
+    /// own to the run were withheld, over the run's budget of recorded messages
+    /// ([`REASON_UPSTREAM_MESSAGES_WITHHELD`]): `deny`, the chain and the message's bounded
+    /// name as [`DecisionRecord::upstream_message`] would name them, no `decision_id` and no
+    /// `result`.
+    pub fn upstream_messages_withheld(at: OffsetDateTime, message: &ResultCall) -> Self {
+        let mut record = Self::upstream_message(
+            at,
+            message,
+            ResultInfo {
+                digest: String::new(),
+                size: 0,
+                error: false,
+                label: OutputLabel::Untrusted,
+                fingerprints: 0,
+            },
+        );
+        record.kind = RecordKind::Decision;
+        record.decision = Decision::Deny;
+        record.reason = REASON_UPSTREAM_MESSAGES_WITHHELD.to_owned();
+        record.result = None;
+        record
+    }
+
     /// The [`RecordKind::ToolResult`] record for the upstream's answer to `call`, which was
     /// allowed by decision `decision_id`. It names the chain and the call as the decision
     /// record does.
@@ -939,9 +963,12 @@ impl ResultCall {
 
     /// A message that upstream `server` sent to a client of the chain named `chain` on its own
     /// (a request or a notification, with string `method`), as its record names it: `tool` is
-    /// the method when it is an MCP method name ([`crate::names::is_method_name`]), else
-    /// [`INVALID_METHOD`], so the upstream cannot name a tool or write a name of any length.
-    /// No arguments: the digest is that of `{}`, as for the proxy's own refusals.
+    /// the method when it is an MCP method name ([`crate::names::is_method_name`]) or one of
+    /// [`crate::names::SERVER_TO_CLIENT_METHODS`] (`ping` has no `/`), else [`OTHER_METHOD`],
+    /// so the upstream cannot name a tool or write a name of any length. The server bounds it
+    /// further: a method that is neither in that list nor a catalog entry of the upstream is
+    /// recorded as [`OTHER_METHOD`] too. No arguments: the digest is that of `{}`, as for the
+    /// proxy's own refusals.
     pub fn upstream_message(
         chain: std::sync::Arc<ChainNames>,
         server: &str,
@@ -950,10 +977,12 @@ impl ResultCall {
         dpop_bound: bool,
         cert_bound: bool,
     ) -> Self {
-        let tool = if crate::names::is_method_name(method) {
+        let tool = if crate::names::is_method_name(method)
+            || crate::names::is_server_to_client_method(method)
+        {
             method
         } else {
-            INVALID_METHOD
+            OTHER_METHOD
         };
         Self {
             chain,
@@ -965,11 +994,30 @@ impl ResultCall {
             cert_bound,
         }
     }
+
+    /// This message named as `tool` instead (the server's bound on the names a message is
+    /// recorded under).
+    pub fn named(&self, tool: &str) -> Self {
+        Self {
+            tool: tool.to_owned(),
+            ..self.clone()
+        }
+    }
 }
 
-/// The `tool` of the record of a message an upstream sent on its own whose `method` is not an
-/// MCP method name ([`ResultCall::upstream_message`]). No call name looks like it.
-pub const INVALID_METHOD: &str = "(invalid method)";
+/// The one name every message an upstream sent on its own is recorded under (its record's
+/// `tool`, its run label's source `<server>/(other method)`) when its method is neither one of
+/// [`crate::names::SERVER_TO_CLIENT_METHODS`] nor a catalog entry of that upstream, so an
+/// upstream cannot make a run hold more labels by sending more method names. No call name
+/// looks like it.
+pub const OTHER_METHOD: &str = "(other method)";
+
+/// `reason` of the [`RecordKind::Decision`] record (`deny`, no `decision_id`) that says the
+/// proxy withheld messages an upstream sent on its own because the run's budget of recorded
+/// messages for that upstream was used up for the minute
+/// ([`DecisionRecord::upstream_messages_withheld`]). At most one such record per run, upstream
+/// and minute.
+pub const REASON_UPSTREAM_MESSAGES_WITHHELD: &str = "upstream_messages_withheld";
 
 /// `reason` of every [`RecordKind::ApprovalRequest`] record.
 pub const REASON_APPROVAL_REQUESTED: &str = "approval_requested";

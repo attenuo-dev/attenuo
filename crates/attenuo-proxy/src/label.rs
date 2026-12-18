@@ -1315,6 +1315,49 @@ impl Drop for Hold {
     }
 }
 
+/// The only top-level members of a message the proxy relays from an upstream. MCP defines no
+/// other; any other one is removed before the message is admitted, labelled or relayed
+/// ([`strip_to_envelope`]), so what the proxy records is what the client gets.
+pub(crate) const ENVELOPE_MEMBERS: [&str; 6] =
+    ["jsonrpc", "id", "method", "params", "result", "error"];
+
+/// Remove every top-level member of `msg` (an object) that is not one of
+/// [`ENVELOPE_MEMBERS`], compared exactly: a member whose name differs only in case (`Method`,
+/// `ID`, `Result`) is removed too, so a client that matches names loosely finds nothing the
+/// proxy did not read. A value that is no object is left as it is (it is dropped). Stripping
+/// rather than dropping the message keeps an upstream that adds a member of its own working,
+/// and leaves nothing outside the members the proxy labels.
+pub(crate) fn strip_to_envelope(msg: &mut Value) {
+    if let Value::Object(o) = msg {
+        if o.keys().any(|k| !ENVELOPE_MEMBERS.contains(&k.as_str())) {
+            o.retain(|k, _| ENVELOPE_MEMBERS.contains(&k.as_str()));
+        }
+    }
+}
+
+/// Does `msg` keep to the strict envelope of what the proxy relays from an upstream? An object
+/// whose `jsonrpc`, if present, is `"2.0"`, and that is either shaped like a response
+/// ([`response_shaped`], then admitted or dropped as one) or has a string `method` and an `id`
+/// that is absent, `null`, a string or a number (a request or a notification). Anything else
+/// (no `method` and nothing of a response, a `method` that is no string and no `id`, an `id`
+/// that is an object, an array or a boolean) is no message a client should act on, and the
+/// proxy cannot tell what it holds: it is dropped and counted. Run after
+/// [`strip_to_envelope`].
+pub(crate) fn in_envelope(msg: &Value) -> bool {
+    let Some(o) = msg.as_object() else {
+        return false;
+    };
+    if o.get("jsonrpc").is_some_and(|v| v != "2.0") {
+        return false;
+    }
+    if response_shaped(msg) {
+        return true;
+    }
+    jsonrpc::method_of(msg).is_some()
+        && o.get("id")
+            .is_none_or(|id| id.is_null() || id.is_string() || id.is_number())
+}
+
 /// Is `msg` shaped like a response, as a client may read it: it has a `result` or an `error`
 /// (whatever its `method`), or an `id` and no string `method` (SR-69).
 pub(crate) fn response_shaped(msg: &Value) -> bool {
@@ -1410,7 +1453,9 @@ impl BodyAnswers {
         self.claimed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// May `msg` reach the client? A request or a notification of the server may. A response
+    /// May `msg` reach the client? It must keep to the strict envelope first ([`in_envelope`]):
+    /// a value that is neither a response nor a message with a string `method` never does. A
+    /// request or a notification of the server may. A response
     /// may when its id is exactly that of one of the `POST`'s own requests not answered yet
     /// and it takes that request's entry, or of a request awaited in the session now, whose
     /// entry it takes: a second answer to one id is dropped. What it took is kept for it. An
@@ -1418,7 +1463,11 @@ impl BodyAnswers {
     /// disowned elsewhere); a result with none, and a message that is both a request and a
     /// response, never do.
     pub(crate) fn admit(&self, msg: &Value) -> bool {
+        if !in_envelope(msg) {
+            return false;
+        }
         if !response_shaped(msg) {
+            // A request or a notification: what is left in the envelope.
             return true;
         }
         if jsonrpc::method_of(msg).is_some() {
@@ -1514,15 +1563,20 @@ impl BodyAnswers {
         Some(taken)
     }
 
-    /// [`admit`](Self::admit) every message of `body` (a message or a batch): a batch keeps
-    /// the messages admitted, and a body with none left becomes `null`. An element of a batch
-    /// that is no object is no JSON-RPC message, and a client may still find a response in it
-    /// (an inner batch): it is dropped too. Returns how many elements were dropped.
+    /// [`admit`](Self::admit) every message of `body` (a message or a batch), each first
+    /// stripped to the envelope ([`strip_to_envelope`]): a batch keeps the messages admitted,
+    /// and a body with none left becomes `null`. A value that is no object (a string, a number,
+    /// an empty batch, an element of a batch that is itself a batch) is no JSON-RPC message,
+    /// and a client may still find one in it: it is dropped too. Returns how many values were
+    /// dropped.
     pub(crate) fn admit_body(&self, body: &mut Value) -> usize {
         match body {
             Value::Array(items) if !items.is_empty() => {
                 let before = items.len();
-                items.retain(|m| m.is_object() && self.admit(m));
+                items.retain_mut(|m| {
+                    strip_to_envelope(m);
+                    m.is_object() && self.admit(m)
+                });
                 let dropped = before - items.len();
                 if items.is_empty() {
                     *body = Value::Null;
@@ -1530,7 +1584,8 @@ impl BodyAnswers {
                 dropped
             }
             other => {
-                if !other.is_object() || self.admit(other) {
+                strip_to_envelope(other);
+                if other.is_object() && self.admit(other) {
                     0
                 } else {
                     *other = Value::Null;
@@ -1629,19 +1684,56 @@ fn result_part(msg: &Value) -> (&Value, bool) {
     }
 }
 
-/// What the value of a message the upstream sent on its own is, as it is recorded: its
-/// `params` (`null` without), or the whole message when it has any other member than
-/// `jsonrpc`, `id`, `method` and `params`, so nothing a client may read in it goes unrecorded.
+/// What the value of a message the upstream sent on its own is, as it is recorded and
+/// fingerprinted: its `params` (`null` without) when nothing else in it is text the upstream
+/// chose, else the whole message. So the whole message is recorded when it has a string `id`,
+/// a method that is neither an MCP method name nor one of
+/// [`attenuo_core::names::SERVER_TO_CLIENT_METHODS`], or any other member than `jsonrpc`,
+/// `id`, `method` and `params` (none is left once it was stripped to the envelope): nothing a
+/// client may read in it goes unrecorded.
 fn message_part(msg: &Value) -> &Value {
-    match msg.as_object() {
-        Some(o)
-            if o.keys()
-                .all(|k| matches!(k.as_str(), "jsonrpc" | "id" | "method" | "params")) =>
-        {
-            o.get("params").unwrap_or(&Value::Null)
-        }
-        _ => msg,
+    let Some(o) = msg.as_object() else {
+        return msg;
+    };
+    let only_params = o
+        .keys()
+        .all(|k| matches!(k.as_str(), "jsonrpc" | "id" | "method" | "params"))
+        && !o.get("id").is_some_and(Value::is_string)
+        && jsonrpc::method_of(msg).is_some_and(known_method_shape);
+    if only_params {
+        o.get("params").unwrap_or(&Value::Null)
+    } else {
+        msg
     }
+}
+
+/// Is `method` an MCP method name or one of the fixed server-to-client methods (`ping`)?
+/// Such a name is short and of a fixed character set, and is the record's `tool`.
+fn known_method_shape(method: &str) -> bool {
+    attenuo_core::names::is_method_name(method)
+        || attenuo_core::names::is_server_to_client_method(method)
+}
+
+/// Does `msg`, a message with a string `method` the upstream sent on its own, carry nothing
+/// to record? Only a method of [`attenuo_core::names::SERVER_TO_CLIENT_METHODS`] with no
+/// `params` (or `params` that is `null` or `{}`), no string `id` and nothing else
+/// (`{"jsonrpc": "2.0", "id": 7, "method": "ping"}`): the specification fixes every part of
+/// it, so it holds no text the upstream chose. It is relayed without a record, a label or a
+/// place in the run's budget of recorded messages.
+fn carries_nothing(msg: &Value) -> bool {
+    let Some(o) = msg.as_object() else {
+        return false;
+    };
+    let params_empty = match o.get("params") {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(p)) => p.is_empty(),
+        Some(_) => false,
+    };
+    params_empty
+        && o.keys()
+            .all(|k| matches!(k.as_str(), "jsonrpc" | "id" | "method" | "params"))
+        && !o.get("id").is_some_and(Value::is_string)
+        && jsonrpc::method_of(msg).is_some_and(attenuo_core::names::is_server_to_client_method)
 }
 
 /// Who gets the messages an upstream sends on its own in one body (a `POST` answer, the `GET`
@@ -1727,6 +1819,9 @@ impl Labeller {
         let (Some(origin), Some(method)) = (&self.origin, jsonrpc::method_of(msg)) else {
             return false;
         };
+        if carries_nothing(msg) {
+            return false;
+        }
         let message = origin.message(method);
         let recorded = self
             .authorizer
@@ -1734,6 +1829,17 @@ impl Labeller {
             .await;
         match recorded {
             Ok(()) => false,
+            Err(reason) if reason == attenuo_core::REASON_UPSTREAM_MESSAGES_WITHHELD => {
+                // Over the run's budget: the authorizer counts it and logs once a window, so
+                // this line stays at debug and the log grows no faster than the budget lets.
+                tracing::debug!(
+                    server = ?message.server,
+                    method = ?message.tool,
+                    "upstream message over the run's budget of recorded messages; withheld"
+                );
+                *msg = Value::Null;
+                true
+            }
             Err(reason) => {
                 // The method is the upstream's: Debug-format it (SR-18).
                 tracing::error!(
@@ -2561,7 +2667,12 @@ id: 4\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
         assert!(
             answers.admit(&json!({"jsonrpc": "2.0", "id": 7, "method": "sampling/createMessage"}))
         );
-        assert!(answers.admit(&json!("text")));
+        // Off the envelope: dropped.
+        assert!(!answers.admit(&json!("text")));
+        assert!(!answers.admit(&json!({"jsonrpc": "2.0", "params": {}})));
+        assert!(!answers.admit(&json!({"jsonrpc": "2.0", "method": 5})));
+        assert!(!answers.admit(&json!({"jsonrpc": "1.0", "method": "notifications/progress"})));
+        assert!(!answers.admit(&json!({"jsonrpc": "2.0", "id": [1], "method": "ping"})));
         // Look-alike ids: dropped, nothing taken.
         for id in [json!("5"), json!(5.0), json!(" 5"), json!(["p"])] {
             assert!(!answers.admit(&r(id.clone())), "{id}");

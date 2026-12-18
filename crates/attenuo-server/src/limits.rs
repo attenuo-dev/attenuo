@@ -143,6 +143,7 @@ impl std::fmt::Debug for RateTables {
             .field("token", &self.token.is_some())
             .field("mcp", &self.mcp.is_some())
             .field("authzen_search", &self.authzen_search.is_some())
+            .field("upstream_messages", &self.upstream_messages.is_some())
             .finish()
     }
 }
@@ -153,6 +154,7 @@ struct Rates {
     token: u64,
     mcp: u64,
     authzen_search: u64,
+    upstream_messages: u64,
     max_keys: usize,
 }
 
@@ -167,6 +169,7 @@ impl Rates {
             token: limiter(self.token),
             mcp: limiter(self.mcp),
             authzen_search: limiter(self.authzen_search),
+            upstream_messages: limiter(self.upstream_messages),
         }
     }
 }
@@ -347,6 +350,9 @@ pub(crate) struct RateTables {
     /// `POST /access/v1/search/action`, per run; a table of its own, so searches and MCP
     /// requests do not use up each other's minute.
     authzen_search: Option<RateLimiter>,
+    /// Messages an upstream sends on its own that are recorded, per run and upstream
+    /// ([`Limits::admit_upstream_message`]).
+    upstream_messages: Option<RateLimiter>,
 }
 
 impl RateTables {
@@ -358,9 +364,14 @@ impl RateTables {
     /// Track at most `n` keys in each table from now on. Fewer than are tracked now drops
     /// none: a new key is refused until enough windows end.
     fn set_max_keys(&self, n: usize) {
-        for t in [&self.token, &self.mcp, &self.authzen_search]
-            .into_iter()
-            .flatten()
+        for t in [
+            &self.token,
+            &self.mcp,
+            &self.authzen_search,
+            &self.upstream_messages,
+        ]
+        .into_iter()
+        .flatten()
         {
             t.max_keys.store(n.max(1), Ordering::Release);
         }
@@ -385,6 +396,7 @@ impl Limits {
             token: section.token_requests_per_minute,
             mcp: section.mcp_requests_per_minute,
             authzen_search: section.authzen_search_requests_per_minute,
+            upstream_messages: section.upstream_messages_per_minute,
             max_keys,
         };
         // With the global cap off, the tenants' total is bounded as their shares are
@@ -690,6 +702,31 @@ impl Limits {
         }
     }
 
+    /// Count one message an upstream sent on its own that the proxy is about to record for
+    /// the run `chain_id`, against `[limits] upstream_messages_per_minute` of that run and
+    /// upstream `server` in `tables` (its tenant's), at `now`. Over it (or with the table full
+    /// of other runs inside their minute) the message is to be withheld; `first` is set once
+    /// per run, upstream and minute, for its one record and log line. Off (0), every message
+    /// is recorded.
+    pub(crate) fn admit_upstream_message(
+        &self,
+        tables: &RateTables,
+        chain_id: &str,
+        server: &str,
+        now: Instant,
+    ) -> MessageBudget {
+        let Some(limiter) = &tables.upstream_messages else {
+            return MessageBudget::Record;
+        };
+        // A server name holds no `\n` (`names::check_server_name`), so the key is one pair.
+        match limiter.admit(&format!("{chain_id}\n{server}"), now) {
+            Verdict::Admit => MessageBudget::Record,
+            refused => MessageBudget::Withhold {
+                first: refused.first(),
+            },
+        }
+    }
+
     /// Count one AuthZEN action search of the run `chain_id` (the chain's root lease), once the
     /// caller has authenticated and before any candidate is evaluated (SR-117).
     ///
@@ -918,6 +955,19 @@ impl Verdict {
     fn first(&self) -> bool {
         matches!(self, Verdict::Limited { first: true, .. })
     }
+}
+
+/// What [`Limits::admit_upstream_message`] says of one message an upstream sent on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MessageBudget {
+    /// Record it (and relay it once recorded).
+    Record,
+    /// Withhold it: the run's budget for the upstream is used up for the minute. `first` is set
+    /// on the first message withheld in the window.
+    Withhold {
+        /// The first message withheld in this run's and upstream's minute.
+        first: bool,
+    },
 }
 
 /// The whole seconds to wait of a refusal, or `None` for [`Verdict::Admit`]: for a limiter

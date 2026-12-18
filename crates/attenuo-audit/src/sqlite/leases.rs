@@ -34,7 +34,8 @@ use crate::lease::{
     PruneOps, RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
 };
 use crate::spans::{
-    distinct_hashes, evictions, SpanHit, SpanKey, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN,
+    distinct_hashes, evictions, message_room, SpanHit, SpanKey, MAX_SEQS_PER_PROBE,
+    MAX_SPANS_PER_RUN,
 };
 use crate::store::{
     ApprovalStoreIn, LeaseRegistryIn, LeaseTreeIn, RunLimitsIn, RunStateIn, StoreRetention,
@@ -563,7 +564,8 @@ fn add_spans_in(
     seq: i64,
     hashes: &[[u8; 32]],
     counted: Option<u64>,
-) -> Result<Result<(), SpanCountDrift>, AuditError> {
+    message: bool,
+) -> Result<Result<usize, SpanCountDrift>, AuditError> {
     let total = match counted {
         Some(n) => n,
         None => match span_counts::read_count(tx, t, chain_id)? {
@@ -586,6 +588,9 @@ fn add_spans_in(
     let as_usize = |n: u64| {
         usize::try_from(n).map_err(|_| AuditError::Storage(format!("span count {n} out of range")))
     };
+    if message {
+        return add_message_spans_in(tx, t, chain_id, seq, hashes, total);
+    }
     let ran_out = std::cell::Cell::new(false);
     let gone = {
         let mut oldest = tx.prepare_cached(span_counts::OLDEST_RESULTS)?;
@@ -636,7 +641,41 @@ fn add_spans_in(
         }));
     }
     span_counts::write_count(tx, t, chain_id, total - deleted + inserted)?;
-    Ok(Ok(()))
+    Ok(Ok(hashes.len()))
+}
+
+/// The writes of `add_message_spans` inside `tx`, given the run's count `total`: as
+/// [`add_spans_in`] with nothing evicted, and only the first of `hashes` that fit in what is
+/// left of [`MESSAGE_SPAN_ROOM`](crate::spans::MESSAGE_SPAN_ROOM) written. Returns how many.
+fn add_message_spans_in(
+    tx: &rusqlite::Transaction<'_>,
+    t: &str,
+    chain_id: &str,
+    seq: i64,
+    hashes: &[[u8; 32]],
+    total: u64,
+) -> Result<Result<usize, SpanCountDrift>, AuditError> {
+    let deleted = tx
+        .prepare_cached(span_counts::DELETE_RESULT)?
+        .execute(params![chain_id, seq, t])? as u64;
+    if deleted > total {
+        return Ok(Err(SpanCountDrift {
+            recorded: Some(total),
+            found: "the count is lower than the rows deleted",
+        }));
+    }
+    let held = usize::try_from(total - deleted).unwrap_or(usize::MAX);
+    let mut inserted: u64 = 0;
+    {
+        let mut insert = tx.prepare_cached(span_counts::INSERT_SPAN)?;
+        for h in &hashes[..message_room(held, hashes.len())] {
+            inserted += insert.execute(params![chain_id, &h[..], seq, t])? as u64;
+        }
+    }
+    if deleted > 0 || inserted > 0 {
+        span_counts::write_count(tx, t, chain_id, total - deleted + inserted)?;
+    }
+    Ok(Ok(usize::try_from(inserted).unwrap_or(usize::MAX)))
 }
 
 fn revoke_in(
@@ -1656,6 +1695,72 @@ impl LeaseRegistryIn for SqliteLeaseStore {
     }
 }
 
+impl SqliteLeaseStore {
+    /// `add_spans` (a result's fingerprints, evicting the oldest sets to fit) or, with
+    /// `message`, `add_message_spans` (nothing evicted). Returns how many were written.
+    fn add_spans_of(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        seq: u64,
+        spans: &[Fingerprint],
+        message: bool,
+    ) -> Result<usize, AuditError> {
+        let t = tenant.as_str();
+        let seq = i64::try_from(seq)
+            .map_err(|_| AuditError::Storage(format!("span seq {seq} out of range")))?;
+        let mut hashes = distinct_hashes(&self.span_key, spans);
+        hashes.truncate(MAX_SPANS_PER_RUN);
+        let _gate = self.gate.hold();
+        let mut conn = self.conn.lock()?;
+        // The first try trusts the run's count. A try that finds the count wrong is rolled
+        // back, and the second one counts the run's rows inside its own transaction and writes
+        // from that (`span_counts`). A second disagreement fails closed: nothing is written.
+        let mut drift: Option<SpanCountDrift> = None;
+        loop {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if get_in(&tx, t, chain_id)?.is_none() {
+                return Err(AuditError::UnknownLease(chain_id.0.clone()));
+            }
+            if hashes.is_empty() {
+                return Ok(0);
+            }
+            let counted = match &drift {
+                None => None,
+                Some(first) => {
+                    #[cfg(any(test, feature = "testing"))]
+                    self.span_redo.0.run(&tx)?;
+                    let rows = span_counts::recount(&tx, t, &chain_id.0)?;
+                    #[cfg(any(test, feature = "testing"))]
+                    self.span_redo.1.run(&tx)?;
+                    tracing::error!(
+                        chain_id = %chain_id.0,
+                        recorded = ?first.recorded,
+                        counted = rows,
+                        found = first.found,
+                        "span count of a run differs from its span index; recounted"
+                    );
+                    Some(rows)
+                }
+            };
+            match add_spans_in(&tx, t, &chain_id.0, seq, &hashes, counted, message)? {
+                Ok(kept) => {
+                    tx.commit()?;
+                    return Ok(kept);
+                }
+                Err(again) if drift.is_some() => {
+                    return Err(AuditError::Storage(format!(
+                        "the span count of run {} disagrees with its span index after a \
+                         recount ({})",
+                        chain_id.0, again.found
+                    )));
+                }
+                Err(first) => drift = Some(first),
+            }
+        }
+    }
+}
+
 impl RunStateIn for SqliteLeaseStore {
     fn record_session(
         &self,
@@ -1765,58 +1870,18 @@ impl RunStateIn for SqliteLeaseStore {
         seq: u64,
         spans: &[Fingerprint],
     ) -> Result<(), AuditError> {
-        let t = tenant.as_str();
-        let seq = i64::try_from(seq)
-            .map_err(|_| AuditError::Storage(format!("span seq {seq} out of range")))?;
-        let mut hashes = distinct_hashes(&self.span_key, spans);
-        hashes.truncate(MAX_SPANS_PER_RUN);
-        let _gate = self.gate.hold();
-        let mut conn = self.conn.lock()?;
-        // The first try trusts the run's count. A try that finds the count wrong is rolled
-        // back, and the second one counts the run's rows inside its own transaction and writes
-        // from that (`span_counts`). A second disagreement fails closed: nothing is written.
-        let mut drift: Option<SpanCountDrift> = None;
-        loop {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if get_in(&tx, t, chain_id)?.is_none() {
-                return Err(AuditError::UnknownLease(chain_id.0.clone()));
-            }
-            if hashes.is_empty() {
-                return Ok(());
-            }
-            let counted = match &drift {
-                None => None,
-                Some(first) => {
-                    #[cfg(any(test, feature = "testing"))]
-                    self.span_redo.0.run(&tx)?;
-                    let rows = span_counts::recount(&tx, t, &chain_id.0)?;
-                    #[cfg(any(test, feature = "testing"))]
-                    self.span_redo.1.run(&tx)?;
-                    tracing::error!(
-                        chain_id = %chain_id.0,
-                        recorded = ?first.recorded,
-                        counted = rows,
-                        found = first.found,
-                        "span count of a run differs from its span index; recounted"
-                    );
-                    Some(rows)
-                }
-            };
-            match add_spans_in(&tx, t, &chain_id.0, seq, &hashes, counted)? {
-                Ok(()) => {
-                    tx.commit()?;
-                    return Ok(());
-                }
-                Err(again) if drift.is_some() => {
-                    return Err(AuditError::Storage(format!(
-                        "the span count of run {} disagrees with its span index after a \
-                         recount ({})",
-                        chain_id.0, again.found
-                    )));
-                }
-                Err(first) => drift = Some(first),
-            }
-        }
+        self.add_spans_of(tenant, chain_id, seq, spans, false)
+            .map(|_| ())
+    }
+
+    fn add_message_spans(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        seq: u64,
+        spans: &[Fingerprint],
+    ) -> Result<usize, AuditError> {
+        self.add_spans_of(tenant, chain_id, seq, spans, true)
     }
 
     fn find_spans(

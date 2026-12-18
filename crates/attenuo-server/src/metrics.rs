@@ -366,6 +366,7 @@ pub struct Metrics {
     list_entries_hidden: [AtomicU64; LIST_HIDE_REASONS.len()],
     /// Upstream answers withheld because they held the upstream's own credential (ADR-0030).
     upstream_credential_echoes: AtomicU64,
+    upstream_messages_withheld: AtomicU64,
     /// Upstream responses dropped because they answer no awaited request, by
     /// [`DroppedResponsesOn::ALL`] index.
     responses_dropped: [AtomicU64; DroppedResponsesOn::ALL.len()],
@@ -517,6 +518,7 @@ impl Default for Metrics {
             job_connections: std::sync::OnceLock::new(),
             list_entries_hidden: Default::default(),
             upstream_credential_echoes: AtomicU64::default(),
+            upstream_messages_withheld: AtomicU64::default(),
             responses_dropped: Default::default(),
             requests_shed: AtomicU64::default(),
             rate_limited: Default::default(),
@@ -2067,6 +2069,7 @@ impl Metrics {
         self.render_stream_ends(&mut out);
         self.render_list_screen(&mut out);
         self.render_upstream_credentials(&mut out);
+        self.render_upstream_messages_withheld(&mut out);
         self.render_responses_dropped(&mut out);
         if self.console_sso.load(Ordering::Relaxed) {
             header_lines(
@@ -3031,6 +3034,13 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count one message an upstream sent on its own that was withheld over the run's budget
+    /// of recorded messages (`proxy_upstream_messages_withheld_total`).
+    pub fn upstream_message_withheld(&self) {
+        self.upstream_messages_withheld
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Count `n` upstream responses dropped on `on` because they answer no request the proxy
     /// forwarded and still awaits.
     pub fn responses_dropped(&self, on: DroppedResponsesOn, n: usize) {
@@ -3074,6 +3084,19 @@ impl Metrics {
         );
         let n = self.upstream_credential_echoes.load(Ordering::Relaxed);
         let _ = writeln!(out, "{PREFIX}_proxy_upstream_credential_echoes_total {n}");
+    }
+
+    fn render_upstream_messages_withheld(&self, out: &mut String) {
+        header_lines(
+            out,
+            "proxy_upstream_messages_withheld_total",
+            "Requests and notifications an upstream sent on its own that the proxy withheld \
+             because the run's budget of recorded messages for that upstream was used up for \
+             the minute ([limits] upstream_messages_per_minute). Neither recorded nor relayed.",
+            "counter",
+        );
+        let n = self.upstream_messages_withheld.load(Ordering::Relaxed);
+        let _ = writeln!(out, "{PREFIX}_proxy_upstream_messages_withheld_total {n}");
     }
 
     fn render_list_screen(&self, out: &mut String) {

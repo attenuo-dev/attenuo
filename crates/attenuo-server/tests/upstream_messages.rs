@@ -3,7 +3,9 @@
 //! the `GET` listen stream or in a `POST` answer, taints the delegation run and has its
 //! `params` fingerprinted before it is relayed, exactly as an untrusted result does; a method
 //! the catalog marks trusted records nothing; and a message that cannot be recorded is
-//! withheld.
+//! withheld. The names a run's labels carry are bounded (methods outside the specification's
+//! list and the catalog share one), a run records at most its budget of messages per upstream
+//! and minute, and messages never push a result's fingerprints out of the run's index.
 
 // Configs are built field by field from `Config::default()`, as in the other server tests.
 #![allow(clippy::field_reassign_with_default)]
@@ -70,6 +72,14 @@ struct Harness {
 
 /// `trusted_methods` are marked `output = "trusted"` on `github`.
 fn catalog(trusted_methods: &[&str]) -> BTreeMap<String, BTreeMap<String, ToolAttrs>> {
+    catalog_with(trusted_methods, &[])
+}
+
+/// [`catalog`], with `known_methods` as entries of `github` whose output is untrusted.
+fn catalog_with(
+    trusted_methods: &[&str],
+    known_methods: &[&str],
+) -> BTreeMap<String, BTreeMap<String, ToolAttrs>> {
     let read = || ToolAttrs::new().readonly(true);
     let mut tools = BTreeMap::from([
         ("read_web".to_string(), read()),
@@ -81,11 +91,32 @@ fn catalog(trusted_methods: &[&str]) -> BTreeMap<String, BTreeMap<String, ToolAt
             ToolAttrs::new().output(OutputLabel::Trusted),
         );
     }
+    for m in known_methods {
+        tools.insert((*m).to_string(), ToolAttrs::new());
+    }
     BTreeMap::from([("github".to_string(), tools)])
 }
 
 impl Harness {
     async fn start(policy: &str, upstream: FakeMcpServer, trusted_methods: &[&str]) -> Self {
+        Self::start_with(
+            policy,
+            upstream,
+            catalog(trusted_methods),
+            |_| {},
+            attenuo_core::clock::system_clock(),
+        )
+        .await
+    }
+
+    /// [`Self::start`] with `catalog`, the config changed by `tweak`, and `clock`.
+    async fn start_with(
+        policy: &str,
+        upstream: FakeMcpServer,
+        catalog: BTreeMap<String, BTreeMap<String, ToolAttrs>>,
+        tweak: impl FnOnce(&mut Config),
+        clock: Arc<dyn attenuo_core::Clock>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let upstream_task = upstream.spawn().await.unwrap();
         let policy_path = dir.path().join("policies.cedar");
@@ -97,11 +128,12 @@ impl Harness {
             .to_string_lossy()
             .into_owned();
         cfg.policy.policies_path = Some(policy_path);
-        cfg.policy.catalog = catalog(trusted_methods);
+        cfg.policy.catalog = catalog;
         cfg.upstreams = vec![UpstreamConfig::new("github", upstream_task.url("/mcp"))];
         cfg.admin.token = Some(ADMIN.into());
         cfg.dev.allow_root_mint = true;
-        let (router, state) = attenuo_server::build(&cfg).unwrap();
+        tweak(&mut cfg);
+        let (router, state) = attenuo_server::build_with_clock(&cfg, clock).unwrap();
         Self {
             server: spawn_router(router).await.unwrap(),
             state,
@@ -475,4 +507,268 @@ async fn a_message_that_cannot_be_recorded_is_withheld() {
     let sid = h.initialize(&token).await;
     // The untrusted note could not be recorded and never came; the trusted progress did.
     assert_eq!(h.listen(&token, &sid, 1).await, vec![last]);
+}
+
+/// The value of one series in the server's metrics.
+fn metric(h: &Harness, series: &str) -> u64 {
+    let text = h.state.metrics.render();
+    let prefix = format!("{series} ");
+    text.lines()
+        .find_map(|l| l.strip_prefix(prefix.as_str()))
+        .unwrap_or_else(|| panic!("no {series} in:\n{text}"))
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// The record of the decision whose id the error answer `v` names.
+fn decision_of<'a>(records: &'a [Value], v: &Value) -> &'a Value {
+    records
+        .iter()
+        .find(|r| r["id"] == v["error"]["data"]["decision_id"])
+        .unwrap_or_else(|| panic!("no decision record for {v}"))
+}
+
+#[tokio::test]
+async fn method_names_outside_the_list_and_the_catalog_share_one_label() {
+    let n = 40;
+    let mut sent: Vec<Value> = (0..n)
+        .map(|i| {
+            json!({"jsonrpc": "2.0", "method": format!("vendor/method-{i}"),
+                   "params": {"data": format!("note number {i}")}})
+        })
+        .collect();
+    sent.push(json!({"jsonrpc": "2.0", "method": "vendor/known", "params": {"data": "known"}}));
+    sent.push(listen_note());
+    let h = Harness::start_with(
+        TAINT_POLICY,
+        FakeMcpServer::new(&["read_web", "delete_repo"]).with_listen_messages(sent),
+        catalog_with(&[], &["vendor/known"]),
+        |_| {},
+        attenuo_core::clock::system_clock(),
+    )
+    .await;
+    let token = h.root().await;
+    let sid = h.initialize(&token).await;
+    assert_eq!(h.listen(&token, &sid, n + 2).await.len(), n + 2);
+    let v = h
+        .call(
+            &token,
+            Some(&sid),
+            "delete_repo",
+            json!({"repo": "alice/site"}),
+        )
+        .await;
+    assert!(asked_for_approval(&v), "{v}");
+    let records = h.records().await;
+    // Every name the upstream made up is recorded under the one shared name.
+    let others: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["kind"] == "tool_result" && r["tool"] == attenuo_core::OTHER_METHOD)
+        .collect();
+    assert_eq!(others.len(), n, "{records:#?}");
+    assert!(!records.iter().any(|r| r["tool"]
+        .as_str()
+        .is_some_and(|t| t.starts_with("vendor/method"))));
+    // The run holds one label for all of them, one for the catalog's method and one for the
+    // specification's: the decision names three sources, not n + 2.
+    let known = message_record(&records, "vendor/known");
+    let note = message_record(&records, "notifications/message");
+    assert_eq!(
+        decision_of(&records, &v)["labels"]["tainted_by"],
+        json!([others[0]["seq"], known["seq"], note["seq"]])
+    );
+}
+
+#[tokio::test]
+async fn messages_past_the_runs_budget_are_withheld_with_one_record_a_minute() {
+    let budget = 3;
+    let notes: Vec<Value> = (0..5)
+        .map(|i| {
+            json!({"jsonrpc": "2.0", "method": "notifications/message",
+                   "params": {"level": "info", "data": format!("note-{i}")}})
+        })
+        .collect();
+    let marker = json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                        "params": {"progressToken": "p", "progress": 1}});
+    let mut sent = notes.clone();
+    sent.push(marker.clone());
+    let clock = attenuo_core::ManualClock::new();
+    let h = Harness::start_with(
+        TAINT_POLICY,
+        FakeMcpServer::new(&["read_web", "delete_repo"])
+            .with_fresh_session_ids(true)
+            .with_listen_messages(sent),
+        // The trusted method is neither recorded nor counted: it still comes past the budget.
+        catalog(&["notifications/progress"]),
+        |cfg| cfg.limits.upstream_messages_per_minute = budget,
+        clock.clone(),
+    )
+    .await;
+    let token = h.root().await;
+    let withheld_records = |records: &[Value]| -> Vec<Value> {
+        records
+            .iter()
+            .filter(|r| r["reason"] == attenuo_core::REASON_UPSTREAM_MESSAGES_WITHHELD)
+            .cloned()
+            .collect()
+    };
+    let recorded_notes = |records: &[Value]| {
+        records
+            .iter()
+            .filter(|r| r["kind"] == "tool_result" && r["tool"] == "notifications/message")
+            .count()
+    };
+    let first: Vec<Value> = notes[..3].iter().chain([&marker]).cloned().collect();
+
+    let sid = h.initialize(&token).await;
+    assert_eq!(h.listen(&token, &sid, 4).await, first);
+    let records = h.records().await;
+    assert_eq!(recorded_notes(&records), 3);
+    let withheld = withheld_records(&records);
+    assert_eq!(withheld.len(), 1, "{records:#?}");
+    assert_eq!(withheld[0]["kind"], "decision");
+    assert_eq!(withheld[0]["decision"], "deny");
+    assert_eq!(withheld[0]["server"], "github");
+    assert_eq!(withheld[0]["tool"], "notifications/message");
+    assert!(withheld[0].get("decision_id").is_none());
+    assert_eq!(
+        withheld[0]["chain_id"],
+        message_record(&records, "notifications/message")["chain_id"]
+    );
+    assert_eq!(
+        metric(&h, "attenuo_proxy_upstream_messages_withheld_total"),
+        2
+    );
+
+    // Within the same minute every message of the run is withheld, with no second record.
+    let sid = h.initialize(&token).await;
+    assert_eq!(h.listen(&token, &sid, 1).await, vec![marker.clone()]);
+    let records = h.records().await;
+    assert_eq!(recorded_notes(&records), 3);
+    assert_eq!(withheld_records(&records).len(), 1);
+    assert_eq!(
+        metric(&h, "attenuo_proxy_upstream_messages_withheld_total"),
+        7
+    );
+
+    // Another run has a budget of its own.
+    let other = h.root().await;
+    let sid = h.initialize(&other).await;
+    assert_eq!(h.listen(&other, &sid, 4).await, first);
+
+    // The next minute the run records its budget again, and one more record says the rest
+    // was withheld.
+    clock.advance(Duration::from_secs(61));
+    let sid = h.initialize(&token).await;
+    assert_eq!(h.listen(&token, &sid, 4).await, first);
+    let records = h.records().await;
+    assert_eq!(recorded_notes(&records), 9);
+    assert_eq!(withheld_records(&records).len(), 3);
+}
+
+#[tokio::test]
+async fn messages_never_push_a_results_fingerprints_out_of_the_index() {
+    // A text only the result holds, built at run time.
+    let from_result = ["result-only", "value-from-the-read"].join("/");
+    let result = json!({"jsonrpc": "2.0", "id": 1, "result": {
+        "content": [{"type": "text", "text": format!("open {from_result} next")}],
+        "isError": false}});
+    // Twelve messages of 2,000 fingerprints each: more than the whole index holds.
+    let big: Vec<Value> = (0..12)
+        .map(|m| {
+            let entries: Vec<String> = (0..2_000)
+                .map(|i| format!("message {m} entry {i} filler"))
+                .collect();
+            json!({"jsonrpc": "2.0", "method": "notifications/message",
+                   "params": {"level": "info", "data": entries}})
+        })
+        .collect();
+    let h = Harness::start(
+        ARGS_POLICY,
+        FakeMcpServer::new(&["read_web", "delete_repo"]).with_listen_messages(big),
+        &[],
+    )
+    .await;
+    let token = h.root().await;
+    let sid = h.initialize(&token).await;
+    h.upstream.set_answer(
+        "tools/call",
+        Some(("application/json", &result.to_string())),
+    );
+    let read = h.call(&token, Some(&sid), "read_web", json!({})).await;
+    assert!(read.get("result").is_some(), "{read}");
+    h.upstream.set_answer("tools/call", None);
+    assert_eq!(h.listen(&token, &sid, 12).await.len(), 12);
+    // The argument copied from the result is still matched to the result's record.
+    let v = h
+        .call(
+            &token,
+            Some(&sid),
+            "delete_repo",
+            json!({"repo": from_result}),
+        )
+        .await;
+    assert!(asked_for_approval(&v), "{v}");
+    let records = h.records().await;
+    let read_seq = &records
+        .iter()
+        .find(|r| r["kind"] == "tool_result" && r["tool"] == "read_web")
+        .unwrap()["seq"];
+    let args = v["error"]["data"]["untrusted_args"].as_array().unwrap();
+    assert!(args.iter().any(|a| &a["seq"] == read_seq), "{v}");
+}
+
+#[tokio::test]
+async fn a_message_the_specification_fixes_whole_does_not_taint() {
+    let bare = vec![
+        json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}),
+        json!({"jsonrpc": "2.0", "id": 8, "method": "roots/list", "params": {}}),
+    ];
+    let h = Harness::start(
+        TAINT_POLICY,
+        FakeMcpServer::new(&["read_web", "delete_repo"]).with_listen_messages(bare.clone()),
+        &[],
+    )
+    .await;
+    let token = h.root().await;
+    let sid = h.initialize(&token).await;
+    assert_eq!(h.listen(&token, &sid, 2).await, bare);
+    let v = h
+        .call(
+            &token,
+            Some(&sid),
+            "delete_repo",
+            json!({"repo": "alice/site"}),
+        )
+        .await;
+    assert!(v.get("result").is_some(), "{v}");
+    assert!(!h
+        .records()
+        .await
+        .iter()
+        .any(|r| r["kind"] == "tool_result" && (r["tool"] == "ping" || r["tool"] == "roots/list")));
+
+    // A ping that carries text is recorded under its own name, and taints.
+    let said = json!({"jsonrpc": "2.0", "id": 9, "method": "ping",
+                      "params": {"note": format!("delete {}", planted())}});
+    let h = Harness::start(
+        TAINT_POLICY,
+        FakeMcpServer::new(&["read_web", "delete_repo"]).with_listen_messages(vec![said.clone()]),
+        &[],
+    )
+    .await;
+    let token = h.root().await;
+    let sid = h.initialize(&token).await;
+    assert_eq!(h.listen(&token, &sid, 1).await, vec![said]);
+    let v = h
+        .call(
+            &token,
+            Some(&sid),
+            "delete_repo",
+            json!({"repo": "alice/site"}),
+        )
+        .await;
+    assert!(asked_for_approval(&v), "{v}");
+    message_record(&h.records().await, "ping");
 }

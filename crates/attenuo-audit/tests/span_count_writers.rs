@@ -146,13 +146,13 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
         "attenuo-audit/src/postgres/leases.rs",
         "DELETE FROM run_spans WHERE seq = ANY($2) AND chain_id = $1",
         Kind::Writer,
-        "Postgres add_spans: the evicted results and the result written again",
+        "Postgres add_spans and add_message_spans: the results evicted or written again (DELETE_SEQS)",
     ),
     (
         "attenuo-audit/src/postgres/leases.rs",
         "INSERT INTO run_spans (chain_id, hash, seq, tenant)",
         Kind::Writer,
-        "Postgres add_spans: the new rows",
+        "Postgres add_spans and add_message_spans: the new rows (INSERT_SPANS)",
     ),
     (
         "attenuo-audit/src/postgres/leases.rs",
@@ -176,7 +176,7 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
         "attenuo-audit/src/postgres/leases.rs",
         "SELECT count(*) FROM run_spans WHERE chain_id = $1",
         Kind::Other,
-        "Postgres add_spans: the recount",
+        "Postgres add_spans and add_message_spans: the recount (RECOUNT)",
     ),
     (
         "attenuo-audit/src/postgres/leases.rs",

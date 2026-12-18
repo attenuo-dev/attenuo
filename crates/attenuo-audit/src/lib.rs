@@ -147,7 +147,7 @@ pub use shipped::{
     AnchorCheckReport, CrossCheckReport, ShippedAnchor, ShippedCheckpoint, ShippedLine,
     ShippedMismatch, SHIPPED_ANCHOR_FORMAT, SHIPPED_FORMAT,
 };
-pub use spans::{SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN};
+pub use spans::{SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN, MESSAGE_SPAN_ROOM};
 #[cfg(any(test, feature = "testing"))]
 pub use sqlite::EXPORT_SYNCS;
 pub use sqlite::{

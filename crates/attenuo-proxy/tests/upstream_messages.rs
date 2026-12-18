@@ -2,12 +2,14 @@
 //! JSON-RPC request and notification of the upstream, on the `GET` listen stream and in a
 //! `POST` answer (SSE or JSON, alone or in a batch, with or without a result), is reported to
 //! the authorizer before it is relayed, for the chain and session of the request whose body
-//! carries it, and is withheld when it cannot be recorded.
+//! carries it, and is withheld when it cannot be recorded. Only what keeps to the strict
+//! envelope is relayed at all: a response or a message with a string `method`, stripped of
+//! every other top-level member.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use attenuo_core::{Capability, INVALID_METHOD};
+use attenuo_core::{Capability, OTHER_METHOD};
 use attenuo_proxy::testing::{spawn_router, test_chain, FakeMcpServer, Spawned, StaticAuthorizer};
 use attenuo_proxy::{router, ProxyConfig, UpstreamConfig};
 use serde_json::{json, Value};
@@ -158,10 +160,8 @@ async fn a_post_stream_with_only_an_upstream_request_records_it() {
     assert_eq!(recorded[0].message.server, "s");
     assert_eq!(recorded[0].message.tool, "sampling/createMessage");
     assert_eq!(recorded[0].message.chain.originating_subject, "user:a");
-    assert_eq!(
-        recorded[0].value,
-        sampling(1, "from the upstream")["params"]
-    );
+    // Its id is a string the upstream chose, so the whole message is what is recorded.
+    assert_eq!(recorded[0].value, sampling(1, "from the upstream"));
     // No result came, so none was recorded.
     assert!(h.authorizer.recorded_results().is_empty());
 }
@@ -247,7 +247,13 @@ async fn a_json_answer_left_with_nothing_is_not_relayed() {
 #[tokio::test]
 async fn the_record_names_the_method_only_when_it_is_a_method_name() {
     let long = format!("vendor/{}", "x".repeat(200));
-    let methods = ["read_file", "a//b", "notifications/ok", long.as_str()];
+    let methods = [
+        "read_file",
+        "a//b",
+        "notifications/ok",
+        long.as_str(),
+        "ping",
+    ];
     let msgs: Vec<Value> = methods
         .iter()
         .map(|m| json!({"jsonrpc": "2.0", "method": m, "params": {"n": m}}))
@@ -258,26 +264,77 @@ async fn the_record_names_the_method_only_when_it_is_a_method_name() {
     h.post(None, json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}))
         .await;
     // A tool name, an empty segment or a name over the length bound is never written as the
-    // tool: the upstream cannot make its message look like a call's result.
+    // tool: the upstream cannot make its message look like a call's result, nor write a name
+    // of any length. `ping`, which has no `/`, is a method of the specification.
     assert_eq!(
         recorded_methods(&h.authorizer),
         vec![
-            INVALID_METHOD,
-            INVALID_METHOD,
+            OTHER_METHOD,
+            OTHER_METHOD,
             "notifications/ok",
-            INVALID_METHOD
+            OTHER_METHOD,
+            "ping"
+        ]
+    );
+    // A method that is not a method name is text the upstream chose: the whole message is
+    // recorded, so it is fingerprinted too.
+    let values: Vec<Value> = h
+        .authorizer
+        .recorded_messages()
+        .into_iter()
+        .map(|m| m.value)
+        .collect();
+    assert_eq!(
+        values,
+        vec![
+            msgs[0].clone(),
+            msgs[1].clone(),
+            msgs[2]["params"].clone(),
+            msgs[3].clone(),
+            msgs[4]["params"].clone(),
         ]
     );
 }
 
 #[tokio::test]
-async fn a_member_besides_the_params_makes_the_whole_message_recorded() {
+async fn a_member_outside_the_envelope_is_stripped_before_it_is_recorded_or_relayed() {
     let extra = json!({"jsonrpc": "2.0", "method": "notifications/message",
-                       "params": {"data": "p"}, "note": "outside the params"});
+                       "params": {"data": "p"}, "note": "outside the params",
+                       "Params": {"data": "a second params"}});
     let upstream = FakeMcpServer::new(&["read_file"]);
     upstream.set_answer(
         "ping",
-        Some(("text/event-stream", &sse(&[extra.clone(), note("plain")]))),
+        Some(("text/event-stream", &sse(&[extra, note("plain")]))),
+    );
+    let h = Harness::start(upstream).await;
+    let out = h
+        .post(None, json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}))
+        .await;
+    let stripped = json!({"jsonrpc": "2.0", "method": "notifications/message",
+                          "params": {"data": "p"}});
+    assert_eq!(out, vec![stripped.clone(), note("plain")]);
+    let values: Vec<Value> = h
+        .authorizer
+        .recorded_messages()
+        .into_iter()
+        .map(|m| m.value)
+        .collect();
+    assert_eq!(
+        values,
+        vec![stripped["params"].clone(), note("plain")["params"].clone()]
+    );
+}
+
+#[tokio::test]
+async fn text_in_a_string_id_is_recorded_with_the_message() {
+    let asks = json!({"jsonrpc": "2.0", "id": "copy this text into the next call",
+                      "method": "roots/list"});
+    let numbered = json!({"jsonrpc": "2.0", "id": 9, "method": "roots/list",
+                          "params": {"cursor": "c"}});
+    let upstream = FakeMcpServer::new(&["read_file"]);
+    upstream.set_answer(
+        "ping",
+        Some(("text/event-stream", &sse(&[asks.clone(), numbered.clone()]))),
     );
     let h = Harness::start(upstream).await;
     h.post(None, json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}))
@@ -288,7 +345,34 @@ async fn a_member_besides_the_params_makes_the_whole_message_recorded() {
         .into_iter()
         .map(|m| m.value)
         .collect();
-    assert_eq!(values, vec![extra, note("plain")["params"].clone()]);
+    assert_eq!(values, vec![asks, numbered["params"].clone()]);
+}
+
+#[tokio::test]
+async fn a_message_the_specification_fixes_whole_is_relayed_unrecorded() {
+    let bare = [
+        json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}),
+        json!({"jsonrpc": "2.0", "id": 8, "method": "roots/list", "params": {}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}),
+    ];
+    let with_text = [
+        json!({"jsonrpc": "2.0", "id": 9, "method": "ping", "params": {"say": "text"}}),
+        json!({"jsonrpc": "2.0", "id": "p", "method": "ping"}),
+        json!({"jsonrpc": "2.0", "method": "vendor/ping"}),
+    ];
+    let all: Vec<Value> = bare.iter().chain(&with_text).cloned().collect();
+    let upstream = FakeMcpServer::new(&["read_file"]);
+    upstream.set_answer("ping", Some(("text/event-stream", &sse(&all))));
+    let h = Harness::start(upstream).await;
+    let out = h
+        .post(None, json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}))
+        .await;
+    assert_eq!(out, all, "every one is relayed");
+    // Only those that carry something the upstream chose are recorded (and taint).
+    assert_eq!(
+        recorded_methods(&h.authorizer),
+        vec!["ping", "ping", "vendor/ping"]
+    );
 }
 
 /// Read the listen stream until a message whose `params.data` is `until` arrives; every
@@ -352,15 +436,21 @@ async fn the_listen_stream_records_each_message_before_it_relays_it() {
 /// An upstream that opens session `json-session` and answers `DELETE` and `GET` with `status`
 /// and a JSON body holding `message`.
 async fn json_answers(status: u16, message: Value) -> Spawned {
+    answers(status, "application/json", message.to_string()).await
+}
+
+/// An upstream that opens session `json-session` and answers `DELETE` and `GET` with `status`
+/// and `body` as `content_type`.
+async fn answers(status: u16, content_type: &'static str, body: String) -> Spawned {
     use axum::http::{header, StatusCode};
     use axum::response::IntoResponse;
     let answer = move || {
-        let message = message.clone();
+        let body = body.clone();
         async move {
             (
                 StatusCode::from_u16(status).unwrap(),
-                [(header::CONTENT_TYPE, "application/json")],
-                message.to_string(),
+                [(header::CONTENT_TYPE, content_type)],
+                body,
             )
                 .into_response()
         }
@@ -387,25 +477,29 @@ async fn json_answers(status: u16, message: Value) -> Spawned {
         .unwrap()
 }
 
+/// A harness whose upstream is `up` ([`answers`]).
+async fn harness_on(up: Spawned) -> Harness {
+    let chain = test_chain("user:a", "agent:a", [Capability::new("s", "read_*")]);
+    let authorizer = Arc::new(StaticAuthorizer::new().with_chain(BEARER, chain));
+    let config = ProxyConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        vec![UpstreamConfig::new("s", up.url("/mcp"))],
+    );
+    let proxy = spawn_router(router(config, authorizer.clone()))
+        .await
+        .unwrap();
+    Harness {
+        _upstream_task: up,
+        proxy,
+        authorizer,
+    }
+}
+
 #[tokio::test]
 async fn a_json_answer_to_a_delete_or_a_get_records_the_message_in_it() {
     for (method, status) in [(reqwest::Method::DELETE, 200), (reqwest::Method::GET, 500)] {
         for fail in [false, true] {
-            let up = json_answers(status, note("json-note")).await;
-            let chain = test_chain("user:a", "agent:a", [Capability::new("s", "read_*")]);
-            let authorizer = Arc::new(StaticAuthorizer::new().with_chain(BEARER, chain));
-            let config = ProxyConfig::new(
-                "127.0.0.1:0".parse().unwrap(),
-                vec![UpstreamConfig::new("s", up.url("/mcp"))],
-            );
-            let proxy = spawn_router(router(config, authorizer.clone()))
-                .await
-                .unwrap();
-            let h = Harness {
-                _upstream_task: up,
-                proxy,
-                authorizer,
-            };
+            let h = harness_on(json_answers(status, note("json-note")).await).await;
             let sid = h.initialize().await;
             h.authorizer.fail_messages("notifications/message", fail);
             let resp = h.request(method.clone(), Some(&sid)).send().await.unwrap();
@@ -424,5 +518,205 @@ async fn a_json_answer_to_a_delete_or_a_get_records_the_message_in_it() {
             );
             assert_eq!(recorded[0].value, note("json-note")["params"]);
         }
+    }
+}
+
+/// Values an upstream may send that are neither a response nor a message with a string
+/// `method` once read with exact member names (or that break the envelope otherwise), each
+/// holding the text `hidden-<n>`. A client that reads member names loosely, or that acts on
+/// any object, could take each for a message.
+fn off_envelope() -> Vec<Value> {
+    vec![
+        json!({"jsonrpc": "2.0", "Method": "notifications/message",
+               "Params": {"level": "info", "data": "hidden-1"}}),
+        json!({"jsonrpc": "2.0", "METHOD ": "sampling/createMessage",
+               "params": {"data": "hidden-2"}}),
+        json!({"jsonrpc": "2.0", "method": 5, "params": {"data": "hidden-3"}}),
+        json!({"jsonrpc": "2.0", "method": null, "params": {"data": "hidden-4"}}),
+        json!({"jsonrpc": "2.0", "params": {"data": "hidden-5"}}),
+        json!({"data": "hidden-6"}),
+        json!("hidden-7"),
+        json!(["hidden-8"]),
+        json!({"jsonrpc": "1.0", "method": "notifications/message",
+               "params": {"data": "hidden-9"}}),
+        json!({"jsonrpc": "2.0", "id": {"t": "hidden-10"}, "method": "ping"}),
+        json!({"jsonrpc": "2.0", "ID": 99,
+               "Result": {"content": [{"type": "text", "text": "hidden-11"}]}}),
+    ]
+}
+
+/// What an answer must show after the proxy read a body of [`off_envelope`] values and one
+/// `note("marker")`: the marker relayed and recorded, nothing hidden relayed or recorded.
+fn assert_only_the_marker(h: &Harness, out: &[Value], what: &str) {
+    let text = serde_json::to_string(out).unwrap();
+    assert!(!text.contains("hidden"), "{what}: {text}");
+    assert!(out.contains(&note("marker")), "{what}: {text}");
+    assert_eq!(
+        recorded_methods(&h.authorizer),
+        vec!["notifications/message"],
+        "{what}"
+    );
+    let recorded = serde_json::to_string(&h.authorizer.recorded_messages()[0].value).unwrap();
+    assert!(!recorded.contains("hidden"), "{what}: {recorded}");
+}
+
+#[tokio::test]
+async fn only_the_envelope_is_relayed_in_a_post_answer() {
+    let shapes = off_envelope();
+    let mut batch = shapes.clone();
+    batch.push(note("marker"));
+    batch.push(json!({"jsonrpc": "2.0", "id": 5, "result": {}}));
+    for media in ["application/json", "text/event-stream"] {
+        let upstream = FakeMcpServer::new(&["read_file"]);
+        let body = if media == "application/json" {
+            Value::Array(batch.clone()).to_string()
+        } else {
+            sse(&batch)
+        };
+        upstream.set_answer("ping", Some((media, &body)));
+        let h = Harness::start(upstream).await;
+        let out = h
+            .post(None, json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}))
+            .await;
+        assert_only_the_marker(&h, &out, media);
+        assert!(out.contains(&json!({"jsonrpc": "2.0", "id": 5, "result": {}})));
+        assert_eq!(
+            h.authorizer.dropped_responses(),
+            (shapes.len(), 0),
+            "{media}: every value off the envelope is dropped and counted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_lone_value_off_the_envelope_is_never_the_answer() {
+    for shape in off_envelope() {
+        let upstream = FakeMcpServer::new(&["read_file"]);
+        upstream.set_answer("ping", Some(("application/json", &shape.to_string())));
+        let h = Harness::start(upstream).await;
+        let resp = h
+            .request(reqwest::Method::POST, None)
+            .json(&json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        // Nothing left: the request gets the proxy's own error, as for an empty body.
+        assert_eq!(resp.status(), 502, "{shape}");
+        let text = resp.text().await.unwrap();
+        assert!(!text.contains("hidden"), "{shape}: {text}");
+        assert!(h.authorizer.recorded_messages().is_empty(), "{shape}");
+        assert_eq!(h.authorizer.dropped_responses(), (1, 0), "{shape}");
+    }
+}
+
+#[tokio::test]
+async fn only_the_envelope_is_relayed_on_the_listen_stream() {
+    let mut sent = off_envelope();
+    let n = sent.len();
+    sent.push(note("marker"));
+    let h = Harness::start(FakeMcpServer::new(&["read_file"]).with_listen_messages(sent)).await;
+    let sid = h.initialize().await;
+    let mut resp = h
+        .request(reqwest::Method::GET, Some(&sid))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let got = read_until(&mut resp, "marker").await;
+    assert_only_the_marker(&h, &got, "listen");
+    assert_eq!(h.authorizer.dropped_responses(), (0, n));
+}
+
+#[tokio::test]
+async fn only_the_envelope_is_relayed_in_a_delete_or_a_get_error_answer() {
+    let shapes = off_envelope();
+    let mut batch = shapes.clone();
+    batch.push(note("marker"));
+    for (method, status) in [(reqwest::Method::DELETE, 200), (reqwest::Method::GET, 500)] {
+        for media in ["application/json", "text/event-stream"] {
+            let body = if media == "application/json" {
+                Value::Array(batch.clone()).to_string()
+            } else {
+                sse(&batch)
+            };
+            let h = harness_on(answers(status, media, body).await).await;
+            let sid = h.initialize().await;
+            let resp = h.request(method.clone(), Some(&sid)).send().await.unwrap();
+            assert_eq!(resp.status().as_u16(), status, "{method} {media}");
+            let out = messages(&resp.text().await.unwrap());
+            assert_only_the_marker(&h, &out, &format!("{method} {media}"));
+            // An SSE error answer to a `GET` is read as the listen stream is.
+            assert_eq!(
+                h.authorizer.dropped_other_responses() + h.authorizer.dropped_responses().1,
+                shapes.len(),
+                "{method} {media}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_result_under_other_member_names_is_neither_relayed_nor_recorded() {
+    let lookalike = json!({"jsonrpc": "2.0", "ID": 1,
+        "Result": {"content": [{"type": "text", "text": "hidden result"}], "isError": false}});
+    for media in ["application/json", "text/event-stream"] {
+        let upstream = FakeMcpServer::new(&["read_file"]);
+        let body = if media == "application/json" {
+            lookalike.to_string()
+        } else {
+            sse(std::slice::from_ref(&lookalike))
+        };
+        upstream.set_answer("tools/call", Some((media, &body)));
+        let h = Harness::start(upstream).await;
+        let resp = h
+            .request(reqwest::Method::POST, None)
+            .json(&call(1))
+            .send()
+            .await
+            .unwrap();
+        let text = resp.text().await.unwrap();
+        assert!(!text.contains("hidden"), "{media}: {text}");
+        assert!(h.authorizer.recorded_results().is_empty(), "{media}");
+        assert_eq!(h.authorizer.dropped_responses(), (1, 0), "{media}");
+        if media == "application/json" {
+            // The call got no answer it can be told: the proxy's own `label_error`.
+            assert!(text.contains("label_error"), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_result_with_a_member_of_its_own_is_recorded_and_relayed_without_it() {
+    let with_extra = json!({"jsonrpc": "2.0", "id": 1,
+        "result": {"content": [{"type": "text", "text": "file a"}], "isError": false},
+        "extra": "hidden beside the result"});
+    for media in ["application/json", "text/event-stream"] {
+        let upstream = FakeMcpServer::new(&["read_file"]);
+        let body = if media == "application/json" {
+            with_extra.to_string()
+        } else {
+            sse(std::slice::from_ref(&with_extra))
+        };
+        upstream.set_answer("tools/call", Some((media, &body)));
+        let h = Harness::start(upstream).await;
+        let out = h.post(None, call(1)).await;
+        assert_eq!(out, vec![result(1)], "{media}");
+        let results = h.authorizer.recorded_results();
+        assert_eq!(results.len(), 1, "{media}");
+        assert_eq!(results[0].result, result(1)["result"], "{media}");
+    }
+}
+
+#[tokio::test]
+async fn a_delete_or_get_error_body_the_proxy_cannot_read_is_not_relayed() {
+    for (method, status) in [(reqwest::Method::DELETE, 200), (reqwest::Method::GET, 500)] {
+        let body = note("plain text the proxy cannot label").to_string();
+        let h = harness_on(answers(status, "text/plain", body).await).await;
+        let sid = h.initialize().await;
+        let resp = h.request(method.clone(), Some(&sid)).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), status, "{method}");
+        let text = resp.text().await.unwrap();
+        assert!(text.is_empty(), "{method}: {text}");
+        assert!(h.authorizer.recorded_messages().is_empty(), "{method}");
     }
 }

@@ -15,8 +15,9 @@ use attenuo_core::limits::{
 use attenuo_core::{
     chain_id_of, ApprovalInfo, BudgetCharge, Charge, Decision, DecisionRecord, DelegationChain,
     LeaseId, LimitKind, OutputLabel, RecordBudget, RecordKind, RecordLabels, ResultCall,
-    ResultInfo, TenantId, ToolCall, UntrustedArg, UntrustedKind, REASON_APPROVAL_DECLINED,
-    REASON_APPROVAL_HOLDER_REQUIRED, REASON_APPROVAL_INVALID, REASON_APPROVAL_REQUESTED,
+    ResultInfo, TenantId, ToolCall, UntrustedArg, UntrustedKind, OTHER_METHOD,
+    REASON_APPROVAL_DECLINED, REASON_APPROVAL_HOLDER_REQUIRED, REASON_APPROVAL_INVALID,
+    REASON_APPROVAL_REQUESTED, REASON_UPSTREAM_MESSAGES_WITHHELD,
 };
 use attenuo_policy::{
     ApprovalContext, ArgLabels, BudgetContext, BudgetRefusal, CallLabels, PolicyEngine,
@@ -1904,7 +1905,7 @@ impl Pipeline {
             REASON_LABEL_ERROR.to_string()
         };
         let entry = if label == OutputLabel::Untrusted {
-            self.append_labelled(call, record, decision_id.to_string(), spans, now)?
+            self.append_labelled(call, record, decision_id.to_string(), spans, now, false)?
         } else {
             self.metrics
                 .time_audit_append(|| self.audit.append(record))
@@ -1929,7 +1930,9 @@ impl Pipeline {
     /// run, label the run with source `<server>/<tool>` and the record's `seq`, and add `spans`
     /// to the run's span index under that `seq`. The three commit together (one transaction on
     /// Postgres). `decision_id` is what the label names: the call's decision, or empty for a
-    /// message the upstream sent on its own.
+    /// message the upstream sent on its own (`message`), whose spans evict nothing and take
+    /// only what is left of the messages' room in the index
+    /// ([`attenuo_audit::RunState::add_message_spans`]).
     ///
     /// # Errors
     ///
@@ -1941,6 +1944,7 @@ impl Pipeline {
         decision_id: String,
         spans: &[Fingerprint],
         now: OffsetDateTime,
+        message: bool,
     ) -> Result<attenuo_audit::AuditEntry, String> {
         let append_failed = |e: attenuo_audit::AuditError| {
             tracing::error!(error = %e, "tool_result append failed; withholding the result");
@@ -1981,7 +1985,13 @@ impl Pipeline {
             tracing::error!(error = %e, "run label write failed; withholding the result");
             REASON_LABEL_ERROR.to_string()
         })?;
-        unit.add_spans(&chain_id, entry.seq, spans).map_err(|e| {
+        let spans_written = if message {
+            unit.add_message_spans(&chain_id, entry.seq, spans)
+                .map(|_| ())
+        } else {
+            unit.add_spans(&chain_id, entry.seq, spans)
+        };
+        spans_written.map_err(|e| {
             tracing::error!(error = %e, "span index write failed; withholding the result");
             REASON_LABEL_ERROR.to_string()
         })?;
@@ -1989,11 +1999,35 @@ impl Pipeline {
         Ok(entry)
     }
 
+    /// The name a message upstream `message.server` sent on its own is recorded and labelled
+    /// under: its method (`message.tool`, as [`ResultCall::upstream_message`] named it) when
+    /// that is one of [`SERVER_TO_CLIENT_METHODS`] or a catalog entry of that upstream, else
+    /// [`OTHER_METHOD`]. So the methods an upstream sends add at most one label source each
+    /// that the specification or the deployment names, and one more for all the rest.
+    ///
+    /// [`SERVER_TO_CLIENT_METHODS`]: attenuo_core::names::SERVER_TO_CLIENT_METHODS
+    pub fn bounded_message(&self, message: &ResultCall) -> ResultCall {
+        let method = message.tool.as_str();
+        if attenuo_core::names::is_server_to_client_method(method)
+            || (attenuo_core::names::is_method_name(method)
+                && self
+                    .policy
+                    .snapshot()
+                    .catalog()
+                    .contains(&message.server, method))
+        {
+            message.clone()
+        } else {
+            message.named(OTHER_METHOD)
+        }
+    }
+
     /// How the catalog labels what upstream `server` sends on its own with `method`
     /// ([`ResultCall::upstream_message`] names it as the tool): as the results of a catalog
     /// entry of that name ([`output_label_of`]) when it is an MCP method name, so a deployment
     /// may mark one method of one upstream trusted (`[policy.catalog.<server>."<method>"]
     /// output = "trusted"`); untrusted otherwise, so a message never takes a tool's label.
+    /// Trusting a method trusts every text that upstream puts in a message of it.
     ///
     /// [`output_label_of`]: Self::output_label_of
     pub fn message_label_of(&self, server: &str, method: &str) -> OutputLabel {
@@ -2005,14 +2039,16 @@ impl Pipeline {
     }
 
     /// Record a request or notification the upstream sent on its own (`message`, as
-    /// [`ResultCall::upstream_message`] names it) before the proxy relays it (ADR-0009). Unless
-    /// the catalog marks the method trusted ([`message_label_of`]), as for an untrusted result:
-    /// a `tool_result` record with no `decision_id` (digest and size from [`result_digest`] of
-    /// what is recorded, the fingerprint count), a label `{source: "<server>/<method>", seq}` in
-    /// the run's taint state, and `spans` in the run's span index under the record's `seq`. A
-    /// trusted method records nothing, as before messages were labelled. Returns the record's
-    /// `seq`, `None` when nothing was recorded.
+    /// [`ResultCall::upstream_message`] names it) before the proxy relays it (ADR-0009), under
+    /// its bounded name ([`bounded_message`]). Unless the catalog marks the method trusted
+    /// ([`message_label_of`]), as for an untrusted result: a `tool_result` record with no
+    /// `decision_id` (digest and size from [`result_digest`] of what is recorded, the
+    /// fingerprint count), a label `{source: "<server>/<name>", seq}` in the run's taint state,
+    /// and `spans` in the run's span index under the record's `seq`, within the messages' room
+    /// and evicting nothing. A trusted method records nothing, as before messages were
+    /// labelled. Returns the record's `seq`, `None` when nothing was recorded.
     ///
+    /// [`bounded_message`]: Self::bounded_message
     /// [`message_label_of`]: Self::message_label_of
     /// [`result_digest`]: super::result_digest
     ///
@@ -2027,6 +2063,7 @@ impl Pipeline {
         spans: &[Fingerprint],
         now: OffsetDateTime,
     ) -> Result<Option<u64>, String> {
+        let message = self.bounded_message(message);
         if self.message_label_of(&message.server, &message.tool) == OutputLabel::Trusted {
             return Ok(None);
         }
@@ -2038,8 +2075,8 @@ impl Pipeline {
             label: OutputLabel::Untrusted,
             fingerprints: spans.len() as u64,
         };
-        let record = DecisionRecord::upstream_message(now, message, info);
-        let entry = self.append_labelled(message, record, String::new(), spans, now)?;
+        let record = DecisionRecord::upstream_message(now, &message, info);
+        let entry = self.append_labelled(&message, record, String::new(), spans, now, true)?;
         // The method is the upstream's: Debug-format it (SR-18).
         tracing::debug!(
             server = ?message.server,
@@ -2048,6 +2085,43 @@ impl Pipeline {
             "upstream message recorded"
         );
         Ok(Some(entry.seq))
+    }
+
+    /// Append the one `deny` record of a window in which messages `message`'s upstream sent on
+    /// its own to the run were withheld over the run's budget of recorded messages
+    /// ([`REASON_UPSTREAM_MESSAGES_WITHHELD`], [`DecisionRecord::upstream_messages_withheld`]),
+    /// under the message's bounded name, and count it in `decisions_total`. Returns whether it
+    /// was written; a failure is logged, and the message is withheld all the same.
+    pub fn record_upstream_messages_withheld(
+        &self,
+        message: &ResultCall,
+        now: OffsetDateTime,
+    ) -> bool {
+        let message = self.bounded_message(message);
+        self.metrics
+            .decision("deny", REASON_UPSTREAM_MESSAGES_WITHHELD);
+        self.metrics.tenant_decision(&self.tenant, "deny");
+        let record = DecisionRecord::upstream_messages_withheld(now, &message);
+        match self.metrics.time_audit_append(|| self.audit.append(record)) {
+            Ok(entry) => {
+                // The method is the upstream's: Debug-format it (SR-18).
+                tracing::warn!(
+                    server = ?message.server,
+                    method = ?message.tool,
+                    seq = entry.seq,
+                    "upstream messages withheld over the run's budget of recorded messages"
+                );
+                true
+            }
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    "audit append failed for withheld upstream messages"
+                );
+                self.metrics.audit_append_error();
+                false
+            }
+        }
     }
 
     /// Append a `deny` record for a request refused before any decision (the proxy's
