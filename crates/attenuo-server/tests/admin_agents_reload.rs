@@ -77,6 +77,9 @@ struct File {
     issuer: &'static str,
     /// `[authzen] allow_unsigned_chain`; default `true`.
     unsigned: bool,
+    /// `[server] listen` off loopback, with the opt-ins that lets the admin API and the dev
+    /// root mint stay on the main listener there; default `false` (loopback).
+    public: bool,
 }
 
 impl Default for File {
@@ -85,6 +88,7 @@ impl Default for File {
             token: None,
             issuer: ISSUER,
             unsigned: true,
+            public: false,
         }
     }
 }
@@ -92,6 +96,15 @@ impl Default for File {
 fn write_file(dir: &Path, file: &File, extra: &str, lists: &str) -> PathBuf {
     let token = file.token.as_deref().unwrap_or(LEGACY);
     let (issuer, unsigned) = (file.issuer, file.unsigned);
+    let (server, admin, dev) = if file.public {
+        (
+            "[server]\nlisten = \"0.0.0.0:8080\"\npublic_url = \"https://attenuo.test\"\n\n",
+            "serve_on_main_listener = true\n",
+            "allow_root_mint_off_loopback = true\n",
+        )
+    } else {
+        ("", "", "")
+    };
     let path = dir.join("attenuo.toml");
     let tmp = dir.join("attenuo.toml.tmp");
     let op = |name: &str, role: &str| {
@@ -103,10 +116,10 @@ fn write_file(dir: &Path, file: &File, extra: &str, lists: &str) -> PathBuf {
     std::fs::write(
         &tmp,
         format!(
-            "[issuer]\nissuer = \"{issuer}\"\nprivate_key_pem_path = \"{}\"\n\n\
+            "{server}[issuer]\nissuer = \"{issuer}\"\nprivate_key_pem_path = \"{}\"\n\n\
              [audit]\nsqlite_path = \"{}\"\n\n\
-             [admin]\ntoken = \"{token}\"\n\n{}{}\n\
-             [dev]\nallow_root_mint = true\n\n\
+             [admin]\ntoken = \"{token}\"\n{admin}\n{}{}\n\
+             [dev]\nallow_root_mint = true\n{dev}\n\
              [authzen]\nallow_unsigned_chain = {unsigned}\n\n{extra}\n{lists}",
             dir.join("keys/issuer.pem").display(),
             dir.join("audit.sqlite").display(),
@@ -1536,5 +1549,97 @@ async fn idp_warnings_are_answered() {
             "[[idps]] are configured but [[agents]] is empty; IdP intake rejects every request"
         ]),
         "{v}"
+    );
+}
+
+/// Off loopback, a reload that brings in a published example secret, as an `[[agents]]` or a
+/// `[[peps]]` entry's `secret_sha256`, is refused with the error the start gives, and the
+/// lists in force stay: the agent and the PEP in force still authenticate, the new entries do
+/// not.
+#[tokio::test]
+async fn off_loopback_a_reload_refuses_a_published_client_secret() {
+    let published = attenuo_server::config::PLACEHOLDER_CLIENT_SECRETS;
+    let dir = tempfile::tempdir().unwrap();
+    let public = File {
+        public: true,
+        ..File::default()
+    };
+    let base = agent("planner", "planner-secret")
+        + &agent("worker", "worker-secret")
+        + &pep("gw1", "gw1-secret");
+    let h = Harness::start(write_file(dir.path(), &public, "", &base)).await;
+    for (lists, entry) in [
+        (
+            base.clone() + &agent("coder", published[0]),
+            "[[agents]] `coder`",
+        ),
+        (base.clone() + &pep("gw2", published[1]), "[[peps]] `gw2`"),
+    ] {
+        write_file(dir.path(), &public, "", &lists);
+        let (status, v) = h.reload_as(LEGACY).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{entry}: {v}");
+        assert_eq!(v["code"], "agents_invalid", "{v}");
+        let detail = v["detail"].as_str().unwrap();
+        assert!(
+            detail.contains(&format!(
+                "{entry}: secret_sha256 is the digest of a published example secret, and \
+                 [server] listen = 0.0.0.0:8080 is not loopback"
+            )),
+            "{detail}"
+        );
+        assert!(
+            detail.ends_with("the agents and peps in force are unchanged"),
+            "{detail}"
+        );
+        // The lists in force are the old ones.
+        let (status, v) = h
+            .exchange("worker", secret("worker", "worker-secret"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let (token, _) = h.root().await;
+        assert_eq!(
+            h.evaluate_as_pep(&token, "gw1", "gw1-secret").await,
+            StatusCode::OK
+        );
+        let (status, v) = h.exchange("coder", secret("coder", published[0])).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{v}");
+        assert_eq!(
+            h.evaluate_as_pep(&token, "gw2", published[1]).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+}
+
+/// On loopback, the same reload loads, the published secrets work, and the answer carries the
+/// warning the start logs.
+#[tokio::test]
+async fn on_loopback_a_reload_takes_a_published_client_secret_with_a_warning() {
+    let published = attenuo_server::config::PLACEHOLDER_CLIENT_SECRETS;
+    let dir = tempfile::tempdir().unwrap();
+    let base = agent("planner", "planner-secret") + &pep("gw1", "gw1-secret");
+    let h = Harness::start(write_config(dir.path(), "", &base)).await;
+    write_config(
+        dir.path(),
+        "",
+        &(base + &agent("coder", published[0]) + &pep("gw2", published[1])),
+    );
+    let v = h.reload().await;
+    assert_eq!(strip(&v["agents"]), list(2, &["coder"], &[], &[]));
+    assert_eq!(strip(&v["peps"]), list(2, &["gw2"], &[], &[]));
+    assert_eq!(
+        v["warnings"],
+        json!([
+            "[[agents]] `coder`, [[peps]] `gw2`: secret_sha256 is the digest of a published \
+             example secret; accepted because the server only listens on loopback. Give each \
+             agent a random secret before binding another address."
+        ]),
+        "{v}"
+    );
+    let (status, v) = h.exchange("coder", secret("coder", published[0])).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (token, _) = h.root().await;
+    assert_eq!(
+        h.evaluate_as_pep(&token, "gw2", published[1]).await,
+        StatusCode::OK
     );
 }
