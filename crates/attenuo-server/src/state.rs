@@ -507,6 +507,7 @@ impl AppState {
             .dev
             .check(config.admin.api_listen(config.server.listen))?;
         config.check_admin_token()?;
+        config.check_client_secrets()?;
         config.check_admin_operators()?;
         let admin_credentials = crate::operators::AdminCredentials::from_config(&config.admin)?;
         // An entry that has expired is kept (its token is refused), so an old entry does not
@@ -3698,6 +3699,38 @@ mod tests {
             .policy_ids();
         assert!(ids.contains(&"permit_readonly_tools".to_string()));
         assert!(state.admin_credentials.snapshot().is_empty());
+    }
+
+    /// The example config's agent secrets are published: the start refuses them when the
+    /// server listens off loopback, after the admin token check, and starts once the entries
+    /// hold other secrets. On loopback the same config starts (`example_config_builds_state`).
+    #[test]
+    fn a_start_off_loopback_refuses_the_example_client_secrets() {
+        use sha2::Digest as _;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let text = std::fs::read_to_string(root.join("config/example.toml")).unwrap();
+        let mut cfg = Config::from_toml(&text).unwrap();
+        cfg.policy.policies_path = Some(root.join("config/policies/default.cedar"));
+        cfg.issuer.private_key_pem_path = None;
+        cfg.audit.sqlite_path = ":memory:".into();
+        cfg.server.listen = "0.0.0.0:8080".parse().unwrap();
+        cfg.server.public_url = Some("https://attenuo.example.com".into());
+        cfg.admin.listen = Some("127.0.0.1:9102".parse().unwrap());
+        cfg.admin.token = Some(hex::encode(sha2::Sha256::digest(b"admin token for a test")));
+        cfg.approvals.allow_unset_client_id = true;
+        let err = AppState::from_config(&cfg).err().expect("refused");
+        let err = format!("{err:#}");
+        assert!(err.contains("published example secret"), "{err}");
+        assert!(
+            err.contains("[[agents]] `planner`, [[agents]] `coder`"),
+            "{err}"
+        );
+        for (n, agent) in cfg.agents.iter_mut().enumerate() {
+            agent.secret_sha256 = Some(hex::encode(sha2::Sha256::digest(
+                format!("a secret of this test, {n}").as_bytes(),
+            )));
+        }
+        AppState::from_config(&cfg).unwrap();
     }
 
     /// SR-64: a policy that asks for approvals with `[approvals] client_id` unset warns on a

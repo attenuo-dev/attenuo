@@ -8,6 +8,10 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ## [Unreleased]
 
+### Changed
+
+- BREAKING: off a loopback `listen` address the server refuses to start when an `[[agents]]` or `[[peps]]` entry's `secret_sha256` is the digest of a client secret published in the example config, the demos or the docs (`planner-secret-change-me` and `coder-secret-change-me` from `config/example.toml`, and `demo-planner-secret`, `demo-reviewer-secret`, `demo-auditor-secret`, `bench-secret`). The listeners that count are the ones the admin token check looks at; on loopback the server only warns. `demo-coder-secret` and `demo-tester-secret` are not refused, since the docker-compose demos and the Helm chart's CI config use them inside their containers.
+
 ## [0.5.0] - 2026-12-15
 
 0.5.0 is a minor release after 0.4.1. It has no schema change: the database stays at schema version 21, so there is nothing to migrate. Three entries are marked BREAKING, all in the Rust API; config files need no change for them ([upgrade notes](docs/release/0.5.0.md#upgrade-from-041)). The one new feature a server can turn on is experimental support for draft-carleton-workload-authz-grant-02: the token endpoint can take a Workload Authorization Grant from a workload identity platform named in a `[[wag_issuers]]` entry. It is off unless such an entry is configured, and it was run only with grants signed locally, never against a real workload identity platform. The rest is groundwork that a running server cannot turn on: more of multi-tenancy (the platform chain's routes, export format v3, new CLI flags and the console's Platform records view; `[tenancy] enabled = true` is still refused at start) and the key ring of customer-held encryption keys (a config with an `[encryption]` section still refuses to start). attenuo is still pre-alpha and has not been used in production.

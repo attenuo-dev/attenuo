@@ -719,7 +719,7 @@ An entry holds a secret, public keys (`jwks` or `jwks_url`), TLS client certific
 | Key | Meaning |
 | --- | --- |
 | `id` | Client id. Must match the `actor` if one is sent. |
-| `secret_sha256` | Optional. SHA-256 of the client secret, in hex. Make it with `printf %s "$SECRET" \| sha256sum`. |
+| `secret_sha256` | Optional. SHA-256 of the client secret, in hex. Make it with `printf %s "$SECRET" \| sha256sum`. When `[server] listen`, `[admin] listen` or an enabled `[admin_ui] listen` is not a loopback address, the server refuses to start if an entry's `secret_sha256` is the digest of a secret published in this repository's example config, demos or docs (`planner-secret-change-me`, `coder-secret-change-me`, `demo-planner-secret`, `demo-reviewer-secret`, `demo-auditor-secret`, `bench-secret`); on loopback it only warns. The check is made at start, not by an agents reload. Generate a secret with `openssl rand -hex 32`. |
 | `jwks` | Optional. The agent's public keys for `private_key_jwt` (RFC 7523 §2.2) client assertions: a JWK Set as JSON text, usually in a TOML literal string (`jwks = '''{"keys": [...]}'''`). `attenuo key gen --client <path>` writes a new key and prints this line. Read at start and by an [agents reload](#reloading-agents-and-peps). See below. |
 | `jwks_url` | Optional, instead of `jwks`. A URL where the agent publishes its public keys, as a JWK Set that `jwks` would accept. The agent can then rotate its keys itself, with no change here and no reload. See [keys from a URL](#keys-from-a-url). |
 | `jwks_ttl_seconds` | Optional, default `300`, only with `jwks_url`. How long fetched keys are used before they are fetched again. Must be positive, and at most `86400` with `tls_client_cert_from_jwks`. |
@@ -940,7 +940,7 @@ Policy enforcement points that call the AuthZEN endpoints. Same shape as `[[agen
 | Key | Meaning |
 | --- | --- |
 | `id` | PEP id, sent as the HTTP Basic user or as `pep_id` in an evaluation body, or as the `sub` of a client assertion. |
-| `secret_sha256` | Optional. SHA-256 of the PEP's secret, in hex. |
+| `secret_sha256` | Optional. SHA-256 of the PEP's secret, in hex. A published example secret is refused off loopback, as for `[[agents]]`. |
 | `jwks` | Optional. The PEP's public keys for client assertions, as for `[[agents]]`. A PEP sends `client_assertion_type` and `client_assertion` at the top level of the evaluation body; one assertion authenticates one HTTP request (a whole batch). |
 | `jwks_url`, `jwks_ttl_seconds`, `ca_pem_path` | Optional. The PEP's keys at a URL instead of `jwks`, as for `[[agents]]` ([keys from a URL](#keys-from-a-url)). |
 | `tls_client_cert_sha256` | Optional. Thumbprints of the PEP's self-signed TLS client certificates, as for `[[agents]]` ([TLS client certificates](#tls-client-certificates)). The PEP names itself with `pep_id` in the body; with a bearer token in `Authorization` too, it gets the diagnostics a PEP gets. |
