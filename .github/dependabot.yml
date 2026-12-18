@@ -69,3 +69,43 @@ updates:
       seal-vectors:
         patterns: ["*"]
     labels: ["dependencies", "python"]
+
+  # The dev tooling of the TypeScript SDK (vitest, typescript-eslint, tsup, prettier) in
+  # sdk/typescript/package-lock.json. The SDK has no runtime dependency.
+  - package-ecosystem: npm
+    directory: "/sdk/typescript"
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      npm-minor-and-patch:
+        update-types: ["minor", "patch"]
+    labels: ["dependencies", "typescript"]
+
+  # The example agent that CI builds and runs against the SDK (sdk-typescript.yml).
+  - package-ecosystem: npm
+    directory: "/examples/typescript-agent"
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      npm-minor-and-patch:
+        update-types: ["minor", "patch"]
+    labels: ["dependencies", "typescript"]
+
+  # Playwright and the helpers of the console browser smoke test (ci.yml).
+  - package-ecosystem: npm
+    directory: "/tests/console"
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      npm-minor-and-patch:
+        update-types: ["minor", "patch"]
+    labels: ["dependencies", "typescript"]
