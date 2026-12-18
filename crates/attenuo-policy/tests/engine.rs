@@ -1010,6 +1010,41 @@ fn integral_floats_are_longs_so_equality_forbids_hold() {
     assert!(engine.authorize(&chain(), &call, now()).decision.is_allow());
 }
 
+/// A whole number above the `decimal` range is a Cedar `long` however it is written: `1e15`
+/// used to reach Cedar as the string `"1000000000000000.0"`, so an equality `forbid` on the
+/// integer `1000000000000000` could be bypassed by writing the same number with an exponent.
+#[test]
+fn whole_floats_above_the_decimal_range_are_longs_so_equality_forbids_hold() {
+    let engine = PolicyEngineBuilder::new()
+        .with_catalog(catalog())
+        .with_policies_str(
+            r#"permit(principal, action, resource);
+               @id("no_big_n")
+               forbid(principal, action, resource)
+               when { context.input has n && context.input.n == 1000000000000000 };"#,
+        )
+        .build()
+        .unwrap();
+    for v in [
+        json!(1_000_000_000_000_000i64),
+        json!(1e15),
+        serde_json::from_str::<serde_json::Value>("1000000000000000.0").unwrap(),
+        serde_json::from_str::<serde_json::Value>("1.0e15").unwrap(),
+    ] {
+        let call = ToolCall::new("github", "read_file", json!({ "n": v }));
+        let o = engine.authorize(&chain(), &call, now());
+        assert_eq!(o.reason, REASON_POLICY_DENY, "{v}: {o:?}");
+        assert_eq!(o.policy_ids, ["no_big_n"], "{v}: {o:?}");
+    }
+    for v in [json!(1_000_000_000_000_001i64), json!(1.000000000000002e15)] {
+        let call = ToolCall::new("github", "read_file", json!({ "n": v }));
+        assert!(
+            engine.authorize(&chain(), &call, now()).decision.is_allow(),
+            "{v}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Extra user attributes declared in the schema
 // ---------------------------------------------------------------------------------------------

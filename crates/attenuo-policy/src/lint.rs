@@ -11,6 +11,8 @@
 //!
 //! With [`LintOptions::many_user_issuers`] it warns on every `User::"<sub>"` (stage `users`):
 //! the `User` id is the `sub` alone, so with several trusted issuers it names a user at each.
+//! A policy statement that reads `context.originating_user.issuer` (or a `User` entity's
+//! `issuer`) is not warned. Only the read is checked, not what the statement does with it.
 //!
 //! And it checks `@obligation` annotations (stage `obligations`, ADR-0009): the only value is
 //! `"approval"`, and only on a `forbid`. The engine refuses to load anything else.
@@ -20,6 +22,7 @@ use std::str::FromStr;
 use cedar_policy::{PolicySet, Schema, ValidationMode, Validator};
 use miette::Diagnostic;
 use serde::Serialize;
+use serde_json::Value;
 
 /// Whether an issue fails the lint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -150,7 +153,8 @@ pub struct LintOptions {
     /// The server trusts more than one issuer of originating users (`[[idps]]` and
     /// `[[wag_issuers]]` entries with different `issuer`s). A Cedar `User` id is the user's
     /// `sub` alone, so `User::"alice"` names the user with that `sub` at every one of them:
-    /// each `User::"<sub>"` reference is then a warning, stage `users`.
+    /// each `User::"<sub>"` reference is then a warning, stage `users`, except in a policy
+    /// statement that reads the issuer.
     pub many_user_issuers: bool,
 }
 
@@ -190,25 +194,31 @@ fn skip_ws(bytes: &[u8], mut j: usize) -> usize {
     j
 }
 
+/// Skip whitespace and `//` comments, which Cedar allows between any two tokens.
+fn skip_trivia(bytes: &[u8], mut j: usize) -> usize {
+    loop {
+        j = skip_ws(bytes, j);
+        if bytes.get(j) == Some(&b'/') && bytes.get(j + 1) == Some(&b'/') {
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+        } else {
+            return j;
+        }
+    }
+}
+
 fn is_ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Whether the bytes before `i`, after any whitespace, end in `::`: the name at `i` is then the
-/// last part of a longer path (`NS::User`), not the bare type.
-fn after_path_separator(bytes: &[u8], i: usize) -> bool {
-    let mut j = i;
-    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
-        j -= 1;
-    }
-    j >= 2 && bytes[j - 1] == b':' && bytes[j - 2] == b':'
-}
-
 /// Find every `<ty>::"..."` in `text`, where `ty` is a bare entity type name (`Action`, `User`).
 /// A small scanner, not a Cedar parser: it skips `//` comments and string literals, tracks
-/// `@id("...")` annotations and counts `;` to know which policy it is in. A name that is part of
-/// a longer identifier (`AdminUser`) or of a namespaced path (`NS::User`) is not a match. Only
-/// run on text that already parsed.
+/// `@id("...")` annotations and counts `;` to know which policy it is in. Whitespace and
+/// comments may sit between the parts (`User // c` then `:: "alice"`), as Cedar allows. A name
+/// that is part of a longer identifier (`AdminUser`) or of a namespaced path (`NS::User`, also
+/// with a comment before `User`) is not a match. The id is the string's value, with Cedar's
+/// escapes decoded. Only run on text that already parsed.
 fn entity_refs(text: &str, ty: &str) -> Vec<EntityRef> {
     let bytes = text.as_bytes();
     let name = ty.as_bytes();
@@ -216,6 +226,9 @@ fn entity_refs(text: &str, ty: &str) -> Vec<EntityRef> {
     let mut i = 0;
     let mut index = 0usize;
     let mut current_id: Option<String> = None;
+    // The last two bytes of code read, outside comments and whitespace: `::` means the next
+    // name is the tail of a namespaced path.
+    let mut last = [0u8; 2];
     while i < bytes.len() {
         match bytes[i] {
             b'/' if bytes.get(i + 1) == Some(&b'/') => {
@@ -223,10 +236,14 @@ fn entity_refs(text: &str, ty: &str) -> Vec<EntityRef> {
                     i += 1;
                 }
             }
-            b'"' => i = read_string(text, i).1,
+            b'"' => {
+                i = read_string(text, i).1;
+                last = [last[1], b'"'];
+            }
             b';' => {
                 index += 1;
                 current_id = None;
+                last = [last[1], b';'];
                 i += 1;
             }
             b'@' if text[i + 1..].starts_with("id")
@@ -238,6 +255,7 @@ fn entity_refs(text: &str, ty: &str) -> Vec<EntityRef> {
                     if bytes.get(k) == Some(&b'"') {
                         let (id, next) = read_string(text, k);
                         current_id = Some(id);
+                        last = [last[1], b'"'];
                         i = next;
                         continue;
                     }
@@ -247,31 +265,64 @@ fn entity_refs(text: &str, ty: &str) -> Vec<EntityRef> {
             _ if bytes[i..].starts_with(name)
                 && (i == 0 || !is_ident(bytes[i - 1]))
                 && bytes.get(i + name.len()).is_none_or(|b| !is_ident(*b))
-                && !after_path_separator(bytes, i) =>
+                && last != *b"::" =>
             {
                 let start = i;
-                let j = skip_ws(bytes, i + name.len());
+                let j = skip_trivia(bytes, i + name.len());
                 if text[j..].starts_with("::") {
-                    let k = skip_ws(bytes, j + 2);
+                    let k = skip_trivia(bytes, j + 2);
                     if bytes.get(k) == Some(&b'"') {
-                        let (id, next) = read_string(text, k);
+                        let (raw, next) = read_string(text, k);
                         out.push(EntityRef {
-                            id,
+                            id: unescape_id(&raw),
                             policy_id: current_id
                                 .clone()
                                 .unwrap_or_else(|| format!("policy{index}")),
                             loc: line_col(text, start),
                         });
+                        last = [last[1], b'"'];
                         i = next;
                         continue;
                     }
                 }
+                last = [last[1], name[name.len() - 1]];
                 i += name.len();
             }
-            _ => i += 1,
+            b => {
+                if !b.is_ascii_whitespace() {
+                    last = [last[1], b];
+                }
+                i += 1;
+            }
         }
     }
     out
+}
+
+/// The value of the id string `raw` (as written between the quotes of `<ty>::"..."`), with
+/// Cedar's escapes decoded by Cedar itself (`EntityUid::from_str` refuses an escape it would
+/// decode to a plain character, such as `\u{2f}`, so the string is read as an expression).
+/// Falls back to `raw` if Cedar does not read it, which cannot happen for text that parsed.
+fn unescape_id(raw: &str) -> String {
+    cedar_policy::Policy::parse(
+        None,
+        format!("permit(principal, action, resource) when {{ \"{raw}\" }};"),
+    )
+    .ok()
+    .and_then(|p| p.to_json().ok())
+    .and_then(|v| {
+        v.pointer("/conditions/0/body/Value")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    })
+    .unwrap_or_else(|| raw.to_string())
+}
+
+/// `id` as it would be written inside a Cedar string literal: a quote, a backslash or a
+/// character that does not print is escaped (`\"`, `\\`, `\n`, `\u{200b}`), so a message
+/// shows the reference as it can be written.
+fn escape_id(id: &str) -> String {
+    id.escape_debug().to_string()
 }
 
 /// Every `Action::"..."` in `text` ([`entity_refs`]).
@@ -340,7 +391,7 @@ fn bare_action_issues(text: &str, options: LintOptions) -> Vec<LintIssue> {
                         "bare action `Action::\"{id}\"` matches `{id}` on every server; \
                          [policy] legacy_bare_actions is deprecated: write \
                          `Action::\"<server>/{id}\"` and turn it off",
-                        id = r.id
+                        id = escape_id(&r.id)
                     ),
                 )
             } else {
@@ -350,7 +401,7 @@ fn bare_action_issues(text: &str, options: LintOptions) -> Vec<LintIssue> {
                         "bare action `Action::\"{id}\"`: actions are server-scoped, write \
                          `Action::\"<server>/{id}\"` (SR-13); bare actions load only with the \
                          deprecated [policy] legacy_bare_actions = true",
-                        id = r.id
+                        id = escape_id(&r.id)
                     ),
                 )
             };
@@ -360,19 +411,21 @@ fn bare_action_issues(text: &str, options: LintOptions) -> Vec<LintIssue> {
 }
 
 /// Warnings for `User::"<sub>"` references when more than one issuer is trusted
-/// ([`LintOptions::many_user_issuers`]).
-fn user_id_issues(text: &str, options: LintOptions) -> Vec<LintIssue> {
+/// ([`LintOptions::many_user_issuers`]), except in a policy statement that reads the issuer
+/// ([`reads_user_issuer`]).
+fn user_id_issues(text: &str, policies: &PolicySet, options: LintOptions) -> Vec<LintIssue> {
     if !options.many_user_issuers {
         return Vec::new();
     }
     entity_refs(text, "User")
         .into_iter()
+        .filter(|r| !statement_reads_user_issuer(policies, &r.policy_id))
         .map(|r| {
             let message = format!(
                 "`User::\"{id}\"` is the user whose `sub` is `{id}` at any trusted issuer, and \
                  this server trusts more than one; to mean one issuer's user, also check \
                  `context.originating_user.issuer`",
-                id = r.id
+                id = escape_id(&r.id)
             );
             issue(
                 LintSeverity::Warning,
@@ -383,6 +436,46 @@ fn user_id_issues(text: &str, options: LintOptions) -> Vec<LintIssue> {
             )
         })
         .collect()
+}
+
+/// Whether the policy or template `id` in `policies` reads the originating user's issuer
+/// ([`reads_user_issuer`]). An id not in the set reads nothing.
+fn statement_reads_user_issuer(policies: &PolicySet, id: &str) -> bool {
+    let id = cedar_policy::PolicyId::new(id);
+    let json = match (policies.policy(&id), policies.template(&id)) {
+        (Some(p), _) => p.to_json().ok(),
+        (None, Some(t)) => t.to_json().ok(),
+        (None, None) => None,
+    };
+    json.is_some_and(|v| reads_user_issuer(&v))
+}
+
+/// Walk Cedar's JSON (EST) form of one policy: whether it reads the attribute `issuer` of
+/// `context.originating_user` (also written `context["originating_user"]["issuer"]`) or of a
+/// `User` entity (`User::"alice".issuer`). Only the read is looked for, not what is done with
+/// it: `context.originating_user.issuer != ""` counts too. A `has` test is not a read.
+fn reads_user_issuer(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => {
+            if let Some(inner) = map.get(".").filter(|_| map.len() == 1) {
+                if inner.get("attr").and_then(Value::as_str) == Some("issuer") {
+                    if let Some(left) = inner.get("left") {
+                        let user_record = crate::usage::context_path(left)
+                            .is_some_and(|p| p == [Some("originating_user".to_string())]);
+                        let user_entity =
+                            left.pointer("/Value/__entity/type").and_then(Value::as_str)
+                                == Some("User");
+                        if user_record || user_entity {
+                            return true;
+                        }
+                    }
+                }
+            }
+            map.values().any(reads_user_issuer)
+        }
+        Value::Array(items) => items.iter().any(reads_user_issuer),
+        _ => false,
+    }
 }
 
 /// Lint `policy_text` against `schema_text` (see
@@ -452,7 +545,9 @@ pub fn lint_with_options(policy_text: &str, schema_text: &str, options: LintOpti
     report
         .issues
         .extend(bare_action_issues(policy_text, options));
-    report.issues.extend(user_id_issues(policy_text, options));
+    report
+        .issues
+        .extend(user_id_issues(policy_text, &policies, options));
     if let Err(errors) = crate::approval_obligations(&policies) {
         for (id, message) in errors {
             report.issues.push(issue(
@@ -598,7 +693,7 @@ mod tests {
             "@id(\"p\")\n",
             "permit(principal in User::\"alice\", action == Action::\"github/read_file\", resource)\n",
             "when { principal in User :: \"bob\" && context.originating_user.subject != \"User::\\\"s\\\"\"\n",
-            "  && context.originating_user.issuer != \"User::\" };\n",
+            "  && context.originating_user.subject != \"User::\" };\n",
             "permit(principal, action == Action::\"github/read_file\", resource);\n",
         );
         let off = lint(text, &schema());
@@ -631,6 +726,138 @@ mod tests {
             "{}",
             users[1].message
         );
+    }
+
+    fn many_issuers() -> LintOptions {
+        LintOptions {
+            many_user_issuers: true,
+            ..Default::default()
+        }
+    }
+
+    fn stage<'a>(r: &'a LintReport, stage: &str) -> Vec<&'a LintIssue> {
+        r.issues.iter().filter(|i| i.stage == stage).collect()
+    }
+
+    /// Cedar allows a comment between the type name, `::` and the id; the reference is still
+    /// found, for `User` and for a bare `Action`.
+    #[test]
+    fn comments_inside_an_entity_reference_do_not_hide_it() {
+        let text = concat!(
+            "@id(\"p\")\n",
+            "permit(principal in User // the user\n",
+            "  :: // the id\n",
+            "  \"alice\", action == Action::\"github/read_file\", resource);\n",
+        );
+        let r = lint_with_options(text, &schema(), many_issuers());
+        assert!(!r.has_errors(), "{:?}", r.issues);
+        let users = stage(&r, "users");
+        assert_eq!(users.len(), 1, "{:?}", r.issues);
+        assert_eq!((users[0].line, users[0].column), (Some(2), Some(21)));
+        assert!(users[0].message.contains("`User::\"alice\"`"));
+
+        let text = "@id(\"bare\")\npermit(principal, action == Action // c\n :: \"read_file\", resource);\n";
+        let r = lint(text, &schema());
+        let bare = stage(&r, "actions");
+        assert_eq!(bare.len(), 1, "{:?}", r.issues);
+        assert_eq!(bare[0].severity, LintSeverity::Error);
+        assert_eq!(bare[0].policy_id.as_deref(), Some("bare"));
+        assert_eq!(policy_action_names(text), ["read_file"]);
+
+        // A comment before the name does not hide a namespace: `NS :: // c` then `User::"x"`
+        // is `NS::User`, not `User`.
+        let refs = entity_refs(
+            "permit(principal, action, resource) when { NS :: // c\n User::\"x\" == User::\"y\" };",
+            "User",
+        );
+        let ids: Vec<&str> = refs.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["y"]);
+    }
+
+    /// A statement that reads the issuer is not warned; another statement in the same file
+    /// that does not is.
+    #[test]
+    fn user_ids_are_not_warned_where_the_statement_reads_the_issuer() {
+        let text = concat!(
+            "@id(\"pinned\")\n",
+            "permit(principal in User::\"alice\", action == Action::\"github/read_file\", resource)\n",
+            "when { context.originating_user.issuer == \"https://idp.example.com\" };\n",
+            "@id(\"open\")\n",
+            "permit(principal in User::\"bob\", action == Action::\"github/read_file\", resource);\n",
+        );
+        let r = lint_with_options(text, &schema(), many_issuers());
+        assert!(!r.has_errors(), "{:?}", r.issues);
+        let users = stage(&r, "users");
+        assert_eq!(users.len(), 1, "{:?}", r.issues);
+        assert_eq!(users[0].policy_id.as_deref(), Some("open"));
+        assert!(users[0].message.contains("`User::\"bob\"`"));
+
+        // Each of these reads the issuer, so no warning.
+        for when in [
+            "context.originating_user.issuer == \"https://idp.example.com\"",
+            "context [\"originating_user\"] // c\n [\"issuer\"] == \"https://idp.example.com\"",
+            "User::\"alice\".issuer == \"https://idp.example.com\"",
+            // Only the read is checked, not that it restricts anything.
+            "context.originating_user.issuer != \"\"",
+        ] {
+            let text = format!(
+                "permit(principal in User::\"alice\", action == Action::\"github/read_file\", resource) when {{ {when} }};\n"
+            );
+            let r = lint_with_options(&text, &schema(), many_issuers());
+            assert!(!r.has_errors(), "{when}: {:?}", r.issues);
+            assert!(stage(&r, "users").is_empty(), "{when}: {:?}", r.issues);
+        }
+
+        // These do not read it, so the warning stays.
+        for when in [
+            "true // context.originating_user.issuer == \"x\"\n",
+            "context.originating_user.subject == \"context.originating_user.issuer\"",
+            "context.originating_user has issuer",
+            "context.originating_user.authenticated_at_unix > 0",
+        ] {
+            let text = format!(
+                "permit(principal in User::\"alice\", action == Action::\"github/read_file\", resource) when {{ {when} }};\n"
+            );
+            let r = lint_with_options(&text, &schema(), many_issuers());
+            assert!(!r.has_errors(), "{when}: {:?}", r.issues);
+            assert_eq!(stage(&r, "users").len(), 1, "{when}: {:?}", r.issues);
+        }
+    }
+
+    /// An id with a quote, a backslash or a character that does not print is shown as it is
+    /// written in Cedar, in both messages; an escape that spells `/` is a server-scoped action.
+    #[test]
+    fn ids_in_messages_are_escaped() {
+        let text = concat!(
+            "@id(\"p\")\n",
+            "permit(principal in User::\"a\\\"b\\\\c\\u{200b}\", ",
+            "action in [Action::\"x\\\"y\", Action::\"github\\u{2f}read_file\"], resource);\n",
+        );
+        let r = lint_with_options(text, &schema(), many_issuers());
+        let users = stage(&r, "users");
+        assert_eq!(users.len(), 1, "{:?}", r.issues);
+        assert!(
+            users[0]
+                .message
+                .contains("`User::\"a\\\"b\\\\c\\u{200b}\"` is the user whose `sub` is `a\\\"b\\\\c\\u{200b}`"),
+            "{}",
+            users[0].message
+        );
+        let bare = stage(&r, "actions");
+        assert_eq!(bare.len(), 1, "{:?}", r.issues);
+        assert!(
+            bare[0]
+                .message
+                .starts_with("bare action `Action::\"x\\\"y\"`")
+                && bare[0].message.contains("`Action::\"<server>/x\\\"y\"`"),
+            "{}",
+            bare[0].message
+        );
+        assert_eq!(policy_action_names(text), ["github/read_file", "x\"y"]);
+        // What the message shows reads back as the same id.
+        for id in ["a\"b\\c\u{200b}", "it's", "tab\tnew\nline\0", "\u{7f}é"] {
+            assert_eq!(unescape_id(&escape_id(id)), id);
+        }
     }
 
     #[test]

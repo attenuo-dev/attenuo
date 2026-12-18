@@ -20,7 +20,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 pub enum ArgType {
     /// A JSON string; Cedar `String`.
     String,
-    /// A JSON number with no fractional part (`5.0` counts); Cedar `Long`.
+    /// A JSON number with no fractional part in the `i64` range (`5.0` and `1e15` count);
+    /// Cedar `Long`.
     Long,
     /// A JSON `true` or `false`; Cedar `Bool`.
     Bool,

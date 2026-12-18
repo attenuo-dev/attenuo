@@ -19,15 +19,20 @@ use crate::CallLabels;
 // Cedar decimal range is +/-922337203685477.5807; stay a little inside it.
 const DECIMAL_MAX: f64 = 922_337_203_685_477.0;
 
-/// A float read as a Cedar `Long`: a finite whole number of magnitude at most [`DECIMAL_MAX`]
-/// (RFC-0001 section 5), so `5.0` is `5` and `-1.0` is `-1`. NaN, the infinities, fractions
-/// (`5.5`) and larger magnitudes (`1e300`) are not a `Long`. [`to_cedar_json`] and the
+/// 2^63, the first whole float above `i64::MAX`.
+const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+
+/// A float read as a Cedar `Long`: a finite whole number from -2^63 up to but not including
+/// 2^63 (the `i64` range), so `5.0` is `5`, `-1.0` is `-1` and `1e15` is `1000000000000000`,
+/// the same `Long` as the integer written out. NaN, the infinities, fractions (`5.5`) and
+/// larger magnitudes (`1e19`, `1e300`) are not a `Long`. [`to_cedar_json`] and the
 /// declared-type check both read numbers through this, so they cannot disagree.
 fn whole_long(f: f64) -> Option<i64> {
-    if !(f.is_finite() && f.fract() == 0.0 && f.abs() <= DECIMAL_MAX) {
+    if !(f.is_finite() && f.fract() == 0.0 && (-TWO_POW_63..TWO_POW_63).contains(&f)) {
         return None;
     }
-    // Whole and |f| <= DECIMAL_MAX < 2^53, so the cast is exact.
+    // A whole float in [-2^63, 2^63) is exactly one `i64` (-2^63 is `i64::MIN`), so the cast
+    // is exact. Above 2^53 not every integer is a float, but every float there is an integer.
     #[allow(clippy::cast_possible_truncation)]
     Some(f as i64)
 }
@@ -48,7 +53,8 @@ impl std::fmt::Display for TranslationError {
 /// - `null` has no Cedar equivalent: object members that are `null` are dropped (policies test
 ///   presence with `has`), `null` array elements are dropped.
 /// - Integers become `Long`; integers that do not fit in `i64` become strings.
-/// - Floats with no fractional part (`5.0`) become `Long`, like integers.
+/// - Floats with no fractional part in the `i64` range (`5.0`, `1e15`) become `Long`, like
+///   integers, so a whole number is the same `Long` however it is written.
 /// - Other floats become `decimal` when representable (four fractional digits), otherwise strings.
 /// - Object keys beginning with `__` are rejected, because Cedar interprets `__entity`,
 ///   `__extn` and `__expr` as escapes. Accepting them would let a caller forge an entity
@@ -66,7 +72,8 @@ pub(crate) fn to_cedar_json(value: &Value, path: &str) -> Result<Value, Translat
                     // JSON has one number type: `0.0` is the value `0` to most consumers
                     // (JavaScript, Python's `==`), so it must be the Cedar `Long` 0 too.
                     // Otherwise `forbid ... when { context.input.n == 0 }` is bypassed by
-                    // sending `0.0`.
+                    // sending `0.0`. The same holds above the `decimal` range: `1e15` must
+                    // be the `Long` 1000000000000000, not a string.
                     json!(i)
                 } else if f.is_finite() && f.abs() <= DECIMAL_MAX {
                     json!({ "__extn": { "fn": "decimal", "arg": format!("{f:.4}") } })
@@ -260,7 +267,7 @@ pub(crate) fn check_user_attributes(
 }
 
 /// Does a call argument have its declared type, read as Cedar will see it after
-/// [`to_cedar_json`]? Integers, and floats with no fractional part within range, are `Long`;
+/// [`to_cedar_json`]? Integers, and floats with no fractional part in the `i64` range, are `Long`;
 /// `null` elements of a list are dropped. Anything else, an integer where a string is declared,
 /// a fraction or an out-of-range number where a long is, a single value where a set is, is a
 /// mismatch. Nothing is coerced.
@@ -1214,17 +1221,45 @@ mod tests {
         assert_eq!(whole_long(f64::NEG_INFINITY), None);
         assert_eq!(whole_long(1e300), None);
         assert_eq!(whole_long(-1e300), None);
-        assert_eq!(whole_long(DECIMAL_MAX + 1.0), None);
         assert_eq!(whole_long(-1.0), Some(-1));
         assert_eq!(whole_long(-0.0), Some(0));
         assert_eq!(whole_long(5.0), Some(5));
         assert_eq!(whole_long(5.5), None);
         assert_eq!(whole_long(DECIMAL_MAX), Some(922_337_203_685_477));
+        // Above the `decimal` range a whole float is still a `Long`, up to the `i64` range.
+        assert_eq!(whole_long(DECIMAL_MAX + 1.0), Some(922_337_203_685_478));
+        assert_eq!(whole_long(1e15), Some(1_000_000_000_000_000));
+        assert_eq!(whole_long(2f64.powi(53)), Some(1 << 53));
+        assert_eq!(whole_long(2f64.powi(53) + 2.0), Some((1 << 53) + 2));
+        assert_eq!(whole_long(9.2e18), Some(9_200_000_000_000_000_000));
+        assert_eq!(whole_long(-9.2e18), Some(-9_200_000_000_000_000_000));
+        // The largest float below 2^63, and -2^63 (`i64::MIN`), are in; 2^63 is not.
+        let below = f64::from_bits(TWO_POW_63.to_bits() - 1);
+        assert_eq!(whole_long(below), Some(9_223_372_036_854_774_784));
+        assert_eq!(whole_long(-TWO_POW_63), Some(i64::MIN));
+        assert_eq!(whole_long(TWO_POW_63), None);
+        assert_eq!(
+            whole_long(-f64::from_bits((-TWO_POW_63).to_bits() + 1)),
+            None
+        );
+        assert_eq!(whole_long(1e19), None);
+        assert_eq!(whole_long(-1e19), None);
 
         // The translation and the declared-type check agree on every case JSON can carry
         // (JSON has no NaN or infinity).
         for (f, cedar) in [
             (1e300, json!("1e+300")),
+            (-1e300, json!("-1e+300")),
+            (1e19, json!("1e+19")),
+            (TWO_POW_63, json!("9.223372036854776e+18")),
+            (-TWO_POW_63, json!(i64::MIN)),
+            (below, json!(9_223_372_036_854_774_784i64)),
+            (9.2e18, json!(9_200_000_000_000_000_000i64)),
+            (2f64.powi(53), json!(9_007_199_254_740_992i64)),
+            (2f64.powi(53) + 2.0, json!(9_007_199_254_740_994i64)),
+            (1e15, json!(1_000_000_000_000_000i64)),
+            (DECIMAL_MAX + 1.0, json!(922_337_203_685_478i64)),
+            (1e15 + 0.5, json!("1000000000000000.5")),
             (-1.0, json!(-1)),
             (5.0, json!(5)),
             (
@@ -1372,6 +1407,68 @@ mod tests {
         assert!(input_object(&args(json!({"amount": 12.34567})), &decl).is_err());
     }
 
+    /// A whole number is the same Cedar value whether it is written as an integer or with a
+    /// fraction or an exponent, up to the `i64` range. Beyond it neither spelling is a `Long`:
+    /// both are strings, whose text follows the spelling.
+    #[test]
+    fn whole_numbers_are_the_same_long_however_written() {
+        let parse = |t: &str| serde_json::from_str::<Value>(t).unwrap();
+        for (spellings, cedar) in [
+            (
+                &["1000000000000000", "1e15", "1000000000000000.0", "1.0E+15"][..],
+                json!(1_000_000_000_000_000i64),
+            ),
+            (
+                &[
+                    "9007199254740992",
+                    "9007199254740992.0",
+                    "9.007199254740992e15",
+                ][..],
+                json!(9_007_199_254_740_992i64),
+            ),
+            (
+                &["9200000000000000000", "9.2e18", "9200000000000000000.0"][..],
+                json!(9_200_000_000_000_000_000i64),
+            ),
+            (
+                &[
+                    "-9223372036854775808",
+                    "-9223372036854775808.0",
+                    "-9.223372036854775808e18",
+                ][..],
+                json!(i64::MIN),
+            ),
+        ] {
+            for t in spellings {
+                assert_eq!(to_cedar_json(&parse(t), "input").unwrap(), cedar, "{t}");
+            }
+        }
+        // Outside the `i64` range: a string either way, with the spelling's text. An integer
+        // that fits in a `u64` keeps its digits; a float, or a larger integer (read as the
+        // nearest double, as serde_json does without `arbitrary_precision`), is the double's text.
+        for (t, cedar) in [
+            ("9223372036854775808", "9223372036854775808"),
+            ("9223372036854775808.0", "9.223372036854776e+18"),
+            ("18446744073709551615", "18446744073709551615"),
+            ("1e19", "1e+19"),
+            ("10000000000000000000", "10000000000000000000"),
+            ("100000000000000000000", "1e+20"),
+            ("-9223372036854777856", "-9.223372036854778e+18"),
+        ] {
+            assert_eq!(
+                to_cedar_json(&parse(t), "input").unwrap(),
+                json!(cedar),
+                "{t}"
+            );
+        }
+        // An integer just below `i64::MIN` does not fit in an `i64`, so the parse reads it as
+        // the nearest double, which is -2^63: Cedar, like the upstream, gets that value.
+        assert_eq!(
+            to_cedar_json(&parse("-9223372036854775809"), "input").unwrap(),
+            json!(i64::MIN)
+        );
+    }
+
     #[test]
     fn nulls_are_dropped_and_numbers_mapped() {
         let v = json!({ "a": null, "b": [1, null, "x"], "c": 1.5, "d": 18446744073709551615u64 });
@@ -1450,6 +1547,10 @@ mod tests {
             // Cedar sees these as Long, like `to_cedar_json` makes them.
             json!({"n": -7}),
             json!({"n": 5.0}),
+            // Whole floats above the `decimal` range, up to the `i64` range, as the integer.
+            json!({"n": 1e15}),
+            json!({"n": 9.2e18}),
+            json!({"n": -TWO_POW_63}),
             // Null list elements are dropped before Cedar.
             json!({"tags": ["a", null], "n": 0}),
             json!({"tags": []}),
@@ -1470,6 +1571,15 @@ mod tests {
             (json!({"n": 3.5}), "input.n: expected Long, got number"),
             (json!({"n": u64::MAX}), "input.n: expected Long, got number"),
             (json!({"n": 1e300}), "input.n: expected Long, got number"),
+            (json!({"n": 1e19}), "input.n: expected Long, got number"),
+            (
+                json!({"n": TWO_POW_63}),
+                "input.n: expected Long, got number",
+            ),
+            (
+                json!({"n": 9_223_372_036_854_775_808u64}),
+                "input.n: expected Long, got number",
+            ),
             (
                 json!({"flag": "true"}),
                 "input.flag: expected Bool, got string",
