@@ -10,7 +10,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ### Added
 
-- `attenuo policy lint --config` and `attenuo policy check` (`GET /admin/policies/check`) warn on every `User::"<sub>"` in a policy (stage `users`) when the server trusts more than one issuer of originating users (distinct `issuer` values across `[[idps]]` and `[[wag_issuers]]`). The Cedar `User` id is the `sub` alone, so such a reference names the user with that `sub` at every trusted issuer; the warning says to check `context.originating_user.issuer` as well ([writing policies](docs/guides/writing-policies.md#users-with-the-same-sub-at-two-issuers)). It is a warning: the exit code, `ok` and what loads are unchanged. `attenuo_policy::testing::load_user_issuers_from_config` is new.
+- `attenuo policy lint --config` and `attenuo policy check` (`GET /admin/policies/check`) warn on every `User::"<sub>"` in a policy (stage `users`) when the server trusts more than one issuer of originating users (distinct `issuer` values across `[[idps]]` and `[[wag_issuers]]`). The Cedar `User` id is the `sub` alone, so such a reference names the user with that `sub` at every trusted issuer; the warning says to check `context.originating_user.issuer` as well ([writing policies](docs/guides/writing-policies.md#users-with-the-same-sub-at-two-issuers)). A policy statement that reads that issuer (or a `User` entity's `issuer`) is not warned, so the fixed policy lints clean; this checks only that the statement reads the issuer, not that it restricts it, and other statements in the file are still warned. A reference with a `//` comment between its parts (`User // c` then `:: "alice"`) is found too, and an id with a quote, a backslash or a character that does not print is shown escaped, as it is written in Cedar. It is a warning: the exit code, `ok` and what loads are unchanged. `attenuo_policy::testing::load_user_issuers_from_config` is new.
 
 ### Changed
 
@@ -18,6 +18,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ### Fixed
 
+- `attenuo policy lint` and `attenuo policy check`: a bare action with a `//` comment between its parts (`Action // c` then `:: "read_file"`) is now reported (stage `actions`) like any other. Its id is shown escaped in the message when it holds a quote, a backslash or a character that does not print. An action id written with an escape is read as Cedar reads it, so `Action::"github\u{2f}read_file"` is `github/read_file`, not a bare action, and `policy lint` without `--config` declares it as that tool.
 - Docs: a copied token that is not bound to a key can be used until its `exp`, not only for one lease interval, because `POST /token/renew` needs only the token (threat model, RFC-0001, leases concept page). The MCP client guide and the threat model say what the proxy forwards without a decision: `notifications/*` after the lease check only, and the members of a `tools/call` other than `name` and `arguments`, such as `_meta`. The policy guide and the config reference say that an undeclared number with a fraction reaches Cedar as a `decimal` rounded to 4 fractional digits.
 
 ## [0.5.0] - 2026-12-15
