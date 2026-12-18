@@ -9,6 +9,9 @@
 //! names its server (`Action::"github/read_file"`). A bare action is an error by default and a
 //! deprecation warning under [`LintOptions::legacy_bare_actions`].
 //!
+//! With [`LintOptions::many_user_issuers`] it warns on every `User::"<sub>"` (stage `users`):
+//! the `User` id is the `sub` alone, so with several trusted issuers it names a user at each.
+//!
 //! And it checks `@obligation` annotations (stage `obligations`, ADR-0009): the only value is
 //! `"approval"`, and only on a `forbid`. The engine refuses to load anything else.
 
@@ -33,7 +36,7 @@ pub enum LintSeverity {
 pub struct LintIssue {
     /// Whether the issue fails the lint.
     pub severity: LintSeverity,
-    /// `schema`, `parse`, `actions`, `obligations` or `validate`.
+    /// `schema`, `parse`, `ids`, `actions`, `users`, `obligations` or `validate`.
     pub stage: &'static str,
     /// The policy the issue is about, when Cedar names one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -144,6 +147,11 @@ pub struct LintOptions {
     /// only the platform guard may use, or one that is not printable ASCII or has a space at
     /// either end). Off, ids are checked as an engine without tenancy checks them.
     pub platform_ids_reserved: bool,
+    /// The server trusts more than one issuer of originating users (`[[idps]]` and
+    /// `[[wag_issuers]]` entries with different `issuer`s). A Cedar `User` id is the user's
+    /// `sub` alone, so `User::"alice"` names the user with that `sub` at every one of them:
+    /// each `User::"<sub>"` reference is then a warning, stage `users`.
+    pub many_user_issuers: bool,
 }
 
 /// Whether the policy reads `context.input` or `...attributes`, whose attributes come from the
@@ -155,9 +163,9 @@ fn reads_catalog_attributes(policies: &PolicySet, id: &cedar_policy::PolicyId) -
     })
 }
 
-/// An `Action::"<id>"` entity reference in policy text, outside comments, with the policy it is
-/// in (its `@id`, else Cedar's default `policy<N>`) and its location.
-struct ActionRef {
+/// An `<Type>::"<id>"` entity reference in policy text, outside comments and string literals,
+/// with the policy it is in (its `@id`, else Cedar's default `policy<N>`) and its location.
+struct EntityRef {
     id: String,
     policy_id: String,
     loc: (usize, usize),
@@ -186,11 +194,24 @@ fn is_ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Find every `Action::"..."` in `text`. A small scanner, not a Cedar parser: it skips `//`
-/// comments and string literals, tracks `@id("...")` annotations and counts `;` to know which
-/// policy it is in. Only run on text that already parsed.
-fn action_refs(text: &str) -> Vec<ActionRef> {
+/// Whether the bytes before `i`, after any whitespace, end in `::`: the name at `i` is then the
+/// last part of a longer path (`NS::User`), not the bare type.
+fn after_path_separator(bytes: &[u8], i: usize) -> bool {
+    let mut j = i;
+    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+        j -= 1;
+    }
+    j >= 2 && bytes[j - 1] == b':' && bytes[j - 2] == b':'
+}
+
+/// Find every `<ty>::"..."` in `text`, where `ty` is a bare entity type name (`Action`, `User`).
+/// A small scanner, not a Cedar parser: it skips `//` comments and string literals, tracks
+/// `@id("...")` annotations and counts `;` to know which policy it is in. A name that is part of
+/// a longer identifier (`AdminUser`) or of a namespaced path (`NS::User`) is not a match. Only
+/// run on text that already parsed.
+fn entity_refs(text: &str, ty: &str) -> Vec<EntityRef> {
     let bytes = text.as_bytes();
+    let name = ty.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
     let mut index = 0usize;
@@ -223,17 +244,18 @@ fn action_refs(text: &str) -> Vec<ActionRef> {
                 }
                 i += 1;
             }
-            b'A' if text[i..].starts_with("Action")
+            _ if bytes[i..].starts_with(name)
                 && (i == 0 || !is_ident(bytes[i - 1]))
-                && bytes.get(i + 6).is_none_or(|b| !is_ident(*b)) =>
+                && bytes.get(i + name.len()).is_none_or(|b| !is_ident(*b))
+                && !after_path_separator(bytes, i) =>
             {
                 let start = i;
-                let j = skip_ws(bytes, i + 6);
+                let j = skip_ws(bytes, i + name.len());
                 if text[j..].starts_with("::") {
                     let k = skip_ws(bytes, j + 2);
                     if bytes.get(k) == Some(&b'"') {
                         let (id, next) = read_string(text, k);
-                        out.push(ActionRef {
+                        out.push(EntityRef {
                             id,
                             policy_id: current_id
                                 .clone()
@@ -244,7 +266,7 @@ fn action_refs(text: &str) -> Vec<ActionRef> {
                         continue;
                     }
                 }
-                i += 6;
+                i += name.len();
             }
             _ => i += 1,
         }
@@ -252,8 +274,13 @@ fn action_refs(text: &str) -> Vec<ActionRef> {
     out
 }
 
+/// Every `Action::"..."` in `text` ([`entity_refs`]).
+fn action_refs(text: &str) -> Vec<EntityRef> {
+    entity_refs(text, "Action")
+}
+
 /// The 1-based line each policy statement of `text` starts on, in file order, so entry `n` is
-/// the statement Cedar names `policy<n>`. A small scanner like [`action_refs`]: it skips `//`
+/// the statement Cedar names `policy<n>`. A small scanner like [`entity_refs`]: it skips `//`
 /// comments and string literals and splits statements at `;`. Only run on text that already
 /// parsed.
 pub(crate) fn statement_lines(text: &str) -> Vec<usize> {
@@ -332,6 +359,32 @@ fn bare_action_issues(text: &str, options: LintOptions) -> Vec<LintIssue> {
         .collect()
 }
 
+/// Warnings for `User::"<sub>"` references when more than one issuer is trusted
+/// ([`LintOptions::many_user_issuers`]).
+fn user_id_issues(text: &str, options: LintOptions) -> Vec<LintIssue> {
+    if !options.many_user_issuers {
+        return Vec::new();
+    }
+    entity_refs(text, "User")
+        .into_iter()
+        .map(|r| {
+            let message = format!(
+                "`User::\"{id}\"` is the user whose `sub` is `{id}` at any trusted issuer, and \
+                 this server trusts more than one; to mean one issuer's user, also check \
+                 `context.originating_user.issuer`",
+                id = r.id
+            );
+            issue(
+                LintSeverity::Warning,
+                "users",
+                Some(r.policy_id),
+                message,
+                Some(r.loc),
+            )
+        })
+        .collect()
+}
+
 /// Lint `policy_text` against `schema_text` (see
 /// [`PolicyEngineBuilder::schema_text`](crate::PolicyEngineBuilder::schema_text)), in Cedar
 /// strict validation mode, the mode the engine itself uses, with default [`LintOptions`] (bare
@@ -399,6 +452,7 @@ pub fn lint_with_options(policy_text: &str, schema_text: &str, options: LintOpti
     report
         .issues
         .extend(bare_action_issues(policy_text, options));
+    report.issues.extend(user_id_issues(policy_text, options));
     if let Err(errors) = crate::approval_obligations(&policies) {
         for (id, message) in errors {
             report.issues.push(issue(
@@ -535,6 +589,64 @@ mod tests {
         );
         assert!(!r.has_errors(), "{:?}", r.issues);
         assert_eq!(r.warning_count(), 1, "{:?}", r.issues);
+    }
+
+    #[test]
+    fn user_ids_warn_only_when_several_issuers_are_trusted() {
+        let text = concat!(
+            "// User::\"in_comment\" is ignored\n",
+            "@id(\"p\")\n",
+            "permit(principal in User::\"alice\", action == Action::\"github/read_file\", resource)\n",
+            "when { principal in User :: \"bob\" && context.originating_user.subject != \"User::\\\"s\\\"\"\n",
+            "  && context.originating_user.issuer != \"User::\" };\n",
+            "permit(principal, action == Action::\"github/read_file\", resource);\n",
+        );
+        let off = lint(text, &schema());
+        assert!(off.issues.is_empty(), "{:?}", off.issues);
+
+        let on = lint_with_options(
+            text,
+            &schema(),
+            LintOptions {
+                many_user_issuers: true,
+                ..Default::default()
+            },
+        );
+        assert!(!on.has_errors(), "{:?}", on.issues);
+        let users: Vec<&LintIssue> = on.issues.iter().filter(|i| i.stage == "users").collect();
+        assert_eq!(users.len(), 2, "{:?}", on.issues);
+        assert_eq!(on.warning_count(), 2, "{:?}", on.issues);
+        assert!(users.iter().all(|i| i.severity == LintSeverity::Warning));
+        assert!(users.iter().all(|i| i.policy_id.as_deref() == Some("p")));
+        assert_eq!((users[0].line, users[0].column), (Some(3), Some(21)));
+        assert_eq!((users[1].line, users[1].column), (Some(4), Some(21)));
+        assert!(
+            users[0].message.contains("`User::\"alice\"`"),
+            "{}",
+            users[0].message
+        );
+        assert!(users[0].message.contains("context.originating_user.issuer"));
+        assert!(
+            users[1].message.contains("`User::\"bob\"`"),
+            "{}",
+            users[1].message
+        );
+    }
+
+    #[test]
+    fn entity_refs_match_the_bare_type_name_only() {
+        let text = concat!(
+            "permit(principal in XUser::\"a\", action, resource) when { ",
+            "AdminUser::\"b\" == AdminUser::\"b\" && NS::User::\"c\" == NS :: User::\"d\" ",
+            "&& User::\"e\" == UserX::\"f\" };\n",
+            "permit(principal, action, resource) when { User::\"g\".subject == \"x\" };",
+        );
+        let refs = entity_refs(text, "User");
+        let found: Vec<(&str, &str)> = refs
+            .iter()
+            .map(|r| (r.id.as_str(), r.policy_id.as_str()))
+            .collect();
+        assert_eq!(found, [("e", "policy0"), ("g", "policy1")]);
     }
 
     /// With tenancy on the lint refuses the ids a reload refuses there, and only then.

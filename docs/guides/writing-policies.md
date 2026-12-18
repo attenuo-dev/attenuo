@@ -29,7 +29,7 @@ Every call becomes one Cedar request.
 
 The action names the server as well as the tool. `action == Action::"github/read_file"` matches `read_file` on the upstream mounted as `github` and nothing else: a second upstream that also has a `read_file` tool (a malicious one, say) is not covered by that permit. To write a rule for every tool of one server, use the resource: `resource in Server::"github"`. To write one for every tool everywhere, leave `action` unconstrained or use `action in Action::"invoke"`.
 
-The principal is an `Agent`, and an agent is `in` the originating `User` and in every earlier agent of the chain. So `principal in User::"alice"` and `principal in Agent::"planner"` both work, the latter matching `planner` and anything it delegated to.
+The principal is an `Agent`, and an agent is `in` the originating `User` and in every earlier agent of the chain. So `principal in User::"alice"` and `principal in Agent::"planner"` both work, the latter matching `planner` and anything it delegated to. The `User` id is the user's `sub` alone, without the issuer: when the server trusts more than one issuer, read [Users with the same `sub` at two issuers](#users-with-the-same-sub-at-two-issuers).
 
 `resource` carries `readonly`, `sensitive`, `destructive` and `outbound`, taken from the catalog (below). `principal.chain_depth` is the 1-based position of the agent in the chain.
 
@@ -39,6 +39,20 @@ Four things trip people up:
 - **Action names are exact.** `Action::"github/read_*"` is not valid. To say "every read-only tool", tag tools in the catalog and test `resource.readonly`.
 - **Actions name their server.** `Action::"read_file"` on its own (a *bare* action, the form before 2026-10-23) is rejected: it fails validation, and `attenuo policy lint` reports it as `error[actions]` with the line to fix. See [Migrating from bare actions](#migrating-from-bare-actions).
 - **Give every policy an `@id`.** That id is what appears in audit records and in test reports. Without it Cedar names policies `policy0`, `policy1`, ... by position, which changes when you reorder the file.
+
+### Users with the same `sub` at two issuers
+
+`User::"alice"` is the user whose `sub` is `alice`. The issuer is not part of the id. With one trusted issuer that is one person. When the server trusts more than one issuer (two `[[idps]]` entries, or an `[[idps]]` entry and a `[[wag_issuers]]` entry, with different `issuer` values), two different people with the same `sub` at two issuers are the same `User` to a policy, and `principal in User::"alice"` matches both.
+
+To mean one issuer's user, check the issuer as well. It is in `context.originating_user.issuer` (and in the `User` entity's `issuer` attribute):
+
+```cedar
+@id("alice_reads")
+permit(principal in User::"alice", action == Action::"github/read_file", resource)
+when { context.originating_user.issuer == "https://idp.example.com" };
+```
+
+`attenuo policy lint --config server.toml` warns on every `User::"<sub>"` (stage `users`) when the config trusts more than one issuer, and `attenuo policy check` does the same against the running server. The warning does not change the exit code. [Per-user windows](#limits-per-user-across-runs) are not affected: they key on the issuer and the `sub` together.
 
 ## The catalog
 
@@ -573,7 +587,7 @@ The same runner is available as a library, `attenuo_policy::testing`, for tests 
 attenuo policy lint policy.cedar --config server.toml [--schema] [--json]
 ```
 
-Parses the file, flags bare (not server-scoped) actions, and validates it against the schema generated from the catalog in `--config`, printing each problem as `file:line:col: error[stage]: message`. Exit `0` clean, `2` errors. `--schema` also prints the schema it validated against, which is the quickest way to see which actions and argument names are declared. Without `--config` the tools are declared from the policy's own `<server>/<tool>` action names, so a correct policy passes; `context.input` and the user attributes are not declared, so "impossible policy" warnings are dropped for policies that read them, and a `note:` says that `resource.readonly`, `resource.sensitive` and input types were not checked, and bare or malformed action names are listed as not declared. Pass `--config` for the full check of the policy. It does not run the server's start-up checks on the configuration, so a configuration that passes can still refuse to start ([CLI reference](../reference/cli.md#policy-lint-policy)).
+Parses the file, flags bare (not server-scoped) actions, warns on `User::"<sub>"` when `--config` trusts more than one issuer ([why](#users-with-the-same-sub-at-two-issuers)), and validates it against the schema generated from the catalog in `--config`, printing each problem as `file:line:col: error[stage]: message`. Exit `0` clean, `2` errors. `--schema` also prints the schema it validated against, which is the quickest way to see which actions and argument names are declared. Without `--config` the tools are declared from the policy's own `<server>/<tool>` action names, so a correct policy passes; `context.input` and the user attributes are not declared, so "impossible policy" warnings are dropped for policies that read them, and a `note:` says that `resource.readonly`, `resource.sensitive` and input types were not checked, and bare or malformed action names are listed as not declared. Pass `--config` for the full check of the policy. It does not run the server's start-up checks on the configuration, so a configuration that passes can still refuse to start ([CLI reference](../reference/cli.md#policy-lint-policy)).
 
 ### In CI
 

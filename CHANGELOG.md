@@ -8,6 +8,14 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ## [Unreleased]
 
+### Added
+
+- `attenuo policy lint --config` and `attenuo policy check` (`GET /admin/policies/check`) warn on every `User::"<sub>"` in a policy (stage `users`) when the server trusts more than one issuer of originating users (distinct `issuer` values across `[[idps]]` and `[[wag_issuers]]`). The Cedar `User` id is the `sub` alone, so such a reference names the user with that `sub` at every trusted issuer; the warning says to check `context.originating_user.issuer` as well ([writing policies](docs/guides/writing-policies.md#users-with-the-same-sub-at-two-issuers)). It is a warning: the exit code, `ok` and what loads are unchanged. `attenuo_policy::testing::load_user_issuers_from_config` is new.
+
+### Changed
+
+- BREAKING (Rust API): `attenuo_policy::LintOptions` has a new public field, `many_user_issuers: bool`, for the warning above. Code that builds `LintOptions` with a struct literal must set it (`false` keeps the old behaviour); a literal ending in `..Default::default()` keeps working.
+
 ## [0.5.0] - 2026-12-15
 
 0.5.0 is a minor release after 0.4.1. It has no schema change: the database stays at schema version 21, so there is nothing to migrate. Three entries are marked BREAKING, all in the Rust API; config files need no change for them ([upgrade notes](docs/release/0.5.0.md#upgrade-from-041)). The one new feature a server can turn on is experimental support for draft-carleton-workload-authz-grant-02: the token endpoint can take a Workload Authorization Grant from a workload identity platform named in a `[[wag_issuers]]` entry. It is off unless such an entry is configured, and it was run only with grants signed locally, never against a real workload identity platform. The rest is groundwork that a running server cannot turn on: more of multi-tenancy (the platform chain's routes, export format v3, new CLI flags and the console's Platform records view; `[tenancy] enabled = true` is still refused at start) and the key ring of customer-held encryption keys (a config with an `[encryption]` section still refuses to start). attenuo is still pre-alpha and has not been used in production.

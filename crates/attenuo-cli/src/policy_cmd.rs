@@ -587,6 +587,17 @@ pub(crate) fn lint_with_schema(
         }
     }
     let schema = builder.schema_text();
+    // More than one issuer of originating users: `User::"<sub>"` names a user at each of
+    // them, so each reference is a warning. A config this cannot read gets a note, as
+    // `[[root_grants]]` below does; the server refuses such a config at start.
+    let many_user_issuers = match config.map(testing::load_user_issuers_from_config) {
+        None => false,
+        Some(Ok(issuers)) => issuers.len() > 1,
+        Some(Err(e)) => {
+            notes.push(format!("[[idps]] and [[wag_issuers]] not read: {e}"));
+            false
+        }
+    };
     let report = attenuo_policy::lint_with_options(
         &text,
         &schema,
@@ -594,6 +605,7 @@ pub(crate) fn lint_with_schema(
             legacy_bare_actions,
             undeclared_catalog: config.is_none(),
             platform_ids_reserved: tenancy,
+            many_user_issuers,
         },
     );
 
@@ -1096,6 +1108,79 @@ cases:
         let r = lint(&p, Some(&legacy), false, false);
         assert_eq!(r.status, Status::Ok, "{}", r.stdout);
         assert!(r.stdout.contains("warning[actions]"), "{}", r.stdout);
+    }
+
+    #[test]
+    fn lint_warns_on_user_ids_when_the_config_trusts_several_issuers() {
+        let d = tempfile::tempdir().unwrap();
+        let p = write(
+            d.path(),
+            "p.cedar",
+            "@id(\"u\")\npermit(principal in User::\"alice\", action == Action::\"github/read_file\", resource);\n",
+        );
+        let idp = |iss: &str| format!("[[idps]]\nissuer = \"{iss}\"\naudience = \"x\"\n");
+        let wag = |iss: &str| format!("[[wag_issuers]]\nissuer = \"{iss}\"\n");
+        let actor = |iss: &str| format!("[[actor_trust]]\nissuer = \"{iss}\"\naudience = \"x\"\n");
+        let a = "https://a.example";
+        let b = "https://b.example";
+        let warning = "p.cedar:2:21: warning[users] (u): `User::\"alice\"`";
+
+        // One issuer, also when it is listed twice, or as both an IdP and a WIP; an
+        // [[actor_trust]] issuer names agents, not users.
+        for (name, extra) in [
+            ("one.toml", idp(a)),
+            ("twice.toml", format!("{}{}", idp(a), idp(a))),
+            ("same_wip.toml", format!("{}{}", idp(a), wag(a))),
+            ("actor.toml", format!("{}{}", idp(a), actor(b))),
+        ] {
+            let c = write(d.path(), name, &format!("{CONFIG}{extra}"));
+            let r = lint(&p, Some(&c), false, false);
+            assert_eq!(r.status, Status::Ok, "{name}: {}", r.stdout);
+            assert!(!r.stdout.contains("warning[users]"), "{name}: {}", r.stdout);
+            assert!(
+                r.stdout.contains("0 error(s), 0 warning(s)"),
+                "{name}: {}",
+                r.stdout
+            );
+        }
+
+        // Two issuers: two IdPs, or an IdP and a WIP. A warning, and the exit code stays 0.
+        for (name, extra) in [
+            ("two.toml", format!("{}{}", idp(a), idp(b))),
+            ("wip.toml", format!("{}{}", idp(a), wag(b))),
+        ] {
+            let c = write(d.path(), name, &format!("{CONFIG}{extra}"));
+            let r = lint(&p, Some(&c), false, false);
+            assert_eq!(r.status, Status::Ok, "{name}: {}", r.stdout);
+            assert!(r.stdout.contains(warning), "{name}: {}", r.stdout);
+            assert!(
+                r.stdout.contains("0 error(s), 1 warning(s)"),
+                "{name}: {}",
+                r.stdout
+            );
+
+            let j = lint(&p, Some(&c), false, true);
+            assert_eq!(j.status, Status::Ok);
+            let v: serde_json::Value = serde_json::from_str(&j.stdout).unwrap();
+            let users: Vec<&serde_json::Value> = v["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["stage"] == "users")
+                .collect();
+            assert_eq!(users.len(), 1, "{name}: {}", j.stdout);
+            assert_eq!(users[0]["severity"], "warning");
+            assert_eq!(users[0]["policy_id"], "u");
+            assert_eq!(
+                (&users[0]["line"], &users[0]["column"]),
+                (&json!(2), &json!(21))
+            );
+        }
+
+        // Without --config the issuers are unknown and the rule is off.
+        let r = lint(&p, None, false, false);
+        assert_eq!(r.status, Status::Ok, "{}", r.stdout);
+        assert!(!r.stdout.contains("warning[users]"), "{}", r.stdout);
     }
 
     #[test]
