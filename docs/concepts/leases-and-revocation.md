@@ -49,6 +49,8 @@ Each match is revoked with its descendants, in one transaction, and expired but 
 
 So "within one lease interval" is the worst case for a silent holder. For a deliberate revoke, it is one request.
 
+The interval does not bound a copied token. Renewal needs only the token (and a proof of its key, if it is bound to one), so whoever holds a copy of an unbound token can keep its lease alive until the token's `exp`. Revoke the lease to stop it, or [bind tokens to keys](../guides/binding-tokens-to-keys.md).
+
 ## Cost and limits
 
 - Each request does a registry lookup. A shared or remote registry would add latency and a failure mode. It would still fail closed.

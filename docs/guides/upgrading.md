@@ -89,6 +89,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 ### Every BREAKING change since 0.5.0
 
 - Config: a server that listens off loopback and has an `[[agents]]` or `[[peps]]` entry holding the digest of a published example secret (`planner-secret-change-me`, `coder-secret-change-me`, `demo-planner-secret`, `demo-reviewer-secret`, `demo-auditor-secret`, `bench-secret`) no longer starts. Give each such agent a new secret (`openssl rand -hex 32`), set `secret_sha256` to `printf %s "$SECRET" | sha256sum`, and give the agent the new secret. The error names the entries.
+- Rust API: `attenuo_policy::LintOptions` has the new field `many_user_issuers` (`bool`, set it to `false`, or keep `..Default::default()`). Config files, policies and the HTTP API need no change.
 
 ## Upgrading from 0.4.1 to 0.5.0
 

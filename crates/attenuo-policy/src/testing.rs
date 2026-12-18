@@ -306,6 +306,43 @@ pub fn load_legacy_bare_actions_from_config(path: &Path) -> Result<Option<bool>,
     }
 }
 
+/// Read the distinct `issuer`s of a server config's `[[idps]]` and `[[wag_issuers]]` entries,
+/// sorted: the issuers whose users (or workloads) can be a run's originating user, compared
+/// byte for byte as the server compares `iss`. `[[actor_trust]]` names agents, not users, and
+/// is not read. A `.json` path gives an empty list without being read. For
+/// [`LintOptions::many_user_issuers`](crate::LintOptions::many_user_issuers).
+///
+/// # Errors
+///
+/// [`HarnessError::Io`] when the config cannot be read; [`HarnessError::Invalid`] when it is
+/// not TOML, or `idps` or `wag_issuers` is not a list of tables with a string `issuer`.
+pub fn load_user_issuers_from_config(path: &Path) -> Result<Vec<String>, HarnessError> {
+    if path.extension().and_then(|e| e.to_str()) == Some("json") {
+        return Ok(Vec::new());
+    }
+    let what = format!("issuers in {}", path.display());
+    let doc: toml::Table = read(path)?
+        .parse()
+        .map_err(|e: toml::de::Error| HarnessError::invalid(&what, e))?;
+    #[derive(Deserialize)]
+    struct Entry {
+        issuer: String,
+    }
+    let mut issuers = Vec::new();
+    for section in ["idps", "wag_issuers"] {
+        let Some(list) = doc.get(section) else {
+            continue;
+        };
+        let entries: Vec<Entry> = list.clone().try_into().map_err(|e: toml::de::Error| {
+            HarnessError::invalid(&what, format!("{section}: {e}"))
+        })?;
+        issuers.extend(entries.into_iter().map(|e| e.issuer));
+    }
+    issuers.sort();
+    issuers.dedup();
+    Ok(issuers)
+}
+
 /// Read the table-form capabilities of every `[[root_grants]]` entry of a server config, as
 /// [`Capability`] reads them (unknown members ignored; the server refuses them at startup).
 /// `"server:tool"` shorthands carry no constraints and are left out. A `.json` path gives an

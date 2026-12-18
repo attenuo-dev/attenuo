@@ -63,6 +63,11 @@ fn sha256_hex(s: &str) -> String {
 
 impl Harness {
     async fn start() -> Self {
+        Self::start_with(|_| {}).await
+    }
+
+    /// [`Self::start`] with `edit` applied to the config before the server is built.
+    async fn start_with(edit: impl FnOnce(&mut Config)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let policy_path = dir.path().join("policies.cedar");
         std::fs::write(&policy_path, POLICY).unwrap();
@@ -90,6 +95,7 @@ impl Harness {
                 )
             })
             .collect();
+        edit(&mut cfg);
         let (router, state) = attenuo_server::build(&cfg).unwrap();
         let server = spawn_router(router).await.unwrap();
         Self {
@@ -277,6 +283,100 @@ async fn get_policies_shows_the_loaded_set_and_follows_only_successful_reloads()
     assert_eq!(v["sha256"], sha256_hex(POLICY_V2));
     assert_eq!(v["policy_ids"], json!(["all_reads"]));
     assert_eq!(v["loaded_at"], second_loaded_at.as_str());
+}
+
+/// An `[[idps]]` entry for `issuer`. No token is presented in these tests, so its keys are
+/// never fetched.
+fn idp(issuer: &str) -> attenuo_server::config::IdpConfig {
+    attenuo_server::config::IdpConfig {
+        issuer: issuer.into(),
+        audience: String::new(),
+        jwks_url: Some(format!("{issuer}/jwks")),
+        allowed_algs: vec!["EdDSA".into()],
+        attribute_claims: vec![],
+        jwks_ttl_seconds: 300,
+        clock_skew_seconds: 0,
+        tenant: None,
+        id_jag_ceiling: None,
+        credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+        ca_pem_path: None,
+        client_ids: BTreeMap::new(),
+    }
+}
+
+/// A `[[wag_issuers]]` entry for `issuer`. No grant is presented in these tests, so its keys
+/// are never fetched.
+fn wip(issuer: &str) -> attenuo_server::config::WagIssuerConfig {
+    attenuo_server::config::WagIssuerConfig {
+        profile: "draft-carleton-workload-authz-grant-02".into(),
+        issuer: issuer.into(),
+        jwks: None,
+        jwks_url: Some(format!("{issuer}/jwks")),
+        ca_pem_path: None,
+        allowed_algs: vec!["ES256".into()],
+        subject_prefix: "wag/agents/".into(),
+        client_auth: attenuo_server::config::WagClientAuth::None,
+        platform_client: None,
+        tenant_claim: None,
+        tenant_value: None,
+        capabilities: vec![attenuo_server::config::CapSpec::Short(
+            "github:read_file".into(),
+        )],
+        attribute_claims: vec![],
+        max_assertion_lifetime_seconds: 300,
+        max_token_ttl_seconds: 300,
+        clock_skew_seconds: 60,
+        jwks_ttl_seconds: 300,
+        scopes: None,
+        require_dpop: false,
+        requests_per_minute: 0,
+    }
+}
+
+/// The check warns on `User::"<sub>"` (stage `users`) when the server trusts more than one
+/// issuer, since the id is the `sub` alone; with one issuer it does not. A warning leaves
+/// `ok` true.
+#[tokio::test]
+async fn check_warns_on_user_ids_when_several_issuers_are_trusted() {
+    let text = "@id(\"u\")\npermit(principal in User::\"alice\", action == Action::\"github/read_file\", resource);\n";
+    let (a, b) = ("https://a.test", "https://b.test");
+    // (`[[idps]]` issuers, `[[wag_issuers]]` issuers, whether the check warns)
+    for (idps, wips, warned) in [
+        (vec![], vec![], false),
+        (vec![a], vec![], false),
+        (vec![a], vec![a], false),
+        (vec![a, b], vec![], true),
+        (vec![a], vec![b], true),
+    ] {
+        let n = format!("idps {idps:?}, wag_issuers {wips:?}");
+        let h = Harness::start_with(|cfg| {
+            cfg.idps = idps.into_iter().map(idp).collect();
+            cfg.wag_issuers = wips.into_iter().map(wip).collect();
+        })
+        .await;
+        std::fs::write(&h.policy_path, text).unwrap();
+        let v = h.admin_get("/admin/policies/check").await;
+        assert_eq!(v["ok"], true, "{n}: {v}");
+        assert_eq!(v["error_count"], 0, "{n}: {v}");
+        let users: Vec<&Value> = v["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["stage"] == "users")
+            .collect();
+        if warned {
+            assert_eq!(users.len(), 1, "{n}: {v}");
+            assert_eq!(users[0]["severity"], "warning");
+            assert_eq!(users[0]["policy_id"], "u");
+            assert_eq!(
+                (&users[0]["line"], &users[0]["column"]),
+                (&json!(2), &json!(21))
+            );
+            assert_eq!(v["warning_count"], 1, "{v}");
+        } else {
+            assert!(users.is_empty(), "{n}: {v}");
+        }
+    }
 }
 
 #[tokio::test]

@@ -437,6 +437,11 @@ impl IdpRegistry {
         self.idps.is_empty()
     }
 
+    /// The `issuer` of each entry, in order.
+    pub(crate) fn issuers(&self) -> impl Iterator<Item = &str> {
+        self.idps.iter().map(|i| i.config.issuer.as_str())
+    }
+
     /// The `[idps.id_jag_ceiling]` of the IdP `issuer`, when it has one.
     pub(crate) fn id_jag_ceiling(&self, issuer: &str) -> Option<&ceiling::IdJagCeiling> {
         self.idps
