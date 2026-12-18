@@ -33,7 +33,7 @@ Without a clone, `curl -fsSL https://raw.githubusercontent.com/attenuo-dev/atten
 
 It needs only Docker with the compose plugin. The script pulls the release image `ghcr.io/attenuo-dev/attenuo:0.5.0` and the stock `python:3.12-slim` image, starts `compose.image.yml`, and plays the steps below with the CLI inside the server's container. It exits non-zero if a step comes out differently and stops the containers at the end. The release image holds no fake server, so the upstream here is `fake_github_mcp.py`, a Python script with the same three tools that echoes each call. The audit log has nine entries, as in `run.sh`; the token inspection of step 3 is left out.
 
-`KEEP=1` leaves the containers running and prints how to reach them, `ATTENUO_HOST_PORT=8081` moves the published port when 8080 is taken, and `ATTENUO_IMAGE=attenuo:dev` runs an image you built. The config is `config.docker.toml`, the one the next section describes; that section builds both images from the checkout instead. CI runs this script against the published image (job `docker-quickstart`), which is also how it was tested: the pull from GitHub's registry was not run on a developer machine.
+`KEEP=1` leaves the containers running and prints how to reach them (with the admin token and the coder's client secret of the run), `ATTENUO_HOST_PORT=8081` moves the published port when 8080 is taken, and `ATTENUO_IMAGE=attenuo:dev` runs an image you built. The config is `config.docker.toml`, the one the next section describes, with the coder's secret made at run time; that section builds both images from the checkout instead. CI runs this script against the published image (job `docker-quickstart`), which is also how it was tested: the pull from GitHub's registry was not run on a developer machine.
 
 ### Run it in Docker
 
@@ -41,12 +41,20 @@ It needs only Docker with the compose plugin. The script pulls the release image
 
 ```sh
 export ATTENUO_ADMIN_TOKEN=$(openssl rand -hex 32)
+# The coder's client secret, and a copy of config.docker.toml with its SHA-256 filled in
+export ATTENUO_CODER_SECRET=$(openssl rand -hex 24)
+export ATTENUO_DEMO_CONFIG=$(mktemp -d)/config.toml
+sed "s/@CODER_SECRET_SHA256@/$(printf %s "$ATTENUO_CODER_SECRET" | sha256sum | cut -d' ' -f1)/" \
+  examples/github-leak-demo/config.docker.toml >"$ATTENUO_DEMO_CONFIG"
+chmod 644 "$ATTENUO_DEMO_CONFIG"    # the container's user must read it
 docker compose up --build --wait     # returns once `attenuo health` passes in the server's container
 # admin commands: in the container, on the admin listener (port 9102, not published)
 docker compose exec attenuo attenuo --server http://127.0.0.1:9102 token root --subject alice --agent assistant --cap 'github:*'
 curl -s http://127.0.0.1:8080/healthz             # the main listener, from the host
 docker compose down
 ```
+
+The server listens on all interfaces inside its container, and off loopback it refuses a client secret printed in this repository. So `config.docker.toml` holds the placeholder `@CODER_SECRET_SHA256@` where the coder's `secret_sha256` goes, and the server reads the copy named by `ATTENUO_DEMO_CONFIG`. Without that variable compose mounts `config.docker.toml` itself, and the server refuses to start (`secret_sha256 must be 64 hex characters`). The coder passes `$ATTENUO_CODER_SECRET` on a token exchange (`--client-secret-stdin`, or `ATTENUO_CLIENT_SECRET`). On macOS, use `shasum -a 256` where the commands say `sha256sum`.
 
 The main port answers `/admin/*` with 404, so `token root`, `lease`, `audit` and `approval` go to port 9102 from inside the container; `token exchange`, `call` and `tools` go to 8080, from the container or from the host (`ATTENUO_SERVER=http://127.0.0.1:8080`). `scripts/compose-smoke.sh` builds both images, checks what the release image holds, and plays steps 1 to 9 this way, failing on any step that does not come out as below. It needs Docker with the compose plugin and a free `127.0.0.1:8080`; the first build compiles the workspace in release mode.
 
@@ -81,7 +89,7 @@ At the end the script prints what the fake GitHub server received: one `tools/ca
 - `config.toml`: server config with the catalog, the upstream, the admin token, alice's root grant and the `[approvals]` client id. `run.sh` rewrites the ports and the policy path in a copy.
 - `policy.cedar`: two permits, `read_file` and `create_issue` only when `repo like "alice/public-*"`; a forbid with `@obligation("approval")` that holds every `create_issue` until a person approves it (the Python, TypeScript and Claude Agent SDK examples use it); and two guard-rail forbids (sensitive tools without MFA, chains deeper than three).
 - `policy_test.yaml`: eleven cases for that policy, run by `attenuo policy test`.
-- `config.docker.toml`: the same, for `docker-compose.yml` at the repository root (run by `scripts/compose-smoke.sh`). It binds `0.0.0.0` inside the container, so the admin API gets a listener of its own (`[admin] listen = "0.0.0.0:9102"`, not published by compose), and, since that listener is not loopback either, it sets the demo-only `[dev] allow_root_mint_off_loopback`, without which the dev mint refuses to start. Never copy that line into a deployment.
+- `config.docker.toml`: the same, for `docker-compose.yml` at the repository root (run by `scripts/compose-smoke.sh`). It binds `0.0.0.0` inside the container, so the admin API gets a listener of its own (`[admin] listen = "0.0.0.0:9102"`, not published by compose), and, since that listener is not loopback either, it sets the demo-only `[dev] allow_root_mint_off_loopback`, without which the dev mint refuses to start. Never copy that line into a deployment. For the same reason the coder's `secret_sha256` is a placeholder, `@CODER_SECRET_SHA256@`, that the scripts replace with the digest of a secret made at run time ([Run it in Docker](#run-it-in-docker)); it has no `tester` agent.
 - `compose.image.yml`, `run-docker.sh`, `fake_github_mcp.py`: the demo from the published image, with a Python fake upstream ([Run it without Rust](#run-it-without-rust)).
 - `run.sh`, `transcript.md`.
 

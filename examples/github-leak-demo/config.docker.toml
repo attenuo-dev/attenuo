@@ -63,17 +63,15 @@ agent = "assistant"
 capabilities = ["github:*"]
 
 # The sub-agent that receives the delegation in step 2. Token exchanges authenticate the
-# actor ([token] require_actor_auth, on by default); run.sh passes the secret with
-# --client-secret. secret_sha256 = printf %s demo-coder-secret | sha256sum
+# actor ([token] require_actor_auth, on by default). The server listens off loopback, where
+# it refuses a client secret printed in this repository, so the secret is made at run time:
+# run-docker.sh and scripts/compose-smoke.sh make a random one, copy this file with
+# @CODER_SECRET_SHA256@ replaced by its SHA-256, and mount the copy (ATTENUO_DEMO_CONFIG).
+# Unrendered, the server refuses to start ("secret_sha256 must be 64 hex characters").
+# By hand, see README.md ("Run it in Docker").
 [[agents]]
 id = "coder"
-secret_sha256 = "f0f962bada9d92c8a30f5c55a388ce47d1074ddff4bfdb099ef67ad43003baeb"
-
-# A third agent, used by the Python SDK's integration test.
-# secret_sha256 = printf %s demo-tester-secret | sha256sum
-[[agents]]
-id = "tester"
-secret_sha256 = "4d4d01d5f4743384d7e17f557918cd0e2f81d9a46a4fcb3c8d2c851e8d08bbdf"
+secret_sha256 = "@CODER_SECRET_SHA256@"
 
 # Demo only: mounts POST /admin/root-token so step 1 works without an identity provider.
 # Real deployments leave this off and mint root tokens from an OIDC ID token or ID-JAG.

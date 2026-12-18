@@ -3732,6 +3732,64 @@ mod tests {
         AppState::from_config(&cfg).unwrap();
     }
 
+    /// The leak demo's agent secrets (`demo-coder-secret`, `demo-tester-secret`) are published
+    /// too: its loopback config is refused at a start off loopback. Its docker variant, which
+    /// listens off loopback, holds a placeholder: unrendered it does not start, and rendered
+    /// with the digest of a secret made at run time, as run-docker.sh does, it starts.
+    #[test]
+    fn a_start_off_loopback_refuses_the_leak_demo_client_secrets() {
+        use sha2::Digest as _;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let demo = root.join("examples/github-leak-demo");
+        let prepare = |text: &str| {
+            let mut cfg = Config::from_toml(text).unwrap();
+            cfg.policy.policies_path = Some(demo.join("policy.cedar"));
+            cfg.audit.sqlite_path = ":memory:".into();
+            cfg.server.listen = "0.0.0.0:8080".parse().unwrap();
+            cfg.server.public_url = Some("http://127.0.0.1:8080".into());
+            cfg.admin.token = Some(hex::encode(sha2::Sha256::digest(b"admin token for a test")));
+            cfg.dev.allow_root_mint_off_loopback = true;
+            if cfg.admin.listen.is_none() {
+                cfg.admin.listen = Some("127.0.0.1:9102".parse().unwrap());
+            }
+            cfg
+        };
+        let text = std::fs::read_to_string(demo.join("config.toml")).unwrap();
+        let err = format!(
+            "{:#}",
+            AppState::from_config(&prepare(&text))
+                .err()
+                .expect("refused")
+        );
+        assert!(err.contains("published example secret"), "{err}");
+        assert!(
+            err.contains("[[agents]] `coder`, [[agents]] `tester`"),
+            "{err}"
+        );
+        let docker = std::fs::read_to_string(demo.join("config.docker.toml")).unwrap();
+        let err = format!(
+            "{:#}",
+            AppState::from_config(&prepare(&docker))
+                .err()
+                .expect("refused")
+        );
+        assert!(
+            err.contains("[[agents]] `coder`: secret_sha256 must be 64 hex characters"),
+            "{err}"
+        );
+        for published in ["demo-coder-secret", "demo-tester-secret"] {
+            let digest = hex::encode(sha2::Sha256::digest(published.as_bytes()));
+            let cfg = prepare(&docker.replace("@CODER_SECRET_SHA256@", &digest));
+            let err = format!("{:#}", AppState::from_config(&cfg).err().expect("refused"));
+            assert!(
+                err.contains("[[agents]] `coder`: secret_sha256 is the digest"),
+                "{err}"
+            );
+        }
+        let digest = hex::encode(sha2::Sha256::digest(b"a secret made at run time"));
+        AppState::from_config(&prepare(&docker.replace("@CODER_SECRET_SHA256@", &digest))).unwrap();
+    }
+
     /// SR-64: a policy that asks for approvals with `[approvals] client_id` unset warns on a
     /// loopback listener, refuses to start off loopback, and starts there with
     /// `allow_unset_client_id`. Setting `client_id`, or loading no approval policy, is quiet.

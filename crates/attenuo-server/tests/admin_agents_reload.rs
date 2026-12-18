@@ -1555,10 +1555,14 @@ async fn idp_warnings_are_answered() {
 /// Off loopback, a reload that brings in a published example secret, as an `[[agents]]` or a
 /// `[[peps]]` entry's `secret_sha256`, is refused with the error the start gives, and the
 /// lists in force stay: the agent and the PEP in force still authenticate, the new entries do
-/// not.
+/// not. Every listed secret is tried in both places, the leak demo's coder and tester secrets
+/// among them.
 #[tokio::test]
 async fn off_loopback_a_reload_refuses_a_published_client_secret() {
     let published = attenuo_server::config::PLACEHOLDER_CLIENT_SECRETS;
+    for named in ["demo-coder-secret", "demo-tester-secret"] {
+        assert!(published.contains(&named), "{named}");
+    }
     let dir = tempfile::tempdir().unwrap();
     let public = File {
         public: true,
@@ -1568,13 +1572,17 @@ async fn off_loopback_a_reload_refuses_a_published_client_secret() {
         + &agent("worker", "worker-secret")
         + &pep("gw1", "gw1-secret");
     let h = Harness::start(write_file(dir.path(), &public, "", &base)).await;
-    for (lists, entry) in [
-        (
-            base.clone() + &agent("coder", published[0]),
-            "[[agents]] `coder`",
-        ),
-        (base.clone() + &pep("gw2", published[1]), "[[peps]] `gw2`"),
-    ] {
+    let cases = published.iter().flat_map(|&listed| {
+        [
+            (
+                base.clone() + &agent("coder", listed),
+                "[[agents]] `coder`",
+                listed,
+            ),
+            (base.clone() + &pep("gw2", listed), "[[peps]] `gw2`", listed),
+        ]
+    });
+    for (lists, entry, secret_in_file) in cases {
         write_file(dir.path(), &public, "", &lists);
         let (status, v) = h.reload_as(LEGACY).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{entry}: {v}");
@@ -1601,10 +1609,10 @@ async fn off_loopback_a_reload_refuses_a_published_client_secret() {
             h.evaluate_as_pep(&token, "gw1", "gw1-secret").await,
             StatusCode::OK
         );
-        let (status, v) = h.exchange("coder", secret("coder", published[0])).await;
+        let (status, v) = h.exchange("coder", secret("coder", secret_in_file)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{v}");
         assert_eq!(
-            h.evaluate_as_pep(&token, "gw2", published[1]).await,
+            h.evaluate_as_pep(&token, "gw2", secret_in_file).await,
             StatusCode::UNAUTHORIZED
         );
     }

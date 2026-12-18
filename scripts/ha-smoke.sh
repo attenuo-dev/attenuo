@@ -8,8 +8,11 @@
 #   RUNS=3 scripts/ha-smoke.sh           fewer failovers of each kind
 #   scripts/ha-smoke.sh --compose        the demo of deploy/compose-ha in containers instead:
 #                                        the scenario, one failover by SIGTERM and one by
-#                                        SIGKILL (needs the images attenuo:dev and attenuo:demo
-#                                        and docker compose; the host's `attenuo` CLI in $BIN)
+#                                        SIGKILL (needs the images attenuo:dev and attenuo:demo,
+#                                        docker compose, openssl and sha256sum; the host's
+#                                        `attenuo` CLI in $BIN). The coder's client secret is
+#                                        made at run time and the nodes read a copy of
+#                                        attenuo.toml with its digest filled in.
 #
 # What it does:
 #   1. Makes the roles (the repository's roles.sql) and a fresh schema, sets passwords on the
@@ -79,16 +82,31 @@ compose_smoke() {
     ATTENUO_PG_RUNTIME_B_PASSWORD=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
     ATTENUO_ADMIN_TOKEN=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
     [ -e "$dir/issuer.pem" ] && fail "$dir/issuer.pem exists: remove it first"
-    openssl genpkey -algorithm ed25519 -out "$dir/issuer.pem" 2>/dev/null
-    chmod 644 "$dir/issuer.pem"
+    # The nodes listen off loopback, where the server refuses a client secret printed in this
+    # repository: the coder's secret is made here and the nodes read a copy of attenuo.toml
+    # with its SHA-256 in place of @CODER_SECRET_SHA256@ (ATTENUO_DEMO_CONFIG).
+    export ATTENUO_DEMO_CONFIG
+    RENDERED=$(mktemp -d)
+    ATTENUO_DEMO_CONFIG="$RENDERED/attenuo.toml"
     compose_cleanup() {
         local rc=$?
         [ "$rc" -ne 0 ] && dc logs --no-color --tail 30 >&2 2>/dev/null
         dc down --volumes --remove-orphans >/dev/null 2>&1 || true
         rm -f "$COMPOSE_DIR/issuer.pem"
+        rm -rf "$RENDERED"
         exit "$rc"
     }
     trap compose_cleanup EXIT INT TERM
+    local coder_secret coder_sha
+    coder_secret=$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')
+    coder_sha=$(printf '%s' "$coder_secret" | sha256sum | cut -d' ' -f1)
+    sed "s/@CODER_SECRET_SHA256@/$coder_sha/" "$dir/attenuo.toml" >"$ATTENUO_DEMO_CONFIG"
+    grep -q "\"$coder_sha\"" "$ATTENUO_DEMO_CONFIG" || fail "attenuo.toml has no @CODER_SECRET_SHA256@"
+    # The container's user must read it; it holds a digest only.
+    chmod 755 "$RENDERED"
+    chmod 644 "$ATTENUO_DEMO_CONFIG"
+    openssl genpkey -algorithm ed25519 -out "$dir/issuer.pem" 2>/dev/null
+    chmod 644 "$dir/issuer.pem"
     say "Start Postgres, the migration and both nodes"
     dc up --detach --wait --wait-timeout 180
     local st leader standby
@@ -112,7 +130,7 @@ compose_smoke() {
     token=$(sed -n -E 's/^token +([^ ]+).*/\1/p' <<<"$out" | head -n1)
     lease=$(sed -n -E 's/^lease +([^ ]+).*/\1/p' <<<"$out" | head -n1)
     [ -n "$token" ] && [ -n "$lease" ] || fail "no root token: $out"
-    out=$(printf '%s\n' demo-coder-secret | ATTENUO_TOKEN="$token" "$BIN/attenuo" --server "$(url "$leader")" \
+    out=$(printf '%s\n' "$coder_secret" | ATTENUO_TOKEN="$token" "$BIN/attenuo" --server "$(url "$leader")" \
         token exchange --actor coder --client-secret-stdin --cap github:read_file)
     coder=$(sed -n -E 's/^token +([^ ]+).*/\1/p' <<<"$out" | head -n1)
     [ -n "$coder" ] || fail "no exchanged token"

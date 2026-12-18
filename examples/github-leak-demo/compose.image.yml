@@ -24,7 +24,9 @@ services:
       # Agent-facing listener only, on the host's loopback. Set ATTENUO_HOST_PORT if 8080 is taken.
       - "127.0.0.1:${ATTENUO_HOST_PORT:-8080}:8080"
     volumes:
-      - ./config.docker.toml:/etc/attenuo/config.toml:ro
+      # run-docker.sh mounts a copy of config.docker.toml with the digest of a secret it made
+      # at run time filled in; config.docker.toml itself does not start.
+      - ${ATTENUO_DEMO_CONFIG:-./config.docker.toml}:/etc/attenuo/config.toml:ro
       - ./policy.cedar:/etc/attenuo/policy.cedar:ro
     healthcheck:
       test: ["CMD", "attenuo", "--server", "http://127.0.0.1:8080", "health", "--timeout", "3"]

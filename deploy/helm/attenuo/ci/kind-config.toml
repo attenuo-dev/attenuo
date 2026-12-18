@@ -1,5 +1,5 @@
 # Config for the chart's cluster test (scripts/helm-smoke.sh). A DEMO: the development root
-# mint is on, and the agent secret is a published one. Never deploy this file.
+# mint is on. Never deploy this file.
 #
 # The keys the chart sets through the environment are left out: [server] listen and
 # public_url, [admin] listen, [policy] policies_path, [audit] sqlite_path and
@@ -33,10 +33,13 @@ issuer = "https://idp.example"
 agent = "assistant"
 capabilities = ["github:*"]
 
-# The secret is "demo-coder-secret".
+# The chart listens off loopback, where the server refuses a client secret printed in this
+# repository, so the secret is made at run time: scripts/helm-smoke.sh makes a random one and
+# passes a copy of this file with @CODER_SECRET_SHA256@ replaced by its SHA-256. Unrendered,
+# the server refuses to start ("secret_sha256 must be 64 hex characters").
 [[agents]]
 id = "coder"
-secret_sha256 = "f0f962bada9d92c8a30f5c55a388ce47d1074ddff4bfdb099ef67ad43003baeb"
+secret_sha256 = "@CODER_SECRET_SHA256@"
 
 [dev]
 allow_root_mint = true

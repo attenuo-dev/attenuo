@@ -70,15 +70,17 @@ pub const PLACEHOLDER_ADMIN_TOKENS: &[&str] = &[
 /// `[[agents]]` or `[[peps]]` entry whose `secret_sha256` is the SHA-256 of one of them is
 /// refused outside loopback, as [`PLACEHOLDER_ADMIN_TOKENS`] are.
 ///
-/// `demo-coder-secret` and `demo-tester-secret` are not in the list: the docker-compose demo,
-/// the compose high-availability demo and the Helm chart's CI config use them on a listener
-/// that is not loopback inside their containers.
+/// The shipped configs that listen off loopback inside a container (the docker-compose demo,
+/// the compose high-availability demo and the Helm chart's CI config) hold a placeholder where
+/// the digest goes, which their scripts replace with the digest of a secret made at run time.
 pub const PLACEHOLDER_CLIENT_SECRETS: &[&str] = &[
     "planner-secret-change-me",
     "coder-secret-change-me",
     "demo-planner-secret",
     "demo-reviewer-secret",
     "demo-auditor-secret",
+    "demo-coder-secret",
+    "demo-tester-secret",
     "bench-secret",
 ];
 
@@ -6434,8 +6436,7 @@ mod tests {
     }
 
     /// The shipped configs: the example config and the loopback demos start as they are (the
-    /// published secrets only warn there) and would be refused off loopback; the configs that
-    /// listen off loopback inside a container hold no listed secret.
+    /// published secrets only warn there) and would be refused off loopback.
     #[test]
     fn shipped_configs_and_published_client_secrets() {
         for (text, ids) in [
@@ -6444,12 +6445,16 @@ mod tests {
                 &["[[agents]] `planner`", "[[agents]] `coder`"][..],
             ),
             (
+                include_str!("../../../examples/github-leak-demo/config.toml"),
+                &["[[agents]] `coder`", "[[agents]] `tester`"][..],
+            ),
+            (
                 include_str!("../../../examples/multi-hop-demo/config.toml"),
-                &["[[agents]] `reviewer`"][..],
+                &["[[agents]] `coder`", "[[agents]] `reviewer`"][..],
             ),
             (
                 include_str!("../../../examples/idp-exchange-demo/config.toml"),
-                &["[[agents]] `planner`"][..],
+                &["[[agents]] `planner`", "[[agents]] `coder`"][..],
             ),
         ] {
             let mut cfg = Config::from_toml(text).unwrap();
@@ -6462,16 +6467,152 @@ mod tests {
                 assert!(err.contains(id), "{err}");
             }
         }
-        for text in [
-            include_str!("../../../examples/github-leak-demo/config.toml"),
-            include_str!("../../../examples/github-leak-demo/config.docker.toml"),
-            include_str!("../../../deploy/compose-ha/attenuo.toml"),
-            include_str!("../../../deploy/helm/attenuo/ci/kind-config.toml"),
+    }
+
+    /// The placeholder the off-loopback demo configs hold where the coder's digest goes.
+    const CODER_DIGEST_PLACEHOLDER: &str = "@CODER_SECRET_SHA256@";
+
+    /// The configs that listen off loopback inside a container (the docker-compose demo, the
+    /// compose high-availability demo, the Helm chart's CI config) hold a placeholder, not a
+    /// digest. Unrendered, the server refuses them wherever it listens; rendered as their
+    /// scripts do, with the digest of a secret made at run time, they pass off loopback; and
+    /// rendered with a published secret they are refused there.
+    #[test]
+    fn off_loopback_demo_configs_take_their_secret_at_run_time() {
+        for (name, text) in [
+            (
+                "config.docker.toml",
+                include_str!("../../../examples/github-leak-demo/config.docker.toml"),
+            ),
+            (
+                "compose-ha attenuo.toml",
+                include_str!("../../../deploy/compose-ha/attenuo.toml"),
+            ),
+            (
+                "kind-config.toml",
+                include_str!("../../../deploy/helm/attenuo/ci/kind-config.toml"),
+            ),
         ] {
-            let cfg = Config::from_toml(text).unwrap();
-            assert!(placeholder_client_secrets(&cfg.agents, &cfg.peps).is_empty());
-            assert!(!warns_published(&secrets_check(&cfg).unwrap()));
+            let line = format!("secret_sha256 = \"{CODER_DIGEST_PLACEHOLDER}\"");
+            assert_eq!(text.matches(line.as_str()).count(), 1, "{name}");
+            for listen in ["127.0.0.1:8080", "0.0.0.0:8080"] {
+                let mut cfg = Config::from_toml(text).unwrap();
+                cfg.server.listen = listen.parse().unwrap();
+                let err = secrets_check(&cfg).unwrap_err().to_string();
+                assert!(
+                    err.contains("[[agents]] `coder`: secret_sha256 must be 64 hex characters"),
+                    "{name} {listen}: {err}"
+                );
+            }
+            // As the chart runs it: [server] listen off loopback (set through the environment).
+            let render = |secret: &str| {
+                let mut cfg = Config::from_toml(
+                    &text.replace(CODER_DIGEST_PLACEHOLDER, &client_digest(secret)),
+                )
+                .unwrap();
+                cfg.server.listen = "0.0.0.0:8080".parse().unwrap();
+                cfg
+            };
+            let warnings = secrets_check(&render("a secret made at run time")).unwrap();
+            assert!(!warns_published(&warnings), "{name}: {warnings:?}");
+            for published in ["demo-coder-secret", "demo-tester-secret"] {
+                let err = secrets_check(&render(published)).unwrap_err().to_string();
+                assert!(
+                    err.contains("[[agents]] `coder`: secret_sha256 is the digest of a published"),
+                    "{name} {published}: {err}"
+                );
+            }
         }
+    }
+
+    /// Whether a config file's text holds the digest of a listed secret
+    /// ([`PLACEHOLDER_CLIENT_SECRETS`], in either case) while it does not set a loopback
+    /// `[server] listen` or would listen off loopback anywhere else. A file that leaves `[server] listen` out counts as off loopback:
+    /// the Helm chart sets it through the environment.
+    fn listed_digest_off_loopback(text: &str) -> bool {
+        use sha2::Digest as _;
+        let lower = text.to_ascii_lowercase();
+        let carries = PLACEHOLDER_CLIENT_SECRETS
+            .iter()
+            .any(|s| lower.contains(&hex::encode(sha2::Sha256::digest(s.as_bytes()))));
+        if !carries {
+            return false;
+        }
+        let Ok(cfg) = Config::from_toml(text) else {
+            return true;
+        };
+        let sets_listen = text
+            .parse::<toml::Table>()
+            .ok()
+            .and_then(|t| t.get("server")?.get("listen").cloned())
+            .is_some();
+        !sets_listen || cfg.listener_off_loopback().is_some()
+    }
+
+    /// No TOML file under deploy/ or examples/ that listens off loopback (or leaves `[server]
+    /// listen` to the environment) carries the digest of a listed secret, so the next demo
+    /// that runs in a container cannot bring a published secret back.
+    #[test]
+    fn no_shipped_off_loopback_toml_carries_a_listed_digest() {
+        fn tomls(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if path.is_dir() {
+                    if !matches!(name, "target" | "node_modules" | ".venv") {
+                        tomls(&path, out);
+                    }
+                } else if name.ends_with(".toml") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        tomls(&root.join("deploy"), &mut files);
+        tomls(&root.join("examples"), &mut files);
+        let names: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
+        // The walk sees the files that matter.
+        for want in [
+            "config.docker.toml",
+            "compose-ha/attenuo.toml",
+            "ci/kind-config.toml",
+            "github-leak-demo/config.toml",
+        ] {
+            assert!(names.iter().any(|n| n.ends_with(want)), "{want}: {names:?}");
+        }
+        let bad: Vec<&String> = files
+            .iter()
+            .zip(&names)
+            .filter(|(p, _)| listed_digest_off_loopback(&std::fs::read_to_string(p).unwrap()))
+            .map(|(_, n)| n)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "off loopback with a published secret: {bad:?}"
+        );
+        // The guard itself: a rendered container config with a listed digest is caught, in
+        // either case, also with no [server] listen (the chart's file); the loopback demo
+        // with its published secrets is not.
+        let docker = include_str!("../../../examples/github-leak-demo/config.docker.toml");
+        let kind = include_str!("../../../deploy/helm/attenuo/ci/kind-config.toml");
+        for secret in ["demo-coder-secret", "demo-tester-secret"] {
+            let digest = client_digest(secret);
+            for text in [docker, kind] {
+                let rendered = text.replace(CODER_DIGEST_PLACEHOLDER, &digest);
+                assert!(listed_digest_off_loopback(&rendered), "{secret}");
+                let upper = text.replace(CODER_DIGEST_PLACEHOLDER, &digest.to_ascii_uppercase());
+                assert!(listed_digest_off_loopback(&upper), "{secret}");
+                let random = text.replace(
+                    CODER_DIGEST_PLACEHOLDER,
+                    &client_digest("a secret made at run time"),
+                );
+                assert!(!listed_digest_off_loopback(&random), "{secret}");
+            }
+        }
+        assert!(!listed_digest_off_loopback(include_str!(
+            "../../../examples/github-leak-demo/config.toml"
+        )));
     }
 
     /// ADR-0016: `[[admin.operators]]` parse, and startup refuses bad names, duplicate names,
