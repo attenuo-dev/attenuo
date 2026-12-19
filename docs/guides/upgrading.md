@@ -110,6 +110,7 @@ Two new limits are on by default and count per peer address: `[limits] token_una
 - Behaviour: an AuthZEN evaluation whose server and tool members disagree is now 400 `authzen_name_mismatch`. Make the PEP send one server and one tool, with `resource.id` as `<server>/<tool>` or `<server>`, or leave the extra members out.
 - Behaviour: an ID token or ID-JAG whose `sub` is empty, over 255 bytes, holds a control or invisible formatting character, or starts or ends with white space is now refused with `invalid_subject`. Check that your IdP's subjects meet this rule before you upgrade.
 - Behaviour: a client that sends the proxy a JSON-RPC batch of more than 256 messages now gets `400` `batch_too_large` for the whole batch, and nothing of it is forwarded. MCP revisions from 2025-06-18 on have no batches; a client of 2025-03-26 that sends longer ones must split them.
+- Behaviour: an MCP server that answers a request with a URL elicitation error (`-32042`, or any error with `data.elicitations`) now has that answer replaced by the proxy's `-32003` `upstream_request_refused` error, with none of its text or URLs. If you trust a server to send its users to URLs, set `allow_elicitation = true` in its `[[upstreams]]` entry (for a tenant, in the tenant's file), then restart (a tenants reload for a tenant). Watch `proxy_upstream_requests_refused_total{kind="elicitation"}`.
 
 ## Upgrading from 0.4.1 to 0.5.0
 

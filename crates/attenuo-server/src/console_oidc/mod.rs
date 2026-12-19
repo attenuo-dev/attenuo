@@ -445,6 +445,7 @@ impl ConsoleOidc {
             .map_err(|e| {
                 idp_warn(
                     "discovery",
+                    &self.section.issuer,
                     &e,
                     "console sign-in: the provider's discovery failed",
                 );
@@ -453,6 +454,7 @@ impl ConsoleOidc {
         let d = Arc::new(self.read_discovery(&doc).map_err(|e| {
             idp_warn(
                 "discovery_refused",
+                &self.section.issuer,
                 &e,
                 "console sign-in: the discovery document is refused",
             );
@@ -511,6 +513,7 @@ impl ConsoleOidc {
         let unavailable = |detail: String| {
             idp_warn(
                 "token_endpoint",
+                &self.section.issuer,
                 &detail,
                 "console sign-in: the token endpoint failed",
             );
@@ -1233,9 +1236,10 @@ async fn finish_login(
         .verify_approval(&id_token, Some(&oidc.section.client_id), "", now)
         .await
         .map_err(|e| match e {
-            IntakeError::JwksUnavailable(m) => {
+            IntakeError::JwksUnavailable { detail: m, .. } => {
                 idp_warn(
                     "keys",
+                    &oidc.section.issuer,
                     &m,
                     "console sign-in: the provider's keys are unavailable",
                 );
@@ -1407,16 +1411,33 @@ async fn finish_login(
     Ok(resp)
 }
 
-/// Log that the console's identity provider failed (`what`, a fixed key) with `detail`. Each
-/// sign-in that reaches the provider while it fails would write one, at the pace of whoever
-/// opens the sign-in page: a warn line a minute per kind, with the count left out, and the rest
-/// at debug.
-fn idp_warn(what: &'static str, detail: &dyn std::fmt::Debug, message: &'static str) {
-    static LOG: attenuo_core::log_limit::LogLimit =
-        attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
-    match LOG.allow(what) {
-        Some(suppressed) => tracing::warn!(detail = ?detail, suppressed, "{message}"),
-        None => tracing::debug!(detail = ?detail, "{message}"),
+/// The bound on the lines of [`idp_warn`].
+static IDP_LOG: attenuo_core::log_limit::LogLimit =
+    attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+
+/// Log that the console's identity provider `issuer` failed (`what`, a fixed key) with
+/// `detail`. Each sign-in that reaches the provider while it fails would write one, at the
+/// pace of whoever opens the sign-in page: a warn line a minute per kind and issuer, with the
+/// count left out, and the rest at debug ([`idp_warn_at`]).
+fn idp_warn(what: &'static str, issuer: &str, detail: &dyn std::fmt::Debug, message: &'static str) {
+    idp_warn_at(&IDP_LOG, Instant::now(), what, issuer, detail, message);
+}
+
+/// [`idp_warn`] with `limit` at `now`. The key is `what` and the issuer of the configuration,
+/// so one provider's outage does not hide another's, and the keys are few.
+fn idp_warn_at(
+    limit: &attenuo_core::log_limit::LogLimit,
+    now: Instant,
+    what: &'static str,
+    issuer: &str,
+    detail: &dyn std::fmt::Debug,
+    message: &'static str,
+) {
+    match limit.allow_at(&format!("{what}\0{issuer}"), now) {
+        Some(suppressed) => {
+            tracing::warn!(issuer = ?issuer, detail = ?detail, suppressed, "{message}");
+        }
+        None => tracing::debug!(issuer = ?issuer, detail = ?detail, "{message}"),
     }
 }
 
@@ -2180,6 +2201,66 @@ pub async fn revoke_sessions(
 
 #[cfg(test)]
 mod flow_tests;
+
+#[cfg(test)]
+mod idp_log_tests {
+    use super::*;
+
+    /// The lines of a failing console identity provider are bounded per kind and issuer: a
+    /// second provider failing in the same minute writes its own line, and the next line of a
+    /// kind and issuer says how many were left out.
+    #[test]
+    fn idp_lines_are_bounded_per_kind_and_issuer() {
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .finish();
+        static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+        let limit = attenuo_core::log_limit::LogLimit::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let (a, b) = ("https://a.example", "https://b.example");
+        tracing::subscriber::with_default(sub, || {
+            idp_warn_at(&limit, at(0), "discovery", a, &"down", "discovery failed");
+            idp_warn_at(&limit, at(1), "discovery", a, &"down", "discovery failed");
+            idp_warn_at(&limit, at(2), "discovery", b, &"down", "discovery failed");
+            idp_warn_at(
+                &limit,
+                at(3),
+                "token_endpoint",
+                a,
+                &"down",
+                "token endpoint failed",
+            );
+            idp_warn_at(&limit, at(60), "discovery", a, &"down", "discovery failed");
+        });
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let warned: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
+        assert_eq!(warned.len(), 4, "{text}");
+        assert!(warned[0].contains("a.example") && warned[0].contains("discovery failed"));
+        assert!(warned[1].contains("b.example"), "{}", warned[1]);
+        assert!(warned[2].contains("token endpoint failed"), "{}", warned[2]);
+        assert!(
+            warned[3].contains("a.example") && warned[3].contains("suppressed=1"),
+            "{}",
+            warned[3]
+        );
+    }
+}
 
 #[cfg(test)]
 mod leeway_tests {

@@ -93,8 +93,10 @@ pub enum ActorTokenError {
     InvalidSpiffeId(String),
     #[error("actor_token sub `{0}` does not map to an agent")]
     UnmappedSubject(String),
-    #[error("cannot fetch the actor token issuer's keys: {0}")]
-    JwksUnavailable(String),
+    /// The keys of the `[[actor_trust]]` entry `trust` (its issuer, or `spiffe://` and its
+    /// trust domain) cannot be fetched.
+    #[error("cannot fetch the actor token issuer's keys: {detail}")]
+    JwksUnavailable { trust: String, detail: String },
 }
 
 impl ActorTokenError {
@@ -114,7 +116,7 @@ impl ActorTokenError {
             ActorTokenError::MissingClaim(_) => "actor_token_missing_claim",
             ActorTokenError::InvalidSpiffeId(_) => "actor_token_invalid_spiffe_id",
             ActorTokenError::UnmappedSubject(_) => "actor_token_unmapped_subject",
-            ActorTokenError::JwksUnavailable(_) => "jwks_unavailable",
+            ActorTokenError::JwksUnavailable { .. } => "jwks_unavailable",
         }
     }
 }
@@ -125,8 +127,12 @@ impl From<ActorTokenError> for ApiError {
         match e {
             // The fetch error names the JWKS URL and the transport failure: log it, do not
             // return it (SR-17).
-            ActorTokenError::JwksUnavailable(detail) => {
-                tracing::warn!(detail = ?detail, "actor token issuer JWKS unavailable");
+            ActorTokenError::JwksUnavailable { trust, detail } => {
+                tracing::warn!(
+                    trust = ?trust,
+                    detail = ?detail,
+                    "actor token issuer JWKS unavailable"
+                );
                 ApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "temporarily_unavailable",
@@ -145,10 +151,15 @@ impl From<ActorTokenError> for ApiError {
     }
 }
 
-impl From<JwksError> for ActorTokenError {
-    fn from(e: JwksError) -> Self {
+impl ActorTokenError {
+    /// The refusal for `e`, an error fetching or choosing a key of the entry `trust`
+    /// ([`VerifiedActor::trust`]).
+    fn from_keys(e: JwksError, trust: &str) -> Self {
         match e {
-            JwksError::Unavailable(m) => ActorTokenError::JwksUnavailable(m),
+            JwksError::Unavailable(detail) => ActorTokenError::JwksUnavailable {
+                trust: trust.to_owned(),
+                detail,
+            },
             JwksError::UnknownKid => ActorTokenError::UnknownKid,
             JwksError::MissingKid => ActorTokenError::MissingKid,
             JwksError::AlgMismatch { .. } => ActorTokenError::UnsupportedAlg(e.to_string()),
@@ -309,7 +320,11 @@ impl ActorTrustRegistry {
             .filter(|a| entry.algs.contains(a))
             .ok_or_else(|| ActorTokenError::UnsupportedAlg(alg_name.to_owned()))?;
         let kid = header.get("kid").and_then(Value::as_str);
-        let key = entry.jwks.key_for(kid, alg).await?;
+        let key = entry
+            .jwks
+            .key_for(kid, alg)
+            .await
+            .map_err(|e| ActorTokenError::from_keys(e, &entry.label))?;
 
         let mut validation = Validation::new(alg);
         validation.validate_exp = false;

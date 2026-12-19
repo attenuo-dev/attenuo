@@ -452,6 +452,8 @@ pub struct Metrics {
     /// Requests an upstream sent on its own that the proxy refused (`[[upstreams]]`
     /// `allow_sampling`, `allow_elicitation`), by [`UpstreamRequestKind::ALL`] index.
     upstream_requests_refused: [AtomicU64; UpstreamRequestKind::ALL.len()],
+    /// Client messages the proxy refused as not well-formed JSON-RPC (`malformed_message`).
+    malformed_messages: AtomicU64,
     /// `[limits]`: requests refused by the in-flight cap, by a rate limit (by
     /// [`RateLimitedBy`] and [`RateLimitCause`]), and past a deadline (by [`TimeoutKind`]).
     requests_shed: AtomicU64,
@@ -607,6 +609,7 @@ impl Default for Metrics {
             upstream_messages_withheld: AtomicU64::default(),
             responses_dropped: Default::default(),
             upstream_requests_refused: Default::default(),
+            malformed_messages: AtomicU64::default(),
             requests_shed: AtomicU64::default(),
             rate_limited: Default::default(),
             request_timeouts: Default::default(),
@@ -2207,6 +2210,7 @@ impl Metrics {
         self.render_upstream_messages_withheld(&mut out);
         self.render_responses_dropped(&mut out);
         self.render_upstream_requests_refused(&mut out);
+        self.render_malformed_messages(&mut out);
         if self.console_sso.load(Ordering::Relaxed) {
             header_lines(
                 &mut out,
@@ -3192,15 +3196,36 @@ impl Metrics {
         }
     }
 
+    /// Count `n` messages a client sent to the proxy that it refused as not well-formed
+    /// JSON-RPC (`proxy_malformed_messages_total`).
+    pub fn malformed_messages(&self, n: usize) {
+        self.malformed_messages
+            .fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    fn render_malformed_messages(&self, out: &mut String) {
+        header_lines(
+            out,
+            "proxy_malformed_messages_total",
+            "Messages a client sent to the proxy (POST /mcp/{server}, or the ext-authz route) \
+             that it refused as not well-formed JSON-RPC (malformed_message), each counted; \
+             the warn log line is bounded per upstream and minute.",
+            "counter",
+        );
+        let n = self.malformed_messages.load(Ordering::Relaxed);
+        let _ = writeln!(out, "{PREFIX}_proxy_malformed_messages_total {n}");
+    }
+
     fn render_upstream_requests_refused(&self, out: &mut String) {
         header_lines(
             out,
             "proxy_upstream_requests_refused_total",
             "Requests an upstream sent to the client on its own that the proxy refused and did \
              not relay, because the upstream's [[upstreams]] entry does not allow their kind \
-             (allow_sampling, allow_elicitation). Every refusal is counted; the deny records \
-             with reason upstream_request_refused are bounded by the record window. By kind: \
-             sampling, elicitation.",
+             (allow_sampling, allow_elicitation), and error answers asking for URL \
+             elicitation (-32042) it replaced for the same reason (kind elicitation). Every \
+             refusal is counted; the deny records with reason upstream_request_refused are \
+             bounded by the record window. By kind: sampling, elicitation.",
             "counter",
         );
         for (i, kind) in UpstreamRequestKind::ALL.iter().enumerate() {
@@ -3382,6 +3407,20 @@ mod tests {
             assert!(text.contains(&line), "{line}");
         }
         assert!(text.contains("# TYPE attenuo_proxy_responses_dropped_total counter\n"));
+    }
+
+    /// Malformed client messages are counted, the series always shown.
+    #[test]
+    fn malformed_messages_are_counted() {
+        let m = Metrics::new();
+        assert!(m
+            .render()
+            .contains("attenuo_proxy_malformed_messages_total 0\n"));
+        m.malformed_messages(3);
+        m.malformed_messages(1);
+        let text = m.render();
+        assert!(text.contains("attenuo_proxy_malformed_messages_total 4\n"));
+        assert!(text.contains("# TYPE attenuo_proxy_malformed_messages_total counter\n"));
     }
 
     /// Refused upstream requests are counted by kind, every kind shown.
