@@ -3354,11 +3354,13 @@ impl ProxySection {
 ///   streams must stay open) and `/admin/*` (an audit verify or export of a large log may take
 ///   longer); past it the answer is `503` with `Retry-After`.
 /// - `token_requests_per_minute`, `token_unauthenticated_requests_per_minute`,
-///   `mcp_requests_per_minute` and `authzen_search_requests_per_minute` are per-caller
-///   fixed-window rate limits, off (0) by default: `POST /token` per authenticated agent,
-///   `POST /token` requests that authenticated no agent per peer address, `/mcp/{server}` per
-///   run (the chain's root lease), and `POST /access/v1/search/action` per run, in a table of
-///   its own. Over the limit the answer is `429` with `Retry-After`.
+///   `admin_failed_auth_per_minute`, `mcp_requests_per_minute` and
+///   `authzen_search_requests_per_minute` are per-caller fixed-window rate limits: `POST
+///   /token` per authenticated agent, `POST /token` requests that authenticated no agent per
+///   peer address (default 1200), failed admin sign-ins per peer address (default 60),
+///   `/mcp/{server}` per run (the chain's root lease), and `POST /access/v1/search/action` per
+///   run, in a table of its own; the others are off (0) by default. Over the limit the answer
+///   is `429` with `Retry-After`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsSection {
@@ -3386,9 +3388,17 @@ pub struct LimitsSection {
     /// `POST /token` requests per minute per peer address (IPv6 by /64) that authenticated no
     /// agent: refused before authentication, failed it, or (with `[token] require_actor_auth =
     /// false`) sent no credentials. Once a peer has used them up, every `POST /token` from it
-    /// is refused until the minute ends. 0 (the default) turns it off; at most 1000000.
-    #[serde(default)]
+    /// is refused until the minute ends. 0 turns it off. Default 1200, at most 1000000.
+    #[serde(default = "default_token_unauthenticated_requests_per_minute")]
     pub token_unauthenticated_requests_per_minute: u64,
+    /// Failed admin sign-ins per minute per peer address (IPv6 by /64): a bearer token on an
+    /// admin route (the admin API, `[admin] listen`, the console) that is no admin credential
+    /// there, or an expired operator's. A request with no bearer is not counted, and neither is
+    /// a request that signs in. Once a peer has used them up, every admin request from it is
+    /// refused (`429` `admin_auth_rate_limited`) until the minute ends, a right token
+    /// included. 0 turns it off. Default 60, at most 1000000.
+    #[serde(default = "default_admin_failed_auth_per_minute")]
+    pub admin_failed_auth_per_minute: u64,
     /// Requests per minute to `/mcp/{server}` per run (the delegation chain's root lease),
     /// counted once the token and its DPoP proof have verified. 0 (the default) turns it off;
     /// at most 1000000.
@@ -3431,6 +3441,15 @@ pub const DEFAULT_RATE_LIMIT_MAX_KEYS: u64 = 10_000;
 /// sends to one run (progress and log notifications included), and a bound on what one stream
 /// can make the log write.
 pub const DEFAULT_UPSTREAM_MESSAGES_PER_MINUTE: u64 = 600;
+/// Default `[limits] token_unauthenticated_requests_per_minute`: twenty a second from one
+/// address. Only requests that authenticate no agent count, so an honest cluster behind one
+/// NAT, load balancer or reverse proxy, where every agent has the same peer address, uses
+/// none of it while its agents sign in; a few misconfigured agents retrying, even every
+/// second, stay far below it. A flood of wrong credentials from one address is held to it.
+pub const DEFAULT_TOKEN_UNAUTHENTICATED_REQUESTS_PER_MINUTE: u64 = 1_200;
+/// Default `[limits] admin_failed_auth_per_minute`: one a second from one address, far more
+/// than people and scripts with a mistyped or stale token make, and a bound on guessing.
+pub const DEFAULT_ADMIN_FAILED_AUTH_PER_MINUTE: u64 = 60;
 /// Largest `[limits] max_in_flight` and largest per-minute rate.
 pub const MAX_LIMITS_COUNT: u64 = 1_000_000;
 
@@ -3458,6 +3477,14 @@ fn default_upstream_messages_per_minute() -> u64 {
     DEFAULT_UPSTREAM_MESSAGES_PER_MINUTE
 }
 
+fn default_token_unauthenticated_requests_per_minute() -> u64 {
+    DEFAULT_TOKEN_UNAUTHENTICATED_REQUESTS_PER_MINUTE
+}
+
+fn default_admin_failed_auth_per_minute() -> u64 {
+    DEFAULT_ADMIN_FAILED_AUTH_PER_MINUTE
+}
+
 impl Default for LimitsSection {
     fn default() -> Self {
         Self {
@@ -3466,7 +3493,9 @@ impl Default for LimitsSection {
             request_body_timeout_seconds: DEFAULT_REQUEST_BODY_TIMEOUT_SECONDS,
             request_timeout_seconds: DEFAULT_REQUEST_TIMEOUT_SECONDS,
             token_requests_per_minute: 0,
-            token_unauthenticated_requests_per_minute: 0,
+            token_unauthenticated_requests_per_minute:
+                DEFAULT_TOKEN_UNAUTHENTICATED_REQUESTS_PER_MINUTE,
+            admin_failed_auth_per_minute: DEFAULT_ADMIN_FAILED_AUTH_PER_MINUTE,
             mcp_requests_per_minute: 0,
             authzen_search_requests_per_minute: 0,
             upstream_messages_per_minute: DEFAULT_UPSTREAM_MESSAGES_PER_MINUTE,
@@ -3513,6 +3542,12 @@ impl LimitsSection {
             (
                 "token_unauthenticated_requests_per_minute",
                 self.token_unauthenticated_requests_per_minute,
+                0,
+                MAX_LIMITS_COUNT,
+            ),
+            (
+                "admin_failed_auth_per_minute",
+                self.admin_failed_auth_per_minute,
                 0,
                 MAX_LIMITS_COUNT,
             ),
@@ -5755,11 +5790,12 @@ mod tests {
             (
                 l.token_requests_per_minute,
                 l.token_unauthenticated_requests_per_minute,
+                l.admin_failed_auth_per_minute,
                 l.mcp_requests_per_minute,
                 l.authzen_search_requests_per_minute,
                 l.rate_limit_max_keys,
             ),
-            (0, 0, 0, 0, 10_000)
+            (0, 1_200, 60, 0, 0, 10_000)
         );
         l.check().unwrap();
         // The edges of each range are accepted.
@@ -5767,10 +5803,19 @@ mod tests {
             "[limits]\nmax_in_flight = 0\nheader_read_timeout_seconds = 300\n\
              request_body_timeout_seconds = 1\nrequest_timeout_seconds = 3600\n\
              mcp_requests_per_minute = 1000000\nauthzen_search_requests_per_minute = 1000000\n\
+             token_unauthenticated_requests_per_minute = 0\n\
+             admin_failed_auth_per_minute = 1000000\n\
              rate_limit_max_keys = 100\n",
         )
         .unwrap();
         edges.limits.check().unwrap();
+        let over = Config::from_toml("[limits]\nadmin_failed_auth_per_minute = 1000001\n").unwrap();
+        assert!(over
+            .limits
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("admin_failed_auth_per_minute"));
     }
 
     /// The section digests an agents reload compares: the example (every section in use)

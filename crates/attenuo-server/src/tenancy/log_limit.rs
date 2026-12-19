@@ -31,7 +31,7 @@ impl LogLimit {
         self.allow_at(key, Instant::now())
     }
 
-    fn allow_at(&self, key: &str, now: Instant) -> Option<u64> {
+    pub(crate) fn allow_at(&self, key: &str, now: Instant) -> Option<u64> {
         let mut seen = self
             .seen
             .lock()

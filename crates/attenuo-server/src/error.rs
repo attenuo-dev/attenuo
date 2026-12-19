@@ -68,6 +68,10 @@ pub struct ApiError {
     /// of a 410 `audit_pruned` (`pruned_through`, `prune_seq`, `first`).
     /// Boxed: most answers have none, and an `ApiError` stays small.
     pub extra: Option<Box<serde_json::Map<String, Value>>>,
+    /// A failed client authentication this answer refuses, for the failed sign-in counters and
+    /// log ([`crate::failed_auth`]). Never sent: it goes into the response's extensions only,
+    /// and two answers that differ only in it are equal.
+    pub(crate) failed_client: crate::failed_auth::Unsent,
 }
 
 impl ApiError {
@@ -105,7 +109,15 @@ impl ApiError {
             decision_id: None,
             retry_after: None,
             extra: None,
+            failed_client: crate::failed_auth::Unsent::default(),
         }
+    }
+
+    /// Mark this answer as the refusal of a failed client authentication (see
+    /// [`Self::failed_client`]).
+    pub(crate) fn with_failed_client(mut self, failed: crate::failed_auth::FailedClient) -> Self {
+        self.failed_client = crate::failed_auth::Unsent(Some(Box::new(failed)));
+        self
     }
 
     /// Add the member `key` to the body (never one of `error`, `code`, `detail`,
@@ -222,6 +234,9 @@ impl IntoResponse for ApiError {
             body["decision_id"] = id.to_string().into();
         }
         let mut resp = (self.status, Json(body)).into_response();
+        if let Some(failed) = self.failed_client.0 {
+            resp.extensions_mut().insert(*failed);
+        }
         if let Some(v) = self
             .decision_id
             .and_then(|id| axum::http::HeaderValue::from_str(&id.to_string()).ok())

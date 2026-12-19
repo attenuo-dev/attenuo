@@ -28,7 +28,7 @@ use super::extract::{param, Body, Path, Query};
 use super::page;
 use super::{audit_admin, bearer_of, record_revocation, Slack, REASON_ADMIN_ACTION};
 use crate::error::ApiError;
-use crate::metrics::RefundSource;
+use crate::metrics::{AdminAuthFailure, RefundSource};
 use crate::notify::LeaseRevocation;
 use crate::operators::{
     reaches, required_role, route_scope, AdminIdentity, AdminRole, AuthFailure,
@@ -150,7 +150,7 @@ pub async fn require_admin(
 ) -> Response {
     let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
     let routed = prefixed.then_some(&tenant);
-    let identity = match authenticate_bearer(&state, req.headers(), routed) {
+    let identity = match authenticate_bearer(&state, req.headers(), req.extensions(), routed) {
         Ok(identity) => identity,
         Err(resp) => return *resp,
     };
@@ -213,9 +213,18 @@ pub(crate) fn check_scope(
 /// does not exist, so a caller with a token cannot tell from the answer whether the tenant
 /// exists (the response time is not made equal). A request with no token there answers 401,
 /// as anywhere; the tenant's own expired operator answers 401 with the expiry reason.
+///
+/// Failed sign-ins are counted, logged and limited per peer address (`extensions` holds the
+/// request's peer, [`crate::failed_auth::request_peer`]): a peer over `[limits]
+/// admin_failed_auth_per_minute` is answered `429` `admin_auth_rate_limited` before its token
+/// is looked at ([`crate::limits::Limits::admin_gate`]), and every bearer that is no
+/// credential, or an expired operator's, counts against its peer
+/// ([`crate::limits::Limits::admin_failed`]). A request with no bearer is counted in the
+/// metrics only, and a request that signs in is not counted at all.
 pub(crate) fn authenticate_bearer(
     state: &AppState,
     headers: &axum::http::HeaderMap,
+    extensions: &axum::http::Extensions,
     routed: Option<&attenuo_core::TenantId>,
 ) -> Result<AdminIdentity, Box<Response>> {
     // One snapshot per request: a reload that swaps the set meanwhile does not affect it.
@@ -233,6 +242,12 @@ pub(crate) fn authenticate_bearer(
             .into_response(),
         ));
     }
+    let peer = crate::failed_auth::request_peer(extensions);
+    let clock = std::time::Instant::now();
+    let gate = state
+        .limits
+        .admin_gate(&peer, clock)
+        .map_err(|e| Box::new(e.into_response()))?;
     let now = state.now();
     let identity = match bearer {
         Ok(Some(token)) => creds.authenticate(token, now),
@@ -244,6 +259,14 @@ pub(crate) fn authenticate_bearer(
     };
     drop(creds);
     identity.map_err(|failure| {
+        let counted = match (&failure, bearer_of(headers)) {
+            (AuthFailure::Expired { .. }, _) => AdminAuthFailure::Expired,
+            (AuthFailure::Unknown, Ok(None)) => AdminAuthFailure::Missing,
+            (AuthFailure::Unknown, _) => AdminAuthFailure::Invalid,
+        };
+        if let Some(refusal) = state.limits.admin_failed(&gate, counted, &peer, clock) {
+            return Box::new(refusal.into_response());
+        }
         if hide && !own_expired {
             return Box::new(crate::tenancy::routes::tenant_unknown().into_response());
         }

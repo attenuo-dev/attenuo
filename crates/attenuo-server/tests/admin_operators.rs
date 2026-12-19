@@ -452,7 +452,9 @@ fn entry(name: &str, token: &str, role: &str, expires_at: Option<&str>) -> Strin
 
 /// Write `<dir>/attenuo.toml` with `[admin] token` (when `legacy` is set) and `operators`
 /// (TOML entries), and return its path. The file is replaced in one rename, so a reload never
-/// reads half of it.
+/// reads half of it. `[limits] admin_failed_auth_per_minute` is off: the tests
+/// send many refused tokens from the loopback address (an operator removed by a reload while
+/// requests with its token run), and that limit has tests of its own (`tests/limits.rs`).
 fn write_config(dir: &Path, legacy: Option<&str>, operators: &str) -> std::path::PathBuf {
     let path = dir.join("attenuo.toml");
     let tmp = dir.join("attenuo.toml.tmp");
@@ -461,7 +463,7 @@ fn write_config(dir: &Path, legacy: Option<&str>, operators: &str) -> std::path:
         &tmp,
         format!(
             "[issuer]\nprivate_key_pem_path = \"{}\"\n\n[audit]\nsqlite_path = \"{}\"\n\n\
-             [admin]\n{token}\n{operators}",
+             [limits]\nadmin_failed_auth_per_minute = 0\n\n[admin]\n{token}\n{operators}",
             dir.join("keys/issuer.pem").display(),
             dir.join("audit.sqlite").display(),
         ),
