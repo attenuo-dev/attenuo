@@ -443,11 +443,19 @@ impl ConsoleOidc {
         let doc = jwks::fetch_json(&self.http, &url, jwks::MAX_JWKS_BYTES)
             .await
             .map_err(|e| {
-                tracing::warn!(detail = ?e, "console sign-in: the provider's discovery failed");
+                idp_warn(
+                    "discovery",
+                    &e,
+                    "console sign-in: the provider's discovery failed",
+                );
                 Refusal::IdpUnavailable
             })?;
         let d = Arc::new(self.read_discovery(&doc).map_err(|e| {
-            tracing::warn!(detail = ?e, "console sign-in: the discovery document is refused");
+            idp_warn(
+                "discovery_refused",
+                &e,
+                "console sign-in: the discovery document is refused",
+            );
             Refusal::IdpUnavailable
         })?);
         *self.discovery.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -501,7 +509,11 @@ impl ConsoleOidc {
             .send()
             .await;
         let unavailable = |detail: String| {
-            tracing::warn!(detail = ?detail, "console sign-in: the token endpoint failed");
+            idp_warn(
+                "token_endpoint",
+                &detail,
+                "console sign-in: the token endpoint failed",
+            );
             Refusal::IdpUnavailable
         };
         let mut resp = sent.map_err(|e| unavailable(jwks::error_chain(&e.without_url())))?;
@@ -895,15 +907,15 @@ fn mapped_claims(read: &[String], claims: &Map<String, Value>) -> Map<String, Va
 
 /// The log of ID tokens refused for a reason the provider, not the browser, has to fix: at most
 /// one line per issuer and reason a minute.
-static REFUSED_ID_TOKEN_LOG: crate::tenancy::log_limit::LogLimit =
-    crate::tenancy::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+static REFUSED_ID_TOKEN_LOG: attenuo_core::log_limit::LogLimit =
+    attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
 
 /// Log, within `limit`, a sign-in or step-up refused because the provider's ID token has a
 /// `sub` this server cannot use, or a header with `crit`: every sign-in through that provider
 /// fails the same way until it is fixed there. Names the reason and the console's `issuer`,
 /// never the token or its `sub`. Returns whether a line was written.
 fn warn_unusable_id_token(
-    limit: &crate::tenancy::log_limit::LogLimit,
+    limit: &attenuo_core::log_limit::LogLimit,
     issuer: &str,
     e: &IntakeError,
 ) -> bool {
@@ -1254,7 +1266,11 @@ async fn finish_login(
         .await
         .map_err(|e| match e {
             IntakeError::JwksUnavailable(m) => {
-                tracing::warn!(detail = ?m, "console sign-in: the provider's keys are unavailable");
+                idp_warn(
+                    "keys",
+                    &m,
+                    "console sign-in: the provider's keys are unavailable",
+                );
                 Refusal::IdpUnavailable
             }
             e => {
@@ -1308,7 +1324,7 @@ async fn finish_login(
     let now_s = now.unix_timestamp();
     // Not ahead of the clock by more than the leeway, as at a step-up: the step-up gate would
     // otherwise read a sign-in from a clock ahead as recent for longer.
-    if auth_time.is_some_and(|t| t > now_s.saturating_add(CLOCK_STEP_SECONDS)) {
+    if auth_time.is_some_and(|t| auth_time_ahead(t, now_s)) {
         return Err(refuse(Refusal::IdTokenInvalid("auth_time_in_the_future")).await);
     }
     let roles = oidc.roles();
@@ -1426,6 +1442,32 @@ async fn finish_login(
     Ok(resp)
 }
 
+/// Log that the console's identity provider failed (`what`, a fixed key) with `detail`. Each
+/// sign-in that reaches the provider while it fails would write one, at the pace of whoever
+/// opens the sign-in page: a warn line a minute per kind, with the count left out, and the rest
+/// at debug.
+fn idp_warn(what: &'static str, detail: &dyn std::fmt::Debug, message: &'static str) {
+    static LOG: attenuo_core::log_limit::LogLimit =
+        attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+    match LOG.allow(what) {
+        Some(suppressed) => tracing::warn!(detail = ?detail, suppressed, "{message}"),
+        None => tracing::debug!(detail = ?detail, "{message}"),
+    }
+}
+
+/// Is an ID token's `auth_time` ahead of the server's clock (`now`, in seconds) by more than
+/// [`CLOCK_STEP_SECONDS`]? Such a sign-in is refused: the step-up gate would read a sign-in
+/// from a clock ahead as recent for longer.
+fn auth_time_ahead(auth_time: i64, now: i64) -> bool {
+    auth_time > now.saturating_add(CLOCK_STEP_SECONDS)
+}
+
+/// Is the `auth_time` of a step-up's ID token fresh: no older than the step-up's start
+/// (`started`) and not ahead of `now`, each with [`CLOCK_STEP_SECONDS`] of leeway?
+fn step_up_fresh(auth_time: i64, started: i64, now: i64) -> bool {
+    auth_time >= started.saturating_sub(CLOCK_STEP_SECONDS) && !auth_time_ahead(auth_time, now)
+}
+
 /// The rest of a step-up's callback, after the ID token and its `nonce` verified: the ID token
 /// must have an `auth_time` no older than the step-up's start (`pending.created_at`, with
 /// [`CLOCK_STEP_SECONDS`] of leeway) and not ahead of the server's clock by more, the `acr` of
@@ -1465,9 +1507,7 @@ async fn finish_step_up(
     let Some(auth_time) = crate::idp::numeric_date(claims, "auth_time") else {
         return Err(refuse(Refusal::StepUpAuthTimeMissing).await);
     };
-    if auth_time < started.saturating_sub(CLOCK_STEP_SECONDS)
-        || auth_time > now.saturating_add(CLOCK_STEP_SECONDS)
-    {
+    if !step_up_fresh(auth_time, started, now) {
         return Err(refuse(Refusal::StepUpNotFresh).await);
     }
     let acr = claims.get("acr").and_then(Value::as_str);
@@ -2175,3 +2215,31 @@ pub async fn revoke_sessions(
 
 #[cfg(test)]
 mod flow_tests;
+
+#[cfg(test)]
+mod leeway_tests {
+    use super::*;
+
+    /// A fixed clock, a minute after the step-up started.
+    const STARTED: i64 = 1_800_000_000;
+    const NOW: i64 = STARTED + 60;
+
+    /// The leeway is exactly [`CLOCK_STEP_SECONDS`] (60) on each side: an `auth_time` 60
+    /// seconds ahead of the clock passes and 61 does not, at a first sign-in and at a step-up;
+    /// at a step-up one 60 seconds before its start passes and 61 does not.
+    #[test]
+    fn the_auth_time_leeway_is_sixty_seconds_each_way() {
+        assert_eq!(CLOCK_STEP_SECONDS, 60);
+        assert!(!auth_time_ahead(NOW + 60, NOW));
+        assert!(auth_time_ahead(NOW + 61, NOW));
+        assert!(!auth_time_ahead(i64::MIN, NOW));
+        assert!(!auth_time_ahead(i64::MAX, i64::MAX));
+        assert!(step_up_fresh(NOW + 60, STARTED, NOW));
+        assert!(!step_up_fresh(NOW + 61, STARTED, NOW));
+        assert!(step_up_fresh(STARTED - 60, STARTED, NOW));
+        assert!(!step_up_fresh(STARTED - 61, STARTED, NOW));
+        assert!(step_up_fresh(NOW, STARTED, NOW));
+        assert!(!step_up_fresh(i64::MIN, STARTED, NOW));
+        assert!(!step_up_fresh(i64::MAX, STARTED, NOW));
+    }
+}

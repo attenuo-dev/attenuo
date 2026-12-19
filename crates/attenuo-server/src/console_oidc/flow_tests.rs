@@ -1042,7 +1042,7 @@ async fn an_unusable_id_token_is_refused_and_logged_once() {
 #[test]
 fn the_unusable_id_token_warning_is_bounded_and_names_no_subject() {
     use crate::idp::IntakeError;
-    use crate::tenancy::log_limit::LogLimit;
+    use attenuo_core::log_limit::LogLimit;
     #[derive(Clone, Default)]
     struct Buf(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Buf {

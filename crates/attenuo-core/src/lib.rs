@@ -9,6 +9,8 @@
 //! - [`limits`]: run limits on a capability (`calls`, `sum`, `calls_per`, `distinct`) and the
 //!   charges a call makes against them (ADR-0010).
 //! - [`clock`]: the time source of TTL and window checks, injectable for tests.
+//! - [`log_limit`]: at most one log line per key and window, for lines written at a pace
+//!   another party sets.
 //! - [`windows`]: per-user windows across runs (run limits phase 3), read by policies as
 //!   `context.usage.user_window`.
 //! - [`names`]: what server and tool names may contain (one rule for every boundary).
@@ -47,6 +49,7 @@ pub mod fingerprint;
 pub mod jcs;
 pub mod jsonrpc;
 pub mod limits;
+pub mod log_limit;
 pub mod media;
 pub mod names;
 pub mod session_id;

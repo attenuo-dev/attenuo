@@ -86,6 +86,8 @@ On the experimental Postgres store (`[store] backend = "postgres"`) with two or 
 
 The CHANGELOG's Unreleased section is the full record. The list below has one line for every entry there marked `BREAKING`, with what you must do. `scripts/check-upgrading.py` (run in CI with the link check) fails when the CHANGELOG's Unreleased section has a `BREAKING` entry more or fewer than this list, so a new one cannot be added without a line here.
 
+Two new limits are on by default and count per peer address: `[limits] token_unauthenticated_requests_per_minute` (1200, failed `POST /token` requests) and `[limits] admin_failed_auth_per_minute` (60, failed admin sign-ins). Callers behind one reverse proxy, load balancer or NAT share one address, so one failing caller there can hold the others off for the rest of the minute: on the admin bearer API (revocation included) and on token requests. Before you upgrade such a setup, give the admin API its own listener (`[admin] listen`), or set the key to `0` and limit per client address at the proxy. Console access through SSO is not affected.
+
 ### Every BREAKING change since 0.5.0
 
 - Config: a server that listens off loopback and has an `[[agents]]` or `[[peps]]` entry holding the digest of a published example secret (`planner-secret-change-me`, `coder-secret-change-me`, `demo-planner-secret`, `demo-reviewer-secret`, `demo-auditor-secret`, `demo-coder-secret`, `demo-tester-secret`, `bench-secret`) no longer starts. Give each such agent a new secret (`openssl rand -hex 32`), set `secret_sha256` to `printf %s "$SECRET" | sha256sum`, and give the agent the new secret. The error names the entries. If you start `docker-compose.yml` or `deploy/compose-ha/docker-compose.yml` by hand, follow the new steps at the top of the file: make the coder's secret, write a copy of the config with its digest in place of `@CODER_SECRET_SHA256@`, and name the copy in `ATTENUO_DEMO_CONFIG` (`run-docker.sh` and the smoke scripts do this for you).
@@ -108,6 +110,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 - Behaviour: an AuthZEN evaluation whose server and tool members disagree is now 400 `authzen_name_mismatch`. Make the PEP send one server and one tool, with `resource.id` as `<server>/<tool>` or `<server>`, or leave the extra members out.
 - Behaviour: an AuthZEN action search whose `resource.properties.server` and `resource.id` name different servers, or where one of them is not a string, is now 400 `authzen_name_mismatch`. Send the server in one of the two members, or the same server in both.
 - Behaviour: an ID token or ID-JAG whose `sub` is empty, over 255 bytes, holds a control or invisible formatting character, or starts or ends with white space is now refused with `invalid_subject`. Check that your IdP's subjects meet this rule before you upgrade.
+- Behaviour: a client that sends the proxy a JSON-RPC batch of more than 256 messages now gets `400` `batch_too_large` for the whole batch, and nothing of it is forwarded. MCP revisions from 2025-06-18 on have no batches; a client of 2025-03-26 that sends longer ones must split them.
 
 ## Upgrading from 0.4.1 to 0.5.0
 

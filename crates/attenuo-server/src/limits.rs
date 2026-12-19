@@ -1360,10 +1360,22 @@ pub(crate) async fn deadlines(
         Ok(resp) => resp,
         Err(_) => {
             limits.metrics.request_timed_out(TimeoutKind::Handler);
-            tracing::warn!(
-                timeout_seconds = limits.request_timeout.as_secs(),
-                "request abandoned: no answer within [limits] request_timeout_seconds"
-            );
+            // At the callers' pace (a slow body is enough): a warn line a minute, with the
+            // count left out, and the rest at debug; the metric counts each.
+            static LOG: attenuo_core::log_limit::LogLimit =
+                attenuo_core::log_limit::LogLimit::new(Duration::from_secs(60));
+            let timeout_seconds = limits.request_timeout.as_secs();
+            match LOG.allow("request_timeout") {
+                Some(suppressed) => tracing::warn!(
+                    timeout_seconds,
+                    suppressed,
+                    "request abandoned: no answer within [limits] request_timeout_seconds"
+                ),
+                None => tracing::debug!(
+                    timeout_seconds,
+                    "request abandoned: no answer within [limits] request_timeout_seconds"
+                ),
+            }
             unavailable(
                 false,
                 REQUEST_TIMEOUT,

@@ -1056,6 +1056,67 @@ async fn failed_client_sign_ins_are_counted_and_logged_once_a_window() {
     assert!(!all.contains("forged=1"), "an unknown id was logged whole");
 }
 
+/// HTTP Basic credentials at `POST /token` that cannot be read (not base64, not UTF-8, no
+/// colon) are a failed sign-in like a wrong secret: answered `401` `malformed_client_auth` as
+/// before, and now counted under `reason="malformed"` and logged at warn level once a window
+/// for the address.
+#[tokio::test]
+async fn malformed_basic_credentials_are_counted_and_logged() {
+    use axum::extract::ConnectInfo;
+    use base64::Engine as _;
+    use tower::ServiceExt as _;
+    capture_logs();
+    let (router, state, _up, _dir) = router_with(|_| {}).await;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let peer = [198, 51, 100, 211];
+    for basic in [
+        "not base64!".to_owned(),
+        b64(b"no-colon-here"),
+        b64(&[0xff, 0xfe, b':', b'x']),
+    ] {
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/token")
+            .header("authorization", format!("Basic {basic}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({
+                    "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                    "subject_token": "x",
+                    "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+                    "actor": "coder",
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(std::net::SocketAddr::from((peer, 40000))));
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{basic}");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["code"], "malformed_client_auth", "{basic}: {v}");
+    }
+    assert_eq!(
+        counter(
+            &state.metrics.render(),
+            "attenuo_client_auth_failures_total{kind=\"agent\",reason=\"malformed\"}"
+        ),
+        3
+    );
+    let lines = log_lines(&["client authentication failed", "198.51.100.211"]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("WARN")
+            && lines[0].contains("reason=\"malformed\"")
+            && lines[0].contains("code=\"malformed_client_auth\""),
+        "{}",
+        lines[0]
+    );
+}
+
 /// The same for a `[[peps]]` entry at the AuthZEN routes: counted under `kind="pep"`.
 #[tokio::test]
 async fn failed_pep_sign_ins_are_counted() {

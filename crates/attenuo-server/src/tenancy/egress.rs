@@ -872,8 +872,8 @@ pub fn refusal_in<'a>(e: &'a (dyn std::error::Error + 'static)) -> Option<&'a Eg
 /// The platform's log of refusals: at most one line per tenant and stage a minute, with the
 /// count of lines left out since the last, so a tenant that probes cannot write log lines at
 /// its request rate, and the operator still sees who is refused, where and why.
-static REFUSAL_LOG: crate::tenancy::log_limit::LogLimit =
-    crate::tenancy::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+static REFUSAL_LOG: attenuo_core::log_limit::LogLimit =
+    attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
 
 /// Log, within [`REFUSAL_LOG`], that the egress rule refused a request of `tenant` at
 /// `stage` (`resolve`, `target`, `connect`). The window is per tenant, stage and whether the
@@ -967,8 +967,8 @@ struct Learnt(std::sync::Mutex<std::collections::BTreeSet<Origin>>);
 
 /// The platform's log of a key source at its bound of learnt origins: one line per tenant a
 /// minute.
-static LEARNT_FULL_LOG: crate::tenancy::log_limit::LogLimit =
-    crate::tenancy::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+static LEARNT_FULL_LOG: attenuo_core::log_limit::LogLimit =
+    attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
 
 /// How many requests to one of the server's own listeners the egress check refused, by
 /// where:
