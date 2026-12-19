@@ -603,7 +603,9 @@ impl AppState {
             })?;
         let signer = issuer.detached_signer();
         let keys = SharedKeys::new(
-            IssuerKeys::new(issuer)?.with_paths(crate::issuer_keys::KeyPaths::of(&config.issuer)),
+            IssuerKeys::new(issuer)?
+                .with_paths(crate::issuer_keys::KeyPaths::of(&config.issuer))
+                .with_max_ttl(max_ttl(config)?),
         );
         // With tenancy on, the platform guard and the tenants are read before the stores open,
         // and each tenant's key with them, so that each tenant's chain has its keys before
@@ -801,14 +803,18 @@ impl AppState {
             );
         }
         let config_sections = config.section_digests()?;
-        if config.leases.retention_seconds > 0
-            && config.leases.retention_seconds < config.issuer.default_ttl_seconds
-        {
+        // The longest lifetime of a root token, and so of any token.
+        let longest = config
+            .issuer
+            .max_ttl_seconds
+            .unwrap_or(config.issuer.default_ttl_seconds);
+        if config.leases.retention_seconds > 0 && config.leases.retention_seconds < longest {
             tracing::warn!(
                 retention_seconds = config.leases.retention_seconds,
-                default_ttl_seconds = config.issuer.default_ttl_seconds,
-                "[leases] retention_seconds is below [issuer] default_ttl_seconds: a chain can be \
-                 pruned while its token is still valid, and its renewal then fails as lease_unknown"
+                max_ttl_seconds = longest,
+                "[leases] retention_seconds is below [issuer] max_ttl_seconds (default_ttl_seconds \
+                 when unset): a chain can be pruned while its token is still valid, and its \
+                 renewal then fails as lease_unknown"
             );
         }
         metrics.watch_cluster(leadership.counters());
@@ -1578,12 +1584,33 @@ pub(crate) fn issuer_config(config: &Config) -> anyhow::Result<IssuerConfig> {
     if ttl <= 0 {
         anyhow::bail!("issuer.default_ttl_seconds must be positive");
     }
+    max_ttl(config)?;
     Ok(IssuerConfig {
         issuer: config.issuer.issuer.clone(),
         audience: config.issuer.audience.clone(),
         max_depth: config.issuer.max_depth,
         default_ttl: Duration::seconds(ttl),
     })
+}
+
+/// `[issuer] max_ttl_seconds`, the longest lifetime of a root token: `default_ttl_seconds` when
+/// unset.
+///
+/// # Errors
+///
+/// When the value is below `default_ttl_seconds` (a request that names no lifetime would get
+/// more than the cap allows), or too large to be a lifetime.
+pub(crate) fn max_ttl(config: &Config) -> anyhow::Result<Duration> {
+    let default = config.issuer.default_ttl_seconds;
+    let max = config.issuer.max_ttl_seconds.unwrap_or(default);
+    if max < default {
+        anyhow::bail!(
+            "issuer.max_ttl_seconds ({max}) is below issuer.default_ttl_seconds ({default}): \
+             raise max_ttl_seconds or lower default_ttl_seconds"
+        );
+    }
+    let secs = i64::try_from(max).context("issuer.max_ttl_seconds is too large")?;
+    Ok(Duration::seconds(secs))
 }
 
 /// Read the issuer key, or generate it (and write it if a path is configured), or connect to
@@ -3966,6 +3993,64 @@ mod tests {
         );
         cfg.issuer.lease_interval_seconds = 0;
         assert!(AppState::from_config(&cfg).is_err());
+    }
+
+    /// `[issuer] max_ttl_seconds`: `default_ttl_seconds` when unset, refused below it, and
+    /// what the keys in force cap a root token at.
+    #[test]
+    fn max_ttl_defaults_to_the_default_ttl_and_may_not_be_below_it() {
+        let mut cfg = Config::default();
+        cfg.issuer.default_ttl_seconds = 600;
+        assert_eq!(cfg.issuer.max_ttl_seconds, None);
+        let keys = AppState::from_config(&cfg)
+            .unwrap()
+            .tenants()
+            .default_tenant()
+            .keys();
+        assert_eq!(keys.max_ttl(), Duration::seconds(600));
+        assert_eq!(keys.root_ttl(None), Duration::seconds(600));
+        assert_eq!(keys.root_ttl(Some(601)), Duration::seconds(600));
+        assert_eq!(keys.root_ttl(Some(u64::MAX)), Duration::seconds(600));
+        assert_eq!(keys.root_ttl(Some(5)), Duration::seconds(5));
+
+        cfg.issuer.max_ttl_seconds = Some(600);
+        AppState::from_config(&cfg).unwrap();
+        cfg.issuer.max_ttl_seconds = Some(7200);
+        let keys = AppState::from_config(&cfg)
+            .unwrap()
+            .tenants()
+            .default_tenant()
+            .keys();
+        assert_eq!(keys.max_ttl(), Duration::seconds(7200));
+        assert_eq!(keys.root_ttl(None), Duration::seconds(600));
+        assert_eq!(keys.root_ttl(Some(7201)), Duration::seconds(7200));
+
+        for below in [599, 0] {
+            cfg.issuer.max_ttl_seconds = Some(below);
+            let err = AppState::from_config(&cfg).err().unwrap();
+            assert!(
+                format!("{err:#}").contains(&format!(
+                    "max_ttl_seconds ({below}) is below issuer.default_ttl_seconds (600)"
+                )),
+                "{err:#}"
+            );
+        }
+        cfg.issuer.max_ttl_seconds = Some(u64::MAX);
+        let err = AppState::from_config(&cfg).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("max_ttl_seconds is too large"),
+            "{err:#}"
+        );
+    }
+
+    /// The key is read from `[issuer]` in a config file, and is unset when absent.
+    #[test]
+    fn max_ttl_is_read_from_the_issuer_table() {
+        let cfg: Config =
+            toml::from_str("[issuer]\ndefault_ttl_seconds = 60\nmax_ttl_seconds = 120\n").unwrap();
+        assert_eq!(cfg.issuer.max_ttl_seconds, Some(120));
+        let cfg: Config = toml::from_str("[issuer]\n").unwrap();
+        assert_eq!(cfg.issuer.max_ttl_seconds, None);
     }
 
     #[test]

@@ -1804,6 +1804,41 @@ async fn the_default_ttl_bounds_the_token_too() {
     assert!(e <= 60, "{e}");
 }
 
+/// `[issuer] max_ttl_seconds` composes with the entry's cap: the lowest bound wins, and a
+/// higher `max_ttl_seconds` does not lengthen the token past the default or the entry's cap.
+#[tokio::test]
+async fn max_ttl_composes_with_the_entry_cap() {
+    async fn ask(h: &Harness) -> u64 {
+        let got = h
+            .redeem(
+                &h.wip.wag("a"),
+                &[
+                    ("scope", "tickets:read_ticket"),
+                    ("requested_ttl_seconds", "3600"),
+                ],
+            )
+            .await;
+        assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+        got.1["expires_in"].as_u64().unwrap()
+    }
+    // The entry's cap is the lowest.
+    let h = Harness::start(|_, cfg| {
+        cfg.issuer.default_ttl_seconds = 200;
+        cfg.issuer.max_ttl_seconds = Some(3600);
+        cfg.wag_issuers[0].max_token_ttl_seconds = 40;
+    })
+    .await;
+    assert_eq!(ask(&h).await, 40);
+    // The default is the lowest: a larger `max_ttl_seconds` does not lift it.
+    let h = Harness::start(|_, cfg| {
+        cfg.issuer.default_ttl_seconds = 50;
+        cfg.issuer.max_ttl_seconds = Some(3600);
+        cfg.wag_issuers[0].max_token_ttl_seconds = 3600;
+    })
+    .await;
+    assert_eq!(ask(&h).await, 50);
+}
+
 /// A WAG whose use cannot be recorded mints nothing: 503 `replay_store_unavailable`. The
 /// store can still be read, so the request gets past the early read of its marker and fails
 /// at the write itself.

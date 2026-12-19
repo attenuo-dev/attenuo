@@ -388,15 +388,18 @@ pub async fn reload_tenant_keys(
     let current = entry.keys().ok();
     // The `iss`, `aud` and lifetimes of the tenant's spec in force: a lifetime changed in
     // `tenant.toml` takes effect here, since a tenants reload keeps the keys it had.
-    let config = {
+    let (config, max_ttl) = {
         let others = state.tenants().others();
         let spec = others
             .entries
             .get(tenant)
             .and_then(|e| e.spec.clone())
             .ok_or_else(unknown)?;
-        crate::tenancy::keys::issuer_config(tenancy.platform(), &spec)
-            .map_err(|e| ApiError::internal(format!("{e:#}")))?
+        let internal = |e: anyhow::Error| ApiError::internal(format!("{e:#}"));
+        (
+            crate::tenancy::keys::issuer_config(tenancy.platform(), &spec).map_err(internal)?,
+            crate::tenancy::keys::max_ttl(tenancy.platform(), &spec).map_err(internal)?,
+        )
     };
     let source = tenancy.key_source().clone();
     let reading = id.clone();
@@ -405,7 +408,9 @@ pub async fn reload_tenant_keys(
             source
                 .load(&reading, config, &s.metrics, false)
                 .and_then(|issuer| {
-                    IssuerKeys::new(issuer).map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
+                    IssuerKeys::new(issuer)
+                        .map(|k| k.with_max_ttl(max_ttl))
+                        .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
                 })
         })
         .await;
@@ -580,11 +585,11 @@ pub async fn reload_tenant_keys(
         }
     };
     // The `iss`, `aud` and lifetimes changed in the tenant's spec in force: put in force too,
-    // with the same keys, so a changed `default_ttl_seconds` takes effect at this reload on
-    // every node that makes it.
+    // with the same keys, so a changed `default_ttl_seconds` or `max_ttl_seconds` takes effect
+    // at this reload on every node that makes it.
     let config_changed = current
         .as_ref()
-        .is_some_and(|k| k.issuer.config() != new.issuer.config());
+        .is_some_and(|k| k.issuer.config() != new.issuer.config() || k.max_ttl() != new.max_ttl());
     let added: Vec<String> = new_kids
         .iter()
         .filter(|k| !old_kids.contains(k))
