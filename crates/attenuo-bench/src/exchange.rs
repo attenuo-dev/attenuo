@@ -8,6 +8,8 @@
 //!   server allows one delegation per parent and actor, so ids come from [`ActorIds`], which
 //!   never repeats. The server runs with `[token] require_actor_auth = false`, so the
 //!   actor's client secret is not checked (one SHA-256 comparison per request is left out).
+//!   Such an exchange authenticates no agent, so the per-address limit of those requests
+//!   (`[limits] token_unauthenticated_requests_per_minute`) is set to 0 for the run.
 //! - `lease-renew`: M live leases (roots with 99 children each), every lease renewing at
 //!   interval T through `POST /token/renew`. Latency is measured from the time a renewal was
 //!   due, so a server that falls behind shows it. Then the time to revoke the root of a
@@ -601,6 +603,10 @@ async fn start_server_once(
     );
     // The actor id of an exchange is asserted, so every request can name a fresh one.
     cfg.push_str("\n[token]\nrequire_actor_auth = false\n");
+    // With an asserted actor an exchange authenticates no agent, so it counts against the
+    // per-address limit of such requests (default 1200 a minute), and one load generator on
+    // loopback would use that up. The limit is off here: this measures throughput.
+    cfg.push_str("\n[limits]\ntoken_unauthenticated_requests_per_minute = 0\n");
     if let Some(s) = so.lease_interval {
         cfg = cfg.replace(
             "lease_interval_seconds = 86400",
@@ -1696,7 +1702,7 @@ fn meta_json(c: &Common) -> Value {
         "warmup_s": c.warmup,
         "cpu_clock_ticks_per_s": clk_tck(),
         "runs_per_cell": 1,
-        "server_config": "[token] require_actor_auth = false; loopback; HTTP/1.1 keep-alive",
+        "server_config": "[token] require_actor_auth = false; [limits] token_unauthenticated_requests_per_minute = 0; loopback; HTTP/1.1 keep-alive",
     })
 }
 

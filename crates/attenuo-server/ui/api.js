@@ -470,6 +470,10 @@ async function send(path, url, opts, method, init, stale) {
     }
   }
   if (resp.status === 401 && !opts.loginCheck) {
+    // Read the body to its end, though nothing in it is used: a body left unread keeps the
+    // request open in the browser until the page leaves, which then aborts it. This happens to
+    // the second of two reads refused at once, as a view's parallel reads after a session ends.
+    resp.arrayBuffer().catch(() => {});
     const text = refusedText();
     forgetToken();
     onUnauthorized(text);

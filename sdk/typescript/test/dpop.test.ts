@@ -159,6 +159,7 @@ describe("clients with a DPoP key", () => {
     expect(tok.dpopJkt).toBe(key.thumbprint);
     let { header, claims } = await verify(last().headers.get("dpop"));
     expect(claims.htu).toBe(`${BASE}/token`);
+    expect(await jwkThumbprint(header.jwk as Json)).toBe(key.thumbprint);
     expect(claims.ath).toBeUndefined();
     expect((last().body as Json).subject_token_dpop).toBeUndefined();
 
