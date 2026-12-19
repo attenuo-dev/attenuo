@@ -545,6 +545,17 @@ async fn which_error_answers_are_url_elicitation() {
                "data": {"elicitations": []}}),
         json!({"code": "x", "message": UPSTREAM_TEXT,
                "data": {"elicitations": null, "note": UPSTREAM_TEXT}}),
+        // The same members with their names in another case: some clients match member
+        // names without regard to case.
+        json!({"Code": -32042, "message": UPSTREAM_TEXT,
+               "Data": {"Elicitations": [UPSTREAM_TEXT]}}),
+        json!({"code": -32000, "message": UPSTREAM_TEXT,
+               "Data": {"elicitations": [UPSTREAM_TEXT]}}),
+        json!({"code": -32000, "message": UPSTREAM_TEXT,
+               "data": {"Elicitations": [UPSTREAM_TEXT]}}),
+        json!({"CODE": -32042, "message": UPSTREAM_TEXT}),
+        json!({"code": -32000, "message": UPSTREAM_TEXT,
+               "data": {"elicitation\u{17f}": [UPSTREAM_TEXT]}}),
     ];
     let relayed = [
         json!({"code": -32043, "message": "m", "data": {"x": 1}}),

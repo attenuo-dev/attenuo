@@ -86,19 +86,33 @@ const URL_ELICITATION_RECORDED_AS: &str = "elicitation/create";
 /// Is `msg` an error answer that asks the client for URL elicitation: its `error.code` is
 /// [`CODE_URL_ELICITATION_REQUIRED`] (read as a number, so `-32042.0` counts too), or its
 /// `error.data` has an `elicitations` member, whatever the code?
+///
+/// The three names are matched without regard to case, with the fold the envelope check
+/// uses: a client whose decoder matches member names that way (Go's `encoding/json`) reads
+/// `Code`, `Data` and `Elicitations` as the plain names. Every member of `error` whose name
+/// folds to `code` or `data` is looked at, so a second one in another case cannot hide the
+/// first.
 pub(crate) fn is_url_elicitation_error(msg: &Value) -> bool {
-    let Some(error) = msg.get("error") else {
+    use crate::jsonrpc::fold_name;
+    let Some(error) = msg.get("error").and_then(Value::as_object) else {
         return false;
     };
     #[allow(clippy::float_cmp, clippy::cast_precision_loss)]
-    let code = error
-        .get("code")
-        .and_then(Value::as_f64)
-        .is_some_and(|c| c == CODE_URL_ELICITATION_REQUIRED as f64);
-    code || error
-        .get("data")
-        .and_then(Value::as_object)
-        .is_some_and(|d| d.contains_key("elicitations"))
+    let is_the_code = |v: &Value| {
+        v.as_f64()
+            .is_some_and(|c| c == CODE_URL_ELICITATION_REQUIRED as f64)
+    };
+    let lists_elicitations = |v: &Value| {
+        v.as_object()
+            .is_some_and(|d| d.keys().any(|k| fold_name(k) == "elicitations"))
+    };
+    error
+        .iter()
+        .any(|(name, value)| match fold_name(name).as_str() {
+            "code" => is_the_code(value),
+            "data" => lists_elicitations(value),
+            _ => false,
+        })
 }
 
 impl Upstream {
@@ -440,6 +454,18 @@ mod tests {
             serde_json::json!({"code": -32042.0, "message": "m"}),
             serde_json::json!({"code": -32000, "data": {"elicitations": []}}),
             serde_json::json!({"data": {"elicitations": null}}),
+            // Names in another case: a decoder that matches names without regard to case
+            // reads each as the plain name.
+            serde_json::json!({"Code": -32042, "message": "m", "Data": {"Elicitations": []}}),
+            serde_json::json!({"code": -32000, "Data": {"elicitations": []}}),
+            serde_json::json!({"code": -32000, "data": {"Elicitations": []}}),
+            serde_json::json!({"CODE": -32042}),
+            serde_json::json!({"code": -32000, "data": {"elicitation\u{17f}": []}}),
+            serde_json::json!({"\u{212a}ode": -32000, "DATA": {"ELICITATIONS": 1}}),
+            // A second member in another case does not hide the first.
+            serde_json::json!({"code": -32042, "Code": -32000}),
+            serde_json::json!({"Code": -32000, "code": -32042}),
+            serde_json::json!({"data": {}, "Data": {"elicitations": []}}),
         ] {
             assert!(
                 is_url_elicitation_error(&error(refused.clone())),
@@ -452,6 +478,8 @@ mod tests {
             serde_json::json!({"code": -32000, "data": {"x": {"elicitations": []}}}),
             serde_json::json!({"code": -32000, "data": ["elicitations"]}),
             serde_json::json!("elicitations"),
+            serde_json::json!({"Code": -32043, "Data": {"x": 1}}),
+            serde_json::json!({"codes": -32042, "datas": {"elicitations": []}}),
         ] {
             assert!(
                 !is_url_elicitation_error(&error(relayed.clone())),
