@@ -90,6 +90,11 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
+      # The SDK's linter, typescript-eslint 8, accepts TypeScript below 6.1 only (its peer
+      # range), so `npm ci` fails with a newer compiler. Lift this when the linter in
+      # package.json accepts it.
+      - dependency-name: typescript
+        versions: [">=6.1.0"]
     labels: ["dependencies", "typescript"]
 
   # The example agent that CI builds and runs against the SDK (sdk-typescript.yml).
