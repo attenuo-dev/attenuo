@@ -15,7 +15,7 @@ attenuo does not log users in. It trusts your identity provider (IdP) for that, 
 
 1. A user logs in to some application you run, usually the agent platform, using standard OIDC. The application receives an **ID token**.
 2. The agent calls `POST /token` on attenuo, authenticating as itself with a client id and secret (or with a workload-identity token, see [Hop 0 with a JWT-SVID](#hop-0-with-a-jwt-svid)), and passes the ID token as the `subject_token`.
-3. attenuo finds the `[[idps]]` entry for the token's `iss`, fetches that IdP's signing keys, and verifies the token: signature, algorithm, `iss`, `aud`, `exp`, `iat`, `nbf`, `sub`.
+3. attenuo finds the `[[idps]]` entry for the token's `iss`, fetches that IdP's signing keys, and verifies the token: signature, algorithm, `iss`, `aud`, `exp`, `iat`, `nbf`, `sub`. The header must not carry `crit` (RFC 7515 section 4.1.11): attenuo understands no JWS extension, so a token with `crit` is refused with `malformed_token`. `sub` must be at most 255 bytes, with no control or invisible formatting character and no white space at either end (`invalid_subject`); the same rule holds for an ID-JAG and for a Workload Authorization Grant.
 4. It builds the **originating user** from the verified claims.
 5. It looks up the `[[root_grants]]` entry for this issuer and agent, and attenuates the request against it. If the agent asked for more than the grant allows, it fails.
 6. It issues a **root token** for that user and agent, with a lease, and writes an audit row.
@@ -705,7 +705,7 @@ An ID-JAG (Identity Assertion JWT Authorization Grant, `draft-ietf-oauth-identit
 
 What attenuo checks:
 
-- Header `typ` is `oauth-id-jag+jwt`, in any case, with or without the `application/` prefix (RFC 7515 §4.1.9).
+- Header `typ` is `oauth-id-jag+jwt`, in any case, with or without the `application/` prefix (RFC 7515 §4.1.9). The header has no `crit` (`malformed_token`).
 - `iss` is a configured `[[idps]]` issuer, and the signature verifies with that IdP's keys and one of its `allowed_algs`.
 - `aud` equals attenuo's own `[issuer] issuer`, as a string or as an array with exactly one element (draft §4.4.1). An array that also names another authorization server is refused. This is not `[[idps]] audience`. The IdP has to be set up to issue assertions addressed to attenuo.
 - `client_id` is present and equals the authenticated agent, so `[[agents]] id` must be the client id the IdP knows the agent by.
@@ -809,7 +809,7 @@ A request that names only `resource`, as here, asks for the entry's ceiling cut 
 
 What attenuo checks, beyond the draft where noted:
 
-- The header `typ` is `oauth-wag+jwt`; it is what sends a JWT bearer assertion here instead of to the [ID-JAG](#id-jag) path. A grant is never taken as an ID token, an actor token or a client assertion.
+- The header `typ` is `oauth-wag+jwt`; it is what sends a JWT bearer assertion here instead of to the [ID-JAG](#id-jag) path. A grant is never taken as an ID token, an actor token or a client assertion. The header has no `crit` (`malformed_token`).
 - `iss` matches one entry exactly (with `tenant_claim` and `tenant_value` for an issuer shared by several WIPs); keys come only from that entry's `jwks` or `jwks_url`, never from the grant's header.
 - `alg` is an asymmetric algorithm the entry allows; `aud` is attenuo's `[issuer] issuer`, as one string; `exp`, `iat`, `nbf` with the entry's clock skew; `exp - iat` at most `max_assertion_lifetime_seconds` (300 by default; the draft says only "short-lived").
 - `jti` is present and each grant is used once (the draft leaves single use open). `sub` has no control or invisible characters and fits in 255 bytes with the prefix.
@@ -871,7 +871,7 @@ spire-agent api fetch jwt -audience https://attenuo.example.com \
 
 Tested: `sed -n 2p` gives the token; `attenuo token exchange --actor-token -` with it gives a child token. The Python SDK's `Client.exchange(parent, "reviewer", ["github:read_file"], actor_token=svid)` was run too (followed by `inspect` with verification).
 
-What attenuo checks: the entry (by `iss` when the entry has `issuer`, by the trust domain of `sub`), `alg` in `allowed_algs`, the key by `kid`, the signature, `aud` contains `audience`, `exp` is present and not past, `nbf` and `iat` are not in the future, and `sub` is a well-formed SPIFFE ID in the trust domain. Then `subject_to_agent` must give the exchange's `actor`. Tested against real SVIDs: one fetched for another audience is `actor_token_audience_mismatch`; a SPIFFE ID mapped to another agent than `--actor` (the reviewer's SVID, or the planner's, for `--actor coder`) is `actor_mismatch`; a SPIFFE ID of the trust domain that `subject_to_agent` does not list is `actor_token_unmapped_subject`. The SVIDs SPIRE 1.16.0 issues carry `aud` (an array), `exp`, `iat`, `sub` and, with `jwt_issuer`, `iss`; no `jti` and no `nbf`.
+What attenuo checks: no `crit` in the header (`actor_token_malformed`), the entry (by `iss` when the entry has `issuer`, by the trust domain of `sub`), `alg` in `allowed_algs`, the key by `kid`, the signature, `aud` contains `audience`, `exp` is present and not past, `nbf` and `iat` are not in the future, and `sub` is a well-formed SPIFFE ID in the trust domain. Then `subject_to_agent` must give the exchange's `actor`. Tested against real SVIDs: one fetched for another audience is `actor_token_audience_mismatch`; a SPIFFE ID mapped to another agent than `--actor` (the reviewer's SVID, or the planner's, for `--actor coder`) is `actor_mismatch`; a SPIFFE ID of the trust domain that `subject_to_agent` does not list is `actor_token_unmapped_subject`. The SVIDs SPIRE 1.16.0 issues carry `aud` (an array), `exp`, `iat`, `sub` and, with `jwt_issuer`, `iss`; no `jti` and no `nbf`.
 
 Each actor token authenticates one exchange: a second use is `invalid_grant` / `replayed`. Tested, through both key sources, with the second use under another parent token (an exchange of one parent token to one actor is single use in its own right: a second exchange of the same parent to the same actor is `replayed` too, whatever SVID it carries). The SPIRE agent caches JWT-SVIDs and may hand out the same one until it is half expired, so fetch a new one per exchange; asking with an extra, unique audience next to attenuo's URL gets a fresh token, and attenuo accepts an `aud` array that contains its own value. Tested: the same audience twice gave the same token; an extra audience gave a new one, which attenuo accepted. The child token never outlives the actor token, so with SPIRE's default five-minute JWT-SVIDs a child lives at most five minutes. Use leases and renewals for longer work. Tested: the SVIDs lived 300 seconds, and the child's and the root token's `exp` were not later than their SVID's.
 
