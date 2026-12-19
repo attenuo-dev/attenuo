@@ -85,6 +85,7 @@ step_up_max_age_seconds = 300
 step_up_acr = "urn:example:mfa"
 allow_token_login = true
 tenant_claims = ["groups"]
+allow_unverified_email = true
 
 [[admin_ui.oidc.roles]]
 claim = "groups"
