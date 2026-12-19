@@ -98,7 +98,15 @@ async function setAuthAge(seconds) {
   assert.equal(resp.status, 200, 'the provider did not take the sign-in age');
 }
 
+/** Sign out with the header button (it leaves for the provider's sign-out page and back). */
+async function signOut(p) {
+  await p.idle();
+  await p.page.locator('#lock').click();
+  await p.page.locator('#sign-in').waitFor();
+}
+
 async function signIn(p) {
+  await p.idle();
   await p.page.locator('#sign-in').click();
   await p.page.locator('#nav:not([hidden])').waitFor();
 }
@@ -194,8 +202,7 @@ test('step-up: a reload with an old sign-in goes back to the provider and is ret
   await setAuthAge(3600);
   try {
     // Sign out and in again: the provider now says this sign-in is an hour old.
-    await c.page.locator('#lock').click();
-    await c.page.locator('#sign-in').waitFor();
+    await signOut(c);
     await signIn(c);
     const who = await c.page.evaluate(async () => (await (await fetch('/admin/whoami', { credentials: 'same-origin' })).json()).sso);
     assert.ok(Date.now() / 1000 - who.auth_time > 3000, `the sign-in is not old: ${who.auth_time}`);
@@ -247,8 +254,7 @@ test('step-up: a kept action is retried once, only back from a step-up, only fre
   await setAuthAge(3600);
   try {
     // An hour-old sign-in, so the reload is refused with step_up_required whenever it is sent.
-    await c.page.locator('#lock').click();
-    await c.page.locator('#sign-in').waitFor();
+    await signOut(c);
     await signIn(c);
     const posts = [];
     const authorize = [];
@@ -265,6 +271,7 @@ test('step-up: a kept action is retried once, only back from a step-up, only fre
       await c.page.evaluate(([k, v]) => sessionStorage.setItem(k, v), [KEY, JSON.stringify(entry)]);
       // Through a blank page, so that the same address loads the page again (sessionStorage
       // belongs to the tab and stays).
+      await c.idle();
       await c.page.goto('about:blank');
       await c.page.goto(`${UI}/admin/ui/${query}#/reload`);
       await c.page.locator('#nav:not([hidden])').waitFor();
@@ -312,8 +319,7 @@ test('step-up: an approval grant with an old sign-in goes back to the provider a
   const path = `/admin/approvals/${pendingApproval}`;
   await setAuthAge(3600);
   try {
-    await c.page.locator('#lock').click();
-    await c.page.locator('#sign-in').waitFor();
+    await signOut(c);
     await signIn(c);
     const authorize = [];
     const onRequest = (r) => {
@@ -409,6 +415,7 @@ test('a page on another origin of the same host cannot write with the session', 
 });
 
 test('a reload of the page keeps the session; a session the server does not know goes back to Sign in', async () => {
+  await c.idle();
   await c.page.reload();
   await c.page.locator('#nav:not([hidden])').waitFor();
   assert.equal(await c.page.locator('#whoami').innerText(), `${NAME} · admin`);
@@ -436,6 +443,7 @@ test('Sign out ends the session at the server and follows the provider sign-out 
   assert.ok(cookie);
   const idp = [];
   c.page.on('request', (r) => { if (new URL(r.url()).pathname === '/logout') idp.push(r.url()); });
+  await c.idle();
   await c.page.locator('#lock').click();
   await c.page.locator('#sign-in').waitFor();
   assert.equal(idp.length, 1, 'the provider sign-out page was not visited');
