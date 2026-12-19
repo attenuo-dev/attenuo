@@ -318,7 +318,8 @@ pub(crate) fn rewrite_event(
         } else {
             // Data the proxy cannot parse, which a client with another JSON parser may still
             // read: `f` never saw it, so it is not relayed (SR-80).
-            tracing::warn!(
+            crate::log_window::bounded_warn!(
+                crate::log_window::STREAM_LOG.allow("unparsed_event"),
                 bytes = event.len(),
                 "upstream SSE event whose data does not parse; dropped"
             );

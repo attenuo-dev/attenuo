@@ -35,6 +35,8 @@ It needs only Docker with the compose plugin. The script pulls the release image
 
 `KEEP=1` leaves the containers running and prints how to reach them (with the admin token and the coder's client secret of the run), `ATTENUO_HOST_PORT=8081` moves the published port when 8080 is taken, and `ATTENUO_IMAGE=attenuo:dev` runs an image you built. The config is `config.docker.toml`, the one the next section describes, with the coder's secret made at run time; that section builds both images from the checkout instead. CI runs this script against the published image (job `docker-quickstart`), which is also how it was tested: the pull from GitHub's registry was not run on a developer machine.
 
+With `KEEP=1`, `run-docker.sh` prints the coder's secret as `ATTENUO_CODER_SECRET`. The Python examples read that name; the TypeScript example (`examples/typescript-agent/agent.ts`) reads `ATTENUO_CLIENT_SECRET`, so set it to the same value: `export ATTENUO_CLIENT_SECRET=$ATTENUO_CODER_SECRET`.
+
 ### Run it in Docker
 
 `docker-compose.yml` at the repository root runs the same pair in containers: the server from the release image (`attenuo:dev`, which has no fake server and no `curl`) and the fake GitHub server from the `demo` build target (`attenuo:demo`).

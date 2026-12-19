@@ -260,7 +260,10 @@ pub(crate) fn take_client_assertion(
 
 /// Did the request present client credentials of any kind: a secret (HTTP Basic or the body
 /// field), an assertion, or a client id (`body_id`) on a connection with a client certificate
-/// (`cert`, from the TLS handshake)?
+/// (`cert`, from the TLS handshake)? Called at `POST /token`, for `[[agents]]`: HTTP Basic
+/// credentials that cannot be read (not base64, not UTF-8, no colon) are refused with 401
+/// `malformed_client_auth`, marked as a failed sign-in of reason `malformed`
+/// ([`crate::failed_auth`]), so they are counted and logged as the other failures are.
 pub(crate) fn presented(
     headers: &HeaderMap,
     body_id: Option<&str>,
@@ -268,9 +271,20 @@ pub(crate) fn presented(
     assertion: Option<&str>,
     cert: Option<&ClientCertificate>,
 ) -> Result<bool, ApiError> {
+    let basic = basic_credentials(headers).map_err(|e| {
+        let code = e.description.unwrap_or("invalid_client");
+        let failed = crate::failed_auth::FailedClient::new(
+            ClientKind::Agent,
+            crate::metrics::ClientAuthFailure::Malformed,
+            code,
+            None,
+            false,
+        );
+        e.with_failed_client(failed)
+    })?;
     Ok(body_secret.is_some()
         || assertion.is_some()
-        || basic_credentials(headers)?.is_some()
+        || basic.is_some()
         || (body_id.is_some() && cert.is_some()))
 }
 

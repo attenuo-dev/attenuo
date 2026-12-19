@@ -1905,8 +1905,11 @@ impl Labeller {
                 true
             }
             Err(reason) => {
-                // The method is the upstream's: Debug-format it (SR-18).
-                tracing::error!(
+                // The method is the upstream's: Debug-format it (SR-18). At the upstream's
+                // pace while the authorizer fails: bounded per server and window.
+                crate::log_window::bounded_error!(
+                    crate::log_window::STREAM_LOG
+                        .allow(&format!("message_unlabelled\0{}", message.server)),
                     server = ?message.server,
                     method = ?message.tool,
                     reason = ?reason,
@@ -2062,7 +2065,8 @@ impl Labeller {
                 // differs (nesting deeper than `serde_json` allows, for one): it may be an
                 // answer, so it is not relayed unlabelled (SR-79).
                 None if crate::sse::has_data(event) => {
-                    tracing::warn!(
+                    crate::log_window::bounded_warn!(
+                        crate::log_window::STREAM_LOG.allow("unparsed_awaited_event"),
                         bytes = event.len(),
                         "upstream SSE event the proxy cannot parse withheld while an answer is awaited"
                     );
