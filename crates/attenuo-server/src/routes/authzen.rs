@@ -74,6 +74,29 @@ pub const CHAIN_NOT_ISSUED: &str = "chain_not_issued";
 /// `code` of a PEP's unsigned body chain that does not validate (an expired hop, a widening,
 /// too deep): sent with `error` `invalid_request`.
 pub const INVALID_CHAIN: &str = "invalid_chain";
+/// `code` of an evaluation whose members that name the server or the tool disagree
+/// ([`authzen::name_mismatch`]): sent with `error` `invalid_request`.
+pub const AUTHZEN_NAME_MISMATCH: &str = "authzen_name_mismatch";
+
+/// The chain and the call of `req` ([`authzen::to_chain_and_call`]), refusing first a request
+/// whose members that name the server or the tool disagree, with its own code.
+///
+/// # Errors
+///
+/// 400 `invalid_request` with code [`AUTHZEN_NAME_MISMATCH`], or with no other code for the
+/// other refusals of [`authzen::to_chain_and_call`].
+pub(crate) fn chain_and_call(
+    req: &EvaluationRequest,
+) -> Result<(DelegationChain, ToolCall), ApiError> {
+    if let Some(why) = authzen::name_mismatch(req) {
+        return Err(
+            ApiError::bad_request("invalid_request", format!("authzen: {why}"))
+                .with_code(AUTHZEN_NAME_MISMATCH),
+        );
+    }
+    authzen::to_chain_and_call(req)
+        .map_err(|e| ApiError::bad_request("invalid_request", e.to_string()))
+}
 
 // The `Err` is a full response, built once per refused request; boxing it buys nothing.
 /// `POST /access/v1/evaluation`: decide one AuthZEN request through the pipeline (see the
@@ -637,6 +660,13 @@ fn search_bearer(
     let page = SearchPage::from_request(obj.get("page"), state.authzen_max_batch)?;
     obj.remove("page");
     let server = search_server(obj.get("resource"))?;
+    // The search is about `server` alone, whichever member named it, so the resource names
+    // only it from here on: the check that an evaluation's names agree
+    // (`authzen::name_mismatch`) is not made on a search's resource.
+    if let Some(resource) = obj.get_mut("resource").and_then(Value::as_object_mut) {
+        resource.insert("id".into(), Value::String(server.clone()));
+        resource.insert("properties".into(), json!({ "server": server }));
+    }
     // The request has no `action`: each candidate becomes one. Until then the call names the
     // server only.
     obj.insert(
@@ -1342,8 +1372,7 @@ fn admit(
         }
     };
 
-    let (chain_value, call) = authzen::to_chain_and_call(&req)
-        .map_err(|e| ApiError::bad_request("invalid_request", e.to_string()))?;
+    let (chain_value, call) = chain_and_call(&req)?;
     if let Some(pep) = body_chain_pep {
         chain_value
             .validate_at(now, tenant.keys().verifier.max_depth())
@@ -1689,6 +1718,36 @@ pub(crate) fn attach_chain(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// Names of the server or the tool that disagree are refused with their own code, and
+    /// before the request is read as a chain and a call.
+    #[test]
+    fn disagreeing_names_have_their_own_code() {
+        let req = |resource: Value| -> EvaluationRequest {
+            serde_json::from_value(json!({
+                "subject": {"type": "agent", "id": ""},
+                "action": {"name": "read_file", "properties": {"server": "github"}},
+                "resource": resource,
+            }))
+            .unwrap()
+        };
+        let e = chain_and_call(&req(json!({"type": "tool", "id": "jira/read_file"}))).unwrap_err();
+        assert_eq!(
+            (e.status, e.code.as_str(), e.stable_code()),
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                AUTHZEN_NAME_MISMATCH
+            )
+        );
+        // Names that agree go on to the other checks: here, the missing chain.
+        let e =
+            chain_and_call(&req(json!({"type": "tool", "id": "github/read_file"}))).unwrap_err();
+        assert_eq!(
+            (e.code.as_str(), e.stable_code()),
+            ("invalid_request", "invalid_request")
+        );
+    }
 
     /// The ids a batch looks a certificate up for: only those of entries with the setting,
     /// each once, however many distinct ids the body names; none whose evaluation carries a

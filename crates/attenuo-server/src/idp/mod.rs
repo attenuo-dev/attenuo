@@ -16,7 +16,8 @@
 //!
 //! # Verification ([`IdpRegistry::verify`])
 //!
-//! 1. Header and payload decode; the header `typ` is checked: an ID-JAG must say
+//! 1. Header and payload decode; a header with `crit` is refused (`malformed_token`; RFC 7515
+//!    section 4.1.11: this server understands no extension); the header `typ` is checked: an ID-JAG must say
 //!    `oauth-id-jag+jwt` (case-insensitive, with or without `application/`, RFC 7515
 //!    §4.1.9); an ID token must not carry any other explicit `…+jwt` type (RFC 8725 §3.11),
 //!    so an access token or an ID-JAG cannot be replayed as an ID token.
@@ -29,7 +30,9 @@
 //!    once on an unknown `kid`.
 //! 5. Signature, then `iss` (exact), `aud` (string or array containing the expected value),
 //!    `exp` (required), `iat` (required, not in the future), `nbf` (optional), all with
-//!    `clock_skew_seconds` of leeway, then `sub` (required, non-empty).
+//!    `clock_skew_seconds` of leeway, then `sub` (required, non-empty, and within the rules of
+//!    [`check_subject`]: at most 255 bytes, no control or invisible formatting character, no
+//!    white space at either end; `invalid_subject` otherwise).
 //! 6. For an ID-JAG only: `aud` must be a string or a one-element array, and with
 //!    `[[idps]] tenant` set, `tenant` must equal it (draft -06 §4.4.1).
 //!
@@ -53,9 +56,10 @@
 //!
 //! Every rejection has a stable `error_description` sub-code ([`IntakeError::description`]),
 //! with the OAuth `error` code `invalid_grant` (400) except `jwks_unavailable`, which is
-//! `temporarily_unavailable` (503). An `invalid_grant` carries the sub-code as `detail` too; the
-//! verifier's message (issuer, audience, `kid`, client ids) is logged at debug level and never
-//! returned (SR-17).
+//! `temporarily_unavailable` (503). An `invalid_grant` carries the sub-code as `detail` too,
+//! except `invalid_subject`, whose `detail` names the rule the `sub` breaks (fixed text, never
+//! the `sub`); the verifier's message (issuer, audience, `kid`, client ids) is logged at debug
+//! level and never returned (SR-17).
 
 pub(crate) mod ceiling;
 pub(crate) mod claims;
@@ -176,6 +180,9 @@ pub enum IntakeError {
     /// A WAG whose `sub` is empty, too long, or holds a control character.
     #[error("the WAG's sub is not usable: {0}")]
     WagSubjectInvalid(&'static str),
+    /// An ID token or ID-JAG whose `sub` breaks a rule of [`check_subject`].
+    #[error("the credential's sub is not usable: {0}")]
+    SubjectInvalid(&'static str),
     /// A WAG with a `cnf` claim: the draft defines no binding, and one must never be dropped.
     #[error("the WAG has a cnf claim, which this server does not accept")]
     WagCnfUnsupported,
@@ -222,6 +229,7 @@ impl IntakeError {
             IntakeError::WagUntrustedIssuer(_) => "untrusted_issuer",
             IntakeError::WagLifetimeTooLong { .. } => "wag_lifetime_too_long",
             IntakeError::WagSubjectInvalid(_) => "wag_subject_invalid",
+            IntakeError::SubjectInvalid(_) => crate::error::INVALID_SUBJECT,
             IntakeError::WagCnfUnsupported => "wag_cnf_unsupported",
             IntakeError::WagScopeUnsupported => "wag_scope_unsupported",
             IntakeError::WagScopeInvalid => "wag_scope_invalid",
@@ -247,6 +255,11 @@ impl From<IntakeError> for ApiError {
             }
             // A scope of the WAG that its entry does not map is a refused scope (draft -02 §7).
             IntakeError::WagScopeUnmapped => ApiError::bad_request("invalid_scope", d),
+            // The rule the `sub` breaks is fixed text; the `sub` itself is not echoed.
+            IntakeError::SubjectInvalid(_) => {
+                tracing::debug!(reason = d, detail = ?e.to_string(), "IdP credential refused");
+                ApiError::bad_request("invalid_grant", e.to_string())
+            }
             // The verifier's text names the issuer, the expected audience, the client ids and
             // the signature library's complaint: log it at debug level and return only the
             // stable sub-code, as `detail` and `error_description` (SR-17).
@@ -507,6 +520,8 @@ impl IdpRegistry {
         now: OffsetDateTime,
     ) -> Result<VerifiedAssertion, IntakeError> {
         let (header, payload) = peek(token)?;
+        attenuo_token::jose::check_crit(&header)
+            .map_err(|why| IntakeError::Malformed(why.into()))?;
 
         let typ = header.get("typ").and_then(Value::as_str);
         let typ_ok = match kind {
@@ -581,6 +596,9 @@ impl IdpRegistry {
             now,
             idp.config.clock_skew_seconds,
         )?;
+        // The rules a WAG's `sub` follows (`check_subject`): the subject becomes the root
+        // token's originating user, the Cedar `User` id and the records' subject.
+        check_subject(&subject).map_err(IntakeError::SubjectInvalid)?;
         if kind == CredentialKind::IdJag {
             check_id_jag(&claims, &idp.config, expected_aud)?;
         }
@@ -764,6 +782,39 @@ fn peek(token: &str) -> Result<(JsonObject, JsonObject), IntakeError> {
         serde_json::from_slice(&bytes).map_err(|e| IntakeError::Malformed(format!("{what}: {e}")))
     };
     Ok((part(h, "header")?, part(p, "payload")?))
+}
+
+/// The most bytes the `sub` of a hop-0 credential (an ID token, an ID-JAG, a Workload
+/// Authorization Grant) may have. OpenID Connect Core 1.0 section 2 caps an ID token's `sub` at
+/// 255 ASCII characters.
+pub(crate) const MAX_SUBJECT_BYTES: usize = 255;
+
+/// The `sub` rules of every hop-0 credential: not empty, at most [`MAX_SUBJECT_BYTES`] bytes,
+/// no control character, no invisible formatting character (bidirectional controls,
+/// zero-width characters, line and paragraph separators, and the rest of
+/// `crate::tenancy::access`'s list), and no white space at either end, so that a subject reads
+/// as what it is in logs, records and policies.
+///
+/// # Errors
+///
+/// The rule `sub` breaks, as fixed text.
+pub(crate) fn check_subject(sub: &str) -> Result<(), &'static str> {
+    if sub.is_empty() {
+        return Err("empty");
+    }
+    if sub.len() > MAX_SUBJECT_BYTES {
+        return Err("longer than 255 bytes");
+    }
+    if sub.chars().any(char::is_control) {
+        return Err("holds a control character");
+    }
+    if sub.chars().any(crate::tenancy::access::is_invisible) {
+        return Err("holds an invisible formatting character");
+    }
+    if sub.trim() != sub {
+        return Err("starts or ends with white space");
+    }
+    Ok(())
 }
 
 /// A NumericDate claim as whole seconds.
@@ -1287,6 +1338,106 @@ mod tests {
                 .unwrap_err();
             assert_eq!(approval.description(), "typ_mismatch", "{typ}");
         }
+    }
+
+    /// RFC 7515 section 4.1.11: an ID token or ID-JAG with `crit` is `malformed_token`, for
+    /// hop 0 and for an approval, before the issuer is looked up. Without `crit` the same
+    /// token goes on to that lookup (its issuer is not trusted here).
+    #[tokio::test]
+    async fn a_credential_with_crit_is_refused_before_the_issuer() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let enc = |v: Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v).unwrap());
+        let now = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
+        let reg = IdpRegistry::from_config(&[], "https://attenuo.example").unwrap();
+        let token = |typ: &str, crit: Option<Value>| {
+            let mut header = json!({"alg": "EdDSA", "kid": "k1", "typ": typ});
+            if let Some(c) = crit {
+                header["crit"] = c;
+            }
+            format!(
+                "{}.{}.{}",
+                enc(header),
+                enc(
+                    json!({"iss": "https://idp.example", "sub": "alice", "aud": "planner",
+                           "iat": 999_990, "exp": 1_000_100, "jti": "j"})
+                ),
+                enc(json!("sig")),
+            )
+        };
+        for (kind, typ) in [
+            (CredentialKind::IdToken, "JWT"),
+            (CredentialKind::IdJag, ID_JAG_TYP),
+        ] {
+            let plain = token(typ, None);
+            let e = reg.verify(&plain, kind, "planner", now).await.unwrap_err();
+            assert_eq!(e.description(), "untrusted_issuer", "{kind:?}");
+            for crit in [json!(["exp"]), json!([]), json!("exp")] {
+                let t = token(typ, Some(crit.clone()));
+                let e = reg.verify(&t, kind, "planner", now).await.unwrap_err();
+                assert_eq!(e.description(), "malformed_token", "{kind:?} {crit}");
+                if kind == CredentialKind::IdToken {
+                    let e = reg
+                        .verify_approval(&t, None, "planner", now)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(e.description(), "malformed_token", "{crit}");
+                }
+            }
+        }
+    }
+
+    /// The `sub` rules every hop-0 credential follows.
+    #[test]
+    fn the_subject_rules() {
+        for ok in [
+            "alice".to_string(),
+            "a".repeat(MAX_SUBJECT_BYTES),
+            "248289761001".into(),
+            "user one@example.com".into(),
+            "é".repeat(MAX_SUBJECT_BYTES / 2),
+        ] {
+            assert_eq!(check_subject(&ok), Ok(()), "{ok:?}");
+        }
+        for (bad, rule) in [
+            (String::new(), "empty"),
+            ("a".repeat(MAX_SUBJECT_BYTES + 1), "longer than 255 bytes"),
+            ("é".repeat(128), "longer than 255 bytes"),
+            ("a\nb".into(), "holds a control character"),
+            ("a\u{0}".into(), "holds a control character"),
+            ("a\u{1b}[31m".into(), "holds a control character"),
+            ("a\u{85}".into(), "holds a control character"),
+            (
+                "alice\u{202e}".into(),
+                "holds an invisible formatting character",
+            ),
+            (
+                "a\u{200b}b".into(),
+                "holds an invisible formatting character",
+            ),
+            (
+                "a\u{2028}b".into(),
+                "holds an invisible formatting character",
+            ),
+            (" alice".into(), "starts or ends with white space"),
+            ("alice\u{3000}".into(), "starts or ends with white space"),
+        ] {
+            assert_eq!(check_subject(&bad), Err(rule), "{bad:?}");
+        }
+        let e = ApiError::from(IntakeError::SubjectInvalid("holds a control character"));
+        assert_eq!(
+            (
+                e.status,
+                e.code.as_str(),
+                e.stable_code(),
+                e.detail.as_str()
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "invalid_subject",
+                "the credential's sub is not usable: holds a control character"
+            )
+        );
     }
 
     #[test]

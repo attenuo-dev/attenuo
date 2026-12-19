@@ -87,6 +87,7 @@ pub mod dpop;
 pub mod error;
 pub mod exchange;
 pub mod issuer;
+pub mod jose;
 mod keys;
 pub mod signer;
 pub mod verifier;
