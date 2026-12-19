@@ -2,8 +2,9 @@ name: Fuzz
 
 # Runs every cargo-fuzz target in fuzz/ for a fixed time, one job per target: weekly, and on
 # manual dispatch with another time per target. CI's `fuzz-build` job only builds the targets
-# and runs each over its seed corpus once; this is the longer run. A target that stops keeps
-# the input that stopped it as a run artifact (`fuzz-<target>`). See docs/design/fuzzing.md.
+# and runs each over its seed corpus once; this is the longer run. A target that stops fails
+# its job with one line (target, kind of stop, libFuzzer seed) and nothing else: the input and
+# the output stay off this public log. See docs/design/fuzzing.md.
 on:
   schedule:
     - cron: "41 2 * * 6" # Saturdays 02:41 UTC
@@ -79,6 +80,13 @@ jobs:
       - run: cargo +nightly install cargo-fuzz --locked --version 0.13.2
       - name: Seed corpus
         run: cargo +nightly run -q --manifest-path fuzz/Cargo.toml --example seed_corpus
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo +nightly fuzz build "$TARGET"
+      # The run's output goes to a file on the runner and is not printed: when a target stops,
+      # libFuzzer prints the input and the failed check, and this log is public. A stop may be
+      # a fault in shipped code, so the job says only that the target stopped, and how.
       - name: Fuzz
         env:
           TARGET: ${{ matrix.target }}
@@ -91,11 +99,15 @@ jobs:
             echo "minutes must be 1 to 90" >&2
             exit 1
           fi
-          cargo +nightly fuzz run "$TARGET" -- -max_total_time=$((MINUTES * 60))
-      - name: Keep the input that stopped the target
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-${{ matrix.target }}
-          path: fuzz/artifacts/${{ matrix.target }}
-          if-no-files-found: ignore
+          log="$RUNNER_TEMP/fuzz.log"
+          status=0
+          cargo +nightly fuzz run "$TARGET" -- \
+            -max_total_time=$((MINUTES * 60)) -print_final_stats=1 > "$log" 2>&1 || status=$?
+          if [ "$status" -eq 0 ]; then
+            grep -E '^(Done [0-9]+ runs|stat::)' "$log" || true
+            exit 0
+          fi
+          seed=$(grep -m1 -oE '^INFO: Seed: [0-9]+' "$log" | grep -oE '[0-9]+' || true)
+          kind=$(grep -m1 -oE '^SUMMARY: [A-Za-z]+: [A-Za-z-]+' "$log" | sed 's/^SUMMARY: //' || true)
+          echo "::error::$TARGET stopped (${kind:-no summary line}), libFuzzer seed ${seed:-unknown}. Reproduce it locally and report it privately, see SECURITY.md."
+          exit 1
