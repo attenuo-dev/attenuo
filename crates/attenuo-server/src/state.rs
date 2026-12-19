@@ -129,6 +129,9 @@ pub struct AppState {
     pub checkpoint_sink: Option<crate::sink::CheckpointSink>,
     /// `[audit.sink] fail_readiness`.
     pub sink_fails_readiness: bool,
+    /// `[audit] checkpoint_every`, as the audit store was opened with it: the interval of
+    /// count checkpoints (0 turns them off), which `GET /admin/audit/verify` reports.
+    pub checkpoint_every: u64,
     /// `[audit.retention]`: whether the admin may prune the log, the age floor and the rows
     /// of one delete batch (ADR-0015).
     pub retention: crate::config::RetentionSection,
@@ -894,6 +897,7 @@ impl AppState {
             dpop,
             checkpoint_sink,
             sink_fails_readiness: config.audit.sink.as_ref().is_some_and(|s| s.fail_readiness),
+            checkpoint_every: config.audit.checkpoint_every,
             retention: config.audit.retention.clone(),
             auto_prune: crate::auto_prune::AutoPruneStatus::starting_at(clock.as_ref()),
             clock,

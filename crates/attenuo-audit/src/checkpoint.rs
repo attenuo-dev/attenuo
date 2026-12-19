@@ -975,6 +975,59 @@ pub struct SignedVerifyReport {
     /// Every anchor that failed verification, with the reason. Any makes the report fail.
     #[serde(default)]
     pub bad_anchors: Vec<BadAnchor>,
+    /// The widest stretch of entries between two neighbouring verified checkpoints
+    /// ([`CheckpointGap`]); `null` when there is no such stretch. The start of a walk from
+    /// genesis (seq 0) or from a prune anchor counts as a point too; the start of an export
+    /// window does not, and neither does the unsigned tail. Facts only: it never changes `ok`.
+    #[serde(default)]
+    pub widest_checkpoint_gap: Option<CheckpointGap>,
+}
+
+/// A stretch of entries with no verified checkpoint inside it: the entries after `after_seq`
+/// through `through_seq`, which the checkpoint at `through_seq` alone covers.
+///
+/// With a healthy signer, checkpoints are at most `[audit] checkpoint_every` entries apart.
+/// A wider stretch is not a fault by itself (a signer that was down signs the head when it
+/// comes back, not each boundary it missed), and its entries are still covered by the
+/// checkpoint at `through_seq`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointGap {
+    /// Where the stretch starts: a verified checkpoint's seq, or the start of the walk
+    /// (0 from genesis, the last seq pruned after a prune).
+    pub after_seq: u64,
+    /// The verified checkpoint that ends the stretch and covers it.
+    pub through_seq: u64,
+    /// Entries in the stretch: `through_seq - after_seq`.
+    pub entries: u64,
+}
+
+impl CheckpointGap {
+    /// Whether the stretch holds more entries than `every`, the interval of count checkpoints
+    /// (`[audit] checkpoint_every`). Never for `every` 0, which turns count checkpoints off.
+    pub fn wider_than(&self, every: u64) -> bool {
+        every > 0 && self.entries > every
+    }
+}
+
+/// The widest stretch between neighbouring points of `points` (seqs in ascending order, the
+/// start of the walk first when it counts). The first of equal stretches wins.
+fn widest_gap(points: impl IntoIterator<Item = u64>) -> Option<CheckpointGap> {
+    let mut widest: Option<CheckpointGap> = None;
+    let mut previous: Option<u64> = None;
+    for seq in points {
+        if let Some(after) = previous {
+            let entries = seq.saturating_sub(after);
+            if widest.is_none_or(|w| entries > w.entries) {
+                widest = Some(CheckpointGap {
+                    after_seq: after,
+                    through_seq: seq,
+                    entries,
+                });
+            }
+        }
+        previous = Some(seq);
+    }
+    widest
 }
 
 impl SignedVerifyReport {
@@ -1084,6 +1137,13 @@ where
     ordered.sort_by_key(|c| c.seq);
     let mut bad = Vec::new();
     let mut last_signed: Option<u64> = None;
+    // The seqs that bound a stretch, in order: the start of the walk when it is a fixed point
+    // (genesis, or a prune anchor the caller checked), then each verified checkpoint.
+    let mut points: Vec<u64> = match &start {
+        Start::Genesis => vec![0],
+        Start::Anchored { seq, .. } => vec![*seq],
+        Start::Window => Vec::new(),
+    };
     for cp in &ordered {
         let mut fail = |reason: String| {
             bad.push(BadCheckpoint {
@@ -1104,6 +1164,7 @@ where
         match actual {
             Some(h) if h == cp.head_hash => {
                 last_signed = Some(last_signed.map_or(cp.seq, |s| s.max(cp.seq)));
+                points.push(cp.seq);
             }
             Some(_) => fail("head hash differs from the log at that seq".into()),
             // Past the break the entry cannot be trusted, and the chain failure is already
@@ -1133,6 +1194,8 @@ where
         },
         anchors: 0,
         bad_anchors: Vec::new(),
+        // A start with no verified checkpoint after it closes no stretch.
+        widest_checkpoint_gap: widest_gap(points),
     })
 }
 
@@ -1476,5 +1539,230 @@ mod tests {
 
     fn genesis_of(t: &str) -> String {
         crate::chain::genesis_v2(t)
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    //! The widest stretch between verified checkpoints ([`CheckpointGap`]), computed in the
+    //! one walk every store's signed verify goes through.
+
+    use super::*;
+    use crate::chain::test_record;
+    use base64::engine::general_purpose::STANDARD;
+
+    fn issuer() -> attenuo_token::Issuer {
+        attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.test".into(),
+            audience: "attenuo".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        })
+    }
+
+    fn keys_of(i: &attenuo_token::Issuer) -> CheckpointKeys {
+        let pem = i.public_key_pem();
+        let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let der = STANDARD.decode(b64).unwrap();
+        CheckpointKeys::from_jwks(&serde_json::json!({ "keys": [{
+            "kty": "OKP", "crv": "Ed25519", "kid": i.key_id(),
+            "x": URL_SAFE_NO_PAD.encode(&der[12..]),
+        }]}))
+        .unwrap()
+    }
+
+    /// A log of the default chain, seq 1 to `n`.
+    fn log(n: u64) -> Vec<AuditEntry> {
+        let mut out: Vec<AuditEntry> = Vec::new();
+        for i in 0..n {
+            let e = AuditEntry::next(out.last(), test_record(i64::try_from(i).unwrap()));
+            out.push(e);
+        }
+        out
+    }
+
+    /// Checkpoints at `seqs` of `log`, signed by `i`.
+    fn signed(i: &attenuo_token::Issuer, log: &[AuditEntry], seqs: &[u64]) -> Vec<Checkpoint> {
+        let at = time::macros::datetime!(2026-12-05 10:00 UTC);
+        seqs.iter()
+            .map(|&s| {
+                let hash = &log[usize::try_from(s).unwrap() - 1].entry_hash;
+                Checkpoint::sign(&i.detached_signer(), s, hash, at).unwrap()
+            })
+            .collect()
+    }
+
+    /// The signed verify of a whole log of `n` entries with checkpoints at `seqs`.
+    fn whole(n: u64, seqs: &[u64]) -> SignedVerifyReport {
+        let i = issuer();
+        let log = log(n);
+        let cps = signed(&i, &log, seqs);
+        verify_with_checkpoints(log.into_iter().map(Ok), &cps, &keys_of(&i), Start::Genesis)
+            .unwrap()
+    }
+
+    fn gap(after_seq: u64, through_seq: u64) -> Option<CheckpointGap> {
+        Some(CheckpointGap {
+            after_seq,
+            through_seq,
+            entries: through_seq - after_seq,
+        })
+    }
+
+    #[test]
+    fn even_spacing_reports_the_first_stretch_of_the_interval() {
+        let r = whole(12, &[4, 8, 12]);
+        assert!(r.ok, "{r:?}");
+        assert_eq!(r.widest_checkpoint_gap, gap(0, 4));
+        let g = r.widest_checkpoint_gap.unwrap();
+        assert!(!g.wider_than(4));
+        assert!(g.wider_than(3));
+    }
+
+    #[test]
+    fn one_wide_stretch_is_found_where_it_is() {
+        let r = whole(20, &[4, 8, 16, 20]);
+        assert!(r.ok, "{r:?}");
+        assert_eq!(r.widest_checkpoint_gap, gap(8, 16));
+        assert!(r.widest_checkpoint_gap.unwrap().wider_than(4));
+    }
+
+    #[test]
+    fn a_wide_stretch_at_the_start_counts_from_genesis() {
+        let r = whole(12, &[10, 12]);
+        assert_eq!(r.widest_checkpoint_gap, gap(0, 10));
+        // A single checkpoint: the stretch from genesis to it.
+        let r = whole(6, &[6]);
+        assert_eq!(r.widest_checkpoint_gap, gap(0, 6));
+        // A checkpoint of the empty log at seq 0 is a point too.
+        let i = issuer();
+        let genesis = ChainRef::default_chain().genesis_hash();
+        let cp0 = Checkpoint::sign(
+            &i.detached_signer(),
+            0,
+            &genesis,
+            time::macros::datetime!(2026-12-05 10:00 UTC),
+        )
+        .unwrap();
+        let r = verify_with_checkpoints(
+            std::iter::empty::<Result<AuditEntry, AuditError>>(),
+            &[cp0],
+            &keys_of(&i),
+            Start::Genesis,
+        )
+        .unwrap();
+        assert!(r.ok, "{r:?}");
+        assert_eq!(r.widest_checkpoint_gap, gap(0, 0));
+    }
+
+    #[test]
+    fn no_checkpoint_means_no_stretch_and_the_unsigned_tail_is_not_one() {
+        assert_eq!(whole(5, &[]).widest_checkpoint_gap, None);
+        assert_eq!(whole(0, &[]).widest_checkpoint_gap, None);
+        // 12 entries after seq 8 are the unsigned tail, not a stretch between checkpoints.
+        let r = whole(20, &[4, 8]);
+        assert_eq!(r.unsigned_tail, 12);
+        assert_eq!(r.widest_checkpoint_gap, gap(0, 4));
+    }
+
+    #[test]
+    fn after_a_prune_the_stretch_starts_at_the_anchor() {
+        let i = issuer();
+        let all = log(20);
+        let b = 8u64;
+        let retained: Vec<AuditEntry> = all[usize::try_from(b).unwrap()..].to_vec();
+        let start = || Start::Anchored {
+            seq: b,
+            hash: all[usize::try_from(b).unwrap() - 1].entry_hash.clone(),
+        };
+        let run = |seqs: &[u64]| {
+            let cps = signed(&i, &all, seqs);
+            verify_with_checkpoints(
+                retained.clone().into_iter().map(Ok),
+                &cps,
+                &keys_of(&i),
+                start(),
+            )
+            .unwrap()
+        };
+        // The store keeps the checkpoint at the prune boundary: the stretch from it.
+        let r = run(&[8, 12, 20]);
+        assert!(r.ok, "{r:?}");
+        assert_eq!(r.widest_checkpoint_gap, gap(12, 20));
+        // An export right after a prune holds no checkpoint at the boundary: its anchor
+        // stands for it, and nothing before it is counted.
+        let r = run(&[14, 16]);
+        assert!(r.ok, "{r:?}");
+        assert_eq!(r.widest_checkpoint_gap, gap(8, 14));
+    }
+
+    #[test]
+    fn a_window_does_not_count_its_start() {
+        let i = issuer();
+        let all = log(12);
+        let window: Vec<AuditEntry> = all[4..].to_vec();
+        let run = |seqs: &[u64]| {
+            let cps = signed(&i, &all, seqs);
+            verify_with_checkpoints(
+                window.clone().into_iter().map(Ok),
+                &cps,
+                &keys_of(&i),
+                Start::Window,
+            )
+            .unwrap()
+        };
+        let r = run(&[10, 12]);
+        assert!(r.ok, "{r:?}");
+        assert_eq!(r.widest_checkpoint_gap, gap(10, 12));
+        assert_eq!(run(&[10]).widest_checkpoint_gap, None);
+    }
+
+    #[test]
+    fn a_bad_checkpoint_bounds_no_stretch() {
+        let i = issuer();
+        let log = log(12);
+        let mut cps = signed(&i, &log, &[4, 8, 12]);
+        cps[1].signature = cps[0].signature.clone();
+        let r =
+            verify_with_checkpoints(log.into_iter().map(Ok), &cps, &keys_of(&i), Start::Genesis)
+                .unwrap();
+        assert!(!r.ok);
+        assert_eq!(r.widest_checkpoint_gap, gap(4, 12));
+    }
+
+    #[test]
+    fn wider_than_is_strict_and_never_for_count_checkpoints_off() {
+        let g = gap(10, 20).unwrap();
+        assert!(!g.wider_than(10), "exactly the interval is normal");
+        assert!(g.wider_than(9));
+        assert!(!g.wider_than(11));
+        assert!(!g.wider_than(0), "a zero interval never warns");
+        assert!(!gap(0, 0).unwrap().wider_than(0));
+    }
+
+    #[test]
+    fn the_first_of_equal_stretches_wins_and_points_may_repeat() {
+        assert_eq!(widest_gap([0, 5, 10, 15]), gap(0, 5));
+        assert_eq!(widest_gap([3, 3, 7, 7]), gap(3, 7));
+        assert_eq!(widest_gap([9]), None);
+        assert_eq!(widest_gap([]), None);
+    }
+
+    #[test]
+    fn a_report_without_the_field_still_reads() {
+        // A report from before the field: the same report with the member taken out.
+        let mut old = serde_json::to_value(whole(8, &[4, 8])).unwrap();
+        old.as_object_mut()
+            .unwrap()
+            .remove("widest_checkpoint_gap")
+            .unwrap();
+        let r: SignedVerifyReport = serde_json::from_value(old).unwrap();
+        assert!(r.ok);
+        assert_eq!(r.widest_checkpoint_gap, None);
+        let v = serde_json::to_value(whole(8, &[4, 8])).unwrap();
+        assert_eq!(
+            v["widest_checkpoint_gap"],
+            serde_json::json!({"after_seq": 0, "through_seq": 4, "entries": 4})
+        );
     }
 }
