@@ -134,6 +134,7 @@ use uuid::Uuid;
 use crate::auth::{Authorizer, REASON_LABEL_ERROR};
 use crate::filter::{same_id, ListKind};
 use crate::jsonrpc::{self, denied_response, id_of};
+use crate::proxy::upstream_requests::UpstreamRequests;
 
 /// The methods whose responses are labelled.
 pub const LABELLED_METHODS: &[&str] = &[
@@ -1739,24 +1740,28 @@ fn carries_nothing(msg: &Value) -> bool {
 /// Who gets the messages an upstream sends on its own in one body (a `POST` answer, the `GET`
 /// listen stream, the answer to a `DELETE`): the upstream, the chain of the request that opened
 /// the body, and its session. Each such message is recorded under this chain's run before it
-/// is relayed ([`Authorizer::record_upstream_message`]).
-#[derive(Debug, Clone)]
+/// is relayed ([`Authorizer::record_upstream_message`]), unless it is a request of a kind the
+/// upstream may not send, which is refused instead ([`UpstreamRequests`]).
+#[derive(Clone)]
 pub(crate) struct MessageOrigin {
     server: String,
     chain: Arc<ChainNames>,
     session_id: Option<String>,
     dpop_bound: bool,
     cert_bound: bool,
+    requests: Arc<UpstreamRequests>,
 }
 
 impl MessageOrigin {
     /// The messages of a body that `server` sends to the holder of the request authenticated
-    /// as `who` (whose chain is named `chain`), in session `session_id`.
+    /// as `who` (whose chain is named `chain`), in session `session_id`, with `requests`
+    /// refusing the requests of the kinds the upstream may not send.
     pub(crate) fn new(
         server: &str,
         chain: Arc<ChainNames>,
         session_id: Option<&str>,
         who: &crate::auth::Authenticated,
+        requests: Arc<UpstreamRequests>,
     ) -> Self {
         Self {
             server: server.to_owned(),
@@ -1764,6 +1769,7 @@ impl MessageOrigin {
             session_id: session_id.map(str::to_owned),
             dpop_bound: who.dpop_bound,
             cert_bound: who.cert_bound,
+            requests,
         }
     }
 
@@ -1811,6 +1817,21 @@ impl Labeller {
     /// Is `msg` a message the upstream sent on its own (a string `method`), to be recorded?
     fn is_upstream_message(&self, msg: &Value) -> bool {
         self.origin.is_some() && jsonrpc::method_of(msg).is_some()
+    }
+
+    /// Refuse `msg`, a message the upstream sent on its own, when it is a request of a kind
+    /// the upstream may not send ([`UpstreamRequests::refuse`]): it becomes `null`, withheld
+    /// and not labelled. Returns whether it was.
+    async fn refuse_request(&self, msg: &mut Value) -> bool {
+        let Some(origin) = &self.origin else {
+            return false;
+        };
+        let Some(kind) = origin.requests.refused_kind(msg) else {
+            return false;
+        };
+        origin.requests.refuse(msg, kind).await;
+        *msg = Value::Null;
+        true
     }
 
     /// Record `msg`, a request or notification the upstream sent on its own. When that fails,
@@ -1896,6 +1917,9 @@ impl Labeller {
     /// `null` when that fails. Returns whether it was replaced or withheld.
     async fn label_message(&self, msg: &mut Value) -> bool {
         if self.is_upstream_message(msg) {
+            if self.refuse_request(msg).await {
+                return true;
+            }
             return self.record_message(msg).await;
         }
         let Some(pending) = self.claim(msg, true) else {

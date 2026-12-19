@@ -16,6 +16,15 @@ use serde_json::{json, Value};
 
 const BEARER: &str = "t";
 
+/// `upstream` with its `sampling/*` and `elicitation/*` requests allowed: this file is about
+/// how what an upstream may send is labelled. The refusal of the ones it may not send is in
+/// `upstream_requests.rs`.
+fn allowing(upstream: UpstreamConfig) -> UpstreamConfig {
+    upstream
+        .with_allow_sampling(true)
+        .with_allow_elicitation(true)
+}
+
 struct Harness {
     _upstream_task: Spawned,
     proxy: Spawned,
@@ -29,7 +38,10 @@ impl Harness {
         let authorizer = Arc::new(StaticAuthorizer::new().with_chain(BEARER, chain));
         let config = ProxyConfig::new(
             "127.0.0.1:0".parse().unwrap(),
-            vec![UpstreamConfig::new("s", upstream_task.url("/mcp"))],
+            vec![allowing(UpstreamConfig::new(
+                "s",
+                upstream_task.url("/mcp"),
+            ))],
         );
         let proxy = spawn_router(router(config, authorizer.clone()))
             .await
@@ -483,7 +495,7 @@ async fn harness_on(up: Spawned) -> Harness {
     let authorizer = Arc::new(StaticAuthorizer::new().with_chain(BEARER, chain));
     let config = ProxyConfig::new(
         "127.0.0.1:0".parse().unwrap(),
-        vec![UpstreamConfig::new("s", up.url("/mcp"))],
+        vec![allowing(UpstreamConfig::new("s", up.url("/mcp")))],
     );
     let proxy = spawn_router(router(config, authorizer.clone()))
         .await

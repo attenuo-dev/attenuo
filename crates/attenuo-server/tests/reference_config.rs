@@ -210,6 +210,8 @@ secret_path = "notify.secret"
 [[upstreams]]
 name = "github"
 url = "http://127.0.0.1:3001/mcp"
+allow_sampling = true
+allow_elicitation = true
 
 [upstreams.credential]
 kind = "header"

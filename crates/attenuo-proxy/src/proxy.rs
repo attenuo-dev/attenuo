@@ -48,9 +48,11 @@ use crate::session::{
 };
 use crate::stage::Stage;
 use crate::traceparent::{otel_int, TraceParent, OTEL_TARGET, TRACEPARENT_HEADER};
+use upstream_requests::UpstreamRequests;
 
 pub(crate) mod ext_authz;
 mod resource_gate;
+pub(crate) mod upstream_requests;
 
 /// Response header carrying the decision record id(s) of every `tools/call` in the request,
 /// comma separated in request order.
@@ -136,6 +138,12 @@ pub const REASON_UPSTREAM_INVALID_RESPONSE: &str = "upstream_invalid_response";
 /// proxy does not know (answered `404`, the MCP signal to start a new session).
 pub const REASON_SESSION_UNKNOWN: &str = "session_unknown";
 
+/// Reason code (audit `deny`, and JSON-RPC `data.code` of the error the upstream gets) of a
+/// `sampling/*` or `elicitation/*` request an upstream sent to the client on its own while its
+/// `[[upstreams]]` entry does not allow that kind ([`crate::UpstreamConfig::allow_sampling`],
+/// [`crate::UpstreamConfig::allow_elicitation`]). The request is never relayed to the client.
+pub const REASON_UPSTREAM_REQUEST_REFUSED: &str = "upstream_request_refused";
+
 const HEADER_MCP_SESSION_ID: &str = "mcp-session-id";
 
 /// Reason code of a request to an upstream with a credential from a token that holds no
@@ -170,14 +178,20 @@ const FORWARD_RESPONSE_HEADERS: &[&str] = &[
     "cache-control",
 ];
 
-/// One mounted upstream: where it is, the credential added to every request sent there, and
-/// the client that sends them.
+/// One mounted upstream: where it is, the credential added to every request sent there, the
+/// client that sends them, and the requests of its own it may send to the client.
 struct Upstream {
     url: String,
     /// [`ProxyConfig::credentials`] for this upstream, when its URL is this one.
     credential: Option<UpstreamCredential>,
     /// [`upstream_client`]'s client, or for a credential the client of [`credential_client`].
     client: reqwest::Client,
+    /// [`crate::UpstreamConfig::allow_sampling`].
+    allow_sampling: bool,
+    /// [`crate::UpstreamConfig::allow_elicitation`].
+    allow_elicitation: bool,
+    /// The refusals being sent to this upstream ([`upstream_requests::MAX_ANSWERS_IN_FLIGHT`]).
+    answers_in_flight: Arc<tokio::sync::Semaphore>,
 }
 
 impl Upstream {
@@ -320,14 +334,21 @@ async fn buffer_scanned(
 }
 
 /// Who gets what upstream `server` sends on its own in the body of a request authenticated as
-/// `who`, in session `session_id`.
+/// `who`, in session `session_id` with protocol version `version`, and how the requests of
+/// its own that `upstream` may not send are refused ([`UpstreamRequests`]). `names` are the
+/// names of `who`'s chain when already worked out.
 fn message_origin(
+    state: &AppState,
+    upstream: &Arc<Upstream>,
     server: &str,
-    chain: &DelegationChain,
+    names: Option<Arc<ChainNames>>,
     session_id: Option<&str>,
+    version: Option<&HeaderValue>,
     who: &Authenticated,
 ) -> MessageOrigin {
-    MessageOrigin::new(server, Arc::new(ChainNames::of(chain)), session_id, who)
+    let names = names.unwrap_or_else(|| Arc::new(ChainNames::of(&who.chain)));
+    let requests = UpstreamRequests::new(state, upstream, server, who, session_id, version);
+    MessageOrigin::new(server, names, session_id, who, Arc::new(requests))
 }
 
 /// The labeller of a body that answers no request (the answer to a `DELETE`, an error answer
@@ -375,6 +396,9 @@ struct AppState {
     /// The same window and capacity as `stream_end_records`, in its own table so a flood of
     /// one kind cannot fill the other's.
     lease_refusal_records: RecordWindow,
+    /// The bound on the records of upstream requests refused for their kind
+    /// ([`upstream_requests`]): the same window and capacity, in a table of its own.
+    upstream_request_records: Arc<RecordWindow>,
     /// The time of the request checks: token and lease expiry, session TTL, record windows
     /// ([`router_with_clock`]), and of each stream re-check ([`StreamGuard::with_clock`]).
     /// Awaited results read the system clock.
@@ -501,6 +525,11 @@ pub fn router_with_clock(
                 url: u.url,
                 credential,
                 client,
+                allow_sampling: u.allow_sampling,
+                allow_elicitation: u.allow_elicitation,
+                answers_in_flight: Arc::new(tokio::sync::Semaphore::new(
+                    upstream_requests::MAX_ANSWERS_IN_FLIGHT,
+                )),
             };
             Some((u.name, Arc::new(upstream)))
         })
@@ -547,6 +576,10 @@ pub fn router_with_clock(
             record_window_max_keys,
         )),
         lease_refusal_records: RecordWindow::with_max_keys(record_window, record_window_max_keys),
+        upstream_request_records: Arc::new(RecordWindow::with_max_keys(
+            record_window,
+            record_window_max_keys,
+        )),
         clock,
         ext_authz,
         resource_metadata,
@@ -1944,8 +1977,16 @@ async fn passthrough_request(
         let is_delete = method == Method::DELETE;
         let limit = state.max_upstream_body;
         // Who gets what the upstream sends on its own in the answer (a `DELETE`'s, a `GET`'s).
-        let origin = message_origin(&server, &chain, session_id.as_deref(), &who);
         let version = protocol_version_of(&headers);
+        let origin = message_origin(
+            &state,
+            &upstream,
+            &server,
+            None,
+            session_id.as_deref(),
+            version.as_ref(),
+            &who,
+        );
         let mut req_headers =
             upstream_request_headers(&headers, session_id.as_deref(), version.as_ref());
         let up = upstream_span(&state, &server, &mut req_headers);
@@ -2397,7 +2438,7 @@ async fn handle_post(
 async fn post_request(
     state: &AppState,
     otel: &tracing::Span,
-    upstream: &Upstream,
+    upstream: &Arc<Upstream>,
     server: &str,
     uri: &axum::http::Uri,
     headers: &HeaderMap,
@@ -2520,7 +2561,7 @@ async fn post_request(
 #[allow(clippy::too_many_arguments)]
 async fn handle_post_inner(
     state: &AppState,
-    upstream: &Upstream,
+    upstream: &Arc<Upstream>,
     server: &str,
     who: &Authenticated,
     session_id: Option<&str>,
@@ -2857,8 +2898,15 @@ async fn handle_post_inner(
         );
         let lists = answers.clone();
         let labeller = Some(
-            Labeller::new(state.authorizer.clone(), answers.clone())
-                .with_origin(MessageOrigin::new(server, names, session_id, who)),
+            Labeller::new(state.authorizer.clone(), answers.clone()).with_origin(message_origin(
+                state,
+                upstream,
+                server,
+                Some(names),
+                session_id,
+                protocol_version,
+                who,
+            )),
         );
         let content_type = resp
             .headers()
@@ -3154,6 +3202,12 @@ async fn screen_message(
         if let Some(kind) = ListKind::from_method(&method) {
             if is_request(&msg) {
                 out.list_requests.push((id_of(&msg), kind));
+            }
+        }
+        if method == "initialize" {
+            // The upstream is not told the client takes a kind of request the proxy refuses.
+            if let Some(upstream) = state.upstreams.get(server) {
+                upstream_requests::strip_client_capabilities(&mut msg, upstream);
             }
         }
         out.forward.push(msg);
@@ -4116,6 +4170,9 @@ mod tests {
                     .unwrap(),
             ),
             client: reqwest::Client::new(),
+            allow_sampling: false,
+            allow_elicitation: false,
+            answers_in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let mut before = HeaderMap::new();
         before.append(
@@ -4145,6 +4202,9 @@ mod tests {
             url: "https://u.example/mcp".into(),
             credential: None,
             client: reqwest::Client::new(),
+            allow_sampling: false,
+            allow_elicitation: false,
+            answers_in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         assert_eq!(none.headers(before.clone()), before);
     }

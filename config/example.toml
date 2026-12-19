@@ -210,6 +210,13 @@ batch_rows = 10000
 [[upstreams]]
 name = "github"
 url = "http://127.0.0.1:3001/mcp"
+# Requests this server sends to the client on its own: sampling/* (it asks the client's model
+# for a completion) and elicitation/* (it asks the user for input). Both are refused by
+# default: not relayed, recorded as a deny (upstream_request_refused), and answered to the
+# server with a JSON-RPC error. Turn one on only for a server you trust with it. What is
+# allowed is labelled like the rest of the server's output.
+# allow_sampling = true
+# allow_elicitation = true
 
 # The upstream's own credential, which the proxy adds to every request it sends there
 # (ADR-0030): tool calls once allowed, and initialize, lists, notifications, GET and DELETE
