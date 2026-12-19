@@ -1990,8 +1990,9 @@ impl Clients {
 
     /// Verify a `private_key_jwt` client assertion (RFC 7523 §3), in this order:
     ///
-    /// 1. Three base64url JSON parts; a header `typ` naming another kind of token (a
-    ///    delegation token, an ID-JAG, an access token, a DPoP proof) is refused.
+    /// 1. Three base64url JSON parts; a header with `crit` (RFC 7515 section 4.1.11: this
+    ///    server understands no extension) and a header `typ` naming another kind of token (a
+    ///    delegation token, an ID-JAG, an access token, a DPoP proof) are refused.
     /// 2. `iss` and `sub` are non-empty strings and equal, and equal the request's
     ///    `client_id` (`pep_id`) when it names one.
     /// 3. `alg` is in [`CLIENT_ASSERTION_ALGS`] (never `none` or an HMAC), and `kid`, when
@@ -3713,6 +3714,7 @@ fn unverifiable<'a>(
     payload: &'a JsonObject,
     body_id: Option<&str>,
 ) -> Result<Unverifiable<'a>, AssertionError> {
+    attenuo_token::jose::check_crit(header).map_err(AssertionError::Malformed)?;
     if let Some(typ) = header.get("typ").and_then(Value::as_str) {
         if FOREIGN_TYPS.iter().any(|t| crate::idp::typ_is(typ, t)) {
             return Err(AssertionError::Malformed("typ names another kind of token"));
@@ -6431,6 +6433,31 @@ mod tests {
             .authenticate(&h, Some("both"), Some("b0th"), None, None, now())
             .unwrap();
         assert_eq!((auth.id(), auth.method()), ("both", ClientMethod::Secret));
+    }
+
+    /// RFC 7515 section 4.1.11: an assertion with `crit` is malformed, whatever `crit` holds,
+    /// and for a client that does not exist too, since the check comes before the lookup.
+    #[test]
+    fn an_assertion_with_crit_is_malformed() {
+        let (c, _, new, _, _) = setup();
+        let signed = |client: &str, crit: Option<Value>| {
+            let mut h =
+                json!({"alg": "EdDSA", "kid": "2026-11", "typ": "client-authentication+jwt"});
+            if let Some(crit) = crit {
+                h["crit"] = crit;
+            }
+            new.key.sign_jws(&h, &claims(client))
+        };
+        assert!(verify(&c, &signed("coder", None), None).is_ok());
+        for crit in [json!(["exp"]), json!([]), json!("exp"), json!(null)] {
+            for client in ["coder", "ghost"] {
+                assert_eq!(
+                    verify(&c, &signed(client, Some(crit.clone())), None).unwrap_err(),
+                    "client_assertion_malformed",
+                    "{client} {crit}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -1,0 +1,93 @@
+{
+  "_note": "AuthZEN 1.0 section 7.2.1 with the check that the names of the server and the tool agree: an entry whose merged members name two different servers or tools cannot be evaluated, so it is decision false with context.error {status 400, code authzen_name_mismatch}; the other entries are still decided. Here the defaults name github and the second entry's action names jira.",
+  "token": {},
+  "steps": [
+    {
+      "path": "/access/v1/evaluations",
+      "body": {
+        "subject": {
+          "type": "agent",
+          "id": ""
+        },
+        "action": {
+          "name": "read_file",
+          "properties": {
+            "server": "github"
+          }
+        },
+        "resource": {
+          "type": "tool",
+          "id": "github/read_file",
+          "properties": {
+            "server": "github"
+          }
+        },
+        "context": {
+          "input": {
+            "repo": "alice/public-site"
+          }
+        },
+        "evaluations": [
+          {},
+          {
+            "action": {
+              "name": "read_file",
+              "properties": {
+                "server": "jira"
+              }
+            }
+          },
+          {
+            "resource": {
+              "type": "tool",
+              "id": "github/read_file",
+              "properties": {
+                "server": "github",
+                "tool": "read_file"
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "evaluations": [
+            {
+              "decision": true,
+              "context": {
+                "reason": "policy_allow",
+                "policy_ids": [
+                  "public_reads"
+                ],
+                "diagnostics": [],
+                "decision_id": "<decision_id>"
+              }
+            },
+            {
+              "decision": false,
+              "context": {
+                "error": {
+                  "status": 400,
+                  "code": "authzen_name_mismatch",
+                  "message": "authzen: action.properties.server and resource.properties.server name different servers"
+                }
+              }
+            },
+            {
+              "decision": true,
+              "context": {
+                "reason": "policy_allow",
+                "policy_ids": [
+                  "public_reads"
+                ],
+                "diagnostics": [],
+                "decision_id": "<decision_id>"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

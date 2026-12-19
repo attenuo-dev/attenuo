@@ -11,7 +11,8 @@
 //!
 //! # Verification ([`ActorTrustRegistry::verify`])
 //!
-//! 1. Header and payload decode. A header `typ` naming another kind of token (`attenuo+jwt`,
+//! 1. Header and payload decode. A header with `crit` is refused (RFC 7515 section 4.1.11:
+//!    this server understands no extension). A header `typ` naming another kind of token (`attenuo+jwt`,
 //!    `oauth-id-jag+jwt`, `at+jwt`, `oauth-wag+jwt`) is refused, so a delegation token, an
 //!    ID-JAG, an access token or a Workload Authorization Grant cannot double as an actor
 //!    token.
@@ -281,6 +282,8 @@ impl ActorTrustRegistry {
         now: OffsetDateTime,
     ) -> Result<VerifiedActor, ActorTokenError> {
         let (header, payload) = peek(token)?;
+        attenuo_token::jose::check_crit(&header)
+            .map_err(|why| ActorTokenError::Malformed(why.into()))?;
         if let Some(typ) = header.get("typ").and_then(Value::as_str) {
             if FOREIGN_TYPS.iter().any(|t| crate::idp::typ_is(typ, t)) {
                 return Err(ActorTokenError::TypMismatch(typ.to_owned()));
@@ -708,6 +711,44 @@ mod tests {
                 assert!(err.contains("must be https://"), "{bad}: {err}");
                 assert!(err.contains(bad), "{bad}: {err}");
             }
+        }
+    }
+
+    /// RFC 7515 section 4.1.11: an actor token with `crit` is `actor_token_malformed`, before
+    /// the entry is chosen. Without `crit` the same token goes on to that choice (it matches
+    /// no entry here).
+    #[tokio::test]
+    async fn an_actor_token_with_crit_is_refused_first() {
+        let enc = |v: Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v).unwrap());
+        let reg = ActorTrustRegistry::from_config(&[spiffe_cfg()]).unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
+        let token = |crit: Option<Value>| {
+            let mut header = serde_json::json!({"alg": "ES256", "kid": "k1", "typ": "JWT"});
+            if let Some(c) = crit {
+                header["crit"] = c;
+            }
+            format!(
+                "{}.{}.{}",
+                enc(header),
+                enc(
+                    serde_json::json!({"sub": "spiffe://evil.org/a", "aud": "attenuo",
+                                       "exp": 1_000_100})
+                ),
+                enc(serde_json::json!("sig")),
+            )
+        };
+        let e = reg.verify(&token(None), now).await.unwrap_err();
+        assert_eq!(e.description(), "actor_token_untrusted_issuer");
+        for crit in [
+            serde_json::json!(["exp"]),
+            serde_json::json!([]),
+            serde_json::json!("exp"),
+        ] {
+            let e = reg
+                .verify(&token(Some(crit.clone())), now)
+                .await
+                .unwrap_err();
+            assert_eq!(e.description(), "actor_token_malformed", "{crit}");
         }
     }
 

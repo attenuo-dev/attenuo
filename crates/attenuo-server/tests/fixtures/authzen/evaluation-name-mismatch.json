@@ -1,0 +1,237 @@
+{
+  "_note": "An evaluation names the MCP server in action.properties.server and in resource.properties.server, and the tool in action.name, resource.properties.tool and resource.id. Attenuo decides on one server and one tool, so a request whose members name two different servers or tools is refused with 400 invalid_request, code authzen_name_mismatch, before anything is decided or recorded. A member that is absent names nothing and agrees with the rest (the last step: resource.id is the server alone, as an action search result is sent back).",
+  "token": {},
+  "steps": [
+    {
+      "path": "/access/v1/evaluation",
+      "body": {
+        "subject": {
+          "type": "agent",
+          "id": ""
+        },
+        "action": {
+          "name": "read_file",
+          "properties": {
+            "server": "github"
+          }
+        },
+        "resource": {
+          "type": "tool",
+          "id": "github/read_file",
+          "properties": {
+            "server": "jira"
+          }
+        },
+        "context": {
+          "input": {
+            "repo": "alice/public-site"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": "invalid_request",
+          "code": "authzen_name_mismatch",
+          "detail": "authzen: action.properties.server and resource.properties.server name different servers"
+        }
+      }
+    },
+    {
+      "path": "/access/v1/evaluation",
+      "body": {
+        "subject": {
+          "type": "agent",
+          "id": ""
+        },
+        "action": {
+          "name": "read_file"
+        },
+        "resource": {
+          "type": "tool",
+          "id": "github/read_file",
+          "properties": {
+            "server": "github",
+            "tool": "delete_repo"
+          }
+        },
+        "context": {
+          "input": {
+            "repo": "alice/public-site"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": "invalid_request",
+          "code": "authzen_name_mismatch",
+          "detail": "authzen: resource.properties.tool is not action.name"
+        }
+      }
+    },
+    {
+      "path": "/access/v1/evaluation",
+      "body": {
+        "subject": {
+          "type": "agent",
+          "id": ""
+        },
+        "action": {
+          "name": "read_file"
+        },
+        "resource": {
+          "type": "tool",
+          "id": "github/delete_repo",
+          "properties": {
+            "server": "github"
+          }
+        },
+        "context": {
+          "input": {
+            "repo": "alice/public-site"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": "invalid_request",
+          "code": "authzen_name_mismatch",
+          "detail": "authzen: resource.id is neither <server>/<tool> nor <server> for the names the request gives"
+        }
+      }
+    },
+    {
+      "path": "/access/v1/evaluation",
+      "body": {
+        "subject": {
+          "type": "agent",
+          "id": ""
+        },
+        "action": {
+          "name": "read_file"
+        },
+        "resource": {
+          "type": "tool",
+          "id": "jira/read_file",
+          "properties": {
+            "server": "github"
+          }
+        },
+        "context": {
+          "input": {
+            "repo": "alice/public-site"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": "invalid_request",
+          "code": "authzen_name_mismatch",
+          "detail": "authzen: resource.id is neither <server>/<tool> nor <server> for the names the request gives"
+        }
+      }
+    },
+    {
+      "path": "/access/v1/evaluation",
+      "body": {
+        "subject": {
+          "type": "agent",
+          "id": ""
+        },
+        "action": {
+          "name": "read_file"
+        },
+        "resource": {
+          "type": "tool",
+          "id": "github/delete_repo"
+        },
+        "context": {
+          "input": {
+            "repo": "alice/public-site"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": "invalid_request",
+          "code": "authzen_name_mismatch",
+          "detail": "authzen: resource.id names another tool than action.name"
+        }
+      }
+    },
+    {
+      "path": "/access/v1/evaluation",
+      "body": {
+        "subject": {
+          "type": "agent",
+          "id": ""
+        },
+        "action": {
+          "name": "read_file",
+          "properties": {
+            "server": 7
+          }
+        },
+        "resource": {
+          "type": "tool",
+          "id": "github/read_file"
+        },
+        "context": {
+          "input": {
+            "repo": "alice/public-site"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": "invalid_request",
+          "code": "authzen_name_mismatch",
+          "detail": "authzen: action.properties.server is not a string"
+        }
+      }
+    },
+    {
+      "path": "/access/v1/evaluation",
+      "body": {
+        "subject": {
+          "type": "agent",
+          "id": ""
+        },
+        "action": {
+          "name": "read_file",
+          "properties": {
+            "server": "github"
+          }
+        },
+        "resource": {
+          "type": "tool",
+          "id": "github"
+        },
+        "context": {
+          "input": {
+            "repo": "alice/public-site"
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "decision": true,
+          "context": {
+            "reason": "policy_allow",
+            "policy_ids": [
+              "public_reads"
+            ],
+            "diagnostics": [],
+            "decision_id": "<decision_id>"
+          }
+        }
+      }
+    }
+  ]
+}

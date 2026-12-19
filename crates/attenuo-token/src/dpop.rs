@@ -485,9 +485,7 @@ pub fn verify_proof(proof: &str, check: &ProofCheck<'_>) -> Result<VerifiedProof
     if header.get("typ").and_then(Value::as_str) != Some(DPOP_PROOF_TYPE) {
         return Err(DpopError::WrongType);
     }
-    if header.contains_key("crit") {
-        return Err(DpopError::Malformed("`crit` is not supported".into()));
-    }
+    crate::jose::check_crit(&header).map_err(|why| DpopError::Malformed(why.into()))?;
     let alg = header
         .get("alg")
         .and_then(Value::as_str)
@@ -1075,6 +1073,25 @@ mod tests {
             verify_proof(&long, &check(None, t)),
             Err(DpopError::Malformed(_))
         ));
+    }
+
+    /// RFC 7515 section 4.1.11: a signed proof with `crit` is refused, whatever `crit` holds,
+    /// and the same proof without it verifies.
+    #[test]
+    fn a_proof_with_crit_is_refused() {
+        let k = DpopKey::generate().unwrap();
+        let t = now();
+        let claims = json!({"jti": "c1", "htm": "POST", "htu": URL, "iat": t.unix_timestamp()});
+        let header = json!({"typ": DPOP_PROOF_TYPE, "alg": k.alg(), "jwk": k.public_jwk()});
+        assert!(verify_proof(&k.sign_jws(&header, &claims), &check(None, t)).is_ok());
+        for crit in [json!(["htm"]), json!([]), json!("htm")] {
+            let mut h = header.clone();
+            h["crit"] = crit.clone();
+            match verify_proof(&k.sign_jws(&h, &claims), &check(None, t)) {
+                Err(DpopError::Malformed(m)) => assert!(m.contains("crit"), "{m}"),
+                other => panic!("{crit}: {other:?}"),
+            }
+        }
     }
 
     /// SR-40: a sign-off carries the new token's key and actor, and they come back verified.

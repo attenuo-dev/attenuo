@@ -318,6 +318,22 @@ impl Issuer {
         Ok(format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature)))
     }
 
+    /// `token` signed again by this issuer's key with its header changed by `edit`, for tests
+    /// of what a verifier does with a header the issuer never writes.
+    #[cfg(test)]
+    pub(crate) fn resign_with_header(
+        &self,
+        token: &str,
+        edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> String {
+        let mut header = crate::jose::header_of(token).expect("a compact JWS");
+        edit(&mut header);
+        let payload = token.split('.').nth(1).expect("a payload");
+        let message = format!("{}.{payload}", jws_part(&header).expect("JSON"));
+        let signature = self.key.sign_raw(message.as_bytes()).expect("a signature");
+        format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature))
+    }
+
     /// The configuration this issuer was built with.
     pub fn config(&self) -> &IssuerConfig {
         &self.config
