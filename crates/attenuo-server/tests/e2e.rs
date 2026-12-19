@@ -59,6 +59,10 @@ struct Harness {
     _dir: tempfile::TempDir,
 }
 
+/// An `[issuer] max_ttl_seconds` past the last date a token can carry (the year 9999): a
+/// request for `u64::MAX` seconds is cut down to it and still has no representable expiry.
+const PAST_ANY_DATE: u64 = 400_000_000_000;
+
 struct Minted {
     token: String,
     lease: String,
@@ -3642,13 +3646,87 @@ impl CodeAudit {
     }
 }
 
+/// A lifetime of 0 seconds, at `POST /admin/root-token` and at an exchange, is a `400`
+/// `ttl_out_of_range`: such a token would have expired when it was issued, and was answered
+/// `500` before. A negative or fractional lifetime is a body that does not parse (`400`), and
+/// one far past any date is cut down to `[issuer] max_ttl_seconds` at the root and to the
+/// parent's expiry at an exchange, as before.
+#[tokio::test]
+async fn a_lifetime_of_zero_seconds_is_refused_with_400() {
+    let h = Harness::start().await;
+    let root = |ttl: Value| {
+        h.admin_post(
+            "/admin/root-token",
+            json!({"subject": "alice", "issuer": "https://idp.example", "agent": "planner",
+                   "capabilities": ["github:*"], "ttl_seconds": ttl}),
+        )
+    };
+    let resp = root(json!(0)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let b: Value = resp.json().await.unwrap();
+    assert_eq!(b["error"], "invalid_grant", "{b}");
+    assert_eq!(b["code"], "ttl_out_of_range", "{b}");
+    for bad in [json!(-1), json!(0.5), json!("60")] {
+        let resp = root(bad.clone()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad}");
+        let b: Value = resp.json().await.unwrap();
+        assert_eq!(b["error"], "invalid_request", "{bad}: {b}");
+    }
+    for ttl in [1, u64::MAX] {
+        let resp = root(json!(ttl)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{ttl}");
+    }
+
+    // A parent is exchanged once (a second exchange is refused as replayed): each case gets
+    // a parent of its own.
+    let mut exchanges = Vec::new();
+    for ttl in [json!(0), json!(-1), json!(1), json!(u64::MAX)] {
+        let parent = h.mint_root("alice", "planner", &["github:*"]).await;
+        let resp = h
+            .client
+            .post(h.url("/token"))
+            .json(&json!({
+                "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                "subject_token": parent.token,
+                "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+                "actor": "coder",
+                "authorization_details": [{"type": "attenuo_capabilities",
+                    "capabilities": [{"server": "github", "tool": "read_file"}]}],
+                "requested_ttl_seconds": ttl,
+                "client_id": "coder",
+                "client_secret": agent_secret("coder"),
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let b: Value = resp.json().await.unwrap();
+        exchanges.push((status, b));
+    }
+    let (status, b) = &exchanges[0];
+    assert_eq!(*status, StatusCode::BAD_REQUEST, "{b}");
+    assert_eq!(b["error"], "invalid_grant", "{b}");
+    assert_eq!(b["code"], "ttl_out_of_range", "{b}");
+    let (status, b) = &exchanges[1];
+    assert_eq!(*status, StatusCode::BAD_REQUEST, "{b}");
+    assert_eq!(b["code"], "malformed_request", "{b}");
+    for (status, b) in &exchanges[2..] {
+        assert_eq!(*status, StatusCode::OK, "{b}");
+    }
+}
+
 /// Drive the known refusal paths of `/token`, `/token/renew`, `/admin/*`, AuthZEN and the proxy
 /// and check each one's `code` ([`CodeAudit::check`]), and that the specific reasons fixed in
 /// the stable-code sweep keep `error`, `detail` and the absence of `error_description` as they
 /// were.
 #[tokio::test]
 async fn every_refusal_names_its_specific_reason_in_code() {
-    let h = Harness::start().await;
+    // A root token's lifetime is cut down to `[issuer] max_ttl_seconds`; with a cap past the
+    // last date a token can carry, a lifetime out of range is still refused as such.
+    let h = Harness::start_tweaked(false, |cfg| {
+        cfg.issuer.max_ttl_seconds = Some(PAST_ANY_DATE);
+    })
+    .await;
     let mut a = CodeAudit::default();
     let read = ["github:read_file"];
 
@@ -4445,7 +4523,12 @@ async fn refusal_as_sent(resp: reqwest::Response) -> Value {
 /// and the whole body. Only `code` may change, and only where the expectation below says so.
 #[tokio::test]
 async fn refusal_bodies_are_pinned() {
-    let h = Harness::start_tweaked(false, |cfg| cfg.issuer.max_depth = 3).await;
+    let h = Harness::start_tweaked(false, |cfg| {
+        cfg.issuer.max_depth = 3;
+        // As in `every_refusal_names_its_specific_reason_in_code`.
+        cfg.issuer.max_ttl_seconds = Some(PAST_ANY_DATE);
+    })
+    .await;
     let open = Harness::start_tweaked(false, |cfg| cfg.token.require_actor_auth = false).await;
     let root = h.mint_root("alice", "planner", &["github:*"]).await;
     let any = h.mint_root("bob", "planner", &["*:*"]).await;

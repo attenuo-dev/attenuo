@@ -58,7 +58,9 @@ pub struct IssueOptions {
 }
 
 impl IssueOptions {
-    /// The TTL to use: `ttl` (or `default`), capped at `not_after - now`.
+    /// The TTL to use: `ttl` (or `default`), capped at `not_after - now`. A TTL under one
+    /// second is refused ([`ChainError::TtlOutOfRange`](attenuo_core::ChainError::TtlOutOfRange)):
+    /// it would mint a token that has expired when it is issued.
     fn ttl(
         &self,
         ttl: Option<Duration>,
@@ -66,6 +68,9 @@ impl IssueOptions {
         now: OffsetDateTime,
     ) -> Result<Duration, TokenError> {
         let ttl = ttl.unwrap_or(default);
+        if ttl < Duration::seconds(1) {
+            return Err(TokenError::Chain(attenuo_core::ChainError::TtlOutOfRange));
+        }
         match self.not_after {
             None => Ok(ttl),
             Some(limit) => {
@@ -311,6 +316,22 @@ impl Issuer {
         let message = format!("{}.{}", jws_part(header)?, jws_part(claims)?);
         let signature = self.key.sign_raw(message.as_bytes())?;
         Ok(format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature)))
+    }
+
+    /// `token` signed again by this issuer's key with its header changed by `edit`, for tests
+    /// of what a verifier does with a header the issuer never writes.
+    #[cfg(test)]
+    pub(crate) fn resign_with_header(
+        &self,
+        token: &str,
+        edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> String {
+        let mut header = crate::jose::header_of(token).expect("a compact JWS");
+        edit(&mut header);
+        let payload = token.split('.').nth(1).expect("a payload");
+        let message = format!("{}.{payload}", jws_part(&header).expect("JSON"));
+        let signature = self.key.sign_raw(message.as_bytes()).expect("a signature");
+        format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature))
     }
 
     /// The configuration this issuer was built with.
@@ -665,6 +686,46 @@ mod tests {
         let file = Issuer::from_pem(config(), &local.key.private_pem()).unwrap();
         let external = Issuer::with_external_signer(config(), local.clone()).unwrap();
         (file, external, local)
+    }
+
+    /// A lifetime under one second mints nothing, for a root token and an exchange alike:
+    /// such a token would have expired when it was issued. One second is minted.
+    #[test]
+    fn a_lifetime_under_a_second_is_out_of_range() {
+        let (issuer, _, _) = pair();
+        let now = datetime!(2026-01-01 00:00 UTC);
+        let caps = || CapabilitySet::from_iter([Capability::new("github", "*")]);
+        let root = |ttl| issuer.issue_root(user(now), AgentId::new("a"), caps(), Some(ttl), now);
+        for ttl in [
+            Duration::ZERO,
+            Duration::milliseconds(999),
+            Duration::seconds(-1),
+            Duration::MIN,
+        ] {
+            assert!(
+                matches!(
+                    root(ttl),
+                    Err(TokenError::Chain(attenuo_core::ChainError::TtlOutOfRange))
+                ),
+                "{ttl}"
+            );
+        }
+        let parent = root(Duration::seconds(1)).unwrap();
+        assert_eq!(parent.expires_at, now + Duration::seconds(1));
+        let child = issuer.exchange(
+            &parent.token,
+            AgentId::new("b"),
+            caps(),
+            Some(Duration::ZERO),
+            now,
+        );
+        assert!(
+            matches!(
+                child,
+                Err(TokenError::Chain(attenuo_core::ChainError::TtlOutOfRange))
+            ),
+            "{child:?}"
+        );
     }
 
     /// The JWS put together for an external signer is the token `jsonwebtoken` makes with a

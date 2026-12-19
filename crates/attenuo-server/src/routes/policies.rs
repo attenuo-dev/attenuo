@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use attenuo_core::{DelegationChain, ToolCall};
-use attenuo_policy::authzen::{self, EvaluationRequest};
+use attenuo_policy::authzen::EvaluationRequest;
 use attenuo_policy::{ArgLabels, CallLabels, SessionLabels};
 use attenuo_token::{TokenError, VerifiedToken, Verifier};
 use axum::extract::State;
@@ -641,8 +641,7 @@ fn session_from_json(v: &Value) -> Result<(SessionLabels, ArgLabels), ApiError> 
 }
 
 fn chain_and_call(req: &EvaluationRequest) -> Result<(DelegationChain, ToolCall), ApiError> {
-    authzen::to_chain_and_call(req)
-        .map_err(|e| ApiError::bad_request("invalid_request", e.to_string()))
+    super::authzen::chain_and_call(req)
 }
 
 /// Verify `token` as of `now`, or, if that fails only because it has expired, as of the last

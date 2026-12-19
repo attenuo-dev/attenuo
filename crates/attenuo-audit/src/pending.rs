@@ -383,6 +383,18 @@ pub trait ChangeUnit {
         spans: &[Fingerprint],
     ) -> Result<(), AuditError>;
 
+    /// [`RunState::add_message_spans`](crate::RunState::add_message_spans).
+    ///
+    /// # Errors
+    ///
+    /// As that method.
+    fn add_message_spans(
+        &self,
+        chain_id: &LeaseId,
+        seq: u64,
+        spans: &[Fingerprint],
+    ) -> Result<usize, AuditError>;
+
     /// [`ApprovalStore::create_approval`](crate::ApprovalStore::create_approval).
     ///
     /// # Errors
@@ -747,6 +759,15 @@ impl ChangeUnit for TwoStepUnit<'_> {
         spans: &[Fingerprint],
     ) -> Result<(), AuditError> {
         self.wrote(self.leases.add_spans(chain_id, seq, spans))
+    }
+
+    fn add_message_spans(
+        &self,
+        chain_id: &LeaseId,
+        seq: u64,
+        spans: &[Fingerprint],
+    ) -> Result<usize, AuditError> {
+        self.wrote(self.leases.add_message_spans(chain_id, seq, spans))
     }
 
     fn create_approval(&self, approval: &Approval) -> Result<(Approval, bool), AuditError> {

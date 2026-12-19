@@ -206,8 +206,8 @@ impl Issuer {
 }
 
 impl Verifier {
-    /// Verify an approval token as of `now`: the EdDSA signature under a trusted key (by
-    /// `kid`), header `typ` = [`APPROVAL_TOKEN_TYPE`], `iss`, `aud`, and `exp` after `now`.
+    /// Verify an approval token as of `now`: no `crit` in the header ([`crate::jose`]), the
+    /// EdDSA signature under a trusted key (by `kid`), header `typ` = [`APPROVAL_TOKEN_TYPE`], `iss`, `aud`, and `exp` after `now`.
     /// The binding claims are checked separately ([`ApprovalClaims::check_binding`]). A
     /// delegation token is refused here ([`TokenError::WrongType`]), as an approval token is
     /// refused by [`Verifier::verify`].
@@ -216,8 +216,9 @@ impl Verifier {
     ///
     /// [`TokenError::UnknownKeyId`] for a `kid` no trusted key has,
     /// [`TokenError::InvalidSignature`] for a signature no candidate key verifies,
-    /// [`TokenError::Malformed`] for a token that is not a JWT of approval claims or has a
-    /// malformed `cnf.jkt` or `cnf.x5t#S256`, [`TokenError::WrongType`], [`TokenError::WrongIssuer`],
+    /// [`TokenError::Malformed`] for a header with `crit`, a token that is not a JWT of
+    /// approval claims or one with a malformed `cnf.jkt` or `cnf.x5t#S256`,
+    /// [`TokenError::WrongType`], [`TokenError::WrongIssuer`],
     /// [`TokenError::WrongAudience`], and [`TokenError::Expired`] when `exp` is at or before
     /// `now`.
     pub fn verify_approval(

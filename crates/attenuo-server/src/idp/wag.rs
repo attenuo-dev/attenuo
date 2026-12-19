@@ -28,7 +28,8 @@
 //!    and, for an entry with one, `wag_scope_invalid` unless it is a string of scopes
 //!    separated by single spaces, and `wag_scope_unmapped` when it names a scope the map does
 //!    not hold ([`granted_scopes`]).
-//! 4. [`WagRegistry::verify`]: `typ` again (exact media type, `typ_mismatch`); `alg` in the
+//! 4. [`WagRegistry::verify`]: no `crit` in the header (`malformed_token`, RFC 7515 section
+//!    4.1.11); `typ` again (exact media type, `typ_mismatch`); `alg` in the
 //!    entry's `allowed_algs` (asymmetric only); the key by `kid`, only from the entry's `jwks`
 //!    or `jwks_url` (never from the header's `jku`, `jwk`, `x5u` or `x5c`, which are not
 //!    read); the signature; `sub` text rules (`wag_subject_invalid`); `iss`, `aud` (this
@@ -94,8 +95,6 @@ pub(crate) const CLAIM_NICKNAME: &str = "nickname";
 const CLAIM_CNF: &str = "cnf";
 /// The audit record's `credential` and the log line's `credential` of a WAG intake.
 pub(crate) const CREDENTIAL: &str = "wag";
-/// The most bytes a WAG's `sub` may have.
-pub(crate) const MAX_SUB_BYTES: usize = 255;
 /// The most bytes of `subject_prefix` + `sub`, the agent id and originating subject a WAG
 /// names. attenuo has no other limit on agent ids; this is the WAG path's own.
 pub(crate) const MAX_PRINCIPAL_BYTES: usize = 255;
@@ -476,6 +475,7 @@ impl WagRegistry {
         now: OffsetDateTime,
     ) -> Result<VerifiedWag, IntakeError> {
         let (header, _) = peek(assertion)?;
+        attenuo_token::jose::check_crit(&header).map_err(IntakeError::CritHeader)?;
         let typ = header.get("typ").and_then(Value::as_str);
         if !typ.is_some_and(|t| typ_is(t, WAG_TYP)) {
             return Err(IntakeError::TypMismatch(typ.map(str::to_owned)));
@@ -488,7 +488,11 @@ impl WagRegistry {
             .ok_or_else(|| IntakeError::UnsupportedAlg(alg_name.to_owned()))?;
         // The key only from the entry: `jku`, `jwk`, `x5u` and `x5c` are not read.
         let kid = header.get("kid").and_then(Value::as_str);
-        let key = entry.keys.key_for(kid, alg).await?;
+        let key = entry
+            .keys
+            .key_for(kid, alg)
+            .await
+            .map_err(|e| IntakeError::from_keys(e, &cfg.issuer))?;
         let mut validation = Validation::new(alg);
         validation.validate_exp = false;
         validation.validate_nbf = false;
@@ -862,34 +866,16 @@ fn replay_key(cfg: &WagIssuerConfig, jti: &str) -> String {
     )
 }
 
-/// The `sub` rules: not empty, at most [`MAX_SUB_BYTES`] bytes and, with `prefix`, at most
-/// [`MAX_PRINCIPAL_BYTES`]; no control character, no invisible formatting character
-/// (bidirectional controls, zero-width characters, line and paragraph separators, and the
-/// rest of `crate::tenancy::access`'s list), and no white space at either end, so that an
-/// agent id reads as what it is in logs, records and policies.
+/// The `sub` rules of [`super::check_subject`], and with `prefix` at most
+/// [`MAX_PRINCIPAL_BYTES`] bytes of `prefix` + `sub`, so that an agent id reads as what it is in
+/// logs, records and policies.
 fn check_sub(sub: &str, prefix: &str) -> Result<(), IntakeError> {
-    if sub.is_empty() {
-        return Err(IntakeError::WagSubjectInvalid("empty"));
-    }
-    if sub.len() > MAX_SUB_BYTES || prefix.len() + sub.len() > MAX_PRINCIPAL_BYTES {
+    if prefix.len() + sub.len() > MAX_PRINCIPAL_BYTES {
         return Err(IntakeError::WagSubjectInvalid(
             "longer than 255 bytes with the entry's subject_prefix",
         ));
     }
-    if sub.chars().any(char::is_control) {
-        return Err(IntakeError::WagSubjectInvalid("holds a control character"));
-    }
-    if sub.chars().any(crate::tenancy::access::is_invisible) {
-        return Err(IntakeError::WagSubjectInvalid(
-            "holds an invisible formatting character",
-        ));
-    }
-    if sub.trim() != sub {
-        return Err(IntakeError::WagSubjectInvalid(
-            "starts or ends with white space",
-        ));
-    }
-    Ok(())
+    super::check_subject(sub).map_err(IntakeError::WagSubjectInvalid)
 }
 
 /// Could one assertion match both entries? Only entries of one issuer can; they must all

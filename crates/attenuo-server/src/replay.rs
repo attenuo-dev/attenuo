@@ -69,6 +69,12 @@ use time::OffsetDateTime;
 
 use crate::error::ApiError;
 
+/// The bound on this module's warn and error lines: each comes once per credential while a
+/// store or a share is full or failing, at the callers' pace, so a line a minute per kind (and
+/// tenant), with the count left out, and the rest at debug.
+static LOG: attenuo_core::log_limit::LogLimit =
+    attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+
 /// Default number of markers held.
 pub(crate) const DEFAULT_REPLAY_CAPACITY: usize = 100_000;
 
@@ -387,11 +393,19 @@ impl ReplayCache {
             match self.store.live_markers_of(tenant, now) {
                 Ok(markers) => seeded = Some(markers),
                 Err(e) => {
-                    tracing::error!(
-                        tenant = %tenant,
-                        error = %e,
-                        "could not read a tenant's replay markers; refusing its credential"
-                    );
+                    match LOG.allow(&format!("seed\0{tenant}")) {
+                        Some(suppressed) => tracing::error!(
+                            tenant = %tenant,
+                            error = %e,
+                            suppressed,
+                            "could not read a tenant's replay markers; refusing its credential"
+                        ),
+                        None => tracing::debug!(
+                            tenant = %tenant,
+                            error = %e,
+                            "could not read a tenant's replay markers; refusing its credential"
+                        ),
+                    }
                     return Err(ReplayRefusal::Unavailable);
                 }
             }
@@ -450,14 +464,22 @@ impl ReplayCache {
             // A credential used before is a replay, whatever the share holds.
             let at = OffsetDateTime::from_unix_timestamp(now).unwrap_or(OffsetDateTime::UNIX_EPOCH);
             self.refuse_used(tenant, keys, at)?;
-            tracing::warn!(
-                tenant = %tenant,
-                share = cap,
-                tenants_total = self.tenants_total,
-                own_share_full = own_full,
-                "the tenant holds its share of replay markers, or the tenants together hold \
-                 theirs; refusing its credential"
-            );
+            match LOG.allow(&format!("share\0{tenant}")) {
+                Some(suppressed) => tracing::warn!(
+                    tenant = %tenant,
+                    share = cap,
+                    tenants_total = self.tenants_total,
+                    own_share_full = own_full,
+                    suppressed,
+                    "the tenant holds its share of replay markers, or the tenants together hold \
+                     theirs; refusing its credential"
+                ),
+                None => tracing::debug!(
+                    tenant = %tenant,
+                    own_share_full = own_full,
+                    "replay markers share full; refusing the credential"
+                ),
+            }
             if let Some(m) = &self.metrics {
                 m.tenant_replay_full(tenant.as_str());
             }
@@ -552,10 +574,17 @@ impl ReplayCache {
             Ok(ReplayOutcome::Recorded) => Ok(()),
             Ok(ReplayOutcome::Replayed) => Err(ReplayRefusal::Replayed),
             Ok(ReplayOutcome::Full) => {
-                tracing::error!(
-                    capacity = self.capacity,
-                    "replay cache full of live entries; refusing issuance"
-                );
+                match LOG.allow("full") {
+                    Some(suppressed) => tracing::error!(
+                        capacity = self.capacity,
+                        suppressed,
+                        "replay cache full of live entries; refusing issuance"
+                    ),
+                    None => tracing::debug!(
+                        capacity = self.capacity,
+                        "replay cache full of live entries; refusing issuance"
+                    ),
+                }
                 Err(ReplayRefusal::Full)
             }
             Err(e) if is_share_refusal(&e) => {
@@ -569,10 +598,17 @@ impl ReplayCache {
                 Err(ReplayRefusal::Unavailable)
             }
             Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "could not record a single-use credential; refusing it"
-                );
+                match LOG.allow("record") {
+                    Some(suppressed) => tracing::error!(
+                        error = %e,
+                        suppressed,
+                        "could not record a single-use credential; refusing it"
+                    ),
+                    None => tracing::debug!(
+                        error = %e,
+                        "could not record a single-use credential; refusing it"
+                    ),
+                }
                 Err(ReplayRefusal::Unavailable)
             }
         }
@@ -601,7 +637,17 @@ impl ReplayCache {
                          store is in use"
                     );
                 } else {
-                    tracing::error!(error = %e, "could not read the single-use credential markers");
+                    match LOG.allow("read") {
+                        Some(suppressed) => tracing::error!(
+                            error = %e,
+                            suppressed,
+                            "could not read the single-use credential markers"
+                        ),
+                        None => tracing::debug!(
+                            error = %e,
+                            "could not read the single-use credential markers"
+                        ),
+                    }
                 }
                 ReplayRefusal::Unavailable
             })
@@ -787,6 +833,7 @@ mod tests {
                     decision_id: None,
                     retry_after: None,
                     extra: None,
+                    failed_client: Default::default(),
                 }
             );
             assert_eq!(
@@ -800,6 +847,7 @@ mod tests {
                     decision_id: None,
                     retry_after: None,
                     extra: None,
+                    failed_client: Default::default(),
                 }
             );
         }

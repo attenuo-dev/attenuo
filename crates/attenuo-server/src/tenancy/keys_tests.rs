@@ -1236,6 +1236,44 @@ async fn a_keys_reload_puts_a_changed_lifetime_in_force_with_the_same_keys() {
     assert_eq!(again["config_changed"], json!(false), "{again}");
 }
 
+/// A tenant's keys carry its `max_ttl_seconds` (its default when unset) from the start, and a
+/// keys reload puts a changed one in force with the same keys, as it does a changed default.
+#[tokio::test]
+async fn a_tenant_keys_carry_its_max_ttl_and_a_reload_puts_a_changed_one_in_force() {
+    let f = Fixture::new(&["alpha"]);
+    let file = f
+        .tenants
+        .join("alpha")
+        .join(crate::tenancy::spec::TENANT_FILE);
+    let state = f.state();
+    let keys = keys_of(&state, "alpha");
+    assert_eq!(keys.max_ttl(), keys.issuer.config().default_ttl);
+    let default = keys.issuer.config().default_ttl.whole_seconds();
+    let kid = keys.issuer.key_id();
+    let max = default + 1000;
+    std::fs::write(&file, format!("[issuer]\nmax_ttl_seconds = {max}\n")).unwrap();
+    reload_tenants(&state).await;
+    // The tenants reload keeps the keys, and with them the cap they were read with.
+    assert_eq!(keys_of(&state, "alpha").max_ttl().whole_seconds(), default);
+    let answer = reload_tenant_keys(&state, "alpha", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(answer["changed"], json!(false), "{answer}");
+    assert_eq!(answer["config_changed"], json!(true), "{answer}");
+    let in_force = keys_of(&state, "alpha");
+    assert_eq!(in_force.issuer.key_id(), kid);
+    assert_eq!(in_force.max_ttl().whole_seconds(), max);
+    assert_eq!(in_force.root_ttl(None).whole_seconds(), default);
+    assert_eq!(
+        in_force.root_ttl(Some(u64::MAX)).whole_seconds(),
+        max,
+        "a request above the cap is cut down to it"
+    );
+    // A fresh start reads the cap from the spec too.
+    let again = f.state();
+    assert_eq!(keys_of(&again, "alpha").max_ttl().whole_seconds(), max);
+}
+
 /// A public key of tenant beta planted among tenant acme's retired keys: at a takeover's
 /// re-read the tenant that signs with the key (beta) keeps it, and the tenant that only lists
 /// it (acme) is refused it and fails closed, though acme comes first by name; logged and

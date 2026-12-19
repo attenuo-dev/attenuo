@@ -441,7 +441,7 @@ pub(crate) fn url_for_log(url: &str) -> String {
 
 /// Why no key could be found.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum JwksError {
+pub(crate) enum JwksError {
     #[error("JWKS unavailable: {0}")]
     Unavailable(String),
     #[error("no key with this kid in the IdP's JWKS")]

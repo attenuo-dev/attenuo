@@ -58,7 +58,9 @@ use crate::lease::{
     IssuedLease, LeasePrune, LeasePruneState, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree,
     PruneOps, RunLabel, RunSweep, SelectorRevocation, SessionBinding, SessionPrune,
 };
-use crate::spans::{distinct_hashes, evictions, SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN};
+use crate::spans::{
+    distinct_hashes, evictions, message_room, SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN,
+};
 use crate::sqlite::SpanCountMismatch;
 use crate::store::{LeaseRegistryIn, LeaseTreeIn, RunStateIn};
 
@@ -1113,18 +1115,9 @@ impl PostgresLeaseStore {
                 .collect();
             }
             gone.push(seq);
-            let deleted = tx.execute(
-                "DELETE FROM run_spans WHERE seq = ANY($2) AND chain_id = $1 AND tenant = $3",
-                &[&chain_id.0, &gone, &t],
-            )?;
+            let deleted = tx.execute(DELETE_SEQS, &[&chain_id.0, &gone, &t])?;
             if deleted > total {
-                let counted: i64 = get(
-                    &tx.query_one(
-                        "SELECT count(*) FROM run_spans WHERE chain_id = $1 AND tenant = $2",
-                        &[&chain_id.0, &t],
-                    )?,
-                    0,
-                )?;
+                let counted: i64 = get(&tx.query_one(RECOUNT, &[&chain_id.0, &t])?, 0)?;
                 tracing::error!(
                     chain_id = %chain_id.0,
                     recorded = total,
@@ -1132,11 +1125,7 @@ impl PostgresLeaseStore {
                 );
                 total = u64::try_from(counted).unwrap_or(0) + deleted;
             }
-            let inserted = tx.execute(
-                "INSERT INTO run_spans (chain_id, hash, seq, tenant) \
-                 SELECT $1, h, $3, $4 FROM unnest($2::bytea[]) AS h ON CONFLICT DO NOTHING",
-                &[&chain_id.0, &hashes, &seq, &t],
-            )?;
+            let inserted = tx.execute(INSERT_SPANS, &[&chain_id.0, &hashes, &seq, &t])?;
             let now = super::big(total - deleted + inserted, "span count")?;
             // Keyed by the run's id, unique in the whole store: a count another tenant keeps
             // under it is not changed, and the write is refused (rolled back whole).
@@ -1152,7 +1141,102 @@ impl PostgresLeaseStore {
             Ok(())
         })
     }
+
+    /// [`RunState::add_message_spans`] through `w`: as [`Self::add_spans_on`], with nothing
+    /// evicted and only what fits in the messages' room kept.
+    pub(super) fn add_message_spans_on(
+        &self,
+        w: &impl Writer,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        seq: u64,
+        spans: &[Fingerprint],
+    ) -> Result<usize, AuditError> {
+        let t = tenant.as_str();
+        let seq = i64::try_from(seq)
+            .map_err(|_| AuditError::Storage(format!("span seq {seq} out of range")))?;
+        let hashes = distinct_hashes(&self.span_key, spans);
+        w.run(tenant, |tx| {
+            // The run's root row, as every write to the run takes it.
+            if tx
+                .query_opt(
+                    "SELECT 1 FROM leases WHERE id = $1 AND tenant = $2 FOR UPDATE",
+                    &[&chain_id.0, &t],
+                )?
+                .is_none()
+            {
+                return Err(AuditError::UnknownLease(chain_id.0.clone()));
+            }
+            if hashes.is_empty() {
+                return Ok(0);
+            }
+            let recorded: u64 = tx
+                .query_opt(
+                    "SELECT spans FROM run_span_counts WHERE chain_id = $1 AND tenant = $2",
+                    &[&chain_id.0, &t],
+                )?
+                .map(|r| get::<i64>(&r, 0))
+                .transpose()?
+                .map_or(0, |n| u64::try_from(n).unwrap_or(0));
+            let mut total = recorded;
+            let deleted = tx.execute(DELETE_SEQS, &[&chain_id.0, &[seq].as_slice(), &t])?;
+            if deleted > total {
+                let counted: i64 = get(&tx.query_one(RECOUNT, &[&chain_id.0, &t])?, 0)?;
+                tracing::error!(
+                    chain_id = %chain_id.0,
+                    recorded = total,
+                    "span count of a run is lower than the rows deleted; recounted"
+                );
+                total = u64::try_from(counted).unwrap_or(0) + deleted;
+            }
+            let held = usize::try_from(total - deleted).unwrap_or(usize::MAX);
+            let kept: Vec<Vec<u8>> = hashes[..message_room(held, hashes.len())]
+                .iter()
+                .map(|h| h.to_vec())
+                .collect();
+            let inserted = if kept.is_empty() {
+                0
+            } else {
+                tx.execute(INSERT_SPANS, &[&chain_id.0, &kept, &seq, &t])?
+            };
+            if deleted == 0 && inserted == 0 {
+                return Ok(0);
+            }
+            if total - deleted + inserted == 0 {
+                tx.execute(
+                    "DELETE FROM run_span_counts WHERE chain_id = $1 AND tenant = $2",
+                    &[&chain_id.0, &t],
+                )?;
+                return Ok(0);
+            }
+            let now = super::big(total - deleted + inserted, "span count")?;
+            let done = tx.upsert(
+                "INSERT INTO run_span_counts (chain_id, spans, tenant) VALUES ($1, $2, $3) \
+                 ON CONFLICT (chain_id) DO NOTHING",
+                "UPDATE run_span_counts SET spans = $2 WHERE chain_id = $1 AND tenant = $3",
+                &[&chain_id.0, &now, &t],
+            )?;
+            if done == super::Upsert::NotMine {
+                return Err(AuditError::HeldByOtherTenant(chain_id.0.clone()));
+            }
+            Ok(usize::try_from(inserted).unwrap_or(usize::MAX))
+        })
+    }
 }
+
+/// The span-index rows of the results `$2` (an array of `seq`) of run `$1` in tenant `$3`: a
+/// result written again, and the results [`evictions`] chose. Shared by `add_spans` and
+/// `add_message_spans`, which write `run_span_counts` with it in the same transaction.
+const DELETE_SEQS: &str =
+    "DELETE FROM run_spans WHERE seq = ANY($2) AND chain_id = $1 AND tenant = $3";
+
+/// The new span-index rows `$2` (hashes) of the result or message `$3` of run `$1` in tenant
+/// `$4`; a hash the run holds already is left as it is.
+const INSERT_SPANS: &str = "INSERT INTO run_spans (chain_id, hash, seq, tenant) \
+     SELECT $1, h, $3, $4 FROM unnest($2::bytea[]) AS h ON CONFLICT DO NOTHING";
+
+/// How many span-index rows run `$1` of tenant `$2` holds, when its count is found wrong.
+const RECOUNT: &str = "SELECT count(*) FROM run_spans WHERE chain_id = $1 AND tenant = $2";
 
 /// [`LeaseRegistry::register_issued`] through `w`.
 pub(super) fn register_issued_on(
@@ -1449,6 +1533,16 @@ impl RunStateIn for PostgresLeaseStore {
         spans: &[Fingerprint],
     ) -> Result<(), AuditError> {
         self.add_spans_on(self, tenant, chain_id, seq, spans)
+    }
+
+    fn add_message_spans(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        seq: u64,
+        spans: &[Fingerprint],
+    ) -> Result<usize, AuditError> {
+        self.add_message_spans_on(self, tenant, chain_id, seq, spans)
     }
 
     fn find_spans(

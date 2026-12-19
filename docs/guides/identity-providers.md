@@ -15,7 +15,7 @@ attenuo does not log users in. It trusts your identity provider (IdP) for that, 
 
 1. A user logs in to some application you run, usually the agent platform, using standard OIDC. The application receives an **ID token**.
 2. The agent calls `POST /token` on attenuo, authenticating as itself with a client id and secret (or with a workload-identity token, see [Hop 0 with a JWT-SVID](#hop-0-with-a-jwt-svid)), and passes the ID token as the `subject_token`.
-3. attenuo finds the `[[idps]]` entry for the token's `iss`, fetches that IdP's signing keys, and verifies the token: signature, algorithm, `iss`, `aud`, `exp`, `iat`, `nbf`, `sub`.
+3. attenuo finds the `[[idps]]` entry for the token's `iss`, fetches that IdP's signing keys, and verifies the token: signature, algorithm, `iss`, `aud`, `exp`, `iat`, `nbf`, `sub`. The header must not carry `crit` (RFC 7515 section 4.1.11): attenuo understands no JWS extension, so a token with `crit` is refused with `malformed_token`. `sub` must be at most 255 bytes, with no control or invisible formatting character and no white space at either end (`invalid_subject`); the same rule holds for an ID-JAG and for a Workload Authorization Grant.
 4. It builds the **originating user** from the verified claims.
 5. It looks up the `[[root_grants]]` entry for this issuer and agent, and attenuates the request against it. If the agent asked for more than the grant allows, it fails.
 6. It issues a **root token** for that user and agent, with a lease, and writes an audit row.
@@ -54,7 +54,7 @@ clock_skew_seconds = 60                           # default
 | `jwks_url` | Where to fetch signing keys. When absent, attenuo reads `jwks_uri` from `<issuer>/.well-known/openid-configuration`. Every key fetch must be `https://` (plain `http://` is accepted only for a loopback host, for local testing), and redirects are not followed, so give the final URL. |
 | `ca_pem_path` | Optional. A PEM file of CA certificates that this entry's key fetches (discovery, JWKS, the refetch on an unknown `kid`) trust in addition to the built-in web PKI roots, for an IdP whose certificate a private CA issued. See [Private CAs for key URLs](#private-cas-for-key-urls). |
 | `allowed_algs` | Accepted JWS algorithms. Asymmetric only: `RS256`, `RS384`, `RS512`, `ES256`, `ES384`, `PS256` and so on. A symmetric algorithm such as `HS256` is refused when the config loads. |
-| `attribute_claims` | Claims copied verbatim into `originating_user.attributes`, when present and not null. |
+| `attribute_claims` | Claims copied verbatim into `originating_user.attributes`, when present and not null. At many providers `email` is text the account chose until the provider has verified it, so a policy should not trust `email` alone: list `email_verified` too and check that it is `true` wherever a policy reads `email`. The server logs a warning at start for an entry that copies `email` without `email_verified` (the default list does). |
 | `jwks_ttl_seconds` | How long fetched keys are used before refetching. A token with an unknown `kid` triggers one early refetch, at most once per 30 seconds. |
 | `clock_skew_seconds` | Leeway for `exp`, `iat` and `nbf`. |
 | `tenant` | Optional. For a multi-tenant issuer: the tenant whose users this entry trusts. An ID-JAG must then carry a `tenant` claim equal to it, else `missing_claim` or `tenant_mismatch` ([ID-JAG](#id-jag)). ID tokens are not affected. Unset by default: `tenant` is not checked. |
@@ -579,7 +579,7 @@ capabilities = [
 
 ID tokens are bearer credentials, bound to the agent that presents them only through `aud`/`azp` (SR-37): a token issued for agent A is refused from agent B with `credential_audience_mismatch`. `nonce` is not checked, because it binds a token to the browser session that requested it and the agent presenting the token here is not that session; the bearer risk remains until sender-constrained tokens exist.
 
-Root tokens last `requested_ttl_seconds`, or `[issuer] default_ttl_seconds` (900 by default), capped at the ID token's remaining lifetime: a root token never outlives the credential it came from. Each credential mints one root token (`replayed` on a second presentation, see [`[[agents]]`](#agents)); the record of used credentials is in the server's database and survives a restart. Prefer short-lived ID tokens.
+Root tokens last `requested_ttl_seconds`, or `[issuer] default_ttl_seconds` (900 by default) when the request names none. Two caps apply, and a longer request is cut down to the lower one, not refused: `[issuer] max_ttl_seconds` (by default the same as `default_ttl_seconds`), and the credential's remaining lifetime, so a root token never outlives the credential it came from. A 10 hour ID token does not give a 10 hour root token. `expires_in` in the answer gives the lifetime granted. To allow longer root tokens, raise `max_ttl_seconds`. Each credential mints one root token (`replayed` on a second presentation, see [`[[agents]]`](#agents)); the record of used credentials is in the server's database and survives a restart. Prefer short-lived ID tokens.
 
 ## Provider recipes
 
@@ -705,7 +705,7 @@ An ID-JAG (Identity Assertion JWT Authorization Grant, `draft-ietf-oauth-identit
 
 What attenuo checks:
 
-- Header `typ` is `oauth-id-jag+jwt`, in any case, with or without the `application/` prefix (RFC 7515 §4.1.9).
+- Header `typ` is `oauth-id-jag+jwt`, in any case, with or without the `application/` prefix (RFC 7515 §4.1.9). The header has no `crit` (`malformed_token`).
 - `iss` is a configured `[[idps]]` issuer, and the signature verifies with that IdP's keys and one of its `allowed_algs`.
 - `aud` equals attenuo's own `[issuer] issuer`, as a string or as an array with exactly one element (draft §4.4.1). An array that also names another authorization server is refused. This is not `[[idps]] audience`. The IdP has to be set up to issue assertions addressed to attenuo.
 - `client_id` is present and equals the authenticated agent, so `[[agents]] id` must be the client id the IdP knows the agent by.
@@ -809,14 +809,14 @@ A request that names only `resource`, as here, asks for the entry's ceiling cut 
 
 What attenuo checks, beyond the draft where noted:
 
-- The header `typ` is `oauth-wag+jwt`; it is what sends a JWT bearer assertion here instead of to the [ID-JAG](#id-jag) path. A grant is never taken as an ID token, an actor token or a client assertion.
+- The header `typ` is `oauth-wag+jwt`; it is what sends a JWT bearer assertion here instead of to the [ID-JAG](#id-jag) path. A grant is never taken as an ID token, an actor token or a client assertion. The header has no `crit` (`malformed_token`).
 - `iss` matches one entry exactly (with `tenant_claim` and `tenant_value` for an issuer shared by several WIPs); keys come only from that entry's `jwks` or `jwks_url`, never from the grant's header.
 - `alg` is an asymmetric algorithm the entry allows; `aud` is attenuo's `[issuer] issuer`, as one string; `exp`, `iat`, `nbf` with the entry's clock skew; `exp - iat` at most `max_assertion_lifetime_seconds` (300 by default; the draft says only "short-lived").
 - `jti` is present and each grant is used once (the draft leaves single use open). `sub` has no control or invisible characters and fits in 255 bytes with the prefix.
 - A grant with a `cnf` claim is refused: the draft defines no binding. A grant with a `scope` claim is refused unless the entry maps scopes (`[wag_issuers.scopes]`); then the scopes narrow the ceiling.
 - `nickname` is never read, logged or recorded.
 
-The token lives at most `max_token_ttl_seconds`, `[issuer] default_ttl_seconds` and until the grant's `exp`; no refresh token. Every refusal has a specific code in the [HTTP API errors](../reference/http-api.md#errors); a refused request does not use the grant up.
+The token lives at most `max_token_ttl_seconds`, `[issuer] default_ttl_seconds` (and so `[issuer] max_ttl_seconds`, never below it) and until the grant's `exp`; no refresh token. Every refusal has a specific code in the [HTTP API errors](../reference/http-api.md#errors); a refused request does not use the grant up.
 
 **The workload as principal.** The originating user block names the workload: `subject` is `subject_prefix` + `sub`, `issuer` the WIP, `attributes` the entry's `attribute_claims` plus `mfa = false`. A policy that expects a human treats it as one without a second factor. A claim like `roles` is the WIP's word: a policy that reads it should check `context.originating_user.issuer` too, since another WIP's `roles` need not mean the same. Pick a `subject_prefix` that no IdP's `sub` can start with, so a human user and a workload never share a Cedar `User`.
 
@@ -871,7 +871,7 @@ spire-agent api fetch jwt -audience https://attenuo.example.com \
 
 Tested: `sed -n 2p` gives the token; `attenuo token exchange --actor-token -` with it gives a child token. The Python SDK's `Client.exchange(parent, "reviewer", ["github:read_file"], actor_token=svid)` was run too (followed by `inspect` with verification).
 
-What attenuo checks: the entry (by `iss` when the entry has `issuer`, by the trust domain of `sub`), `alg` in `allowed_algs`, the key by `kid`, the signature, `aud` contains `audience`, `exp` is present and not past, `nbf` and `iat` are not in the future, and `sub` is a well-formed SPIFFE ID in the trust domain. Then `subject_to_agent` must give the exchange's `actor`. Tested against real SVIDs: one fetched for another audience is `actor_token_audience_mismatch`; a SPIFFE ID mapped to another agent than `--actor` (the reviewer's SVID, or the planner's, for `--actor coder`) is `actor_mismatch`; a SPIFFE ID of the trust domain that `subject_to_agent` does not list is `actor_token_unmapped_subject`. The SVIDs SPIRE 1.16.0 issues carry `aud` (an array), `exp`, `iat`, `sub` and, with `jwt_issuer`, `iss`; no `jti` and no `nbf`.
+What attenuo checks: no `crit` in the header (`actor_token_malformed`), the entry (by `iss` when the entry has `issuer`, by the trust domain of `sub`), `alg` in `allowed_algs`, the key by `kid`, the signature, `aud` contains `audience`, `exp` is present and not past, `nbf` and `iat` are not in the future, and `sub` is a well-formed SPIFFE ID in the trust domain. Then `subject_to_agent` must give the exchange's `actor`. Tested against real SVIDs: one fetched for another audience is `actor_token_audience_mismatch`; a SPIFFE ID mapped to another agent than `--actor` (the reviewer's SVID, or the planner's, for `--actor coder`) is `actor_mismatch`; a SPIFFE ID of the trust domain that `subject_to_agent` does not list is `actor_token_unmapped_subject`. The SVIDs SPIRE 1.16.0 issues carry `aud` (an array), `exp`, `iat`, `sub` and, with `jwt_issuer`, `iss`; no `jti` and no `nbf`.
 
 Each actor token authenticates one exchange: a second use is `invalid_grant` / `replayed`. Tested, through both key sources, with the second use under another parent token (an exchange of one parent token to one actor is single use in its own right: a second exchange of the same parent to the same actor is `replayed` too, whatever SVID it carries). The SPIRE agent caches JWT-SVIDs and may hand out the same one until it is half expired, so fetch a new one per exchange; asking with an extra, unique audience next to attenuo's URL gets a fresh token, and attenuo accepts an `aud` array that contains its own value. Tested: the same audience twice gave the same token; an extra audience gave a new one, which attenuo accepted. The child token never outlives the actor token, so with SPIRE's default five-minute JWT-SVIDs a child lives at most five minutes. Use leases and renewals for longer work. Tested: the SVIDs lived 300 seconds, and the child's and the root token's `exp` were not later than their SVID's.
 

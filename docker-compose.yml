@@ -2,6 +2,11 @@
 # GitHub MCP server (the `demo` build target). scripts/compose-smoke.sh runs this file end to end.
 #
 #   export ATTENUO_ADMIN_TOKEN=$(openssl rand -hex 32)
+#   export ATTENUO_CODER_SECRET=$(openssl rand -hex 24)
+#   export ATTENUO_DEMO_CONFIG=$(mktemp -d)/config.toml
+#   sed "s/@CODER_SECRET_SHA256@/$(printf %s "$ATTENUO_CODER_SECRET" | sha256sum | cut -d' ' -f1)/" \
+#     examples/github-leak-demo/config.docker.toml >"$ATTENUO_DEMO_CONFIG"
+#   chmod 644 "$ATTENUO_DEMO_CONFIG"     # the container's user must read it
 #   docker compose up --build --wait      # returns once the server's health check passes
 #
 # Admin commands run in the server's container, against the admin listener (port 9102, not
@@ -19,7 +24,11 @@
 # The server listens on all interfaces inside the container, so it refuses to start without a
 # strong admin token (compose passes ATTENUO_ADMIN_TOKEN from your shell), and without the
 # admin API on a listener of its own ([admin] listen in config.docker.toml). The dev root mint
-# needs the demo-only [dev] allow_root_mint_off_loopback in that file for the same reason.
+# needs the demo-only [dev] allow_root_mint_off_loopback in that file for the same reason. It
+# also refuses a client secret printed in this repository, so the coder's secret is made in
+# your shell and the server reads a copy of config.docker.toml with its digest filled in
+# (ATTENUO_DEMO_CONFIG). Without that copy it reads config.docker.toml itself and refuses to
+# start.
 
 services:
   attenuo:
@@ -34,7 +43,8 @@ services:
       # Agent-facing listener only. The admin listener (9102) stays inside the compose network.
       - "127.0.0.1:8080:8080"
     volumes:
-      - ./examples/github-leak-demo/config.docker.toml:/etc/attenuo/config.toml:ro
+      # A copy of config.docker.toml with the coder's secret digest filled in (see above).
+      - ${ATTENUO_DEMO_CONFIG:-./examples/github-leak-demo/config.docker.toml}:/etc/attenuo/config.toml:ro
       - ./examples/github-leak-demo/policy.cedar:/etc/attenuo/policy.cedar:ro
     # The image's HEALTHCHECK, restated so this file shows it (`attenuo health`, no curl).
     healthcheck:

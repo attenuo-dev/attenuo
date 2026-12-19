@@ -15,7 +15,7 @@ use attenuo_audit::{AppendStats, SignerStats, WalStats};
 use attenuo_core::{LimitKind, OutputLabel};
 use attenuo_proxy::guard::STREAM_END_TOOL;
 use attenuo_proxy::records::is_lease_refusal_tool;
-use attenuo_proxy::{DroppedResponsesOn, Stage, StreamEndCause};
+use attenuo_proxy::{DroppedResponsesOn, Stage, StreamEndCause, UpstreamRequestKind};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{header, HeaderValue};
 use axum::middleware::Next;
@@ -93,15 +93,18 @@ pub enum RateLimitedBy {
     Mcp = 2,
     /// `authzen_search_requests_per_minute`, per run.
     AuthzenSearch = 3,
+    /// `admin_failed_auth_per_minute`, failed admin sign-ins per peer address.
+    AdminFailedAuth = 4,
 }
 
 impl RateLimitedBy {
     /// Every limit, in index order.
-    pub const ALL: [RateLimitedBy; 4] = [
+    pub const ALL: [RateLimitedBy; 5] = [
         RateLimitedBy::Token,
         RateLimitedBy::TokenUnauthenticated,
         RateLimitedBy::Mcp,
         RateLimitedBy::AuthzenSearch,
+        RateLimitedBy::AdminFailedAuth,
     ];
 
     /// The label value.
@@ -111,6 +114,82 @@ impl RateLimitedBy {
             RateLimitedBy::TokenUnauthenticated => "token_unauthenticated",
             RateLimitedBy::Mcp => "mcp",
             RateLimitedBy::AuthzenSearch => "authzen_search",
+            RateLimitedBy::AdminFailedAuth => "admin_failed_auth",
+        }
+    }
+}
+
+/// How a client authentication failed (the `reason` label of
+/// `client_auth_failures_total`): the kind of credential that was refused, from a fixed set,
+/// never anything the request sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientAuthFailure {
+    /// A client secret (HTTP Basic or the body fields): an unknown id or a wrong secret.
+    Secret = 0,
+    /// A client assertion (`private_key_jwt`) that did not verify.
+    Assertion = 1,
+    /// A TLS client certificate that does not authenticate the id the request names.
+    Certificate = 2,
+    /// No client credential where one is needed.
+    Missing = 3,
+    /// Credentials that cannot be read, or more than one kind of them.
+    Malformed = 4,
+    /// The list (`[[agents]]` or `[[peps]]`) is empty.
+    NotConfigured = 5,
+}
+
+impl ClientAuthFailure {
+    /// Every reason, in index order.
+    pub const ALL: [ClientAuthFailure; 6] = [
+        ClientAuthFailure::Secret,
+        ClientAuthFailure::Assertion,
+        ClientAuthFailure::Certificate,
+        ClientAuthFailure::Missing,
+        ClientAuthFailure::Malformed,
+        ClientAuthFailure::NotConfigured,
+    ];
+
+    /// The label value.
+    pub fn label(self) -> &'static str {
+        match self {
+            ClientAuthFailure::Secret => "secret",
+            ClientAuthFailure::Assertion => "assertion",
+            ClientAuthFailure::Certificate => "certificate",
+            ClientAuthFailure::Missing => "missing",
+            ClientAuthFailure::Malformed => "malformed",
+            ClientAuthFailure::NotConfigured => "not_configured",
+        }
+    }
+}
+
+/// The `kind` label values of `client_auth_failures_total`: `[[agents]]` then `[[peps]]`.
+pub const CLIENT_AUTH_KINDS: [&str; 2] = ["agent", "pep"];
+
+/// How an admin sign-in failed (the `reason` label of `admin_auth_failures_total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminAuthFailure {
+    /// No bearer token.
+    Missing = 0,
+    /// A bearer token that is no admin credential here.
+    Invalid = 1,
+    /// The bearer token of an operator whose `expires_at` has passed.
+    Expired = 2,
+}
+
+impl AdminAuthFailure {
+    /// Every reason, in index order.
+    pub const ALL: [AdminAuthFailure; 3] = [
+        AdminAuthFailure::Missing,
+        AdminAuthFailure::Invalid,
+        AdminAuthFailure::Expired,
+    ];
+
+    /// The label value.
+    pub fn label(self) -> &'static str {
+        match self {
+            AdminAuthFailure::Missing => "missing",
+            AdminAuthFailure::Invalid => "invalid",
+            AdminAuthFailure::Expired => "expired",
         }
     }
 }
@@ -366,14 +445,24 @@ pub struct Metrics {
     list_entries_hidden: [AtomicU64; LIST_HIDE_REASONS.len()],
     /// Upstream answers withheld because they held the upstream's own credential (ADR-0030).
     upstream_credential_echoes: AtomicU64,
+    upstream_messages_withheld: AtomicU64,
     /// Upstream responses dropped because they answer no awaited request, by
     /// [`DroppedResponsesOn::ALL`] index.
     responses_dropped: [AtomicU64; DroppedResponsesOn::ALL.len()],
+    /// Requests an upstream sent on its own that the proxy refused (`[[upstreams]]`
+    /// `allow_sampling`, `allow_elicitation`), by [`UpstreamRequestKind::ALL`] index.
+    upstream_requests_refused: [AtomicU64; UpstreamRequestKind::ALL.len()],
+    /// Client messages the proxy refused as not well-formed JSON-RPC (`malformed_message`).
+    malformed_messages: AtomicU64,
     /// `[limits]`: requests refused by the in-flight cap, by a rate limit (by
     /// [`RateLimitedBy`] and [`RateLimitCause`]), and past a deadline (by [`TimeoutKind`]).
     requests_shed: AtomicU64,
-    rate_limited: [[AtomicU64; 2]; 4],
+    rate_limited: [[AtomicU64; 2]; RateLimitedBy::ALL.len()],
     request_timeouts: [AtomicU64; 2],
+    /// Failed client authentications, by [`CLIENT_AUTH_KINDS`] and [`ClientAuthFailure`].
+    client_auth_failures: [[AtomicU64; ClientAuthFailure::ALL.len()]; 2],
+    /// Failed admin sign-ins, by [`AdminAuthFailure`].
+    admin_auth_failures: [AtomicU64; AdminAuthFailure::ALL.len()],
     /// `[server.tls]`: failed handshakes of the main listener, by [`HandshakeFailure`]; the
     /// first certificate's `notAfter` (Unix seconds, 0 without `[server.tls]`); and
     /// `POST /admin/tls/reload` calls that reached the files, by result (ok, failed).
@@ -517,10 +606,15 @@ impl Default for Metrics {
             job_connections: std::sync::OnceLock::new(),
             list_entries_hidden: Default::default(),
             upstream_credential_echoes: AtomicU64::default(),
+            upstream_messages_withheld: AtomicU64::default(),
             responses_dropped: Default::default(),
+            upstream_requests_refused: Default::default(),
+            malformed_messages: AtomicU64::default(),
             requests_shed: AtomicU64::default(),
             rate_limited: Default::default(),
             request_timeouts: Default::default(),
+            client_auth_failures: Default::default(),
+            admin_auth_failures: Default::default(),
             tls_handshake_failures: Default::default(),
             tls_certificate_not_after_unix: AtomicU64::default(),
             tls_reloads: Default::default(),
@@ -723,6 +817,18 @@ impl Metrics {
     /// Count one request refused by a `[limits]` rate limit.
     pub fn rate_limited(&self, by: RateLimitedBy, cause: RateLimitCause) {
         self.rate_limited[by as usize][cause as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one failed client authentication of a `[[peps]]` entry (`pep`) or of an
+    /// `[[agents]]` entry.
+    pub fn client_auth_failed(&self, pep: bool, reason: ClientAuthFailure) {
+        self.client_auth_failures[usize::from(pep)][reason as usize]
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one failed admin sign-in.
+    pub fn admin_auth_failed(&self, reason: AdminAuthFailure) {
+        self.admin_auth_failures[reason as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count `n` tenant directories refused because their name is retired.
@@ -1964,7 +2070,7 @@ impl Metrics {
             "requests_rate_limited_total",
             "Requests answered 429 by a [limits] rate limit, by limit (token: per agent, \
              token_unauthenticated: per peer address, mcp: per run, authzen_search: action \
-             searches per run) and cause (limit: the caller used up its minute; table_full: a new caller while rate_limit_max_keys \
+             searches per run, admin_failed_auth: failed admin sign-ins per peer address) and cause (limit: the caller used up its minute; table_full: a new caller while rate_limit_max_keys \
              callers were inside their minute).",
             "counter",
         );
@@ -1992,6 +2098,40 @@ impl Metrics {
             let _ = writeln!(
                 out,
                 "{PREFIX}_request_timeouts_total{{kind=\"{kind}\"}} {}",
+                c.load(Ordering::Relaxed)
+            );
+        }
+        header_lines(
+            &mut out,
+            "client_auth_failures_total",
+            "Failed client authentications of [[agents]] (POST /token) and [[peps]] (the \
+             AuthZEN routes), by kind (agent, pep) and reason (secret, assertion, certificate, \
+             missing, malformed, not_configured).",
+            "counter",
+        );
+        for (kind, counts) in CLIENT_AUTH_KINDS.iter().zip(&self.client_auth_failures) {
+            for (reason, c) in ClientAuthFailure::ALL.iter().zip(counts) {
+                let _ = writeln!(
+                    out,
+                    "{PREFIX}_client_auth_failures_total{{kind=\"{kind}\",reason=\"{}\"}} {}",
+                    reason.label(),
+                    c.load(Ordering::Relaxed)
+                );
+            }
+        }
+        header_lines(
+            &mut out,
+            "admin_auth_failures_total",
+            "Admin requests (the admin API and the console) refused because their bearer \
+             token is missing, is no admin credential here, or is an expired operator's, by \
+             reason (missing, invalid, expired).",
+            "counter",
+        );
+        for (reason, c) in AdminAuthFailure::ALL.iter().zip(&self.admin_auth_failures) {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_admin_auth_failures_total{{reason=\"{}\"}} {}",
+                reason.label(),
                 c.load(Ordering::Relaxed)
             );
         }
@@ -2067,7 +2207,10 @@ impl Metrics {
         self.render_stream_ends(&mut out);
         self.render_list_screen(&mut out);
         self.render_upstream_credentials(&mut out);
+        self.render_upstream_messages_withheld(&mut out);
         self.render_responses_dropped(&mut out);
+        self.render_upstream_requests_refused(&mut out);
+        self.render_malformed_messages(&mut out);
         if self.console_sso.load(Ordering::Relaxed) {
             header_lines(
                 &mut out,
@@ -2665,7 +2808,7 @@ struct TenantCounters {
     shed: AtomicU64,
     /// Requests refused by the tenant's rate tables, by [`RateLimitedBy`] and
     /// [`RateLimitCause`].
-    rate_limited: [[AtomicU64; 2]; 4],
+    rate_limited: [[AtomicU64; 2]; RateLimitedBy::ALL.len()],
     /// Credentials refused for the tenant's share of replay markers.
     replay_full: AtomicU64,
     /// Decision records: allow, deny.
@@ -3031,11 +3174,67 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count one message an upstream sent on its own that was withheld over the run's budget
+    /// of recorded messages (`proxy_upstream_messages_withheld_total`).
+    pub fn upstream_message_withheld(&self) {
+        self.upstream_messages_withheld
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Count `n` upstream responses dropped on `on` because they answer no request the proxy
     /// forwarded and still awaits.
     pub fn responses_dropped(&self, on: DroppedResponsesOn, n: usize) {
         if let Some(i) = DroppedResponsesOn::ALL.iter().position(|o| *o == on) {
             self.responses_dropped[i].fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Count one request an upstream sent on its own that the proxy refused, of `kind`.
+    pub fn upstream_request_refused(&self, kind: UpstreamRequestKind) {
+        if let Some(i) = UpstreamRequestKind::ALL.iter().position(|k| *k == kind) {
+            self.upstream_requests_refused[i].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Count `n` messages a client sent to the proxy that it refused as not well-formed
+    /// JSON-RPC (`proxy_malformed_messages_total`).
+    pub fn malformed_messages(&self, n: usize) {
+        self.malformed_messages
+            .fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    fn render_malformed_messages(&self, out: &mut String) {
+        header_lines(
+            out,
+            "proxy_malformed_messages_total",
+            "Messages a client sent to the proxy (POST /mcp/{server}, or the ext-authz route) \
+             that it refused as not well-formed JSON-RPC (malformed_message), each counted; \
+             the warn log line is bounded per upstream and minute.",
+            "counter",
+        );
+        let n = self.malformed_messages.load(Ordering::Relaxed);
+        let _ = writeln!(out, "{PREFIX}_proxy_malformed_messages_total {n}");
+    }
+
+    fn render_upstream_requests_refused(&self, out: &mut String) {
+        header_lines(
+            out,
+            "proxy_upstream_requests_refused_total",
+            "Requests an upstream sent to the client on its own that the proxy refused and did \
+             not relay, because the upstream's [[upstreams]] entry does not allow their kind \
+             (allow_sampling, allow_elicitation), and error answers asking for URL \
+             elicitation (-32042) it replaced for the same reason (kind elicitation). Every \
+             refusal is counted; the deny records with reason upstream_request_refused are \
+             bounded by the record window. By kind: sampling, elicitation.",
+            "counter",
+        );
+        for (i, kind) in UpstreamRequestKind::ALL.iter().enumerate() {
+            let n = self.upstream_requests_refused[i].load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "{PREFIX}_proxy_upstream_requests_refused_total{{kind=\"{}\"}} {n}",
+                kind.as_str()
+            );
         }
     }
 
@@ -3074,6 +3273,19 @@ impl Metrics {
         );
         let n = self.upstream_credential_echoes.load(Ordering::Relaxed);
         let _ = writeln!(out, "{PREFIX}_proxy_upstream_credential_echoes_total {n}");
+    }
+
+    fn render_upstream_messages_withheld(&self, out: &mut String) {
+        header_lines(
+            out,
+            "proxy_upstream_messages_withheld_total",
+            "Requests and notifications an upstream sent on its own that the proxy withheld \
+             because the run's budget of recorded messages for that upstream was used up for \
+             the minute ([limits] upstream_messages_per_minute). Neither recorded nor relayed.",
+            "counter",
+        );
+        let n = self.upstream_messages_withheld.load(Ordering::Relaxed);
+        let _ = writeln!(out, "{PREFIX}_proxy_upstream_messages_withheld_total {n}");
     }
 
     fn render_list_screen(&self, out: &mut String) {
@@ -3195,6 +3407,35 @@ mod tests {
             assert!(text.contains(&line), "{line}");
         }
         assert!(text.contains("# TYPE attenuo_proxy_responses_dropped_total counter\n"));
+    }
+
+    /// Malformed client messages are counted, the series always shown.
+    #[test]
+    fn malformed_messages_are_counted() {
+        let m = Metrics::new();
+        assert!(m
+            .render()
+            .contains("attenuo_proxy_malformed_messages_total 0\n"));
+        m.malformed_messages(3);
+        m.malformed_messages(1);
+        let text = m.render();
+        assert!(text.contains("attenuo_proxy_malformed_messages_total 4\n"));
+        assert!(text.contains("# TYPE attenuo_proxy_malformed_messages_total counter\n"));
+    }
+
+    /// Refused upstream requests are counted by kind, every kind shown.
+    #[test]
+    fn refused_upstream_requests_are_counted_by_kind() {
+        let m = Metrics::new();
+        m.upstream_request_refused(UpstreamRequestKind::Sampling);
+        m.upstream_request_refused(UpstreamRequestKind::Sampling);
+        let text = m.render();
+        for (kind, n) in [("sampling", 2), ("elicitation", 0)] {
+            let line =
+                format!("attenuo_proxy_upstream_requests_refused_total{{kind=\"{kind}\"}} {n}\n");
+            assert!(text.contains(&line), "{line}");
+        }
+        assert!(text.contains("# TYPE attenuo_proxy_upstream_requests_refused_total counter\n"));
     }
 
     #[test]

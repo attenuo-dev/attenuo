@@ -81,8 +81,9 @@ pub use chain_share::{
 pub use chains::{tenant_chain, AuditChainsIn, ChainImport};
 pub use checkpoint::{
     verify_with_checkpoints, verify_with_checkpoints_in, version_problem, Anchor, BadAnchor,
-    BadCheckpoint, Checkpoint, CheckpointKeys, CheckpointTrust, SignedVerifyReport, Start,
-    ANCHOR_CONTEXT, ANCHOR_CONTEXT_V2, CHECKPOINT_CONTEXT, CHECKPOINT_CONTEXT_V2, PRUNE_TOOL,
+    BadCheckpoint, Checkpoint, CheckpointGap, CheckpointKeys, CheckpointTrust, SignedVerifyReport,
+    Start, ANCHOR_CONTEXT, ANCHOR_CONTEXT_V2, CHECKPOINT_CONTEXT, CHECKPOINT_CONTEXT_V2,
+    PRUNE_TOOL,
 };
 pub use console::{
     taken_login_key, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession,
@@ -147,7 +148,7 @@ pub use shipped::{
     AnchorCheckReport, CrossCheckReport, ShippedAnchor, ShippedCheckpoint, ShippedLine,
     ShippedMismatch, SHIPPED_ANCHOR_FORMAT, SHIPPED_FORMAT,
 };
-pub use spans::{SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN};
+pub use spans::{SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN, MESSAGE_SPAN_ROOM};
 #[cfg(any(test, feature = "testing"))]
 pub use sqlite::EXPORT_SYNCS;
 pub use sqlite::{

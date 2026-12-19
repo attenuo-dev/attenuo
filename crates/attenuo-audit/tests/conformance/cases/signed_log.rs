@@ -15,8 +15,8 @@ use std::sync::{Arc, Barrier};
 
 use attenuo_audit::{
     checkpoint_slack, ordinary_tail_limit, slack_eligible, slack_tail_limit, AuditError, AuditSink,
-    EntryFilter, Order, PruneExpect, PruneGuard, PruneLimits, PruneOutcome, TenantAuditStore,
-    VerifyReport,
+    CheckpointGap, EntryFilter, Order, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,
+    TenantAuditStore, VerifyReport,
 };
 use attenuo_token::Issuer;
 use time::{Duration, OffsetDateTime};
@@ -109,6 +109,15 @@ pub(crate) fn expect_of(log: &dyn TenantAuditStore, from: u64, through: u64) -> 
     }
 }
 
+/// The stretch after `after_seq` through `through_seq`.
+pub(crate) fn gap(after_seq: u64, through_seq: u64) -> CheckpointGap {
+    CheckpointGap {
+        after_seq,
+        through_seq,
+        entries: through_seq - after_seq,
+    }
+}
+
 pub(crate) const DIGEST: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
 pub fn verify_detects_edited_deleted_and_reordered_rows(f: &dyn Factory) {
@@ -160,6 +169,9 @@ pub fn checkpoints_at_boundaries(f: &dyn Factory) {
         (7, 2, Some(6))
     );
     assert_eq!(report.unsigned_tail, 1);
+    // Evenly spaced: the widest stretch is the interval, from genesis to the first one.
+    assert_eq!(report.widest_checkpoint_gap, Some(gap(0, 3)));
+    assert!(!report.widest_checkpoint_gap.unwrap().wider_than(3));
     assert_eq!(log.checkpoint_covering(4).unwrap().unwrap().seq, 6);
     assert_eq!(log.checkpoint_covering(7).unwrap(), None);
     // The timer's checkpoint of the head, once.
@@ -206,7 +218,12 @@ pub fn signer_down_at_a_boundary(f: &dyn Factory) {
     fill_signed(log, 7, 8);
     assert_eq!(head(log), 8);
     assert_eq!(checkpoint_seqs(log), [7, 8]);
-    assert!(log.verify_chain_signed(&keys(&issuer)).unwrap().ok);
+    let report = log.verify_chain_signed(&keys(&issuer)).unwrap();
+    assert!(report.ok, "{report:?}");
+    // The boundary at 4 was never signed: the checkpoint at 7 alone covers seq 1 to 7, wider
+    // than the interval, and the verify still passes.
+    assert_eq!(report.widest_checkpoint_gap, Some(gap(0, 7)));
+    assert!(report.widest_checkpoint_gap.unwrap().wider_than(4));
 }
 
 pub fn slack_only_for_eligible_records(f: &dyn Factory) {
@@ -398,6 +415,9 @@ pub fn prune_and_anchors(f: &dyn Factory) {
     let report = log.verify_chain_signed(&keys(&issuer)).unwrap();
     assert!(report.ok, "{report:?}");
     assert_eq!((report.pruned_through, report.anchors), (Some(4), 1));
+    // The stretches start at the prune boundary, whose checkpoint is kept.
+    assert_eq!(checkpoint_seqs(log).first(), Some(&4));
+    assert_eq!(report.widest_checkpoint_gap, Some(gap(4, 6)));
 }
 
 pub fn reads_clamp_to_the_anchor(f: &dyn Factory) {

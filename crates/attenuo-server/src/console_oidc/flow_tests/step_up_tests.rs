@@ -270,10 +270,12 @@ async fn the_step_up_reads_auth_time_never_iat() {
     assert_eq!(denied.len(), 1);
     assert_eq!(denied[0].decision, attenuo_core::Decision::Deny);
     assert_eq!(denied[0].reason, "console_step_up_not_fresh");
-    // An `auth_time` ahead of the server's clock by more than a minute is refused too.
+    // An `auth_time` ahead of the server's clock by more than a minute is refused too. Two
+    // minutes, not 61 seconds: the server reads its clock after the provider stamped `iat`,
+    // so a second that ticks over in between would put `iat + 61` inside the allowed minute.
     h.idp.claims(|c| {
         let iat = c["iat"].as_i64().unwrap();
-        c.insert("auth_time".into(), json!(iat + 61));
+        c.insert("auth_time".into(), json!(iat + 120));
     });
     let (st, code) = refused_step_up(&h, &session).await;
     assert_eq!(

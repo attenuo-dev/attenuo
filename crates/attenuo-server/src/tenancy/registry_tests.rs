@@ -569,6 +569,54 @@ fn a_tenant_file_naming_a_key_location_is_refused() {
     f.load("acme").unwrap();
 }
 
+/// A tenant's `[issuer] max_ttl_seconds`: its own, else the platform's, else its own
+/// `default_ttl_seconds`; refused below the tenant's default, also when inherited.
+#[test]
+fn a_tenant_max_ttl_is_its_own_else_the_platforms_else_its_default() {
+    let mut f = Fixture::new();
+    let max = |f: &Fixture| {
+        let spec = f.load("acme").unwrap();
+        crate::tenancy::keys::max_ttl(&f.config, &spec)
+            .unwrap()
+            .whole_seconds()
+    };
+    // Neither sets one: the tenant's default.
+    f.write("acme", "[issuer]\ndefault_ttl_seconds = 600\n");
+    assert_eq!(max(&f), 600);
+    // Its own.
+    f.write(
+        "acme",
+        "[issuer]\ndefault_ttl_seconds = 600\nmax_ttl_seconds = 1800\n",
+    );
+    assert_eq!(max(&f), 1800);
+    // Below its default: refused.
+    f.write(
+        "acme",
+        "[issuer]\ndefault_ttl_seconds = 600\nmax_ttl_seconds = 599\n",
+    );
+    let e = f.refused("acme");
+    assert!(
+        e.contains("max_ttl_seconds (599) is below issuer.default_ttl_seconds (600)"),
+        "{e}"
+    );
+    // The platform's, when the tenant sets none.
+    f.config.issuer.max_ttl_seconds = Some(3600);
+    f.write("acme", "[issuer]\ndefault_ttl_seconds = 600\n");
+    assert_eq!(max(&f), 3600);
+    // A tenant default above the platform's cap needs a cap of its own.
+    f.write("acme", "[issuer]\ndefault_ttl_seconds = 7200\n");
+    let e = f.refused("acme");
+    assert!(
+        e.contains("max_ttl_seconds (3600) is below issuer.default_ttl_seconds (7200)"),
+        "{e}"
+    );
+    f.write(
+        "acme",
+        "[issuer]\ndefault_ttl_seconds = 7200\nmax_ttl_seconds = 7200\n",
+    );
+    assert_eq!(max(&f), 7200);
+}
+
 /// A tenant file may not read the platform's environment.
 #[test]
 fn a_key_naming_an_environment_variable_is_refused() {

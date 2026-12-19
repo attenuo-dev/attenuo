@@ -111,6 +111,10 @@ impl Fixture {
             platform_operator("viewer", AdminRole::Viewer),
             platform_operator("admin", AdminRole::Admin),
         ];
+        // These tests send far more refused tokens than `admin_failed_auth_per_minute` lets
+        // one address send, all from one (the router is driven without a peer address). That
+        // limit has tests of its own (`limits` and `tests/limits.rs`).
+        config.limits.admin_failed_auth_per_minute = 0;
         config.tenancy = Some(TenancySection {
             enabled: true,
             directory: Some(tenants.clone()),

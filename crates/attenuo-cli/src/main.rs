@@ -668,6 +668,7 @@ async fn run(cli: Cli) -> Result<Outcome> {
             platform,
             source_jwks,
             imported_through,
+            expect_checkpoint_every,
         }) if !file.is_empty() => {
             let chain = AuditChain::of(tenant.as_deref(), platform)?;
             let keys = VerifyKeys {
@@ -679,7 +680,10 @@ async fn run(cli: Cli) -> Result<Outcome> {
                 &file,
                 keys,
                 checkpoints.as_deref(),
-                allow_unsigned_tail,
+                FileChecks {
+                    allow_unsigned_tail,
+                    expect_checkpoint_every,
+                },
                 &chain,
                 json,
             )
@@ -747,13 +751,17 @@ async fn run(cli: Cli) -> Result<Outcome> {
             audit_export(&client?, &path, format, out.as_deref()).await
         }
         Command::Audit(AuditCmd::Verify {
-            tenant, platform, ..
+            tenant,
+            platform,
+            expect_checkpoint_every,
+            ..
         }) => {
             let chain = AuditChain::of(tenant.as_deref(), platform)?;
-            let resp = client?
+            let mut resp = client?
                 .admin_get(&format!("{}/verify", chain.admin_base()))
                 .await?;
             let ok = verify_passed(&resp);
+            add_checkpoint_spacing(&mut resp, expect_checkpoint_every);
             if json {
                 print_json(&resp)?;
             } else {
@@ -1647,6 +1655,71 @@ fn verify_passed(resp: &Value) -> bool {
     resp["ok"] == true && resp["span_counts_ok"] != false
 }
 
+/// Add `checkpoint_spacing` to the verify report `v`: the interval its widest stretch between
+/// checkpoints (`widest_checkpoint_gap`) is held to, where that interval came from
+/// (`--expect-checkpoint-every`, else the server's `checkpoint_every`, else none), and whether
+/// the stretch is wider. Facts only: neither `ok` nor the exit code depends on it.
+fn add_checkpoint_spacing(v: &mut Value, flag: Option<u64>) {
+    if !v.is_object() {
+        return;
+    }
+    let (every, from) = match (flag, v["checkpoint_every"].as_u64()) {
+        (Some(n), _) => (Some(n), Some("flag")),
+        (None, Some(n)) => (Some(n), Some("server")),
+        (None, None) => (None, None),
+    };
+    let gap: Option<attenuo_audit::CheckpointGap> =
+        serde_json::from_value(v["widest_checkpoint_gap"].clone()).unwrap_or(None);
+    let wider = gap.zip(every).is_some_and(|(g, e)| g.wider_than(e));
+    v["checkpoint_spacing"] = json!({
+        "expected_every": every,
+        "expected_from": from,
+        "wider_than_expected": wider,
+    });
+}
+
+/// The lines on the widest stretch between checkpoints, for a report that went through
+/// [`add_checkpoint_spacing`]: a warning when it is wider than the expected interval, plain
+/// information otherwise. None for a report without the stretch.
+fn spacing_lines(v: &Value) -> Vec<String> {
+    let spacing = &v["checkpoint_spacing"];
+    let (Some(after), Some(through), Some(n)) = (
+        v["widest_checkpoint_gap"]["after_seq"].as_u64(),
+        v["widest_checkpoint_gap"]["through_seq"].as_u64(),
+        v["widest_checkpoint_gap"]["entries"].as_u64(),
+    ) else {
+        return Vec::new();
+    };
+    if !spacing.is_object() {
+        return Vec::new();
+    }
+    let every = spacing["expected_every"].as_u64();
+    if spacing["wider_than_expected"] == true {
+        let every = every.unwrap_or_default();
+        let what = if after == 0 {
+            format!("no checkpoint before seq {through}: the checkpoint there alone covers the first {n} entries")
+        } else {
+            format!(
+                "no checkpoint between seq {after} and seq {through}: the checkpoint at seq \
+                 {through} alone covers the {n} entries after seq {after}"
+            )
+        };
+        return vec![format!(
+            "WARNING: {what}, more than checkpoint_every ({every}). They are still covered by \
+             that checkpoint."
+        )];
+    }
+    let expected = match every {
+        Some(0) => "; count checkpoints are off (checkpoint_every = 0)".to_string(),
+        Some(e) => format!("; checkpoint_every is {e}"),
+        None => String::new(),
+    };
+    vec![format!(
+        "widest stretch between checkpoints: {n} entries, after seq {after} through seq \
+         {through}{expected}"
+    )]
+}
+
 /// Human-readable lines for a `/admin/audit/verify` report: the chain verdict, then the
 /// checkpoint status (how many, the last signed seq, how many entries are not yet covered, and
 /// any checkpoint that failed).
@@ -1692,6 +1765,7 @@ fn verify_lines(resp: &Value) -> Vec<String> {
         None if n == 0 => out.push("checkpoints: none signed yet".to_string()),
         None => out.push(format!("checkpoints: {n} found, none verified")),
     }
+    out.extend(spacing_lines(resp));
     for bad in resp["bad_checkpoints"].as_array().into_iter().flatten() {
         out.push(format!(
             "checkpoint at seq {} INVALID: {}",
@@ -2100,6 +2174,15 @@ fn read_export(file: &std::path::Path) -> Result<attenuo_audit::Export> {
     attenuo_audit::parse_export(&text).with_context(|| format!("parsing {}", file.display()))
 }
 
+/// The options of `audit verify --file` that shape each file's report.
+#[derive(Debug, Clone, Copy)]
+struct FileChecks {
+    /// `--allow-unsigned-tail`: for the last file only.
+    allow_unsigned_tail: bool,
+    /// `--expect-checkpoint-every`.
+    expect_checkpoint_every: Option<u64>,
+}
+
 /// `audit verify --file ...`: check one export, or several as one log, with nothing but the
 /// issuer's JWKS. With one file the report is the file's; with several it is `{ok, files,
 /// links}`, where `links` lists each pair of neighbouring files that does not link.
@@ -2108,7 +2191,7 @@ async fn audit_verify_files(
     files: &[std::path::PathBuf],
     given: VerifyKeys<'_>,
     shipped: Option<&std::path::Path>,
-    allow_unsigned_tail: bool,
+    checks: FileChecks,
     chain: &AuditChain,
     json: bool,
 ) -> Result<Outcome> {
@@ -2203,13 +2286,14 @@ async fn audit_verify_files(
     for (i, export) in exports.iter().enumerate() {
         // Only the newest file may run past its last checkpoint.
         let options = attenuo_audit::VerifyOptions {
-            allow_unsigned_tail: allow_unsigned_tail && i + 1 == exports.len(),
+            allow_unsigned_tail: checks.allow_unsigned_tail && i + 1 == exports.len(),
         };
         let report = attenuo_audit::verify_export_in(&chains[i], export, &keys, options)
             .with_context(|| format!("{}", files[i].display()))?;
         let mut v = serde_json::to_value(&report)?;
         v["chain"] = chain_json(&chains[i]);
         v["chain"]["form_signed"] = json!(form_signed(&chains[i], &report));
+        add_checkpoint_spacing(&mut v, checks.expect_checkpoint_every);
         let mut file_ok = report.report.ok;
         if let Some((checkpoints, anchors)) = &shipped {
             let cross = attenuo_audit::cross_check(export, checkpoints, &keys);
@@ -2729,6 +2813,89 @@ mod tests {
                 .any(|l| l.contains("entries before seq 4 are not covered")),
             "{lines:?}"
         );
+    }
+
+    /// The widest stretch between checkpoints: a warning only when an interval is known and
+    /// the stretch is wider; information otherwise; nothing for a report the verify command
+    /// did not annotate (the prune's archive check).
+    #[test]
+    fn verify_output_reports_the_widest_stretch_between_checkpoints() {
+        let report = |gap: Value, every: Option<u64>| {
+            let mut v = json!({"entries": 40, "ok": true, "first_bad_seq": null,
+                               "checkpoints": 3, "last_signed_seq": 40, "unsigned_tail": 0,
+                               "bad_checkpoints": [], "widest_checkpoint_gap": gap});
+            if let Some(e) = every {
+                v["checkpoint_every"] = json!(e);
+            }
+            v
+        };
+        let wide = json!({"after_seq": 10, "through_seq": 30, "entries": 20});
+        let start = json!({"after_seq": 0, "through_seq": 25, "entries": 25});
+
+        let mut v = report(wide.clone(), Some(10));
+        add_checkpoint_spacing(&mut v, None);
+        assert_eq!(v["checkpoint_spacing"]["expected_from"], "server");
+        assert_eq!(v["checkpoint_spacing"]["wider_than_expected"], true);
+        let lines = verify_lines(&v);
+        assert_eq!(
+            lines[2],
+            "WARNING: no checkpoint between seq 10 and seq 30: the checkpoint at seq 30 alone \
+             covers the 20 entries after seq 10, more than checkpoint_every (10). They are \
+             still covered by that checkpoint."
+        );
+        assert!(verify_passed(&v));
+
+        let mut v = report(start, Some(10));
+        add_checkpoint_spacing(&mut v, None);
+        assert_eq!(
+            verify_lines(&v)[2],
+            "WARNING: no checkpoint before seq 25: the checkpoint there alone covers the first \
+             25 entries, more than checkpoint_every (10). They are still covered by that \
+             checkpoint."
+        );
+
+        // Exactly the interval, count checkpoints off, and no interval known: no warning.
+        for (every, flag, tail) in [
+            (Some(20), None, "; checkpoint_every is 20"),
+            (
+                Some(0),
+                None,
+                "; count checkpoints are off (checkpoint_every = 0)",
+            ),
+            (None, None, ""),
+            (
+                Some(10),
+                Some(0),
+                "; count checkpoints are off (checkpoint_every = 0)",
+            ),
+        ] {
+            let mut v = report(wide.clone(), every);
+            add_checkpoint_spacing(&mut v, flag);
+            assert_eq!(v["checkpoint_spacing"]["wider_than_expected"], false);
+            let lines = verify_lines(&v);
+            assert!(!lines.iter().any(|l| l.starts_with("WARNING")), "{lines:?}");
+            assert_eq!(
+                lines[2],
+                format!(
+                    "widest stretch between checkpoints: 20 entries, after seq 10 through seq \
+                     30{tail}"
+                )
+            );
+        }
+        // The flag wins over the server's setting.
+        let mut v = report(wide.clone(), Some(100));
+        add_checkpoint_spacing(&mut v, Some(19));
+        assert_eq!(v["checkpoint_spacing"]["expected_every"], 19);
+        assert_eq!(v["checkpoint_spacing"]["expected_from"], "flag");
+        assert_eq!(v["checkpoint_spacing"]["wider_than_expected"], true);
+
+        // No stretch (no checkpoint, or a server from before the field): no line.
+        let mut v = report(Value::Null, Some(10));
+        add_checkpoint_spacing(&mut v, None);
+        assert_eq!(v["checkpoint_spacing"]["wider_than_expected"], false);
+        assert_eq!(verify_lines(&v).len(), 2);
+        // Not annotated: no line either.
+        assert_eq!(verify_lines(&report(wide, Some(10))).len(), 2);
     }
 
     #[test]

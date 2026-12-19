@@ -17,6 +17,9 @@
 //!   own parse of the agent's bytes (agentgateway v1.7.0 re-encodes the message), not the
 //!   proxy's re-encoding of what was decided;
 //! - batches are refused: the gateway forwards all or nothing;
+//! - a message that is not well-formed JSON-RPC is refused (`malformed_message`), as the proxy
+//!   refuses it, and so is one with a top-level member JSON-RPC does not define, which the
+//!   proxy would strip before it forwards;
 //! - a DPoP proof names the gateway's URL (`dpop_url`), not this server's;
 //! - `Mcp-Session-Id` is ignored: the adapter never sees which principal a session belongs to.
 
@@ -90,8 +93,19 @@ impl Entry {
     }
 }
 
-fn refuse(status: StatusCode, number: i64, code: &str, message: &str) -> Response {
-    tracing::warn!(code, "ext_authz request refused");
+fn refuse(
+    logs: &LogWindow,
+    status: StatusCode,
+    number: i64,
+    code: &str,
+    message: &str,
+) -> Response {
+    // Some of these come before the gateway authenticated: bounded per code (a fixed set).
+    bounded_warn!(
+        logs.admit(&format!("ext_authz\0{code}")),
+        code,
+        "ext_authz request refused"
+    );
     let body = attenuo_error(
         Value::Null,
         number,
@@ -112,12 +126,13 @@ pub(super) async fn handle(
     body: Body,
 ) -> Response {
     let Some(entry) = state.ext_authz.get(&server) else {
-        return unknown_server(&server);
+        return unknown_server(&state.logs, &server);
     };
     // First, before the token, the proof or the body is read: without the secret the route
     // decides nothing, charges nothing and records nothing.
     if !entry.admits(&headers) {
         return refuse(
+            &state.logs,
             StatusCode::FORBIDDEN,
             CODE_UNAUTHORIZED,
             REASON_EXT_AUTHZ_UNAUTHENTICATED,
@@ -131,6 +146,7 @@ pub(super) async fn handle(
         .eq([b"false".as_slice()]);
     if !whole {
         return refuse(
+            &state.logs,
             StatusCode::FORBIDDEN,
             CODE_INVALID_REQUEST,
             REASON_EXT_AUTHZ_BODY_INCOMPLETE,
@@ -139,6 +155,7 @@ pub(super) async fn handle(
     }
     if headers.contains_key("dpop") && entry.dpop_url.is_none() {
         return refuse(
+            &state.logs,
             StatusCode::UNAUTHORIZED,
             CODE_UNAUTHORIZED,
             REASON_EXT_AUTHZ_DPOP_URL_UNSET,
@@ -148,7 +165,7 @@ pub(super) async fn handle(
     let now = state.clock.now_utc();
     let who = match authenticate_forwarded(&state, &method, &headers, entry, now).await {
         Ok(a) => a,
-        Err(e) => return unauthorized(e),
+        Err(e) => return unauthorized(&state.logs, e),
     };
     // RFC 8707 (ADR-0032): a token bound to resources decides only for a server whose
     // resource URL is one of them, as on `/mcp/{server}`.
@@ -168,7 +185,7 @@ pub(super) async fn handle(
     )
     .await
     {
-        return unauthorized_recorded(e, id);
+        return unauthorized_recorded(&state.logs, e, id);
     }
     if method != Method::POST {
         // As at `/mcp/{server}`: nothing decides on the body of a `GET` or `DELETE`, so one
@@ -187,7 +204,7 @@ pub(super) async fn handle(
                 "http.GET"
             };
             let id = record_lease_refusal(&state, &who, &server, None, tool, &e, now).await;
-            return unauthorized_recorded(e, id);
+            return unauthorized_recorded(&state.logs, e, id);
         }
         return StatusCode::OK.into_response();
     }
@@ -198,6 +215,7 @@ pub(super) async fn handle(
     if let Err(detail) = check_unambiguous(&body) {
         tracing::warn!(detail, "ext_authz request refused: ambiguous body");
         return refuse(
+            &state.logs,
             StatusCode::BAD_REQUEST,
             CODE_INVALID_REQUEST,
             REASON_EXT_AUTHZ_AMBIGUOUS_BODY,
@@ -261,6 +279,7 @@ async fn decide_post(
         Value::Object(_) => parsed,
         Value::Array(_) => {
             return refuse(
+                &state.logs,
                 StatusCode::BAD_REQUEST,
                 CODE_INVALID_REQUEST,
                 REASON_EXT_AUTHZ_BATCH_UNSUPPORTED,
@@ -278,6 +297,21 @@ async fn decide_post(
             return json_response(StatusCode::BAD_REQUEST, &body);
         }
     };
+    // As on `POST /mcp/{server}`, a message that is not well-formed JSON-RPC is refused. A
+    // member the envelope does not define is refused here too, where the proxy strips it: the
+    // gateway forwards the agent's bytes, not what the proxy would have sent.
+    let problem = crate::label::client_envelope_problem(&msg).or_else(|| {
+        msg.as_object()
+            .is_some_and(|o| {
+                o.keys()
+                    .any(|k| !crate::label::ENVELOPE_MEMBERS.contains(&k.as_str()))
+            })
+            .then_some("a member that JSON-RPC does not define")
+    });
+    if let Some(detail) = problem {
+        report_malformed(state, server, 1, Some(detail));
+        return json_response(StatusCode::BAD_REQUEST, &malformed_reply(&msg, detail));
+    }
     let mut screened = Screened::default();
     // No session: the adapter cannot tell whose a session id is (module docs).
     screen_message(state, who, server, None, msg, now, &mut screened).await;
@@ -287,7 +321,7 @@ async fn decide_post(
     }
     if screened.forward.is_empty() && screened.decision_ids.is_empty() {
         if let Some(Err(e)) = screened.lease_check.take() {
-            return unauthorized_recorded(e, screened.lease_refusal);
+            return unauthorized_recorded(&state.logs, e, screened.lease_refusal);
         }
     }
     let mut resp = if !screened.forward.is_empty() && screened.replies.is_empty() {

@@ -576,6 +576,26 @@ async fn the_verifier_checks_typ_r1() {
     }
 }
 
+/// RFC 7515 section 4.1.11: a WAG with `crit` is refused, whatever `crit` holds, and the same
+/// WAG without it verifies.
+#[tokio::test]
+async fn a_wag_with_crit_is_refused() {
+    let wip = Wip::new("k1");
+    let reg = WagRegistry::from_config(&config(vec![entry(&wip)])).unwrap();
+    let c = claims("a");
+    let h = json!({"alg": "EdDSA", "kid": "k1", "typ": WAG_TYP});
+    verify(&reg, &wip.sign_with(&h, &c)).await.unwrap();
+    for crit in [json!(["exp"]), json!([]), json!("exp")] {
+        let mut h = h.clone();
+        h["crit"] = crit.clone();
+        assert_eq!(
+            code(verify(&reg, &wip.sign_with(&h, &c)).await),
+            "malformed_token",
+            "{crit}"
+        );
+    }
+}
+
 /// R11: `none` and HMAC are refused, even with the public key as the secret.
 #[tokio::test]
 async fn none_and_hmac_are_refused_r11() {

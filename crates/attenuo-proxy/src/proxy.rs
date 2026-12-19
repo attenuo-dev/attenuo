@@ -36,11 +36,13 @@ use crate::jsonrpc::{
     CODE_UPSTREAM,
 };
 use crate::label::{
-    chain_names_too_long, label_stream, AwaitedCall, AwaitedResults, BodyAnswers, Forwarded, Hold,
-    IdRefused, Labeller, PendingResult, ResultScope, LABELLED_METHODS, MAX_AWAITED_CHAIN_BYTES,
+    chain_names_too_long, client_envelope_problem, label_stream, strip_to_envelope, AwaitedCall,
+    AwaitedResults, BodyAnswers, Forwarded, Hold, IdRefused, Labeller, MessageOrigin,
+    PendingResult, ResultScope, LABELLED_METHODS, MAX_AWAITED_CHAIN_BYTES,
     MAX_AWAITED_RESULTS_PER_SESSION, MAX_REQUEST_ID_BYTES,
 };
 use crate::listed::ListedTools;
+use crate::log_window::{bounded_warn, LogWindow};
 use crate::records::{Admission, RecordWindow};
 use crate::screen::{screen_body, screen_stream, ListFilterMode, StreamScreen};
 use crate::session::{
@@ -48,9 +50,11 @@ use crate::session::{
 };
 use crate::stage::Stage;
 use crate::traceparent::{otel_int, TraceParent, OTEL_TARGET, TRACEPARENT_HEADER};
+use upstream_requests::UpstreamRequests;
 
 pub(crate) mod ext_authz;
 mod resource_gate;
+pub(crate) mod upstream_requests;
 
 /// Response header carrying the decision record id(s) of every `tools/call` in the request,
 /// comma separated in request order.
@@ -88,6 +92,17 @@ pub const REASON_TOO_MANY_AWAITED: &str = "too_many_awaited";
 /// of each hop, as JSON): its entry would keep them while its answer is awaited. `400`, and
 /// refused so whenever the call is sent with that token: not a reason to retry.
 pub const REASON_CHAIN_TOO_LONG: &str = "chain_too_long";
+
+/// The most messages one JSON-RPC batch from a client may hold. Batches are in MCP revision
+/// 2025-03-26 only (2025-06-18 removed them) and that revision sets no bound; this one is the
+/// most requests a batch may have awaited at once
+/// ([`crate::label::MAX_AWAITED_RESULTS_PER_SESSION`]), so a batch an upstream could answer
+/// whole is never refused. A longer batch is refused whole with [`REASON_BATCH_TOO_LARGE`].
+pub const MAX_BATCH_MESSAGES: usize = crate::label::MAX_AWAITED_RESULTS_PER_SESSION;
+
+/// `data.code` of a client batch of more than [`MAX_BATCH_MESSAGES`] messages: `400`,
+/// JSON-RPC `-32600`, a null id. Nothing of the batch is screened, decided or forwarded.
+pub const REASON_BATCH_TOO_LARGE: &str = "batch_too_large";
 
 /// Reason code (HTTP 413) for a request body over `max_request_body_bytes` (SR-36).
 pub const REASON_REQUEST_TOO_LARGE: &str = "request_too_large";
@@ -136,6 +151,12 @@ pub const REASON_UPSTREAM_INVALID_RESPONSE: &str = "upstream_invalid_response";
 /// proxy does not know (answered `404`, the MCP signal to start a new session).
 pub const REASON_SESSION_UNKNOWN: &str = "session_unknown";
 
+/// Reason code (audit `deny`, and JSON-RPC `data.code` of the error the upstream gets) of a
+/// `sampling/*` or `elicitation/*` request an upstream sent to the client on its own while its
+/// `[[upstreams]]` entry does not allow that kind ([`crate::UpstreamConfig::allow_sampling`],
+/// [`crate::UpstreamConfig::allow_elicitation`]). The request is never relayed to the client.
+pub const REASON_UPSTREAM_REQUEST_REFUSED: &str = "upstream_request_refused";
+
 const HEADER_MCP_SESSION_ID: &str = "mcp-session-id";
 
 /// Reason code of a request to an upstream with a credential from a token that holds no
@@ -170,14 +191,20 @@ const FORWARD_RESPONSE_HEADERS: &[&str] = &[
     "cache-control",
 ];
 
-/// One mounted upstream: where it is, the credential added to every request sent there, and
-/// the client that sends them.
+/// One mounted upstream: where it is, the credential added to every request sent there, the
+/// client that sends them, and the requests of its own it may send to the client.
 struct Upstream {
     url: String,
     /// [`ProxyConfig::credentials`] for this upstream, when its URL is this one.
     credential: Option<UpstreamCredential>,
     /// [`upstream_client`]'s client, or for a credential the client of [`credential_client`].
     client: reqwest::Client,
+    /// [`crate::UpstreamConfig::allow_sampling`].
+    allow_sampling: bool,
+    /// [`crate::UpstreamConfig::allow_elicitation`].
+    allow_elicitation: bool,
+    /// The refusals being sent to this upstream ([`upstream_requests::MAX_ANSWERS_IN_FLIGHT`]).
+    answers_in_flight: Arc<tokio::sync::Semaphore>,
 }
 
 impl Upstream {
@@ -250,13 +277,15 @@ fn secret_echo_response(server: &str, authorizer: &dyn Authorizer) -> Response {
 /// [`answer_free`]), or any from an upstream with a credential, which is searched for the
 /// secret (ADR-0030, [`Upstream::echoes_secret_in_body`]) and replaced by the `502` of
 /// [`secret_echo_response`] when it holds it. JSON that does not parse is dropped, the status
-/// kept; an SSE body is relayed as every SSE body is ([`sse_events`]).
+/// kept; an SSE body is relayed as every SSE body is ([`sse_events`]); a body of any other
+/// media type is dropped, the status kept.
 async fn buffer_scanned(
     state: &AppState,
     upstream: &Upstream,
     server: &str,
     resp: reqwest::Response,
     deadline: tokio::time::Instant,
+    origin: &MessageOrigin,
 ) -> Response {
     let status = resp.status();
     let headers = resp.headers().clone();
@@ -276,8 +305,9 @@ async fn buffer_scanned(
             let events = sse_events(
                 futures_util::stream::iter([Ok::<_, std::io::Error>(bytes)]),
                 state.max_upstream_body,
-                Some(answer_free(state.authorizer.clone())),
+                Some(answer_free(state.authorizer.clone(), state.logs.clone())),
             );
+            let events = label_stream(events, origin_labeller(state, origin));
             build_response(status, &headers, Body::from_stream(events))
         }
         Media::Json if !bytes.is_empty() => {
@@ -292,24 +322,71 @@ async fn buffer_scanned(
                     return build_response(status, &headers, Body::empty());
                 }
             };
-            answer_free(state.authorizer.clone())(&mut value);
+            answer_free(state.authorizer.clone(), state.logs.clone())(&mut value);
+            if !value.is_null() {
+                origin_labeller(state, origin).label_value(&mut value).await;
+            }
             if value.is_null() {
                 return build_response(status, &headers, Body::empty());
             }
             let body = serde_json::to_vec(&value).unwrap_or_default();
             build_response(status, &headers, Body::from(body))
         }
-        _ => build_response(status, &headers, Body::from(bytes)),
+        // Empty, or of another media type: the proxy can label nothing in it, so nothing of
+        // it is relayed but the status.
+        _ => {
+            if !bytes.is_empty() {
+                tracing::warn!(
+                    status = %status,
+                    "upstream body of another media type to a DELETE or a GET error dropped"
+                );
+            }
+            build_response(status, &headers, Body::empty())
+        }
     }
+}
+
+/// Who gets what upstream `server` sends on its own in the body of a request authenticated as
+/// `who`, in session `session_id` with protocol version `version`, and how the requests of
+/// its own that `upstream` may not send are refused ([`UpstreamRequests`]). `names` are the
+/// names of `who`'s chain when already worked out.
+fn message_origin(
+    state: &AppState,
+    upstream: &Arc<Upstream>,
+    server: &str,
+    names: Option<Arc<ChainNames>>,
+    session_id: Option<&str>,
+    version: Option<&HeaderValue>,
+    who: &Authenticated,
+) -> MessageOrigin {
+    let names = names.unwrap_or_else(|| Arc::new(ChainNames::of(&who.chain)));
+    let requests = UpstreamRequests::new(state, upstream, server, who, session_id, version);
+    MessageOrigin::new(server, names, session_id, who, Arc::new(requests))
+}
+
+/// The labeller of a body that answers no request (the answer to a `DELETE`, an error answer
+/// to a `GET`): it records only the messages the upstream sends on its own, for `origin`.
+fn origin_labeller(state: &AppState, origin: &MessageOrigin) -> Labeller {
+    let none = Arc::new(BodyAnswers::post(Vec::new(), Vec::new(), Vec::new()));
+    Labeller::new(state.authorizer.clone(), none).with_origin(origin.clone())
 }
 
 /// The filter of a body that answers no request: the answer to a `DELETE`, or an error
 /// answer to a `GET`. Every response in it with a non-null id is dropped and counted
 /// ([`BodyAnswers::admit`]), the stream-end shape disowned.
-fn answer_free(authorizer: Arc<dyn Authorizer>) -> impl FnMut(&mut Value) + Send + 'static {
+fn answer_free(
+    authorizer: Arc<dyn Authorizer>,
+    logs: Arc<LogWindow>,
+) -> impl FnMut(&mut Value) + Send + 'static {
     let none = BodyAnswers::post(Vec::new(), Vec::new(), Vec::new());
     move |body: &mut Value| {
-        admit_answers(&none, body, authorizer.as_ref(), DroppedResponsesOn::Other);
+        admit_answers(
+            &none,
+            body,
+            authorizer.as_ref(),
+            &logs,
+            DroppedResponsesOn::Other,
+        );
         disown_stream_end(body);
     }
 }
@@ -341,6 +418,9 @@ struct AppState {
     /// The same window and capacity as `stream_end_records`, in its own table so a flood of
     /// one kind cannot fill the other's.
     lease_refusal_records: RecordWindow,
+    /// The bound on the records of upstream requests refused for their kind
+    /// ([`upstream_requests`]): the same window and capacity, in a table of its own.
+    upstream_request_records: Arc<RecordWindow>,
     /// The time of the request checks: token and lease expiry, session TTL, record windows
     /// ([`router_with_clock`]), and of each stream re-check ([`StreamGuard::with_clock`]).
     /// Awaited results read the system clock.
@@ -353,6 +433,9 @@ struct AppState {
     offer_dpop: bool,
     /// [`ProxyConfig::resource_binding`] ([`resource_gate`]).
     resource_binding: crate::ResourceBinding,
+    /// The bound on warnings written at another party's pace ([`crate::log_window`]), on
+    /// `clock`.
+    logs: Arc<LogWindow>,
 }
 
 impl AppState {
@@ -467,6 +550,11 @@ pub fn router_with_clock(
                 url: u.url,
                 credential,
                 client,
+                allow_sampling: u.allow_sampling,
+                allow_elicitation: u.allow_elicitation,
+                answers_in_flight: Arc::new(tokio::sync::Semaphore::new(
+                    upstream_requests::MAX_ANSWERS_IN_FLIGHT,
+                )),
             };
             Some((u.name, Arc::new(upstream)))
         })
@@ -513,6 +601,11 @@ pub fn router_with_clock(
             record_window_max_keys,
         )),
         lease_refusal_records: RecordWindow::with_max_keys(record_window, record_window_max_keys),
+        upstream_request_records: Arc::new(RecordWindow::with_max_keys(
+            record_window,
+            record_window_max_keys,
+        )),
+        logs: Arc::new(LogWindow::new(clock.clone())),
         clock,
         ext_authz,
         resource_metadata,
@@ -536,7 +629,11 @@ pub fn router_with_clock(
     }
     router
         // The span records the route template, never the URI (SR-90).
-        .layer(TraceLayer::new_for_http().make_span_with(crate::http_trace::request_span))
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(crate::http_trace::request_span)
+                .on_failure(crate::http_trace::BoundedOnFailure),
+        )
         .with_state(state)
 }
 
@@ -687,15 +784,15 @@ async fn authenticate(
 
 /// A 401 that names only the stable reason code ([`AuthError::reason`]); the verifier's detail
 /// (wrong audience, unknown `kid`, ...) goes to the debug log, never to the client (SR-17).
-fn unauthorized(err: AuthError) -> Response {
-    unauthorized_recorded(err, None)
+fn unauthorized(logs: &LogWindow, err: AuthError) -> Response {
+    unauthorized_recorded(logs, err, None)
 }
 
 /// [`unauthorized`] for a refusal recorded in the audit log as `decision_id`, or standing
 /// under that earlier record of its window ([`record_lease_refusal`]): the id goes in
 /// `X-Attenuo-Decision-Id` and `data.decision_id`.
-fn unauthorized_recorded(err: AuthError, decision_id: Option<Uuid>) -> Response {
-    unauthorized_with(err, decision_id, ChallengeExtras::default())
+fn unauthorized_recorded(logs: &LogWindow, err: AuthError, decision_id: Option<Uuid>) -> Response {
+    unauthorized_with(logs, err, decision_id, ChallengeExtras::default())
 }
 
 /// What a `401` adds to its `WWW-Authenticate` challenges ([`AuthError::challenges`]): on
@@ -709,6 +806,7 @@ struct ChallengeExtras<'a> {
 
 /// [`unauthorized_recorded`], with `extras` in the challenges of a `401`.
 fn unauthorized_with(
+    logs: &LogWindow,
     err: AuthError,
     decision_id: Option<Uuid>,
     extras: ChallengeExtras<'_>,
@@ -738,7 +836,11 @@ fn unauthorized_with(
     if let Some(secs) = retry_after {
         // A server-side limit, not a bad credential: 503, so the client keeps its token and
         // key and retries (SR-47).
-        tracing::warn!(reason = ?reason, "request refused: temporarily unavailable");
+        bounded_warn!(
+            logs.admit(&format!("unavailable\0{reason}")),
+            reason = ?reason,
+            "request refused: temporarily unavailable"
+        );
         let body = attenuo_error(
             Value::Null,
             CODE_UNAVAILABLE,
@@ -751,7 +853,12 @@ fn unauthorized_with(
             .insert(header::RETRY_AFTER, HeaderValue::from(secs));
         return resp;
     }
-    tracing::warn!(reason = ?reason, "request rejected: unauthenticated");
+    // At an unauthenticated caller's pace: bounded per reason (a fixed set) and window.
+    bounded_warn!(
+        logs.admit(&format!("unauthenticated\0{reason}")),
+        reason = ?reason,
+        "request rejected: unauthenticated"
+    );
     // The detail can carry attacker-chosen text (an unknown `kid`): Debug-format it (SR-18).
     tracing::debug!(error = ?err.to_string(), "authentication failure detail");
     let body = unauthorized_body(Value::Null, &err, decision_id);
@@ -888,8 +995,13 @@ fn refused_tool_name(method: Option<&str>) -> &'static str {
         .unwrap_or("http.POST")
 }
 
-fn unknown_server(server: &str) -> Response {
-    tracing::warn!(server = ?server, "request rejected: unknown upstream");
+fn unknown_server(logs: &LogWindow, server: &str) -> Response {
+    // Before authentication, with a name the caller chose: one key for every unknown name.
+    bounded_warn!(
+        logs.admit("unknown_server"),
+        server = ?server,
+        "request rejected: unknown upstream"
+    );
     let body = attenuo_error(
         Value::Null,
         CODE_UNKNOWN_SERVER,
@@ -1802,7 +1914,7 @@ async fn handle_passthrough(
 ) -> Response {
     let cert = cert.map(|c| c.0);
     let Some(upstream) = state.upstreams.get(&server).cloned() else {
-        return unknown_server(&server);
+        return unknown_server(&state.logs, &server);
     };
     let otel = otel_request_span(&state, &method, &server, &headers);
     let response = passthrough_request(
@@ -1834,7 +1946,7 @@ async fn passthrough_request(
     let now = state.clock.now_utc();
     let who = match authenticate_traced(&state, otel, &method, &uri, &headers, cert, now).await {
         Ok(a) => a,
-        Err(e) => return unauthorized_with(e, None, state.challenge_extras(&server)),
+        Err(e) => return unauthorized_with(&state.logs, e, None, state.challenge_extras(&server)),
     };
     let tool = if method == Method::DELETE {
         "http.DELETE"
@@ -1853,12 +1965,12 @@ async fn passthrough_request(
     )
     .await
     {
-        return unauthorized_with(e, id, state.challenge_extras(&server));
+        return unauthorized_with(&state.logs, e, id, state.challenge_extras(&server));
     }
     let chain = who.chain.clone();
     if let Err(e) = state.authorizer.check_active(&chain, now).await {
         let id = record_lease_refusal(&state, &who, &server, sid.as_deref(), tool, &e, now).await;
-        return unauthorized_with(e, id, state.challenge_extras(&server));
+        return unauthorized_with(&state.logs, e, id, state.challenge_extras(&server));
     }
     let session_id = match session_id_of(&headers) {
         Ok(s) => s,
@@ -1904,12 +2016,22 @@ async fn passthrough_request(
         if let Err(e) = state.authorizer.check_active(&chain, at).await {
             let id =
                 record_lease_refusal(&state, &who, &server, sid.as_deref(), tool, &e, at).await;
-            return unauthorized_with(e, id, state.challenge_extras(&server));
+            return unauthorized_with(&state.logs, e, id, state.challenge_extras(&server));
         }
         tracing::debug!(%method, "forwarding transparently");
         let is_delete = method == Method::DELETE;
         let limit = state.max_upstream_body;
+        // Who gets what the upstream sends on its own in the answer (a `DELETE`'s, a `GET`'s).
         let version = protocol_version_of(&headers);
+        let origin = message_origin(
+            &state,
+            &upstream,
+            &server,
+            None,
+            session_id.as_deref(),
+            version.as_ref(),
+            &who,
+        );
         let mut req_headers =
             upstream_request_headers(&headers, session_id.as_deref(), version.as_ref());
         let up = upstream_span(&state, &server, &mut req_headers);
@@ -1946,9 +2068,9 @@ async fn passthrough_request(
                     && (upstream.credential.is_some()
                         || media_of_headers(resp.headers()) == Media::Json) =>
             {
-                buffer_scanned(&state, &upstream, &server, resp, deadline).await
+                buffer_scanned(&state, &upstream, &server, resp, deadline, &origin).await
             }
-            Ok(resp) if is_delete => stream_response(&state, resp, None, limit, None),
+            Ok(resp) if is_delete => stream_response(&state, resp, None, limit, None, &origin),
             // The listen stream lives as long as the client keeps it open: re-check it
             // (SR-28), count its end, and bound its `stream.end` records per chain and
             // reason. List answers on it (replayed on a resumed stream) are filtered, and
@@ -1960,7 +2082,8 @@ async fn passthrough_request(
                 // alone: an answer to it here is dropped.
                 let scope = ResultScope::new(&server, session_id.as_deref(), &chain);
                 let answers = Arc::new(BodyAnswers::listen(state.awaited.clone(), scope));
-                let labeller = Labeller::new(state.authorizer.clone(), answers.clone());
+                let labeller = Labeller::new(state.authorizer.clone(), answers.clone())
+                    .with_origin(origin.clone());
                 let guard = state
                     .stream_guard(&who, &server, session_id.as_deref())
                     .listen(state.stream_end_records.clone());
@@ -1988,7 +2111,7 @@ async fn passthrough_request(
                 if upstream.credential.is_some()
                     || media_of_headers(resp.headers()) == Media::Json =>
             {
-                buffer_scanned(&state, &upstream, &server, resp, deadline).await
+                buffer_scanned(&state, &upstream, &server, resp, deadline, &origin).await
             }
             Ok(resp) => stream_response(
                 &state,
@@ -1996,6 +2119,7 @@ async fn passthrough_request(
                 Some(state.stream_guard(&who, &server, session_id.as_deref())),
                 limit,
                 state.echo_check(&upstream, &server),
+                &origin,
             ),
             Err(f) => return upstream_error(f),
         };
@@ -2048,11 +2172,13 @@ fn listen_list_filter(
     let server = server.to_owned();
     let listed = state.listed.clone();
     let authorizer = state.authorizer.clone();
+    let logs = state.logs.clone();
     move |body: &mut Value| {
         if !admit_answers(
             &answers,
             body,
             authorizer.as_ref(),
+            &logs,
             DroppedResponsesOn::Listen,
         ) {
             return;
@@ -2126,17 +2252,21 @@ fn filter_claimed_lists(
     removed
 }
 
-/// Drop every response in `body` that `answers` does not admit ([`BodyAnswers::admit`]): log
-/// and count them. Returns whether anything is left; a body with nothing left is `null`.
+/// Drop every response in `body` that `answers` does not admit ([`BodyAnswers::admit`]): count
+/// them, and log them in `logs`' bound. Returns whether anything is left; a body with nothing left is `null`.
 fn admit_answers(
     answers: &BodyAnswers,
     body: &mut Value,
     authorizer: &dyn Authorizer,
+    logs: &LogWindow,
     on: DroppedResponsesOn,
 ) -> bool {
     let dropped = answers.admit_body(body);
     if dropped > 0 {
-        tracing::warn!(
+        // At the upstream's pace (an event of the listen stream each): counted every time,
+        // logged at warn level once per path and window.
+        bounded_warn!(
+            logs.admit(&format!("dropped\0{}", on.as_str())),
             dropped,
             on = on.as_str(),
             "upstream responses that answer no awaited request dropped"
@@ -2339,7 +2469,7 @@ async fn handle_post(
     let cert = cert.map(|c| c.0);
     let started = Instant::now();
     let Some(upstream) = state.upstreams.get(&server).cloned() else {
-        return unknown_server(&server);
+        return unknown_server(&state.logs, &server);
     };
     let otel = otel_request_span(&state, &Method::POST, &server, &headers);
     let response = post_request(
@@ -2359,7 +2489,7 @@ async fn handle_post(
 async fn post_request(
     state: &AppState,
     otel: &tracing::Span,
-    upstream: &Upstream,
+    upstream: &Arc<Upstream>,
     server: &str,
     uri: &axum::http::Uri,
     headers: &HeaderMap,
@@ -2370,7 +2500,7 @@ async fn post_request(
     let now = state.clock.now_utc();
     let who = match authenticate_traced(state, otel, &Method::POST, uri, headers, cert, now).await {
         Ok(a) => a,
-        Err(e) => return unauthorized_with(e, None, state.challenge_extras(server)),
+        Err(e) => return unauthorized_with(&state.logs, e, None, state.challenge_extras(server)),
     };
     let sid = session_id_of(headers).ok().flatten();
     if let Err((e, id)) = resource_gate::check(
@@ -2384,7 +2514,7 @@ async fn post_request(
     )
     .await
     {
-        return unauthorized_with(e, id, state.challenge_extras(server));
+        return unauthorized_with(&state.logs, e, id, state.challenge_extras(server));
     }
     let chain = &who.chain;
     let session_id = match session_id_of(headers) {
@@ -2482,7 +2612,7 @@ async fn post_request(
 #[allow(clippy::too_many_arguments)]
 async fn handle_post_inner(
     state: &AppState,
-    upstream: &Upstream,
+    upstream: &Arc<Upstream>,
     server: &str,
     who: &Authenticated,
     session_id: Option<&str>,
@@ -2535,12 +2665,42 @@ async fn handle_post_inner(
         );
         return json_response(StatusCode::BAD_REQUEST, &body);
     }
+    if is_batch && messages.len() > MAX_BATCH_MESSAGES {
+        return batch_too_large(&state.logs, server, messages.len());
+    }
+    // A message that is not a well-formed JSON-RPC request, notification or response never
+    // reaches the upstream, whatever the lease or the decision would say: the upstream could
+    // read it as something other than what was screened. A single one is refused with `400`;
+    // in a batch, each gets its own error and the rest go on. One with member names that
+    // differ only in case is left to the screening, which refuses it as such.
+    let mut malformed = Vec::new();
+    let mut first_problem = None;
+    let messages: Vec<Value> = messages
+        .into_iter()
+        .filter(|m| match client_envelope_problem(m) {
+            _ if m.is_object() && jsonrpc::member_case_conflict(m).is_some() => true,
+            None => true,
+            Some(detail) => {
+                first_problem.get_or_insert(detail);
+                malformed.push(malformed_reply(m, detail));
+                false
+            }
+        })
+        .collect();
+    report_malformed(state, server, malformed.len(), first_problem);
+    if !is_batch {
+        if let Some(reply) = malformed.pop() {
+            return json_response(StatusCode::BAD_REQUEST, &reply);
+        }
+    }
 
-    // Whether the client sent a request, forwarded or not: only then does it read the body
-    // for answers.
-    let carried_request = messages.iter().any(asks);
+    // Whether the client sent a request, forwarded or not, or a malformed message it gets an
+    // error for: only then does it read the body for answers. The upstream's answers in it are
+    // still only those to this `POST`'s own requests, so a notification gets none.
+    let carried_request = !malformed.is_empty() || messages.iter().any(asks);
     let mut screened = Screened {
         upstream_credential: upstream.credential_kind(),
+        replies: malformed,
         ..Screened::default()
     };
     // Every request is awaited from now until it is answered. With a session id, in the
@@ -2659,7 +2819,12 @@ async fn handle_post_inner(
     // authentication failure for the whole request.
     if !is_batch && screened.forward.is_empty() && screened.decision_ids.is_empty() {
         if let Some(Err(e)) = screened.lease_check.take() {
-            return unauthorized_with(e, screened.lease_refusal, state.challenge_extras(server));
+            return unauthorized_with(
+                &state.logs,
+                e,
+                screened.lease_refusal,
+                state.challenge_extras(server),
+            );
         }
     }
 
@@ -2818,7 +2983,17 @@ async fn handle_post_inner(
             BodyAnswers::post(own_ids, own_calls, screened.list_requests.clone()).held(hold),
         );
         let lists = answers.clone();
-        let labeller = Some(Labeller::new(state.authorizer.clone(), answers.clone()));
+        let labeller = Some(
+            Labeller::new(state.authorizer.clone(), answers.clone()).with_origin(message_origin(
+                state,
+                upstream,
+                server,
+                Some(names),
+                session_id,
+                protocol_version,
+                who,
+            )),
+        );
         let content_type = resp
             .headers()
             .get(header::CONTENT_TYPE)
@@ -2855,8 +3030,15 @@ async fn handle_post_inner(
                 let server = server.to_owned();
                 let listed = state.listed.clone();
                 let authorizer = state.authorizer.clone();
+                let logs = state.logs.clone();
                 move |msg: &mut Value| {
-                    if !admit_answers(&lists, msg, authorizer.as_ref(), DroppedResponsesOn::Post) {
+                    if !admit_answers(
+                        &lists,
+                        msg,
+                        authorizer.as_ref(),
+                        &logs,
+                        DroppedResponsesOn::Post,
+                    ) {
                         return;
                     }
                     let removed = filter_claimed_lists(
@@ -2964,6 +3146,25 @@ async fn handle_post_inner(
     .await
 }
 
+/// `400` [`REASON_BATCH_TOO_LARGE`] for a batch of `len` messages, more than
+/// [`MAX_BATCH_MESSAGES`]: nothing of it is screened, decided or forwarded.
+fn batch_too_large(logs: &LogWindow, server: &str, len: usize) -> Response {
+    bounded_warn!(
+        logs.admit(&format!("batch_too_large\0{server}")),
+        server = ?server,
+        messages = len,
+        "request refused: batch holds too many messages"
+    );
+    let body = attenuo_error(
+        Value::Null,
+        CODE_INVALID_REQUEST,
+        REASON_BATCH_TOO_LARGE,
+        format!("attenuo: invalid request: a batch may hold at most {MAX_BATCH_MESSAGES} messages"),
+        Some(serde_json::json!({ "reason": REASON_BATCH_TOO_LARGE })),
+    );
+    json_response(StatusCode::BAD_REQUEST, &body)
+}
+
 /// The refusal of a request whose id cannot be awaited ([`AwaitedResults::reserve`]). Its
 /// id is null: the id it carries may be that of a request still awaited, and the client must
 /// not take the refusal for that request's answer.
@@ -3008,6 +3209,44 @@ fn id_refused(why: IdRefused) -> Value {
         format!("attenuo: invalid request: {detail}"),
         None,
     )
+}
+
+/// The answer to `msg`, a message a client sent that is not well-formed JSON-RPC for `detail`
+/// ([`client_envelope_problem`]): `-32600` with code `malformed_message`, for the message's
+/// `id` when it is a string or a number, else `null`, as JSON-RPC answers a request whose id
+/// cannot be read. It writes no log line: the caller writes one per request
+/// ([`report_malformed`]).
+pub(super) fn malformed_reply(msg: &Value, detail: &str) -> Value {
+    let id = match msg.get("id") {
+        Some(id @ (Value::String(_) | Value::Number(_))) => id.clone(),
+        _ => Value::Null,
+    };
+    attenuo_error(
+        id,
+        CODE_INVALID_REQUEST,
+        "malformed_message",
+        format!("attenuo: invalid request: {detail}"),
+        None,
+    )
+}
+
+/// Count and log the messages of one request refused as not well-formed JSON-RPC: each is
+/// counted ([`Authorizer::observe_malformed_messages`]), and one line is written for the
+/// request, with how many it held and the first one's `detail`, bounded per upstream and
+/// window ([`crate::log_window`]); nothing when `count` is 0.
+fn report_malformed(state: &AppState, server: &str, count: usize, first: Option<&str>) {
+    if count == 0 {
+        return;
+    }
+    state.authorizer.observe_malformed_messages(count);
+    let logs = &state.logs;
+    bounded_warn!(
+        logs.admit(&format!("malformed\0{server}")),
+        server = ?server,
+        count,
+        detail = first.unwrap_or_default(),
+        "messages refused: not well-formed JSON-RPC"
+    );
 }
 
 /// Is `msg` a request a client expects an answer to: a string `method` and a non-null `id`?
@@ -3079,6 +3318,10 @@ async fn screen_message(
         }
         return;
     }
+    // A member the envelope does not define is removed, as from what an upstream sends
+    // (`strip_to_envelope`): the upstream gets only what was read here. A case variant of a
+    // member name was refused above, so none is removed that a decoder could read as one.
+    strip_to_envelope(&mut msg);
     // The approval token is for the decision, never for the upstream (ADR-0009). Removed
     // before anything below reads the params, so it is in no `ToolCall` and no call hash.
     let approval_token = match take_approval_token(&mut msg) {
@@ -3113,6 +3356,12 @@ async fn screen_message(
         if let Some(kind) = ListKind::from_method(&method) {
             if is_request(&msg) {
                 out.list_requests.push((id_of(&msg), kind));
+            }
+        }
+        if method == "initialize" {
+            // The upstream is not told the client takes a kind of request the proxy refuses.
+            if let Some(upstream) = state.upstreams.get(server) {
+                upstream_requests::strip_client_capabilities(&mut msg, upstream);
             }
         }
         out.forward.push(msg);
@@ -3595,30 +3844,32 @@ async fn buffer_and_rewrite(
     if upstream.echoes_secret_in_value(&value) {
         return withheld(Some(&value));
     }
+    // Nothing in the body answers a request awaited here, or nothing is left of it, as if it
+    // were empty: the request's own calls fail closed, the proxy's own replies are the answer,
+    // and an error status stays without the body.
+    let nothing_left = || match labeller {
+        Some(l) if l.has_own_calls() => label_failure(screened, l, is_batch),
+        _ if !screened.replies.is_empty() => own_replies(screened, is_batch),
+        _ if !status.is_success() => build_response(status, &headers, Body::empty()),
+        _ => {
+            let body = attenuo_error(
+                Value::Null,
+                CODE_UPSTREAM,
+                REASON_UPSTREAM_INVALID_RESPONSE,
+                "attenuo: upstream answered with no response to a request it was sent",
+                None,
+            );
+            json_response(StatusCode::BAD_GATEWAY, &body)
+        }
+    };
     if !admit_answers(
         lists,
         &mut value,
         state.authorizer.as_ref(),
+        &state.logs,
         DroppedResponsesOn::Post,
     ) {
-        // Nothing in the body answers a request awaited here, as if it were empty: the
-        // request's own calls fail closed, the proxy's own replies are the answer, and an
-        // error status stays without the body.
-        return match labeller {
-            Some(l) if l.has_own_calls() => label_failure(screened, l, is_batch),
-            _ if !screened.replies.is_empty() => own_replies(screened, is_batch),
-            _ if !status.is_success() => build_response(status, &headers, Body::empty()),
-            _ => {
-                let body = attenuo_error(
-                    Value::Null,
-                    CODE_UPSTREAM,
-                    REASON_UPSTREAM_INVALID_RESPONSE,
-                    "attenuo: upstream answered with no response to a request it was sent",
-                    None,
-                );
-                json_response(StatusCode::BAD_GATEWAY, &body)
-            }
-        };
+        return nothing_left();
     }
 
     // A chain with no hops has no capabilities: list nothing.
@@ -3647,13 +3898,17 @@ async fn buffer_and_rewrite(
     // An upstream error must not read as the proxy's stream end (`id: null`, `-32001`).
     disown_stream_end(&mut value);
     if let Some(labeller) = labeller {
-        let withheld = labeller.label_value(&mut value).await;
+        let withheld = labeller.label_value(&mut value).await.withheld;
         if withheld > 0 {
             tracing::warn!(withheld, "results withheld: they could not be labelled");
         }
     }
     // The answers admitted are relayed now (those the proxy replaced are spent already).
     lists.commit();
+    if value.is_null() {
+        // Only messages the upstream sent on its own were left, and none could be labelled.
+        return nothing_left();
+    }
 
     if !screened.replies.is_empty() || (is_batch && !value.is_array()) {
         let mut items = match value {
@@ -3757,7 +4012,8 @@ fn media_of_headers(headers: &HeaderMap) -> Media {
 /// With a `guard`, the stream is re-checked and ended when the check fails (SR-28). An SSE
 /// body is relayed event by event ([`sse_events`]), so the proxy's final event never lands
 /// inside a partial upstream event, with the responses in it dropped ([`answer_free`]). Any
-/// other (not JSON, which [`buffer_scanned`] reads) is relayed as it comes.
+/// other (not JSON, which [`buffer_scanned`] reads) is not relayed: the status stays and the
+/// body is dropped, as the proxy can label nothing in it.
 /// `limit` bounds one buffered SSE event (`max_upstream_body_bytes`).
 fn stream_response(
     state: &AppState,
@@ -3765,6 +4021,7 @@ fn stream_response(
     guard: Option<StreamGuard>,
     limit: usize,
     echo: Option<EchoCheck>,
+    origin: &MessageOrigin,
 ) -> Response {
     let status = resp.status();
     let headers = resp.headers().clone();
@@ -3772,19 +4029,34 @@ fn stream_response(
         let framed = sse_events(
             resp.bytes_stream(),
             limit,
-            Some(answer_free(state.authorizer.clone())),
+            Some(answer_free(state.authorizer.clone(), state.logs.clone())),
         );
+        // What the upstream sends on its own is recorded before it is relayed, after the
+        // credential check, as on every SSE path.
+        let labeller = origin_labeller(state, origin);
         match guard {
-            Some(guard) => Body::from_stream(guard_stream(scan_events(framed, echo), guard, true)),
-            None => Body::from_stream(framed),
+            Some(guard) => Body::from_stream(guard_stream(
+                label_stream(scan_events(framed, echo), labeller),
+                guard,
+                true,
+            )),
+            None => Body::from_stream(label_stream(framed, labeller)),
         }
     } else {
-        let raw = resp
-            .bytes_stream()
-            .map(|r| r.map_err(std::io::Error::other));
+        // Neither JSON nor SSE: the proxy cannot find the messages in it, so it can neither
+        // drop the responses nor record what the upstream says on its own. It is not relayed:
+        // the status stays, the body is dropped unread.
+        if resp.content_length() != Some(0) {
+            tracing::warn!(
+                status = %status,
+                "upstream body of another media type to a DELETE or a GET error dropped"
+            );
+        }
+        drop(resp);
+        let none = futures_util::stream::empty::<Result<Bytes, std::io::Error>>();
         match guard {
-            Some(guard) => Body::from_stream(guard_stream(raw, guard, false)),
-            None => Body::from_stream(raw),
+            Some(guard) => Body::from_stream(guard_stream(none, guard, false)),
+            None => Body::empty(),
         }
     };
     build_response(status, &headers, body)
@@ -4053,6 +4325,9 @@ mod tests {
                     .unwrap(),
             ),
             client: reqwest::Client::new(),
+            allow_sampling: false,
+            allow_elicitation: false,
+            answers_in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         let mut before = HeaderMap::new();
         before.append(
@@ -4082,6 +4357,9 @@ mod tests {
             url: "https://u.example/mcp".into(),
             credential: None,
             client: reqwest::Client::new(),
+            allow_sampling: false,
+            allow_elicitation: false,
+            answers_in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         assert_eq!(none.headers(before.clone()), before);
     }

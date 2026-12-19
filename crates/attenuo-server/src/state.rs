@@ -129,6 +129,9 @@ pub struct AppState {
     pub checkpoint_sink: Option<crate::sink::CheckpointSink>,
     /// `[audit.sink] fail_readiness`.
     pub sink_fails_readiness: bool,
+    /// `[audit] checkpoint_every`, as the audit store was opened with it: the interval of
+    /// count checkpoints (0 turns them off), which `GET /admin/audit/verify` reports.
+    pub checkpoint_every: u64,
     /// `[audit.retention]`: whether the admin may prune the log, the age floor and the rows
     /// of one delete batch (ADR-0015).
     pub retention: crate::config::RetentionSection,
@@ -603,7 +606,9 @@ impl AppState {
             })?;
         let signer = issuer.detached_signer();
         let keys = SharedKeys::new(
-            IssuerKeys::new(issuer)?.with_paths(crate::issuer_keys::KeyPaths::of(&config.issuer)),
+            IssuerKeys::new(issuer)?
+                .with_paths(crate::issuer_keys::KeyPaths::of(&config.issuer))
+                .with_max_ttl(max_ttl(config)?),
         );
         // With tenancy on, the platform guard and the tenants are read before the stores open,
         // and each tenant's key with them, so that each tenant's chain has its keys before
@@ -801,14 +806,18 @@ impl AppState {
             );
         }
         let config_sections = config.section_digests()?;
-        if config.leases.retention_seconds > 0
-            && config.leases.retention_seconds < config.issuer.default_ttl_seconds
-        {
+        // The longest lifetime of a root token, and so of any token.
+        let longest = config
+            .issuer
+            .max_ttl_seconds
+            .unwrap_or(config.issuer.default_ttl_seconds);
+        if config.leases.retention_seconds > 0 && config.leases.retention_seconds < longest {
             tracing::warn!(
                 retention_seconds = config.leases.retention_seconds,
-                default_ttl_seconds = config.issuer.default_ttl_seconds,
-                "[leases] retention_seconds is below [issuer] default_ttl_seconds: a chain can be \
-                 pruned while its token is still valid, and its renewal then fails as lease_unknown"
+                max_ttl_seconds = longest,
+                "[leases] retention_seconds is below [issuer] max_ttl_seconds (default_ttl_seconds \
+                 when unset): a chain can be pruned while its token is still valid, and its \
+                 renewal then fails as lease_unknown"
             );
         }
         metrics.watch_cluster(leadership.counters());
@@ -888,6 +897,7 @@ impl AppState {
             dpop,
             checkpoint_sink,
             sink_fails_readiness: config.audit.sink.as_ref().is_some_and(|s| s.fail_readiness),
+            checkpoint_every: config.audit.checkpoint_every,
             retention: config.audit.retention.clone(),
             auto_prune: crate::auto_prune::AutoPruneStatus::starting_at(clock.as_ref()),
             clock,
@@ -1578,12 +1588,33 @@ pub(crate) fn issuer_config(config: &Config) -> anyhow::Result<IssuerConfig> {
     if ttl <= 0 {
         anyhow::bail!("issuer.default_ttl_seconds must be positive");
     }
+    max_ttl(config)?;
     Ok(IssuerConfig {
         issuer: config.issuer.issuer.clone(),
         audience: config.issuer.audience.clone(),
         max_depth: config.issuer.max_depth,
         default_ttl: Duration::seconds(ttl),
     })
+}
+
+/// `[issuer] max_ttl_seconds`, the longest lifetime of a root token: `default_ttl_seconds` when
+/// unset.
+///
+/// # Errors
+///
+/// When the value is below `default_ttl_seconds` (a request that names no lifetime would get
+/// more than the cap allows), or too large to be a lifetime.
+pub(crate) fn max_ttl(config: &Config) -> anyhow::Result<Duration> {
+    let default = config.issuer.default_ttl_seconds;
+    let max = config.issuer.max_ttl_seconds.unwrap_or(default);
+    if max < default {
+        anyhow::bail!(
+            "issuer.max_ttl_seconds ({max}) is below issuer.default_ttl_seconds ({default}): \
+             raise max_ttl_seconds or lower default_ttl_seconds"
+        );
+    }
+    let secs = i64::try_from(max).context("issuer.max_ttl_seconds is too large")?;
+    Ok(Duration::seconds(secs))
 }
 
 /// Read the issuer key, or generate it (and write it if a path is configured), or connect to
@@ -3732,6 +3763,64 @@ mod tests {
         AppState::from_config(&cfg).unwrap();
     }
 
+    /// The leak demo's agent secrets (`demo-coder-secret`, `demo-tester-secret`) are published
+    /// too: its loopback config is refused at a start off loopback. Its docker variant, which
+    /// listens off loopback, holds a placeholder: unrendered it does not start, and rendered
+    /// with the digest of a secret made at run time, as run-docker.sh does, it starts.
+    #[test]
+    fn a_start_off_loopback_refuses_the_leak_demo_client_secrets() {
+        use sha2::Digest as _;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let demo = root.join("examples/github-leak-demo");
+        let prepare = |text: &str| {
+            let mut cfg = Config::from_toml(text).unwrap();
+            cfg.policy.policies_path = Some(demo.join("policy.cedar"));
+            cfg.audit.sqlite_path = ":memory:".into();
+            cfg.server.listen = "0.0.0.0:8080".parse().unwrap();
+            cfg.server.public_url = Some("http://127.0.0.1:8080".into());
+            cfg.admin.token = Some(hex::encode(sha2::Sha256::digest(b"admin token for a test")));
+            cfg.dev.allow_root_mint_off_loopback = true;
+            if cfg.admin.listen.is_none() {
+                cfg.admin.listen = Some("127.0.0.1:9102".parse().unwrap());
+            }
+            cfg
+        };
+        let text = std::fs::read_to_string(demo.join("config.toml")).unwrap();
+        let err = format!(
+            "{:#}",
+            AppState::from_config(&prepare(&text))
+                .err()
+                .expect("refused")
+        );
+        assert!(err.contains("published example secret"), "{err}");
+        assert!(
+            err.contains("[[agents]] `coder`, [[agents]] `tester`"),
+            "{err}"
+        );
+        let docker = std::fs::read_to_string(demo.join("config.docker.toml")).unwrap();
+        let err = format!(
+            "{:#}",
+            AppState::from_config(&prepare(&docker))
+                .err()
+                .expect("refused")
+        );
+        assert!(
+            err.contains("[[agents]] `coder`: secret_sha256 must be 64 hex characters"),
+            "{err}"
+        );
+        for published in ["demo-coder-secret", "demo-tester-secret"] {
+            let digest = hex::encode(sha2::Sha256::digest(published.as_bytes()));
+            let cfg = prepare(&docker.replace("@CODER_SECRET_SHA256@", &digest));
+            let err = format!("{:#}", AppState::from_config(&cfg).err().expect("refused"));
+            assert!(
+                err.contains("[[agents]] `coder`: secret_sha256 is the digest"),
+                "{err}"
+            );
+        }
+        let digest = hex::encode(sha2::Sha256::digest(b"a secret made at run time"));
+        AppState::from_config(&prepare(&docker.replace("@CODER_SECRET_SHA256@", &digest))).unwrap();
+    }
+
     /// SR-64: a policy that asks for approvals with `[approvals] client_id` unset warns on a
     /// loopback listener, refuses to start off loopback, and starts there with
     /// `allow_unset_client_id`. Setting `client_id`, or loading no approval policy, is quiet.
@@ -3908,6 +3997,64 @@ mod tests {
         );
         cfg.issuer.lease_interval_seconds = 0;
         assert!(AppState::from_config(&cfg).is_err());
+    }
+
+    /// `[issuer] max_ttl_seconds`: `default_ttl_seconds` when unset, refused below it, and
+    /// what the keys in force cap a root token at.
+    #[test]
+    fn max_ttl_defaults_to_the_default_ttl_and_may_not_be_below_it() {
+        let mut cfg = Config::default();
+        cfg.issuer.default_ttl_seconds = 600;
+        assert_eq!(cfg.issuer.max_ttl_seconds, None);
+        let keys = AppState::from_config(&cfg)
+            .unwrap()
+            .tenants()
+            .default_tenant()
+            .keys();
+        assert_eq!(keys.max_ttl(), Duration::seconds(600));
+        assert_eq!(keys.root_ttl(None), Duration::seconds(600));
+        assert_eq!(keys.root_ttl(Some(601)), Duration::seconds(600));
+        assert_eq!(keys.root_ttl(Some(u64::MAX)), Duration::seconds(600));
+        assert_eq!(keys.root_ttl(Some(5)), Duration::seconds(5));
+
+        cfg.issuer.max_ttl_seconds = Some(600);
+        AppState::from_config(&cfg).unwrap();
+        cfg.issuer.max_ttl_seconds = Some(7200);
+        let keys = AppState::from_config(&cfg)
+            .unwrap()
+            .tenants()
+            .default_tenant()
+            .keys();
+        assert_eq!(keys.max_ttl(), Duration::seconds(7200));
+        assert_eq!(keys.root_ttl(None), Duration::seconds(600));
+        assert_eq!(keys.root_ttl(Some(7201)), Duration::seconds(7200));
+
+        for below in [599, 0] {
+            cfg.issuer.max_ttl_seconds = Some(below);
+            let err = AppState::from_config(&cfg).err().unwrap();
+            assert!(
+                format!("{err:#}").contains(&format!(
+                    "max_ttl_seconds ({below}) is below issuer.default_ttl_seconds (600)"
+                )),
+                "{err:#}"
+            );
+        }
+        cfg.issuer.max_ttl_seconds = Some(u64::MAX);
+        let err = AppState::from_config(&cfg).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("max_ttl_seconds is too large"),
+            "{err:#}"
+        );
+    }
+
+    /// The key is read from `[issuer]` in a config file, and is unset when absent.
+    #[test]
+    fn max_ttl_is_read_from_the_issuer_table() {
+        let cfg: Config =
+            toml::from_str("[issuer]\ndefault_ttl_seconds = 60\nmax_ttl_seconds = 120\n").unwrap();
+        assert_eq!(cfg.issuer.max_ttl_seconds, Some(120));
+        let cfg: Config = toml::from_str("[issuer]\n").unwrap();
+        assert_eq!(cfg.issuer.max_ttl_seconds, None);
     }
 
     #[test]

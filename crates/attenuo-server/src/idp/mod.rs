@@ -16,7 +16,8 @@
 //!
 //! # Verification ([`IdpRegistry::verify`])
 //!
-//! 1. Header and payload decode; the header `typ` is checked: an ID-JAG must say
+//! 1. Header and payload decode; a header with `crit` is refused (`malformed_token`; RFC 7515
+//!    section 4.1.11: this server understands no extension); the header `typ` is checked: an ID-JAG must say
 //!    `oauth-id-jag+jwt` (case-insensitive, with or without `application/`, RFC 7515
 //!    §4.1.9); an ID token must not carry any other explicit `…+jwt` type (RFC 8725 §3.11),
 //!    so an access token or an ID-JAG cannot be replayed as an ID token.
@@ -29,7 +30,9 @@
 //!    once on an unknown `kid`.
 //! 5. Signature, then `iss` (exact), `aud` (string or array containing the expected value),
 //!    `exp` (required), `iat` (required, not in the future), `nbf` (optional), all with
-//!    `clock_skew_seconds` of leeway, then `sub` (required, non-empty).
+//!    `clock_skew_seconds` of leeway, then `sub` (required, non-empty, and within the rules of
+//!    [`check_subject`]: at most 255 bytes, no control or invisible formatting character, no
+//!    white space at either end; `invalid_subject` otherwise).
 //! 6. For an ID-JAG only: `aud` must be a string or a one-element array, and with
 //!    `[[idps]] tenant` set, `tenant` must equal it (draft -06 §4.4.1).
 //!
@@ -53,9 +56,10 @@
 //!
 //! Every rejection has a stable `error_description` sub-code ([`IntakeError::description`]),
 //! with the OAuth `error` code `invalid_grant` (400) except `jwks_unavailable`, which is
-//! `temporarily_unavailable` (503). An `invalid_grant` carries the sub-code as `detail` too; the
-//! verifier's message (issuer, audience, `kid`, client ids) is logged at debug level and never
-//! returned (SR-17).
+//! `temporarily_unavailable` (503). An `invalid_grant` carries the sub-code as `detail` too,
+//! except `invalid_subject`, whose `detail` names the rule the `sub` breaks (fixed text, never
+//! the `sub`); the verifier's message (issuer, audience, `kid`, client ids) is logged at debug
+//! level and never returned (SR-17).
 
 pub(crate) mod ceiling;
 pub(crate) mod claims;
@@ -119,6 +123,10 @@ impl CredentialKind {
 pub enum IntakeError {
     #[error("credential is not a well-formed JWT: {0}")]
     Malformed(String),
+    /// A header with `crit` (RFC 7515 section 4.1.11): this server understands no extension.
+    /// Its sub-code is `malformed_token`, as for any other malformed credential.
+    #[error("credential is not a well-formed JWT: {0}")]
+    CritHeader(&'static str),
     #[error("algorithm `{0}` is not allowed for this issuer")]
     UnsupportedAlg(String),
     #[error("JWT typ {0:?} does not match the subject_token_type")]
@@ -165,8 +173,10 @@ pub enum IntakeError {
         "the agent's TLS client certificate is not the one the ID-JAG is bound to (cnf.x5t#S256)"
     )]
     CertMismatch,
-    #[error("cannot fetch the issuer's keys: {0}")]
-    JwksUnavailable(String),
+    /// The keys of `issuer` (a configured `[[idps]]` or `[[wag_issuers]]` issuer) cannot be
+    /// fetched.
+    #[error("cannot fetch the issuer's keys: {detail}")]
+    JwksUnavailable { issuer: String, detail: String },
     /// A WAG whose `iss` (and tenant claim) matches no `[[wag_issuers]]` entry.
     #[error("issuer `{0}` is not a trusted [[wag_issuers]] entry")]
     WagUntrustedIssuer(String),
@@ -176,6 +186,9 @@ pub enum IntakeError {
     /// A WAG whose `sub` is empty, too long, or holds a control character.
     #[error("the WAG's sub is not usable: {0}")]
     WagSubjectInvalid(&'static str),
+    /// An ID token or ID-JAG whose `sub` breaks a rule of [`check_subject`].
+    #[error("the credential's sub is not usable: {0}")]
+    SubjectInvalid(&'static str),
     /// A WAG with a `cnf` claim: the draft defines no binding, and one must never be dropped.
     #[error("the WAG has a cnf claim, which this server does not accept")]
     WagCnfUnsupported,
@@ -198,7 +211,7 @@ impl IntakeError {
     /// The stable `error_description` sub-code.
     pub fn description(&self) -> &'static str {
         match self {
-            IntakeError::Malformed(_) => "malformed_token",
+            IntakeError::Malformed(_) | IntakeError::CritHeader(_) => "malformed_token",
             IntakeError::UnsupportedAlg(_) => "unsupported_alg",
             IntakeError::TypMismatch(_) => "typ_mismatch",
             IntakeError::UntrustedIssuer(_) => "untrusted_issuer",
@@ -218,10 +231,11 @@ impl IntakeError {
             IntakeError::CnfUnsupported(_) => "credential_cnf_unsupported",
             IntakeError::CertRequired(_) => "credential_cert_required",
             IntakeError::CertMismatch => "credential_cert_mismatch",
-            IntakeError::JwksUnavailable(_) => "jwks_unavailable",
+            IntakeError::JwksUnavailable { .. } => "jwks_unavailable",
             IntakeError::WagUntrustedIssuer(_) => "untrusted_issuer",
             IntakeError::WagLifetimeTooLong { .. } => "wag_lifetime_too_long",
             IntakeError::WagSubjectInvalid(_) => "wag_subject_invalid",
+            IntakeError::SubjectInvalid(_) => crate::error::INVALID_SUBJECT,
             IntakeError::WagCnfUnsupported => "wag_cnf_unsupported",
             IntakeError::WagScopeUnsupported => "wag_scope_unsupported",
             IntakeError::WagScopeInvalid => "wag_scope_invalid",
@@ -237,8 +251,8 @@ impl From<IntakeError> for ApiError {
         match e {
             // The fetch error names the JWKS URL and the transport failure: log it, do not
             // return it (SR-17).
-            IntakeError::JwksUnavailable(detail) => {
-                tracing::warn!(detail = ?detail, "IdP JWKS unavailable");
+            IntakeError::JwksUnavailable { issuer, detail } => {
+                jwks_unavailable_line(&JWKS_LOG, std::time::Instant::now(), &issuer, &detail);
                 ApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "temporarily_unavailable",
@@ -247,6 +261,11 @@ impl From<IntakeError> for ApiError {
             }
             // A scope of the WAG that its entry does not map is a refused scope (draft -02 §7).
             IntakeError::WagScopeUnmapped => ApiError::bad_request("invalid_scope", d),
+            // The rule the `sub` breaks is fixed text; the `sub` itself is not echoed.
+            IntakeError::SubjectInvalid(_) => {
+                tracing::debug!(reason = d, detail = ?e.to_string(), "IdP credential refused");
+                ApiError::bad_request("invalid_grant", e.to_string())
+            }
             // The verifier's text names the issuer, the expected audience, the client ids and
             // the signature library's complaint: log it at debug level and return only the
             // stable sub-code, as `detail` and `error_description` (SR-17).
@@ -259,10 +278,37 @@ impl From<IntakeError> for ApiError {
     }
 }
 
-impl From<JwksError> for IntakeError {
-    fn from(e: JwksError) -> Self {
+/// The bound on the `IdP JWKS unavailable` lines ([`jwks_unavailable_line`]).
+static JWKS_LOG: attenuo_core::log_limit::LogLimit =
+    attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+
+/// Log that the keys of `issuer` could not be fetched, for one request: at the caller's pace
+/// while the provider is down, so a `warn` line per issuer and minute (with `suppressed`, the
+/// lines left out since), and the rest at `debug`. Each issuer has its own window: a second
+/// provider's outage in the same minute writes its own line. The issuers are those of the
+/// configuration, so the keys are few.
+fn jwks_unavailable_line(
+    limit: &attenuo_core::log_limit::LogLimit,
+    now: std::time::Instant,
+    issuer: &str,
+    detail: &str,
+) {
+    match limit.allow_at(issuer, now) {
+        Some(suppressed) => {
+            tracing::warn!(issuer = ?issuer, detail = ?detail, suppressed, "IdP JWKS unavailable");
+        }
+        None => tracing::debug!(issuer = ?issuer, detail = ?detail, "IdP JWKS unavailable"),
+    }
+}
+
+impl IntakeError {
+    /// The refusal for `e`, an error fetching or choosing a key of the configured `issuer`.
+    pub(crate) fn from_keys(e: JwksError, issuer: &str) -> Self {
         match e {
-            JwksError::Unavailable(m) => IntakeError::JwksUnavailable(m),
+            JwksError::Unavailable(detail) => IntakeError::JwksUnavailable {
+                issuer: issuer.to_owned(),
+                detail,
+            },
             JwksError::UnknownKid => IntakeError::UnknownKid,
             JwksError::MissingKid => IntakeError::MissingKid,
             JwksError::AlgMismatch { .. } => IntakeError::UnsupportedAlg(e.to_string()),
@@ -394,6 +440,9 @@ impl IdpRegistry {
             if let Some(warning) = ceiling_bypass_warning(cfg) {
                 tracing::warn!("{warning}");
             }
+            if let Some(warning) = unverified_email_warning(cfg) {
+                tracing::warn!("{warning}");
+            }
             if cfg.jwks_ttl_seconds == 0 {
                 anyhow::bail!(
                     "[[idps]] `{}`: jwks_ttl_seconds must be positive",
@@ -504,6 +553,7 @@ impl IdpRegistry {
         now: OffsetDateTime,
     ) -> Result<VerifiedAssertion, IntakeError> {
         let (header, payload) = peek(token)?;
+        attenuo_token::jose::check_crit(&header).map_err(IntakeError::CritHeader)?;
 
         let typ = header.get("typ").and_then(Value::as_str);
         let typ_ok = match kind {
@@ -542,7 +592,11 @@ impl IdpRegistry {
             .filter(|a| idp.algs.contains(a))
             .ok_or_else(|| IntakeError::UnsupportedAlg(alg_name.to_owned()))?;
         let kid = header.get("kid").and_then(Value::as_str);
-        let key = idp.jwks.key_for(kid, alg).await?;
+        let key = idp
+            .jwks
+            .key_for(kid, alg)
+            .await
+            .map_err(|e| IntakeError::from_keys(e, &idp.config.issuer))?;
 
         let mut validation = Validation::new(alg);
         validation.validate_exp = false;
@@ -578,6 +632,9 @@ impl IdpRegistry {
             now,
             idp.config.clock_skew_seconds,
         )?;
+        // The rules a WAG's `sub` follows (`check_subject`): the subject becomes the root
+        // token's originating user, the Cedar `User` id and the records' subject.
+        check_subject(&subject).map_err(IntakeError::SubjectInvalid)?;
         if kind == CredentialKind::IdJag {
             check_id_jag(&claims, &idp.config, expected_aud)?;
         }
@@ -644,6 +701,23 @@ fn ceiling_bypass_warning(cfg: &IdpConfig) -> Option<String> {
             "[[idps]] `{}`: [idps.id_jag_ceiling] does not apply to ID tokens, and this entry \
              accepts them: an agent that can present this issuer's ID tokens gets its root grant \
              without the ceiling. Set credentials = [\"id-jag\"] to accept ID-JAGs only (SR-122)",
+            cfg.issuer
+        )
+    })
+}
+
+/// The start-up warning for an entry that copies `email` into the user's attributes without
+/// `email_verified`: at many providers an address the provider did not verify is text the
+/// account chose, so a policy that reads `email` cannot tell. `None` when `email` is not
+/// copied, or `email_verified` is copied with it (a policy can then check it).
+fn unverified_email_warning(cfg: &IdpConfig) -> Option<String> {
+    let copies = |name: &str| cfg.attribute_claims.iter().any(|c| c == name);
+    (copies("email") && !copies("email_verified")).then(|| {
+        format!(
+            "[[idps]] `{}`: attribute_claims copies `email` but not `email_verified`; at many \
+             providers an address the provider did not verify is text the account chose. Add \
+             \"email_verified\" to attribute_claims and check it in any policy that reads \
+             `email`, or drop \"email\"",
             cfg.issuer
         )
     })
@@ -744,6 +818,39 @@ fn peek(token: &str) -> Result<(JsonObject, JsonObject), IntakeError> {
         serde_json::from_slice(&bytes).map_err(|e| IntakeError::Malformed(format!("{what}: {e}")))
     };
     Ok((part(h, "header")?, part(p, "payload")?))
+}
+
+/// The most bytes the `sub` of a hop-0 credential (an ID token, an ID-JAG, a Workload
+/// Authorization Grant) may have. OpenID Connect Core 1.0 section 2 caps an ID token's `sub` at
+/// 255 ASCII characters.
+pub(crate) const MAX_SUBJECT_BYTES: usize = 255;
+
+/// The `sub` rules of every hop-0 credential: not empty, at most [`MAX_SUBJECT_BYTES`] bytes,
+/// no control character, no invisible formatting character (bidirectional controls,
+/// zero-width characters, line and paragraph separators, and the rest of
+/// `crate::tenancy::access`'s list), and no white space at either end, so that a subject reads
+/// as what it is in logs, records and policies.
+///
+/// # Errors
+///
+/// The rule `sub` breaks, as fixed text.
+pub(crate) fn check_subject(sub: &str) -> Result<(), &'static str> {
+    if sub.is_empty() {
+        return Err("empty");
+    }
+    if sub.len() > MAX_SUBJECT_BYTES {
+        return Err("longer than 255 bytes");
+    }
+    if sub.chars().any(char::is_control) {
+        return Err("holds a control character");
+    }
+    if sub.chars().any(crate::tenancy::access::is_invisible) {
+        return Err("holds an invisible formatting character");
+    }
+    if sub.trim() != sub {
+        return Err("starts or ends with white space");
+    }
+    Ok(())
 }
 
 /// A NumericDate claim as whole seconds.
@@ -1037,6 +1144,107 @@ mod tests {
 
     /// SR-122: `credentials` defaults to both kinds; an empty list or an unknown name refuses to
     /// start; a ceiling on an entry that accepts ID tokens is warned about, not refused.
+    /// The `IdP JWKS unavailable` line is bounded per issuer: one warn line per issuer and
+    /// minute, so a second provider's outage in the same minute writes its own, and the next
+    /// line of an issuer says how many of its lines were left out.
+    #[test]
+    fn jwks_unavailable_lines_are_bounded_per_issuer() {
+        let limit = attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let ((), text) = logged(|| {
+            jwks_unavailable_line(&limit, at(0), "https://a.example", "down");
+            jwks_unavailable_line(&limit, at(1), "https://a.example", "down");
+            jwks_unavailable_line(&limit, at(2), "https://b.example", "down");
+            jwks_unavailable_line(&limit, at(3), "https://b.example", "down");
+            jwks_unavailable_line(&limit, at(60), "https://a.example", "down");
+        });
+        let warned: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains("IdP JWKS unavailable"))
+            .collect();
+        assert_eq!(warned.len(), 3, "{text}");
+        assert!(warned[0].contains("a.example") && warned[0].contains("suppressed=0"));
+        assert!(warned[1].contains("b.example"), "{}", warned[1]);
+        assert!(
+            warned[2].contains("a.example") && warned[2].contains("suppressed=1"),
+            "{}",
+            warned[2]
+        );
+    }
+
+    /// What `f` logs, as text.
+    fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .finish();
+        // As in `wag_tests`: a dispatcher that lives as long as the process keeps tracing's
+        // cached interest in this test's events.
+        static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+        let out = tracing::subscriber::with_default(sub, f);
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        (out, text)
+    }
+
+    /// An entry that copies `email` into the user's attributes without `email_verified` (as
+    /// the default `attribute_claims` does) is warned about at start, once, naming the issuer
+    /// and not changing what is copied. With `email_verified` copied too, or without `email`,
+    /// there is no warning.
+    #[test]
+    fn copying_email_without_email_verified_is_warned_about_at_start() {
+        let parse = |extra: &str| {
+            toml::from_str::<IdpConfig>(&format!("issuer = \"https://idp.example\"\n{extra}"))
+                .unwrap()
+        };
+        let default = parse("");
+        assert!(default.attribute_claims.iter().any(|c| c == "email"));
+        let warning = unverified_email_warning(&default).expect("the default is warned about");
+        assert!(
+            warning.contains("https://idp.example")
+                && warning.contains("copies `email` but not `email_verified`"),
+            "{warning}"
+        );
+        for quiet in [
+            r#"attribute_claims = ["email", "email_verified"]"#,
+            r#"attribute_claims = ["groups", "amr"]"#,
+            "attribute_claims = []",
+        ] {
+            assert_eq!(unverified_email_warning(&parse(quiet)), None, "{quiet}");
+        }
+        let (built, text) =
+            logged(|| IdpRegistry::from_config(std::slice::from_ref(&default), "me"));
+        built.unwrap();
+        assert_eq!(
+            text.matches("copies `email` but not `email_verified`")
+                .count(),
+            1,
+            "{text}"
+        );
+        let (built, text) = logged(|| {
+            IdpRegistry::from_config(
+                &[parse(r#"attribute_claims = ["email", "email_verified"]"#)],
+                "me",
+            )
+        });
+        built.unwrap();
+        assert!(!text.contains("email_verified"), "{text}");
+    }
+
     #[test]
     fn credentials_are_checked_at_start_sr122() {
         let parse = |extra: &str| {
@@ -1195,6 +1403,106 @@ mod tests {
                 .unwrap_err();
             assert_eq!(approval.description(), "typ_mismatch", "{typ}");
         }
+    }
+
+    /// RFC 7515 section 4.1.11: an ID token or ID-JAG with `crit` is `malformed_token`, for
+    /// hop 0 and for an approval, before the issuer is looked up. Without `crit` the same
+    /// token goes on to that lookup (its issuer is not trusted here).
+    #[tokio::test]
+    async fn a_credential_with_crit_is_refused_before_the_issuer() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let enc = |v: Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v).unwrap());
+        let now = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
+        let reg = IdpRegistry::from_config(&[], "https://attenuo.example").unwrap();
+        let token = |typ: &str, crit: Option<Value>| {
+            let mut header = json!({"alg": "EdDSA", "kid": "k1", "typ": typ});
+            if let Some(c) = crit {
+                header["crit"] = c;
+            }
+            format!(
+                "{}.{}.{}",
+                enc(header),
+                enc(
+                    json!({"iss": "https://idp.example", "sub": "alice", "aud": "planner",
+                           "iat": 999_990, "exp": 1_000_100, "jti": "j"})
+                ),
+                enc(json!("sig")),
+            )
+        };
+        for (kind, typ) in [
+            (CredentialKind::IdToken, "JWT"),
+            (CredentialKind::IdJag, ID_JAG_TYP),
+        ] {
+            let plain = token(typ, None);
+            let e = reg.verify(&plain, kind, "planner", now).await.unwrap_err();
+            assert_eq!(e.description(), "untrusted_issuer", "{kind:?}");
+            for crit in [json!(["exp"]), json!([]), json!("exp")] {
+                let t = token(typ, Some(crit.clone()));
+                let e = reg.verify(&t, kind, "planner", now).await.unwrap_err();
+                assert_eq!(e.description(), "malformed_token", "{kind:?} {crit}");
+                if kind == CredentialKind::IdToken {
+                    let e = reg
+                        .verify_approval(&t, None, "planner", now)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(e.description(), "malformed_token", "{crit}");
+                }
+            }
+        }
+    }
+
+    /// The `sub` rules every hop-0 credential follows.
+    #[test]
+    fn the_subject_rules() {
+        for ok in [
+            "alice".to_string(),
+            "a".repeat(MAX_SUBJECT_BYTES),
+            "248289761001".into(),
+            "user one@example.com".into(),
+            "é".repeat(MAX_SUBJECT_BYTES / 2),
+        ] {
+            assert_eq!(check_subject(&ok), Ok(()), "{ok:?}");
+        }
+        for (bad, rule) in [
+            (String::new(), "empty"),
+            ("a".repeat(MAX_SUBJECT_BYTES + 1), "longer than 255 bytes"),
+            ("é".repeat(128), "longer than 255 bytes"),
+            ("a\nb".into(), "holds a control character"),
+            ("a\u{0}".into(), "holds a control character"),
+            ("a\u{1b}[31m".into(), "holds a control character"),
+            ("a\u{85}".into(), "holds a control character"),
+            (
+                "alice\u{202e}".into(),
+                "holds an invisible formatting character",
+            ),
+            (
+                "a\u{200b}b".into(),
+                "holds an invisible formatting character",
+            ),
+            (
+                "a\u{2028}b".into(),
+                "holds an invisible formatting character",
+            ),
+            (" alice".into(), "starts or ends with white space"),
+            ("alice\u{3000}".into(), "starts or ends with white space"),
+        ] {
+            assert_eq!(check_subject(&bad), Err(rule), "{bad:?}");
+        }
+        let e = ApiError::from(IntakeError::SubjectInvalid("holds a control character"));
+        assert_eq!(
+            (
+                e.status,
+                e.code.as_str(),
+                e.stable_code(),
+                e.detail.as_str()
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "invalid_subject",
+                "the credential's sub is not usable: holds a control character"
+            )
+        );
     }
 
     #[test]

@@ -676,6 +676,30 @@ pub trait Authorizer: Send + Sync {
         Ok(())
     }
 
+    /// Record a message upstream `message.server` sent to the client on its own (a JSON-RPC
+    /// request or notification: `sampling/createMessage`, `elicitation/create`,
+    /// `notifications/message`, any method) before the proxy relays it, on a `POST` answer or
+    /// the `GET` listen stream (output labelling, ADR-0009). `message` names the chain of the
+    /// request whose body carries it and, as its tool, the method
+    /// ([`ResultCall::upstream_message`]). `value` is the message's `params` (`null` when it
+    /// has none), or the whole message when it has members other than `jsonrpc`, `id`,
+    /// `method` and `params`.
+    ///
+    /// Implementations that keep an audit log must, unless the deployment trusts the method's
+    /// output on that upstream, append a `tool_result` record and add a label to the delegation
+    /// run's taint state and the value's fingerprints to its span index, as for an untrusted
+    /// result. `Err` carries a reason code and the proxy then withholds the message: the client
+    /// never gets it. The default records nothing and lets every message through.
+    async fn record_upstream_message(
+        &self,
+        message: &ResultCall,
+        value: &Value,
+        now: OffsetDateTime,
+    ) -> Result<(), String> {
+        let _ = (message, value, now);
+        Ok(())
+    }
+
     /// Report the MCP annotations an upstream gave a tool in a `tools/list` result
     /// (`readOnlyHint`, `destructiveHint`; `None` when absent). Called for every listed tool
     /// that carries either hint, before the list is filtered. The server uses them under
@@ -739,6 +763,59 @@ pub trait Authorizer: Send + Sync {
     /// `proxy_upstream_credential_echoes_total`). Called on the response path, so it must be
     /// cheap. The default discards it.
     fn observe_upstream_credential_echo(&self) {}
+
+    /// Count one request an upstream sent to the client on its own that the proxy refused
+    /// because the upstream's `[[upstreams]]` entry does not allow its kind
+    /// ([`crate::UpstreamConfig::allow_sampling`], [`crate::UpstreamConfig::allow_elicitation`];
+    /// the server's `proxy_upstream_requests_refused_total{kind}`). Called on the response
+    /// path, so it must be cheap. The default discards it.
+    fn observe_upstream_request_refused(&self, kind: UpstreamRequestKind) {
+        let _ = kind;
+    }
+
+    /// Count `n` messages a client sent that the proxy refused as not well-formed JSON-RPC
+    /// (code `malformed_message`; the server's `proxy_malformed_messages_total`), on
+    /// `POST /mcp/{server}` and on the ext-authz route. Called on the request path, so it must
+    /// be cheap. The default discards it.
+    fn observe_malformed_messages(&self, n: usize) {
+        let _ = n;
+    }
+}
+
+/// A kind of request an upstream sends to the client on its own that the proxy relays only
+/// when the upstream's `[[upstreams]]` entry allows it ([`UpstreamRequestKind::of_method`]).
+/// The metric label values are fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UpstreamRequestKind {
+    /// `sampling/*`: the upstream asks the client's model for a completion.
+    Sampling,
+    /// `elicitation/*`: the upstream asks the client's user for input.
+    Elicitation,
+}
+
+impl UpstreamRequestKind {
+    /// Every value, in label order.
+    pub const ALL: [Self; 2] = [Self::Sampling, Self::Elicitation];
+
+    /// The kind of a message whose `method` is `method`: the first `/`-separated segment of
+    /// the method is exactly `sampling` or `elicitation` (case and all). `samplingX/y`, `x/sampling`
+    /// and `Sampling/y` are of no kind.
+    pub fn of_method(method: &str) -> Option<Self> {
+        match method.split('/').next() {
+            Some("sampling") => Some(Self::Sampling),
+            Some("elicitation") => Some(Self::Elicitation),
+            _ => None,
+        }
+    }
+
+    /// The metric label value, and the name of the `[[upstreams]]` key that allows the kind
+    /// without its `allow_` prefix.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sampling => "sampling",
+            Self::Elicitation => "elicitation",
+        }
+    }
 }
 
 /// Where the proxy dropped upstream responses that answer no request it knows of

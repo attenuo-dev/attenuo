@@ -377,7 +377,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-audit@0.22.2
       - run: cargo audit --file Cargo.lock
@@ -609,7 +609,7 @@ jobs:
       - run: cargo check --manifest-path fuzz/Cargo.toml --bins --examples --locked
 
   # Builds the cargo-fuzz targets (nightly, outside the workspace) and runs each over its seed
-  # corpus once, so a seed that crashes fails CI. Long fuzzing runs are manual; see
+  # corpus once, so a seed that crashes fails CI. Longer fuzzing runs are in fuzz.yml; see
   # docs/design/fuzzing.md. Runs on main, weekly, on dispatch, and on a pull request that changes
   # fuzz/ or this workflow; `fuzz-check` above catches a target that stops compiling sooner.
   fuzz-build:

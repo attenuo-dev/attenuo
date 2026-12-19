@@ -1086,7 +1086,7 @@ mod tests {
     }
 
     fn server_config(id: Identity) -> Arc<rustls::ServerConfig> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::tls::ring_provider());
         Arc::new(
             rustls::ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
@@ -1384,7 +1384,7 @@ mod tests {
         chain: Vec<CertificateDer<'static>>,
         key: &rustls::pki_types::PrivateKeyDer<'static>,
     ) -> Arc<rustls::ServerConfig> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::tls::ring_provider());
         let signer = provider
             .key_provider
             .load_private_key(key.clone_key())
