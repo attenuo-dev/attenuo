@@ -1359,6 +1359,49 @@ pub(crate) fn in_envelope(msg: &Value) -> bool {
             .is_none_or(|id| id.is_null() || id.is_string() || id.is_number())
 }
 
+/// Why `msg`, one message a client sent (a body, or a member of a batch), is not a well-formed
+/// JSON-RPC 2.0 request, notification or response; `None` when it is one. Well-formed is: an
+/// object (never a batch inside a batch); `jsonrpc` exactly `"2.0"`; an `id`, when present,
+/// that is `null`, a string or a number; and either a string `method` and neither `result` nor
+/// `error` (a request, or with no `id` a notification), or no `method`, an `id` and exactly
+/// one of `result` and `error` (a response to a request of the upstream's). It is stricter than
+/// [`in_envelope`], which judges what an upstream sends, and everything it lets through is
+/// [`in_envelope`] too: no message that the upstream direction would drop reaches an upstream
+/// from a client. Member names outside the envelope are not judged here: the proxy strips them
+/// ([`strip_to_envelope`]) and the gateway adapter refuses them.
+pub(crate) fn client_envelope_problem(msg: &Value) -> Option<&'static str> {
+    let o = match msg {
+        Value::Object(o) => o,
+        Value::Array(_) => return Some("a batch inside a batch"),
+        _ => return Some("a batch member that is not an object"),
+    };
+    if o.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some("`jsonrpc` is not \"2.0\"");
+    }
+    if o.get("id")
+        .is_some_and(|id| !(id.is_null() || id.is_string() || id.is_number()))
+    {
+        return Some("`id` is not a string, a number or null");
+    }
+    let answer = (o.contains_key("result"), o.contains_key("error"));
+    match o.get("method") {
+        Some(Value::String(_)) if answer != (false, false) => {
+            return Some("a message with a `method` and a `result` or an `error`")
+        }
+        Some(Value::String(_)) => {}
+        Some(_) => return Some("`method` is not a string"),
+        None if !o.contains_key("id") => return Some("a message with no `method` and no `id`"),
+        None if answer.0 == answer.1 => {
+            return Some("a response without exactly one of `result` and `error`")
+        }
+        None => {}
+    }
+    if !in_envelope(msg) {
+        return Some("a message outside the JSON-RPC envelope");
+    }
+    None
+}
+
 /// Is `msg` shaped like a response, as a client may read it: it has a `result` or an `error`
 /// (whatever its `method`), or an `id` and no string `method` (SR-69).
 pub(crate) fn response_shaped(msg: &Value) -> bool {
@@ -2105,6 +2148,83 @@ mod tests {
     use crate::testing::{test_chain, StaticAuthorizer};
     use attenuo_core::Capability;
     use serde_json::json;
+
+    #[test]
+    fn a_client_message_is_well_formed_json_rpc_or_refused() {
+        for ok in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}}),
+            json!({"jsonrpc": "2.0", "id": "a", "method": "ping"}),
+            json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
+            json!({"jsonrpc": "2.0", "id": 1.5, "method": "ping"}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": -1, "message": "x"}}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": null}),
+            // Members outside the envelope are not judged here.
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "extra": 1}),
+        ] {
+            assert_eq!(client_envelope_problem(&ok), None, "{ok}");
+            assert!(in_envelope(&ok), "{ok}");
+        }
+        for (bad, why) in [
+            (
+                json!([{"jsonrpc": "2.0", "method": "ping"}]),
+                "a batch inside a batch",
+            ),
+            (json!("ping"), "a batch member that is not an object"),
+            (json!(null), "a batch member that is not an object"),
+            (
+                json!({"id": 1, "method": "ping"}),
+                "`jsonrpc` is not \"2.0\"",
+            ),
+            (
+                json!({"jsonrpc": 2.0, "id": 1, "method": "ping"}),
+                "`jsonrpc` is not \"2.0\"",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": true, "method": "ping"}),
+                "`id` is not a string, a number or null",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": [1], "result": {}}),
+                "`id` is not a string, a number or null",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 1, "method": 1}),
+                "`method` is not a string",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "method": null}),
+                "`method` is not a string",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "result": {}}),
+                "a message with a `method` and a `result` or an `error`",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "method": "ping", "error": {}}),
+                "a message with a `method` and a `result` or an `error`",
+            ),
+            (
+                json!({"jsonrpc": "2.0"}),
+                "a message with no `method` and no `id`",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "result": {}}),
+                "a message with no `method` and no `id`",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 1}),
+                "a response without exactly one of `result` and `error`",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 1, "result": {}, "error": {}}),
+                "a response without exactly one of `result` and `error`",
+            ),
+        ] {
+            assert_eq!(client_envelope_problem(&bad), Some(why), "{bad}");
+        }
+    }
 
     /// `p` as the proxy keeps it, made under `chain`.
     fn kept(p: &PendingResult, chain: &DelegationChain) -> AwaitedCall {

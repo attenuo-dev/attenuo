@@ -10,6 +10,9 @@
 //! Invariants:
 //! - nothing reaches the upstream that the chain's capabilities do not permit, judged on the
 //!   bytes the upstream actually received;
+//! - every message the upstream receives is a well-formed JSON-RPC 2.0 request, notification
+//!   or response, with no top-level member JSON-RPC does not define, and a batch it receives
+//!   holds only such messages;
 //! - an oversized body is refused with 413, a malformed `Mcp-Session-Id` with 400;
 //! - a `tools/list` answer never reaches the client with a tool the chain cannot call;
 //! - a response (a `result` or an `error`, or an `id` and no string `method`) with an id
@@ -300,7 +303,33 @@ fn call_of(msg: &Value, method: &str) -> ToolCall {
     }
 }
 
+/// Is `msg` a well-formed JSON-RPC 2.0 request, notification or response with no member the
+/// envelope does not define?
+fn well_formed(msg: &Value) -> bool {
+    let Some(o) = msg.as_object() else {
+        return false;
+    };
+    let id_ok = o
+        .get("id")
+        .is_none_or(|id| id.is_null() || id.is_string() || id.is_number());
+    let (result, error) = (o.contains_key("result"), o.contains_key("error"));
+    let shape = match o.get("method") {
+        Some(Value::String(_)) => !result && !error,
+        Some(_) => false,
+        None => o.contains_key("id") && result != error,
+    };
+    o.get("jsonrpc") == Some(&json!("2.0"))
+        && id_ok
+        && shape
+        && o.keys().all(|k| {
+            ["jsonrpc", "id", "method", "params", "result", "error"].contains(&k.as_str())
+        })
+}
+
 fn check_received(msg: &Value, out: &mut Vec<String>) {
+    if !well_formed(msg) {
+        out.push(format!("malformed message forwarded: {msg}"));
+    }
     let Some(method) = msg.get("method").and_then(Value::as_str) else {
         return;
     };

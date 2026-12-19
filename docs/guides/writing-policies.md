@@ -83,6 +83,8 @@ It does three jobs:
 
 Write argument names exactly as the tool declares them, in the catalog, in capability constraints and limits, and in policies. Every check reads an argument by its exact name, while an MCP server written in Go with `encoding/json` matches names without regard to case: it reads `Path` as its `path`. So a call whose argument name differs only in case from a name the decision reads for that tool (in its catalog entry, in a constraint or limit of a capability that covers it, or under `context.input` or in a `context.untrusted_args` test of any loaded policy) is denied before the capability stage with reason `argument_case_mismatch`; the exact name passes. A name nothing reads is not checked, since attenuo has no schema of the tool, so declare in `inputs` the arguments your policies and limits are about.
 
+Argument values are compared as they are, too: `"prod"` with a NUL character (U+0000) after it is not `"prod"` to a capability constraint or to `context.input.env == "prod"`, but a program that reads it as a C string, a terminal or a log viewer may treat it as `prod`. So a call is denied before the capability stage with reason `argument_control_character` when a string anywhere in its arguments, or a member name anywhere in them, holds a control character: U+0000 to U+001F except tab, line feed and carriage return, U+007F, and U+0080 to U+009F. This holds for every tool, declared inputs and undeclared ones alike, on the proxy, the gateway route and AuthZEN. A tool that takes raw text (keystrokes for a terminal, say) names the inputs that may carry them in its catalog entry, `allow_control_characters = ["keys"]`; the string values under such an input are then not looked at, at any depth, while member names still are. Characters that format text (bidi controls such as U+202E, zero-width characters, the line and paragraph separators U+2028 and U+2029) are not refused: text in many languages holds them, and a policy still sees them, so `"prod\u202e"` does not equal `"prod"`.
+
 Server names (the `[[upstreams]]` names and the catalog's server keys) and tool names may not contain `/`, so `"<server>/<tool>"` always splits one way. The one exception is on the tool side: the proxy authorizes MCP methods other than `tools/call` under their method name (`resources/read`, `prompts/get`), so those catalog entries are `[policy.catalog.github."resources/read"]` and their action is `Action::"github/resources/read"`. A `tools/call` can never carry a `/` in its tool name, so a tool cannot pose as one of these methods. The server refuses to start with a catalog entry that breaks these rules.
 
 ### User attributes
@@ -478,7 +480,7 @@ cases:
     expect: allow                   # or deny
     reason: policy_allow            # optional: policy_allow | policy_deny | approval_required |
                                     # capability_denied | input_type_mismatch | policy_error |
-                                    # argument_case_mismatch
+                                    # argument_case_mismatch | argument_control_character
     policy_ids: [read_file_public_repos_only]   # optional; the policies that decided it, as a set
 ```
 

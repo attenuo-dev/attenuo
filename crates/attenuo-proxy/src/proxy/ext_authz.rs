@@ -17,6 +17,9 @@
 //!   own parse of the agent's bytes (agentgateway v1.7.0 re-encodes the message), not the
 //!   proxy's re-encoding of what was decided;
 //! - batches are refused: the gateway forwards all or nothing;
+//! - a message that is not well-formed JSON-RPC is refused (`malformed_message`), as the proxy
+//!   refuses it, and so is one with a top-level member JSON-RPC does not define, which the
+//!   proxy would strip before it forwards;
 //! - a DPoP proof names the gateway's URL (`dpop_url`), not this server's;
 //! - `Mcp-Session-Id` is ignored: the adapter never sees which principal a session belongs to.
 
@@ -278,6 +281,20 @@ async fn decide_post(
             return json_response(StatusCode::BAD_REQUEST, &body);
         }
     };
+    // As on `POST /mcp/{server}`, a message that is not well-formed JSON-RPC is refused. A
+    // member the envelope does not define is refused here too, where the proxy strips it: the
+    // gateway forwards the agent's bytes, not what the proxy would have sent.
+    let problem = crate::label::client_envelope_problem(&msg).or_else(|| {
+        msg.as_object()
+            .is_some_and(|o| {
+                o.keys()
+                    .any(|k| !crate::label::ENVELOPE_MEMBERS.contains(&k.as_str()))
+            })
+            .then_some("a member that JSON-RPC does not define")
+    });
+    if let Some(detail) = problem {
+        return json_response(StatusCode::BAD_REQUEST, &malformed_reply(&msg, detail));
+    }
     let mut screened = Screened::default();
     // No session: the adapter cannot tell whose a session id is (module docs).
     screen_message(state, who, server, None, msg, now, &mut screened).await;

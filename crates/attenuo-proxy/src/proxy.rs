@@ -36,9 +36,10 @@ use crate::jsonrpc::{
     CODE_UPSTREAM,
 };
 use crate::label::{
-    chain_names_too_long, label_stream, AwaitedCall, AwaitedResults, BodyAnswers, Forwarded, Hold,
-    IdRefused, Labeller, MessageOrigin, PendingResult, ResultScope, LABELLED_METHODS,
-    MAX_AWAITED_CHAIN_BYTES, MAX_AWAITED_RESULTS_PER_SESSION, MAX_REQUEST_ID_BYTES,
+    chain_names_too_long, client_envelope_problem, label_stream, strip_to_envelope, AwaitedCall,
+    AwaitedResults, BodyAnswers, Forwarded, Hold, IdRefused, Labeller, MessageOrigin,
+    PendingResult, ResultScope, LABELLED_METHODS, MAX_AWAITED_CHAIN_BYTES,
+    MAX_AWAITED_RESULTS_PER_SESSION, MAX_REQUEST_ID_BYTES,
 };
 use crate::listed::ListedTools;
 use crate::records::{Admission, RecordWindow};
@@ -2614,12 +2615,36 @@ async fn handle_post_inner(
         );
         return json_response(StatusCode::BAD_REQUEST, &body);
     }
+    // A message that is not a well-formed JSON-RPC request, notification or response never
+    // reaches the upstream, whatever the lease or the decision would say: the upstream could
+    // read it as something other than what was screened. A single one is refused with `400`;
+    // in a batch, each gets its own error and the rest go on. One with member names that
+    // differ only in case is left to the screening, which refuses it as such.
+    let mut malformed = Vec::new();
+    let messages: Vec<Value> = messages
+        .into_iter()
+        .filter(|m| match client_envelope_problem(m) {
+            _ if m.is_object() && jsonrpc::member_case_conflict(m).is_some() => true,
+            None => true,
+            Some(detail) => {
+                malformed.push(malformed_reply(m, detail));
+                false
+            }
+        })
+        .collect();
+    if !is_batch {
+        if let Some(reply) = malformed.pop() {
+            return json_response(StatusCode::BAD_REQUEST, &reply);
+        }
+    }
 
-    // Whether the client sent a request, forwarded or not: only then does it read the body
-    // for answers.
-    let carried_request = messages.iter().any(asks);
+    // Whether the client sent a request, forwarded or not, or a malformed message it gets an
+    // error for: only then does it read the body for answers. The upstream's answers in it are
+    // still only those to this `POST`'s own requests, so a notification gets none.
+    let carried_request = !malformed.is_empty() || messages.iter().any(asks);
     let mut screened = Screened {
         upstream_credential: upstream.credential_kind(),
+        replies: malformed,
         ..Screened::default()
     };
     // Every request is awaited from now until it is answered. With a session id, in the
@@ -3099,6 +3124,28 @@ fn id_refused(why: IdRefused) -> Value {
     )
 }
 
+/// The answer to `msg`, a message a client sent that is not well-formed JSON-RPC for `detail`
+/// ([`client_envelope_problem`]): `-32600` with code `malformed_message`, for the message's
+/// `id` when it is a string or a number, else `null`, as JSON-RPC answers a request whose id
+/// cannot be read.
+pub(super) fn malformed_reply(msg: &Value, detail: &str) -> Value {
+    let id = match msg.get("id") {
+        Some(id @ (Value::String(_) | Value::Number(_))) => id.clone(),
+        _ => Value::Null,
+    };
+    tracing::warn!(
+        detail,
+        "message refused: not a well-formed JSON-RPC message"
+    );
+    attenuo_error(
+        id,
+        CODE_INVALID_REQUEST,
+        "malformed_message",
+        format!("attenuo: invalid request: {detail}"),
+        None,
+    )
+}
+
 /// Is `msg` a request a client expects an answer to: a string `method` and a non-null `id`?
 /// A client's response to a server request has an id but asks nothing.
 fn asks(msg: &Value) -> bool {
@@ -3168,6 +3215,10 @@ async fn screen_message(
         }
         return;
     }
+    // A member the envelope does not define is removed, as from what an upstream sends
+    // (`strip_to_envelope`): the upstream gets only what was read here. A case variant of a
+    // member name was refused above, so none is removed that a decoder could read as one.
+    strip_to_envelope(&mut msg);
     // The approval token is for the decision, never for the upstream (ADR-0009). Removed
     // before anything below reads the params, so it is in no `ToolCall` and no call hash.
     let approval_token = match take_approval_token(&mut msg) {
