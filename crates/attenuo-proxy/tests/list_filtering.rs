@@ -715,6 +715,7 @@ async fn an_extra_result_member_does_not_skip_the_deny_path() -> anyhow::Result<
     // A smuggled `result` on a request for a method that needs a decision never skips it: the
     // message is not well-formed JSON-RPC, so it is refused before any decision.
     let h = Harness::start(full_upstream(), narrow_chain()).await?;
+    let before = h.upstream.recorded_methods().len();
     let resp = h
         .post(&json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
                       "params": {"name": "delete_repo", "arguments": {}},
@@ -724,6 +725,7 @@ async fn an_extra_result_member_does_not_skip_the_deny_path() -> anyhow::Result<
     assert_eq!(msg["error"]["code"], -32600);
     assert_eq!(msg["error"]["data"]["code"], "malformed_message");
     assert!(h.upstream.recorded_calls().is_empty());
+    assert_eq!(h.upstream.recorded_methods().len(), before);
     Ok(())
 }
 

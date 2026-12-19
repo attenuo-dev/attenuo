@@ -248,7 +248,10 @@ async fn malformed_messages_never_reach_the_upstream() -> anyhow::Result<()> {
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping","extra":{"method":"tools/call"}}"#;
     assert_eq!(post_raw(&proxy, body).await?.status(), 200, "{body}");
     let body = r#"{"jsonrpc":"2.0","id":"s-1","result":{"ok":true},"x":1}"#;
-    assert!(post_raw(&proxy, body).await?.status().is_success(), "{body}");
+    assert!(
+        post_raw(&proxy, body).await?.status().is_success(),
+        "{body}"
+    );
     let seen = upstream.bodies();
     assert_eq!(seen.len(), 4, "{seen:?}");
     assert_eq!(
@@ -258,6 +261,23 @@ async fn malformed_messages_never_reach_the_upstream() -> anyhow::Result<()> {
     assert_eq!(
         serde_json::from_str::<Value>(&seen[3])?,
         json!({"jsonrpc": "2.0", "id": "s-1", "result": {"ok": true}})
+    );
+
+    // A batch of a malformed member and a notification: the client gets the member's error,
+    // the upstream only the notification, and no answer of the upstream's reaches the client.
+    let body = r#"[{"jsonrpc":"2.0","id":8,"method":7},{"jsonrpc":"2.0","method":"notifications/initialized"}]"#;
+    let resp = post_raw(&proxy, body).await?;
+    assert_eq!(resp.status(), 200, "{body}");
+    let answer: Value = resp.json().await?;
+    let items = answer.as_array().cloned().unwrap_or_else(|| vec![answer]);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["id"], 8, "{items:?}");
+    assert_eq!(items[0]["error"]["data"]["code"], "malformed_message");
+    let seen = upstream.bodies();
+    assert_eq!(seen.len(), 5, "{seen:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&seen[4])?,
+        json!([{"jsonrpc": "2.0", "method": "notifications/initialized"}])
     );
     Ok(())
 }

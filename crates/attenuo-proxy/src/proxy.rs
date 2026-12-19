@@ -2619,7 +2619,7 @@ async fn handle_post_inner(
     // reaches the upstream, whatever the lease or the decision would say: the upstream could
     // read it as something other than what was screened. A single one is refused with `400`;
     // in a batch, each gets its own error and the rest go on. One with member names that
-    // differ only in case is left to the screening, which refuses it as such (SR-133).
+    // differ only in case is left to the screening, which refuses it as such.
     let mut malformed = Vec::new();
     let messages: Vec<Value> = messages
         .into_iter()
@@ -2638,9 +2638,10 @@ async fn handle_post_inner(
         }
     }
 
-    // Whether the client sent a request, forwarded or not: only then does it read the body
-    // for answers.
-    let carried_request = messages.iter().any(asks);
+    // Whether the client sent a request, forwarded or not, or a malformed message it gets an
+    // error for: only then does it read the body for answers. The upstream's answers in it are
+    // still only those to this `POST`'s own requests, so a notification gets none.
+    let carried_request = !malformed.is_empty() || messages.iter().any(asks);
     let mut screened = Screened {
         upstream_credential: upstream.credential_kind(),
         replies: malformed,
