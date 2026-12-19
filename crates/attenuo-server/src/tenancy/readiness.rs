@@ -181,8 +181,8 @@ pub(crate) struct InFlightRead {
 /// The platform's log of a tenant's chain head that cannot be read: one line per tenant a
 /// minute, so a viewer who asks again and again during an outage cannot write log lines at
 /// its request rate.
-static HEAD_READ_LOG: crate::tenancy::log_limit::LogLimit =
-    crate::tenancy::log_limit::LogLimit::new(Duration::from_secs(60));
+static HEAD_READ_LOG: attenuo_core::log_limit::LogLimit =
+    attenuo_core::log_limit::LogLimit::new(Duration::from_secs(60));
 
 /// The tenant's entry in [`crate::tenancy::Tenancy::head_reads`] while a read of its head
 /// runs; taken out when the read ends, also after every caller stopped waiting.

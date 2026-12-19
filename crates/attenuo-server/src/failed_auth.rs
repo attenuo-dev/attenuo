@@ -5,7 +5,7 @@
 //! `admin_auth_failures_total` by reason), and logged at warn level at most once per
 //! [`LOG_WINDOW`] for each kind and peer address or client, with the number of failures left
 //! out since the last line ([`FailedAuthLog`], on the bounded
-//! [`crate::tenancy::log_limit::LogLimit`]). The labels come from fixed sets: never a client id,
+//! [`attenuo_core::log_limit::LogLimit`]). The labels come from fixed sets: never a client id,
 //! an address or anything else the request sent.
 //!
 //! What a line names:
@@ -41,7 +41,7 @@ use axum::response::Response;
 use crate::clientauth::ClientKind;
 use crate::limits::Limits;
 use crate::metrics::{AdminAuthFailure, ClientAuthFailure, Metrics};
-use crate::tenancy::log_limit::LogLimit;
+use attenuo_core::log_limit::LogLimit;
 
 /// How long a warning stands for further failures of the same kind and peer or client.
 pub(crate) const LOG_WINDOW: Duration = Duration::from_secs(60);

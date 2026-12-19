@@ -938,12 +938,25 @@ async fn handle_wag(
             // the client assertions, actor tokens, other credentials and other entries.
             let Some(place) = markers.take(replay_until, now.unix_timestamp()) else {
                 state.replay.refuse_used(tenant.id(), &keys, now)?;
-                tracing::warn!(
-                    entry = %wag_issuer,
-                    share = markers.cap(),
-                    "a [[wag_issuers]] entry holds its share of replay markers; refusing its \
-                     grant until some expire"
-                );
+                // Once per grant while the share is full: a warn line a minute per entry.
+                static LOG: attenuo_core::log_limit::LogLimit =
+                    attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+                let share = markers.cap();
+                match LOG.allow(&wag_issuer.to_string()) {
+                    Some(suppressed) => tracing::warn!(
+                        entry = %wag_issuer,
+                        share,
+                        suppressed,
+                        "a [[wag_issuers]] entry holds its share of replay markers; refusing its \
+                         grant until some expire"
+                    ),
+                    None => tracing::debug!(
+                        entry = %wag_issuer,
+                        share,
+                        "a [[wag_issuers]] entry holds its share of replay markers; refusing its \
+                         grant"
+                    ),
+                }
                 return Err(crate::replay::ReplayRefusal::Full.into());
             };
             state.replay.use_all_once(tenant.id(), &keys, now)?;

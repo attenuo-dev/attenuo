@@ -246,7 +246,16 @@ impl From<IntakeError> for ApiError {
             // The fetch error names the JWKS URL and the transport failure: log it, do not
             // return it (SR-17).
             IntakeError::JwksUnavailable(detail) => {
-                tracing::warn!(detail = ?detail, "IdP JWKS unavailable");
+                // Once per request, at the caller's pace while the IdP is down: a warn line a
+                // minute, with the count left out, and the rest at debug.
+                static LOG: attenuo_core::log_limit::LogLimit =
+                    attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+                match LOG.allow("jwks_unavailable") {
+                    Some(suppressed) => {
+                        tracing::warn!(detail = ?detail, suppressed, "IdP JWKS unavailable");
+                    }
+                    None => tracing::debug!(detail = ?detail, "IdP JWKS unavailable"),
+                }
                 ApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "temporarily_unavailable",

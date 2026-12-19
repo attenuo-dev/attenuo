@@ -959,6 +959,8 @@ Policy enforcement points that call the AuthZEN endpoints. Same shape as `[[agen
 
 A request that authenticates as a PEP gets `context.diagnostics` under `[authzen] diagnostics = "peps"`, and only such a request may send an unsigned chain when `[authzen] allow_unsigned_chain = true` (the server refuses to start with that set and no `[[peps]]`).
 
+A failed PEP sign-in (a wrong secret, an assertion or certificate that does not authenticate) is counted in `client_auth_failures_total{kind="pep"}` and logged once a minute per address, like an agent's, but no limit refuses it: neither `token_unauthenticated_requests_per_minute` nor `admin_failed_auth_per_minute` counts the AuthZEN routes. By default a caller must send a valid bearer token before the PEP's credentials are checked; with `[authzen] allow_unsigned_chain = true` anyone who reaches the routes can try. Give each PEP a long random secret (`openssl rand -hex 32`) or a key, keep the AuthZEN routes off networks untrusted callers reach, and limit them per client address at a reverse proxy when they must be reachable.
+
 ### Reloading agents and peps
 
 `[[agents]]` and `[[peps]]` are read at start, and again by `POST /admin/agents/reload` (`attenuo admin agent reload`, role `admin`). It re-reads the config file the server was started with, checks both lists with the startup rules above, against the other settings in force (`[token]`, `[authzen]`, `[[idps]]`, `[[actor_trust]]`, `[issuer] issuer`, the listen addresses), and swaps both in at once. On any error both lists stay as they were. The [HTTP reference](http-api.md#agents-reload) has the answer and the error codes.
