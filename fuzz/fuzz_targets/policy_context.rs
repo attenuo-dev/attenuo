@@ -6,7 +6,10 @@
 //! (`PolicyEngine::evaluate`) on arbitrary JSON.
 //!
 //! `github/create_issue` declares every input type, `decimal` and `set<decimal>` included, and
-//! its outcome is predicted by an oracle written here: a wrong user attribute gives
+//! its outcome is predicted by an oracle written here: a control character other than tab, line
+//! feed and carriage return in an argument's name or in any string or member name under it gives
+//! `argument_control_character`, then a top-level argument name that differs only in case from
+//! one the decision reads gives `argument_case_mismatch`, then a wrong user attribute gives
 //! `attribute_type_mismatch`, then a wrong input gives `input_type_mismatch`, and anything else
 //! reaches Cedar. The decimal oracle reads the number as the upstream is sent it (re-encoded by
 //! `serde_json`, SR-95) and works on exact digits, so the `dec_` policies that compare it with
@@ -72,8 +75,13 @@ when { context.originating_user.attributes has tenant &&
 "#;
 
 const ARGS: &[&str] = &[
-    "repo", "n", "flag", "tags", "amount", "fees", "path", "__entity", "__extn", "",
+    "repo", "n", "flag", "tags", "amount", "fees", "path", "__entity", "__extn", "", "Amount",
+    "TAGS",
 ];
+
+/// The argument names the decision reads for `github/create_issue`: its catalog inputs, which
+/// cover every name the policies read under `context.input`.
+const CREATE_ISSUE_READS: &[&str] = &["repo", "n", "flag", "tags", "amount", "fees"];
 const TOOLS: &[&str] = &["create_issue", "read_file", "delete_repo", "unknown", "a/b"];
 const ATTRS: &[&str] = &["mfa", "roles", "tenant", "email", "level", "__expr"];
 
@@ -308,17 +316,6 @@ impl<'a> Arbitrary<'a> for Input {
     }
 }
 
-const REASONS: &[&str] = &[
-    attenuo_policy::REASON_INVALID_NAME,
-    attenuo_policy::REASON_CAPABILITY_DENIED,
-    attenuo_policy::REASON_TOOL_NOT_IN_CATALOG,
-    attenuo_policy::REASON_ATTRIBUTE_TYPE_MISMATCH,
-    attenuo_policy::REASON_INPUT_TYPE_MISMATCH,
-    attenuo_policy::REASON_POLICY_ALLOW,
-    attenuo_policy::REASON_POLICY_DENY,
-    attenuo_policy::REASON_POLICY_ERROR,
-];
-
 /// Cedar's decimal range, times 10^4: `decimal_text` refuses a magnitude above 922337203685477.
 const DECIMAL_MAX_SCALED: i128 = 922_337_203_685_477 * 10_000;
 
@@ -389,6 +386,22 @@ fn inputs_ok(args: &std::collections::BTreeMap<String, Value>) -> bool {
         && ok("fees", &set(|i| as_decimal(i).is_some()))
 }
 
+/// Does `text` hold a control character other than tab, line feed and carriage return?
+fn has_control(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+}
+
+/// Does `v` hold such a character in a string or a member name at any depth?
+fn control_in(v: &Value) -> bool {
+    match v {
+        Value::String(s) => has_control(s),
+        Value::Array(items) => items.iter().any(control_in),
+        Value::Object(members) => members.iter().any(|(k, v)| has_control(k) || control_in(v)),
+        _ => false,
+    }
+}
+
 fn sorted(mut o: attenuo_policy::Outcome) -> attenuo_policy::Outcome {
     o.policy_ids.sort_unstable();
     o.diagnostics.sort_unstable();
@@ -422,7 +435,7 @@ fuzz_target!(|input: Input| {
     }
     let out = engine.authorize(&chain, &call, f.now);
     assert!(
-        REASONS.contains(&out.reason.as_str()),
+        attenuo_policy::REASONS.contains(&out.reason.as_str()),
         "unknown reason {}",
         out.reason
     );
@@ -452,6 +465,32 @@ fuzz_target!(|input: Input| {
 /// The `create_issue` outcome against the oracle: the stage that denies, and which `dec_`
 /// policies decided.
 fn check_create_issue(chain: &DelegationChain, call: &ToolCall, out: &attenuo_policy::Outcome) {
+    if call
+        .arguments
+        .iter()
+        .any(|(k, v)| has_control(k) || control_in(v))
+    {
+        assert_eq!(
+            out.reason,
+            attenuo_policy::REASON_ARGUMENT_CONTROL_CHARACTER,
+            "{out:?}"
+        );
+        return;
+    }
+    let fold = |n: &str| n.to_lowercase().to_uppercase().to_lowercase();
+    let case_mismatch = call.arguments.keys().any(|k| {
+        CREATE_ISSUE_READS
+            .iter()
+            .any(|r| k != r && fold(k) == fold(r))
+    });
+    if case_mismatch {
+        assert_eq!(
+            out.reason,
+            attenuo_policy::REASON_ARGUMENT_CASE_MISMATCH,
+            "{out:?}"
+        );
+        return;
+    }
     // The default schema's user attributes plus `level`; a set's elements may not be `null`
     // here, unlike in call arguments.
     let attrs = &chain.originating_user.attributes;

@@ -346,6 +346,22 @@ pub const REASON_ARGUMENT_CASE_MISMATCH: &str = "argument_case_mismatch";
 /// and would allow without them (ADR-0009). Always a deny.
 pub const REASON_APPROVAL_REQUIRED: &str = "approval_required";
 
+/// Every reason code the engine decides itself, one per `REASON_*` constant above. A run-limit
+/// refusal ([`BudgetRefusal`]) carries the reason the server gave it, which is not listed here.
+pub const REASONS: &[&str] = &[
+    REASON_CAPABILITY_DENIED,
+    REASON_POLICY_ALLOW,
+    REASON_POLICY_DENY,
+    REASON_POLICY_ERROR,
+    REASON_TOOL_NOT_IN_CATALOG,
+    REASON_INVALID_NAME,
+    REASON_ATTRIBUTE_TYPE_MISMATCH,
+    REASON_INPUT_TYPE_MISMATCH,
+    REASON_ARGUMENT_CONTROL_CHARACTER,
+    REASON_ARGUMENT_CASE_MISMATCH,
+    REASON_APPROVAL_REQUIRED,
+];
+
 /// The annotation that turns a `forbid` into a request for approval.
 pub const OBLIGATION_ANNOTATION: &str = "obligation";
 
