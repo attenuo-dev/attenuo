@@ -8,6 +8,7 @@ attenuo writes one record for every decision it makes. The records are chained b
 - Every allowed call stopped before the forward because its leases were no longer live when checked again after its allow was written, as a second `deny` that names the allow (see [Calls stopped after their allow](#calls-stopped-after-their-allow)).
 - The upstream's answer to every allowed `tools/call`, `resources/read`, `prompts/get` and `completion/complete`, as a `tool_result` record (a digest, not the content).
 - Every request or notification an upstream sends to the client on its own, unless the catalog marks its method trusted on that upstream, as a `tool_result` record with no `decision_id` (see [Tool results and labels](#tool-results-and-labels)).
+- Every `sampling/*` or `elicitation/*` request an upstream sends without the `[[upstreams]]` switch that allows it, as a `deny` decision with reason `upstream_request_refused` instead (the first per chain, upstream and method in the record window).
 - Every AuthZEN evaluation.
 - Every token issued, at hop 0 and at each exchange.
 - Every successful lease renewal.
@@ -48,7 +49,7 @@ Two top-level fields let you filter and join an export without reading anything 
 
 | `kind` | Written when | `tool` |
 | --- | --- | --- |
-| `decision` | a tool call or AuthZEN evaluation was decided (allow or deny, including refusals before the policy ran), a token exchange or lease renewal was refused, the proxy ended a response stream on revocation or expiry, or it began to withhold an upstream's own messages past their budget | the tool called; `token.exchange` for a refused exchange, `lease.renew` for a refused renewal, `stream.end` for an ended stream, the method (as on `tool_result`) for withheld messages |
+| `decision` | a tool call or AuthZEN evaluation was decided (allow or deny, including refusals before the policy ran), a token exchange or lease renewal was refused, the proxy ended a response stream on revocation or expiry, or it began to withhold an upstream's own messages past their budget, or it refused an upstream's sampling or elicitation request | the tool called; `token.exchange` for a refused exchange, `lease.renew` for a refused renewal, `stream.end` for an ended stream, the method (as on `tool_result`) for withheld messages, the method when the MCP specification defines it and `(other method)` otherwise for a refused request |
 | `tool_result` | the proxy relayed the upstream's answer to an allowed call, or a request or notification the upstream sent on its own | the tool called; for a message of the upstream's own, its method when the MCP specification defines it as sent to the client or the catalog has an entry of that name on that upstream, `(other method)` otherwise |
 | `approval_request` | a gated call opened an approval | the tool called |
 | `approval_grant` | the user or the operator granted or declined an approval | the tool called |
