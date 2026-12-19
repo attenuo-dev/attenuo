@@ -1689,13 +1689,19 @@ pub struct VerifyAnswer {
     /// span index, ordered by run; empty when they all agree. The next start of the server
     /// recounts them.
     pub span_count_mismatches: Vec<attenuo_audit::SpanCountMismatch>,
+    /// This server's `[audit] checkpoint_every`: the interval of count checkpoints it signs
+    /// now (0 when they are off), to compare `widest_checkpoint_gap` with. Stretches signed
+    /// under an earlier setting may differ.
+    pub checkpoint_every: u64,
 }
 
 /// `GET /admin/audit/verify`: walk the whole chain and verify every stored checkpoint
 /// signature against the JWKS keys. Besides `entries`, `ok` and `first_bad_seq` the report has
-/// `checkpoints`, `last_signed_seq`, `unsigned_tail` and `bad_checkpoints`, and, apart from
-/// the chain, `span_counts_ok` and `span_count_mismatches`: the runs whose span count
-/// disagrees with their span index. A wrong span count leaves `ok` as the chain has it.
+/// `checkpoints`, `last_signed_seq`, `unsigned_tail`, `bad_checkpoints` and
+/// `widest_checkpoint_gap` with this server's `checkpoint_every`, and, apart from the chain,
+/// `span_counts_ok` and `span_count_mismatches`: the runs whose span count disagrees with
+/// their span index. A wrong span count leaves `ok` as the chain has it, and so does a wide
+/// stretch between checkpoints.
 ///
 /// # Errors
 ///
@@ -1756,6 +1762,7 @@ pub(crate) async fn audit_verify_in(
                 report,
                 span_counts_ok: span_count_mismatches.is_empty(),
                 span_count_mismatches,
+                checkpoint_every: s.checkpoint_every,
             })
         })
         .await?;
