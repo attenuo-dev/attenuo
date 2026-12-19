@@ -109,6 +109,7 @@ pub mod dpop;
 // Used by the integration tests (the paths).
 pub mod discovery;
 pub(crate) mod early_close;
+pub(crate) mod failed_auth;
 // The key ring of customer-held keys (ADR-0040, plan PR 4); not reachable from a running
 // server until plan PR 7.
 pub mod encryption;
@@ -840,10 +841,16 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
 /// With `[server.forwarded_client_cert]`, [`forwarded::headers`] is one of them: it reads the
 /// `Client-Cert` headers on the forwarding listener and refuses them anywhere else.
 fn outer_layers(app: Router, state: &Arc<AppState>) -> Router {
-    let app = app.layer(axum::middleware::from_fn_with_state(
-        state.dpop.clone(),
-        dpop::nonce_header,
-    ));
+    let app = app
+        .layer(axum::middleware::from_fn_with_state(
+            state.dpop.clone(),
+            dpop::nonce_header,
+        ))
+        // Counts and logs the failed client authentications the answers refuse.
+        .layer(axum::middleware::from_fn_with_state(
+            state.limits.clone(),
+            failed_auth::observe,
+        ));
     with_forwarded_headers(app, state)
         .layer(axum::middleware::from_fn_with_state(
             state.metrics.clone(),

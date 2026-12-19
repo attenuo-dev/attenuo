@@ -71,7 +71,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -113,6 +113,11 @@ pub(crate) struct Limits {
     /// table for every tenant: the request has not named an agent of any tenant yet, and the
     /// key is the address, which no tenant owns.
     pub(crate) token_peer: Option<RateLimiter>,
+    /// Failed admin sign-ins, per peer address (`admin_failed_auth_per_minute`,
+    /// [`Self::admin_gate`]). One table for the whole server, as `token_peer`.
+    admin_peer: Option<RateLimiter>,
+    /// The counters and the bounded warning of failed sign-ins ([`crate::failed_auth`]).
+    pub(crate) failed_log: crate::failed_auth::FailedAuthLog,
     /// The per-run and per-agent tables of the default tenant.
     default_tables: Arc<RateTables>,
     /// The same tables for each other tenant, by name, made at its first request and kept for
@@ -420,6 +425,10 @@ impl Limits {
                     max_keys,
                 )
             }),
+            admin_peer: (section.admin_failed_auth_per_minute > 0).then(|| {
+                RateLimiter::new(section.admin_failed_auth_per_minute, RATE_WINDOW, max_keys)
+            }),
+            failed_log: crate::failed_auth::FailedAuthLog::new(Arc::clone(&metrics)),
             default_tables: Arc::new(rates.tables(None, max_keys)),
             tenant_tables: Mutex::new(BTreeMap::new()),
             served: std::sync::OnceLock::new(),
@@ -890,6 +899,66 @@ impl Limits {
         rate_limited("too many token requests for this agent; retry later", retry)
     }
 
+    /// Before an admin bearer is checked, for a request from `peer` (a key of
+    /// [`crate::failed_auth::request_peer`]) at `now`: a peer that has used up its failed
+    /// sign-ins of the minute (`admin_failed_auth_per_minute`) is refused at once, whatever
+    /// token it sends, so that a right guess past the limit is not told apart from a wrong
+    /// one. A peer that is not in the table when the table is full goes on: a request that signs
+    /// in never enters the table, so refusing it would refuse every operator during a flood
+    /// from many addresses; one that then fails is refused as one over the limit
+    /// ([`Self::admin_failed`]).
+    ///
+    /// # Errors
+    ///
+    /// `429` `admin_auth_rate_limited` with `Retry-After`.
+    pub(crate) fn admin_gate(&self, peer: &str, now: Instant) -> Result<AdminGate, ApiError> {
+        let Some(limiter) = &self.admin_peer else {
+            return Ok(AdminGate(None));
+        };
+        match limiter.peek(peer, now) {
+            Verdict::Admit => Ok(AdminGate(None)),
+            full @ Verdict::Full { .. } => Ok(AdminGate(Some(full))),
+            limited => {
+                let retry = self.refused(RateLimitedBy::AdminFailedAuth, &limited, None);
+                tracing::debug!("admin request refused: the peer is over its failed sign-ins");
+                Err(admin_refusal(retry))
+            }
+        }
+    }
+
+    /// An admin sign-in from `peer` failed for `reason`: count and log it
+    /// ([`crate::failed_auth::FailedAuthLog::admin`]) and, unless the request sent no bearer,
+    /// count it against the peer. `Some` is the answer to send in place of the refusal: the
+    /// `429` of a request that came in on a full table ([`Self::admin_gate`]).
+    pub(crate) fn admin_failed(
+        &self,
+        gate: &AdminGate,
+        reason: crate::metrics::AdminAuthFailure,
+        peer: &str,
+        now: Instant,
+    ) -> Option<ApiError> {
+        self.failed_log.admin(reason, peer, now);
+        if reason == crate::metrics::AdminAuthFailure::Missing {
+            return None;
+        }
+        let limiter = self.admin_peer.as_ref()?;
+        if let Some(full) = &gate.0 {
+            let retry = self.refused(RateLimitedBy::AdminFailedAuth, full, None);
+            return Some(admin_refusal(retry));
+        }
+        // Not counted when the table filled up meanwhile: the next request from this peer
+        // finds it full and is refused if it fails again.
+        if limiter.admit(peer, now) == Verdict::Admit && limiter.peek(peer, now) != Verdict::Admit {
+            tracing::warn!(
+                limit = "admin_failed_auth_per_minute",
+                peer,
+                "a peer used up its failed admin sign-ins; its admin requests are refused until \
+                 the minute ends"
+            );
+        }
+        None
+    }
+
     /// Count a refusal in the metrics, and in `tenant`'s when it names a served tenant;
     /// returns its `Retry-After` in seconds.
     fn refused(&self, by: RateLimitedBy, verdict: &Verdict, tenant: Option<&str>) -> u64 {
@@ -919,6 +988,24 @@ impl Limits {
         }
         retry_seconds(retry)
     }
+}
+
+/// What [`Limits::admin_gate`] found for a peer: `Some` holds the verdict of a peer that is
+/// not in the full table, to be refused if its sign-in fails.
+#[derive(Debug)]
+pub(crate) struct AdminGate(Option<Verdict>);
+
+/// The `429` of an admin request from a peer over its failed sign-ins: one answer whether the
+/// peer was refused up front or after it failed on a full table, and the same for every
+/// token, so it tells nothing of the token sent.
+fn admin_refusal(retry: u64) -> ApiError {
+    ApiError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        RATE_LIMITED,
+        "too many failed admin sign-ins from this address; retry later",
+    )
+    .with_description("admin_auth_rate_limited")
+    .with_retry_after(retry)
 }
 
 /// Whole seconds to wait, rounded up, at least 1.
@@ -1515,15 +1602,7 @@ pub(crate) async fn token_peer_limit(
         .extensions()
         .get::<crate::client_cert::ClientCertificate>()
         .is_some();
-    let peer = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0);
-    let key = if forwarded {
-        format!("forwarded:{}", peer_key(peer))
-    } else {
-        peer_key(peer)
-    };
+    let key = crate::failed_auth::request_peer(req.extensions());
     let verdict = limiter.peek(&key, Instant::now());
     let (on_full_table, certificate_only) = match verdict {
         Verdict::Admit => (false, false),
@@ -1550,7 +1629,16 @@ pub(crate) async fn token_peer_limit(
             "token request refused: the peer table is full or the forwarding listener is over \
              its limit, and the request authenticated no agent"
         );
-        return peer_refusal(retry).into_response();
+        // A failed client authentication is still counted and logged as one.
+        let failed = resp
+            .extensions()
+            .get::<crate::failed_auth::FailedClient>()
+            .cloned();
+        let mut refusal = peer_refusal(retry).into_response();
+        if let Some(failed) = failed {
+            refusal.extensions_mut().insert(failed);
+        }
+        return refusal;
     }
     if !mark.authenticated() && !certificate_only {
         let now = Instant::now();
@@ -1576,6 +1664,7 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::extract::ConnectInfo;
 
     const W: Duration = Duration::from_secs(60);
 
@@ -2665,5 +2754,99 @@ mod tests {
         mut rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
     ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
         futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
+    }
+
+    /// `admin_failed_auth_per_minute`, with an injected clock: a peer gets N failed sign-ins
+    /// a minute; a request with no bearer does not count; past N every request from the peer
+    /// is refused up front (`429` `admin_auth_rate_limited`, `Retry-After` until its minute
+    /// ends), whatever it sends; another peer is not touched; the minute ends and the peer gets
+    /// N again.
+    #[test]
+    fn failed_admin_sign_ins_are_limited_per_peer() {
+        use crate::metrics::AdminAuthFailure::{Expired, Invalid, Missing};
+        let section = LimitsSection {
+            admin_failed_auth_per_minute: 2,
+            ..LimitsSection::default()
+        };
+        let metrics = Metrics::new();
+        let l = Limits::new(&section, metrics.clone());
+        let t0 = Instant::now();
+        let s = Duration::from_secs(1);
+        let fail = |peer: &str, why, at| {
+            let gate = l.admin_gate(peer, at)?;
+            match l.admin_failed(&gate, why, peer, at) {
+                Some(refusal) => Err(refusal),
+                None => Ok(()),
+            }
+        };
+        assert!(fail("192.0.2.1", Missing, t0).is_ok());
+        assert!(fail("192.0.2.1", Missing, t0).is_ok());
+        assert!(fail("192.0.2.1", Invalid, t0 + s).is_ok());
+        assert!(fail("192.0.2.1", Expired, t0 + 2 * s).is_ok());
+        let refused = l.admin_gate("192.0.2.1", t0 + 10 * s).unwrap_err();
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.stable_code(), "admin_auth_rate_limited");
+        assert_eq!(refused.code, "rate_limited");
+        assert_eq!(refused.retry_after, Some(51));
+        assert!(l.admin_gate("192.0.2.2", t0 + 10 * s).is_ok());
+        // The window of the peer ends 60 s after its first counted failure.
+        assert!(l.admin_gate("192.0.2.1", t0 + 60 * s).is_err());
+        assert!(l.admin_gate("192.0.2.1", t0 + 61 * s).is_ok());
+        assert!(fail("192.0.2.1", Invalid, t0 + 61 * s).is_ok());
+        let text = metrics.render();
+        assert!(text.contains(
+            "attenuo_requests_rate_limited_total{limit=\"admin_failed_auth\",cause=\"limit\"} 2\n"
+        ));
+        assert!(text.contains("attenuo_admin_auth_failures_total{reason=\"missing\"} 2\n"));
+        assert!(text.contains("attenuo_admin_auth_failures_total{reason=\"invalid\"} 2\n"));
+        // Off: nothing is refused, the failures are still counted.
+        let off = Limits::new(
+            &LimitsSection {
+                admin_failed_auth_per_minute: 0,
+                ..LimitsSection::default()
+            },
+            Metrics::new(),
+        );
+        for _ in 0..100 {
+            let gate = off.admin_gate("192.0.2.1", t0).unwrap();
+            assert!(off.admin_failed(&gate, Invalid, "192.0.2.1", t0).is_none());
+        }
+    }
+
+    /// A full table of peers inside their minute: a new peer is not refused up front (a
+    /// request that signs in never enters the table), but refused with the same `429` if its
+    /// sign-in fails, counted as `table_full`; a peer in the table keeps its count.
+    #[test]
+    fn a_full_admin_table_refuses_only_failing_new_peers() {
+        use crate::metrics::AdminAuthFailure::{Invalid, Missing};
+        let section = LimitsSection {
+            admin_failed_auth_per_minute: 1,
+            rate_limit_max_keys: 100,
+            ..LimitsSection::default()
+        };
+        let metrics = Metrics::new();
+        let l = Limits::new(&section, metrics.clone());
+        let t0 = Instant::now();
+        for i in 0..100 {
+            let peer = format!("10.0.0.{i}");
+            let gate = l.admin_gate(&peer, t0).unwrap();
+            assert!(l.admin_failed(&gate, Invalid, &peer, t0).is_none());
+        }
+        let gate = l.admin_gate("192.0.2.9", t0).unwrap();
+        assert!(gate.0.is_some(), "a new peer on a full table goes on");
+        // No bearer: answered as usual.
+        assert!(l.admin_failed(&gate, Missing, "192.0.2.9", t0).is_none());
+        let refused = l.admin_failed(&gate, Invalid, "192.0.2.9", t0).unwrap();
+        assert_eq!(refused.stable_code(), "admin_auth_rate_limited");
+        assert_eq!(refused.retry_after, Some(60));
+        assert!(metrics.render().contains(
+            "attenuo_requests_rate_limited_total{limit=\"admin_failed_auth\",cause=\"table_full\"} 1\n"
+        ));
+        // Once the minute of the others ends, the new peer is counted as usual.
+        let later = t0 + Duration::from_secs(60);
+        let gate = l.admin_gate("192.0.2.9", later).unwrap();
+        assert!(gate.0.is_none());
+        assert!(l.admin_failed(&gate, Invalid, "192.0.2.9", later).is_none());
+        assert!(l.admin_gate("192.0.2.9", later).is_err());
     }
 }

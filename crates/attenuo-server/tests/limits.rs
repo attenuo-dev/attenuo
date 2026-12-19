@@ -380,6 +380,8 @@ async fn a_full_peer_table_lets_agents_authenticate_sr109() {
                "subject_token_type": "urn:ietf:params:oauth:token-type:id_token",
                "client_id": "coder", "client_secret": "wrong"}),
     ];
+    let failed_before = counter(&state.metrics.render(), FAILED_AGENT_SECRET);
+    assert_eq!(failed_before, 100);
     let mut answers = Vec::new();
     for (i, body) in refusals.iter().enumerate() {
         let (status, retry, v) = send([203, 0, 113, i as u8], "/token", body.clone()).await;
@@ -388,6 +390,13 @@ async fn a_full_peer_table_lets_agents_authenticate_sr109() {
     }
     assert_eq!(answers[0]["code"], "rate_limited");
     assert!(answers.iter().all(|v| *v == answers[0]), "{answers:?}");
+    // The two wrong secrets the table let through to authenticate are still counted as
+    // failed sign-ins, though their answer became the `429`.
+    assert!(
+        counter(&state.metrics.render(), FAILED_AGENT_SECRET) >= failed_before + 2,
+        "{}",
+        state.metrics.render()
+    );
     let render = state.metrics.render();
     assert!(render.contains(
         "attenuo_requests_rate_limited_total{limit=\"token_unauthenticated\",cause=\"table_full\"} 5\n"
@@ -414,7 +423,9 @@ async fn a_full_peer_table_lets_agents_authenticate_sr109() {
     ));
 }
 
-/// With the defaults no rate limit is on, and many requests of one run and one agent pass.
+/// With the defaults no per-run or per-agent rate limit is on, and many requests of one run
+/// and one agent pass; the limit on failed sign-ins per address is far above a few wrong
+/// secrets.
 #[tokio::test]
 async fn the_defaults_limit_no_rate() {
     let h = Harness::start(|_| {}).await;
@@ -819,4 +830,370 @@ async fn a_pep_search_with_an_unsigned_chain_counts_against_its_run() {
         StatusCode::TOO_MANY_REQUESTS
     );
     h.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Failed sign-ins: counted, logged and, for the admin routes, limited per address
+// ---------------------------------------------------------------------------------------------
+
+/// The series of failed `[[agents]]` secrets.
+const FAILED_AGENT_SECRET: &str =
+    "attenuo_client_auth_failures_total{kind=\"agent\",reason=\"secret\"}";
+
+/// The value of the series `name` (with its labels) in a metrics text.
+fn counter(text: &str, name: &str) -> u64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(name)?.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no {name} in {text}"))
+}
+
+static LOGS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+struct LogWriter;
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        LOGS.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Install, once per process, a global subscriber that keeps the warnings of the failed
+/// sign-ins and the limits in [`LOGS`].
+fn capture_logs() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(|| LogWriter)
+            .with_env_filter(tracing_subscriber::EnvFilter::new(
+                "attenuo_server::failed_auth=warn,attenuo_server::limits=warn",
+            ))
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("no other test in this binary installs a subscriber");
+    });
+}
+
+/// The logged lines that hold every one of `needles`.
+fn log_lines(needles: &[&str]) -> Vec<String> {
+    let logs = String::from_utf8_lossy(&LOGS.lock().unwrap()).into_owned();
+    logs.lines()
+        .filter(|l| needles.iter().all(|n| l.contains(n)))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A request through `router` as if from `peer`, the address the accept loop would give it:
+/// the status, `Retry-After` and the JSON body.
+async fn send_as(
+    router: &axum::Router,
+    peer: [u8; 4],
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<Value>,
+) -> (u16, Option<String>, Value) {
+    use axum::extract::ConnectInfo;
+    use tower::ServiceExt as _;
+    let mut req = axum::http::Request::builder().method(method).uri(path);
+    if let Some(b) = bearer {
+        req = req.header("authorization", format!("Bearer {b}"));
+    }
+    let mut req = match body {
+        Some(b) => req
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(b.to_string())),
+        None => req.body(axum::body::Body::empty()),
+    }
+    .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(std::net::SocketAddr::from((peer, 40000))));
+    let resp = router.clone().oneshot(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let retry = resp
+        .headers()
+        .get("retry-after")
+        .map(|v| v.to_str().unwrap().to_owned());
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        retry,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// `GET /admin/whoami` from `peer` with `bearer`.
+async fn whoami(
+    router: &axum::Router,
+    peer: [u8; 4],
+    bearer: Option<&str>,
+) -> (u16, Option<String>, Value) {
+    send_as(router, peer, "GET", "/admin/whoami", bearer, None).await
+}
+
+/// A router and its state from the base config, `tweak`ed.
+async fn router_with(
+    tweak: impl FnOnce(&mut Config),
+) -> (axum::Router, Arc<AppState>, Spawned, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = FakeMcpServer::new(&["read_file"]).spawn().await.unwrap();
+    let mut cfg = base_config(&dir, &upstream);
+    tweak(&mut cfg);
+    let (router, state) = attenuo_server::build(&cfg).unwrap();
+    (router, state, upstream, dir)
+}
+
+/// A failed client authentication at `POST /token` is counted by kind and reason and logged
+/// at warn level once per window: per peer address for ids no entry has (however many ids it
+/// tries), per client for a configured id. The line names the address and the id (an unknown
+/// one cut short and escaped), never the secret; the answer is the usual `401`.
+#[tokio::test]
+async fn failed_client_sign_ins_are_counted_and_logged_once_a_window() {
+    capture_logs();
+    let (router, state, _up, _dir) = router_with(|c| {
+        c.agents
+            .extend(common::agent_configs(&["signer-fa"], secret));
+    })
+    .await;
+    let (_, _, minted) = send_as(
+        &router,
+        [127, 0, 0, 1],
+        "POST",
+        "/admin/root-token",
+        Some(ADMIN),
+        Some(
+            json!({"subject": "alice", "issuer": "https://idp.example", "agent": "planner",
+                    "capabilities": ["github:read_file"]}),
+        ),
+    )
+    .await;
+    let root = minted["access_token"].as_str().unwrap().to_owned();
+    let exchange = |id: &str, secret: &str| {
+        json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+            "subject_token": root,
+            "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+            "actor": "coder",
+            "authorization_details": [{"type": "attenuo_capabilities",
+                "capabilities": [{"server": "github", "tool": "read_file"}]}],
+            "client_id": id,
+            "client_secret": secret,
+        })
+    };
+    // Built at run time: the logs must never hold it.
+    let wrong = format!("{}-{}", "never-logged", std::process::id());
+    let long_id = format!("{}\nforged=1", "u".repeat(80));
+    let peer = [198, 51, 100, 201];
+    for id in ["nobody-1", "nobody-2", long_id.as_str()] {
+        let (status, _, v) = send_as(
+            &router,
+            peer,
+            "POST",
+            "/token",
+            None,
+            Some(exchange(id, &wrong)),
+        )
+        .await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (401, Some("client_authentication_failed"))
+        );
+    }
+    for p in [[198, 51, 100, 202], [198, 51, 100, 203]] {
+        let (status, _, _) = send_as(
+            &router,
+            p,
+            "POST",
+            "/token",
+            None,
+            Some(exchange("signer-fa", &wrong)),
+        )
+        .await;
+        assert_eq!(status, 401);
+    }
+    let (status, _, _) = send_as(
+        &router,
+        peer,
+        "POST",
+        "/token",
+        None,
+        Some(exchange("signer-fa", &secret("signer-fa"))),
+    )
+    .await;
+    assert_ne!(status, 401, "a right secret signs in");
+    assert_eq!(counter(&state.metrics.render(), FAILED_AGENT_SECRET), 5);
+    // Unknown ids from one address: one line, the first id's.
+    let lines = log_lines(&["client authentication failed", "198.51.100.201"]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("nobody-1") && lines[0].contains("client_known=false"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[0].contains("WARN")
+            && lines[0].contains("kind=\"agent\"")
+            && lines[0].contains("reason=\"secret\""),
+        "{}",
+        lines[0]
+    );
+    // A configured client: one line, from whichever address came first.
+    let lines = log_lines(&["client authentication failed", "signer-fa"]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("198.51.100.202") && lines[0].contains("client_known=true"),
+        "{}",
+        lines[0]
+    );
+    let all = String::from_utf8_lossy(&LOGS.lock().unwrap()).into_owned();
+    assert!(!all.contains(&wrong), "a secret was logged");
+    assert!(!all.contains("forged=1"), "an unknown id was logged whole");
+}
+
+/// The same for a `[[peps]]` entry at the AuthZEN routes: counted under `kind="pep"`.
+#[tokio::test]
+async fn failed_pep_sign_ins_are_counted() {
+    let h = Harness::start(|c| {
+        c.authzen.allow_unsigned_chain = true;
+        c.peps = vec![attenuo_server::config::PepConfig::with_secret_sha256(
+            "gateway",
+            common::sha256_hex(PEP_SECRET),
+        )];
+    })
+    .await;
+    for _ in 0..3 {
+        let resp = h
+            .client
+            .post(h.url("/access/v1/evaluation"))
+            .json(&json!({
+                "subject": {"type": "agent", "id": ""},
+                "action": {"name": "read_file", "properties": {"server": "github"}},
+                "resource": {"type": "mcp_server", "id": "github"},
+                "pep_id": "gateway",
+                "pep_secret": "wrong",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    let m = h.metrics();
+    assert_eq!(
+        counter(
+            &m,
+            "attenuo_client_auth_failures_total{kind=\"pep\",reason=\"secret\"}"
+        ),
+        3
+    );
+    assert_eq!(counter(&m, FAILED_AGENT_SECRET), 0);
+    h.stop().await;
+}
+
+/// `admin_failed_auth_per_minute`: wrong and expired bearers count against the address, a
+/// request with no bearer and one that signs in do not; past the limit every admin request
+/// from the address is `429` `admin_auth_rate_limited` with `Retry-After`, the right token's
+/// too, on every admin route; another address is not touched. Each failure is counted, and
+/// logged once per address and window.
+#[tokio::test]
+async fn failed_admin_sign_ins_are_limited_per_address() {
+    capture_logs();
+    let (router, state, _up, _dir) =
+        router_with(|c| c.limits.admin_failed_auth_per_minute = 3).await;
+    let p = [198, 51, 100, 211];
+    let q = [198, 51, 100, 212];
+    let wrong = format!("{}-{}", "wrong-admin", std::process::id());
+    for _ in 0..2 {
+        assert_eq!(whoami(&router, p, Some(&wrong)).await.0, 401);
+    }
+    assert_eq!(whoami(&router, p, None).await.0, 401);
+    assert_eq!(whoami(&router, p, Some(ADMIN)).await.0, 200);
+    assert_eq!(whoami(&router, p, Some(&wrong)).await.0, 401);
+    // Over: refused up front, whatever it sends.
+    for bearer in [Some(wrong.as_str()), Some(ADMIN), None] {
+        let (status, retry, v) = whoami(&router, p, bearer).await;
+        assert_eq!(status, 429, "{v}");
+        assert_eq!(v["code"], "admin_auth_rate_limited");
+        assert_eq!(v["error"], "rate_limited");
+        let retry: u64 = retry.unwrap().parse().unwrap();
+        assert!((1..=60).contains(&retry));
+    }
+    let (status, _, _) =
+        send_as(&router, p, "GET", "/admin/audit?limit=1", Some(ADMIN), None).await;
+    assert_eq!(status, 429);
+    // Another address signs in, and fails on its own count.
+    assert_eq!(whoami(&router, q, Some(ADMIN)).await.0, 200);
+    assert_eq!(whoami(&router, q, Some(&wrong)).await.0, 401);
+    let m = state.metrics.render();
+    assert_eq!(
+        counter(&m, "attenuo_admin_auth_failures_total{reason=\"invalid\"}"),
+        4
+    );
+    assert_eq!(
+        counter(&m, "attenuo_admin_auth_failures_total{reason=\"missing\"}"),
+        1
+    );
+    assert_eq!(
+        counter(
+            &m,
+            "attenuo_requests_rate_limited_total{limit=\"admin_failed_auth\",cause=\"limit\"}"
+        ),
+        4
+    );
+    let lines = log_lines(&["admin sign-in failed", "198.51.100.211"]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("reason=\"invalid\""), "{}", lines[0]);
+    assert_eq!(
+        log_lines(&["used up its failed admin sign-ins", "198.51.100.211"]).len(),
+        1
+    );
+    let all = String::from_utf8_lossy(&LOGS.lock().unwrap()).into_owned();
+    assert!(
+        !all.contains(&wrong) && !all.contains(ADMIN),
+        "a token was logged"
+    );
+}
+
+/// With the defaults, the 61st failed admin sign-in of an address within its minute is
+/// refused, and an address with more failed `POST /token` requests than a few agents with a
+/// stale secret make is not.
+#[tokio::test]
+async fn the_defaults_limit_failed_sign_ins() {
+    let (router, state, _up, _dir) = router_with(|_| {}).await;
+    let p = [198, 51, 100, 221];
+    for i in 0..60 {
+        let (status, _, _) = send_as(&router, p, "GET", "/admin/whoami", Some("wrong"), None).await;
+        assert_eq!(status, 401, "attempt {i}");
+    }
+    let (status, _, v) = send_as(&router, p, "GET", "/admin/whoami", Some(ADMIN), None).await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (429, Some("admin_auth_rate_limited"))
+    );
+    let body = json!({
+        "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+        "subject_token": "x.y.z",
+        "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+        "actor": "coder",
+        "client_id": "coder",
+        "client_secret": "wrong",
+    });
+    for i in 0..200 {
+        let (status, _, v) = send_as(
+            &router,
+            [198, 51, 100, 222],
+            "POST",
+            "/token",
+            None,
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, 401, "attempt {i}: {v}");
+    }
+    assert_eq!(counter(&state.metrics.render(), FAILED_AGENT_SECRET), 200);
 }

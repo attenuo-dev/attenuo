@@ -93,15 +93,18 @@ pub enum RateLimitedBy {
     Mcp = 2,
     /// `authzen_search_requests_per_minute`, per run.
     AuthzenSearch = 3,
+    /// `admin_failed_auth_per_minute`, failed admin sign-ins per peer address.
+    AdminFailedAuth = 4,
 }
 
 impl RateLimitedBy {
     /// Every limit, in index order.
-    pub const ALL: [RateLimitedBy; 4] = [
+    pub const ALL: [RateLimitedBy; 5] = [
         RateLimitedBy::Token,
         RateLimitedBy::TokenUnauthenticated,
         RateLimitedBy::Mcp,
         RateLimitedBy::AuthzenSearch,
+        RateLimitedBy::AdminFailedAuth,
     ];
 
     /// The label value.
@@ -111,6 +114,82 @@ impl RateLimitedBy {
             RateLimitedBy::TokenUnauthenticated => "token_unauthenticated",
             RateLimitedBy::Mcp => "mcp",
             RateLimitedBy::AuthzenSearch => "authzen_search",
+            RateLimitedBy::AdminFailedAuth => "admin_failed_auth",
+        }
+    }
+}
+
+/// How a client authentication failed (the `reason` label of
+/// `client_auth_failures_total`): the kind of credential that was refused, from a fixed set,
+/// never anything the request sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientAuthFailure {
+    /// A client secret (HTTP Basic or the body fields): an unknown id or a wrong secret.
+    Secret = 0,
+    /// A client assertion (`private_key_jwt`) that did not verify.
+    Assertion = 1,
+    /// A TLS client certificate that does not authenticate the id the request names.
+    Certificate = 2,
+    /// No client credential where one is needed.
+    Missing = 3,
+    /// Credentials that cannot be read, or more than one kind of them.
+    Malformed = 4,
+    /// The list (`[[agents]]` or `[[peps]]`) is empty.
+    NotConfigured = 5,
+}
+
+impl ClientAuthFailure {
+    /// Every reason, in index order.
+    pub const ALL: [ClientAuthFailure; 6] = [
+        ClientAuthFailure::Secret,
+        ClientAuthFailure::Assertion,
+        ClientAuthFailure::Certificate,
+        ClientAuthFailure::Missing,
+        ClientAuthFailure::Malformed,
+        ClientAuthFailure::NotConfigured,
+    ];
+
+    /// The label value.
+    pub fn label(self) -> &'static str {
+        match self {
+            ClientAuthFailure::Secret => "secret",
+            ClientAuthFailure::Assertion => "assertion",
+            ClientAuthFailure::Certificate => "certificate",
+            ClientAuthFailure::Missing => "missing",
+            ClientAuthFailure::Malformed => "malformed",
+            ClientAuthFailure::NotConfigured => "not_configured",
+        }
+    }
+}
+
+/// The `kind` label values of `client_auth_failures_total`: `[[agents]]` then `[[peps]]`.
+pub const CLIENT_AUTH_KINDS: [&str; 2] = ["agent", "pep"];
+
+/// How an admin sign-in failed (the `reason` label of `admin_auth_failures_total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminAuthFailure {
+    /// No bearer token.
+    Missing = 0,
+    /// A bearer token that is no admin credential here.
+    Invalid = 1,
+    /// The bearer token of an operator whose `expires_at` has passed.
+    Expired = 2,
+}
+
+impl AdminAuthFailure {
+    /// Every reason, in index order.
+    pub const ALL: [AdminAuthFailure; 3] = [
+        AdminAuthFailure::Missing,
+        AdminAuthFailure::Invalid,
+        AdminAuthFailure::Expired,
+    ];
+
+    /// The label value.
+    pub fn label(self) -> &'static str {
+        match self {
+            AdminAuthFailure::Missing => "missing",
+            AdminAuthFailure::Invalid => "invalid",
+            AdminAuthFailure::Expired => "expired",
         }
     }
 }
@@ -376,8 +455,12 @@ pub struct Metrics {
     /// `[limits]`: requests refused by the in-flight cap, by a rate limit (by
     /// [`RateLimitedBy`] and [`RateLimitCause`]), and past a deadline (by [`TimeoutKind`]).
     requests_shed: AtomicU64,
-    rate_limited: [[AtomicU64; 2]; 4],
+    rate_limited: [[AtomicU64; 2]; RateLimitedBy::ALL.len()],
     request_timeouts: [AtomicU64; 2],
+    /// Failed client authentications, by [`CLIENT_AUTH_KINDS`] and [`ClientAuthFailure`].
+    client_auth_failures: [[AtomicU64; ClientAuthFailure::ALL.len()]; 2],
+    /// Failed admin sign-ins, by [`AdminAuthFailure`].
+    admin_auth_failures: [AtomicU64; AdminAuthFailure::ALL.len()],
     /// `[server.tls]`: failed handshakes of the main listener, by [`HandshakeFailure`]; the
     /// first certificate's `notAfter` (Unix seconds, 0 without `[server.tls]`); and
     /// `POST /admin/tls/reload` calls that reached the files, by result (ok, failed).
@@ -527,6 +610,8 @@ impl Default for Metrics {
             requests_shed: AtomicU64::default(),
             rate_limited: Default::default(),
             request_timeouts: Default::default(),
+            client_auth_failures: Default::default(),
+            admin_auth_failures: Default::default(),
             tls_handshake_failures: Default::default(),
             tls_certificate_not_after_unix: AtomicU64::default(),
             tls_reloads: Default::default(),
@@ -729,6 +814,18 @@ impl Metrics {
     /// Count one request refused by a `[limits]` rate limit.
     pub fn rate_limited(&self, by: RateLimitedBy, cause: RateLimitCause) {
         self.rate_limited[by as usize][cause as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one failed client authentication of a `[[peps]]` entry (`pep`) or of an
+    /// `[[agents]]` entry.
+    pub fn client_auth_failed(&self, pep: bool, reason: ClientAuthFailure) {
+        self.client_auth_failures[usize::from(pep)][reason as usize]
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one failed admin sign-in.
+    pub fn admin_auth_failed(&self, reason: AdminAuthFailure) {
+        self.admin_auth_failures[reason as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count `n` tenant directories refused because their name is retired.
@@ -1970,7 +2067,7 @@ impl Metrics {
             "requests_rate_limited_total",
             "Requests answered 429 by a [limits] rate limit, by limit (token: per agent, \
              token_unauthenticated: per peer address, mcp: per run, authzen_search: action \
-             searches per run) and cause (limit: the caller used up its minute; table_full: a new caller while rate_limit_max_keys \
+             searches per run, admin_failed_auth: failed admin sign-ins per peer address) and cause (limit: the caller used up its minute; table_full: a new caller while rate_limit_max_keys \
              callers were inside their minute).",
             "counter",
         );
@@ -1998,6 +2095,40 @@ impl Metrics {
             let _ = writeln!(
                 out,
                 "{PREFIX}_request_timeouts_total{{kind=\"{kind}\"}} {}",
+                c.load(Ordering::Relaxed)
+            );
+        }
+        header_lines(
+            &mut out,
+            "client_auth_failures_total",
+            "Failed client authentications of [[agents]] (POST /token) and [[peps]] (the \
+             AuthZEN routes), by kind (agent, pep) and reason (secret, assertion, certificate, \
+             missing, malformed, not_configured).",
+            "counter",
+        );
+        for (kind, counts) in CLIENT_AUTH_KINDS.iter().zip(&self.client_auth_failures) {
+            for (reason, c) in ClientAuthFailure::ALL.iter().zip(counts) {
+                let _ = writeln!(
+                    out,
+                    "{PREFIX}_client_auth_failures_total{{kind=\"{kind}\",reason=\"{}\"}} {}",
+                    reason.label(),
+                    c.load(Ordering::Relaxed)
+                );
+            }
+        }
+        header_lines(
+            &mut out,
+            "admin_auth_failures_total",
+            "Admin requests (the admin API and the console) refused because their bearer \
+             token is missing, is no admin credential here, or is an expired operator's, by \
+             reason (missing, invalid, expired).",
+            "counter",
+        );
+        for (reason, c) in AdminAuthFailure::ALL.iter().zip(&self.admin_auth_failures) {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_admin_auth_failures_total{{reason=\"{}\"}} {}",
+                reason.label(),
                 c.load(Ordering::Relaxed)
             );
         }
@@ -2673,7 +2804,7 @@ struct TenantCounters {
     shed: AtomicU64,
     /// Requests refused by the tenant's rate tables, by [`RateLimitedBy`] and
     /// [`RateLimitCause`].
-    rate_limited: [[AtomicU64; 2]; 4],
+    rate_limited: [[AtomicU64; 2]; RateLimitedBy::ALL.len()],
     /// Credentials refused for the tenant's share of replay markers.
     replay_full: AtomicU64,
     /// Decision records: allow, deny.

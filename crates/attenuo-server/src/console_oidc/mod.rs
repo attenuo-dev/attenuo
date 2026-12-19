@@ -1722,10 +1722,11 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
         // unknown tenant; without a prefix, the platform's alone.
         let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
         let routed = prefixed.then_some(&tenant);
-        let identity = match authenticate_bearer(&ctx.state, req.headers(), routed) {
-            Ok(i) => i,
-            Err(resp) => return *resp,
-        };
+        let identity =
+            match authenticate_bearer(&ctx.state, req.headers(), req.extensions(), routed) {
+                Ok(i) => i,
+                Err(resp) => return *resp,
+            };
         if let Err(resp) = check_scope(&ctx.state, &identity, &req) {
             return *resp;
         }
@@ -1750,7 +1751,7 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
     }
     if cookie(req.headers(), SESSION_COOKIE).is_none() {
         // As the admin API answers a request with no credential.
-        return match authenticate_bearer(&ctx.state, req.headers(), None) {
+        return match authenticate_bearer(&ctx.state, req.headers(), req.extensions(), None) {
             Err(resp) => *resp,
             Ok(_) => ApiError::internal("a request without a bearer authenticated").into_response(),
         };
