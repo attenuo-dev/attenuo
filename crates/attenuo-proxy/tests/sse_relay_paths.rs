@@ -5,7 +5,8 @@
 //! again from the fields the proxy read: a message hidden from the proxy (behind a second byte
 //! order mark, in an event a mark opens, under a field name no reader knows) is not relayed, a
 //! comment's text is dropped, and an event in the shape of the proxy's stream-end event is
-//! rewritten.
+//! rewritten. A request or notification the upstream sends on its own is recorded before it
+//! goes out, and withheld when it cannot be.
 
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
@@ -107,7 +108,11 @@ async fn upstream(statuses: Arc<Statuses>) -> Spawned {
 
 /// A proxy for `alice` (who may call `github:read_*`) in front of a fresh upstream whose
 /// `GET` and `DELETE` answers have these statuses, with a credential for it or without.
-async fn proxy(credential: bool, get: u16, delete: u16) -> (Spawned, Spawned) {
+async fn proxy(
+    credential: bool,
+    get: u16,
+    delete: u16,
+) -> (Spawned, Spawned, Arc<StaticAuthorizer>) {
     let statuses = Arc::new(Statuses::default());
     statuses.get.store(get, Ordering::SeqCst);
     statuses.delete.store(delete, Ordering::SeqCst);
@@ -133,10 +138,14 @@ async fn proxy(credential: bool, get: u16, delete: u16) -> (Spawned, Spawned) {
         );
         cfg = cfg.with_credentials(credentials);
     }
-    let proxy = spawn_router(router_with_clock(cfg, authorizer, ManualClock::new()))
-        .await
-        .unwrap();
-    (proxy, up)
+    let proxy = spawn_router(router_with_clock(
+        cfg,
+        authorizer.clone(),
+        ManualClock::new(),
+    ))
+    .await
+    .unwrap();
+    (proxy, up, authorizer)
 }
 
 async fn send(
@@ -172,6 +181,13 @@ async fn initialize(proxy: &Spawned) {
 
 /// What a client gets on one path: the status and the whole body.
 async fn relayed(path: &str) -> (u16, String) {
+    let (status, text, _) = relayed_with(path, false).await;
+    (status, text)
+}
+
+/// [`relayed`], with the authorizer, which fails to record every `notifications/message` when
+/// `fail_notes`.
+async fn relayed_with(path: &str, fail_notes: bool) -> (u16, String, Arc<StaticAuthorizer>) {
     let request = |method: &str| {
         json!({"jsonrpc": "2.0", "id": 7, "method": method,
         "params": {"name": "read_file", "arguments": {}}})
@@ -183,8 +199,9 @@ async fn relayed(path: &str) -> (u16, String) {
         "GET error" => (false, 500, 200),
         _ => (false, 200, 200),
     };
-    let (proxy, _up) = proxy(credential, get, delete).await;
+    let (proxy, _up, authorizer) = proxy(credential, get, delete).await;
     initialize(&proxy).await;
+    authorizer.fail_messages("notifications/message", fail_notes);
     let (method, msg) = match path {
         "POST lists" => (reqwest::Method::POST, request("tools/list")),
         "POST labeller" => (reqwest::Method::POST, request("tools/call")),
@@ -205,7 +222,7 @@ async fn relayed(path: &str) -> (u16, String) {
         Some("text/event-stream"),
         "{path}: {status}"
     );
-    (status, resp.text().await.unwrap())
+    (status, resp.text().await.unwrap(), authorizer)
 }
 
 const PATHS: [&str; 10] = [
@@ -262,5 +279,44 @@ async fn every_sse_relay_path_relays_only_the_fields_the_proxy_read() {
                 "{path}: a line the proxy did not write: {line:?}"
             );
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_sse_relay_path_records_what_the_upstream_sends_on_its_own() {
+    for path in PATHS {
+        let (_, text, authorizer) = relayed_with(path, false).await;
+        assert!(text.contains("relayed-note"), "{path}: {text}");
+        // Recorded for the chain of the request that opened the body, in its session, with
+        // the method as the tool and the params as the value.
+        let notes: Vec<_> = authorizer
+            .recorded_messages()
+            .into_iter()
+            .filter(|m| m.message.tool == "notifications/message")
+            .collect();
+        assert_eq!(notes.len(), 1, "{path}: {notes:?}");
+        let note = &notes[0];
+        assert_eq!(note.message.server, SERVER, "{path}");
+        assert_eq!(note.message.session_id.as_deref(), Some(SID), "{path}");
+        assert_eq!(
+            note.message.chain.originating_subject, "user:alice",
+            "{path}"
+        );
+        assert_eq!(
+            note.value,
+            json!({"level": "info", "data": "relayed-note"}),
+            "{path}"
+        );
+
+        // A message that cannot be recorded is withheld on every path.
+        let (_, text, authorizer) = relayed_with(path, true).await;
+        assert!(!text.contains("relayed-note"), "{path}: {text}");
+        assert!(
+            authorizer
+                .recorded_messages()
+                .iter()
+                .any(|m| m.message.tool == "notifications/message"),
+            "{path}: the record was tried"
+        );
     }
 }

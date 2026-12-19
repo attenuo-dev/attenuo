@@ -903,8 +903,9 @@ async fn a_get_answered_without_an_event_stream_is_refused() -> anyhow::Result<(
     Ok(())
 }
 
-/// `405` (no listen stream) and error answers are relayed as before, and an SSE stream whose
-/// content type carries parameters is still a listen stream, filtered.
+/// `405` (no listen stream) and error answers keep their status (a body the proxy cannot read
+/// is dropped), and an SSE stream whose content type carries parameters is still a listen
+/// stream, filtered.
 #[tokio::test]
 async fn a_get_answered_with_405_or_an_error_is_relayed() -> anyhow::Result<()> {
     for status in [405, 404, 500] {
@@ -912,7 +913,7 @@ async fn a_get_answered_with_405_or_an_error_is_relayed() -> anyhow::Result<()> 
         let h = Harness::start_router(up, narrow_chain()).await?;
         let resp = get_listen(&h).await?;
         assert_eq!(resp.status(), status);
-        assert_eq!(resp.text().await?, "no");
+        assert_eq!(resp.text().await?, "");
     }
     // A list answer to nothing awaited is dropped; the notification after it passes.
     let tools = json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [

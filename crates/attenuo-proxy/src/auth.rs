@@ -676,6 +676,30 @@ pub trait Authorizer: Send + Sync {
         Ok(())
     }
 
+    /// Record a message upstream `message.server` sent to the client on its own (a JSON-RPC
+    /// request or notification: `sampling/createMessage`, `elicitation/create`,
+    /// `notifications/message`, any method) before the proxy relays it, on a `POST` answer or
+    /// the `GET` listen stream (output labelling, ADR-0009). `message` names the chain of the
+    /// request whose body carries it and, as its tool, the method
+    /// ([`ResultCall::upstream_message`]). `value` is the message's `params` (`null` when it
+    /// has none), or the whole message when it has members other than `jsonrpc`, `id`,
+    /// `method` and `params`.
+    ///
+    /// Implementations that keep an audit log must, unless the deployment trusts the method's
+    /// output on that upstream, append a `tool_result` record and add a label to the delegation
+    /// run's taint state and the value's fingerprints to its span index, as for an untrusted
+    /// result. `Err` carries a reason code and the proxy then withholds the message: the client
+    /// never gets it. The default records nothing and lets every message through.
+    async fn record_upstream_message(
+        &self,
+        message: &ResultCall,
+        value: &Value,
+        now: OffsetDateTime,
+    ) -> Result<(), String> {
+        let _ = (message, value, now);
+        Ok(())
+    }
+
     /// Report the MCP annotations an upstream gave a tool in a `tools/list` result
     /// (`readOnlyHint`, `destructiveHint`; `None` when absent). Called for every listed tool
     /// that carries either hint, before the list is filtered. The server uses them under

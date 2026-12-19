@@ -52,3 +52,28 @@ pub fn labels_keep_the_first_per_source(f: &dyn Factory) {
     );
     assert!(s.labels(&ghost).unwrap().is_empty(), "{name}");
 }
+
+/// A label of a message an upstream sent on its own names no decision (an empty
+/// `decision_id`) and a method as its source's tool: kept and read back as written, and an
+/// earlier label of the same source still wins.
+pub fn a_label_without_a_decision_is_kept_as_written(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let s = &*db.leases;
+    let run = LeaseId::new("run");
+    s.register(&run, None, t0() + Duration::hours(1)).unwrap();
+    let message = |seq: u64| RunLabel {
+        source: "web/notifications/message".into(),
+        decision_id: String::new(),
+        seq,
+        at: t0() + Duration::seconds(i64::try_from(seq).unwrap()),
+    };
+    s.add_label(&run, &message(5)).unwrap();
+    s.add_label(&run, &message(8)).unwrap();
+    s.add_label(&run, &label("web/read", 3)).unwrap();
+    assert_eq!(
+        s.labels(&run).unwrap(),
+        vec![label("web/read", 3), message(5)],
+        "{name}"
+    );
+}

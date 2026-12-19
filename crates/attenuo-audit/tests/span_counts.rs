@@ -123,6 +123,29 @@ fn add_spans_writes_the_count() {
     assert_counts_right(&store, "an empty set");
 }
 
+/// `add_message_spans` goes through the same statements as `add_spans` and keeps the count: a
+/// message on a run with no row yet, one that fills the messages' room, one past it (nothing
+/// kept), the same seq again, and a result after them.
+#[test]
+fn add_message_spans_writes_the_count() {
+    let store = SqliteLeaseStore::open_in_memory().unwrap();
+    let a = run(&store, "run-a");
+    assert_eq!(store.add_message_spans(&a, 1, &fps("m1", 30)).unwrap(), 30);
+    assert_counts_right(&store, "a first message");
+    let room = attenuo_audit::MESSAGE_SPAN_ROOM;
+    assert_eq!(
+        store.add_message_spans(&a, 2, &fps("m2", room)).unwrap(),
+        room - 30
+    );
+    assert_counts_right(&store, "a message that fills the room");
+    assert_eq!(store.add_message_spans(&a, 3, &fps("m3", 5)).unwrap(), 0);
+    assert_counts_right(&store, "a message past the room");
+    store.add_message_spans(&a, 1, &fps("m1b", 4)).unwrap();
+    assert_counts_right(&store, "a seq replaced");
+    store.add_spans(&a, 4, &fps("r4", 50)).unwrap();
+    assert_counts_right(&store, "a result after the messages");
+}
+
 /// Revocation: the revoked run's count goes with its rows, another run's stays. Without the
 /// count delete in `revoke_subtree` this fails.
 #[test]

@@ -52,6 +52,9 @@ pub struct ServerAuthorizer {
     /// Whether this node leads ([`crate::cluster`]): a node that does not answers every lease
     /// check `not_leader`, so an open stream ends at its next re-check. `None` leads.
     leadership: Option<Arc<crate::cluster::Leadership>>,
+    /// Where the windows of `[limits] upstream_messages_per_minute` read the time from
+    /// ([`Self::with_clock`]); the system clock by default.
+    clock: Arc<dyn attenuo_core::Clock>,
 }
 
 impl ServerAuthorizer {
@@ -76,7 +79,15 @@ impl ServerAuthorizer {
             route_prefix: String::new(),
             in_force: None,
             leadership: None,
+            clock: attenuo_core::clock::system_clock(),
         }
+    }
+
+    /// Read the time of the message budget's windows from `clock` (the server's, which tests
+    /// advance instead of sleeping).
+    pub(crate) fn with_clock(mut self, clock: Arc<dyn attenuo_core::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// For the state of a tenant other than the default (plan PR 8): its `[[agents]]` from
@@ -632,6 +643,57 @@ impl Authorizer for ServerAuthorizer {
         let call = call.clone();
         on_blocking_pool(&self.pipeline, move |p| {
             p.record_result(&call, decision_id, digest, &spans, is_error, now)
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn record_upstream_message(
+        &self,
+        message: &ResultCall,
+        value: &Value,
+        now: OffsetDateTime,
+    ) -> Result<(), String> {
+        // The name it is recorded, labelled and counted under.
+        let message = self.pipeline.bounded_message(message);
+        // A trusted method records nothing and uses none of the budget: no digest or
+        // fingerprints to work out.
+        if self
+            .pipeline
+            .message_label_of(&message.server, &message.tool)
+            == OutputLabel::Trusted
+        {
+            return Ok(());
+        }
+        // The run's budget of recorded messages for this upstream. Past it the message is
+        // withheld, never relayed unrecorded; one record per run, upstream and minute says so.
+        if let (Some((limits, tables)), Some(chain_id)) =
+            (&self.limits, message.chain.chain_id.as_deref())
+        {
+            let verdict =
+                limits.admit_upstream_message(tables, chain_id, &message.server, self.clock.now());
+            if let crate::limits::MessageBudget::Withhold { first } = verdict {
+                self.pipeline.metrics().upstream_message_withheld();
+                if first {
+                    let withheld = message.clone();
+                    let at = self.clock.now_utc();
+                    // Best effort: the message is withheld whether or not this is written.
+                    on_blocking_pool(&self.pipeline, move |p| {
+                        p.record_upstream_messages_withheld(&withheld, at)
+                    })
+                    .await;
+                }
+                return Err(attenuo_core::REASON_UPSTREAM_MESSAGES_WITHHELD.to_string());
+            }
+        }
+        // As for a result: only the digest and the fingerprints go to the blocking pool.
+        let digest = result_digest(value).map_err(|e| {
+            tracing::error!(error = %e, "upstream message has no canonical form; withholding it");
+            REASON_LABEL_ERROR.to_string()
+        })?;
+        let spans = fingerprints(value);
+        on_blocking_pool(&self.pipeline, move |p| {
+            p.record_upstream_message(&message, digest, &spans, now)
         })
         .await
         .map(|_| ())

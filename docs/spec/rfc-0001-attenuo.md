@@ -340,7 +340,7 @@ Every record names the agent and the originating user separately, the attributio
 2. **Cross-organization chains.** How does the originating-user block survive when hop n+1 is in another trust domain? ID-JAG and the "crossing-the-trustee problem" are unresolved ([Cerbos](https://www.cerbos.dev/blog/mcp-authorization-standards)).
 3. **Constraint algebra.** Sets and ranges cover most tool arguments; nested objects, globs and regexes make `⊑` undecidable or expensive. Where is the line?
 4. **ReBAC composition.** Relationship facts (who owns which repo) are consulted via an external graph (SpiceDB/OpenFGA-style) and projected into Cedar entities; cache consistency with revocation is unsettled ([ADR-0002](../decisions/0002-cedar-for-policy.md)).
-5. **Information flow.** Tool outputs are labelled (catalog `output`, `context.session.tainted`, matching of arguments against untrusted results, approvals; [ADR-0009](../decisions/0009-output-labelling.md)). Still open: labels that follow data across runs or out of attenuo's sight.
+5. **Information flow.** Tool outputs, and the requests and notifications an upstream sends to the client on its own, are labelled (catalog `output`, `context.session.tainted`, matching of arguments against untrusted results, approvals; [ADR-0009](../decisions/0009-output-labelling.md)). Still open: labels that follow data across runs or out of attenuo's sight.
 6. **Lease interval vs. load.** The default interval is 300 s; shortening it tightens the bound for a holder that stops renewing at the cost of renewal traffic. A short interval at agent call rates may need batching or push-based revocation.
 
 ## 10. Implementation status

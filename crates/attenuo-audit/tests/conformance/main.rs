@@ -158,12 +158,14 @@ macro_rules! with_cases {
             // Item 4. Run state.
             run_state_sessions_are_write_once_per_server => cases::leases::session_bindings_are_write_once_per_server, [];
             run_state_labels_keep_the_first_per_source => cases::labels::labels_keep_the_first_per_source, [];
+            run_state_a_label_without_a_decision_is_kept => cases::labels::a_label_without_a_decision_is_kept_as_written, [];
             run_state_spans_are_found_by_run => cases::spans::spans_are_found_by_run_and_name_their_result, [];
             run_state_a_probe_returns_at_most_the_lowest_seqs => cases::spans::a_probe_returns_at_most_the_lowest_seqs_sr91, [];
             run_state_spans_of_an_unknown_run_are_refused => cases::spans::unknown_run_is_refused, [];
             run_state_spans_evict_the_oldest_past_the_cap => cases::spans::run_is_capped_and_oldest_results_go_first, [];
             run_state_revoking_the_run_ends_its_index => cases::spans::revoking_the_run_ends_its_index_and_a_child_does_not, [];
             run_state_span_counts_match_their_index => cases::spans::span_counts_match_their_index, [];
+            run_state_message_spans_evict_nothing => cases::spans::message_spans_evict_nothing_and_keep_to_their_room, [];
             // Item 5. Approvals.
             approvals_granted_then_consumed_once => cases::approvals::approval_is_granted_then_consumed_once, [];
             approvals_declined_cannot_be_used_or_granted => cases::approvals::declined_approval_cannot_be_used_or_granted, [];

@@ -3392,6 +3392,15 @@ pub struct LimitsSection {
     /// counted (they are audited). 0 (the default) turns it off; at most 1000000.
     #[serde(default)]
     pub authzen_search_requests_per_minute: u64,
+    /// Requests and notifications an upstream sends on its own that the proxy records per
+    /// minute, per run (the chain's root lease) and upstream (output labelling). Past it, the
+    /// rest of the minute's messages are withheld: not relayed and not recorded, counted in
+    /// `proxy_upstream_messages_withheld_total`, with one `deny` record of reason
+    /// `upstream_messages_withheld` per run, upstream and minute. A method the catalog trusts
+    /// on that upstream is not counted. Each server counts on its own. 0 turns it off. Default
+    /// 600, at most 1000000.
+    #[serde(default = "default_upstream_messages_per_minute")]
+    pub upstream_messages_per_minute: u64,
     /// Most callers each rate limit tracks at once. Callers whose minute has ended are dropped
     /// first; when every tracked caller is inside its minute, a new caller is refused (`429`)
     /// until one ends. Default 10000, between 100 and 1000000.
@@ -3409,6 +3418,10 @@ pub const DEFAULT_REQUEST_BODY_TIMEOUT_SECONDS: u64 = 30;
 pub const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 60;
 /// Default `[limits] rate_limit_max_keys`.
 pub const DEFAULT_RATE_LIMIT_MAX_KEYS: u64 = 10_000;
+/// Default `[limits] upstream_messages_per_minute`: ten a second, more than an honest upstream
+/// sends to one run (progress and log notifications included), and a bound on what one stream
+/// can make the log write.
+pub const DEFAULT_UPSTREAM_MESSAGES_PER_MINUTE: u64 = 600;
 /// Largest `[limits] max_in_flight` and largest per-minute rate.
 pub const MAX_LIMITS_COUNT: u64 = 1_000_000;
 
@@ -3432,6 +3445,10 @@ fn default_rate_limit_max_keys() -> u64 {
     DEFAULT_RATE_LIMIT_MAX_KEYS
 }
 
+fn default_upstream_messages_per_minute() -> u64 {
+    DEFAULT_UPSTREAM_MESSAGES_PER_MINUTE
+}
+
 impl Default for LimitsSection {
     fn default() -> Self {
         Self {
@@ -3443,6 +3460,7 @@ impl Default for LimitsSection {
             token_unauthenticated_requests_per_minute: 0,
             mcp_requests_per_minute: 0,
             authzen_search_requests_per_minute: 0,
+            upstream_messages_per_minute: DEFAULT_UPSTREAM_MESSAGES_PER_MINUTE,
             rate_limit_max_keys: DEFAULT_RATE_LIMIT_MAX_KEYS,
         }
     }
@@ -3498,6 +3516,12 @@ impl LimitsSection {
             (
                 "authzen_search_requests_per_minute",
                 self.authzen_search_requests_per_minute,
+                0,
+                MAX_LIMITS_COUNT,
+            ),
+            (
+                "upstream_messages_per_minute",
+                self.upstream_messages_per_minute,
                 0,
                 MAX_LIMITS_COUNT,
             ),

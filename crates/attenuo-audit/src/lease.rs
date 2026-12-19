@@ -19,7 +19,8 @@ use crate::budget::{
 };
 use crate::error::AuditError;
 use crate::spans::{
-    distinct_hashes, evictions, SpanHit, SpanKey, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN,
+    distinct_hashes, evictions, message_room, SpanHit, SpanKey, MAX_SEQS_PER_PROBE,
+    MAX_SPANS_PER_RUN,
 };
 use crate::sqlite::SpanCountMismatch;
 use crate::window::{plan_windows, window_prunable, UserKey, WindowKey, WindowPrune};
@@ -1877,6 +1878,38 @@ impl RunState for MemoryTenant {
         Ok(())
     }
 
+    fn add_message_spans(
+        &self,
+        chain_id: &LeaseId,
+        seq: u64,
+        spans: &[Fingerprint],
+    ) -> Result<usize, AuditError> {
+        // As `add_spans`, with nothing evicted.
+        let rows = self.rows.lock()?;
+        if !rows.contains_key(chain_id) {
+            return Err(AuditError::UnknownLease(chain_id.0.clone()));
+        }
+        if spans.is_empty() {
+            return Ok(0);
+        }
+        let mut all = self.spans.lock()?;
+        let key = all.key()?;
+        let mut hashes = distinct_hashes(&key, spans);
+        let run = all.runs.entry(chain_id.clone()).or_default();
+        run.remove(seq);
+        hashes.truncate(message_room(run.len, hashes.len()));
+        if hashes.is_empty() {
+            return Ok(0);
+        }
+        for h in &hashes {
+            run.index.entry(*h).or_default().insert(seq);
+        }
+        run.len += hashes.len();
+        let kept = hashes.len();
+        run.by_seq.insert(seq, hashes);
+        Ok(kept)
+    }
+
     fn find_spans(
         &self,
         chain_id: &LeaseId,
@@ -2567,6 +2600,16 @@ impl RunStateIn for MemoryLeaseStore {
         spans: &[Fingerprint],
     ) -> Result<(), AuditError> {
         RunState::add_spans(&*self.part(tenant)?, chain_id, seq, spans)
+    }
+
+    fn add_message_spans(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        seq: u64,
+        spans: &[Fingerprint],
+    ) -> Result<usize, AuditError> {
+        RunState::add_message_spans(&*self.part(tenant)?, chain_id, seq, spans)
     }
 
     fn find_spans(

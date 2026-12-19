@@ -65,8 +65,8 @@ const ODD: [&str; 4] = [
 ];
 
 /// An upstream's odd type that names `text/event-stream` in a parameter, with a body in the
-/// shape of the proxy's stream-end event, as the error answer to a `GET` (a body no client
-/// reads as an answer): the proxy did not read it as SSE, so the agent gets it as
+/// shape of the proxy's stream-end event, as the error answer to a `GET`: the proxy did not
+/// read it as SSE, so it can label nothing in it. The agent gets the status with no body, as
 /// `application/octet-stream`, never under the upstream's own type.
 #[tokio::test]
 async fn an_odd_content_type_reaches_the_agent_as_octet_stream() {
@@ -110,8 +110,8 @@ async fn an_odd_content_type_reaches_the_agent_as_octet_stream() {
         assert_eq!(ct.as_deref(), Some("application/octet-stream"), "{odd}");
         assert_eq!(
             resp.text().await.unwrap(),
-            body,
-            "{odd}: the body is relayed as it came"
+            "",
+            "{odd}: a body the proxy cannot read is not relayed"
         );
     }
 }
