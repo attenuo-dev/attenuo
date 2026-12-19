@@ -92,7 +92,7 @@ impl Drop for TlsReceiver {
 impl TlsReceiver {
     async fn start(ca: &Ca, names: &[&str], answer: (&'static str, &'static str)) -> Self {
         let (cert, key) = ca.leaf(names);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(ring_provider());
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -513,4 +513,11 @@ ca_pem_path = "/etc/attenuo/s3-ca.pem"
         cfg.audit.sink.unwrap().ca_pem_path.as_deref(),
         Some(Path::new("/etc/attenuo/s3-ca.pem"))
     );
+}
+
+/// The *ring* crypto provider, as the server builds its TLS with. rustls deprecates the
+/// constructor (no post-quantum key exchange); attenuo builds rustls with `ring` only.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
