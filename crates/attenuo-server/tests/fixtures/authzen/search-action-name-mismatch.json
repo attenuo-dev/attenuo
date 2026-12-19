@@ -1,0 +1,127 @@
+{
+  "_note": "AuthZEN 1.0 section 8 (Action Search API): the resource names one MCP server, in resource.properties.server, in resource.id, or in both. When both are sent they must name the same server (resource.id the server itself, or starting with <server>/), and each must be a string when sent; otherwise the search is refused with 400 invalid_request, code authzen_name_mismatch, as an evaluation whose names disagree is, before anything is evaluated or recorded. A member that is null counts as absent: the last step names github in resource.id alone and is answered.",
+  "token": {},
+  "steps": [
+    {
+      "path": "/access/v1/search/action",
+      "body": {
+        "subject": {
+          "type": "agent",
+          "id": ""
+        },
+        "resource": {
+          "type": "mcp_server",
+          "id": "jira",
+          "properties": {
+            "server": "github"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": "invalid_request",
+          "code": "authzen_name_mismatch",
+          "detail": "authzen: resource.id and resource.properties.server name different servers"
+        }
+      }
+    },
+    {
+      "path": "/access/v1/search/action",
+      "body": {
+        "subject": {
+          "type": "agent",
+          "id": ""
+        },
+        "resource": {
+          "type": "mcp_server",
+          "id": "jira/read_file",
+          "properties": {
+            "server": "github"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": "invalid_request",
+          "code": "authzen_name_mismatch",
+          "detail": "authzen: resource.id and resource.properties.server name different servers"
+        }
+      }
+    },
+    {
+      "path": "/access/v1/search/action",
+      "body": {
+        "subject": {
+          "type": "agent",
+          "id": ""
+        },
+        "resource": {
+          "type": "mcp_server",
+          "id": "github",
+          "properties": {
+            "server": 7
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": "invalid_request",
+          "code": "authzen_name_mismatch",
+          "detail": "authzen: resource.properties.server is not a string"
+        }
+      }
+    },
+    {
+      "path": "/access/v1/search/action",
+      "body": {
+        "subject": {
+          "type": "agent",
+          "id": ""
+        },
+        "resource": {
+          "type": "mcp_server",
+          "id": [
+            "github"
+          ],
+          "properties": {
+            "server": "github"
+          }
+        }
+      },
+      "expect": {
+        "status": 400,
+        "body": {
+          "error": "invalid_request",
+          "code": "authzen_name_mismatch",
+          "detail": "authzen: resource.id is not a string"
+        }
+      }
+    },
+    {
+      "path": "/access/v1/search/action",
+      "body": {
+        "subject": {
+          "type": "agent",
+          "id": ""
+        },
+        "resource": {
+          "type": "mcp_server",
+          "id": "github",
+          "properties": {
+            "server": null
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "page": "<any>",
+          "results": "<any>"
+        }
+      }
+    }
+  ]
+}

@@ -475,8 +475,7 @@ impl WagRegistry {
         now: OffsetDateTime,
     ) -> Result<VerifiedWag, IntakeError> {
         let (header, _) = peek(assertion)?;
-        attenuo_token::jose::check_crit(&header)
-            .map_err(|why| IntakeError::Malformed(why.into()))?;
+        attenuo_token::jose::check_crit(&header).map_err(IntakeError::CritHeader)?;
         let typ = header.get("typ").and_then(Value::as_str);
         if !typ.is_some_and(|t| typ_is(t, WAG_TYP)) {
             return Err(IntakeError::TypMismatch(typ.map(str::to_owned)));

@@ -12,7 +12,8 @@
 //! 1. A set the check accepts with the setting is also accepted without it, with the same
 //!    number of keys and no certificate. Each certificate it registers is the SHA-256 of the
 //!    standard base64 decoding of that key's first `x5c` member, which is at most 16 KiB, and
-//!    every `x5c` holds 1 to 4 strings. A refusal never quotes the input.
+//!    every `x5c` holds 1 to 4 strings. A refusal never quotes the input: text placed in
+//!    `x5c` or `x5t#S256` between two markers never comes back in it.
 //! 2. The fixed certificate and its JWK register that certificate. Written in base64url (when
 //!    that differs), with whitespace, with a wrong `x5t#S256`, or with five certificates, it is
 //!    refused. A certificate with flipped bytes is refused or registers its own SHA-256.
@@ -131,12 +132,37 @@ fn check_set(text: &str) {
                 }
             }
         }
-        Err(e) => {
-            // The refusal names keys and certificates by number; it quotes a `kid` at most.
-            if text.len() >= 24 && !text.contains("\"kid\"") {
-                assert!(!e.contains(text), "{e}");
-            }
-        }
+        Err(_) => {}
+    }
+}
+
+/// Wraps text placed in `x5c` or `x5t#S256`. No refusal of the check holds a `~`, so a
+/// refusal that holds this came from the input.
+const MARK: &str = "~mark~";
+
+/// Property 1, a refusal never quotes the input: `raw`, between two [`MARK`]s, in each place
+/// of the fixed JWK that the `x5c` read takes text from. Each is refused (`~` is not base64),
+/// and the refusal holds no [`MARK`].
+fn check_no_echo(jwk: &Value, raw: &str) {
+    let probe = Value::from(format!("{MARK}{raw}{MARK}"));
+    let mut sets = Vec::new();
+    for x5c in [
+        json!([probe.clone()]),
+        json!([CERT, probe.clone()]),
+        probe.clone(),
+        json!([{ "c": probe.clone() }]),
+    ] {
+        let mut k = jwk.clone();
+        k["x5c"] = x5c;
+        sets.push(set(k));
+    }
+    let mut k = jwk.clone();
+    k["x5c"] = json!([CERT]);
+    k["x5t#S256"] = probe;
+    sets.push(set(k));
+    for text in sets {
+        let e = x5c_jwks(&text).expect_err("a marked x5c or x5t#S256 is refused");
+        assert!(!e.contains(MARK), "{e}");
     }
 }
 
@@ -148,6 +174,7 @@ fuzz_target!(|input: Input| {
     // 2. The fixed certificate.
     let der = STANDARD.decode(CERT).unwrap();
     let jwk = json!({"kty": "EC", "crv": "P-256", "x": X, "y": Y, "alg": "ES256"});
+    check_no_echo(&jwk, &input.raw);
     let with = |x5c: Value, x5t: Option<String>| {
         let mut k = jwk.clone();
         k["x5c"] = x5c;

@@ -124,8 +124,15 @@ pub fn to_request(chain: &DelegationChain, call: &ToolCall) -> EvaluationRequest
 }
 
 /// A `server` or `tool` member of `properties`: `Ok(None)` when it is absent or `null`, and
-/// `Err(())` when it is there and not a string.
-fn name_member<'a>(properties: Option<&'a Value>, key: &str) -> Result<Option<&'a str>, ()> {
+/// `Err(())` when it is there and not a string. Every reader of these members (the evaluation
+/// rule [`call_names`] and the server's action search) reads them through this, so `null`
+/// means the same everywhere.
+///
+/// # Errors
+///
+/// `Err(())` when the member is there and is neither `null` nor a string.
+#[allow(clippy::result_unit_err)]
+pub fn name_member<'a>(properties: Option<&'a Value>, key: &str) -> Result<Option<&'a str>, ()> {
     match properties.and_then(|p| p.get(key)) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
@@ -133,10 +140,26 @@ fn name_member<'a>(properties: Option<&'a Value>, key: &str) -> Result<Option<&'
     }
 }
 
+/// The server and the tool an evaluation request names ([`call_names`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallNames<'a> {
+    /// The server: `action.properties.server`, else `resource.properties.server`, else the
+    /// part of `resource.id` before `/<action.name>`. `None` when no member names one.
+    pub server: Option<&'a str>,
+    /// The tool: `action.name`.
+    pub tool: &'a str,
+}
+
 /// Why the members of `req` that name the call's server or tool disagree, or `None` when they
-/// agree. The call is decided on one server and one tool ([`to_chain_and_call`]), so a request
-/// that names two of either must not be decided on one of them while an enforcement point acts
-/// on another.
+/// agree ([`call_names`]).
+pub fn name_mismatch(req: &EvaluationRequest) -> Option<&'static str> {
+    call_names(req).err()
+}
+
+/// The server and the tool `req` names, once its members that name them are checked to agree.
+/// The call is decided on one server and one tool ([`to_chain_and_call`] takes them from
+/// here), so a request that names two of either must not be decided on one of them while an
+/// enforcement point acts on another, and what is checked is what is decided.
 ///
 /// The server is named by `action.properties.server`, `resource.properties.server` and
 /// `resource.id`; the tool by `action.name`, `resource.properties.tool` and `resource.id`.
@@ -152,51 +175,65 @@ fn name_member<'a>(properties: Option<&'a Value>, key: &str) -> Result<Option<&'
 ///
 /// Members that are absent, and an empty `resource.id`, name nothing and agree with anything.
 /// Names are compared byte for byte.
-pub fn name_mismatch(req: &EvaluationRequest) -> Option<&'static str> {
+///
+/// # Errors
+///
+/// The rule the request breaks, as fixed text.
+pub fn call_names(req: &EvaluationRequest) -> Result<CallNames<'_>, &'static str> {
     let Ok(action_server) = name_member(req.action.properties.as_ref(), "server") else {
-        return Some("action.properties.server is not a string");
+        return Err("action.properties.server is not a string");
     };
     let resource = req.resource.properties.as_ref();
     let Ok(resource_server) = name_member(resource, "server") else {
-        return Some("resource.properties.server is not a string");
+        return Err("resource.properties.server is not a string");
     };
     let Ok(resource_tool) = name_member(resource, "tool") else {
-        return Some("resource.properties.tool is not a string");
+        return Err("resource.properties.tool is not a string");
     };
     let tool = req.action.name.as_str();
     if let (Some(a), Some(r)) = (action_server, resource_server) {
         if a != r {
-            return Some(
+            return Err(
                 "action.properties.server and resource.properties.server name different servers",
             );
         }
     }
     if resource_tool.is_some_and(|t| t != tool) {
-        return Some("resource.properties.tool is not action.name");
+        return Err("resource.properties.tool is not action.name");
     }
     let id = req.resource.id.as_str();
-    if id.is_empty() {
-        return None;
-    }
-    match action_server.or(resource_server) {
-        Some(server) => {
-            let whole = id
-                .strip_prefix(server)
-                .is_some_and(|rest| rest.is_empty() || rest.strip_prefix('/') == Some(tool));
-            (!whole).then_some(
-                "resource.id is neither <server>/<tool> nor <server> for the names the request \
-                 gives",
-            )
+    let named = action_server.or(resource_server);
+    if !id.is_empty() {
+        match named {
+            Some(server) => {
+                let whole = id
+                    .strip_prefix(server)
+                    .is_some_and(|rest| rest.is_empty() || rest.strip_prefix('/') == Some(tool));
+                if !whole {
+                    return Err(
+                        "resource.id is neither <server>/<tool> nor <server> for the names the \
+                         request gives",
+                    );
+                }
+            }
+            None => {
+                if id.contains('/') && !id.ends_with(&format!("/{tool}")) {
+                    return Err("resource.id names another tool than action.name");
+                }
+            }
         }
-        None => (id.contains('/') && !id.ends_with(&format!("/{tool}")))
-            .then_some("resource.id names another tool than action.name"),
     }
+    let server = named.or_else(|| {
+        id.strip_suffix(tool)
+            .and_then(|rest| rest.strip_suffix('/'))
+    });
+    Ok(CallNames { server, tool })
 }
 
 /// Rebuild the attenuo inputs from an AuthZEN request produced by [`to_request`] (or by any
 /// PEP that follows the same conventions: `subject.properties.chain` holds the chain, the
-/// server comes from `action.properties.server` or `resource.properties.server`, and
-/// `context.input` holds the arguments).
+/// server and the tool are those [`call_names`] reads, and `context.input` holds the
+/// arguments).
 ///
 /// # Errors
 ///
@@ -209,9 +246,7 @@ pub fn name_mismatch(req: &EvaluationRequest) -> Option<&'static str> {
 pub fn to_chain_and_call(
     req: &EvaluationRequest,
 ) -> Result<(DelegationChain, ToolCall), PolicyError> {
-    if let Some(why) = name_mismatch(req) {
-        return Err(PolicyError::Parse(format!("authzen: {why}")));
-    }
+    let names = call_names(req).map_err(|why| PolicyError::Parse(format!("authzen: {why}")))?;
     if req.subject.r#type != SUBJECT_TYPE {
         return Err(PolicyError::Parse(format!(
             "authzen: subject.type must be `{SUBJECT_TYPE}`, got `{}`",
@@ -233,25 +268,8 @@ pub fn to_chain_and_call(
             "authzen: subject.id does not match the chain's current agent".into(),
         ));
     }
-    let server = req
-        .action
-        .properties
-        .as_ref()
-        .and_then(|p| p.get("server"))
-        .or_else(|| {
-            req.resource
-                .properties
-                .as_ref()
-                .and_then(|p| p.get("server"))
-        })
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            req.resource
-                .id
-                .strip_suffix(&format!("/{}", req.action.name))
-                .map(str::to_string)
-        })
+    let server = names
+        .server
         .ok_or_else(|| PolicyError::Parse("authzen: cannot determine the server".into()))?;
     // `ToolCall::new` reads anything but an object as no arguments, so an array or a string
     // would be decided as a call without the arguments the enforcement point then forwards.
@@ -264,7 +282,7 @@ pub fn to_chain_and_call(
             ))
         }
     };
-    let mut call = ToolCall::new(server, req.action.name.clone(), input);
+    let mut call = ToolCall::new(server, names.tool, input);
     if let Some(sid) = req
         .context
         .as_ref()

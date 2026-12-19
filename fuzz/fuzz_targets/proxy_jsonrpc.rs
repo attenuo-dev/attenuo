@@ -19,8 +19,9 @@
 //!   reaches the client only when it answers, exactly by id, a request the upstream received
 //!   and no response passed for before: one of the same `POST`, or, with a session id, one
 //!   the same agent sent in the same session (router, `Mcp-Session-Id`); or when it is the
-//!   proxy's own error for a request of the same body the upstream never received, which
-//!   takes nothing. Never with a string `method`. Without a session id, no other `POST` and no listen stream takes it;
+//!   proxy's own error for a member of the same body the upstream never received (at most
+//!   one per such member with that id), which takes nothing. Never with a string `method`.
+//!   Without a session id, no other `POST` and no listen stream takes it;
 //! - every relayed answer to an allowed call the upstream received is recorded for that call
 //!   of that agent, once;
 //! - in a session, the upstream never receives a request whose id a client may read as that
@@ -55,7 +56,9 @@ use attenuo_core::{
 };
 use attenuo_fuzz::{edge_number, edge_string, json_value};
 use attenuo_proxy::jsonrpc::is_passthrough_method;
-use attenuo_proxy::{AuthDecision, AuthError, Authorizer, ProxyConfig, UpstreamConfig};
+use attenuo_proxy::{
+    AuthDecision, AuthError, Authorizer, ProxyConfig, UpstreamConfig, REASON_LABEL_ERROR,
+};
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -172,7 +175,8 @@ impl Authorizer for FuzzAuth {
         _now: OffsetDateTime,
     ) -> std::result::Result<(), String> {
         if call.tool == FAILING_TOOL {
-            return Err("the record store refused it".into());
+            // The trait's contract: `Err` carries a reason code.
+            return Err(REASON_LABEL_ERROR.into());
         }
         let agent = call
             .chain
@@ -1168,7 +1172,7 @@ struct Sent {
     session_valid: bool,
     /// The one valid `Mcp-Session-Id`.
     session: Option<String>,
-    /// The ids of the requests in this body: the proxy's own errors may carry one that the
+    /// The ids of the members of this body: the proxy's own errors may carry one that the
     /// upstream never received.
     body_ids: Vec<Value>,
 }
@@ -1290,6 +1294,7 @@ fn check_body(
     sent: &Sent,
     owner: (u64, usize),
     own: &mut Vec<(Value, Kind)>,
+    own_replies: &mut Vec<Value>,
     received_ids: &[&Value],
     body: &[u8],
     records: &mut Vec<(String, String)>,
@@ -1313,15 +1318,20 @@ fn check_body(
         // The proxy's own denial of a call whose answer it could not record answers the
         // call without a record.
         let label_error = m.pointer("/error/data/reason") == Some(&json!("label_error"));
-        // The proxy's own answer to a request of this body that never left (a denial, say)
-        // takes no entry: another request with its id may be awaited meanwhile.
+        // The proxy's own answer to a message of this body that never left (a denial, a
+        // malformed member, say) takes no entry: another request with its id may be awaited
+        // meanwhile, even one of this body. Counted per id: one for each member with the id
+        // that the upstream did not receive.
+        let count = |ids: &mut dyn Iterator<Item = &Value>| ids.filter(|i| *i == id).count();
+        let left_here = count(&mut sent.body_ids.iter())
+            .saturating_sub(count(&mut received_ids.iter().copied()));
         let own_reply = m
             .pointer("/error/message")
             .and_then(Value::as_str)
             .is_some_and(|t| t.starts_with("attenuo:"))
-            && sent.body_ids.contains(id)
-            && !received_ids.contains(&id);
+            && count(&mut own_replies.iter()) < left_here;
         if own_reply {
+            own_replies.push(id.clone());
             continue;
         }
         let taken = match &sent.session {
@@ -1540,6 +1550,8 @@ fuzz_target!(|input: Input| {
     // What each `POST` sent the upstream; the requests sent without a session id are awaited
     // by their own `POST` only.
     let mut own: Vec<Vec<(Value, Kind)>> = vec![Vec::new(); reqs.len()];
+    // The ids of the proxy's own answers each `POST`'s body carried so far.
+    let mut own_replies: Vec<Vec<Value>> = vec![Vec::new(); reqs.len()];
     let mut records = std::mem::take(&mut *records().lock().unwrap());
     let mut checked = true;
     for step in steps {
@@ -1565,11 +1577,11 @@ fuzz_target!(|input: Input| {
                 } else {
                     &reqs[r].1 .1
                 };
-                // The ids of the requests the upstream received for this `POST` (a client's
-                // response has an id too).
+                // The ids of the messages the upstream received for this `POST`, requests and
+                // a client's responses alike: each is a member of the body that left.
                 let received_ids: Vec<&Value> = received
                     .iter()
-                    .filter(|(from, m)| *from == r && m.get("method").is_some_and(Value::is_string))
+                    .filter(|(from, _)| *from == r)
                     .filter_map(|(_, m)| m.get("id"))
                     .collect();
                 check_body(
@@ -1578,6 +1590,7 @@ fuzz_target!(|input: Input| {
                     sent,
                     (n, r),
                     &mut own[r],
+                    &mut own_replies[r],
                     &received_ids,
                     body,
                     &mut records,

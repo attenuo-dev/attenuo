@@ -609,7 +609,7 @@ jobs:
       - run: cargo check --manifest-path fuzz/Cargo.toml --bins --examples --locked
 
   # Builds the cargo-fuzz targets (nightly, outside the workspace) and runs each over its seed
-  # corpus once, so a seed that crashes fails CI. Long fuzzing runs are manual; see
+  # corpus once, so a seed that crashes fails CI. Longer fuzzing runs are in fuzz.yml; see
   # docs/design/fuzzing.md. Runs on main, weekly, on dispatch, and on a pull request that changes
   # fuzz/ or this workflow; `fuzz-check` above catches a target that stops compiling sooner.
   fuzz-build:

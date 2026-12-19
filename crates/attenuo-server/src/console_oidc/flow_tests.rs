@@ -67,6 +67,8 @@ struct Knobs {
     other_key: bool,
     /// Sign the ID token with HS256 (an algorithm the allow-list refuses).
     hs256: bool,
+    /// Put `crit` in the ID token's header (RFC 7515 section 4.1.11).
+    crit: bool,
     /// Change the ID token's claims.
     claims: Option<ClaimsTweak>,
     /// Hold the token endpoint: it says it was reached, then waits to be released.
@@ -139,6 +141,16 @@ impl IdpShared {
             h.kid = Some("k1".into());
             return jsonwebtoken::encode(&h, &claims, &EncodingKey::from_secret(b"public"))
                 .unwrap();
+        }
+        if knobs.crit {
+            // The `crit` check comes before the signature's, so the signature is not made.
+            let enc = |v: Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v).unwrap());
+            return format!(
+                "{}.{}.{}",
+                enc(json!({"alg": "EdDSA", "kid": "k1", "crit": ["exp"]})),
+                enc(Value::Object(claims)),
+                URL_SAFE_NO_PAD.encode(b"unsigned"),
+            );
         }
         let mut h = Header::new(Algorithm::EdDSA);
         h.kid = Some("k1".into());
@@ -977,6 +989,114 @@ async fn each_bad_id_token_is_refused() {
     });
     h.sign_in().await;
     assert_eq!(h.live().await, 1);
+}
+
+/// An ID token whose `sub` this server cannot use, or whose header has `crit`, is refused, and
+/// the refusal is logged at WARN once per issuer and reason a minute: every sign-in through
+/// that provider fails the same way until it is fixed there. Another refusal (a bad signature)
+/// is not.
+#[tokio::test]
+async fn an_unusable_id_token_is_refused_and_logged_once() {
+    let h = H::start().await;
+    let issuer = h.oidc.section.issuer.clone();
+    let logged = |reason: &str| {
+        // A line was written within the minute exactly when the window is taken now.
+        super::REFUSED_ID_TOKEN_LOG
+            .allow(&format!("{issuer}\u{0}{reason}"))
+            .is_none()
+    };
+    h.idp.knobs(|k| k.other_key = true);
+    let (_, _, body) = h.sign_in_refused().await;
+    assert!(body.contains("bad_signature"), "{body}");
+    assert!(!logged("bad_signature"));
+
+    h.idp.knobs(|k| *k = Knobs::default());
+    h.idp.claims(|c| {
+        c.insert("sub".into(), " alice-0001".into());
+    });
+    let (st, c, body) = h.sign_in_refused().await;
+    assert_eq!(
+        (st, c.as_str()),
+        (StatusCode::BAD_REQUEST, "console_login_id_token_invalid"),
+        "{body}"
+    );
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["detail"], "invalid_subject");
+    assert!(logged("invalid_subject"));
+
+    h.idp.knobs(|k| *k = Knobs::default());
+    h.idp.knobs(|k| k.crit = true);
+    let (st, c, body) = h.sign_in_refused().await;
+    assert_eq!(
+        (st, c.as_str()),
+        (StatusCode::BAD_REQUEST, "console_login_id_token_invalid"),
+        "{body}"
+    );
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["detail"], "malformed_token");
+    assert!(logged("crit_header"));
+}
+
+/// The WARN line names the reason, the rule and the issuer, never the token or the `sub`, and
+/// is written once per issuer and reason within the window.
+#[test]
+fn the_unusable_id_token_warning_is_bounded_and_names_no_subject() {
+    use crate::idp::IntakeError;
+    use attenuo_core::log_limit::LogLimit;
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let w = buf.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || w.clone())
+        .with_ansi(false)
+        .finish();
+    // A dispatcher that lives as long as the process keeps tracing's cached interest in this
+    // test's events (as in the idp tests).
+    static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+    let limit = LogLimit::new(Duration::from_secs(60));
+    let issuer = "https://idp.example";
+    let written = tracing::subscriber::with_default(sub, || {
+        [
+            IntakeError::SubjectInvalid("holds a control character"),
+            IntakeError::SubjectInvalid("holds a control character"),
+            IntakeError::CritHeader("the header's `crit` is not a non-empty list of names"),
+            IntakeError::CritHeader("the header's `crit` is not a non-empty list of names"),
+            IntakeError::BadSignature("no".into()),
+            IntakeError::Malformed("not base64".into()),
+        ]
+        .iter()
+        .map(|e| super::warn_unusable_id_token(&limit, issuer, e))
+        .collect::<Vec<_>>()
+    });
+    assert_eq!(written, [true, false, true, false, false, false]);
+    let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    for (line, reason) in lines.iter().zip(["invalid_subject", "crit_header"]) {
+        assert!(
+            line.contains(" WARN ")
+                && line.contains(issuer)
+                && line.contains(&format!("reason=\"{reason}\"")),
+            "{line}"
+        );
+    }
+    // Another issuer has a window of its own.
+    assert!(super::warn_unusable_id_token(
+        &limit,
+        "https://other.example",
+        &IntakeError::SubjectInvalid("empty"),
+    ));
 }
 
 #[tokio::test]
