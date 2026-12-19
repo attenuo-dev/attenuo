@@ -119,6 +119,14 @@ pub struct ConsoleOidcSection {
     /// no role is refused.
     #[serde(default)]
     pub roles: Vec<ConsoleRoleMapping>,
+    /// Let a role mapping on the `email` claim (here or in a tenant's `[[console_roles]]`)
+    /// match an address the provider does not say it verified. Default `false`: such a
+    /// mapping matches only when the ID token's `email_verified` is `true` (or the string
+    /// `"true"`). Turn it on only for a provider that never sends `email_verified` and lets no
+    /// account use an address it does not own: with it on, the role goes to whatever account
+    /// the provider lets show that address.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unverified_email: bool,
 }
 
 /// One `[[admin_ui.oidc.roles]]` entry: an ID token whose claim `claim` is `value` (or is a
@@ -126,7 +134,9 @@ pub struct ConsoleOidcSection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsoleRoleMapping {
-    /// The claim read from the ID token (`groups`, `roles`, `email`, ...).
+    /// The claim read from the ID token (`groups`, `roles`, `sub`, ...). A mapping on `email`
+    /// matches only an address the provider says it verified (`email_verified`), unless
+    /// [`ConsoleOidcSection::allow_unverified_email`] is on.
     pub claim: String,
     /// The value it must have, compared exactly.
     pub value: String,

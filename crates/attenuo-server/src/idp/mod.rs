@@ -394,6 +394,9 @@ impl IdpRegistry {
             if let Some(warning) = ceiling_bypass_warning(cfg) {
                 tracing::warn!("{warning}");
             }
+            if let Some(warning) = unverified_email_warning(cfg) {
+                tracing::warn!("{warning}");
+            }
             if cfg.jwks_ttl_seconds == 0 {
                 anyhow::bail!(
                     "[[idps]] `{}`: jwks_ttl_seconds must be positive",
@@ -644,6 +647,23 @@ fn ceiling_bypass_warning(cfg: &IdpConfig) -> Option<String> {
             "[[idps]] `{}`: [idps.id_jag_ceiling] does not apply to ID tokens, and this entry \
              accepts them: an agent that can present this issuer's ID tokens gets its root grant \
              without the ceiling. Set credentials = [\"id-jag\"] to accept ID-JAGs only (SR-122)",
+            cfg.issuer
+        )
+    })
+}
+
+/// The start-up warning for an entry that copies `email` into the user's attributes without
+/// `email_verified`: at many providers an address the provider did not verify is text the
+/// account chose, so a policy that reads `email` cannot tell. `None` when `email` is not
+/// copied, or `email_verified` is copied with it (a policy can then check it).
+fn unverified_email_warning(cfg: &IdpConfig) -> Option<String> {
+    let copies = |name: &str| cfg.attribute_claims.iter().any(|c| c == name);
+    (copies("email") && !copies("email_verified")).then(|| {
+        format!(
+            "[[idps]] `{}`: attribute_claims copies `email` but not `email_verified`; at many \
+             providers an address the provider did not verify is text the account chose. Add \
+             \"email_verified\" to attribute_claims and check it in any policy that reads \
+             `email`, or drop \"email\"",
             cfg.issuer
         )
     })
@@ -1037,6 +1057,78 @@ mod tests {
 
     /// SR-122: `credentials` defaults to both kinds; an empty list or an unknown name refuses to
     /// start; a ceiling on an entry that accepts ID tokens is warned about, not refused.
+    /// What `f` logs, as text.
+    fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .finish();
+        // As in `wag_tests`: a dispatcher that lives as long as the process keeps tracing's
+        // cached interest in this test's events.
+        static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+        let out = tracing::subscriber::with_default(sub, f);
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        (out, text)
+    }
+
+    /// An entry that copies `email` into the user's attributes without `email_verified` (as
+    /// the default `attribute_claims` does) is warned about at start, once, naming the issuer
+    /// and not changing what is copied. With `email_verified` copied too, or without `email`,
+    /// there is no warning.
+    #[test]
+    fn copying_email_without_email_verified_is_warned_about_at_start() {
+        let parse = |extra: &str| {
+            toml::from_str::<IdpConfig>(&format!("issuer = \"https://idp.example\"\n{extra}"))
+                .unwrap()
+        };
+        let default = parse("");
+        assert!(default.attribute_claims.iter().any(|c| c == "email"));
+        let warning = unverified_email_warning(&default).expect("the default is warned about");
+        assert!(
+            warning.contains("https://idp.example")
+                && warning.contains("copies `email` but not `email_verified`"),
+            "{warning}"
+        );
+        for quiet in [
+            r#"attribute_claims = ["email", "email_verified"]"#,
+            r#"attribute_claims = ["groups", "amr"]"#,
+            "attribute_claims = []",
+        ] {
+            assert_eq!(unverified_email_warning(&parse(quiet)), None, "{quiet}");
+        }
+        let (built, text) =
+            logged(|| IdpRegistry::from_config(std::slice::from_ref(&default), "me"));
+        built.unwrap();
+        assert_eq!(
+            text.matches("copies `email` but not `email_verified`")
+                .count(),
+            1,
+            "{text}"
+        );
+        let (built, text) = logged(|| {
+            IdpRegistry::from_config(
+                &[parse(r#"attribute_claims = ["email", "email_verified"]"#)],
+                "me",
+            )
+        });
+        built.unwrap();
+        assert!(!text.contains("email_verified"), "{text}");
+    }
+
     #[test]
     fn credentials_are_checked_at_start_sr122() {
         let parse = |extra: &str| {
