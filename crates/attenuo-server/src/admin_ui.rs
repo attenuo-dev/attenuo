@@ -638,7 +638,11 @@ fn router_with(
     };
     app.layer(middleware::from_fn(security_headers))
         // The span records the route template, never the URI (SR-90).
-        .layer(TraceLayer::new_for_http().make_span_with(attenuo_proxy::http_trace::request_span))
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(attenuo_proxy::http_trace::request_span)
+                .on_failure(attenuo_proxy::http_trace::BoundedOnFailure),
+        )
         .layer(middleware::from_fn(crate::early_close::mark_early_refusal))
 }
 

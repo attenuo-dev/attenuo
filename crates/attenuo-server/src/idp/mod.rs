@@ -173,8 +173,10 @@ pub enum IntakeError {
         "the agent's TLS client certificate is not the one the ID-JAG is bound to (cnf.x5t#S256)"
     )]
     CertMismatch,
-    #[error("cannot fetch the issuer's keys: {0}")]
-    JwksUnavailable(String),
+    /// The keys of `issuer` (a configured `[[idps]]` or `[[wag_issuers]]` issuer) cannot be
+    /// fetched.
+    #[error("cannot fetch the issuer's keys: {detail}")]
+    JwksUnavailable { issuer: String, detail: String },
     /// A WAG whose `iss` (and tenant claim) matches no `[[wag_issuers]]` entry.
     #[error("issuer `{0}` is not a trusted [[wag_issuers]] entry")]
     WagUntrustedIssuer(String),
@@ -229,7 +231,7 @@ impl IntakeError {
             IntakeError::CnfUnsupported(_) => "credential_cnf_unsupported",
             IntakeError::CertRequired(_) => "credential_cert_required",
             IntakeError::CertMismatch => "credential_cert_mismatch",
-            IntakeError::JwksUnavailable(_) => "jwks_unavailable",
+            IntakeError::JwksUnavailable { .. } => "jwks_unavailable",
             IntakeError::WagUntrustedIssuer(_) => "untrusted_issuer",
             IntakeError::WagLifetimeTooLong { .. } => "wag_lifetime_too_long",
             IntakeError::WagSubjectInvalid(_) => "wag_subject_invalid",
@@ -249,17 +251,8 @@ impl From<IntakeError> for ApiError {
         match e {
             // The fetch error names the JWKS URL and the transport failure: log it, do not
             // return it (SR-17).
-            IntakeError::JwksUnavailable(detail) => {
-                // Once per request, at the caller's pace while the IdP is down: a warn line a
-                // minute, with the count left out, and the rest at debug.
-                static LOG: attenuo_core::log_limit::LogLimit =
-                    attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
-                match LOG.allow("jwks_unavailable") {
-                    Some(suppressed) => {
-                        tracing::warn!(detail = ?detail, suppressed, "IdP JWKS unavailable");
-                    }
-                    None => tracing::debug!(detail = ?detail, "IdP JWKS unavailable"),
-                }
+            IntakeError::JwksUnavailable { issuer, detail } => {
+                jwks_unavailable_line(&JWKS_LOG, std::time::Instant::now(), &issuer, &detail);
                 ApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "temporarily_unavailable",
@@ -285,10 +278,37 @@ impl From<IntakeError> for ApiError {
     }
 }
 
-impl From<JwksError> for IntakeError {
-    fn from(e: JwksError) -> Self {
+/// The bound on the `IdP JWKS unavailable` lines ([`jwks_unavailable_line`]).
+static JWKS_LOG: attenuo_core::log_limit::LogLimit =
+    attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+
+/// Log that the keys of `issuer` could not be fetched, for one request: at the caller's pace
+/// while the provider is down, so a `warn` line per issuer and minute (with `suppressed`, the
+/// lines left out since), and the rest at `debug`. Each issuer has its own window: a second
+/// provider's outage in the same minute writes its own line. The issuers are those of the
+/// configuration, so the keys are few.
+fn jwks_unavailable_line(
+    limit: &attenuo_core::log_limit::LogLimit,
+    now: std::time::Instant,
+    issuer: &str,
+    detail: &str,
+) {
+    match limit.allow_at(issuer, now) {
+        Some(suppressed) => {
+            tracing::warn!(issuer = ?issuer, detail = ?detail, suppressed, "IdP JWKS unavailable");
+        }
+        None => tracing::debug!(issuer = ?issuer, detail = ?detail, "IdP JWKS unavailable"),
+    }
+}
+
+impl IntakeError {
+    /// The refusal for `e`, an error fetching or choosing a key of the configured `issuer`.
+    pub(crate) fn from_keys(e: JwksError, issuer: &str) -> Self {
         match e {
-            JwksError::Unavailable(m) => IntakeError::JwksUnavailable(m),
+            JwksError::Unavailable(detail) => IntakeError::JwksUnavailable {
+                issuer: issuer.to_owned(),
+                detail,
+            },
             JwksError::UnknownKid => IntakeError::UnknownKid,
             JwksError::MissingKid => IntakeError::MissingKid,
             JwksError::AlgMismatch { .. } => IntakeError::UnsupportedAlg(e.to_string()),
@@ -572,7 +592,11 @@ impl IdpRegistry {
             .filter(|a| idp.algs.contains(a))
             .ok_or_else(|| IntakeError::UnsupportedAlg(alg_name.to_owned()))?;
         let kid = header.get("kid").and_then(Value::as_str);
-        let key = idp.jwks.key_for(kid, alg).await?;
+        let key = idp
+            .jwks
+            .key_for(kid, alg)
+            .await
+            .map_err(|e| IntakeError::from_keys(e, &idp.config.issuer))?;
 
         let mut validation = Validation::new(alg);
         validation.validate_exp = false;
@@ -1120,6 +1144,35 @@ mod tests {
 
     /// SR-122: `credentials` defaults to both kinds; an empty list or an unknown name refuses to
     /// start; a ceiling on an entry that accepts ID tokens is warned about, not refused.
+    /// The `IdP JWKS unavailable` line is bounded per issuer: one warn line per issuer and
+    /// minute, so a second provider's outage in the same minute writes its own, and the next
+    /// line of an issuer says how many of its lines were left out.
+    #[test]
+    fn jwks_unavailable_lines_are_bounded_per_issuer() {
+        let limit = attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let ((), text) = logged(|| {
+            jwks_unavailable_line(&limit, at(0), "https://a.example", "down");
+            jwks_unavailable_line(&limit, at(1), "https://a.example", "down");
+            jwks_unavailable_line(&limit, at(2), "https://b.example", "down");
+            jwks_unavailable_line(&limit, at(3), "https://b.example", "down");
+            jwks_unavailable_line(&limit, at(60), "https://a.example", "down");
+        });
+        let warned: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains("IdP JWKS unavailable"))
+            .collect();
+        assert_eq!(warned.len(), 3, "{text}");
+        assert!(warned[0].contains("a.example") && warned[0].contains("suppressed=0"));
+        assert!(warned[1].contains("b.example"), "{}", warned[1]);
+        assert!(
+            warned[2].contains("a.example") && warned[2].contains("suppressed=1"),
+            "{}",
+            warned[2]
+        );
+    }
+
     /// What `f` logs, as text.
     fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
         #[derive(Clone, Default)]

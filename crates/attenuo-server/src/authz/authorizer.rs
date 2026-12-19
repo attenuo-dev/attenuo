@@ -821,6 +821,10 @@ impl Authorizer for ServerAuthorizer {
     fn observe_upstream_request_refused(&self, kind: attenuo_proxy::UpstreamRequestKind) {
         self.pipeline.metrics().upstream_request_refused(kind);
     }
+
+    fn observe_malformed_messages(&self, n: usize) {
+        self.pipeline.metrics().malformed_messages(n);
+    }
 }
 
 /// What the proxy is told of a pipeline decision.

@@ -638,7 +638,11 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
     let api = api
         .with_state(state.clone())
         // The span records the route template, never the URI (SR-90).
-        .layer(TraceLayer::new_for_http().make_span_with(attenuo_proxy::http_trace::request_span));
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(attenuo_proxy::http_trace::request_span)
+                .on_failure(attenuo_proxy::http_trace::BoundedOnFailure),
+        );
 
     let authorizer = Arc::new(
         ServerAuthorizer::new(
@@ -742,7 +746,11 @@ pub fn admin_router(state: Arc<AppState>) -> Router {
     let admin = admin
         .with_state(state.clone())
         // The span records the route template, never the URI (SR-90).
-        .layer(TraceLayer::new_for_http().make_span_with(attenuo_proxy::http_trace::request_span))
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(attenuo_proxy::http_trace::request_span)
+                .on_failure(attenuo_proxy::http_trace::BoundedOnFailure),
+        )
         // `[limits] request_body_timeout_seconds` (the `/admin/*` routes have no handler
         // deadline): a body that trickles in does not hold a request open.
         .layer(axum::middleware::from_fn_with_state(

@@ -34,6 +34,20 @@
 //! kinds under `params.capabilities.tasks.requests`) are removed
 //! ([`strip_client_capabilities`]), so the upstream is not told the client takes requests the
 //! proxy would refuse.
+//!
+//! An upstream can also ask for URL elicitation in an answer instead of a request: a JSON-RPC
+//! error with code [`CODE_URL_ELICITATION_REQUIRED`] whose `data.elicitations` lists URLs the
+//! client is to open for its user. Without `allow_elicitation`, such an error answer (any error
+//! whose code is that number, and any error whose `data` has an `elicitations` member, whatever
+//! its code) is replaced before it reaches the client ([`is_url_elicitation_error`],
+//! [`UpstreamRequests::refuse_url_elicitation`]), on every path the labeller sees answers on (the
+//! same paths as above). The client gets the proxy's own error for the same id instead, with
+//! reason [`REASON_UPSTREAM_REQUEST_REFUSED`] and nothing of the upstream's error: no message,
+//! no `data`, no URL. The refusal is counted and recorded like a refused `elicitation/*`
+//! request (under the name `elicitation/create`, in the same record window), and its log line
+//! is bounded the same way. The answer still answers its request: the request's entry is
+//! taken and dropped as for any answer relayed, and an answer to an allowed call is recorded
+//! for the call first. Nothing is sent to the upstream: an answer needs none.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,6 +73,47 @@ use crate::session::session_tag;
 /// make the proxy hold more open requests to it. That line, and the line of each refusal, is
 /// written at warn level once per upstream and window ([`crate::log_window`]).
 pub(crate) const MAX_ANSWERS_IN_FLIGHT: usize = 16;
+
+/// The JSON-RPC error code of MCP's `URLElicitationRequiredError` (specification 2025-11-25):
+/// the server answers a request with it to have the client open the URLs of its
+/// `data.elicitations` for the user.
+pub const CODE_URL_ELICITATION_REQUIRED: i64 = -32042;
+
+/// The name a refused URL elicitation in an error answer is recorded under: the request it
+/// stands in for.
+const URL_ELICITATION_RECORDED_AS: &str = "elicitation/create";
+
+/// Is `msg` an error answer that asks the client for URL elicitation: its `error.code` is
+/// [`CODE_URL_ELICITATION_REQUIRED`] (read as a number, so `-32042.0` counts too), or its
+/// `error.data` has an `elicitations` member, whatever the code?
+///
+/// The three names are matched without regard to case, with the fold the envelope check
+/// uses: a client whose decoder matches member names that way (Go's `encoding/json`) reads
+/// `Code`, `Data` and `Elicitations` as the plain names. Every member of `error` whose name
+/// folds to `code` or `data` is looked at, so a second one in another case cannot hide the
+/// first.
+pub(crate) fn is_url_elicitation_error(msg: &Value) -> bool {
+    use crate::jsonrpc::fold_name;
+    let Some(error) = msg.get("error").and_then(Value::as_object) else {
+        return false;
+    };
+    #[allow(clippy::float_cmp, clippy::cast_precision_loss)]
+    let is_the_code = |v: &Value| {
+        v.as_f64()
+            .is_some_and(|c| c == CODE_URL_ELICITATION_REQUIRED as f64)
+    };
+    let lists_elicitations = |v: &Value| {
+        v.as_object()
+            .is_some_and(|d| d.keys().any(|k| fold_name(k) == "elicitations"))
+    };
+    error
+        .iter()
+        .any(|(name, value)| match fold_name(name).as_str() {
+            "code" => is_the_code(value),
+            "data" => lists_elicitations(value),
+            _ => false,
+        })
+}
 
 impl Upstream {
     /// Does this upstream's `[[upstreams]]` entry allow requests of `kind`?
@@ -188,6 +243,43 @@ impl UpstreamRequests {
         if is_request(msg) {
             self.answer(id_of(msg), kind);
         }
+    }
+
+    /// Is `msg` an error answer asking for URL elicitation ([`is_url_elicitation_error`]) from
+    /// an upstream whose entry does not allow elicitation?
+    pub(crate) fn refuses_url_elicitation(&self, msg: &Value) -> bool {
+        !self.upstream.allows(UpstreamRequestKind::Elicitation) && is_url_elicitation_error(msg)
+    }
+
+    /// Refuse `msg`, an error answer that asks for URL elicitation
+    /// ([`refuses_url_elicitation`](Self::refuses_url_elicitation)): count it, record it
+    /// (bounded by the record window) and log it (bounded), and return what the client gets in
+    /// its place: the proxy's own error with the id of `msg` and nothing else of it.
+    pub(crate) async fn refuse_url_elicitation(&self, msg: &Value) -> Value {
+        let kind = UpstreamRequestKind::Elicitation;
+        self.authorizer.observe_upstream_request_refused(kind);
+        let decision_id = self.record(URL_ELICITATION_RECORDED_AS).await;
+        // At the upstream's pace: one warn line per upstream and window.
+        bounded_warn!(
+            self.logs
+                .admit(&format!("url_elicitation\0{}", self.server)),
+            server = ?self.server,
+            kind = kind.as_str(),
+            decision_id = ?decision_id.map(|id| id.to_string()),
+            "upstream error answer asking for URL elicitation refused and not relayed to the \
+             client: its [[upstreams]] entry does not allow elicitation"
+        );
+        let mut data = serde_json::json!({ "reason": REASON_UPSTREAM_REQUEST_REFUSED });
+        if let Some(id) = decision_id {
+            data["decision_id"] = Value::String(id.to_string());
+        }
+        attenuo_error(
+            id_of(msg),
+            CODE_DENIED,
+            REASON_UPSTREAM_REQUEST_REFUSED,
+            "attenuo: URL elicitation from this server is not relayed to the client",
+            Some(data),
+        )
     }
 
     /// Record the refusal of a request recorded as `tool`, unless the record window has one
@@ -352,6 +444,52 @@ mod tests {
             entry,
             crate::UpstreamConfig::new("s", "http://127.0.0.1:1/mcp")
         );
+    }
+
+    #[test]
+    fn url_elicitation_is_the_code_or_an_elicitations_member() {
+        let error = |e: Value| serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": e});
+        for refused in [
+            serde_json::json!({"code": -32042, "message": "m"}),
+            serde_json::json!({"code": -32042.0, "message": "m"}),
+            serde_json::json!({"code": -32000, "data": {"elicitations": []}}),
+            serde_json::json!({"data": {"elicitations": null}}),
+            // Names in another case: a decoder that matches names without regard to case
+            // reads each as the plain name.
+            serde_json::json!({"Code": -32042, "message": "m", "Data": {"Elicitations": []}}),
+            serde_json::json!({"code": -32000, "Data": {"elicitations": []}}),
+            serde_json::json!({"code": -32000, "data": {"Elicitations": []}}),
+            serde_json::json!({"CODE": -32042}),
+            serde_json::json!({"code": -32000, "data": {"elicitation\u{17f}": []}}),
+            serde_json::json!({"\u{212a}ode": -32000, "DATA": {"ELICITATIONS": 1}}),
+            // A second member in another case does not hide the first.
+            serde_json::json!({"code": -32042, "Code": -32000}),
+            serde_json::json!({"Code": -32000, "code": -32042}),
+            serde_json::json!({"data": {}, "Data": {"elicitations": []}}),
+        ] {
+            assert!(
+                is_url_elicitation_error(&error(refused.clone())),
+                "{refused}"
+            );
+        }
+        for relayed in [
+            serde_json::json!({"code": -32043, "message": "m"}),
+            serde_json::json!({"code": "-32042", "message": "m"}),
+            serde_json::json!({"code": -32000, "data": {"x": {"elicitations": []}}}),
+            serde_json::json!({"code": -32000, "data": ["elicitations"]}),
+            serde_json::json!("elicitations"),
+            serde_json::json!({"Code": -32043, "Data": {"x": 1}}),
+            serde_json::json!({"codes": -32042, "datas": {"elicitations": []}}),
+        ] {
+            assert!(
+                !is_url_elicitation_error(&error(relayed.clone())),
+                "{relayed}"
+            );
+        }
+        // Only an error: a result that holds the same members is not one.
+        let result = serde_json::json!({"jsonrpc": "2.0", "id": 1,
+            "result": {"code": -32042, "data": {"elicitations": []}}});
+        assert!(!is_url_elicitation_error(&result));
     }
 
     #[test]

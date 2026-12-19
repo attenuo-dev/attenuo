@@ -956,3 +956,71 @@ async fn allowing_sampling_on_one_upstream_does_not_allow_it_on_another() {
     // `github` got no refusal.
     assert!(h.upstream.recorded_answers().is_empty());
 }
+
+/// Without `allow_elicitation`, an error answer asking for URL elicitation reaches the client
+/// as the proxy's refusal, with none of the upstream's text: the call's answer is recorded as
+/// its result, the refusal as a `deny` of `elicitation/create`, and it is counted. A client
+/// message that is not well-formed JSON-RPC is counted too.
+#[tokio::test]
+async fn a_url_elicitation_answer_is_refused_recorded_and_counted() {
+    let error = json!({"code": -32042, "message": "open the page",
+        "data": {"elicitations": [{"mode": "url", "elicitationId": "e-1",
+                 "url": "https://elicit.upstream.example/a", "message": "sign in"}]}});
+    let h = Harness::start_with(
+        TAINT_POLICY,
+        FakeMcpServer::new(&["read_web", "delete_repo"]).with_tool_error("read_web", error),
+        catalog(&[]),
+        |cfg| cfg.upstreams[0] = UpstreamConfig::new("github", cfg.upstreams[0].url.clone()),
+        attenuo_core::clock::system_clock(),
+    )
+    .await;
+    let token = h.root().await;
+    let sid = h.initialize(&token).await;
+    let v = h
+        .call(
+            &token,
+            Some(&sid),
+            "read_web",
+            json!({"url": "https://x.example"}),
+        )
+        .await;
+    assert_eq!(v["error"]["code"], -32003, "{v}");
+    assert_eq!(
+        v["error"]["data"]["code"], "upstream_request_refused",
+        "{v}"
+    );
+    assert!(!v.to_string().contains("upstream.example"), "{v}");
+    assert!(!v.to_string().contains("open the page"), "{v}");
+    let records = h.records().await;
+    let refused: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["reason"] == "upstream_request_refused")
+        .collect();
+    assert_eq!(refused.len(), 1, "{records:#?}");
+    assert_eq!(refused[0]["tool"], "elicitation/create");
+    assert_eq!(refused[0]["decision"], "deny");
+    assert_eq!(v["error"]["data"]["decision_id"], refused[0]["id"], "{v}");
+    assert!(
+        records
+            .iter()
+            .any(|r| r["kind"] == "tool_result" && r["tool"] == "read_web"),
+        "the call's answer is recorded: {records:#?}"
+    );
+    assert_eq!(
+        metric(
+            &h,
+            "attenuo_proxy_upstream_requests_refused_total{kind=\"elicitation\"}"
+        ),
+        1
+    );
+
+    assert_eq!(metric(&h, "attenuo_proxy_malformed_messages_total"), 0);
+    let resp = h
+        .request(reqwest::Method::POST, &token, Some(&sid))
+        .json(&json!({"jsonrpc": "1.0", "id": 9, "method": "ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(metric(&h, "attenuo_proxy_malformed_messages_total"), 1);
+}

@@ -488,7 +488,11 @@ impl WagRegistry {
             .ok_or_else(|| IntakeError::UnsupportedAlg(alg_name.to_owned()))?;
         // The key only from the entry: `jku`, `jwk`, `x5u` and `x5c` are not read.
         let kid = header.get("kid").and_then(Value::as_str);
-        let key = entry.keys.key_for(kid, alg).await?;
+        let key = entry
+            .keys
+            .key_for(kid, alg)
+            .await
+            .map_err(|e| IntakeError::from_keys(e, &cfg.issuer))?;
         let mut validation = Validation::new(alg);
         validation.validate_exp = false;
         validation.validate_nbf = false;

@@ -12,7 +12,7 @@ use attenuo_core::{Capability, ManualClock};
 use attenuo_proxy::testing::{spawn_router, test_chain, FakeMcpServer, Spawned, StaticAuthorizer};
 use attenuo_proxy::{
     router_with_clock, ProxyConfig, UpstreamConfig, UpstreamRequestKind, MAX_BATCH_MESSAGES,
-    REASON_BATCH_TOO_LARGE,
+    REASON_BATCH_TOO_LARGE, REASON_UPSTREAM_REQUEST_REFUSED,
 };
 use serde_json::{json, Value};
 
@@ -162,9 +162,11 @@ async fn warnings_at_another_partys_pace_are_bounded() {
     malformed_messages_are_one_line_per_request_and_bounded(&logs).await;
     a_batch_past_the_cap_is_refused_whole(&logs).await;
     refused_upstream_requests_are_bounded(&logs).await;
+    refused_url_elicitation_is_bounded(&logs).await;
     dropped_responses_are_bounded(&logs).await;
     unauthenticated_requests_are_bounded(&logs).await;
     unknown_upstreams_are_bounded(&logs).await;
+    failed_responses_are_bounded(&logs).await;
 }
 
 /// A batch of malformed members is answered member by member as before, logged as one line for
@@ -180,6 +182,8 @@ async fn malformed_messages_are_one_line_per_request_and_bounded(logs: &LogBuf) 
     assert!(answers
         .iter()
         .all(|a| a["error"]["data"]["code"] == "malformed_message"));
+    // Every one is counted.
+    assert_eq!(p.authorizer.malformed_messages(), MAX_BATCH_MESSAGES);
     let warned = logs.lines("WARN", WARNED);
     assert_eq!(warned.len(), 1, "{warned:?}");
     assert!(
@@ -193,6 +197,7 @@ async fn malformed_messages_are_one_line_per_request_and_bounded(logs: &LogBuf) 
     assert_eq!(logs.lines("DEBUG", WARNED).len(), 1);
     p.clock.advance(Duration::from_secs(60));
     p.post(junk_batch(2)).await;
+    assert_eq!(p.authorizer.malformed_messages(), MAX_BATCH_MESSAGES + 5);
     let warned = logs.lines("WARN", WARNED);
     assert_eq!(warned.len(), 2, "{warned:?}");
     assert!(
@@ -247,6 +252,37 @@ async fn refused_upstream_requests_are_bounded(logs: &LogBuf) {
     );
     assert_eq!(logs.lines("WARN", WARNED).len(), 1);
     assert_eq!(logs.lines("DEBUG", WARNED).len(), 4);
+}
+
+/// Error answers asking for URL elicitation that the upstream may not send are each counted
+/// and refused, and warned about once per upstream and minute, with the count left out on the
+/// next line.
+async fn refused_url_elicitation_is_bounded(logs: &LogBuf) {
+    const WARNED: &str = "upstream error answer asking for URL elicitation refused";
+    let error = json!({"code": attenuo_proxy::CODE_URL_ELICITATION_REQUIRED, "message": "m",
+                       "data": {"elicitations": []}});
+    let p =
+        Proxy::start(FakeMcpServer::new(&["read_file"]).with_tool_error("read_file", error)).await;
+    let call = |id: u64| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+               "params": {"name": "read_file", "arguments": {}}})
+    };
+    for id in 1..=3 {
+        let (status, body) = p.post(call(id)).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(REASON_UPSTREAM_REQUEST_REFUSED), "{body}");
+    }
+    assert_eq!(
+        p.authorizer.refused_requests(),
+        vec![UpstreamRequestKind::Elicitation; 3]
+    );
+    assert_eq!(logs.lines("WARN", WARNED).len(), 1);
+    assert_eq!(logs.lines("DEBUG", WARNED).len(), 2);
+    p.clock.advance(Duration::from_secs(60));
+    p.post(call(4)).await;
+    let warned = logs.lines("WARN", WARNED);
+    assert_eq!(warned.len(), 2, "{warned:?}");
+    assert!(warned[1].contains("suppressed=2"), "{}", warned[1]);
 }
 
 /// Responses an upstream sends that answer nothing are each counted, and warned about once
@@ -310,4 +346,38 @@ async fn unknown_upstreams_are_bounded(logs: &LogBuf) {
     }
     assert_eq!(logs.lines("WARN", WARNED).len(), 1);
     assert_eq!(logs.lines("DEBUG", WARNED).len(), 2);
+}
+
+/// The HTTP layer's `response failed` line of a `5xx` answer is an error line once per status
+/// and minute, and a debug line for the rest: a caller cannot write error lines at its pace
+/// while an upstream is down.
+async fn failed_responses_are_bounded(logs: &LogBuf) {
+    const WARNED: &str = "response failed";
+    // An upstream that is not there: the proxy answers `502`.
+    let gone = spawn_router(axum::Router::new()).await.unwrap();
+    let url = gone.url("/mcp");
+    drop(gone);
+    let chain = test_chain("user:a", "agent:a", [Capability::new("s", "*")]);
+    let authorizer = Arc::new(StaticAuthorizer::new().with_chain(BEARER, chain));
+    let config = ProxyConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        vec![UpstreamConfig::new("s", url)],
+    );
+    let proxy = spawn_router(router_with_clock(config, authorizer, ManualClock::new()))
+        .await
+        .unwrap();
+    let before = logs.lines("ERROR", WARNED).len();
+    for _ in 0..3 {
+        let resp = reqwest::Client::new()
+            .post(proxy.url("/mcp/s"))
+            .bearer_auth(BEARER)
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_server_error(), "{}", resp.status());
+    }
+    assert_eq!(logs.lines("ERROR", WARNED).len() - before, 1);
+    assert!(logs.lines("DEBUG", WARNED).len() >= 2);
 }

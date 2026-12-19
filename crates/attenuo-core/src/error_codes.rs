@@ -386,7 +386,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("upstream_body_too_large", NONE, &[j(UPSTREAM, 502)], "An upstream body the proxy buffers is over `[proxy] max_upstream_body_bytes`."),
     e("upstream_invalid_response", NONE, &[j(UPSTREAM, 502)], "The upstream's answer is not one the proxy can filter or label."),
     e("upstream_not_event_stream", NONE, &[j(UPSTREAM, 502)], "The upstream answered a `GET` with something other than an event stream."),
-    d("upstream_request_refused", NONE, DENY, "An upstream sent a `sampling/` or `elicitation/` request that its `[[upstreams]]` entry does not allow. It is recorded and never relayed to the client; the upstream gets this error."),
+    d("upstream_request_refused", NONE, DENY, "An upstream sent a `sampling/` or `elicitation/` request, or an error answer asking for URL elicitation (`-32042`), that its `[[upstreams]]` entry does not allow. It is recorded and never relayed to the client: the upstream gets this error for a request, and the client gets it in place of the error answer."),
     e("upstream_stream_end_shape", NONE, &[j(UPSTREAM, 200)], "The upstream sent an error in the shape of the proxy's stream end; the original is in `data.upstream_error`."),
     e("upstream_timeout", NONE, &[j(UPSTREAM, 504)], "The upstream did not answer in time; it may have acted on the request."),
     e("upstream_unreachable", NONE, &[j(UPSTREAM, 502)], "The upstream could not be reached; nothing was sent."),

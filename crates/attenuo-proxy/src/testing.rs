@@ -1024,6 +1024,8 @@ pub struct StaticAuthorizer {
     fail_messages: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Kinds reported through [`Authorizer::observe_upstream_request_refused`], in order.
     refused_requests: Arc<Mutex<Vec<crate::auth::UpstreamRequestKind>>>,
+    /// Messages counted through [`Authorizer::observe_malformed_messages`].
+    malformed_messages: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// A message reported through [`Authorizer::record_upstream_message`] to a
@@ -1158,6 +1160,13 @@ impl StaticAuthorizer {
             .lock()
             .expect("refused requests mutex")
             .clone()
+    }
+
+    /// How many client messages the proxy refused as not well-formed JSON-RPC
+    /// ([`Authorizer::observe_malformed_messages`]).
+    pub fn malformed_messages(&self) -> usize {
+        self.malformed_messages
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// How many responses the proxy dropped for answering no request it knows of, on `POST`
@@ -1571,6 +1580,11 @@ impl Authorizer for StaticAuthorizer {
             .lock()
             .expect("refused requests mutex")
             .push(kind);
+    }
+
+    fn observe_malformed_messages(&self, n: usize) {
+        self.malformed_messages
+            .fetch_add(n, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
