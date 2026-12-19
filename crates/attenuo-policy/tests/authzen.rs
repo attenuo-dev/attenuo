@@ -6,7 +6,8 @@ use attenuo_core::{
     ToolCall,
 };
 use attenuo_policy::authzen::{
-    from_outcome, to_chain_and_call, to_outcome, to_request, EvaluationRequest, EvaluationResponse,
+    from_outcome, name_mismatch, to_chain_and_call, to_outcome, to_request, EvaluationRequest,
+    EvaluationResponse,
 };
 use attenuo_policy::{
     ArgType, Outcome, PolicyEngineBuilder, PolicyError, ToolAttrs, ToolCatalog, REASON_POLICY_ALLOW,
@@ -111,6 +112,89 @@ fn input_that_is_not_an_object_is_rejected() {
     let mut req = to_request(&chain(), &call());
     req.context = Some(json!({ "input": null }));
     assert!(to_chain_and_call(&req).unwrap().1.arguments.is_empty());
+}
+
+/// The members that name the server or the tool must agree: the call is decided on one
+/// server and one tool, and a request that names two must not be decided on either.
+#[test]
+fn names_of_the_server_and_tool_that_disagree_are_refused() {
+    let base = || to_request(&chain(), &call());
+    // As `to_request` writes it, every member names github/create_issue.
+    assert_eq!(name_mismatch(&base()), None);
+
+    let refused = |req: &EvaluationRequest, why: &str| {
+        assert_eq!(name_mismatch(req), Some(why));
+        match to_chain_and_call(req) {
+            Err(PolicyError::Parse(m)) => assert_eq!(m, format!("authzen: {why}")),
+            other => panic!("{why}: {other:?}"),
+        }
+    };
+    let mut req = base();
+    req.resource.properties = Some(json!({"server": "jira", "tool": "create_issue"}));
+    refused(
+        &req,
+        "action.properties.server and resource.properties.server name different servers",
+    );
+    let mut req = base();
+    req.resource.properties = Some(json!({"server": "github", "tool": "delete_repo"}));
+    refused(&req, "resource.properties.tool is not action.name");
+    let id_refused =
+        "resource.id is neither <server>/<tool> nor <server> for the names the request gives";
+    for id in [
+        "github/delete_repo",
+        "jira/create_issue",
+        "githubx/create_issue",
+        "jira",
+    ] {
+        let mut req = base();
+        req.resource.id = id.into();
+        refused(&req, id_refused);
+    }
+    // Without a `server` member, a `resource.id` with a `/` must end in the tool.
+    let mut req = base();
+    req.action.properties = None;
+    req.resource.properties = None;
+    req.resource.id = "github/delete_repo".into();
+    refused(&req, "resource.id names another tool than action.name");
+    // A member that is there and not a string.
+    let mut req = base();
+    req.action.properties = Some(json!({"server": 7}));
+    refused(&req, "action.properties.server is not a string");
+    let mut req = base();
+    req.resource.properties = Some(json!({"server": ["github"]}));
+    refused(&req, "resource.properties.server is not a string");
+    let mut req = base();
+    req.resource.properties = Some(json!({"tool": false}));
+    refused(&req, "resource.properties.tool is not a string");
+}
+
+/// Members that are absent, `null`, or an empty `resource.id` name nothing; the server alone
+/// is a `resource.id` that agrees (what an action search answers with).
+#[test]
+fn absent_names_agree_with_the_rest() {
+    let base = || to_request(&chain(), &call());
+    let mut req = base();
+    req.resource.properties = None;
+    assert_eq!(name_mismatch(&req), None);
+    let mut req = base();
+    req.action.properties = Some(json!({"server": null}));
+    req.resource.properties = Some(json!({"tool": null}));
+    assert_eq!(name_mismatch(&req), None);
+    let mut req = base();
+    req.resource.id = String::new();
+    assert_eq!(name_mismatch(&req), None);
+    let mut req = base();
+    req.resource.id = "github".into();
+    assert_eq!(name_mismatch(&req), None);
+    let (_, call) = to_chain_and_call(&req).unwrap();
+    assert_eq!(
+        (call.server.as_str(), call.tool.as_str()),
+        ("github", "create_issue")
+    );
+    // Only `resource.properties.server`: the action's server is not needed.
+    let mut req = base();
+    req.action.properties = None;
+    assert_eq!(name_mismatch(&req), None);
 }
 
 #[test]

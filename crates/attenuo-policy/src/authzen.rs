@@ -123,6 +123,76 @@ pub fn to_request(chain: &DelegationChain, call: &ToolCall) -> EvaluationRequest
     }
 }
 
+/// A `server` or `tool` member of `properties`: `Ok(None)` when it is absent or `null`, and
+/// `Err(())` when it is there and not a string.
+fn name_member<'a>(properties: Option<&'a Value>, key: &str) -> Result<Option<&'a str>, ()> {
+    match properties.and_then(|p| p.get(key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(()),
+    }
+}
+
+/// Why the members of `req` that name the call's server or tool disagree, or `None` when they
+/// agree. The call is decided on one server and one tool ([`to_chain_and_call`]), so a request
+/// that names two of either must not be decided on one of them while an enforcement point acts
+/// on another.
+///
+/// The server is named by `action.properties.server`, `resource.properties.server` and
+/// `resource.id`; the tool by `action.name`, `resource.properties.tool` and `resource.id`.
+/// Each member that is there must agree with the others:
+///
+/// - `action.properties.server`, `resource.properties.server` and `resource.properties.tool`
+///   are strings when present (`null` reads as absent);
+/// - the two `server` members are equal;
+/// - `resource.properties.tool` equals `action.name`;
+/// - a non-empty `resource.id` is `<server>/<action.name>`, or the server alone (the
+///   `resource.id` of an action search), where a `server` member names one; without one, a
+///   `resource.id` that holds a `/` ends in `/<action.name>`.
+///
+/// Members that are absent, and an empty `resource.id`, name nothing and agree with anything.
+/// Names are compared byte for byte.
+pub fn name_mismatch(req: &EvaluationRequest) -> Option<&'static str> {
+    let Ok(action_server) = name_member(req.action.properties.as_ref(), "server") else {
+        return Some("action.properties.server is not a string");
+    };
+    let resource = req.resource.properties.as_ref();
+    let Ok(resource_server) = name_member(resource, "server") else {
+        return Some("resource.properties.server is not a string");
+    };
+    let Ok(resource_tool) = name_member(resource, "tool") else {
+        return Some("resource.properties.tool is not a string");
+    };
+    let tool = req.action.name.as_str();
+    if let (Some(a), Some(r)) = (action_server, resource_server) {
+        if a != r {
+            return Some(
+                "action.properties.server and resource.properties.server name different servers",
+            );
+        }
+    }
+    if resource_tool.is_some_and(|t| t != tool) {
+        return Some("resource.properties.tool is not action.name");
+    }
+    let id = req.resource.id.as_str();
+    if id.is_empty() {
+        return None;
+    }
+    match action_server.or(resource_server) {
+        Some(server) => {
+            let whole = id
+                .strip_prefix(server)
+                .is_some_and(|rest| rest.is_empty() || rest.strip_prefix('/') == Some(tool));
+            (!whole).then_some(
+                "resource.id is neither <server>/<tool> nor <server> for the names the request \
+                 gives",
+            )
+        }
+        None => (id.contains('/') && !id.ends_with(&format!("/{tool}")))
+            .then_some("resource.id names another tool than action.name"),
+    }
+}
+
 /// Rebuild the attenuo inputs from an AuthZEN request produced by [`to_request`] (or by any
 /// PEP that follows the same conventions: `subject.properties.chain` holds the chain, the
 /// server comes from `action.properties.server` or `resource.properties.server`, and
@@ -132,12 +202,16 @@ pub fn to_request(chain: &DelegationChain, call: &ToolCall) -> EvaluationRequest
 ///
 /// [`PolicyError::Parse`] when `subject.type` is not [`SUBJECT_TYPE`],
 /// `subject.properties.chain` is missing or does not deserialize as a chain, `subject.id` is
-/// not the chain's current agent, or no server is given and `resource.id` does not end in
+/// not the chain's current agent, the members that name the server or the tool disagree
+/// ([`name_mismatch`]), or no server is given and `resource.id` does not end in
 /// `/<action.name>`. The chain is not validated here; [`crate::PolicyEngine::authorize`]
 /// does not validate it either, so a caller verifies it first.
 pub fn to_chain_and_call(
     req: &EvaluationRequest,
 ) -> Result<(DelegationChain, ToolCall), PolicyError> {
+    if let Some(why) = name_mismatch(req) {
+        return Err(PolicyError::Parse(format!("authzen: {why}")));
+    }
     if req.subject.r#type != SUBJECT_TYPE {
         return Err(PolicyError::Parse(format!(
             "authzen: subject.type must be `{SUBJECT_TYPE}`, got `{}`",

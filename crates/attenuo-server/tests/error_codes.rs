@@ -177,6 +177,7 @@ const NOT_ERROR_CODES: &[&str] = &[
 
 /// Constants that hold an error code but are not named `REASON_...`.
 const CODE_CONSTANTS: &[&str] = &[
+    "AUTHZEN_NAME_MISMATCH",
     "BATCH_TOO_LARGE",
     "CHAIN_NOT_ISSUED",
     "CHAIN_TOO_DEEP",

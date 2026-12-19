@@ -141,7 +141,8 @@ impl Verifier {
 
     /// Check the EdDSA signature of `token` under the trusted key its header `kid` names (or
     /// under each trusted key, without a `kid`) and decode its header and claims. Nothing but
-    /// the signature and the algorithm is checked.
+    /// the signature, the algorithm and the absence of `crit` ([`crate::jose::check_crit`]) is
+    /// checked.
     pub(crate) fn decode_signed<T: serde::de::DeserializeOwned>(
         &self,
         token: &str,
@@ -155,6 +156,11 @@ impl Verifier {
         validation.required_spec_claims.clear();
 
         let header = jsonwebtoken::decode_header(token)?;
+        // `jsonwebtoken`'s header drops the members it does not know, `crit` among them, so
+        // the header is read again as JSON for it.
+        let raw = crate::jose::header_of(token)
+            .ok_or_else(|| TokenError::Malformed("the header is not a JSON object".into()))?;
+        crate::jose::check_crit(&raw).map_err(|why| TokenError::Malformed(why.into()))?;
         let candidates: Vec<&TrustedKey> = match header.kid.as_deref() {
             Some(kid) => match self.keys.iter().find(|k| k.kid == kid) {
                 Some(k) => vec![k],
@@ -221,7 +227,8 @@ impl Verifier {
     /// ([`Claims::resources`], [`Claims::is_bound_to`]). Use [`Self::verify`] or
     /// [`Self::verify_for`] unless you do.
     ///
-    /// Checks, in order: EdDSA signature; header and claim `typ`; `iss`; `aud` (the audience,
+    /// Checks, in order: no `crit` in the header (RFC 7515 section 4.1.11, [`crate::jose`]);
+    /// EdDSA signature; header and claim `typ`; `iss`; `aud` (the audience,
     /// its first member when it is an array, see [`Claims`]); `exp` against
     /// `now`; `sub`/`act` consistency with the chain; `ou_sig_v` (only 3 is accepted) and
     /// `ou_sig` over `iss`, the originating-user block and the root hop, under the `ou_kid` key;
@@ -230,7 +237,8 @@ impl Verifier {
     ///
     /// # Errors
     ///
-    /// The first failed check, in the order above: [`TokenError::UnknownKeyId`] or
+    /// The first failed check, in the order above: [`TokenError::Malformed`] for a header with
+    /// `crit`; [`TokenError::UnknownKeyId`] or
     /// [`TokenError::InvalidSignature`] for the signature; [`TokenError::Malformed`] for a token
     /// that is not a JWT of these claims (an `aud` array whose resources are not sorted, unique
     /// and other than the audience among them), or whose `sub`, `act` or `exp` disagree with the chain,
