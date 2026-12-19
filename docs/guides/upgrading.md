@@ -97,6 +97,8 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 - Rust API: set `allow_sampling` and `allow_elicitation` where `attenuo_proxy::UpstreamConfig` is built with a struct literal (`false` refuses, as the new default), or build it with `UpstreamConfig::new`.
 - Behaviour: a console role mapping on `email` (`[[admin_ui.oidc.roles]]` or a tenant's `[[console_roles]]`) now needs the ID token to say `email_verified` is `true` (or `"true"`). Move such mappings to `groups` or `sub` where you can. If your provider never sends `email_verified` and lets no account use an address it does not own, set `allow_unverified_email = true` in `[admin_ui.oidc]` to keep the old behaviour. Console sessions that got their role from such a mapping before the upgrade lose it, and end when no other mapping matches: sign in again.
 - Rust API: `attenuo_server::config::ConsoleOidcSection` has the new field `allow_unverified_email` (set it to `false`). Config files need no change for this.
+- Behaviour: a root token now lives at most `[issuer] max_ttl_seconds`, which defaults to `default_ttl_seconds` (900). A client that asked for a longer `requested_ttl_seconds` at `POST /token`, or `ttl_seconds` at `POST /admin/root-token`, now gets the cap, and `expires_in` says so. To keep longer root tokens, set `max_ttl_seconds` in `[issuer]` (and in a tenant's `tenant.toml` where it sets its own `default_ttl_seconds`) to the longest lifetime you want to allow.
+- Rust API: `attenuo_server::config::IssuerSection` and `attenuo_server::tenancy::spec::TenantIssuer` have the new field `max_ttl_seconds` (set it to `None`, or keep `..Default::default()`). Config files need no change for this.
 
 ## Upgrading from 0.4.1 to 0.5.0
 

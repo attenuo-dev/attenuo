@@ -128,7 +128,7 @@ Mint a root (hop 0) token. This uses the development endpoint, so it needs the a
 | `--issuer` | Issuer of the user's identity. Default `https://idp.example`. |
 | `--agent` | The root agent. Required. |
 | `--cap` | Capability to request. Omit to take the `[[root_grants]]` ceiling. With `[[root_grants]]` set, two `--cap` under one limited capability of the entry are refused (`invalid_scope` / `limit_split_at_root`): ask for one capability with a `one_of` instead. |
-| `--ttl-seconds` | Requested lifetime. |
+| `--ttl-seconds` | Requested lifetime, at most the server's `[issuer] max_ttl_seconds`. |
 | `--attr` | User attribute. Repeatable. |
 | `--may-act <AGENT>` | Only this agent may exchange the root token (RFC 8693 `may_act`). Repeatable, or comma-separated. Must be within the `[[root_grants]]` entry's `may_act` when it has one. Without it and without `--no-delegation` the grant's `may_act` applies; when the grant has none, or the server has no `[[root_grants]]`, the root token has no `may_act`, so any authenticated agent may exchange it. Values that are all empty are refused. |
 | `--no-delegation` | Send `may_act: []`: no agent may exchange the root token. An empty list is within any grant's `may_act`. Cannot be combined with `--may-act`. |
@@ -152,7 +152,7 @@ RFC 8693 exchange: delegate a subset of a token's capabilities to a sub-agent. W
 | `--client-key PATH` | Authenticate with `private_key_jwt` (RFC 7523) instead of a secret, for an agent whose `[[agents]]` entry has `jwks` or `jwks_url`: sign a client assertion with this private JWK (Ed25519 or P-256, as `key gen --client` writes). The assertion's `iss` and `sub` are the client id, its `kid` the file's, its `jti` fresh, and it lives one minute. Cannot be combined with the `--client-secret` forms; `ATTENUO_CLIENT_SECRET` is then ignored. |
 | `--client-assertion-audience ISSUER` | The assertion's `aud`, which must be the server's `[issuer] issuer`. Defaults to the subject token's `iss`; required at hop 0, where the subject token's `iss` is the IdP's. Needs `--client-key`. |
 | `--cap` | Capability to hand over. Required, repeatable. Must be covered by the parent; at hop 0, by the `[[root_grants]]` entry, and two `--cap` under one limited capability of the entry are refused (`invalid_scope` / `limit_split_at_root`): ask for one capability with a `one_of` instead. |
-| `--ttl-seconds` | Requested lifetime, clamped to the parent's expiry; at hop 0, to the credential's. |
+| `--ttl-seconds` | Requested lifetime, clamped to the parent's expiry; at hop 0, to the credential's and to the server's `[issuer] max_ttl_seconds`. |
 | `--resource URL` (`ATTENUO_RESOURCE`) | Bind the new token to this MCP endpoint (RFC 8707 `resource`), so that the proxy refuses it at every other one ([resource indicators](#resource-indicators)). Repeatable. Without the flag, the words of `ATTENUO_RESOURCE`, separated by spaces, are used when it is set and not empty. |
 | `--actor-token <JWT\|->` | Authenticate `--actor` with an RFC 8693 actor token, such as a SPIFFE JWT-SVID from an `[[actor_trust]]` issuer, instead of a client secret. `-` reads it from stdin. Each token works for one exchange. |
 | `--actor-token-file <PATH>` | Read the actor token from a file, for example the JWT-SVID a SPIFFE helper writes. Cannot be combined with `--actor-token`. |

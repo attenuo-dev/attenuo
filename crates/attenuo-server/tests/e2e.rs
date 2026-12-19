@@ -59,6 +59,10 @@ struct Harness {
     _dir: tempfile::TempDir,
 }
 
+/// An `[issuer] max_ttl_seconds` past the last date a token can carry (the year 9999): a
+/// request for `u64::MAX` seconds is cut down to it and still has no representable expiry.
+const PAST_ANY_DATE: u64 = 400_000_000_000;
+
 struct Minted {
     token: String,
     lease: String,
@@ -3648,7 +3652,12 @@ impl CodeAudit {
 /// were.
 #[tokio::test]
 async fn every_refusal_names_its_specific_reason_in_code() {
-    let h = Harness::start().await;
+    // A root token's lifetime is cut down to `[issuer] max_ttl_seconds`; with a cap past the
+    // last date a token can carry, a lifetime out of range is still refused as such.
+    let h = Harness::start_tweaked(false, |cfg| {
+        cfg.issuer.max_ttl_seconds = Some(PAST_ANY_DATE);
+    })
+    .await;
     let mut a = CodeAudit::default();
     let read = ["github:read_file"];
 
@@ -4445,7 +4454,12 @@ async fn refusal_as_sent(resp: reqwest::Response) -> Value {
 /// and the whole body. Only `code` may change, and only where the expectation below says so.
 #[tokio::test]
 async fn refusal_bodies_are_pinned() {
-    let h = Harness::start_tweaked(false, |cfg| cfg.issuer.max_depth = 3).await;
+    let h = Harness::start_tweaked(false, |cfg| {
+        cfg.issuer.max_depth = 3;
+        // As in `every_refusal_names_its_specific_reason_in_code`.
+        cfg.issuer.max_ttl_seconds = Some(PAST_ANY_DATE);
+    })
+    .await;
     let open = Harness::start_tweaked(false, |cfg| cfg.token.require_actor_auth = false).await;
     let root = h.mint_root("alice", "planner", &["github:*"]).await;
     let any = h.mint_root("bob", "planner", &["*:*"]).await;

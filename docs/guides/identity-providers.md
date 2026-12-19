@@ -579,7 +579,7 @@ capabilities = [
 
 ID tokens are bearer credentials, bound to the agent that presents them only through `aud`/`azp` (SR-37): a token issued for agent A is refused from agent B with `credential_audience_mismatch`. `nonce` is not checked, because it binds a token to the browser session that requested it and the agent presenting the token here is not that session; the bearer risk remains until sender-constrained tokens exist.
 
-Root tokens last `requested_ttl_seconds`, or `[issuer] default_ttl_seconds` (900 by default), capped at the ID token's remaining lifetime: a root token never outlives the credential it came from. Each credential mints one root token (`replayed` on a second presentation, see [`[[agents]]`](#agents)); the record of used credentials is in the server's database and survives a restart. Prefer short-lived ID tokens.
+Root tokens last `requested_ttl_seconds`, or `[issuer] default_ttl_seconds` (900 by default) when the request names none. Two caps apply, and a longer request is cut down to the lower one, not refused: `[issuer] max_ttl_seconds` (by default the same as `default_ttl_seconds`), and the credential's remaining lifetime, so a root token never outlives the credential it came from. A 10 hour ID token does not give a 10 hour root token. `expires_in` in the answer gives the lifetime granted. To allow longer root tokens, raise `max_ttl_seconds`. Each credential mints one root token (`replayed` on a second presentation, see [`[[agents]]`](#agents)); the record of used credentials is in the server's database and survives a restart. Prefer short-lived ID tokens.
 
 ## Provider recipes
 
@@ -816,7 +816,7 @@ What attenuo checks, beyond the draft where noted:
 - A grant with a `cnf` claim is refused: the draft defines no binding. A grant with a `scope` claim is refused unless the entry maps scopes (`[wag_issuers.scopes]`); then the scopes narrow the ceiling.
 - `nickname` is never read, logged or recorded.
 
-The token lives at most `max_token_ttl_seconds`, `[issuer] default_ttl_seconds` and until the grant's `exp`; no refresh token. Every refusal has a specific code in the [HTTP API errors](../reference/http-api.md#errors); a refused request does not use the grant up.
+The token lives at most `max_token_ttl_seconds`, `[issuer] default_ttl_seconds` (and so `[issuer] max_ttl_seconds`, never below it) and until the grant's `exp`; no refresh token. Every refusal has a specific code in the [HTTP API errors](../reference/http-api.md#errors); a refused request does not use the grant up.
 
 **The workload as principal.** The originating user block names the workload: `subject` is `subject_prefix` + `sub`, `issuer` the WIP, `attributes` the entry's `attribute_claims` plus `mfa = false`. A policy that expects a human treats it as one without a second factor. A claim like `roles` is the WIP's word: a policy that reads it should check `context.originating_user.issuer` too, since another WIP's `roles` need not mean the same. Pick a `subject_prefix` that no IdP's `sub` can start with, so a human user and a workload never share a Cedar `User`.
 
