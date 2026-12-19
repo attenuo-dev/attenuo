@@ -1,6 +1,7 @@
 //! The name rules of `attenuo_core::names`: never panic, and the accepted sets nest the way
-//! the module documents (a server name is a tool name is a call name; every accepted name is
-//! short, ASCII and free of the separators).
+//! the module documents (a server name is a tool name is a call name; a tool name is a server
+//! name unless it is `.` or `..`; every accepted name is short, ASCII and free of the
+//! separators).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -16,8 +17,20 @@ fuzz_target!(|s: &str| {
     let server_pat = check_server_pattern(s).is_ok();
     let call_pat = check_call_pattern(s).is_ok();
 
-    // Server and tool names share one rule.
-    assert_eq!(server, tool);
+    // Server and tool names share one rule, except that a server name is never `.` or `..`
+    // (path dot segments in an upstream's URL).
+    if server {
+        assert!(tool, "a server name must be a tool name: {s:?}");
+    }
+    if tool && !server {
+        assert!(
+            matches!(s, "." | ".."),
+            "a tool name refused as a server name: {s:?}"
+        );
+    }
+    if matches!(s, "." | "..") {
+        assert!(tool && !server, "{s:?}");
+    }
     if tool {
         assert!(call, "a tool name must be a call name: {s:?}");
         assert!(!s.contains('/'));

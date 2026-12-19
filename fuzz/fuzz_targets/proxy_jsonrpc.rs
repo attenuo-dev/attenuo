@@ -55,7 +55,9 @@ use attenuo_core::{
 };
 use attenuo_fuzz::{edge_number, edge_string, json_value};
 use attenuo_proxy::jsonrpc::is_passthrough_method;
-use attenuo_proxy::{AuthDecision, AuthError, Authorizer, ProxyConfig, UpstreamConfig};
+use attenuo_proxy::{
+    AuthDecision, AuthError, Authorizer, ProxyConfig, UpstreamConfig, REASON_LABEL_ERROR,
+};
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -172,7 +174,8 @@ impl Authorizer for FuzzAuth {
         _now: OffsetDateTime,
     ) -> std::result::Result<(), String> {
         if call.tool == FAILING_TOOL {
-            return Err("the record store refused it".into());
+            // The trait's contract: `Err` carries a reason code.
+            return Err(REASON_LABEL_ERROR.into());
         }
         let agent = call
             .chain
