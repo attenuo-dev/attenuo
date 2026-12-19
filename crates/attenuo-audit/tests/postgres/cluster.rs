@@ -723,6 +723,7 @@ const CLASSES: &[(&str, &str, Fenced)] = {
         ("RunState", "add_label", Write),
         ("RunState", "labels", Read),
         ("RunState", "add_spans", Write),
+        ("RunState", "add_message_spans", Write),
         ("RunState", "find_spans", Read),
         ("RunState", "span_count_mismatches", Read),
         ("ApprovalStore", "create_approval", Write),
@@ -809,6 +810,7 @@ const CLASSES: &[(&str, &str, Fenced)] = {
         ("ChangeUnit", "hold_run", Write),
         ("ChangeUnit", "add_label", Write),
         ("ChangeUnit", "add_spans", Write),
+        ("ChangeUnit", "add_message_spans", Write),
         ("ChangeUnit", "create_approval", Write),
         ("ChangeUnit", "decide_approval", Write),
         (
@@ -1181,6 +1183,7 @@ fn call(
         ("RunState", "add_label") => unit(s.add_label(l, &label)),
         ("RunState", "labels") => unit(s.labels(l)),
         ("RunState", "add_spans") => unit(s.add_spans(l, 1, &fp)),
+        ("RunState", "add_message_spans") => unit(s.add_message_spans(l, 1, &fp)),
         ("RunState", "find_spans") => unit(s.find_spans(l, &fp)),
         ("RunState", "span_count_mismatches") => unit(s.span_count_mismatches()),
         ("ApprovalStore", "create_approval") => unit(s.create_approval(&approval())),
@@ -1341,6 +1344,7 @@ fn call(
         ("ChangeUnit", "hold_run") => in_unit(log, |u| u.hold_run(l)),
         ("ChangeUnit", "add_label") => in_unit(log, |u| u.add_label(l, &label)),
         ("ChangeUnit", "add_spans") => in_unit(log, |u| u.add_spans(l, 1, &fp)),
+        ("ChangeUnit", "add_message_spans") => in_unit(log, |u| u.add_message_spans(l, 1, &fp)),
         ("ChangeUnit", "create_approval") => in_unit(log, |u| u.create_approval(&approval())),
         ("ChangeUnit", "decide_approval") => {
             in_unit(log, |u| u.decide_approval("a-1", true, &approver(), t))
