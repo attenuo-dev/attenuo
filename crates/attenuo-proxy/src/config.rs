@@ -26,6 +26,19 @@ pub struct UpstreamConfig {
     /// that names a credential without a resolved one there is not mounted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<CredentialConfig>,
+    /// Relay the `sampling/*` requests this upstream sends to the client on its own (the
+    /// upstream asks the client's model for a completion). Default `false`: each one is
+    /// refused, never relayed. It is recorded as a `deny` with reason
+    /// [`crate::proxy::REASON_UPSTREAM_REQUEST_REFUSED`], and the upstream gets a JSON-RPC
+    /// error for it. `capabilities.sampling` is also removed from the client's `initialize`
+    /// before it goes to this upstream. An allowed one is labelled like any other message of
+    /// the upstream (output labelling, ADR-0009).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_sampling: bool,
+    /// [`UpstreamConfig::allow_sampling`] for `elicitation/*` requests (the upstream asks the
+    /// client's user for input) and `capabilities.elicitation`. Default `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_elicitation: bool,
 }
 
 impl UpstreamConfig {
@@ -35,12 +48,26 @@ impl UpstreamConfig {
             name: name.into(),
             url: url.into(),
             credential: None,
+            allow_sampling: false,
+            allow_elicitation: false,
         }
     }
 
     /// Set [`UpstreamConfig::credential`].
     pub fn with_credential(mut self, credential: CredentialConfig) -> Self {
         self.credential = Some(credential);
+        self
+    }
+
+    /// Set [`UpstreamConfig::allow_sampling`].
+    pub fn with_allow_sampling(mut self, allow: bool) -> Self {
+        self.allow_sampling = allow;
+        self
+    }
+
+    /// Set [`UpstreamConfig::allow_elicitation`].
+    pub fn with_allow_elicitation(mut self, allow: bool) -> Self {
+        self.allow_elicitation = allow;
         self
     }
 }

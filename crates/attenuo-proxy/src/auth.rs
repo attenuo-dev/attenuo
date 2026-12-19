@@ -763,6 +763,51 @@ pub trait Authorizer: Send + Sync {
     /// `proxy_upstream_credential_echoes_total`). Called on the response path, so it must be
     /// cheap. The default discards it.
     fn observe_upstream_credential_echo(&self) {}
+
+    /// Count one request an upstream sent to the client on its own that the proxy refused
+    /// because the upstream's `[[upstreams]]` entry does not allow its kind
+    /// ([`crate::UpstreamConfig::allow_sampling`], [`crate::UpstreamConfig::allow_elicitation`];
+    /// the server's `proxy_upstream_requests_refused_total{kind}`). Called on the response
+    /// path, so it must be cheap. The default discards it.
+    fn observe_upstream_request_refused(&self, kind: UpstreamRequestKind) {
+        let _ = kind;
+    }
+}
+
+/// A kind of request an upstream sends to the client on its own that the proxy relays only
+/// when the upstream's `[[upstreams]]` entry allows it ([`UpstreamRequestKind::of_method`]).
+/// The metric label values are fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UpstreamRequestKind {
+    /// `sampling/*`: the upstream asks the client's model for a completion.
+    Sampling,
+    /// `elicitation/*`: the upstream asks the client's user for input.
+    Elicitation,
+}
+
+impl UpstreamRequestKind {
+    /// Every value, in label order.
+    pub const ALL: [Self; 2] = [Self::Sampling, Self::Elicitation];
+
+    /// The kind of a message whose `method` is `method`: the first `/`-separated segment of
+    /// the method is exactly `sampling` or `elicitation` (case and all). `samplingX/y`, `x/sampling`
+    /// and `Sampling/y` are of no kind.
+    pub fn of_method(method: &str) -> Option<Self> {
+        match method.split('/').next() {
+            Some("sampling") => Some(Self::Sampling),
+            Some("elicitation") => Some(Self::Elicitation),
+            _ => None,
+        }
+    }
+
+    /// The metric label value, and the name of the `[[upstreams]]` key that allows the kind
+    /// without its `allow_` prefix.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sampling => "sampling",
+            Self::Elicitation => "elicitation",
+        }
+    }
 }
 
 /// Where the proxy dropped upstream responses that answer no request it knows of

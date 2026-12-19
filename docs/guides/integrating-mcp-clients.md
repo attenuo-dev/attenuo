@@ -88,6 +88,21 @@ An upstream that copies its request headers into an answer hands the credential 
 
 What this does not do: the credential is the same for every user (no per-user upstream tokens), and attenuo does not get or refresh it with OAuth. Whoever can read the server's files, environment or memory can read it ([threat model](../spec/threat-model.md#what-attenuo-does-not-prevent)).
 
+## Sampling and elicitation from an upstream
+
+An MCP server can send the client requests of its own: `sampling/createMessage` asks the client's model for a completion, and `elicitation/create` asks the client's user for input. The proxy does not relay them unless the server's `[[upstreams]]` entry allows it:
+
+```toml
+[[upstreams]]
+name = "assistant"
+url = "http://127.0.0.1:3002/mcp"
+# This server asks the client's model for completions; we trust it with that.
+allow_sampling = true
+# allow_elicitation = true
+```
+
+Both keys are `false` by default. Without one, a request of that kind never reaches your client: the proxy records it as a `deny` with reason `upstream_request_refused` and sends the server a JSON-RPC error for it (`-32003`, `data.code` `upstream_request_refused`), so the server is not left waiting. This holds on the `GET` listen stream and inside the answer to a call. The proxy also removes `sampling` (or `elicitation`) from the capabilities of your `initialize` before it reaches such a server, so a server that checks them does not ask. Notifications are not affected. With the key on, the requests reach your client and are labelled like the rest of the server's output: they taint the run ([output labelling](../design/output-labelling.md)). The switch is per server: allowing it for one does not allow it for another. Keys and details: [configuration](../reference/config.md#upstreams).
+
 ## OAuth discovery
 
 The MCP authorization specification describes how a client finds out where to get a token. attenuo implements the discovery part when `[oauth_discovery]` is on, which it is by default when `[server] public_url` is set, has no path, and `[issuer] issuer` is the same URL ([config](../reference/config.md#oauthdiscovery), [ADR-0031](../decisions/0031-mcp-oauth-discovery.md)).

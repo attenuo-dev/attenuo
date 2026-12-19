@@ -243,7 +243,7 @@ pub mod fuzzing {
 pub use auth::{
     is_challenge_url, ApprovalTicket, AuthDecision, AuthError, Authenticated, Authorizer,
     CallContext, ClientCertThumbprint, DeclinedApproval, DroppedResponsesOn, RequestAuth,
-    META_APPROVAL_KEY, REASON_APPROVAL_REQUIRED, REASON_LABEL_ERROR,
+    UpstreamRequestKind, META_APPROVAL_KEY, REASON_APPROVAL_REQUIRED, REASON_LABEL_ERROR,
 };
 pub use config::{ExtAuthzRoute, InvalidChallengeUrl, ProxyConfig, UpstreamClient, UpstreamConfig};
 pub use credential::{
@@ -260,7 +260,8 @@ pub use proxy::{
     REASON_INVALID_NAME, REASON_REQUEST_TOO_LARGE, REASON_SESSION_MISMATCH,
     REASON_SESSION_REGISTRY_FULL, REASON_TOOL_NOT_LISTED, REASON_TOO_MANY_AWAITED,
     REASON_TOO_MANY_SESSIONS, REASON_UPSTREAM_AUTH_REFUSED, REASON_UPSTREAM_BODY_TOO_LARGE,
-    REASON_UPSTREAM_NOT_EVENT_STREAM, REASON_UPSTREAM_TIMEOUT, REASON_UPSTREAM_UNREACHABLE,
+    REASON_UPSTREAM_NOT_EVENT_STREAM, REASON_UPSTREAM_REQUEST_REFUSED, REASON_UPSTREAM_TIMEOUT,
+    REASON_UPSTREAM_UNREACHABLE,
 };
 pub use resource::{ResourceBinding, REASON_RESOURCE_MISMATCH, REASON_RESOURCE_REQUIRED};
 pub use screen::ListFilterMode;

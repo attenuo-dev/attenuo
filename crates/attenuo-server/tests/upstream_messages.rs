@@ -129,7 +129,11 @@ impl Harness {
             .into_owned();
         cfg.policy.policies_path = Some(policy_path);
         cfg.policy.catalog = catalog;
-        cfg.upstreams = vec![UpstreamConfig::new("github", upstream_task.url("/mcp"))];
+        // Its sampling and elicitation requests are allowed: most tests here are about how
+        // what an upstream may send is labelled.
+        cfg.upstreams = vec![UpstreamConfig::new("github", upstream_task.url("/mcp"))
+            .with_allow_sampling(true)
+            .with_allow_elicitation(true)];
         cfg.admin.token = Some(ADMIN.into());
         cfg.dev.allow_root_mint = true;
         tweak(&mut cfg);
@@ -771,4 +775,184 @@ async fn a_message_the_specification_fixes_whole_does_not_taint() {
         .await;
     assert!(asked_for_approval(&v), "{v}");
     message_record(&h.records().await, "ping");
+}
+
+/// The answers the client side sent to `upstream` (an error for each refused request), once
+/// `n` came.
+async fn answers_to(upstream: &FakeMcpServer, n: usize) -> Vec<(Option<String>, Value)> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let got = upstream.recorded_answers();
+        if got.len() >= n {
+            return got;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the upstream got {} answers, not {n}: {got:?}",
+            got.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Without `allow_sampling` (the default), a sampling request on the listen stream is not
+/// relayed, does not taint the run, is recorded as a deny with its own reason and counted, and
+/// the upstream gets a JSON-RPC error for it in the session.
+#[tokio::test]
+async fn an_upstream_request_is_refused_by_default_and_recorded() {
+    let h = Harness::start_with(
+        TAINT_POLICY,
+        FakeMcpServer::new(&["read_web", "delete_repo"])
+            .with_listen_messages(vec![sampling(), listen_note()]),
+        catalog(&["notifications/message"]),
+        |cfg| cfg.upstreams[0] = UpstreamConfig::new("github", cfg.upstreams[0].url.clone()),
+        attenuo_core::clock::system_clock(),
+    )
+    .await;
+    let token = h.root().await;
+    let sid = h.initialize(&token).await;
+    assert_eq!(h.listen(&token, &sid, 1).await, vec![listen_note()]);
+    // Nothing untrusted reached the run: the destructive call is decided untainted.
+    let v = h
+        .call(
+            &token,
+            Some(&sid),
+            "delete_repo",
+            json!({"repo": "alice/site"}),
+        )
+        .await;
+    assert!(v.get("result").is_some(), "{v}");
+    let records = h.records().await;
+    assert!(
+        !records
+            .iter()
+            .any(|r| r["kind"] == "tool_result" && r["tool"] == "sampling/createMessage"),
+        "{records:#?}"
+    );
+    let refused: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["reason"] == "upstream_request_refused")
+        .collect();
+    assert_eq!(refused.len(), 1, "{records:#?}");
+    assert_eq!(refused[0]["decision"], "deny");
+    assert_eq!(refused[0]["server"], "github");
+    assert_eq!(refused[0]["tool"], "sampling/createMessage");
+    let call = records
+        .iter()
+        .find(|r| r["kind"] == "decision" && r["tool"] == "delete_repo")
+        .unwrap();
+    assert_eq!(refused[0]["chain_id"], call["chain_id"]);
+    assert_eq!(
+        metric(
+            &h,
+            "attenuo_proxy_upstream_requests_refused_total{kind=\"sampling\"}"
+        ),
+        1
+    );
+    assert_eq!(
+        metric(
+            &h,
+            "attenuo_decisions_total{decision=\"deny\",reason=\"upstream_request_refused\"}"
+        ),
+        1
+    );
+    let answers = answers_to(&h.upstream, 1).await;
+    assert_eq!(answers[0].0.as_deref(), Some(sid.as_str()));
+    assert_eq!(answers[0].1["id"], "srv-1");
+    assert_eq!(
+        answers[0].1["error"]["data"]["code"],
+        "upstream_request_refused"
+    );
+}
+
+/// Two upstreams in one server: the one whose entry allows sampling has its request relayed,
+/// tainting the run and fingerprinted as any untrusted output; the other's is refused, and
+/// does neither.
+#[tokio::test]
+async fn allowing_sampling_on_one_upstream_does_not_allow_it_on_another() {
+    let other = FakeMcpServer::new(&["read_web", "delete_repo"]);
+    let other_task = other.spawn().await.unwrap();
+    let other_url = other_task.url("/mcp");
+    // The destructive tool's own output is trusted, so only the sampling request can taint.
+    let mut cat = catalog(&["delete_repo"]);
+    let github = cat["github"].clone();
+    cat.insert("other".to_string(), github);
+    let h = Harness::start_with(
+        TAINT_POLICY,
+        FakeMcpServer::new(&["read_web", "delete_repo"]),
+        cat,
+        move |cfg| {
+            cfg.upstreams
+                .push(UpstreamConfig::new("other", other_url.clone()))
+        },
+        attenuo_core::clock::system_clock(),
+    )
+    .await;
+    let body = format!("event: message\ndata: {}\n\n", sampling());
+    h.upstream
+        .set_answer("tools/call", Some(("text/event-stream", &body)));
+    other.set_answer("tools/call", Some(("text/event-stream", &body)));
+    let resp = h
+        .client
+        .post(h.server.url("/admin/root-token"))
+        .bearer_auth(ADMIN)
+        .json(&json!({"subject": "alice", "issuer": "https://idp.example",
+                      "agent": "planner", "capabilities": ["github:*", "other:*"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let token = resp.json::<Value>().await.unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let read = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "read_web", "arguments": {}}});
+
+    // On `other` (no switch) it is refused: nothing relayed, nothing tainted.
+    let resp = h
+        .client
+        .post(h.server.url("/mcp/other"))
+        .bearer_auth(&token)
+        .header("accept", "application/json, text/event-stream")
+        .json(&read)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(messages(&resp.text().await.unwrap()), Vec::<Value>::new());
+    answers_to(&other, 1).await;
+    h.upstream.set_answer("tools/call", None);
+    let v = h
+        .call(&token, None, "delete_repo", json!({"repo": "alice/site"}))
+        .await;
+    assert!(v.get("result").is_some(), "{v}");
+
+    // On `github` (switch on) it is relayed and labelled: the run is tainted.
+    h.upstream
+        .set_answer("tools/call", Some(("text/event-stream", &body)));
+    assert_eq!(h.rpc(&token, None, read).await, vec![sampling()]);
+    h.upstream.set_answer("tools/call", None);
+    let v = h
+        .call(&token, None, "delete_repo", json!({"repo": "alice/site"}))
+        .await;
+    assert!(asked_for_approval(&v), "{v}");
+
+    let records = h.records().await;
+    let labelled = message_record(&records, "sampling/createMessage");
+    assert_eq!(labelled["server"], "github");
+    assert_eq!(labelled["result"]["label"], "untrusted");
+    assert!(labelled["result"]["fingerprints"].as_u64().unwrap() > 0);
+    assert_eq!(
+        decision_of(&records, &v)["labels"]["tainted_by"],
+        json!([labelled["seq"]])
+    );
+    let refused: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["reason"] == "upstream_request_refused")
+        .collect();
+    assert_eq!(refused.len(), 1, "{records:#?}");
+    assert_eq!(refused[0]["server"], "other");
+    // `github` got no refusal.
+    assert!(h.upstream.recorded_answers().is_empty());
 }

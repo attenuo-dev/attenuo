@@ -15,7 +15,7 @@ use attenuo_audit::{AppendStats, SignerStats, WalStats};
 use attenuo_core::{LimitKind, OutputLabel};
 use attenuo_proxy::guard::STREAM_END_TOOL;
 use attenuo_proxy::records::is_lease_refusal_tool;
-use attenuo_proxy::{DroppedResponsesOn, Stage, StreamEndCause};
+use attenuo_proxy::{DroppedResponsesOn, Stage, StreamEndCause, UpstreamRequestKind};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{header, HeaderValue};
 use axum::middleware::Next;
@@ -370,6 +370,9 @@ pub struct Metrics {
     /// Upstream responses dropped because they answer no awaited request, by
     /// [`DroppedResponsesOn::ALL`] index.
     responses_dropped: [AtomicU64; DroppedResponsesOn::ALL.len()],
+    /// Requests an upstream sent on its own that the proxy refused (`[[upstreams]]`
+    /// `allow_sampling`, `allow_elicitation`), by [`UpstreamRequestKind::ALL`] index.
+    upstream_requests_refused: [AtomicU64; UpstreamRequestKind::ALL.len()],
     /// `[limits]`: requests refused by the in-flight cap, by a rate limit (by
     /// [`RateLimitedBy`] and [`RateLimitCause`]), and past a deadline (by [`TimeoutKind`]).
     requests_shed: AtomicU64,
@@ -520,6 +523,7 @@ impl Default for Metrics {
             upstream_credential_echoes: AtomicU64::default(),
             upstream_messages_withheld: AtomicU64::default(),
             responses_dropped: Default::default(),
+            upstream_requests_refused: Default::default(),
             requests_shed: AtomicU64::default(),
             rate_limited: Default::default(),
             request_timeouts: Default::default(),
@@ -2071,6 +2075,7 @@ impl Metrics {
         self.render_upstream_credentials(&mut out);
         self.render_upstream_messages_withheld(&mut out);
         self.render_responses_dropped(&mut out);
+        self.render_upstream_requests_refused(&mut out);
         if self.console_sso.load(Ordering::Relaxed) {
             header_lines(
                 &mut out,
@@ -3049,6 +3054,34 @@ impl Metrics {
         }
     }
 
+    /// Count one request an upstream sent on its own that the proxy refused, of `kind`.
+    pub fn upstream_request_refused(&self, kind: UpstreamRequestKind) {
+        if let Some(i) = UpstreamRequestKind::ALL.iter().position(|k| *k == kind) {
+            self.upstream_requests_refused[i].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn render_upstream_requests_refused(&self, out: &mut String) {
+        header_lines(
+            out,
+            "proxy_upstream_requests_refused_total",
+            "Requests an upstream sent to the client on its own that the proxy refused and did \
+             not relay, because the upstream's [[upstreams]] entry does not allow their kind \
+             (allow_sampling, allow_elicitation). Every refusal is counted; the deny records \
+             with reason upstream_request_refused are bounded by the record window. By kind: \
+             sampling, elicitation.",
+            "counter",
+        );
+        for (i, kind) in UpstreamRequestKind::ALL.iter().enumerate() {
+            let n = self.upstream_requests_refused[i].load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "{PREFIX}_proxy_upstream_requests_refused_total{{kind=\"{}\"}} {n}",
+                kind.as_str()
+            );
+        }
+    }
+
     fn render_responses_dropped(&self, out: &mut String) {
         header_lines(
             out,
@@ -3218,6 +3251,21 @@ mod tests {
             assert!(text.contains(&line), "{line}");
         }
         assert!(text.contains("# TYPE attenuo_proxy_responses_dropped_total counter\n"));
+    }
+
+    /// Refused upstream requests are counted by kind, every kind shown.
+    #[test]
+    fn refused_upstream_requests_are_counted_by_kind() {
+        let m = Metrics::new();
+        m.upstream_request_refused(UpstreamRequestKind::Sampling);
+        m.upstream_request_refused(UpstreamRequestKind::Sampling);
+        let text = m.render();
+        for (kind, n) in [("sampling", 2), ("elicitation", 0)] {
+            let line =
+                format!("attenuo_proxy_upstream_requests_refused_total{{kind=\"{kind}\"}} {n}\n");
+            assert!(text.contains(&line), "{line}");
+        }
+        assert!(text.contains("# TYPE attenuo_proxy_upstream_requests_refused_total counter\n"));
     }
 
     #[test]

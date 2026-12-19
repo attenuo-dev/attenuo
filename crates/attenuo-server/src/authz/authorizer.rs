@@ -817,6 +817,10 @@ impl Authorizer for ServerAuthorizer {
     fn observe_dropped_responses(&self, on: attenuo_proxy::DroppedResponsesOn, n: usize) {
         self.pipeline.metrics().responses_dropped(on, n);
     }
+
+    fn observe_upstream_request_refused(&self, kind: attenuo_proxy::UpstreamRequestKind) {
+        self.pipeline.metrics().upstream_request_refused(kind);
+    }
 }
 
 /// What the proxy is told of a pipeline decision.

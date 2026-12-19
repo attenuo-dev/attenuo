@@ -125,6 +125,10 @@ pub struct RecordedRequest {
     pub headers: HeaderMap,
 }
 
+/// A message without a string `method` that came to a [`FakeMcpServer`] in a `POST` (a
+/// client's answer to a request of the server), with the `Mcp-Session-Id` it came with.
+pub type ClientAnswer = (Option<String>, Value);
+
 /// A minimal Streamable HTTP MCP server: `initialize`, `tools/list`, `tools/call`,
 /// `resources/list`, `resources/templates/list`, `prompts/list` (all optionally paginated),
 /// notifications, batches. Mounted at `POST /mcp`; `DELETE /mcp` ends a session and is recorded
@@ -193,6 +197,11 @@ pub struct FakeMcpServer {
     last_event_ids: Arc<Mutex<Vec<String>>>,
     /// Every request received, with its headers, in order.
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    /// Every message without a string `method` received in a `POST` (a client's answer to a
+    /// request of the server), with the session id it came with, in order.
+    answers: Arc<Mutex<Vec<ClientAnswer>>>,
+    /// Every message with a string `method` received in a `POST`, whole, in order.
+    received: Arc<Mutex<Vec<Value>>>,
     /// A header every request must carry with this exact value, or get `401`, like an
     /// upstream that checks its own credential.
     required_header: Option<(String, String)>,
@@ -246,6 +255,8 @@ impl FakeMcpServer {
             held: Arc::new(Mutex::new(None)),
             lost_answer: Arc::new(Mutex::new(None)),
             requests: Arc::new(Mutex::new(Vec::new())),
+            answers: Arc::new(Mutex::new(Vec::new())),
+            received: Arc::new(Mutex::new(Vec::new())),
             required_header: None,
             record: true,
         }
@@ -270,6 +281,19 @@ impl FakeMcpServer {
     /// Every HTTP request received, with its method and headers, in order.
     pub fn recorded_requests(&self) -> Vec<RecordedRequest> {
         self.requests.lock().expect("requests mutex").clone()
+    }
+
+    /// Every message without a string `method` that came in a `POST` (a client's answer to a
+    /// request of this server, such as an error), with the `Mcp-Session-Id` it came with, in
+    /// order.
+    pub fn recorded_answers(&self) -> Vec<ClientAnswer> {
+        self.answers.lock().expect("answers mutex").clone()
+    }
+
+    /// Every message with a string `method` that came in a `POST` (a request or a
+    /// notification of the client), whole, as the server got it, in order.
+    pub fn received_messages(&self) -> Vec<Value> {
+        self.received.lock().expect("received mutex").clone()
     }
 
     /// Serve a `GET` listen stream (one `notifications/message` event, then open until the
@@ -579,12 +603,24 @@ impl FakeMcpServer {
 
     fn respond_one(&self, msg: &Value, session_id: Option<&str>) -> Option<Value> {
         let id = id_of(msg);
-        let method = method_of(msg)?;
+        let Some(method) = method_of(msg) else {
+            if self.record {
+                self.answers
+                    .lock()
+                    .expect("answers mutex")
+                    .push((session_id.map(str::to_owned), msg.clone()));
+            }
+            return None;
+        };
         if self.record {
             self.methods
                 .lock()
                 .expect("methods mutex")
                 .push(method.to_owned());
+            self.received
+                .lock()
+                .expect("received mutex")
+                .push(msg.clone());
         }
         if !is_request(msg) {
             // notification: no response
@@ -986,6 +1022,8 @@ pub struct StaticAuthorizer {
     messages: Arc<Mutex<Vec<RecordedMessage>>>,
     /// Methods whose messages [`Authorizer::record_upstream_message`] fails to record.
     fail_messages: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Kinds reported through [`Authorizer::observe_upstream_request_refused`], in order.
+    refused_requests: Arc<Mutex<Vec<crate::auth::UpstreamRequestKind>>>,
 }
 
 /// A message reported through [`Authorizer::record_upstream_message`] to a
@@ -1111,6 +1149,15 @@ impl StaticAuthorizer {
     pub fn credential_echoes(&self) -> usize {
         self.credential_echoes
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The kinds of the upstream requests the proxy refused, in order
+    /// ([`Authorizer::observe_upstream_request_refused`]).
+    pub fn refused_requests(&self) -> Vec<crate::auth::UpstreamRequestKind> {
+        self.refused_requests
+            .lock()
+            .expect("refused requests mutex")
+            .clone()
     }
 
     /// How many responses the proxy dropped for answering no request it knows of, on `POST`
@@ -1517,6 +1564,13 @@ impl Authorizer for StaticAuthorizer {
     fn observe_upstream_credential_echo(&self) {
         self.credential_echoes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn observe_upstream_request_refused(&self, kind: crate::auth::UpstreamRequestKind) {
+        self.refused_requests
+            .lock()
+            .expect("refused requests mutex")
+            .push(kind);
     }
 }
 

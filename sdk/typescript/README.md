@@ -1082,7 +1082,7 @@ cd sdk/typescript && npm run build && ATTENUO_INTEGRATION=1 npm test
 
 ## Not done
 
-- `callToolStream` yields server-initiated requests (sampling, elicitation) but cannot answer them, and does not resume a broken stream with `Last-Event-ID` (it keeps the id on each event). Use the MCP client for those.
+- `callToolStream` yields server-initiated requests (sampling, elicitation) but cannot answer them, and does not resume a broken stream with `Last-Event-ID` (it keeps the id on each event). Use the MCP client for those. Through attenuo such requests reach the client only from an upstream whose `[[upstreams]]` entry allows them (`allow_sampling`, `allow_elicitation`, off by default).
 - The detached `ou_sig` over the user block is not checked locally; the server checks it on every request.
 - Hop-0 exchange was run once against Keycloak 26.8.2 in dev mode on loopback (`scripts/live-keycloak-smoke.sh`, not part of CI); not against a hosted IdP.
 - Browsers: nothing here is Node-only, but only Node 20 and 22 are tested.
