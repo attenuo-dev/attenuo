@@ -24,7 +24,6 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use time::Duration;
 
 use super::extract::Body;
 use super::{
@@ -54,7 +53,8 @@ pub struct RootTokenRequest {
     /// empty; otherwise attenuated against the matching grant, which it defaults to.
     #[serde(default)]
     pub capabilities: Option<Vec<CapSpec>>,
-    /// Token lifetime in seconds; `[issuer] default_ttl_seconds` when absent.
+    /// Token lifetime in seconds; `[issuer] default_ttl_seconds` when absent, and at most
+    /// `[issuer] max_ttl_seconds` (a longer one is cut down to it).
     #[serde(default)]
     pub ttl_seconds: Option<u64>,
     /// User attributes, merged over the grant's; a request may add an attribute but not change
@@ -136,9 +136,6 @@ fn mint_root_sync(
         now,
     )?;
     let binding = crate::cert_binding::Binding::of(cnf.as_ref());
-    let ttl = req
-        .ttl_seconds
-        .map(|s| Duration::seconds(i64::try_from(s).unwrap_or(i64::MAX)));
     let user = OriginatingUser {
         subject: req.subject.clone(),
         issuer: req.issuer.clone(),
@@ -147,6 +144,8 @@ fn mint_root_sync(
     };
     // One snapshot of the issuer's keys to sign and register the token with.
     let keys = tenant.keys();
+    // At most `[issuer] max_ttl_seconds`, as at `POST /token`: a longer request is cut down.
+    let ttl = Some(keys.root_ttl(req.ttl_seconds));
     let issued = keys
         .issuer
         .issue_root_with(

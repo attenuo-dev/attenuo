@@ -8,6 +8,8 @@ Every hop in a chain carries a lease id. The server keeps a small registry of le
 
 A lease is created when its token is issued. Its expiry is the earlier of "now plus the lease interval" and the token's own expiry. The interval is `[issuer] lease_interval_seconds`, 300 seconds by default.
 
+The token's own expiry is fixed when it is minted. A root token lives what the request asks for, or `[issuer] default_ttl_seconds` (900 seconds) when it asks for nothing. It never lives longer than `[issuer] max_ttl_seconds` (the same as `default_ttl_seconds` unless set), nor past the expiry of the credential it was minted from. A longer request is cut down, and `expires_in` in the answer says what was granted. An exchanged token never outlives its parent, so no token in a chain outlives its root.
+
 ## Checked on every request
 
 Before policy runs, the server checks every lease in the chain. A lease must be known, not revoked and not expired. If any check fails, the call is denied with one of these reasons: `lease_revoked`, `lease_expired` or `lease_unknown`. The token can still verify as a JWT. It makes no difference.

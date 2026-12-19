@@ -54,7 +54,7 @@ clock_skew_seconds = 60                           # default
 | `jwks_url` | Where to fetch signing keys. When absent, attenuo reads `jwks_uri` from `<issuer>/.well-known/openid-configuration`. Every key fetch must be `https://` (plain `http://` is accepted only for a loopback host, for local testing), and redirects are not followed, so give the final URL. |
 | `ca_pem_path` | Optional. A PEM file of CA certificates that this entry's key fetches (discovery, JWKS, the refetch on an unknown `kid`) trust in addition to the built-in web PKI roots, for an IdP whose certificate a private CA issued. See [Private CAs for key URLs](#private-cas-for-key-urls). |
 | `allowed_algs` | Accepted JWS algorithms. Asymmetric only: `RS256`, `RS384`, `RS512`, `ES256`, `ES384`, `PS256` and so on. A symmetric algorithm such as `HS256` is refused when the config loads. |
-| `attribute_claims` | Claims copied verbatim into `originating_user.attributes`, when present and not null. |
+| `attribute_claims` | Claims copied verbatim into `originating_user.attributes`, when present and not null. At many providers `email` is text the account chose until the provider has verified it, so a policy should not trust `email` alone: list `email_verified` too and check that it is `true` wherever a policy reads `email`. The server logs a warning at start for an entry that copies `email` without `email_verified` (the default list does). |
 | `jwks_ttl_seconds` | How long fetched keys are used before refetching. A token with an unknown `kid` triggers one early refetch, at most once per 30 seconds. |
 | `clock_skew_seconds` | Leeway for `exp`, `iat` and `nbf`. |
 | `tenant` | Optional. For a multi-tenant issuer: the tenant whose users this entry trusts. An ID-JAG must then carry a `tenant` claim equal to it, else `missing_claim` or `tenant_mismatch` ([ID-JAG](#id-jag)). ID tokens are not affected. Unset by default: `tenant` is not checked. |
@@ -579,7 +579,7 @@ capabilities = [
 
 ID tokens are bearer credentials, bound to the agent that presents them only through `aud`/`azp` (SR-37): a token issued for agent A is refused from agent B with `credential_audience_mismatch`. `nonce` is not checked, because it binds a token to the browser session that requested it and the agent presenting the token here is not that session; the bearer risk remains until sender-constrained tokens exist.
 
-Root tokens last `requested_ttl_seconds`, or `[issuer] default_ttl_seconds` (900 by default), capped at the ID token's remaining lifetime: a root token never outlives the credential it came from. Each credential mints one root token (`replayed` on a second presentation, see [`[[agents]]`](#agents)); the record of used credentials is in the server's database and survives a restart. Prefer short-lived ID tokens.
+Root tokens last `requested_ttl_seconds`, or `[issuer] default_ttl_seconds` (900 by default) when the request names none. Two caps apply, and a longer request is cut down to the lower one, not refused: `[issuer] max_ttl_seconds` (by default the same as `default_ttl_seconds`), and the credential's remaining lifetime, so a root token never outlives the credential it came from. A 10 hour ID token does not give a 10 hour root token. `expires_in` in the answer gives the lifetime granted. To allow longer root tokens, raise `max_ttl_seconds`. Each credential mints one root token (`replayed` on a second presentation, see [`[[agents]]`](#agents)); the record of used credentials is in the server's database and survives a restart. Prefer short-lived ID tokens.
 
 ## Provider recipes
 
@@ -816,7 +816,7 @@ What attenuo checks, beyond the draft where noted:
 - A grant with a `cnf` claim is refused: the draft defines no binding. A grant with a `scope` claim is refused unless the entry maps scopes (`[wag_issuers.scopes]`); then the scopes narrow the ceiling.
 - `nickname` is never read, logged or recorded.
 
-The token lives at most `max_token_ttl_seconds`, `[issuer] default_ttl_seconds` and until the grant's `exp`; no refresh token. Every refusal has a specific code in the [HTTP API errors](../reference/http-api.md#errors); a refused request does not use the grant up.
+The token lives at most `max_token_ttl_seconds`, `[issuer] default_ttl_seconds` (and so `[issuer] max_ttl_seconds`, never below it) and until the grant's `exp`; no refresh token. Every refusal has a specific code in the [HTTP API errors](../reference/http-api.md#errors); a refused request does not use the grant up.
 
 **The workload as principal.** The originating user block names the workload: `subject` is `subject_prefix` + `sub`, `issuer` the WIP, `attributes` the entry's `attribute_claims` plus `mfa = false`. A policy that expects a human treats it as one without a second factor. A claim like `roles` is the WIP's word: a policy that reads it should check `context.originating_user.issuer` too, since another WIP's `roles` need not mean the same. Pick a `subject_prefix` that no IdP's `sub` can start with, so a human user and a workload never share a Cedar `User`.
 

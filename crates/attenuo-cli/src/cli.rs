@@ -841,7 +841,8 @@ pub(crate) struct RootArgs {
     /// Repeatable; plain `server:tool` values may also be comma-separated. Omit to take the server's `[[root_grants]]` ceiling.
     #[arg(long = "cap")]
     pub caps: Vec<String>,
-    /// Requested lifetime in seconds.
+    /// Requested lifetime in seconds; at most the server's `[issuer] max_ttl_seconds` (a longer
+    /// one is cut down to it).
     #[arg(long)]
     pub ttl_seconds: Option<u64>,
     /// User attribute `key=value` (`key:=json` for non-strings). Repeatable.
@@ -1060,7 +1061,7 @@ pub(crate) struct ExchangeArgs {
     #[arg(long = "resource", value_name = "URL")]
     pub resources: Vec<String>,
     /// Requested lifetime in seconds (clamped to the parent's expiry; at hop 0, to the
-    /// credential's).
+    /// credential's and to the server's `[issuer] max_ttl_seconds`).
     #[arg(long)]
     pub ttl_seconds: Option<u64>,
     /// Bind the new token to this DPoP key (a private JWK from `attenuo key gen --dpop`): a

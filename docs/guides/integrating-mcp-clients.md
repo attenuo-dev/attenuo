@@ -487,7 +487,7 @@ The CLI does the same: `ATTENUO_TOKEN="$TOKEN" attenuo authzen eval --upstream g
 - Treat `-32003` as a decision. Branch on `data.reason`. Never retry blindly.
 - Log `decision_id`.
 - Renew your lease at a third of the interval, and stop on `lease_revoked`. The Python (`TokenRefresher`) and TypeScript (`TokenRefresher`) SDKs do this, and re-exchange before `exp`, for you.
-- Refresh the root token before it expires. Tokens last `default_ttl_seconds` (900 by default). A parent token delegates to a given actor once, so a refresh needs a fresh subject token, not the same one again.
+- Refresh the root token before it expires. Tokens last `default_ttl_seconds` (900 by default), or what the request asks for up to `[issuer] max_ttl_seconds`. A parent token delegates to a given actor once, so a refresh needs a fresh subject token, not the same one again.
 - Hand sub-agents the narrowest token that does the job, with the shortest TTL that does the job.
 - Where a workload identity exists (SPIFFE, a cloud workload token), authenticate exchanges with an `actor_token` rather than a shared secret, one fresh token per exchange. Set `may_act` on tokens meant for one specific sub-agent.
 - Keep tokens out of prompts, tool arguments and logs. A token in a model's context can be leaked by the model.
