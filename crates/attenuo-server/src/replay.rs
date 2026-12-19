@@ -787,6 +787,7 @@ mod tests {
                     decision_id: None,
                     retry_after: None,
                     extra: None,
+                    failed_client: Default::default(),
                 }
             );
             assert_eq!(
@@ -800,6 +801,7 @@ mod tests {
                     decision_id: None,
                     retry_after: None,
                     extra: None,
+                    failed_client: Default::default(),
                 }
             );
         }

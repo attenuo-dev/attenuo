@@ -611,12 +611,17 @@ request_body_timeout_seconds = 30
 # /admin/*; past it, 503 request_timeout.
 request_timeout_seconds = 60
 # Per-caller rate limits, per minute, off (0) by default: POST /token per authenticated
-# agent, POST /token that authenticated no agent per peer address (behind a reverse proxy
-# every caller shares its address), /mcp/{server} per run (root lease), and AuthZEN action
-# search (POST /access/v1/search/action, one `search` audit record each) per run in a table of its own. Over:
-# 429 with Retry-After. Pick a few times the busiest legitimate rate.
+# agent, /mcp/{server} per run (root lease), and AuthZEN action search (POST
+# /access/v1/search/action, one `search` audit record each) per run in a table of its own.
+# Over: 429 with Retry-After. Pick a few times the busiest legitimate rate.
 token_requests_per_minute = 0
-token_unauthenticated_requests_per_minute = 0
+# Failed sign-ins per peer address, on by default: POST /token requests that authenticated
+# no agent, and admin bearer tokens that are no admin credential (a request that signs in is
+# never counted). Behind a reverse proxy, load balancer or NAT every caller shares its
+# address. Over: 429 with Retry-After, for every request from the address until the minute
+# ends. 0 turns each off.
+token_unauthenticated_requests_per_minute = 1200
+admin_failed_auth_per_minute = 60
 mcp_requests_per_minute = 0
 authzen_search_requests_per_minute = 0
 # Callers each rate limit tracks; when all are inside their minute a new one is refused.

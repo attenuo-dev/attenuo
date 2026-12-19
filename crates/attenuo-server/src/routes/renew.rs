@@ -195,6 +195,8 @@ fn own_lease_refused(reason: &'static str) -> Failure {
 
 /// The renewal once the token (and its DPoP proof) verified: every refusal from here on that
 /// the caller caused is a [`Failure::Refused`].
+// A refusal is rare and answered once: it is not boxed, as elsewhere in the routes.
+#[allow(clippy::result_large_err)]
 fn renew_verified(
     state: &AppState,
     tenant: &TenantState,

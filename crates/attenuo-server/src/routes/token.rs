@@ -667,6 +667,8 @@ struct Verified<'a> {
 
 /// The exchange once the subject token (and its DPoP proof) verified: every refusal the
 /// caller caused from here on is a [`Failure::Refused`].
+// A refusal is rare and answered once: it is not boxed, as elsewhere in the routes.
+#[allow(clippy::result_large_err)]
 fn exchange_verified(
     state: &AppState,
     tenant: &TenantState,
