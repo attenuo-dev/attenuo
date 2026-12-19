@@ -927,14 +927,14 @@ fn warn_unusable_id_token(
         IntakeError::CritHeader(why) => ("crit_header", *why),
         _ => return false,
     };
-    let Some(left_out) = limit.allow(&format!("{issuer}\u{0}{reason}")) else {
+    let Some(suppressed) = limit.allow(&format!("{issuer}\u{0}{reason}")) else {
         return false;
     };
     tracing::warn!(
         issuer = %issuer,
         reason,
         rule,
-        left_out,
+        suppressed,
         "console sign-in refused: the provider's ID token cannot be used; fix it at the provider"
     );
     true
