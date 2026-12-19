@@ -49,13 +49,15 @@ use super::{
 };
 use crate::auth::{Authenticated, Authorizer, UpstreamRequestKind};
 use crate::jsonrpc::{attenuo_error, id_of, is_request, method_of, CODE_DENIED};
+use crate::log_window::{bounded_error, bounded_warn, LogWindow};
 use crate::records::{Admission, RecordWindow};
 use crate::session::session_tag;
 
 /// How many refusals the proxy may be sending to one upstream at once. Past it a refused
 /// request is still withheld, recorded and counted, but its answer is not sent (a `warn` log
 /// line says so): an upstream that sends requests faster than it takes their answers cannot
-/// make the proxy hold more open requests to it.
+/// make the proxy hold more open requests to it. That line, and the line of each refusal, is
+/// written at warn level once per upstream and window ([`crate::log_window`]).
 pub(crate) const MAX_ANSWERS_IN_FLIGHT: usize = 16;
 
 impl Upstream {
@@ -123,6 +125,8 @@ pub(crate) struct UpstreamRequests {
     authorizer: Arc<dyn Authorizer>,
     records: Arc<RecordWindow>,
     clock: Arc<dyn attenuo_core::Clock>,
+    /// The bound on the warnings this upstream's requests write ([`crate::log_window`]).
+    logs: Arc<LogWindow>,
     /// How long the error sent to the upstream may take
     /// ([`crate::ProxyConfig::upstream_response_timeout`]).
     timeout: Duration,
@@ -150,6 +154,7 @@ impl UpstreamRequests {
             authorizer: state.authorizer.clone(),
             records: state.upstream_request_records.clone(),
             clock: state.clock.clone(),
+            logs: state.logs.clone(),
             timeout: state.response_timeout,
         }
     }
@@ -168,8 +173,11 @@ impl UpstreamRequests {
         let tool = recorded_name(method_of(msg).unwrap_or_default());
         self.authorizer.observe_upstream_request_refused(kind);
         let decision_id = self.record(tool).await;
-        // `tool` is a fixed name; the server name is the operator's.
-        tracing::warn!(
+        // `tool` is a fixed name; the server name is the operator's. At the upstream's pace:
+        // one warn line per upstream, kind and window.
+        bounded_warn!(
+            self.logs
+                .admit(&format!("upstream_request\0{}\0{}", self.server, kind.as_str())),
             server = ?self.server,
             method = tool,
             kind = kind.as_str(),
@@ -219,7 +227,9 @@ impl UpstreamRequests {
             None => {
                 // Not in the log: open no window on it, so the next refusal is recorded.
                 self.records.forget(&key, tool, reason);
-                tracing::error!(
+                bounded_error!(
+                    self.logs
+                        .admit(&format!("upstream_request_unrecorded\0{}", self.server)),
                     server = ?self.server,
                     method = tool,
                     "upstream request refused, record not written"
@@ -234,7 +244,9 @@ impl UpstreamRequests {
     /// the body the request came in is not held up; the upstream's reply is dropped unread.
     fn answer(&self, id: Value, kind: UpstreamRequestKind) {
         let Ok(permit) = self.upstream.answers_in_flight.clone().try_acquire_owned() else {
-            tracing::warn!(
+            bounded_warn!(
+                self.logs
+                    .admit(&format!("upstream_answer_skipped\0{}", self.server)),
                 server = ?self.server,
                 kind = kind.as_str(),
                 "upstream request refused but not answered: too many answers to this upstream \
@@ -274,20 +286,24 @@ impl UpstreamRequests {
             .timeout(self.timeout)
             .body(body);
         let server = self.server.clone();
+        let logs = self.logs.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            let failed = || logs.admit(&format!("upstream_answer_failed\0{server}"));
             match req.send().await {
                 Ok(resp) if resp.status().is_success() => tracing::debug!(
                     server = ?server,
                     status = resp.status().as_u16(),
                     "refusal sent to the upstream"
                 ),
-                Ok(resp) => tracing::warn!(
+                Ok(resp) => bounded_warn!(
+                    failed(),
                     server = ?server,
                     status = resp.status().as_u16(),
                     "upstream did not take the refusal of its request"
                 ),
-                Err(e) => tracing::warn!(
+                Err(e) => bounded_warn!(
+                    failed(),
                     server = ?server,
                     error = ?e.to_string(),
                     "sending the refusal of its request to the upstream failed"

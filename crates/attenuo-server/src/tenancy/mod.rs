@@ -37,7 +37,6 @@ pub(crate) mod guard;
 pub(crate) mod imports;
 pub mod key_reload;
 pub mod keys;
-pub(crate) mod log_limit;
 pub(crate) mod names;
 pub mod paths;
 pub(crate) mod platform;

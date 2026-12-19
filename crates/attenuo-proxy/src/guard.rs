@@ -490,7 +490,8 @@ pub fn disown_stream_end(body: &mut Value) -> usize {
         rewritten += 1;
     }
     if rewritten > 0 {
-        tracing::warn!(
+        crate::log_window::bounded_warn!(
+            crate::log_window::STREAM_LOG.allow("stream_end_lookalike"),
             rewritten,
             "upstream sent an error in the shape of the proxy's stream-end event; rewritten"
         );
@@ -559,7 +560,8 @@ pub(crate) fn disown_events(chunk: &[u8]) -> Vec<u8> {
         if parsed.is_none() && crate::sse::has_data(event) {
             // It may hold the code and the proxy cannot parse it, while a client whose JSON
             // parser differs may read it as a cut: not relayed (SR-79).
-            tracing::warn!(
+            crate::log_window::bounded_warn!(
+                crate::log_window::STREAM_LOG.allow("unparsed_stream_end_event"),
                 bytes = event.len(),
                 "upstream SSE event that may hold the stream-end code and does not parse; dropped"
             );

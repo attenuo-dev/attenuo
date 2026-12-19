@@ -1194,11 +1194,23 @@ impl ProofReplayCache {
             }
         }
         if b.len.saturating_add(digests.len()) > self.capacity {
-            tracing::error!(
-                capacity = self.capacity,
-                tenant = part,
-                "DPoP replay cache full of live proofs; refusing"
-            );
+            // Once per proof while the cache is full: an error line a minute per tenant, with
+            // the count left out, and the rest at debug.
+            static LOG: attenuo_core::log_limit::LogLimit =
+                attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+            match LOG.allow(part) {
+                Some(suppressed) => tracing::error!(
+                    capacity = self.capacity,
+                    tenant = part,
+                    suppressed,
+                    "DPoP replay cache full of live proofs; refusing"
+                ),
+                None => tracing::debug!(
+                    capacity = self.capacity,
+                    tenant = part,
+                    "DPoP replay cache full of live proofs; refusing"
+                ),
+            }
             return Err(DpopFailure::Unavailable);
         }
         for ((_, until), digest) in keys.iter().zip(digests) {

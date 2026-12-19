@@ -365,8 +365,8 @@ pub(crate) fn load_for_tenant_route(
 
 /// The platform's log of the reasons a tenant's own route was not told (an egress refusal):
 /// one line per tenant a minute.
-static ROUTE_REFUSAL_LOG: crate::tenancy::log_limit::LogLimit =
-    crate::tenancy::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+static ROUTE_REFUSAL_LOG: attenuo_core::log_limit::LogLimit =
+    attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
 
 /// The digest of the tenant `id`'s files as they are on disk now, for the periodic cluster
 /// report: `tenant.toml` and every file it names, read through the path rule, as [`load`]

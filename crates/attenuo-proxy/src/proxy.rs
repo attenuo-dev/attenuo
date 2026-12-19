@@ -42,6 +42,7 @@ use crate::label::{
     MAX_AWAITED_RESULTS_PER_SESSION, MAX_REQUEST_ID_BYTES,
 };
 use crate::listed::ListedTools;
+use crate::log_window::{bounded_warn, LogWindow};
 use crate::records::{Admission, RecordWindow};
 use crate::screen::{screen_body, screen_stream, ListFilterMode, StreamScreen};
 use crate::session::{
@@ -91,6 +92,17 @@ pub const REASON_TOO_MANY_AWAITED: &str = "too_many_awaited";
 /// of each hop, as JSON): its entry would keep them while its answer is awaited. `400`, and
 /// refused so whenever the call is sent with that token: not a reason to retry.
 pub const REASON_CHAIN_TOO_LONG: &str = "chain_too_long";
+
+/// The most messages one JSON-RPC batch from a client may hold. Batches are in MCP revision
+/// 2025-03-26 only (2025-06-18 removed them) and that revision sets no bound; this one is the
+/// most requests a batch may have awaited at once
+/// ([`crate::label::MAX_AWAITED_RESULTS_PER_SESSION`]), so a batch an upstream could answer
+/// whole is never refused. A longer batch is refused whole with [`REASON_BATCH_TOO_LARGE`].
+pub const MAX_BATCH_MESSAGES: usize = crate::label::MAX_AWAITED_RESULTS_PER_SESSION;
+
+/// `data.code` of a client batch of more than [`MAX_BATCH_MESSAGES`] messages: `400`,
+/// JSON-RPC `-32600`, a null id. Nothing of the batch is screened, decided or forwarded.
+pub const REASON_BATCH_TOO_LARGE: &str = "batch_too_large";
 
 /// Reason code (HTTP 413) for a request body over `max_request_body_bytes` (SR-36).
 pub const REASON_REQUEST_TOO_LARGE: &str = "request_too_large";
@@ -293,7 +305,7 @@ async fn buffer_scanned(
             let events = sse_events(
                 futures_util::stream::iter([Ok::<_, std::io::Error>(bytes)]),
                 state.max_upstream_body,
-                Some(answer_free(state.authorizer.clone())),
+                Some(answer_free(state.authorizer.clone(), state.logs.clone())),
             );
             let events = label_stream(events, origin_labeller(state, origin));
             build_response(status, &headers, Body::from_stream(events))
@@ -310,7 +322,7 @@ async fn buffer_scanned(
                     return build_response(status, &headers, Body::empty());
                 }
             };
-            answer_free(state.authorizer.clone())(&mut value);
+            answer_free(state.authorizer.clone(), state.logs.clone())(&mut value);
             if !value.is_null() {
                 origin_labeller(state, origin).label_value(&mut value).await;
             }
@@ -362,10 +374,19 @@ fn origin_labeller(state: &AppState, origin: &MessageOrigin) -> Labeller {
 /// The filter of a body that answers no request: the answer to a `DELETE`, or an error
 /// answer to a `GET`. Every response in it with a non-null id is dropped and counted
 /// ([`BodyAnswers::admit`]), the stream-end shape disowned.
-fn answer_free(authorizer: Arc<dyn Authorizer>) -> impl FnMut(&mut Value) + Send + 'static {
+fn answer_free(
+    authorizer: Arc<dyn Authorizer>,
+    logs: Arc<LogWindow>,
+) -> impl FnMut(&mut Value) + Send + 'static {
     let none = BodyAnswers::post(Vec::new(), Vec::new(), Vec::new());
     move |body: &mut Value| {
-        admit_answers(&none, body, authorizer.as_ref(), DroppedResponsesOn::Other);
+        admit_answers(
+            &none,
+            body,
+            authorizer.as_ref(),
+            &logs,
+            DroppedResponsesOn::Other,
+        );
         disown_stream_end(body);
     }
 }
@@ -412,6 +433,9 @@ struct AppState {
     offer_dpop: bool,
     /// [`ProxyConfig::resource_binding`] ([`resource_gate`]).
     resource_binding: crate::ResourceBinding,
+    /// The bound on warnings written at another party's pace ([`crate::log_window`]), on
+    /// `clock`.
+    logs: Arc<LogWindow>,
 }
 
 impl AppState {
@@ -581,6 +605,7 @@ pub fn router_with_clock(
             record_window,
             record_window_max_keys,
         )),
+        logs: Arc::new(LogWindow::new(clock.clone())),
         clock,
         ext_authz,
         resource_metadata,
@@ -755,15 +780,15 @@ async fn authenticate(
 
 /// A 401 that names only the stable reason code ([`AuthError::reason`]); the verifier's detail
 /// (wrong audience, unknown `kid`, ...) goes to the debug log, never to the client (SR-17).
-fn unauthorized(err: AuthError) -> Response {
-    unauthorized_recorded(err, None)
+fn unauthorized(logs: &LogWindow, err: AuthError) -> Response {
+    unauthorized_recorded(logs, err, None)
 }
 
 /// [`unauthorized`] for a refusal recorded in the audit log as `decision_id`, or standing
 /// under that earlier record of its window ([`record_lease_refusal`]): the id goes in
 /// `X-Attenuo-Decision-Id` and `data.decision_id`.
-fn unauthorized_recorded(err: AuthError, decision_id: Option<Uuid>) -> Response {
-    unauthorized_with(err, decision_id, ChallengeExtras::default())
+fn unauthorized_recorded(logs: &LogWindow, err: AuthError, decision_id: Option<Uuid>) -> Response {
+    unauthorized_with(logs, err, decision_id, ChallengeExtras::default())
 }
 
 /// What a `401` adds to its `WWW-Authenticate` challenges ([`AuthError::challenges`]): on
@@ -777,6 +802,7 @@ struct ChallengeExtras<'a> {
 
 /// [`unauthorized_recorded`], with `extras` in the challenges of a `401`.
 fn unauthorized_with(
+    logs: &LogWindow,
     err: AuthError,
     decision_id: Option<Uuid>,
     extras: ChallengeExtras<'_>,
@@ -806,7 +832,11 @@ fn unauthorized_with(
     if let Some(secs) = retry_after {
         // A server-side limit, not a bad credential: 503, so the client keeps its token and
         // key and retries (SR-47).
-        tracing::warn!(reason = ?reason, "request refused: temporarily unavailable");
+        bounded_warn!(
+            logs.admit(&format!("unavailable\0{reason}")),
+            reason = ?reason,
+            "request refused: temporarily unavailable"
+        );
         let body = attenuo_error(
             Value::Null,
             CODE_UNAVAILABLE,
@@ -819,7 +849,12 @@ fn unauthorized_with(
             .insert(header::RETRY_AFTER, HeaderValue::from(secs));
         return resp;
     }
-    tracing::warn!(reason = ?reason, "request rejected: unauthenticated");
+    // At an unauthenticated caller's pace: bounded per reason (a fixed set) and window.
+    bounded_warn!(
+        logs.admit(&format!("unauthenticated\0{reason}")),
+        reason = ?reason,
+        "request rejected: unauthenticated"
+    );
     // The detail can carry attacker-chosen text (an unknown `kid`): Debug-format it (SR-18).
     tracing::debug!(error = ?err.to_string(), "authentication failure detail");
     let body = unauthorized_body(Value::Null, &err, decision_id);
@@ -956,8 +991,13 @@ fn refused_tool_name(method: Option<&str>) -> &'static str {
         .unwrap_or("http.POST")
 }
 
-fn unknown_server(server: &str) -> Response {
-    tracing::warn!(server = ?server, "request rejected: unknown upstream");
+fn unknown_server(logs: &LogWindow, server: &str) -> Response {
+    // Before authentication, with a name the caller chose: one key for every unknown name.
+    bounded_warn!(
+        logs.admit("unknown_server"),
+        server = ?server,
+        "request rejected: unknown upstream"
+    );
     let body = attenuo_error(
         Value::Null,
         CODE_UNKNOWN_SERVER,
@@ -1870,7 +1910,7 @@ async fn handle_passthrough(
 ) -> Response {
     let cert = cert.map(|c| c.0);
     let Some(upstream) = state.upstreams.get(&server).cloned() else {
-        return unknown_server(&server);
+        return unknown_server(&state.logs, &server);
     };
     let otel = otel_request_span(&state, &method, &server, &headers);
     let response = passthrough_request(
@@ -1902,7 +1942,7 @@ async fn passthrough_request(
     let now = state.clock.now_utc();
     let who = match authenticate_traced(&state, otel, &method, &uri, &headers, cert, now).await {
         Ok(a) => a,
-        Err(e) => return unauthorized_with(e, None, state.challenge_extras(&server)),
+        Err(e) => return unauthorized_with(&state.logs, e, None, state.challenge_extras(&server)),
     };
     let tool = if method == Method::DELETE {
         "http.DELETE"
@@ -1921,12 +1961,12 @@ async fn passthrough_request(
     )
     .await
     {
-        return unauthorized_with(e, id, state.challenge_extras(&server));
+        return unauthorized_with(&state.logs, e, id, state.challenge_extras(&server));
     }
     let chain = who.chain.clone();
     if let Err(e) = state.authorizer.check_active(&chain, now).await {
         let id = record_lease_refusal(&state, &who, &server, sid.as_deref(), tool, &e, now).await;
-        return unauthorized_with(e, id, state.challenge_extras(&server));
+        return unauthorized_with(&state.logs, e, id, state.challenge_extras(&server));
     }
     let session_id = match session_id_of(&headers) {
         Ok(s) => s,
@@ -1972,7 +2012,7 @@ async fn passthrough_request(
         if let Err(e) = state.authorizer.check_active(&chain, at).await {
             let id =
                 record_lease_refusal(&state, &who, &server, sid.as_deref(), tool, &e, at).await;
-            return unauthorized_with(e, id, state.challenge_extras(&server));
+            return unauthorized_with(&state.logs, e, id, state.challenge_extras(&server));
         }
         tracing::debug!(%method, "forwarding transparently");
         let is_delete = method == Method::DELETE;
@@ -2128,11 +2168,13 @@ fn listen_list_filter(
     let server = server.to_owned();
     let listed = state.listed.clone();
     let authorizer = state.authorizer.clone();
+    let logs = state.logs.clone();
     move |body: &mut Value| {
         if !admit_answers(
             &answers,
             body,
             authorizer.as_ref(),
+            &logs,
             DroppedResponsesOn::Listen,
         ) {
             return;
@@ -2206,17 +2248,21 @@ fn filter_claimed_lists(
     removed
 }
 
-/// Drop every response in `body` that `answers` does not admit ([`BodyAnswers::admit`]): log
-/// and count them. Returns whether anything is left; a body with nothing left is `null`.
+/// Drop every response in `body` that `answers` does not admit ([`BodyAnswers::admit`]): count
+/// them, and log them in `logs`' bound. Returns whether anything is left; a body with nothing left is `null`.
 fn admit_answers(
     answers: &BodyAnswers,
     body: &mut Value,
     authorizer: &dyn Authorizer,
+    logs: &LogWindow,
     on: DroppedResponsesOn,
 ) -> bool {
     let dropped = answers.admit_body(body);
     if dropped > 0 {
-        tracing::warn!(
+        // At the upstream's pace (an event of the listen stream each): counted every time,
+        // logged at warn level once per path and window.
+        bounded_warn!(
+            logs.admit(&format!("dropped\0{}", on.as_str())),
             dropped,
             on = on.as_str(),
             "upstream responses that answer no awaited request dropped"
@@ -2419,7 +2465,7 @@ async fn handle_post(
     let cert = cert.map(|c| c.0);
     let started = Instant::now();
     let Some(upstream) = state.upstreams.get(&server).cloned() else {
-        return unknown_server(&server);
+        return unknown_server(&state.logs, &server);
     };
     let otel = otel_request_span(&state, &Method::POST, &server, &headers);
     let response = post_request(
@@ -2450,7 +2496,7 @@ async fn post_request(
     let now = state.clock.now_utc();
     let who = match authenticate_traced(state, otel, &Method::POST, uri, headers, cert, now).await {
         Ok(a) => a,
-        Err(e) => return unauthorized_with(e, None, state.challenge_extras(server)),
+        Err(e) => return unauthorized_with(&state.logs, e, None, state.challenge_extras(server)),
     };
     let sid = session_id_of(headers).ok().flatten();
     if let Err((e, id)) = resource_gate::check(
@@ -2464,7 +2510,7 @@ async fn post_request(
     )
     .await
     {
-        return unauthorized_with(e, id, state.challenge_extras(server));
+        return unauthorized_with(&state.logs, e, id, state.challenge_extras(server));
     }
     let chain = &who.chain;
     let session_id = match session_id_of(headers) {
@@ -2615,23 +2661,29 @@ async fn handle_post_inner(
         );
         return json_response(StatusCode::BAD_REQUEST, &body);
     }
+    if is_batch && messages.len() > MAX_BATCH_MESSAGES {
+        return batch_too_large(&state.logs, server, messages.len());
+    }
     // A message that is not a well-formed JSON-RPC request, notification or response never
     // reaches the upstream, whatever the lease or the decision would say: the upstream could
     // read it as something other than what was screened. A single one is refused with `400`;
     // in a batch, each gets its own error and the rest go on. One with member names that
     // differ only in case is left to the screening, which refuses it as such.
     let mut malformed = Vec::new();
+    let mut first_problem = None;
     let messages: Vec<Value> = messages
         .into_iter()
         .filter(|m| match client_envelope_problem(m) {
             _ if m.is_object() && jsonrpc::member_case_conflict(m).is_some() => true,
             None => true,
             Some(detail) => {
+                first_problem.get_or_insert(detail);
                 malformed.push(malformed_reply(m, detail));
                 false
             }
         })
         .collect();
+    log_malformed(&state.logs, server, malformed.len(), first_problem);
     if !is_batch {
         if let Some(reply) = malformed.pop() {
             return json_response(StatusCode::BAD_REQUEST, &reply);
@@ -2763,7 +2815,12 @@ async fn handle_post_inner(
     // authentication failure for the whole request.
     if !is_batch && screened.forward.is_empty() && screened.decision_ids.is_empty() {
         if let Some(Err(e)) = screened.lease_check.take() {
-            return unauthorized_with(e, screened.lease_refusal, state.challenge_extras(server));
+            return unauthorized_with(
+                &state.logs,
+                e,
+                screened.lease_refusal,
+                state.challenge_extras(server),
+            );
         }
     }
 
@@ -2969,8 +3026,15 @@ async fn handle_post_inner(
                 let server = server.to_owned();
                 let listed = state.listed.clone();
                 let authorizer = state.authorizer.clone();
+                let logs = state.logs.clone();
                 move |msg: &mut Value| {
-                    if !admit_answers(&lists, msg, authorizer.as_ref(), DroppedResponsesOn::Post) {
+                    if !admit_answers(
+                        &lists,
+                        msg,
+                        authorizer.as_ref(),
+                        &logs,
+                        DroppedResponsesOn::Post,
+                    ) {
                         return;
                     }
                     let removed = filter_claimed_lists(
@@ -3078,6 +3142,25 @@ async fn handle_post_inner(
     .await
 }
 
+/// `400` [`REASON_BATCH_TOO_LARGE`] for a batch of `len` messages, more than
+/// [`MAX_BATCH_MESSAGES`]: nothing of it is screened, decided or forwarded.
+fn batch_too_large(logs: &LogWindow, server: &str, len: usize) -> Response {
+    bounded_warn!(
+        logs.admit(&format!("batch_too_large\0{server}")),
+        server = ?server,
+        messages = len,
+        "request refused: batch holds too many messages"
+    );
+    let body = attenuo_error(
+        Value::Null,
+        CODE_INVALID_REQUEST,
+        REASON_BATCH_TOO_LARGE,
+        format!("attenuo: invalid request: a batch may hold at most {MAX_BATCH_MESSAGES} messages"),
+        Some(serde_json::json!({ "reason": REASON_BATCH_TOO_LARGE })),
+    );
+    json_response(StatusCode::BAD_REQUEST, &body)
+}
+
 /// The refusal of a request whose id cannot be awaited ([`AwaitedResults::reserve`]). Its
 /// id is null: the id it carries may be that of a request still awaited, and the client must
 /// not take the refusal for that request's answer.
@@ -3127,16 +3210,13 @@ fn id_refused(why: IdRefused) -> Value {
 /// The answer to `msg`, a message a client sent that is not well-formed JSON-RPC for `detail`
 /// ([`client_envelope_problem`]): `-32600` with code `malformed_message`, for the message's
 /// `id` when it is a string or a number, else `null`, as JSON-RPC answers a request whose id
-/// cannot be read.
+/// cannot be read. It writes no log line: the caller writes one per request
+/// ([`log_malformed`]).
 pub(super) fn malformed_reply(msg: &Value, detail: &str) -> Value {
     let id = match msg.get("id") {
         Some(id @ (Value::String(_) | Value::Number(_))) => id.clone(),
         _ => Value::Null,
     };
-    tracing::warn!(
-        detail,
-        "message refused: not a well-formed JSON-RPC message"
-    );
     attenuo_error(
         id,
         CODE_INVALID_REQUEST,
@@ -3144,6 +3224,22 @@ pub(super) fn malformed_reply(msg: &Value, detail: &str) -> Value {
         format!("attenuo: invalid request: {detail}"),
         None,
     )
+}
+
+/// Log the messages of one request refused as not well-formed JSON-RPC: one line for the
+/// request, with how many it held and the first one's `detail`, bounded per upstream and
+/// window ([`crate::log_window`]); none when `count` is 0.
+pub(super) fn log_malformed(logs: &LogWindow, server: &str, count: usize, first: Option<&str>) {
+    if count == 0 {
+        return;
+    }
+    bounded_warn!(
+        logs.admit(&format!("malformed\0{server}")),
+        server = ?server,
+        count,
+        detail = first.unwrap_or_default(),
+        "messages refused: not well-formed JSON-RPC"
+    );
 }
 
 /// Is `msg` a request a client expects an answer to: a string `method` and a non-null `id`?
@@ -3763,6 +3859,7 @@ async fn buffer_and_rewrite(
         lists,
         &mut value,
         state.authorizer.as_ref(),
+        &state.logs,
         DroppedResponsesOn::Post,
     ) {
         return nothing_left();
@@ -3925,7 +4022,7 @@ fn stream_response(
         let framed = sse_events(
             resp.bytes_stream(),
             limit,
-            Some(answer_free(state.authorizer.clone())),
+            Some(answer_free(state.authorizer.clone(), state.logs.clone())),
         );
         // What the upstream sends on its own is recorded before it is relayed, after the
         // credential check, as on every SSE path.
