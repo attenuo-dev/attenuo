@@ -1539,7 +1539,8 @@ mod tests {
             usages: Vec<rcgen::KeyUsagePurpose>,
             serial: Option<u64>,
         ) -> Self {
-            let key = rcgen::KeyPair::generate().unwrap();
+            // Named, not rcgen's default: `crl_by_hand` signs with this key as ECDSA P-256.
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
             Self::made(name, issuer, usages, serial, key)
         }
 
