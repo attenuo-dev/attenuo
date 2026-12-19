@@ -29,7 +29,14 @@ class Console {
     this.page = page;
     this.problems = [];
     this.requests = [];
-    page.on('request', (req) => this.requests.push(`${req.method()} ${new URL(req.url()).pathname}`));
+    // The requests the page has sent that have neither finished nor failed yet.
+    this.inFlight = new Set();
+    page.on('request', (req) => {
+      this.requests.push(`${req.method()} ${new URL(req.url()).pathname}`);
+      this.inFlight.add(req);
+    });
+    page.on('requestfinished', (req) => this.inFlight.delete(req));
+    page.on('requestfailed', (req) => this.inFlight.delete(req));
     page.on('console', (msg) => {
       if (msg.type() === 'error' || msg.type() === 'warning') {
         this.problems.push(`console.${msg.type()}: ${msg.text()} (${msg.location().url || 'no url'})`);
@@ -56,6 +63,25 @@ class Console {
 
   async close() {
     await this.browser.close();
+  }
+
+  /**
+   * Wait until every request the page has sent has finished or failed. A step that makes the
+   * page leave its document (a sign-in, a sign-out to the provider, a reload) calls this first:
+   * the browser aborts a request still in flight when the document goes, and Playwright reports
+   * that as a failed request (net::ERR_ABORTED) although the page did nothing wrong. Waiting
+   * first lets the request end with its real answer, which the problem list then checks.
+   * Throws, naming the requests, when they have not ended within `ms`.
+   */
+  async idle(ms = 10000) {
+    const until = Date.now() + ms;
+    while (this.inFlight.size > 0) {
+      if (Date.now() > until) {
+        const left = [...this.inFlight].map((r) => `${r.method()} ${r.url()}`);
+        throw new Error(`requests still in flight after ${ms} ms: ${left.join(', ')}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
   }
 
   async cspViolations() {
