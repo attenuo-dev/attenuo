@@ -905,6 +905,38 @@ fn mapped_claims(read: &[String], claims: &Map<String, Value>) -> Map<String, Va
     out
 }
 
+/// The log of ID tokens refused for a reason the provider, not the browser, has to fix: at most
+/// one line per issuer and reason a minute.
+static REFUSED_ID_TOKEN_LOG: attenuo_core::log_limit::LogLimit =
+    attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+
+/// Log, within `limit`, a sign-in or step-up refused because the provider's ID token has a
+/// `sub` this server cannot use, or a header with `crit`: every sign-in through that provider
+/// fails the same way until it is fixed there. Names the reason and the console's `issuer`,
+/// never the token or its `sub`. Returns whether a line was written.
+fn warn_unusable_id_token(
+    limit: &attenuo_core::log_limit::LogLimit,
+    issuer: &str,
+    e: &IntakeError,
+) -> bool {
+    let (reason, rule) = match e {
+        IntakeError::SubjectInvalid(rule) => (e.description(), *rule),
+        IntakeError::CritHeader(why) => ("crit_header", *why),
+        _ => return false,
+    };
+    let Some(left_out) = limit.allow(&format!("{issuer}\u{0}{reason}")) else {
+        return false;
+    };
+    tracing::warn!(
+        issuer = %issuer,
+        reason,
+        rule,
+        left_out,
+        "console sign-in refused: the provider's ID token cannot be used; fix it at the provider"
+    );
+    true
+}
+
 /// Log once, at a sign-in or a step-up, that mappings on `email` were not applied because the
 /// provider did not say it verified the address. The address is not logged.
 fn warn_unverified_email(
@@ -1241,7 +1273,10 @@ async fn finish_login(
                 );
                 Refusal::IdpUnavailable
             }
-            e => Refusal::IdTokenInvalid(e.description()),
+            e => {
+                warn_unusable_id_token(&REFUSED_ID_TOKEN_LOG, &oidc.section.issuer, &e);
+                Refusal::IdTokenInvalid(e.description())
+            }
         })?;
     let claims = &verified.claims;
     let nonce_ok = claims

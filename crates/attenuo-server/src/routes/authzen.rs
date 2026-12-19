@@ -518,7 +518,9 @@ pub const SEARCH_AUDIT_TOOL: &str = "authzen.search";
 /// `page.token` that is not a string or a `page.limit` that is not a positive integer; 400
 /// `invalid_cursor` for a `page.token` this route did not issue or issued for another chain,
 /// server or `context`; 400 `invalid_search_resource`
-/// when the resource names no server; 400 `approval_token_not_accepted`; 429 `rate_limited`
+/// when the resource names no server; 400 `authzen_name_mismatch` when
+/// `resource.properties.server` or `resource.id` is there and not a string, or the two name
+/// different servers; 400 `approval_token_not_accepted`; 429 `rate_limited`
 /// over `[limits] authzen_search_requests_per_minute`; the 401 and 403 of authentication, as
 /// for evaluation; and 500 `server_error` when the search's audit record cannot be appended.
 // The `Err` is a full response, built once per refused request; boxing it buys nothing.
@@ -607,10 +609,17 @@ impl SearchPage {
     }
 }
 
-/// The MCP server an action search's `resource` names.
+/// The MCP server an action search's `resource` names: `resource.properties.server`, else the
+/// whole `resource.id`. Its two members follow the evaluation's rule
+/// ([`authzen::name_mismatch`]): each is a string when present (`null` reads as absent), and
+/// when both are there, `resource.id` is the server or starts with `<server>/`.
 fn search_server(resource: Option<&Value>) -> Result<String, ApiError> {
     let refuse = |detail: &str| {
         ApiError::bad_request("invalid_request", detail).with_code("invalid_search_resource")
+    };
+    let mismatch = |detail: &str| {
+        ApiError::bad_request("invalid_request", format!("authzen: {detail}"))
+            .with_code(AUTHZEN_NAME_MISMATCH)
     };
     let Some(resource) = resource.and_then(Value::as_object) else {
         // Missing or not an object: the request is malformed, as at evaluation.
@@ -619,22 +628,33 @@ fn search_server(resource: Option<&Value>) -> Result<String, ApiError> {
             "`resource` is required and must be an object",
         ));
     };
-    let from_props = resource
-        .get("properties")
-        .and_then(|p| p.get("server"))
-        .and_then(Value::as_str);
-    let server = match from_props {
-        Some(s) => s,
-        None => match resource.get("id").and_then(Value::as_str) {
-            Some(id) if id.contains('/') => {
-                return Err(refuse(
-                    "`resource.id` names one tool (`<server>/<tool>`); name the server in \
-                     `resource.properties.server` or as the whole `resource.id`",
-                ))
-            }
-            Some(id) => id,
-            None => return Err(refuse("`resource` names no MCP server")),
-        },
+    let Ok(from_props) = authzen::name_member(resource.get("properties"), "server") else {
+        return Err(mismatch("resource.properties.server is not a string"));
+    };
+    let id = match resource.get("id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) => Some(id.as_str()),
+        Some(_) => return Err(mismatch("resource.id is not a string")),
+    };
+    let server = match (from_props, id) {
+        (Some(s), Some(id))
+            if !id.is_empty()
+                && id != s
+                && !id.strip_prefix(s).is_some_and(|rest| rest.starts_with('/')) =>
+        {
+            return Err(mismatch(
+                "resource.id and resource.properties.server name different servers",
+            ))
+        }
+        (Some(s), _) => s,
+        (None, Some(id)) if id.contains('/') => {
+            return Err(refuse(
+                "`resource.id` names one tool (`<server>/<tool>`); name the server in \
+                 `resource.properties.server` or as the whole `resource.id`",
+            ))
+        }
+        (None, Some(id)) => id,
+        (None, None) => return Err(refuse("`resource` names no MCP server")),
     };
     if server.is_empty() {
         return Err(refuse("`resource` names no MCP server"));
@@ -660,9 +680,8 @@ fn search_bearer(
     let page = SearchPage::from_request(obj.get("page"), state.authzen_max_batch)?;
     obj.remove("page");
     let server = search_server(obj.get("resource"))?;
-    // The search is about `server` alone, whichever member named it, so the resource names
-    // only it from here on: the check that an evaluation's names agree
-    // (`authzen::name_mismatch`) is not made on a search's resource.
+    // The search is about `server` alone, and `search_server` checked that the members that
+    // name it agree, so the resource names only it from here on.
     if let Some(resource) = obj.get_mut("resource").and_then(Value::as_object_mut) {
         resource.insert("id".into(), Value::String(server.clone()));
         resource.insert("properties".into(), json!({ "server": server }));
@@ -1747,6 +1766,81 @@ mod tests {
             (e.code.as_str(), e.stable_code()),
             ("invalid_request", "invalid_request")
         );
+    }
+
+    /// An action search's `resource` names one server: `resource.properties.server` and
+    /// `resource.id` must agree and be strings when present (`null` is absent), else
+    /// `authzen_name_mismatch`; naming none, or a tool alone, is `invalid_search_resource`.
+    #[test]
+    fn a_search_resource_names_one_server() {
+        let code = |r: Value| match search_server(Some(&r)) {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                assert_eq!(
+                    (e.status, e.code.as_str()),
+                    (StatusCode::BAD_REQUEST, "invalid_request"),
+                    "{r}"
+                );
+                Err(e.stable_code().to_owned())
+            }
+        };
+        let ok = |s: &str| Ok::<String, String>(s.to_owned());
+        let mismatch = || Err::<String, String>(AUTHZEN_NAME_MISMATCH.to_owned());
+        let refused = || Err::<String, String>("invalid_search_resource".to_owned());
+        for (resource, want) in [
+            (json!({"id": "github"}), ok("github")),
+            (
+                json!({"id": "", "properties": {"server": "github"}}),
+                ok("github"),
+            ),
+            (json!({"properties": {"server": "github"}}), ok("github")),
+            (
+                json!({"id": null, "properties": {"server": "github"}}),
+                ok("github"),
+            ),
+            (
+                json!({"id": "github", "properties": {"server": null}}),
+                ok("github"),
+            ),
+            (
+                json!({"id": "github", "properties": {"server": "github"}}),
+                ok("github"),
+            ),
+            (
+                json!({"id": "github/read_file", "properties": {"server": "github"}}),
+                ok("github"),
+            ),
+            (
+                json!({"id": "jira", "properties": {"server": "github"}}),
+                mismatch(),
+            ),
+            (
+                json!({"id": "githubx", "properties": {"server": "github"}}),
+                mismatch(),
+            ),
+            (
+                json!({"id": "jira/read_file", "properties": {"server": "github"}}),
+                mismatch(),
+            ),
+            (
+                json!({"id": "github", "properties": {"server": 7}}),
+                mismatch(),
+            ),
+            (
+                json!({"id": "github", "properties": {"server": ["jira"]}}),
+                mismatch(),
+            ),
+            (
+                json!({"properties": {"server": "github"}, "id": 7}),
+                mismatch(),
+            ),
+            (json!({"id": "github/read_file"}), refused()),
+            (json!({"id": ""}), refused()),
+            (json!({}), refused()),
+            (json!({"properties": {"server": ""}}), refused()),
+        ] {
+            assert_eq!(code(resource.clone()), want, "{resource}");
+        }
     }
 
     /// The ids a batch looks a certificate up for: only those of entries with the setting,

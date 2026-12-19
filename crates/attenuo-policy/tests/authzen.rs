@@ -197,6 +197,129 @@ fn absent_names_agree_with_the_rest() {
     assert_eq!(name_mismatch(&req), None);
 }
 
+/// Every combination of the five members that name the server or the tool (each absent,
+/// `null`, a string, or not a string) goes through the check ([`name_mismatch`]) and the
+/// decision's reading ([`to_chain_and_call`]), and the two agree: a request the check refuses is
+/// not decided, and one it passes is decided on the server and tool every present member names,
+/// or refused only when no member names a server.
+#[test]
+fn the_check_and_the_decision_read_the_same_names() {
+    use serde_json::{Map, Value};
+    let wire = serde_json::to_value(to_request(&chain(), &call())).unwrap();
+    // `None` leaves the member out.
+    let names = |strings: &[&str]| -> Vec<Option<Value>> {
+        [
+            None,
+            Some(Value::Null),
+            Some(json!(7)),
+            Some(json!({"x": 1})),
+        ]
+        .into_iter()
+        .chain(strings.iter().map(|s| Some(json!(s))))
+        .collect()
+    };
+    let tools = names(&["create_issue", "delete_repo", ""]);
+    let servers = names(&["github", "jira", ""]);
+    let ids = names(&[
+        "github/create_issue",
+        "github",
+        "jira/create_issue",
+        "github/delete_repo",
+        "/create_issue",
+        "githubx/create_issue",
+        "",
+    ]);
+    let put = |obj: &mut Map<String, Value>, key: &str, v: &Option<Value>| match v {
+        Some(v) => {
+            obj.insert(key.into(), v.clone());
+        }
+        None => {
+            obj.remove(key);
+        }
+    };
+    fn s(v: &Option<Value>) -> Option<&str> {
+        v.as_ref().and_then(Value::as_str)
+    }
+    let (mut cases, mut decided, mut refused) = (0, 0, 0);
+    for name in &tools {
+        for action_server in &servers {
+            for id in &ids {
+                for resource_server in &servers {
+                    for resource_tool in &tools {
+                        let mut w = wire.clone();
+                        put(w["action"].as_object_mut().unwrap(), "name", name);
+                        let mut props = Map::new();
+                        put(&mut props, "server", action_server);
+                        w["action"]["properties"] = Value::Object(props);
+                        put(w["resource"].as_object_mut().unwrap(), "id", id);
+                        let mut props = Map::new();
+                        put(&mut props, "server", resource_server);
+                        put(&mut props, "tool", resource_tool);
+                        w["resource"]["properties"] = Value::Object(props);
+                        cases += 1;
+                        let Ok(req) = serde_json::from_value::<EvaluationRequest>(w.clone()) else {
+                            // `action.name` and `resource.id` are required strings: such a
+                            // request is neither checked nor decided.
+                            assert!(
+                                !name.as_ref().is_some_and(Value::is_string)
+                                    || !id.as_ref().is_some_and(Value::is_string),
+                                "{w}"
+                            );
+                            continue;
+                        };
+                        let check = name_mismatch(&req);
+                        let decision = to_chain_and_call(&req);
+                        if let Some(why) = check {
+                            match &decision {
+                                Err(PolicyError::Parse(m)) => {
+                                    assert_eq!(m, &format!("authzen: {why}"), "{w}")
+                                }
+                                other => panic!("checked {why:?} but decided {other:?}: {w}"),
+                            }
+                            refused += 1;
+                            continue;
+                        }
+                        let tool = s(name).unwrap();
+                        let id = s(id).unwrap();
+                        let server_members = [s(action_server), s(resource_server)];
+                        let via_id = id.strip_suffix(&format!("/{tool}"));
+                        match decision {
+                            Ok((_, call)) => {
+                                decided += 1;
+                                assert_eq!(call.tool, tool, "{w}");
+                                if let Some(t) = s(resource_tool) {
+                                    assert_eq!(t, call.tool, "{w}");
+                                }
+                                for m in server_members.into_iter().flatten() {
+                                    assert_eq!(m, call.server, "{w}");
+                                }
+                                if !id.is_empty() {
+                                    assert!(
+                                        id == call.server
+                                            || id == format!("{}/{}", call.server, call.tool),
+                                        "{w}"
+                                    );
+                                }
+                            }
+                            Err(PolicyError::Parse(m)) => {
+                                assert_eq!(m, "authzen: cannot determine the server", "{w}");
+                                assert!(
+                                    server_members.iter().all(Option::is_none) && via_id.is_none(),
+                                    "a member names the server, yet none was decided on: {w}"
+                                );
+                                refused += 1;
+                            }
+                            Err(e) => panic!("{e:?}: {w}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 7 * 7 * 11 * 7 * 7);
+    assert!(decided > 100 && refused > 100, "{decided} {refused}");
+}
+
 #[test]
 fn server_falls_back_to_resource_id() {
     let mut req = to_request(&chain(), &call());

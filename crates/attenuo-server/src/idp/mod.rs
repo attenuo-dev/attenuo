@@ -123,6 +123,10 @@ impl CredentialKind {
 pub enum IntakeError {
     #[error("credential is not a well-formed JWT: {0}")]
     Malformed(String),
+    /// A header with `crit` (RFC 7515 section 4.1.11): this server understands no extension.
+    /// Its sub-code is `malformed_token`, as for any other malformed credential.
+    #[error("credential is not a well-formed JWT: {0}")]
+    CritHeader(&'static str),
     #[error("algorithm `{0}` is not allowed for this issuer")]
     UnsupportedAlg(String),
     #[error("JWT typ {0:?} does not match the subject_token_type")]
@@ -205,7 +209,7 @@ impl IntakeError {
     /// The stable `error_description` sub-code.
     pub fn description(&self) -> &'static str {
         match self {
-            IntakeError::Malformed(_) => "malformed_token",
+            IntakeError::Malformed(_) | IntakeError::CritHeader(_) => "malformed_token",
             IntakeError::UnsupportedAlg(_) => "unsupported_alg",
             IntakeError::TypMismatch(_) => "typ_mismatch",
             IntakeError::UntrustedIssuer(_) => "untrusted_issuer",
@@ -529,8 +533,7 @@ impl IdpRegistry {
         now: OffsetDateTime,
     ) -> Result<VerifiedAssertion, IntakeError> {
         let (header, payload) = peek(token)?;
-        attenuo_token::jose::check_crit(&header)
-            .map_err(|why| IntakeError::Malformed(why.into()))?;
+        attenuo_token::jose::check_crit(&header).map_err(IntakeError::CritHeader)?;
 
         let typ = header.get("typ").and_then(Value::as_str);
         let typ_ok = match kind {
