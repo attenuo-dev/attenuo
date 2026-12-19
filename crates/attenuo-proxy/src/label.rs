@@ -1828,6 +1828,41 @@ impl MessageOrigin {
     }
 }
 
+/// What [`Labeller::label_message`] did to one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Labelled {
+    /// Relayed as it is.
+    Kept,
+    /// Withheld (`null`), or replaced by a `label_error` denial: it could not be labelled.
+    Withheld,
+    /// Refused: a request of a kind the upstream may not send (withheld), or an error answer
+    /// asking for URL elicitation the upstream may not ask for (replaced by the proxy's
+    /// refusal).
+    Refused,
+}
+
+/// How many messages of a body [`Labeller::label_value`] changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Changes {
+    /// Withheld or replaced, for any reason.
+    pub(crate) changed: usize,
+    /// Of those, the ones withheld or replaced because they could not be labelled.
+    pub(crate) withheld: usize,
+}
+
+impl Changes {
+    fn add(&mut self, l: Labelled) {
+        match l {
+            Labelled::Kept => {}
+            Labelled::Withheld => {
+                self.changed += 1;
+                self.withheld += 1;
+            }
+            Labelled::Refused => self.changed += 1,
+        }
+    }
+}
+
 /// Labels the responses to allowed calls in one body: each as the call its [`BodyAnswers`]
 /// admitted it for (one of the `POST`'s own, an earlier call of the scope, or one on the
 /// listen stream), and no other. With a [`MessageOrigin`], it also records every request and
@@ -1875,6 +1910,22 @@ impl Labeller {
         origin.requests.refuse(msg, kind).await;
         *msg = Value::Null;
         true
+    }
+
+    /// Is `msg` an error answer asking for URL elicitation that this body's upstream may not
+    /// send ([`UpstreamRequests::refuses_url_elicitation`])?
+    fn refuses_url_elicitation(&self, msg: &Value) -> bool {
+        self.origin
+            .as_ref()
+            .is_some_and(|o| o.requests.refuses_url_elicitation(msg))
+    }
+
+    /// Replace `msg`, an error answer asking for URL elicitation that its upstream may not
+    /// send, with the proxy's refusal for its id ([`UpstreamRequests::refuse_url_elicitation`]).
+    async fn refuse_url_elicitation(&self, msg: &mut Value) {
+        if let Some(origin) = &self.origin {
+            *msg = origin.requests.refuse_url_elicitation(msg).await;
+        }
     }
 
     /// Record `msg`, a request or notification the upstream sent on its own. When that fails,
@@ -1951,7 +2002,9 @@ impl Labeller {
     /// Does `body` (a message or a batch) hold a response to a call, or a message the upstream
     /// sent on its own?
     fn answers_any(&self, body: &Value) -> bool {
-        let labelled = |m: &Value| self.is_upstream_message(m) || self.matches(m);
+        let labelled = |m: &Value| {
+            self.is_upstream_message(m) || self.matches(m) || self.refuses_url_elicitation(m)
+        };
         match body {
             Value::Array(items) => items.iter().any(labelled),
             other => labelled(other),
@@ -1960,16 +2013,26 @@ impl Labeller {
 
     /// Record one message if it answers a call; replace it with a `label_error` denial when
     /// that fails. A message the upstream sent on its own is recorded as such, and becomes
-    /// `null` when that fails. Returns whether it was replaced or withheld.
-    async fn label_message(&self, msg: &mut Value) -> bool {
+    /// `null` when that fails. An error answer asking for URL elicitation that the upstream
+    /// may not send is replaced by the proxy's refusal, after it is recorded as the answer of
+    /// the call it answers, if any. Returns what became of it.
+    async fn label_message(&self, msg: &mut Value) -> Labelled {
         if self.is_upstream_message(msg) {
             if self.refuse_request(msg).await {
-                return true;
+                return Labelled::Refused;
             }
-            return self.record_message(msg).await;
+            if self.record_message(msg).await {
+                return Labelled::Withheld;
+            }
+            return Labelled::Kept;
         }
+        let refuse = self.refuses_url_elicitation(msg);
         let Some(pending) = self.claim(msg, true) else {
-            return false;
+            if refuse {
+                self.refuse_url_elicitation(msg).await;
+                return Labelled::Refused;
+            }
+            return Labelled::Kept;
         };
         let (part, is_error) = result_part(msg);
         // The exported `attenuo.record_result` span: a child of the response span when the
@@ -1998,7 +2061,12 @@ impl Labeller {
             .instrument(span.clone())
             .await;
         match recorded {
-            Ok(()) => false,
+            Ok(()) if refuse => {
+                // Recorded as the call's answer, which it is; the client gets the refusal.
+                self.refuse_url_elicitation(msg).await;
+                Labelled::Refused
+            }
+            Ok(()) => Labelled::Kept,
             Err(reason) => {
                 span.record("attenuo.reason", reason.as_str());
                 // The tool name is the caller's: Debug-format it (SR-18).
@@ -2013,31 +2081,32 @@ impl Labeller {
                 // resumed stream, must not pass for it, nor for a new request with its id.
                 self.answers.spend(Some(&id));
                 *msg = denied_response(id, &reason, pending.decision_id);
-                true
+                Labelled::Withheld
             }
         }
     }
 
     /// Label every message in `body` (a message or a batch), in order. Returns how many were
-    /// replaced or withheld. A message withheld leaves a batch; a single one, or a batch with
-    /// none left, makes `body` `null`.
-    pub(crate) async fn label_value(&self, body: &mut Value) -> usize {
+    /// changed, and of those how many were withheld or replaced because they could not be
+    /// labelled. A message withheld leaves a batch; a single one, or a batch with none left,
+    /// makes `body` `null`.
+    pub(crate) async fn label_value(&self, body: &mut Value) -> Changes {
+        let mut changes = Changes::default();
         match body {
             Value::Array(items) => {
-                let mut replaced = 0;
                 for m in items.iter_mut() {
-                    replaced += usize::from(self.label_message(m).await);
+                    changes.add(self.label_message(m).await);
                 }
-                if replaced > 0 {
+                if changes.changed > 0 {
                     items.retain(|m| !m.is_null());
                     if items.is_empty() {
                         *body = Value::Null;
                     }
                 }
-                replaced
             }
-            other => usize::from(self.label_message(other).await),
+            other => changes.add(self.label_message(other).await),
         }
+        changes
     }
 
     /// Label the events of an SSE chunk that holds whole events. An event whose data answers
@@ -2053,7 +2122,7 @@ impl Labeller {
         for event in crate::sse::split_events(chunk) {
             match crate::sse::event_json(event) {
                 Some(mut v) if self.answers_any(&v) => {
-                    if self.label_value(&mut v).await > 0 {
+                    if self.label_value(&mut v).await.changed > 0 {
                         if !v.is_null() {
                             out.extend_from_slice(&crate::sse::message_event(&v));
                         }
@@ -2284,7 +2353,7 @@ mod tests {
                 {"jsonrpc": "2.0", "id": 9, "result": {}},
             ]),
         );
-        assert_eq!(l.label_value(&mut body).await, 0);
+        assert_eq!(l.label_value(&mut body).await.changed, 0);
         assert_eq!(auth.recorded_results().len(), 1);
 
         auth.fail_results(true);
@@ -2293,7 +2362,7 @@ mod tests {
             &l,
             json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "x"}}),
         );
-        assert_eq!(l.label_value(&mut msg).await, 1);
+        assert_eq!(l.label_value(&mut msg).await.withheld, 1);
         assert_eq!(msg["error"]["code"], jsonrpc::CODE_DENIED);
         assert_eq!(msg["error"]["data"]["reason"], REASON_LABEL_ERROR);
         assert_eq!(msg["id"], 1);
@@ -2319,7 +2388,7 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 1, "method": 7, "result": {"content": []}}),
         );
         assert_eq!(
-            l.label_value(&mut msg).await,
+            l.label_value(&mut msg).await.withheld,
             1,
             "withheld when the label fails"
         );
@@ -3611,7 +3680,7 @@ id: 4\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
         let post = Labeller::new(auth.clone(), own.clone());
         let mut msg = json!({"jsonrpc": "2.0", "id": 1, "result": {}});
         assert_eq!(own.admit_body(&mut msg), 0);
-        assert_eq!(post.label_value(&mut msg).await, 0);
+        assert_eq!(post.label_value(&mut msg).await.changed, 0);
         own.commit();
         assert!(!awaited.any_call_in(&scope));
         // A body withheld whole, unread: its own calls unanswered are spent, their ids kept.

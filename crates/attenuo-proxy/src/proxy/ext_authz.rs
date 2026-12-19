@@ -309,7 +309,7 @@ async fn decide_post(
             .then_some("a member that JSON-RPC does not define")
     });
     if let Some(detail) = problem {
-        log_malformed(&state.logs, server, 1, Some(detail));
+        report_malformed(state, server, 1, Some(detail));
         return json_response(StatusCode::BAD_REQUEST, &malformed_reply(&msg, detail));
     }
     let mut screened = Screened::default();

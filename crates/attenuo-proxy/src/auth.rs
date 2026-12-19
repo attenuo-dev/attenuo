@@ -772,6 +772,14 @@ pub trait Authorizer: Send + Sync {
     fn observe_upstream_request_refused(&self, kind: UpstreamRequestKind) {
         let _ = kind;
     }
+
+    /// Count `n` messages a client sent that the proxy refused as not well-formed JSON-RPC
+    /// (code `malformed_message`; the server's `proxy_malformed_messages_total`), on
+    /// `POST /mcp/{server}` and on the ext-authz route. Called on the request path, so it must
+    /// be cheap. The default discards it.
+    fn observe_malformed_messages(&self, n: usize) {
+        let _ = n;
+    }
 }
 
 /// A kind of request an upstream sends to the client on its own that the proxy relays only

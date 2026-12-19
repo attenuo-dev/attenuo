@@ -3,7 +3,8 @@
 //! (the CA is not a web PKI root); with the entry's CA it succeeds; with another CA it is
 //! refused; and an entry without the setting still refuses the same server. The hostname
 //! check, the refusal of redirects and the read-once-at-start rule are checked over TLS too,
-//! and the log line of a refused fetch names the TLS cause.
+//! the log line of a refused fetch names the TLS cause, and each issuer's refused fetch
+//! writes its own line.
 
 // Configs are built field by field from `Config::default()`, as in the other server tests.
 #![allow(clippy::field_reassign_with_default)]
@@ -236,7 +237,7 @@ impl std::io::Write for LogWriter {
     }
 }
 
-/// Installs, once per process, a global subscriber that keeps WARN lines in [`LOGS`]. Global,
+/// Installs, once per process, a global subscriber that keeps the lines from DEBUG up in [`LOGS`]. Global,
 /// not `with_default`: `tracing` caches each callsite's interest process-wide, and the server
 /// logs from tasks (see `install_capture` in `hardening.rs`). The tests of this binary run in
 /// parallel, so a test finds its own line by the key URL, whose port is its own.
@@ -245,7 +246,9 @@ fn capture_logs() {
     ONCE.call_once(|| {
         let subscriber = tracing_subscriber::fmt()
             .with_writer(|| LogWriter)
-            .with_max_level(tracing::Level::WARN)
+            // Debug too: a failed key fetch is a `warn` line once a minute per issuer or
+            // entry and a `debug` line otherwise, and the tests here share one process.
+            .with_max_level(tracing::Level::DEBUG)
             .with_ansi(false)
             .finish();
         tracing::subscriber::set_global_default(subscriber)
@@ -317,7 +320,6 @@ async fn a_bundle_endpoint_behind_a_private_ca_needs_the_entrys_ca() {
     let lines = fetch_failures(&keys.url("/bundle"));
     assert_eq!(lines.len(), 2, "{lines:#?}");
     for line in &lines {
-        assert!(line.contains("WARN"), "{line}");
         assert!(line.contains("invalid peer certificate"), "{line}");
         assert!(line.contains("UnknownIssuer"), "{line}");
     }
@@ -420,6 +422,65 @@ async fn idp_discovery_and_jwks_use_the_entrys_ca() {
     }
     assert_eq!(keys.hits("/.well-known/openid-configuration"), 1);
     assert_eq!(keys.hits("/keys"), 1);
+}
+
+/// Two `[[idps]]` whose keys cannot be fetched in the same minute: each writes its own
+/// `IdP JWKS unavailable` line, naming its issuer, as the line is bounded per issuer.
+#[tokio::test]
+async fn each_issuer_whose_keys_cannot_be_fetched_writes_its_own_line() {
+    capture_logs();
+    let ca = Ca::new("attenuo test CA");
+    let first = TlsKeyServer::start(&ca).await;
+    let second = TlsKeyServer::start(&ca).await;
+    let key = Key::es256("idp-1", "sig");
+    let issuers = [
+        format!("https://127.0.0.1:{}", first.port),
+        format!("https://127.0.0.1:{}", second.port),
+    ];
+    let mut cfg = base_config();
+    for issuer in &issuers {
+        // No `ca_pem_path`: the private CA is not trusted, so discovery fails.
+        cfg.idps.push(IdpConfig {
+            issuer: issuer.clone(),
+            audience: String::new(),
+            jwks_url: None,
+            allowed_algs: vec!["ES256".into()],
+            attribute_claims: vec![],
+            jwks_ttl_seconds: 300,
+            clock_skew_seconds: 60,
+            tenant: None,
+            id_jag_ceiling: None,
+            credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            ca_pem_path: None,
+            client_ids: BTreeMap::from([("planner".to_string(), CLIENT_AUD.to_string())]),
+        });
+        cfg.root_grants.push(RootGrant {
+            subject: None,
+            issuer: issuer.clone(),
+            agent: "planner".into(),
+            capabilities: vec![CapSpec::Short("github:*".into())],
+            attributes: BTreeMap::new(),
+            may_act: None,
+        });
+    }
+    let attenuo = Attenuo::start(&cfg).await;
+    for (n, issuer) in issuers.iter().enumerate() {
+        let id_token = key.sign(&json!({
+            "iss": issuer, "aud": CLIENT_AUD, "sub": "alice", "iat": now(),
+            "exp": now() + 300, "jti": format!("each-issuer-{n}"),
+        }));
+        let (status, v) = attenuo.intake(&id_token).await;
+        assert_jwks_unavailable(status, &v);
+    }
+    let logs = String::from_utf8_lossy(&LOGS.lock().unwrap()).into_owned();
+    for issuer in &issuers {
+        let named = format!("issuer={issuer:?}");
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains("IdP JWKS unavailable") && l.contains(&named))
+            .collect();
+        assert_eq!(lines.len(), 1, "{issuer}: {lines:#?}");
+    }
 }
 
 /// The CA adds a root and nothing else: the certificate must still name the host (it names

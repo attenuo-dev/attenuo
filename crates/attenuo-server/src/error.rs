@@ -211,11 +211,55 @@ impl ApiError {
     }
 }
 
+/// The bound on the `request failed` lines of the server's `5xx` answers: one `error` line per
+/// status, `error` and code a minute ([`log_server_error`]).
+static SERVER_ERROR_LOG: attenuo_core::log_limit::LogLimit =
+    attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+
+/// Log a `5xx` answer with `status`, `error` and stable `code`: an `error` line when `limit`
+/// admits that triple at `now` (with `suppressed`, the lines left out since), and a `debug`
+/// line otherwise. A caller with no credential can make the server answer `5xx` as fast as it
+/// asks while a dependency is down (console sign-in while the identity provider fails, say);
+/// the first line of each kind of failure is still written at once. The key is made of values
+/// of [`ERROR_CODES`] only, so the set of keys is small.
+pub(crate) fn log_server_error(
+    limit: &attenuo_core::log_limit::LogLimit,
+    now: std::time::Instant,
+    status: StatusCode,
+    error: &str,
+    code: &str,
+    detail: &str,
+) {
+    let key = format!("{}\0{error}\0{code}", status.as_u16());
+    // `detail` can quote the request (SR-18): Debug-format it.
+    match limit.allow_at(&key, now) {
+        Some(suppressed) => tracing::error!(
+            status = status.as_u16(),
+            code = ?error,
+            detail = ?detail,
+            suppressed,
+            "request failed"
+        ),
+        None => tracing::debug!(
+            status = status.as_u16(),
+            code = ?error,
+            detail = ?detail,
+            "request failed"
+        ),
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if self.status.is_server_error() {
-            // `detail` can quote the request (SR-18): Debug-format it.
-            tracing::error!(code = ?self.code, detail = ?self.detail, "request failed");
+            log_server_error(
+                &SERVER_ERROR_LOG,
+                std::time::Instant::now(),
+                self.status,
+                &self.code,
+                self.stable_code(),
+                &self.detail,
+            );
         } else {
             tracing::debug!(status = %self.status, code = ?self.code, detail = ?self.detail, "request rejected");
         }
@@ -703,6 +747,68 @@ mod tests {
             !text.contains("/var/lib") && !text.contains("disk I/O"),
             "{text}"
         );
+    }
+
+    /// The `request failed` lines of `5xx` answers: the first of each status, `error` and
+    /// code in a minute is an `error` line, the rest `debug`, and the next `error` line says
+    /// how many were left out. A new kind of failure is written at once.
+    #[test]
+    fn server_error_lines_are_bounded_per_code() {
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let limit = attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let busy = StatusCode::SERVICE_UNAVAILABLE;
+        // A dispatcher that lives as long as the process keeps tracing's cached interest in
+        // this test's events (as in the IdP tests).
+        static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+        tracing::subscriber::with_default(sub, || {
+            for i in 0..4 {
+                log_server_error(&limit, at(i), busy, "temporarily_unavailable", "jwks", "d");
+            }
+            // Another code under the same `error`, and another status: lines of their own.
+            log_server_error(&limit, at(4), busy, "temporarily_unavailable", "other", "d");
+            log_server_error(
+                &limit,
+                at(5),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "server_error",
+                "d",
+            );
+            log_server_error(&limit, at(60), busy, "temporarily_unavailable", "jwks", "d");
+        });
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let lines = |level: &str| -> Vec<&str> {
+            text.lines()
+                .filter(|l| l.contains(level) && l.contains("request failed"))
+                .collect()
+        };
+        let errors = lines("ERROR");
+        assert_eq!(errors.len(), 4, "{text}");
+        assert!(errors[0].contains("status=503") && errors[0].contains("suppressed=0"));
+        assert!(errors[1].contains("status=503"), "{}", errors[1]);
+        assert!(errors[2].contains("status=500"), "{}", errors[2]);
+        assert!(errors[3].contains("suppressed=3"), "{}", errors[3]);
+        assert_eq!(lines("DEBUG").len(), 3, "{text}");
     }
 
     async fn body_of(e: ApiError) -> serde_json::Value {

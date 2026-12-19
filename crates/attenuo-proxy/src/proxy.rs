@@ -629,7 +629,11 @@ pub fn router_with_clock(
     }
     router
         // The span records the route template, never the URI (SR-90).
-        .layer(TraceLayer::new_for_http().make_span_with(crate::http_trace::request_span))
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(crate::http_trace::request_span)
+                .on_failure(crate::http_trace::BoundedOnFailure),
+        )
         .with_state(state)
 }
 
@@ -2683,7 +2687,7 @@ async fn handle_post_inner(
             }
         })
         .collect();
-    log_malformed(&state.logs, server, malformed.len(), first_problem);
+    report_malformed(state, server, malformed.len(), first_problem);
     if !is_batch {
         if let Some(reply) = malformed.pop() {
             return json_response(StatusCode::BAD_REQUEST, &reply);
@@ -3211,7 +3215,7 @@ fn id_refused(why: IdRefused) -> Value {
 /// ([`client_envelope_problem`]): `-32600` with code `malformed_message`, for the message's
 /// `id` when it is a string or a number, else `null`, as JSON-RPC answers a request whose id
 /// cannot be read. It writes no log line: the caller writes one per request
-/// ([`log_malformed`]).
+/// ([`report_malformed`]).
 pub(super) fn malformed_reply(msg: &Value, detail: &str) -> Value {
     let id = match msg.get("id") {
         Some(id @ (Value::String(_) | Value::Number(_))) => id.clone(),
@@ -3226,13 +3230,16 @@ pub(super) fn malformed_reply(msg: &Value, detail: &str) -> Value {
     )
 }
 
-/// Log the messages of one request refused as not well-formed JSON-RPC: one line for the
+/// Count and log the messages of one request refused as not well-formed JSON-RPC: each is
+/// counted ([`Authorizer::observe_malformed_messages`]), and one line is written for the
 /// request, with how many it held and the first one's `detail`, bounded per upstream and
-/// window ([`crate::log_window`]); none when `count` is 0.
-pub(super) fn log_malformed(logs: &LogWindow, server: &str, count: usize, first: Option<&str>) {
+/// window ([`crate::log_window`]); nothing when `count` is 0.
+fn report_malformed(state: &AppState, server: &str, count: usize, first: Option<&str>) {
     if count == 0 {
         return;
     }
+    state.authorizer.observe_malformed_messages(count);
+    let logs = &state.logs;
     bounded_warn!(
         logs.admit(&format!("malformed\0{server}")),
         server = ?server,
@@ -3891,7 +3898,7 @@ async fn buffer_and_rewrite(
     // An upstream error must not read as the proxy's stream end (`id: null`, `-32001`).
     disown_stream_end(&mut value);
     if let Some(labeller) = labeller {
-        let withheld = labeller.label_value(&mut value).await;
+        let withheld = labeller.label_value(&mut value).await.withheld;
         if withheld > 0 {
             tracing::warn!(withheld, "results withheld: they could not be labelled");
         }
