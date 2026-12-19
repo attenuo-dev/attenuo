@@ -549,3 +549,52 @@ fn an_argument_in_another_case_cannot_dodge_a_named_taint_rule() {
     assert_eq!(last.reason, attenuo_policy::REASON_ARGUMENT_CASE_MISMATCH);
     assert!(!last.decision.is_allow());
 }
+
+/// What an upstream sends on its own is labelled by its method's catalog entry, and only by
+/// an entry whose name is an MCP method name: a tool's name never lends it its label.
+#[test]
+fn an_upstream_message_is_trusted_only_by_a_method_entry() {
+    let catalog = ToolCatalog::new()
+        .with(
+            "mail",
+            "balance",
+            ToolAttrs::new().readonly(true).output(OutputLabel::Trusted),
+        )
+        .with(
+            "mail",
+            "notifications/progress",
+            ToolAttrs::new().output(OutputLabel::Trusted),
+        );
+    let engine = PolicyEngineBuilder::new()
+        .with_catalog(catalog)
+        .with_policies_str(POLICY)
+        .build()
+        .unwrap();
+    let leases: Arc<dyn TenantLeaseStore> = Arc::new(MemoryLeaseStore::new());
+    let p = Pipeline::new(
+        Arc::new(SharedPolicy::new(engine)),
+        leases,
+        Arc::new(MemoryAudit::new()),
+    );
+    assert_eq!(
+        p.message_label_of("mail", "notifications/progress"),
+        OutputLabel::Trusted
+    );
+    assert_eq!(p.output_label_of("mail", "balance"), OutputLabel::Trusted);
+    assert_eq!(
+        p.message_label_of("mail", "balance"),
+        OutputLabel::Untrusted
+    );
+    for other in [
+        "notifications/message",
+        "sampling/createMessage",
+        "a//b",
+        "",
+    ] {
+        assert_eq!(
+            p.message_label_of("mail", other),
+            OutputLabel::Untrusted,
+            "{other}"
+        );
+    }
+}

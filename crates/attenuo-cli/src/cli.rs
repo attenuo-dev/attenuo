@@ -841,7 +841,8 @@ pub(crate) struct RootArgs {
     /// Repeatable; plain `server:tool` values may also be comma-separated. Omit to take the server's `[[root_grants]]` ceiling.
     #[arg(long = "cap")]
     pub caps: Vec<String>,
-    /// Requested lifetime in seconds.
+    /// Requested lifetime in seconds; at most the server's `[issuer] max_ttl_seconds` (a longer
+    /// one is cut down to it).
     #[arg(long)]
     pub ttl_seconds: Option<u64>,
     /// User attribute `key=value` (`key:=json` for non-strings). Repeatable.
@@ -1060,7 +1061,7 @@ pub(crate) struct ExchangeArgs {
     #[arg(long = "resource", value_name = "URL")]
     pub resources: Vec<String>,
     /// Requested lifetime in seconds (clamped to the parent's expiry; at hop 0, to the
-    /// credential's).
+    /// credential's and to the server's `[issuer] max_ttl_seconds`).
     #[arg(long)]
     pub ttl_seconds: Option<u64>,
     /// Bind the new token to this DPoP key (a private JWK from `attenuo key gen --dpop`): a
@@ -1518,6 +1519,15 @@ pub(crate) enum AuditCmd {
         /// file's form must agree with this seq, or the command refuses it.
         #[arg(long, value_name = "SEQ", requires = "source_jwks")]
         imported_through: Option<u64>,
+        /// The interval of count checkpoints to hold the log to (`[audit] checkpoint_every`
+        /// of the server that signed it). The report names the widest stretch of entries
+        /// between two neighbouring checkpoints; a stretch wider than this prints a warning,
+        /// which changes neither the result nor the exit code. Without `--file` the server's
+        /// own setting is used when this is not given; with `--file` nothing else gives it,
+        /// and without it the stretch is shown with no warning. 0 means count checkpoints
+        /// were off: no warning.
+        #[arg(long, value_name = "N")]
+        expect_checkpoint_every: Option<u64>,
     },
     /// Prune the start of the audit log through a checkpoint, after archiving it. Needs
     /// `[audit.retention] prune = "manual"` on the server.

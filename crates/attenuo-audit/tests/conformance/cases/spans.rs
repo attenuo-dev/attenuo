@@ -3,7 +3,9 @@
 //! the index ending with a revoked run. Moved here from `tests/spans.rs`, unchanged but for
 //! the store they open.
 
-use attenuo_audit::{AuditError, SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN};
+use attenuo_audit::{
+    AuditError, SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN, MESSAGE_SPAN_ROOM,
+};
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::LeaseId;
 use time::Duration;
@@ -175,6 +177,79 @@ pub fn span_counts_match_their_index(f: &dyn Factory) {
         store.add_spans(&r2, 3, &[fp("x")]).unwrap();
         assert!(store.span_count_mismatches().unwrap().is_empty(), "{name}");
         store.revoke(&r1, "done", t0()).unwrap();
+        assert!(store.span_count_mismatches().unwrap().is_empty(), "{name}");
+    }
+}
+
+/// The spans of a message an upstream sent on its own evict nothing: they are kept only while
+/// the run holds at most `MESSAGE_SPAN_ROOM`, the first that fit, so a result's spans are
+/// never pushed out by messages. A result still evicts the oldest sets, a message's among
+/// them, and the count stays right.
+pub fn message_spans_evict_nothing_and_keep_to_their_room(f: &dyn Factory) {
+    for (name, store) in stores(f) {
+        let r = run(store.as_ref(), "run-messages");
+        let set = |prefix: &str, n: usize| -> Vec<Fingerprint> {
+            (0..n).map(|i| fp(&format!("{prefix}-{i}"))).collect()
+        };
+        // An unknown run is refused, and nothing is kept of no spans.
+        assert!(
+            matches!(
+                store.add_message_spans(&LeaseId::new("ghost"), 1, &set("g", 1)),
+                Err(AuditError::UnknownLease(_))
+            ),
+            "{name}"
+        );
+        assert_eq!(store.add_message_spans(&r, 1, &[]).unwrap(), 0, "{name}");
+        // A result, then messages up to the room: the last message is cut to what is left.
+        store.add_spans(&r, 1, &set("result", 100)).unwrap();
+        assert_eq!(
+            store
+                .add_message_spans(&r, 2, &set("m2", MESSAGE_SPAN_ROOM - 150))
+                .unwrap(),
+            MESSAGE_SPAN_ROOM - 150,
+            "{name}"
+        );
+        assert_eq!(
+            store.add_message_spans(&r, 3, &set("m3", 80)).unwrap(),
+            50,
+            "{name}: only what is left of the room"
+        );
+        assert_eq!(
+            store.find_spans(&r, &[fp("m3-49"), fp("m3-50")]).unwrap(),
+            vec![SpanHit { probe: 0, seq: 3 }],
+            "{name}"
+        );
+        // Full room: nothing more of a message is kept, and nothing is evicted for it.
+        assert_eq!(
+            store.add_message_spans(&r, 4, &set("m4", 10)).unwrap(),
+            0,
+            "{name}"
+        );
+        assert!(store.find_spans(&r, &[fp("m4-0")]).unwrap().is_empty());
+        assert_eq!(
+            store
+                .find_spans(&r, &[fp("result-0"), fp("result-99")])
+                .unwrap()
+                .len(),
+            2,
+            "{name}: the result's spans stay"
+        );
+        // Results fill the rest; then the next result evicts the oldest set, the result
+        // stored first, and later the messages' sets, as for any result.
+        store
+            .add_spans(&r, 5, &set("r5", MAX_SPANS_PER_RUN - MESSAGE_SPAN_ROOM))
+            .unwrap();
+        assert_eq!(
+            store.find_spans(&r, &[fp("result-0")]).unwrap().len(),
+            1,
+            "{name}: the run is full and nothing was evicted yet"
+        );
+        assert!(store.span_count_mismatches().unwrap().is_empty(), "{name}");
+        store.add_spans(&r, 6, &set("r6", 10)).unwrap();
+        assert!(
+            store.find_spans(&r, &[fp("result-0")]).unwrap().is_empty(),
+            "{name}"
+        );
         assert!(store.span_count_mismatches().unwrap().is_empty(), "{name}");
     }
 }

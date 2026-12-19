@@ -1,5 +1,10 @@
-//! A bound on how often one kind of platform log line is written per key (a tenant, or a
-//! tenant and a stage), so that a tenant cannot write the platform's log at its request rate.
+//! A bound on how often one kind of log line is written per key, so that a party whose pace
+//! the server or the proxy does not set (a tenant, an upstream, an unauthenticated caller)
+//! cannot write the log at its own rate.
+//!
+//! The first line of a key in a window is written; the rest of that window are left out and
+//! counted, and the next line written for the key carries that count. Callers write the left
+//! out lines at debug level, so nothing is lost to a log read at that level.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -7,18 +12,19 @@ use std::time::{Duration, Instant};
 
 /// The most keys one [`LogLimit`] tracks. A key that finds it full, every key inside its
 /// window, logs nothing: the memory stays bounded.
-const MAX_KEYS: usize = 4096;
+pub const MAX_KEYS: usize = 4096;
 
 /// At most one line per key and `every`.
 #[derive(Debug)]
-pub(crate) struct LogLimit {
+pub struct LogLimit {
     every: Duration,
     /// Each key's last line and the lines left out since.
     seen: Mutex<BTreeMap<String, (Instant, u64)>>,
 }
 
 impl LogLimit {
-    pub(crate) const fn new(every: Duration) -> Self {
+    /// A limit of one line per key and `every`.
+    pub const fn new(every: Duration) -> Self {
         Self {
             every,
             seen: Mutex::new(BTreeMap::new()),
@@ -27,11 +33,12 @@ impl LogLimit {
 
     /// `Some(left_out)` when a line for `key` may be written now, with the number of lines
     /// left out for it since the last one; `None` when it is to be left out.
-    pub(crate) fn allow(&self, key: &str) -> Option<u64> {
+    pub fn allow(&self, key: &str) -> Option<u64> {
         self.allow_at(key, Instant::now())
     }
 
-    fn allow_at(&self, key: &str, now: Instant) -> Option<u64> {
+    /// [`allow`](Self::allow) at `now`, for a caller with a clock of its own.
+    pub fn allow_at(&self, key: &str, now: Instant) -> Option<u64> {
         let mut seen = self
             .seen
             .lock()

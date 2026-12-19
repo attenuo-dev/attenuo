@@ -1395,6 +1395,180 @@ async fn id_tokens_are_used_once_and_cap_the_root_ttl() {
     );
 }
 
+/// Ten hours: an ID token or ID-JAG this long-lived must not give a root token as long.
+const LONG: i64 = 36_000;
+
+/// The three ways to mint a root token here, each asking for `ttl` seconds (none when
+/// `None`) from a credential that lives [`LONG`]: an ID token and an ID-JAG at `POST /token`,
+/// and `POST /admin/root-token`. Each answer's `expires_in`, checked against the lifetime the
+/// token itself carries.
+async fn root_lifetimes(h: &Harness, ttl: Option<u64>) -> [(&'static str, i64); 3] {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let ttl_text = ttl.map(|t| t.to_string());
+    let lifetime = |body: &Value| -> i64 {
+        let chain = h.verify(body["access_token"].as_str().unwrap());
+        let hop = &chain.hops[0];
+        let carried = (hop.expires_at - hop.issued_at).whole_seconds();
+        let said = body["expires_in"].as_i64().unwrap();
+        assert_eq!(
+            said, carried,
+            "expires_in tells the lifetime the token carries: {body}"
+        );
+        said
+    };
+
+    let mut claims = h.idp.id_token_claims("alice");
+    claims["exp"] = json!(now + LONG);
+    // Each call presents a new credential: one used before is refused as a replay.
+    claims["jti"] = json!(uuid::Uuid::new_v4().to_string());
+    let id_token = h.idp.sign(&h.idp.key, Some("JWT"), &claims);
+    let mut form = vec![
+        ("grant_type", EXCHANGE),
+        ("subject_token", id_token.as_str()),
+        ("subject_token_type", ID_TOKEN),
+        ("actor", "planner"),
+        ("scope", "github:read_file"),
+    ];
+    if let Some(t) = &ttl_text {
+        form.push(("requested_ttl_seconds", t));
+    }
+    let (status, body) = h.post_form(&form, Some(("planner", PLANNER_SECRET))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let from_id_token = lifetime(&body);
+
+    let mut claims = h.idp.id_jag_claims("alice", "planner");
+    claims["exp"] = json!(now + LONG);
+    let jag = h.idp.sign(&h.idp.key, Some("oauth-id-jag+jwt"), &claims);
+    let mut form = vec![
+        ("grant_type", EXCHANGE),
+        ("subject_token", jag.as_str()),
+        ("subject_token_type", ID_JAG),
+        ("scope", "github:read_file"),
+    ];
+    if let Some(t) = &ttl_text {
+        form.push(("requested_ttl_seconds", t));
+    }
+    let (status, body) = h.post_form(&form, Some(("planner", PLANNER_SECRET))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let from_id_jag = lifetime(&body);
+
+    let mut req = json!({"subject": "alice", "issuer": h.idp.issuer, "agent": "planner",
+                         "capabilities": ["github:read_file"]});
+    if let Some(t) = ttl {
+        req["ttl_seconds"] = json!(t);
+    }
+    let resp = h
+        .client
+        .post(h.url("/admin/root-token"))
+        .bearer_auth(ADMIN)
+        .json(&req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let from_dev_mint = lifetime(&body);
+
+    [
+        ("id_token", from_id_token),
+        ("id_jag", from_id_jag),
+        ("admin_root_token", from_dev_mint),
+    ]
+}
+
+/// `[issuer] max_ttl_seconds` caps every hop-0 mint: a request above it gets the cap (cut down,
+/// not refused), one at it or below gets what it asked for, and no request gets the default.
+#[tokio::test]
+async fn max_ttl_caps_every_root_mint() {
+    let h = Harness::start_with(|cfg| {
+        cfg.issuer.default_ttl_seconds = 600;
+        cfg.issuer.max_ttl_seconds = Some(1200);
+        cfg.dev.allow_root_mint = true;
+    })
+    .await;
+    for (ttl, want) in [
+        (Some(u64::try_from(LONG).unwrap()), 1200),
+        (Some(u64::MAX), 1200),
+        (Some(1201), 1200),
+        (Some(1200), 1200),
+        (Some(300), 300),
+        (None, 600),
+    ] {
+        for (path, got) in root_lifetimes(&h, ttl).await {
+            assert_eq!(got, want, "{path}, asked for {ttl:?}");
+        }
+    }
+}
+
+/// Without `max_ttl_seconds` the cap is `default_ttl_seconds`: a 10 hour credential and a
+/// request for 10 hours give a root token of the default lifetime.
+#[tokio::test]
+async fn without_max_ttl_the_default_is_the_cap() {
+    let h = Harness::start_with(|cfg| {
+        cfg.issuer.default_ttl_seconds = 600;
+        cfg.dev.allow_root_mint = true;
+    })
+    .await;
+    for (ttl, want) in [
+        (Some(u64::try_from(LONG).unwrap()), 600),
+        (Some(601), 600),
+        (Some(599), 599),
+        (None, 600),
+    ] {
+        for (path, got) in root_lifetimes(&h, ttl).await {
+            assert_eq!(got, want, "{path}, asked for {ttl:?}");
+        }
+    }
+}
+
+/// An exchange never outlives its parent, whatever it asks for: the cap of the root token
+/// holds for the whole chain.
+#[tokio::test]
+async fn an_exchange_never_outlives_its_capped_parent() {
+    let h = Harness::start_with(|cfg| {
+        cfg.issuer.default_ttl_seconds = 600;
+        cfg.issuer.max_ttl_seconds = Some(1200);
+    })
+    .await;
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let mut claims = h.idp.id_token_claims("alice");
+    claims["exp"] = json!(now + LONG);
+    let id_token = h.idp.sign(&h.idp.key, Some("JWT"), &claims);
+    let (status, root) = h
+        .post_form(
+            &[
+                ("grant_type", EXCHANGE),
+                ("subject_token", &id_token),
+                ("subject_token_type", ID_TOKEN),
+                ("actor", "planner"),
+                ("scope", "github:*"),
+                ("requested_ttl_seconds", "36000"),
+            ],
+            Some(("planner", PLANNER_SECRET)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{root}");
+    let root_token = root["access_token"].as_str().unwrap();
+    let root_exp = h.verify(root_token).hops[0].expires_at;
+    let (status, child) = h
+        .post_form(
+            &[
+                ("grant_type", EXCHANGE),
+                ("subject_token", root_token),
+                ("subject_token_type", JWT),
+                ("actor", "coder"),
+                ("scope", "github:read_file"),
+                ("requested_ttl_seconds", "36000"),
+            ],
+            Some(("coder", CODER_SECRET)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{child}");
+    let chain = h.verify(child["access_token"].as_str().unwrap());
+    assert_eq!(chain.hops[1].expires_at, root_exp);
+    assert!(child["expires_in"].as_i64().unwrap() <= 1200, "{child}");
+}
+
 // ---------------------------------------------------------------------------------------------
 // `[idps.id_jag_ceiling]`: the ID-JAG's own claims as a ceiling under `[[root_grants]]`.
 // ---------------------------------------------------------------------------------------------

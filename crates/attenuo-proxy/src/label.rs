@@ -7,6 +7,15 @@
 //! run. When that fails, the response is replaced by a JSON-RPC error with reason
 //! `label_error`: the call ran upstream, but its result never reaches the agent.
 //!
+//! Every request and notification the upstream sends on its own (a message with a string
+//! `method`, whatever the method) in a body the proxy relays is handed to
+//! [`Authorizer::record_upstream_message`] before it is relayed, for the chain of the request
+//! whose body carries it (`MessageOrigin`): on the `GET` listen stream, in the answer to a
+//! `POST`, and in the answer to a `DELETE` or an error answer to a `GET`. The server's
+//! authorizer labels the run with it as with an untrusted result, unless the catalog trusts the
+//! method. When that fails, the message is withheld: dropped from its batch or its event, never
+//! relayed unrecorded.
+//!
 //! A client routes a response by its id, whatever body or stream it arrives in, and some
 //! clients match ids loosely (a JavaScript client reads `1.0` as `1`). So the proxy relays a
 //! response (a message with a `result` or an `error`, or with an `id` and no string `method`,
@@ -125,6 +134,7 @@ use uuid::Uuid;
 use crate::auth::{Authorizer, REASON_LABEL_ERROR};
 use crate::filter::{same_id, ListKind};
 use crate::jsonrpc::{self, denied_response, id_of};
+use crate::proxy::upstream_requests::UpstreamRequests;
 
 /// The methods whose responses are labelled.
 pub const LABELLED_METHODS: &[&str] = &[
@@ -1306,6 +1316,92 @@ impl Drop for Hold {
     }
 }
 
+/// The only top-level members of a message the proxy relays from an upstream. MCP defines no
+/// other; any other one is removed before the message is admitted, labelled or relayed
+/// ([`strip_to_envelope`]), so what the proxy records is what the client gets.
+pub(crate) const ENVELOPE_MEMBERS: [&str; 6] =
+    ["jsonrpc", "id", "method", "params", "result", "error"];
+
+/// Remove every top-level member of `msg` (an object) that is not one of
+/// [`ENVELOPE_MEMBERS`], compared exactly: a member whose name differs only in case (`Method`,
+/// `ID`, `Result`) is removed too, so a client that matches names loosely finds nothing the
+/// proxy did not read. A value that is no object is left as it is (it is dropped). Stripping
+/// rather than dropping the message keeps an upstream that adds a member of its own working,
+/// and leaves nothing outside the members the proxy labels.
+pub(crate) fn strip_to_envelope(msg: &mut Value) {
+    if let Value::Object(o) = msg {
+        if o.keys().any(|k| !ENVELOPE_MEMBERS.contains(&k.as_str())) {
+            o.retain(|k, _| ENVELOPE_MEMBERS.contains(&k.as_str()));
+        }
+    }
+}
+
+/// Does `msg` keep to the strict envelope of what the proxy relays from an upstream? An object
+/// whose `jsonrpc`, if present, is `"2.0"`, and that is either shaped like a response
+/// ([`response_shaped`], then admitted or dropped as one) or has a string `method` and an `id`
+/// that is absent, `null`, a string or a number (a request or a notification). Anything else
+/// (no `method` and nothing of a response, a `method` that is no string and no `id`, an `id`
+/// that is an object, an array or a boolean) is no message a client should act on, and the
+/// proxy cannot tell what it holds: it is dropped and counted. Run after
+/// [`strip_to_envelope`].
+pub(crate) fn in_envelope(msg: &Value) -> bool {
+    let Some(o) = msg.as_object() else {
+        return false;
+    };
+    if o.get("jsonrpc").is_some_and(|v| v != "2.0") {
+        return false;
+    }
+    if response_shaped(msg) {
+        return true;
+    }
+    jsonrpc::method_of(msg).is_some()
+        && o.get("id")
+            .is_none_or(|id| id.is_null() || id.is_string() || id.is_number())
+}
+
+/// Why `msg`, one message a client sent (a body, or a member of a batch), is not a well-formed
+/// JSON-RPC 2.0 request, notification or response; `None` when it is one. Well-formed is: an
+/// object (never a batch inside a batch); `jsonrpc` exactly `"2.0"`; an `id`, when present,
+/// that is `null`, a string or a number; and either a string `method` and neither `result` nor
+/// `error` (a request, or with no `id` a notification), or no `method`, an `id` and exactly
+/// one of `result` and `error` (a response to a request of the upstream's). It is stricter than
+/// [`in_envelope`], which judges what an upstream sends, and everything it lets through is
+/// [`in_envelope`] too: no message that the upstream direction would drop reaches an upstream
+/// from a client. Member names outside the envelope are not judged here: the proxy strips them
+/// ([`strip_to_envelope`]) and the gateway adapter refuses them.
+pub(crate) fn client_envelope_problem(msg: &Value) -> Option<&'static str> {
+    let o = match msg {
+        Value::Object(o) => o,
+        Value::Array(_) => return Some("a batch inside a batch"),
+        _ => return Some("a batch member that is not an object"),
+    };
+    if o.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some("`jsonrpc` is not \"2.0\"");
+    }
+    if o.get("id")
+        .is_some_and(|id| !(id.is_null() || id.is_string() || id.is_number()))
+    {
+        return Some("`id` is not a string, a number or null");
+    }
+    let answer = (o.contains_key("result"), o.contains_key("error"));
+    match o.get("method") {
+        Some(Value::String(_)) if answer != (false, false) => {
+            return Some("a message with a `method` and a `result` or an `error`")
+        }
+        Some(Value::String(_)) => {}
+        Some(_) => return Some("`method` is not a string"),
+        None if !o.contains_key("id") => return Some("a message with no `method` and no `id`"),
+        None if answer.0 == answer.1 => {
+            return Some("a response without exactly one of `result` and `error`")
+        }
+        None => {}
+    }
+    if !in_envelope(msg) {
+        return Some("a message outside the JSON-RPC envelope");
+    }
+    None
+}
+
 /// Is `msg` shaped like a response, as a client may read it: it has a `result` or an `error`
 /// (whatever its `method`), or an `id` and no string `method` (SR-69).
 pub(crate) fn response_shaped(msg: &Value) -> bool {
@@ -1401,7 +1497,9 @@ impl BodyAnswers {
         self.claimed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// May `msg` reach the client? A request or a notification of the server may. A response
+    /// May `msg` reach the client? It must keep to the strict envelope first ([`in_envelope`]):
+    /// a value that is neither a response nor a message with a string `method` never does. A
+    /// request or a notification of the server may. A response
     /// may when its id is exactly that of one of the `POST`'s own requests not answered yet
     /// and it takes that request's entry, or of a request awaited in the session now, whose
     /// entry it takes: a second answer to one id is dropped. What it took is kept for it. An
@@ -1409,7 +1507,11 @@ impl BodyAnswers {
     /// disowned elsewhere); a result with none, and a message that is both a request and a
     /// response, never do.
     pub(crate) fn admit(&self, msg: &Value) -> bool {
+        if !in_envelope(msg) {
+            return false;
+        }
         if !response_shaped(msg) {
+            // A request or a notification: what is left in the envelope.
             return true;
         }
         if jsonrpc::method_of(msg).is_some() {
@@ -1505,15 +1607,20 @@ impl BodyAnswers {
         Some(taken)
     }
 
-    /// [`admit`](Self::admit) every message of `body` (a message or a batch): a batch keeps
-    /// the messages admitted, and a body with none left becomes `null`. An element of a batch
-    /// that is no object is no JSON-RPC message, and a client may still find a response in it
-    /// (an inner batch): it is dropped too. Returns how many elements were dropped.
+    /// [`admit`](Self::admit) every message of `body` (a message or a batch), each first
+    /// stripped to the envelope ([`strip_to_envelope`]): a batch keeps the messages admitted,
+    /// and a body with none left becomes `null`. A value that is no object (a string, a number,
+    /// an empty batch, an element of a batch that is itself a batch) is no JSON-RPC message,
+    /// and a client may still find one in it: it is dropped too. Returns how many values were
+    /// dropped.
     pub(crate) fn admit_body(&self, body: &mut Value) -> usize {
         match body {
             Value::Array(items) if !items.is_empty() => {
                 let before = items.len();
-                items.retain(|m| m.is_object() && self.admit(m));
+                items.retain_mut(|m| {
+                    strip_to_envelope(m);
+                    m.is_object() && self.admit(m)
+                });
                 let dropped = before - items.len();
                 if items.is_empty() {
                     *body = Value::Null;
@@ -1521,7 +1628,8 @@ impl BodyAnswers {
                 dropped
             }
             other => {
-                if !other.is_object() || self.admit(other) {
+                strip_to_envelope(other);
+                if other.is_object() && self.admit(other) {
                     0
                 } else {
                     *other = Value::Null;
@@ -1620,13 +1728,151 @@ fn result_part(msg: &Value) -> (&Value, bool) {
     }
 }
 
+/// What the value of a message the upstream sent on its own is, as it is recorded and
+/// fingerprinted: its `params` (`null` without) when nothing else in it is text the upstream
+/// chose, else the whole message. So the whole message is recorded when it has a string `id`,
+/// a method that is neither an MCP method name nor one of
+/// [`attenuo_core::names::SERVER_TO_CLIENT_METHODS`], or any other member than `jsonrpc`,
+/// `id`, `method` and `params` (none is left once it was stripped to the envelope): nothing a
+/// client may read in it goes unrecorded.
+fn message_part(msg: &Value) -> &Value {
+    let Some(o) = msg.as_object() else {
+        return msg;
+    };
+    let only_params = o
+        .keys()
+        .all(|k| matches!(k.as_str(), "jsonrpc" | "id" | "method" | "params"))
+        && !o.get("id").is_some_and(Value::is_string)
+        && jsonrpc::method_of(msg).is_some_and(known_method_shape);
+    if only_params {
+        o.get("params").unwrap_or(&Value::Null)
+    } else {
+        msg
+    }
+}
+
+/// Is `method` an MCP method name or one of the fixed server-to-client methods (`ping`)?
+/// Such a name is short and of a fixed character set, and is the record's `tool`.
+fn known_method_shape(method: &str) -> bool {
+    attenuo_core::names::is_method_name(method)
+        || attenuo_core::names::is_server_to_client_method(method)
+}
+
+/// Does `msg`, a message with a string `method` the upstream sent on its own, carry nothing
+/// to record? Only a method of [`attenuo_core::names::SERVER_TO_CLIENT_METHODS`] with no
+/// `params` (or `params` that is `null` or `{}`), no string `id` and nothing else
+/// (`{"jsonrpc": "2.0", "id": 7, "method": "ping"}`): the specification fixes every part of
+/// it, so it holds no text the upstream chose. It is relayed without a record, a label or a
+/// place in the run's budget of recorded messages.
+fn carries_nothing(msg: &Value) -> bool {
+    let Some(o) = msg.as_object() else {
+        return false;
+    };
+    let params_empty = match o.get("params") {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(p)) => p.is_empty(),
+        Some(_) => false,
+    };
+    params_empty
+        && o.keys()
+            .all(|k| matches!(k.as_str(), "jsonrpc" | "id" | "method" | "params"))
+        && !o.get("id").is_some_and(Value::is_string)
+        && jsonrpc::method_of(msg).is_some_and(attenuo_core::names::is_server_to_client_method)
+}
+
+/// Who gets the messages an upstream sends on its own in one body (a `POST` answer, the `GET`
+/// listen stream, the answer to a `DELETE`): the upstream, the chain of the request that opened
+/// the body, and its session. Each such message is recorded under this chain's run before it
+/// is relayed ([`Authorizer::record_upstream_message`]), unless it is a request of a kind the
+/// upstream may not send, which is refused instead ([`UpstreamRequests`]).
+#[derive(Clone)]
+pub(crate) struct MessageOrigin {
+    server: String,
+    chain: Arc<ChainNames>,
+    session_id: Option<String>,
+    dpop_bound: bool,
+    cert_bound: bool,
+    requests: Arc<UpstreamRequests>,
+}
+
+impl MessageOrigin {
+    /// The messages of a body that `server` sends to the holder of the request authenticated
+    /// as `who` (whose chain is named `chain`), in session `session_id`, with `requests`
+    /// refusing the requests of the kinds the upstream may not send.
+    pub(crate) fn new(
+        server: &str,
+        chain: Arc<ChainNames>,
+        session_id: Option<&str>,
+        who: &crate::auth::Authenticated,
+        requests: Arc<UpstreamRequests>,
+    ) -> Self {
+        Self {
+            server: server.to_owned(),
+            chain,
+            session_id: session_id.map(str::to_owned),
+            dpop_bound: who.dpop_bound,
+            cert_bound: who.cert_bound,
+            requests,
+        }
+    }
+
+    fn message(&self, method: &str) -> ResultCall {
+        ResultCall::upstream_message(
+            self.chain.clone(),
+            &self.server,
+            method,
+            self.session_id.as_deref(),
+            self.dpop_bound,
+            self.cert_bound,
+        )
+    }
+}
+
+/// What [`Labeller::label_message`] did to one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Labelled {
+    /// Relayed as it is.
+    Kept,
+    /// Withheld (`null`), or replaced by a `label_error` denial: it could not be labelled.
+    Withheld,
+    /// Refused: a request of a kind the upstream may not send (withheld), or an error answer
+    /// asking for URL elicitation the upstream may not ask for (replaced by the proxy's
+    /// refusal).
+    Refused,
+}
+
+/// How many messages of a body [`Labeller::label_value`] changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Changes {
+    /// Withheld or replaced, for any reason.
+    pub(crate) changed: usize,
+    /// Of those, the ones withheld or replaced because they could not be labelled.
+    pub(crate) withheld: usize,
+}
+
+impl Changes {
+    fn add(&mut self, l: Labelled) {
+        match l {
+            Labelled::Kept => {}
+            Labelled::Withheld => {
+                self.changed += 1;
+                self.withheld += 1;
+            }
+            Labelled::Refused => self.changed += 1,
+        }
+    }
+}
+
 /// Labels the responses to allowed calls in one body: each as the call its [`BodyAnswers`]
 /// admitted it for (one of the `POST`'s own, an earlier call of the scope, or one on the
-/// listen stream), and no other.
+/// listen stream), and no other. With a [`MessageOrigin`], it also records every request and
+/// notification the upstream sends on its own in the body, before it is relayed, and withholds
+/// one that cannot be recorded.
 #[derive(Clone)]
 pub(crate) struct Labeller {
     authorizer: Arc<dyn Authorizer>,
     answers: Arc<BodyAnswers>,
+    origin: Option<Arc<MessageOrigin>>,
 }
 
 impl Labeller {
@@ -1636,6 +1882,93 @@ impl Labeller {
         Self {
             authorizer,
             answers,
+            origin: None,
+        }
+    }
+
+    /// Record the messages the upstream sends on its own in this body for `origin`.
+    pub(crate) fn with_origin(mut self, origin: MessageOrigin) -> Self {
+        self.origin = Some(Arc::new(origin));
+        self
+    }
+
+    /// Is `msg` a message the upstream sent on its own (a string `method`), to be recorded?
+    fn is_upstream_message(&self, msg: &Value) -> bool {
+        self.origin.is_some() && jsonrpc::method_of(msg).is_some()
+    }
+
+    /// Refuse `msg`, a message the upstream sent on its own, when it is a request of a kind
+    /// the upstream may not send ([`UpstreamRequests::refuse`]): it becomes `null`, withheld
+    /// and not labelled. Returns whether it was.
+    async fn refuse_request(&self, msg: &mut Value) -> bool {
+        let Some(origin) = &self.origin else {
+            return false;
+        };
+        let Some(kind) = origin.requests.refused_kind(msg) else {
+            return false;
+        };
+        origin.requests.refuse(msg, kind).await;
+        *msg = Value::Null;
+        true
+    }
+
+    /// Is `msg` an error answer asking for URL elicitation that this body's upstream may not
+    /// send ([`UpstreamRequests::refuses_url_elicitation`])?
+    fn refuses_url_elicitation(&self, msg: &Value) -> bool {
+        self.origin
+            .as_ref()
+            .is_some_and(|o| o.requests.refuses_url_elicitation(msg))
+    }
+
+    /// Replace `msg`, an error answer asking for URL elicitation that its upstream may not
+    /// send, with the proxy's refusal for its id ([`UpstreamRequests::refuse_url_elicitation`]).
+    async fn refuse_url_elicitation(&self, msg: &mut Value) {
+        if let Some(origin) = &self.origin {
+            *msg = origin.requests.refuse_url_elicitation(msg).await;
+        }
+    }
+
+    /// Record `msg`, a request or notification the upstream sent on its own. When that fails,
+    /// `msg` becomes `null`: it is withheld, never relayed unrecorded. Returns whether it was.
+    async fn record_message(&self, msg: &mut Value) -> bool {
+        let (Some(origin), Some(method)) = (&self.origin, jsonrpc::method_of(msg)) else {
+            return false;
+        };
+        if carries_nothing(msg) {
+            return false;
+        }
+        let message = origin.message(method);
+        let recorded = self
+            .authorizer
+            .record_upstream_message(&message, message_part(msg), OffsetDateTime::now_utc())
+            .await;
+        match recorded {
+            Ok(()) => false,
+            Err(reason) if reason == attenuo_core::REASON_UPSTREAM_MESSAGES_WITHHELD => {
+                // Over the run's budget: the authorizer counts it and logs once a window, so
+                // this line stays at debug and the log grows no faster than the budget lets.
+                tracing::debug!(
+                    server = ?message.server,
+                    method = ?message.tool,
+                    "upstream message over the run's budget of recorded messages; withheld"
+                );
+                *msg = Value::Null;
+                true
+            }
+            Err(reason) => {
+                // The method is the upstream's: Debug-format it (SR-18). At the upstream's
+                // pace while the authorizer fails: bounded per server and window.
+                crate::log_window::bounded_error!(
+                    crate::log_window::STREAM_LOG
+                        .allow(&format!("message_unlabelled\0{}", message.server)),
+                    server = ?message.server,
+                    method = ?message.tool,
+                    reason = ?reason,
+                    "upstream message could not be labelled; withheld"
+                );
+                *msg = Value::Null;
+                true
+            }
         }
     }
 
@@ -1659,25 +1992,47 @@ impl Labeller {
         self.claim(msg, false).is_some()
     }
 
-    /// Could any event of this body answer a call? False while the `POST` has no call of its
-    /// own and the body claimed none, so its events are relayed without being parsed again.
+    /// Could any event of this body need labelling? False while the `POST` has no call of its
+    /// own, the body claimed none and the labeller records no message the upstream sends on its
+    /// own, so its events are relayed without being parsed again.
     fn may_answer(&self) -> bool {
-        self.answers.has_own_calls() || self.answers.any_claimed_call()
+        self.origin.is_some() || self.answers.has_own_calls() || self.answers.any_claimed_call()
     }
 
-    /// Does `body` (a message or a batch) hold a response to a call?
+    /// Does `body` (a message or a batch) hold a response to a call, or a message the upstream
+    /// sent on its own?
     fn answers_any(&self, body: &Value) -> bool {
+        let labelled = |m: &Value| {
+            self.is_upstream_message(m) || self.matches(m) || self.refuses_url_elicitation(m)
+        };
         match body {
-            Value::Array(items) => items.iter().any(|m| self.matches(m)),
-            other => self.matches(other),
+            Value::Array(items) => items.iter().any(labelled),
+            other => labelled(other),
         }
     }
 
     /// Record one message if it answers a call; replace it with a `label_error` denial when
-    /// that fails. Returns whether it was replaced.
-    async fn label_message(&self, msg: &mut Value) -> bool {
+    /// that fails. A message the upstream sent on its own is recorded as such, and becomes
+    /// `null` when that fails. An error answer asking for URL elicitation that the upstream
+    /// may not send is replaced by the proxy's refusal, after it is recorded as the answer of
+    /// the call it answers, if any. Returns what became of it.
+    async fn label_message(&self, msg: &mut Value) -> Labelled {
+        if self.is_upstream_message(msg) {
+            if self.refuse_request(msg).await {
+                return Labelled::Refused;
+            }
+            if self.record_message(msg).await {
+                return Labelled::Withheld;
+            }
+            return Labelled::Kept;
+        }
+        let refuse = self.refuses_url_elicitation(msg);
         let Some(pending) = self.claim(msg, true) else {
-            return false;
+            if refuse {
+                self.refuse_url_elicitation(msg).await;
+                return Labelled::Refused;
+            }
+            return Labelled::Kept;
         };
         let (part, is_error) = result_part(msg);
         // The exported `attenuo.record_result` span: a child of the response span when the
@@ -1706,7 +2061,12 @@ impl Labeller {
             .instrument(span.clone())
             .await;
         match recorded {
-            Ok(()) => false,
+            Ok(()) if refuse => {
+                // Recorded as the call's answer, which it is; the client gets the refusal.
+                self.refuse_url_elicitation(msg).await;
+                Labelled::Refused
+            }
+            Ok(()) => Labelled::Kept,
             Err(reason) => {
                 span.record("attenuo.reason", reason.as_str());
                 // The tool name is the caller's: Debug-format it (SR-18).
@@ -1721,28 +2081,38 @@ impl Labeller {
                 // resumed stream, must not pass for it, nor for a new request with its id.
                 self.answers.spend(Some(&id));
                 *msg = denied_response(id, &reason, pending.decision_id);
-                true
+                Labelled::Withheld
             }
         }
     }
 
-    /// Label every response in `body` (a message or a batch). Returns how many were replaced.
-    pub(crate) async fn label_value(&self, body: &mut Value) -> usize {
+    /// Label every message in `body` (a message or a batch), in order. Returns how many were
+    /// changed, and of those how many were withheld or replaced because they could not be
+    /// labelled. A message withheld leaves a batch; a single one, or a batch with none left,
+    /// makes `body` `null`.
+    pub(crate) async fn label_value(&self, body: &mut Value) -> Changes {
+        let mut changes = Changes::default();
         match body {
             Value::Array(items) => {
-                let mut replaced = 0;
                 for m in items.iter_mut() {
-                    replaced += usize::from(self.label_message(m).await);
+                    changes.add(self.label_message(m).await);
                 }
-                replaced
+                if changes.changed > 0 {
+                    items.retain(|m| !m.is_null());
+                    if items.is_empty() {
+                        *body = Value::Null;
+                    }
+                }
             }
-            other => usize::from(self.label_message(other).await),
+            other => changes.add(self.label_message(other).await),
         }
+        changes
     }
 
     /// Label the events of an SSE chunk that holds whole events. An event whose data answers
-    /// a pending call is recorded; if any of its messages had to be replaced it is emitted
-    /// again as one `message` event with the new data, otherwise byte for byte. An event with
+    /// a pending call, or holds a message the upstream sent on its own, is recorded; if any of
+    /// its messages had to be replaced or withheld it is emitted again as one `message` event
+    /// with the new data (not at all when none is left), otherwise byte for byte. An event with
     /// data the proxy cannot parse is dropped (SR-79).
     pub(crate) async fn label_events(&self, chunk: &[u8]) -> Vec<u8> {
         if !self.may_answer() {
@@ -1752,8 +2122,10 @@ impl Labeller {
         for event in crate::sse::split_events(chunk) {
             match crate::sse::event_json(event) {
                 Some(mut v) if self.answers_any(&v) => {
-                    if self.label_value(&mut v).await > 0 {
-                        out.extend_from_slice(&crate::sse::message_event(&v));
+                    if self.label_value(&mut v).await.changed > 0 {
+                        if !v.is_null() {
+                            out.extend_from_slice(&crate::sse::message_event(&v));
+                        }
                     } else {
                         out.extend_from_slice(event);
                     }
@@ -1762,7 +2134,8 @@ impl Labeller {
                 // differs (nesting deeper than `serde_json` allows, for one): it may be an
                 // answer, so it is not relayed unlabelled (SR-79).
                 None if crate::sse::has_data(event) => {
-                    tracing::warn!(
+                    crate::log_window::bounded_warn!(
+                        crate::log_window::STREAM_LOG.allow("unparsed_awaited_event"),
                         bytes = event.len(),
                         "upstream SSE event the proxy cannot parse withheld while an answer is awaited"
                     );
@@ -1849,6 +2222,83 @@ mod tests {
     use attenuo_core::Capability;
     use serde_json::json;
 
+    #[test]
+    fn a_client_message_is_well_formed_json_rpc_or_refused() {
+        for ok in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}}),
+            json!({"jsonrpc": "2.0", "id": "a", "method": "ping"}),
+            json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
+            json!({"jsonrpc": "2.0", "id": 1.5, "method": "ping"}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": -1, "message": "x"}}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": null}),
+            // Members outside the envelope are not judged here.
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "extra": 1}),
+        ] {
+            assert_eq!(client_envelope_problem(&ok), None, "{ok}");
+            assert!(in_envelope(&ok), "{ok}");
+        }
+        for (bad, why) in [
+            (
+                json!([{"jsonrpc": "2.0", "method": "ping"}]),
+                "a batch inside a batch",
+            ),
+            (json!("ping"), "a batch member that is not an object"),
+            (json!(null), "a batch member that is not an object"),
+            (
+                json!({"id": 1, "method": "ping"}),
+                "`jsonrpc` is not \"2.0\"",
+            ),
+            (
+                json!({"jsonrpc": 2.0, "id": 1, "method": "ping"}),
+                "`jsonrpc` is not \"2.0\"",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": true, "method": "ping"}),
+                "`id` is not a string, a number or null",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": [1], "result": {}}),
+                "`id` is not a string, a number or null",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 1, "method": 1}),
+                "`method` is not a string",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "method": null}),
+                "`method` is not a string",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "result": {}}),
+                "a message with a `method` and a `result` or an `error`",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "method": "ping", "error": {}}),
+                "a message with a `method` and a `result` or an `error`",
+            ),
+            (
+                json!({"jsonrpc": "2.0"}),
+                "a message with no `method` and no `id`",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "result": {}}),
+                "a message with no `method` and no `id`",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 1}),
+                "a response without exactly one of `result` and `error`",
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 1, "result": {}, "error": {}}),
+                "a response without exactly one of `result` and `error`",
+            ),
+        ] {
+            assert_eq!(client_envelope_problem(&bad), Some(why), "{bad}");
+        }
+    }
+
     /// `p` as the proxy keeps it, made under `chain`.
     fn kept(p: &PendingResult, chain: &DelegationChain) -> AwaitedCall {
         AwaitedCall::new(p, &Arc::new(ChainNames::of(chain)))
@@ -1903,7 +2353,7 @@ mod tests {
                 {"jsonrpc": "2.0", "id": 9, "result": {}},
             ]),
         );
-        assert_eq!(l.label_value(&mut body).await, 0);
+        assert_eq!(l.label_value(&mut body).await.changed, 0);
         assert_eq!(auth.recorded_results().len(), 1);
 
         auth.fail_results(true);
@@ -1912,7 +2362,7 @@ mod tests {
             &l,
             json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "x"}}),
         );
-        assert_eq!(l.label_value(&mut msg).await, 1);
+        assert_eq!(l.label_value(&mut msg).await.withheld, 1);
         assert_eq!(msg["error"]["code"], jsonrpc::CODE_DENIED);
         assert_eq!(msg["error"]["data"]["reason"], REASON_LABEL_ERROR);
         assert_eq!(msg["id"], 1);
@@ -1938,7 +2388,7 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 1, "method": 7, "result": {"content": []}}),
         );
         assert_eq!(
-            l.label_value(&mut msg).await,
+            l.label_value(&mut msg).await.withheld,
             1,
             "withheld when the label fails"
         );
@@ -2434,7 +2884,12 @@ id: 4\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
         assert!(
             answers.admit(&json!({"jsonrpc": "2.0", "id": 7, "method": "sampling/createMessage"}))
         );
-        assert!(answers.admit(&json!("text")));
+        // Off the envelope: dropped.
+        assert!(!answers.admit(&json!("text")));
+        assert!(!answers.admit(&json!({"jsonrpc": "2.0", "params": {}})));
+        assert!(!answers.admit(&json!({"jsonrpc": "2.0", "method": 5})));
+        assert!(!answers.admit(&json!({"jsonrpc": "1.0", "method": "notifications/progress"})));
+        assert!(!answers.admit(&json!({"jsonrpc": "2.0", "id": [1], "method": "ping"})));
         // Look-alike ids: dropped, nothing taken.
         for id in [json!("5"), json!(5.0), json!(" 5"), json!(["p"])] {
             assert!(!answers.admit(&r(id.clone())), "{id}");
@@ -3225,7 +3680,7 @@ id: 4\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
         let post = Labeller::new(auth.clone(), own.clone());
         let mut msg = json!({"jsonrpc": "2.0", "id": 1, "result": {}});
         assert_eq!(own.admit_body(&mut msg), 0);
-        assert_eq!(post.label_value(&mut msg).await, 0);
+        assert_eq!(post.label_value(&mut msg).await.changed, 0);
         own.commit();
         assert!(!awaited.any_call_in(&scope));
         // A body withheld whole, unread: its own calls unanswered are spent, their ids kept.

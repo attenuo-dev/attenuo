@@ -4,15 +4,18 @@
 #   scripts/compose-smoke.sh
 #
 # Builds both targets (the release image attenuo:dev and the demo image attenuo:demo), checks
-# what the release image contains, starts the compose demo, waits for the server's health check
+# what the release image contains, makes the coder's client secret and a copy of
+# examples/github-leak-demo/config.docker.toml with its SHA-256 filled in (the server listens
+# off loopback in its container, where it refuses a secret printed in this repository), starts
+# the compose demo on that copy (ATTENUO_DEMO_CONFIG), waits for the server's health check
 # (`attenuo health`) to pass, and plays the leak demo's scenario with the CLI inside the server's
 # container: a root token from the admin listener, an exchange, an allowed call, two denials,
 # a revocation that cascades, and a verified audit chain. Also checks from the host that only
 # the main port is published and that it answers /admin/* with 404. Exits non-zero on the first
 # check that fails and always takes the compose project down (containers, network, volumes).
 #
-# Needs docker with the compose plugin (v2.20 or later), curl and a free 127.0.0.1:8080. The
-# first build compiles the workspace in release mode and takes a while.
+# Needs docker with the compose plugin (v2.20 or later), curl, sha256sum and a free
+# 127.0.0.1:8080. The first build compiles the workspace in release mode and takes a while.
 #
 # Environment:
 #   COMPOSE_FILE         extra compose files, as compose reads them (for example a build
@@ -30,6 +33,7 @@ ATTENUO_ADMIN_TOKEN="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
 export ATTENUO_ADMIN_TOKEN
 MAIN=http://127.0.0.1:8080
 ADMIN=http://127.0.0.1:9102
+RENDERED=""
 
 cleanup() {
   local rc=$?
@@ -39,12 +43,28 @@ cleanup() {
     docker compose logs --no-color --tail 30 >&2 2>/dev/null || true
   fi
   docker compose down --volumes --remove-orphans >/dev/null 2>&1 || true
+  [ -z "$RENDERED" ] || rm -rf "$RENDERED"
   if [ "${KEEP_IMAGES:-1}" = 0 ]; then
     docker image rm attenuo:dev attenuo:demo >/dev/null 2>&1 || true
   fi
   exit "$rc"
 }
 trap cleanup EXIT INT TERM
+
+# The coder's client secret, made here, and the config the server reads: config.docker.toml
+# with the secret's SHA-256 in place of @CODER_SECRET_SHA256@. Exported for the exchange in
+# step 2, which reads it from the environment, not from argv.
+CODER_SECRET="$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
+export CODER_SECRET
+CODER_SHA256="$(printf '%s' "$CODER_SECRET" | sha256sum | cut -d' ' -f1)"
+RENDERED="$(mktemp -d)"
+sed "s/@CODER_SECRET_SHA256@/$CODER_SHA256/" examples/github-leak-demo/config.docker.toml \
+  >"$RENDERED/config.toml"
+grep -q "\"$CODER_SHA256\"" "$RENDERED/config.toml" || { echo "!! config.docker.toml has no @CODER_SECRET_SHA256@" >&2; exit 1; }
+# The container's user (uid 10001) must read it; it holds a digest only.
+chmod 755 "$RENDERED"
+chmod 644 "$RENDERED/config.toml"
+export ATTENUO_DEMO_CONFIG="$RENDERED/config.toml"
 
 fail() { echo "!! $*" >&2; exit 1; }
 say() { printf '\n== %s\n' "$*"; }
@@ -118,7 +138,7 @@ ROOT_TOKEN="$(field token)"; ROOT_LEASE="$(field lease)"
 expect 1 cli --server "$MAIN" lease show "$ROOT_LEASE"
 
 say "2. Exchange for the coder on the main listener"
-expect 0 sh -c 'printf "%s\n%s\n" "$1" demo-coder-secret | docker compose exec -T attenuo sh -c '\''read -r t; ATTENUO_TOKEN="$t" exec attenuo --server '"$MAIN"' token exchange --actor coder --client-secret-stdin --cap github:read_file'\' _ "$ROOT_TOKEN"
+expect 0 sh -c 'printf "%s\n%s\n" "$1" "$CODER_SECRET" | docker compose exec -T attenuo sh -c '\''read -r t; ATTENUO_TOKEN="$t" exec attenuo --server '"$MAIN"' token exchange --actor coder --client-secret-stdin --cap github:read_file'\' _ "$ROOT_TOKEN"
 CODER="$(field token)"
 [ -n "$CODER" ] || fail "no coder token in the output"
 

@@ -391,6 +391,12 @@ pub fn each_method_keeps_to_its_tenant(f: &dyn Factory) {
         a.add_spans(&id(NOBODY), 2, &spans()),
     );
     same(
+        "add_message_spans",
+        b_root,
+        a.add_message_spans(&id(b_root), 2, &spans()),
+        a.add_message_spans(&id(NOBODY), 2, &spans()),
+    );
+    same(
         "find_spans",
         b_root,
         a.find_spans(&id(b_root), &spans()),

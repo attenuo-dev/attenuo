@@ -70,15 +70,17 @@ pub const PLACEHOLDER_ADMIN_TOKENS: &[&str] = &[
 /// `[[agents]]` or `[[peps]]` entry whose `secret_sha256` is the SHA-256 of one of them is
 /// refused outside loopback, as [`PLACEHOLDER_ADMIN_TOKENS`] are.
 ///
-/// `demo-coder-secret` and `demo-tester-secret` are not in the list: the docker-compose demo,
-/// the compose high-availability demo and the Helm chart's CI config use them on a listener
-/// that is not loopback inside their containers.
+/// The shipped configs that listen off loopback inside a container (the docker-compose demo,
+/// the compose high-availability demo and the Helm chart's CI config) hold a placeholder where
+/// the digest goes, which their scripts replace with the digest of a secret made at run time.
 pub const PLACEHOLDER_CLIENT_SECRETS: &[&str] = &[
     "planner-secret-change-me",
     "coder-secret-change-me",
     "demo-planner-secret",
     "demo-reviewer-secret",
     "demo-auditor-secret",
+    "demo-coder-secret",
+    "demo-tester-secret",
     "bench-secret",
 ];
 
@@ -971,6 +973,14 @@ pub struct IssuerSection {
     /// parent. Must be positive.
     #[serde(default = "default_ttl")]
     pub default_ttl_seconds: u64,
+    /// The longest lifetime a root token (hop 0) may have, in seconds, whatever the request
+    /// asks for: a longer request is cut down to it, and the response's `expires_in` says so.
+    /// It applies to every first mint: an ID token or an ID-JAG at `POST /token`, a workload
+    /// grant (which also has its own `max_token_ttl_seconds`; the lower one wins) and
+    /// `POST /admin/root-token`. Unset: `default_ttl_seconds`. A value below
+    /// `default_ttl_seconds` is refused at start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ttl_seconds: Option<u64>,
     /// How long a hop's lease lives after issuance or renewal (default 300). Revocation takes
     /// effect immediately; this bounds how long a lease the holder stopped renewing (for
     /// example a crashed agent) keeps authorizing calls. Always capped by the token's `exp`.
@@ -1173,6 +1183,7 @@ impl Default for IssuerSection {
             audience: default_audience(),
             max_depth: default_max_depth(),
             default_ttl_seconds: default_ttl(),
+            max_ttl_seconds: None,
             lease_interval_seconds: default_lease_interval(),
             private_key_pem_path: None,
             previous_key_paths: Vec::new(),
@@ -3343,11 +3354,13 @@ impl ProxySection {
 ///   streams must stay open) and `/admin/*` (an audit verify or export of a large log may take
 ///   longer); past it the answer is `503` with `Retry-After`.
 /// - `token_requests_per_minute`, `token_unauthenticated_requests_per_minute`,
-///   `mcp_requests_per_minute` and `authzen_search_requests_per_minute` are per-caller
-///   fixed-window rate limits, off (0) by default: `POST /token` per authenticated agent,
-///   `POST /token` requests that authenticated no agent per peer address, `/mcp/{server}` per
-///   run (the chain's root lease), and `POST /access/v1/search/action` per run, in a table of
-///   its own. Over the limit the answer is `429` with `Retry-After`.
+///   `admin_failed_auth_per_minute`, `mcp_requests_per_minute` and
+///   `authzen_search_requests_per_minute` are per-caller fixed-window rate limits: `POST
+///   /token` per authenticated agent, `POST /token` requests that authenticated no agent per
+///   peer address (default 1200), failed admin sign-ins per peer address (default 60),
+///   `/mcp/{server}` per run (the chain's root lease), and `POST /access/v1/search/action` per
+///   run, in a table of its own; the others are off (0) by default. Over the limit the answer
+///   is `429` with `Retry-After`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsSection {
@@ -3375,9 +3388,17 @@ pub struct LimitsSection {
     /// `POST /token` requests per minute per peer address (IPv6 by /64) that authenticated no
     /// agent: refused before authentication, failed it, or (with `[token] require_actor_auth =
     /// false`) sent no credentials. Once a peer has used them up, every `POST /token` from it
-    /// is refused until the minute ends. 0 (the default) turns it off; at most 1000000.
-    #[serde(default)]
+    /// is refused until the minute ends. 0 turns it off. Default 1200, at most 1000000.
+    #[serde(default = "default_token_unauthenticated_requests_per_minute")]
     pub token_unauthenticated_requests_per_minute: u64,
+    /// Failed admin sign-ins per minute per peer address (IPv6 by /64): a bearer token on an
+    /// admin route (the admin API, `[admin] listen`, the console) that is no admin credential
+    /// there, or an expired operator's. A request with no bearer is not counted, and neither is
+    /// a request that signs in. Once a peer has used them up, every admin request from it is
+    /// refused (`429` `admin_auth_rate_limited`) until the minute ends, a right token
+    /// included. 0 turns it off. Default 60, at most 1000000.
+    #[serde(default = "default_admin_failed_auth_per_minute")]
+    pub admin_failed_auth_per_minute: u64,
     /// Requests per minute to `/mcp/{server}` per run (the delegation chain's root lease),
     /// counted once the token and its DPoP proof have verified. 0 (the default) turns it off;
     /// at most 1000000.
@@ -3390,6 +3411,15 @@ pub struct LimitsSection {
     /// counted (they are audited). 0 (the default) turns it off; at most 1000000.
     #[serde(default)]
     pub authzen_search_requests_per_minute: u64,
+    /// Requests and notifications an upstream sends on its own that the proxy records per
+    /// minute, per run (the chain's root lease) and upstream (output labelling). Past it, the
+    /// rest of the minute's messages are withheld: not relayed and not recorded, counted in
+    /// `proxy_upstream_messages_withheld_total`, with one `deny` record of reason
+    /// `upstream_messages_withheld` per run, upstream and minute. A method the catalog trusts
+    /// on that upstream is not counted. Each server counts on its own. 0 turns it off. Default
+    /// 600, at most 1000000.
+    #[serde(default = "default_upstream_messages_per_minute")]
+    pub upstream_messages_per_minute: u64,
     /// Most callers each rate limit tracks at once. Callers whose minute has ended are dropped
     /// first; when every tracked caller is inside its minute, a new caller is refused (`429`)
     /// until one ends. Default 10000, between 100 and 1000000.
@@ -3407,6 +3437,19 @@ pub const DEFAULT_REQUEST_BODY_TIMEOUT_SECONDS: u64 = 30;
 pub const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 60;
 /// Default `[limits] rate_limit_max_keys`.
 pub const DEFAULT_RATE_LIMIT_MAX_KEYS: u64 = 10_000;
+/// Default `[limits] upstream_messages_per_minute`: ten a second, more than an honest upstream
+/// sends to one run (progress and log notifications included), and a bound on what one stream
+/// can make the log write.
+pub const DEFAULT_UPSTREAM_MESSAGES_PER_MINUTE: u64 = 600;
+/// Default `[limits] token_unauthenticated_requests_per_minute`: twenty a second from one
+/// address. Only requests that authenticate no agent count, so an honest cluster behind one
+/// NAT, load balancer or reverse proxy, where every agent has the same peer address, uses
+/// none of it while its agents sign in; a few misconfigured agents retrying, even every
+/// second, stay far below it. A flood of wrong credentials from one address is held to it.
+pub const DEFAULT_TOKEN_UNAUTHENTICATED_REQUESTS_PER_MINUTE: u64 = 1_200;
+/// Default `[limits] admin_failed_auth_per_minute`: one a second from one address, far more
+/// than people and scripts with a mistyped or stale token make, and a bound on guessing.
+pub const DEFAULT_ADMIN_FAILED_AUTH_PER_MINUTE: u64 = 60;
 /// Largest `[limits] max_in_flight` and largest per-minute rate.
 pub const MAX_LIMITS_COUNT: u64 = 1_000_000;
 
@@ -3430,6 +3473,18 @@ fn default_rate_limit_max_keys() -> u64 {
     DEFAULT_RATE_LIMIT_MAX_KEYS
 }
 
+fn default_upstream_messages_per_minute() -> u64 {
+    DEFAULT_UPSTREAM_MESSAGES_PER_MINUTE
+}
+
+fn default_token_unauthenticated_requests_per_minute() -> u64 {
+    DEFAULT_TOKEN_UNAUTHENTICATED_REQUESTS_PER_MINUTE
+}
+
+fn default_admin_failed_auth_per_minute() -> u64 {
+    DEFAULT_ADMIN_FAILED_AUTH_PER_MINUTE
+}
+
 impl Default for LimitsSection {
     fn default() -> Self {
         Self {
@@ -3438,9 +3493,12 @@ impl Default for LimitsSection {
             request_body_timeout_seconds: DEFAULT_REQUEST_BODY_TIMEOUT_SECONDS,
             request_timeout_seconds: DEFAULT_REQUEST_TIMEOUT_SECONDS,
             token_requests_per_minute: 0,
-            token_unauthenticated_requests_per_minute: 0,
+            token_unauthenticated_requests_per_minute:
+                DEFAULT_TOKEN_UNAUTHENTICATED_REQUESTS_PER_MINUTE,
+            admin_failed_auth_per_minute: DEFAULT_ADMIN_FAILED_AUTH_PER_MINUTE,
             mcp_requests_per_minute: 0,
             authzen_search_requests_per_minute: 0,
+            upstream_messages_per_minute: DEFAULT_UPSTREAM_MESSAGES_PER_MINUTE,
             rate_limit_max_keys: DEFAULT_RATE_LIMIT_MAX_KEYS,
         }
     }
@@ -3488,6 +3546,12 @@ impl LimitsSection {
                 MAX_LIMITS_COUNT,
             ),
             (
+                "admin_failed_auth_per_minute",
+                self.admin_failed_auth_per_minute,
+                0,
+                MAX_LIMITS_COUNT,
+            ),
+            (
                 "mcp_requests_per_minute",
                 self.mcp_requests_per_minute,
                 0,
@@ -3496,6 +3560,12 @@ impl LimitsSection {
             (
                 "authzen_search_requests_per_minute",
                 self.authzen_search_requests_per_minute,
+                0,
+                MAX_LIMITS_COUNT,
+            ),
+            (
+                "upstream_messages_per_minute",
+                self.upstream_messages_per_minute,
                 0,
                 MAX_LIMITS_COUNT,
             ),
@@ -5720,11 +5790,12 @@ mod tests {
             (
                 l.token_requests_per_minute,
                 l.token_unauthenticated_requests_per_minute,
+                l.admin_failed_auth_per_minute,
                 l.mcp_requests_per_minute,
                 l.authzen_search_requests_per_minute,
                 l.rate_limit_max_keys,
             ),
-            (0, 0, 0, 0, 10_000)
+            (0, 1_200, 60, 0, 0, 10_000)
         );
         l.check().unwrap();
         // The edges of each range are accepted.
@@ -5732,10 +5803,19 @@ mod tests {
             "[limits]\nmax_in_flight = 0\nheader_read_timeout_seconds = 300\n\
              request_body_timeout_seconds = 1\nrequest_timeout_seconds = 3600\n\
              mcp_requests_per_minute = 1000000\nauthzen_search_requests_per_minute = 1000000\n\
+             token_unauthenticated_requests_per_minute = 0\n\
+             admin_failed_auth_per_minute = 1000000\n\
              rate_limit_max_keys = 100\n",
         )
         .unwrap();
         edges.limits.check().unwrap();
+        let over = Config::from_toml("[limits]\nadmin_failed_auth_per_minute = 1000001\n").unwrap();
+        assert!(over
+            .limits
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("admin_failed_auth_per_minute"));
     }
 
     /// The section digests an agents reload compares: the example (every section in use)
@@ -6434,8 +6514,7 @@ mod tests {
     }
 
     /// The shipped configs: the example config and the loopback demos start as they are (the
-    /// published secrets only warn there) and would be refused off loopback; the configs that
-    /// listen off loopback inside a container hold no listed secret.
+    /// published secrets only warn there) and would be refused off loopback.
     #[test]
     fn shipped_configs_and_published_client_secrets() {
         for (text, ids) in [
@@ -6444,12 +6523,16 @@ mod tests {
                 &["[[agents]] `planner`", "[[agents]] `coder`"][..],
             ),
             (
+                include_str!("../../../examples/github-leak-demo/config.toml"),
+                &["[[agents]] `coder`", "[[agents]] `tester`"][..],
+            ),
+            (
                 include_str!("../../../examples/multi-hop-demo/config.toml"),
-                &["[[agents]] `reviewer`"][..],
+                &["[[agents]] `coder`", "[[agents]] `reviewer`"][..],
             ),
             (
                 include_str!("../../../examples/idp-exchange-demo/config.toml"),
-                &["[[agents]] `planner`"][..],
+                &["[[agents]] `planner`", "[[agents]] `coder`"][..],
             ),
         ] {
             let mut cfg = Config::from_toml(text).unwrap();
@@ -6462,16 +6545,152 @@ mod tests {
                 assert!(err.contains(id), "{err}");
             }
         }
-        for text in [
-            include_str!("../../../examples/github-leak-demo/config.toml"),
-            include_str!("../../../examples/github-leak-demo/config.docker.toml"),
-            include_str!("../../../deploy/compose-ha/attenuo.toml"),
-            include_str!("../../../deploy/helm/attenuo/ci/kind-config.toml"),
+    }
+
+    /// The placeholder the off-loopback demo configs hold where the coder's digest goes.
+    const CODER_DIGEST_PLACEHOLDER: &str = "@CODER_SECRET_SHA256@";
+
+    /// The configs that listen off loopback inside a container (the docker-compose demo, the
+    /// compose high-availability demo, the Helm chart's CI config) hold a placeholder, not a
+    /// digest. Unrendered, the server refuses them wherever it listens; rendered as their
+    /// scripts do, with the digest of a secret made at run time, they pass off loopback; and
+    /// rendered with a published secret they are refused there.
+    #[test]
+    fn off_loopback_demo_configs_take_their_secret_at_run_time() {
+        for (name, text) in [
+            (
+                "config.docker.toml",
+                include_str!("../../../examples/github-leak-demo/config.docker.toml"),
+            ),
+            (
+                "compose-ha attenuo.toml",
+                include_str!("../../../deploy/compose-ha/attenuo.toml"),
+            ),
+            (
+                "kind-config.toml",
+                include_str!("../../../deploy/helm/attenuo/ci/kind-config.toml"),
+            ),
         ] {
-            let cfg = Config::from_toml(text).unwrap();
-            assert!(placeholder_client_secrets(&cfg.agents, &cfg.peps).is_empty());
-            assert!(!warns_published(&secrets_check(&cfg).unwrap()));
+            let line = format!("secret_sha256 = \"{CODER_DIGEST_PLACEHOLDER}\"");
+            assert_eq!(text.matches(line.as_str()).count(), 1, "{name}");
+            for listen in ["127.0.0.1:8080", "0.0.0.0:8080"] {
+                let mut cfg = Config::from_toml(text).unwrap();
+                cfg.server.listen = listen.parse().unwrap();
+                let err = secrets_check(&cfg).unwrap_err().to_string();
+                assert!(
+                    err.contains("[[agents]] `coder`: secret_sha256 must be 64 hex characters"),
+                    "{name} {listen}: {err}"
+                );
+            }
+            // As the chart runs it: [server] listen off loopback (set through the environment).
+            let render = |secret: &str| {
+                let mut cfg = Config::from_toml(
+                    &text.replace(CODER_DIGEST_PLACEHOLDER, &client_digest(secret)),
+                )
+                .unwrap();
+                cfg.server.listen = "0.0.0.0:8080".parse().unwrap();
+                cfg
+            };
+            let warnings = secrets_check(&render("a secret made at run time")).unwrap();
+            assert!(!warns_published(&warnings), "{name}: {warnings:?}");
+            for published in ["demo-coder-secret", "demo-tester-secret"] {
+                let err = secrets_check(&render(published)).unwrap_err().to_string();
+                assert!(
+                    err.contains("[[agents]] `coder`: secret_sha256 is the digest of a published"),
+                    "{name} {published}: {err}"
+                );
+            }
         }
+    }
+
+    /// Whether a config file's text holds the digest of a listed secret
+    /// ([`PLACEHOLDER_CLIENT_SECRETS`], in either case) while it does not set a loopback
+    /// `[server] listen` or would listen off loopback anywhere else. A file that leaves `[server] listen` out counts as off loopback:
+    /// the Helm chart sets it through the environment.
+    fn listed_digest_off_loopback(text: &str) -> bool {
+        use sha2::Digest as _;
+        let lower = text.to_ascii_lowercase();
+        let carries = PLACEHOLDER_CLIENT_SECRETS
+            .iter()
+            .any(|s| lower.contains(&hex::encode(sha2::Sha256::digest(s.as_bytes()))));
+        if !carries {
+            return false;
+        }
+        let Ok(cfg) = Config::from_toml(text) else {
+            return true;
+        };
+        let sets_listen = text
+            .parse::<toml::Table>()
+            .ok()
+            .and_then(|t| t.get("server")?.get("listen").cloned())
+            .is_some();
+        !sets_listen || cfg.listener_off_loopback().is_some()
+    }
+
+    /// No TOML file under deploy/ or examples/ that listens off loopback (or leaves `[server]
+    /// listen` to the environment) carries the digest of a listed secret, so the next demo
+    /// that runs in a container cannot bring a published secret back.
+    #[test]
+    fn no_shipped_off_loopback_toml_carries_a_listed_digest() {
+        fn tomls(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if path.is_dir() {
+                    if !matches!(name, "target" | "node_modules" | ".venv") {
+                        tomls(&path, out);
+                    }
+                } else if name.ends_with(".toml") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        tomls(&root.join("deploy"), &mut files);
+        tomls(&root.join("examples"), &mut files);
+        let names: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
+        // The walk sees the files that matter.
+        for want in [
+            "config.docker.toml",
+            "compose-ha/attenuo.toml",
+            "ci/kind-config.toml",
+            "github-leak-demo/config.toml",
+        ] {
+            assert!(names.iter().any(|n| n.ends_with(want)), "{want}: {names:?}");
+        }
+        let bad: Vec<&String> = files
+            .iter()
+            .zip(&names)
+            .filter(|(p, _)| listed_digest_off_loopback(&std::fs::read_to_string(p).unwrap()))
+            .map(|(_, n)| n)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "off loopback with a published secret: {bad:?}"
+        );
+        // The guard itself: a rendered container config with a listed digest is caught, in
+        // either case, also with no [server] listen (the chart's file); the loopback demo
+        // with its published secrets is not.
+        let docker = include_str!("../../../examples/github-leak-demo/config.docker.toml");
+        let kind = include_str!("../../../deploy/helm/attenuo/ci/kind-config.toml");
+        for secret in ["demo-coder-secret", "demo-tester-secret"] {
+            let digest = client_digest(secret);
+            for text in [docker, kind] {
+                let rendered = text.replace(CODER_DIGEST_PLACEHOLDER, &digest);
+                assert!(listed_digest_off_loopback(&rendered), "{secret}");
+                let upper = text.replace(CODER_DIGEST_PLACEHOLDER, &digest.to_ascii_uppercase());
+                assert!(listed_digest_off_loopback(&upper), "{secret}");
+                let random = text.replace(
+                    CODER_DIGEST_PLACEHOLDER,
+                    &client_digest("a secret made at run time"),
+                );
+                assert!(!listed_digest_off_loopback(&random), "{secret}");
+            }
+        }
+        assert!(!listed_digest_off_loopback(include_str!(
+            "../../../examples/github-leak-demo/config.toml"
+        )));
     }
 
     /// ADR-0016: `[[admin.operators]]` parse, and startup refuses bad names, duplicate names,

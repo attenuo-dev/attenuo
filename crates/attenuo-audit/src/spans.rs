@@ -36,6 +36,18 @@ use crate::error::AuditError;
 /// entry, about 1 MB of index rows per run in SQLite; ten results at the per-result cap.
 pub const MAX_SPANS_PER_RUN: usize = 20_000;
 
+/// The share of [`MAX_SPANS_PER_RUN`] the messages an upstream sends on its own may fill
+/// ([`RunState::add_message_spans`](crate::RunState::add_message_spans)): a message's
+/// fingerprints are kept only while the run's index holds at most this many, and a message
+/// never evicts anything, so results always have the other half to themselves.
+pub const MESSAGE_SPAN_ROOM: usize = MAX_SPANS_PER_RUN / 2;
+
+/// How many of `incoming` fingerprints of a message fit, given `held`, the fingerprints the
+/// run holds now (none evicted): what is left of [`MESSAGE_SPAN_ROOM`].
+pub(crate) fn message_room(held: usize, incoming: usize) -> usize {
+    MESSAGE_SPAN_ROOM.saturating_sub(held).min(incoming)
+}
+
 /// Most results [`RunState::find_spans`](crate::RunState::find_spans) returns for one
 /// probe: the lowest `seq`s. A decision record keeps 64 `untrusted_args` entries and Cedar
 /// only sees which arguments matched, so more results per fingerprint add nothing a decision
@@ -123,6 +135,14 @@ mod tests {
         let total = stored.iter().map(|(_, n)| n).sum();
         let rows = stored.iter().map(|&r| Ok::<_, ()>(r));
         evictions(total, rows, incoming).unwrap()
+    }
+
+    #[test]
+    fn a_message_takes_what_is_left_of_its_share_only() {
+        assert_eq!(message_room(0, 10), 10);
+        assert_eq!(message_room(MESSAGE_SPAN_ROOM - 3, 10), 3);
+        assert_eq!(message_room(MESSAGE_SPAN_ROOM, 10), 0);
+        assert_eq!(message_room(MAX_SPANS_PER_RUN, 10), 0);
     }
 
     #[test]

@@ -284,6 +284,27 @@ pub fn commit_with_their_records(f: &dyn Factory) {
     assert_eq!(leases.labels(&id("l1")).unwrap(), vec![label], "{name}");
     let hits = leases.find_spans(&id("l1"), &[span]).unwrap();
     assert_eq!(hits.iter().map(|h| h.seq).collect::<Vec<_>>(), vec![seq]);
+
+    // A message's spans go through the unit too, under the seq of their own record.
+    let unit = recorded.begin_change();
+    unit.hold_run(&id("l1")).unwrap();
+    let r = next();
+    let e = unit.chain(vec![r], ChainOptions::default()).unwrap();
+    let message_seq = e[0].seq;
+    let said = Fingerprint::of(FingerprintKind::Leaf, "text an upstream sent on its own");
+    assert_eq!(
+        unit.add_message_spans(&id("l1"), message_seq, std::slice::from_ref(&said))
+            .unwrap(),
+        1,
+        "{name}"
+    );
+    unit.commit().unwrap();
+    let hits = leases.find_spans(&id("l1"), &[said]).unwrap();
+    assert_eq!(
+        hits.iter().map(|h| h.seq).collect::<Vec<_>>(),
+        vec![message_seq],
+        "{name}"
+    );
     assert!(matches!(
         recorded.begin_change().hold_run(&id("nope")),
         Err(AuditError::UnknownLease(_)) | Ok(())

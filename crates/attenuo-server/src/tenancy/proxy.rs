@@ -163,6 +163,7 @@ fn mount_checked(
     .with_trace(state.trace.clone())
     .with_limits(state.limits.clone(), tables)
     .with_leadership(state.leadership.clone())
+    .with_clock(state.clock.clone())
     .for_tenant(tenant, in_force(app, tenant));
     let router =
         attenuo_proxy::router_with_clock(config, Arc::new(authorizer), state.clock.clone())

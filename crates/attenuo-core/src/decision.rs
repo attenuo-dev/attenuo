@@ -188,7 +188,8 @@ pub struct DecisionRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cert_bound: bool,
     /// The id of another record this one is about. For a [`RecordKind::ToolResult`] record:
-    /// the decision record of the call the result answers. For an approval request or grant:
+    /// the decision record of the call the result answers (absent for a message the upstream
+    /// sent on its own, [`DecisionRecord::upstream_message`]). For an approval request or grant:
     /// the gated decision. For a [`RecordKind::Decision`] record: the allow that this `deny`
     /// stopped, when the lease re-check after the append found the chain no longer live
     /// before the call was forwarded (ADR-0037 section 11); the allow stays in the log, and
@@ -807,6 +808,39 @@ impl DecisionRecord {
         self
     }
 
+    /// The [`RecordKind::ToolResult`] record of a message the upstream sent to the client on
+    /// its own (a request or a notification), `message` as [`ResultCall::upstream_message`]
+    /// names it. It answers no call, so it has no `decision_id`.
+    pub fn upstream_message(at: OffsetDateTime, message: &ResultCall, result: ResultInfo) -> Self {
+        let mut record = Self::tool_result(at, message, Uuid::nil(), result);
+        record.decision_id = None;
+        record
+    }
+
+    /// The [`RecordKind::Decision`] record that says messages `message`'s upstream sent on its
+    /// own to the run were withheld, over the run's budget of recorded messages
+    /// ([`REASON_UPSTREAM_MESSAGES_WITHHELD`]): `deny`, the chain and the message's bounded
+    /// name as [`DecisionRecord::upstream_message`] would name them, no `decision_id` and no
+    /// `result`.
+    pub fn upstream_messages_withheld(at: OffsetDateTime, message: &ResultCall) -> Self {
+        let mut record = Self::upstream_message(
+            at,
+            message,
+            ResultInfo {
+                digest: String::new(),
+                size: 0,
+                error: false,
+                label: OutputLabel::Untrusted,
+                fingerprints: 0,
+            },
+        );
+        record.kind = RecordKind::Decision;
+        record.decision = Decision::Deny;
+        record.reason = REASON_UPSTREAM_MESSAGES_WITHHELD.to_owned();
+        record.result = None;
+        record
+    }
+
     /// The [`RecordKind::ToolResult`] record for the upstream's answer to `call`, which was
     /// allowed by decision `decision_id`. It names the chain and the call as the decision
     /// record does.
@@ -926,7 +960,64 @@ impl ResultCall {
     pub fn of(chain: &DelegationChain, call: &ToolCall) -> Self {
         Self::new(std::sync::Arc::new(ChainNames::of(chain)), call)
     }
+
+    /// A message that upstream `server` sent to a client of the chain named `chain` on its own
+    /// (a request or a notification, with string `method`), as its record names it: `tool` is
+    /// the method when it is an MCP method name ([`crate::names::is_method_name`]) or one of
+    /// [`crate::names::SERVER_TO_CLIENT_METHODS`] (`ping` has no `/`), else [`OTHER_METHOD`],
+    /// so the upstream cannot name a tool or write a name of any length. The server bounds it
+    /// further: a method that is neither in that list nor a catalog entry of the upstream is
+    /// recorded as [`OTHER_METHOD`] too. No arguments: the digest is that of `{}`, as for the
+    /// proxy's own refusals.
+    pub fn upstream_message(
+        chain: std::sync::Arc<ChainNames>,
+        server: &str,
+        method: &str,
+        session_id: Option<&str>,
+        dpop_bound: bool,
+        cert_bound: bool,
+    ) -> Self {
+        let tool = if crate::names::is_method_name(method)
+            || crate::names::is_server_to_client_method(method)
+        {
+            method
+        } else {
+            OTHER_METHOD
+        };
+        Self {
+            chain,
+            server: server.to_owned(),
+            tool: tool.to_owned(),
+            arguments_digest: crate::digest::sha256_json(&serde_json::json!({})),
+            session_id: session_id.map(str::to_owned),
+            dpop_bound,
+            cert_bound,
+        }
+    }
+
+    /// This message named as `tool` instead (the server's bound on the names a message is
+    /// recorded under).
+    pub fn named(&self, tool: &str) -> Self {
+        Self {
+            tool: tool.to_owned(),
+            ..self.clone()
+        }
+    }
 }
+
+/// The one name every message an upstream sent on its own is recorded under (its record's
+/// `tool`, its run label's source `<server>/(other method)`) when its method is neither one of
+/// [`crate::names::SERVER_TO_CLIENT_METHODS`] nor a catalog entry of that upstream, so an
+/// upstream cannot make a run hold more labels by sending more method names. No call name
+/// looks like it.
+pub const OTHER_METHOD: &str = "(other method)";
+
+/// `reason` of the [`RecordKind::Decision`] record (`deny`, no `decision_id`) that says the
+/// proxy withheld messages an upstream sent on its own because the run's budget of recorded
+/// messages for that upstream was used up for the minute
+/// ([`DecisionRecord::upstream_messages_withheld`]). At most one such record per run, upstream
+/// and minute.
+pub const REASON_UPSTREAM_MESSAGES_WITHHELD: &str = "upstream_messages_withheld";
 
 /// `reason` of every [`RecordKind::ApprovalRequest`] record.
 pub const REASON_APPROVAL_REQUESTED: &str = "approval_requested";

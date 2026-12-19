@@ -199,6 +199,15 @@ impl RunState for Rendezvous {
         self.inner.add_spans(c, s, f)
     }
 
+    fn add_message_spans(
+        &self,
+        c: &LeaseId,
+        s: u64,
+        f: &[Fingerprint],
+    ) -> Result<usize, AuditError> {
+        self.inner.add_message_spans(c, s, f)
+    }
+
     fn find_spans(&self, c: &LeaseId, f: &[Fingerprint]) -> Result<Vec<SpanHit>, AuditError> {
         self.inner.find_spans(c, f)
     }

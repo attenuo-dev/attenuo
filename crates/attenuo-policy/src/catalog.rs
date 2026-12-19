@@ -184,6 +184,18 @@ pub struct ToolAttrs {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub outbound: Vec<String>,
+    /// The inputs whose string values may hold control characters, for a tool that takes raw
+    /// text (a terminal's keystrokes). Any other argument with a control character other than
+    /// tab, line feed or carriage return in a string or a member name, at any depth, is denied
+    /// before the capability stage (`argument_control_character`). Under a listed input only
+    /// the string values are not looked at; member names still are. In the catalog either one
+    /// name or a list, as for [`outbound`](Self::outbound).
+    #[serde(
+        default,
+        deserialize_with = "one_or_many",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub allow_control_characters: Vec<String>,
 }
 
 /// A string or a list of strings, as a list.
@@ -274,6 +286,13 @@ impl ToolAttrs {
         self
     }
 
+    /// Let the string values of `input` hold control characters (see
+    /// [`ToolAttrs::allow_control_characters`]).
+    pub fn allow_control_characters(mut self, input: impl Into<String>) -> Self {
+        self.allow_control_characters.push(input.into());
+        self
+    }
+
     /// The tool has at least one outbound argument: `resource.outbound`.
     pub fn has_outbound(&self) -> bool {
         !self.outbound.is_empty()
@@ -293,8 +312,9 @@ impl ToolAttrs {
         self.outbound_inputs().any(|a| untrusted.contains(a))
     }
 
-    /// Every argument name the entry names: the `inputs`, `amount`, `destination` and each
-    /// `outbound` entry, the last two without a `#host` suffix. The names a call's arguments
+    /// Every argument name the entry names: the `inputs`, `amount`, `destination`, each
+    /// `outbound` entry and each `allow_control_characters` entry, `destination` and
+    /// `outbound` without a `#host` suffix. The names a call's arguments
     /// must not differ from only in case ([`crate::REASON_ARGUMENT_CASE_MISMATCH`]).
     pub fn argument_names(&self) -> impl Iterator<Item = &str> {
         fn strip(r: &str) -> &str {
@@ -306,6 +326,7 @@ impl ToolAttrs {
             .chain(self.amount.as_deref())
             .chain(self.destination.as_deref().map(strip))
             .chain(self.outbound_inputs())
+            .chain(self.allow_control_characters.iter().map(String::as_str))
     }
 
     /// Declare the type of an argument so policies that read `context.input.<name>` validate.
@@ -462,7 +483,8 @@ impl ToolCatalog {
     /// [`parse_arg_ref`](attenuo_core::limits::parse_arg_ref) refuses, an `amount` whose input
     /// is declared with a type other than `long`, or an `outbound` entry that is empty, that
     /// `parse_arg_ref` refuses, that repeats an input, or whose `#host` names an input declared
-    /// with a type other than `string` or `set<string>`.
+    /// with a type other than `string` or `set<string>`, or an `allow_control_characters`
+    /// entry that is empty or repeats an input.
     pub fn validate(&self) -> Result<(), String> {
         for ((server, tool), attrs) in &self.tools {
             attenuo_core::names::check_server_name(server)
@@ -519,6 +541,17 @@ impl ToolCatalog {
                             ))
                         }
                     }
+                }
+            }
+            let mut seen = BTreeSet::new();
+            for input in &attrs.allow_control_characters {
+                let at =
+                    || format!("catalog entry {server:?} / {tool:?}: `allow_control_characters`");
+                if input.is_empty() {
+                    return Err(format!("{}: an entry names no input", at()));
+                }
+                if !seen.insert(input) {
+                    return Err(format!("{} names input {input:?} twice", at()));
                 }
             }
         }

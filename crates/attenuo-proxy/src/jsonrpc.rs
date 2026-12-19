@@ -238,7 +238,7 @@ const PARAMS_MEMBERS: &[&str] = &["name", "arguments", "uri", "_meta"];
 /// `ẞ` with `ß`); lower, upper, then lower case gives each such pair one key (SR-137: upper
 /// then lower case alone gave `ẞ` and `ß` two keys). `ß` and `ss` also give one key, which
 /// can only refuse more.
-fn fold_name(name: &str) -> String {
+pub(crate) fn fold_name(name: &str) -> String {
     name.to_lowercase().to_uppercase().to_lowercase()
 }
 

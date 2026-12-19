@@ -353,7 +353,7 @@ async fn a_newline_in_an_action_search_server_stays_on_one_log_line_sr115() {
         .bearer_auth(&token)
         .json(&json!({
             "subject": {"type": "agent", "id": ""},
-            "resource": {"type": "mcp_server", "id": "x",
+            "resource": {"type": "mcp_server",
                          "properties": {"server": "gh\nFORGED-SR115 level=INFO decision"}},
         }))
         .send()

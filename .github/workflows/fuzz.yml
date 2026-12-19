@@ -1,0 +1,113 @@
+name: Fuzz
+
+# Runs every cargo-fuzz target in fuzz/ for a fixed time, one job per target: weekly, and on
+# manual dispatch with another time per target. CI's `fuzz-build` job only builds the targets
+# and runs each over its seed corpus once; this is the longer run. A target that stops fails
+# its job with one line (target, kind of stop, libFuzzer seed) and nothing else: the input and
+# the output stay off this public log. See docs/design/fuzzing.md.
+on:
+  schedule:
+    - cron: "41 2 * * 6" # Saturdays 02:41 UTC
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Fuzzing time per target, in minutes (at most 90)
+        type: number
+        default: 30
+
+permissions:
+  contents: read
+
+# One run at a time per branch; a new one waits for the running one instead of cancelling it.
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+  # cargo-fuzz sets its own flags for the instrumented build.
+  RUSTFLAGS: ""
+
+jobs:
+  # The target list, from `cargo fuzz list`, so a new target is fuzzed without a change here.
+  targets:
+    name: list fuzz targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      targets: ${{ steps.list.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # dtolnay/rust-toolchain publishes no major tags; @master takes the toolchain as an input.
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-23
+        with:
+          toolchain: nightly
+      - run: cargo +nightly install cargo-fuzz --locked --version 0.13.2
+      - id: list
+        run: |
+          targets=$(cargo +nightly fuzz list | jq -R . | jq -cs .)
+          if [ "$targets" = "[]" ]; then
+            echo "no fuzz targets found" >&2
+            exit 1
+          fi
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    name: fuzz ${{ matrix.target }}
+    needs: targets
+    runs-on: ubuntu-latest
+    # The fuzzing time (at most 90 minutes) plus the build.
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.targets.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-23
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo +nightly install cargo-fuzz --locked --version 0.13.2
+      - name: Seed corpus
+        run: cargo +nightly run -q --manifest-path fuzz/Cargo.toml --example seed_corpus
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo +nightly fuzz build "$TARGET"
+      # The run's output goes to a file on the runner and is not printed: when a target stops,
+      # libFuzzer prints the input and the failed check, and this log is public. A stop may be
+      # a fault in shipped code, so the job says only that the target stopped, and how.
+      - name: Fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+          MINUTES: ${{ inputs.minutes || 30 }}
+        run: |
+          case "$MINUTES" in
+            '' | *[!0-9]*) echo "minutes must be a whole number" >&2; exit 1 ;;
+          esac
+          if [ "$MINUTES" -lt 1 ] || [ "$MINUTES" -gt 90 ]; then
+            echo "minutes must be 1 to 90" >&2
+            exit 1
+          fi
+          log="$RUNNER_TEMP/fuzz.log"
+          status=0
+          cargo +nightly fuzz run "$TARGET" -- \
+            -max_total_time=$((MINUTES * 60)) -print_final_stats=1 > "$log" 2>&1 || status=$?
+          if [ "$status" -eq 0 ]; then
+            grep -aE '^(Done [0-9]+ runs|stat::)' "$log" || true
+            exit 0
+          fi
+          seed=$(grep -a -m1 -oE '^INFO: Seed: [0-9]+' "$log" | grep -oE '[0-9]+' || true)
+          kind=$(grep -a -m1 -oE '^SUMMARY: [A-Za-z]+: [A-Za-z-]+' "$log" | sed 's/^SUMMARY: //' || true)
+          echo "::error::$TARGET stopped (${kind:-no summary line}), libFuzzer seed ${seed:-unknown}. Reproduce it locally and report it privately, see SECURITY.md."
+          exit 1

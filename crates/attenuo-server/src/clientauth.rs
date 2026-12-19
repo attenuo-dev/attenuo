@@ -144,6 +144,12 @@ impl ClientKind {
             ClientKind::Pep => "pep",
         }
     }
+
+    /// The `kind` of a failed authentication in the metrics and the log
+    /// ([`crate::failed_auth`]).
+    pub(crate) fn label(self) -> &'static str {
+        crate::metrics::CLIENT_AUTH_KINDS[usize::from(self == ClientKind::Pep)]
+    }
 }
 
 /// How a client authenticated; the value recorded as `agent_auth` / `actor_auth` in the
@@ -254,7 +260,10 @@ pub(crate) fn take_client_assertion(
 
 /// Did the request present client credentials of any kind: a secret (HTTP Basic or the body
 /// field), an assertion, or a client id (`body_id`) on a connection with a client certificate
-/// (`cert`, from the TLS handshake)?
+/// (`cert`, from the TLS handshake)? Called at `POST /token`, for `[[agents]]`: HTTP Basic
+/// credentials that cannot be read (not base64, not UTF-8, no colon) are refused with 401
+/// `malformed_client_auth`, marked as a failed sign-in of reason `malformed`
+/// ([`crate::failed_auth`]), so they are counted and logged as the other failures are.
 pub(crate) fn presented(
     headers: &HeaderMap,
     body_id: Option<&str>,
@@ -262,9 +271,20 @@ pub(crate) fn presented(
     assertion: Option<&str>,
     cert: Option<&ClientCertificate>,
 ) -> Result<bool, ApiError> {
+    let basic = basic_credentials(headers).map_err(|e| {
+        let code = e.description.unwrap_or("invalid_client");
+        let failed = crate::failed_auth::FailedClient::new(
+            ClientKind::Agent,
+            crate::metrics::ClientAuthFailure::Malformed,
+            code,
+            None,
+            false,
+        );
+        e.with_failed_client(failed)
+    })?;
     Ok(body_secret.is_some()
         || assertion.is_some()
-        || basic_credentials(headers)?.is_some()
+        || basic.is_some()
         || (body_id.is_some() && cert.is_some()))
 }
 
@@ -1393,8 +1413,60 @@ impl Clients {
     /// refused. `cert` is the client certificate of the request's TLS connection, as the
     /// accept loop attached it ([`ClientCertificate`]); it authenticates only a request that
     /// carries no other credential and names the client in the id field.
+    ///
+    /// A refusal carries a [`crate::failed_auth::FailedClient`], which the failed sign-in
+    /// counters and log read from the answer.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn authenticate_with(
+        &self,
+        headers: &HeaderMap,
+        body_id: Option<&str>,
+        body_secret: Option<&str>,
+        assertion: Option<&str>,
+        fetched: &FetchedKey,
+        cert: Option<&ClientCertificate>,
+        now: OffsetDateTime,
+    ) -> Result<Authenticated, ApiError> {
+        self.authenticate_unmarked(headers, body_id, body_secret, assertion, fetched, cert, now)
+            .map_err(|e| {
+                let failed = self.failure(headers, body_id, body_secret, assertion, cert, &e);
+                e.with_failed_client(failed)
+            })
+    }
+
+    /// What [`authenticate_with`](Self::authenticate_with) refused, `e`, as the failed sign-in
+    /// counters and log see it: the kind of credential, the code, and the id the request named
+    /// (the id field, else the Basic credentials' id).
+    fn failure(
+        &self,
+        headers: &HeaderMap,
+        body_id: Option<&str>,
+        body_secret: Option<&str>,
+        assertion: Option<&str>,
+        cert: Option<&ClientCertificate>,
+        e: &ApiError,
+    ) -> crate::failed_auth::FailedClient {
+        use crate::metrics::ClientAuthFailure as Why;
+        let basic = basic_credentials(headers).ok().flatten();
+        let id = body_id.or(basic.as_ref().map(|(id, _)| id.as_str()));
+        let code = e.description.unwrap_or("invalid_client");
+        let reason = match code {
+            "multiple_client_auth" | "malformed_client_auth" => Why::Malformed,
+            "client_auth_missing" => Why::Missing,
+            "no_agents_configured" | "no_peps_configured" => Why::NotConfigured,
+            _ if e.status == StatusCode::BAD_REQUEST => Why::Malformed,
+            _ if assertion.is_some() => Why::Assertion,
+            _ if basic.is_some() || body_secret.is_some() => Why::Secret,
+            _ if cert.is_some() && body_id.is_some() => Why::Certificate,
+            _ => Why::Missing,
+        };
+        let known = id.is_some_and(|i| self.find(i).is_some());
+        crate::failed_auth::FailedClient::new(self.kind, reason, code, id, known)
+    }
+
+    /// [`authenticate_with`](Self::authenticate_with) without the mark of a refusal.
+    #[allow(clippy::too_many_arguments)]
+    fn authenticate_unmarked(
         &self,
         headers: &HeaderMap,
         body_id: Option<&str>,
@@ -1918,8 +1990,9 @@ impl Clients {
 
     /// Verify a `private_key_jwt` client assertion (RFC 7523 §3), in this order:
     ///
-    /// 1. Three base64url JSON parts; a header `typ` naming another kind of token (a
-    ///    delegation token, an ID-JAG, an access token, a DPoP proof) is refused.
+    /// 1. Three base64url JSON parts; a header with `crit` (RFC 7515 section 4.1.11: this
+    ///    server understands no extension) and a header `typ` naming another kind of token (a
+    ///    delegation token, an ID-JAG, an access token, a DPoP proof) are refused.
     /// 2. `iss` and `sub` are non-empty strings and equal, and equal the request's
     ///    `client_id` (`pep_id`) when it names one.
     /// 3. `alg` is in [`CLIENT_ASSERTION_ALGS`] (never `none` or an HMAC), and `kid`, when
@@ -3641,6 +3714,7 @@ fn unverifiable<'a>(
     payload: &'a JsonObject,
     body_id: Option<&str>,
 ) -> Result<Unverifiable<'a>, AssertionError> {
+    attenuo_token::jose::check_crit(header).map_err(AssertionError::Malformed)?;
     if let Some(typ) = header.get("typ").and_then(Value::as_str) {
         if FOREIGN_TYPS.iter().any(|t| crate::idp::typ_is(typ, t)) {
             return Err(AssertionError::Malformed("typ names another kind of token"));
@@ -4028,6 +4102,93 @@ mod tests {
             code(secret_auth(&peps(), &b, Some("other"), None)),
             "client_authentication_failed"
         );
+    }
+
+    /// Every refusal of `authenticate_with` carries what the failed sign-in counters and log
+    /// read: the list, the kind of credential refused, the code, and the id the request named
+    /// (from the body or the Basic credentials), marked known only when an entry has it.
+    #[test]
+    fn a_refusal_carries_the_failed_sign_in() {
+        use crate::metrics::ClientAuthFailure as Why;
+        let failed = |r: Result<Authenticated, ApiError>| *r.unwrap_err().failed_client.0.unwrap();
+        let empty = HeaderMap::new();
+        let wrong = format!("not-{}", "the-secret");
+        let f =
+            failed(peps().authenticate(&empty, Some("gateway"), Some(&wrong), None, None, now()));
+        assert_eq!(
+            (f.kind, f.reason, f.code, f.client.as_deref(), f.known),
+            (
+                ClientKind::Pep,
+                Why::Secret,
+                "client_authentication_failed",
+                Some("gateway"),
+                true
+            )
+        );
+        let f =
+            failed(peps().authenticate(&basic("nobody", &wrong), None, None, None, None, now()));
+        assert_eq!(
+            (f.reason, f.client.as_deref(), f.known),
+            (Why::Secret, Some("nobody"), false)
+        );
+        let f = failed(peps().authenticate(&empty, None, None, None, None, now()));
+        assert_eq!(
+            (f.reason, f.code, f.client),
+            (Why::Missing, "client_auth_missing", None)
+        );
+        let f =
+            failed(peps().authenticate(&empty, Some("gateway"), None, Some("x.y.z"), None, now()));
+        assert_eq!((f.reason, f.known), (Why::Assertion, true));
+        let both = basic("gateway", &wrong);
+        let f = failed(peps().authenticate(&both, None, Some(&wrong), None, None, now()));
+        assert_eq!((f.reason, f.code), (Why::Malformed, "multiple_client_auth"));
+        let mut bad = HeaderMap::new();
+        bad.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic !!!"));
+        let f = failed(peps().authenticate(&bad, None, None, None, None, now()));
+        assert_eq!(
+            (f.reason, f.code),
+            (Why::Malformed, "malformed_client_auth")
+        );
+        let none = Clients::agents(&[], policy()).unwrap();
+        let f = failed(none.authenticate(&empty, Some("coder"), Some(&wrong), None, None, now()));
+        assert_eq!(
+            (f.kind, f.reason, f.code),
+            (
+                ClientKind::Agent,
+                Why::NotConfigured,
+                "no_agents_configured"
+            )
+        );
+        let (cert, _) = client_cert();
+        let pinned_agents =
+            Clients::agents(&[pinned("coder", &["00".repeat(32).as_str()])], policy()).unwrap();
+        let f = failed(pinned_agents.authenticate(
+            &empty,
+            Some("coder"),
+            None,
+            None,
+            Some(&cert),
+            now(),
+        ));
+        assert_eq!(
+            (f.kind, f.reason, f.known),
+            (ClientKind::Agent, Why::Certificate, true)
+        );
+        // A long unknown id is kept only as far as a warning shows it.
+        let long = "z".repeat(5000);
+        let f = failed(peps().authenticate(&empty, Some(&long), Some(&wrong), None, None, now()));
+        assert!(f.client.unwrap().len() <= crate::failed_auth::MAX_SHOWN_UNKNOWN_ID + 1);
+        // A success carries nothing, and `authenticate` is `authenticate_with`.
+        assert!(peps()
+            .authenticate(
+                &empty,
+                Some("gateway"),
+                Some("pep-s3cret"),
+                None,
+                None,
+                now()
+            )
+            .is_ok());
     }
 
     // --- keys ---------------------------------------------------------------------------
@@ -6274,6 +6435,31 @@ mod tests {
         assert_eq!((auth.id(), auth.method()), ("both", ClientMethod::Secret));
     }
 
+    /// RFC 7515 section 4.1.11: an assertion with `crit` is malformed, whatever `crit` holds,
+    /// and for a client that does not exist too, since the check comes before the lookup.
+    #[test]
+    fn an_assertion_with_crit_is_malformed() {
+        let (c, _, new, _, _) = setup();
+        let signed = |client: &str, crit: Option<Value>| {
+            let mut h =
+                json!({"alg": "EdDSA", "kid": "2026-11", "typ": "client-authentication+jwt"});
+            if let Some(crit) = crit {
+                h["crit"] = crit;
+            }
+            new.key.sign_jws(&h, &claims(client))
+        };
+        assert!(verify(&c, &signed("coder", None), None).is_ok());
+        for crit in [json!(["exp"]), json!([]), json!("exp"), json!(null)] {
+            for client in ["coder", "ghost"] {
+                assert_eq!(
+                    verify(&c, &signed(client, Some(crit.clone())), None).unwrap_err(),
+                    "client_assertion_malformed",
+                    "{client} {crit}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn every_refusal_has_its_code() {
         let (c, old, new, solo, _) = setup();
@@ -6650,6 +6836,7 @@ mod tests {
                 decision_id: None,
                 retry_after: None,
                 extra: None,
+                failed_client: Default::default(),
             }
         );
         // Another jti is fine; the same jti for a PEP of the same name is another key.

@@ -9,6 +9,8 @@
 //! - [`limits`]: run limits on a capability (`calls`, `sum`, `calls_per`, `distinct`) and the
 //!   charges a call makes against them (ADR-0010).
 //! - [`clock`]: the time source of TTL and window checks, injectable for tests.
+//! - [`log_limit`]: at most one log line per key and window, for lines written at a pace
+//!   another party sets.
 //! - [`windows`]: per-user windows across runs (run limits phase 3), read by policies as
 //!   `context.usage.user_window`.
 //! - [`names`]: what server and tool names may contain (one rule for every boundary).
@@ -47,6 +49,7 @@ pub mod fingerprint;
 pub mod jcs;
 pub mod jsonrpc;
 pub mod limits;
+pub mod log_limit;
 pub mod media;
 pub mod names;
 pub mod session_id;
@@ -66,10 +69,10 @@ pub use decision::{
     chain_id_of, AccessInfo, ApprovalInfo, BudgetCharge, BudgetRefused, CeilingInfo, ChainNames,
     Decision, DecisionRecord, OutputLabel, RecordBudget, RecordKind, RecordLabels, RecordUsage,
     RecordUserWindow, RecordWindow, ResultCall, ResultInfo, SearchInfo, SingleWriterInfo,
-    TenancyInfo, TenancyStep, UntrustedArg, UntrustedKind, REASON_APPROVAL_DECLINED,
+    TenancyInfo, TenancyStep, UntrustedArg, UntrustedKind, OTHER_METHOD, REASON_APPROVAL_DECLINED,
     REASON_APPROVAL_GRANTED, REASON_APPROVAL_HOLDER_REQUIRED, REASON_APPROVAL_INVALID,
-    REASON_APPROVAL_REQUESTED, REASON_SEARCH_ANSWERED, REASON_TOOL_RESULT, RECORD_FORMAT_FIRST,
-    RECORD_FORMAT_TENANCY,
+    REASON_APPROVAL_REQUESTED, REASON_SEARCH_ANSWERED, REASON_TOOL_RESULT,
+    REASON_UPSTREAM_MESSAGES_WITHHELD, RECORD_FORMAT_FIRST, RECORD_FORMAT_TENANCY,
 };
 pub use error::{AttenuationError, ChainError, SizeError};
 pub use limits::{ArgLimit, Charge, Derive, LimitKind, Limits};

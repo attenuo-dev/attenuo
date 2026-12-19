@@ -109,6 +109,7 @@ pub mod dpop;
 // Used by the integration tests (the paths).
 pub mod discovery;
 pub(crate) mod early_close;
+pub(crate) mod failed_auth;
 // The key ring of customer-held keys (ADR-0040, plan PR 4); not reachable from a running
 // server until plan PR 7.
 pub mod encryption;
@@ -637,7 +638,11 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
     let api = api
         .with_state(state.clone())
         // The span records the route template, never the URI (SR-90).
-        .layer(TraceLayer::new_for_http().make_span_with(attenuo_proxy::http_trace::request_span));
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(attenuo_proxy::http_trace::request_span)
+                .on_failure(attenuo_proxy::http_trace::BoundedOnFailure),
+        );
 
     let authorizer = Arc::new(
         ServerAuthorizer::new(
@@ -649,7 +654,8 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
         .with_trace(state.trace.clone())
         .with_limits(state.limits.clone(), state.limits.default_tables())
         .with_clients(tenant.clone())
-        .with_leadership(state.leadership.clone()),
+        .with_leadership(state.leadership.clone())
+        .with_clock(state.clock.clone()),
     );
     // Validated in `AppState::from_config`.
     let mut proxy_config = config
@@ -740,7 +746,11 @@ pub fn admin_router(state: Arc<AppState>) -> Router {
     let admin = admin
         .with_state(state.clone())
         // The span records the route template, never the URI (SR-90).
-        .layer(TraceLayer::new_for_http().make_span_with(attenuo_proxy::http_trace::request_span))
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(attenuo_proxy::http_trace::request_span)
+                .on_failure(attenuo_proxy::http_trace::BoundedOnFailure),
+        )
         // `[limits] request_body_timeout_seconds` (the `/admin/*` routes have no handler
         // deadline): a body that trickles in does not hold a request open.
         .layer(axum::middleware::from_fn_with_state(
@@ -839,10 +849,16 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
 /// With `[server.forwarded_client_cert]`, [`forwarded::headers`] is one of them: it reads the
 /// `Client-Cert` headers on the forwarding listener and refuses them anywhere else.
 fn outer_layers(app: Router, state: &Arc<AppState>) -> Router {
-    let app = app.layer(axum::middleware::from_fn_with_state(
-        state.dpop.clone(),
-        dpop::nonce_header,
-    ));
+    let app = app
+        .layer(axum::middleware::from_fn_with_state(
+            state.dpop.clone(),
+            dpop::nonce_header,
+        ))
+        // Counts and logs the failed client authentications the answers refuse.
+        .layer(axum::middleware::from_fn_with_state(
+            state.limits.clone(),
+            failed_auth::observe,
+        ));
     with_forwarded_headers(app, state)
         .layer(axum::middleware::from_fn_with_state(
             state.metrics.clone(),

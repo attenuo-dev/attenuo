@@ -381,6 +381,12 @@ impl ConsoleOidc {
         crate::cluster_status::console_settings(&self.section, self.allow_write)
     }
 
+    /// `allow_unverified_email`: a role mapping on `email` may match an address the provider
+    /// did not say it verified ([`roles::email_verified`]).
+    pub fn allow_unverified_email(&self) -> bool {
+        self.section.allow_unverified_email
+    }
+
     /// `allow_token_login`.
     pub fn allow_token_login(&self) -> bool {
         self.section.allow_token_login
@@ -437,11 +443,21 @@ impl ConsoleOidc {
         let doc = jwks::fetch_json(&self.http, &url, jwks::MAX_JWKS_BYTES)
             .await
             .map_err(|e| {
-                tracing::warn!(detail = ?e, "console sign-in: the provider's discovery failed");
+                idp_warn(
+                    "discovery",
+                    &self.section.issuer,
+                    &e,
+                    "console sign-in: the provider's discovery failed",
+                );
                 Refusal::IdpUnavailable
             })?;
         let d = Arc::new(self.read_discovery(&doc).map_err(|e| {
-            tracing::warn!(detail = ?e, "console sign-in: the discovery document is refused");
+            idp_warn(
+                "discovery_refused",
+                &self.section.issuer,
+                &e,
+                "console sign-in: the discovery document is refused",
+            );
             Refusal::IdpUnavailable
         })?);
         *self.discovery.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -495,7 +511,12 @@ impl ConsoleOidc {
             .send()
             .await;
         let unavailable = |detail: String| {
-            tracing::warn!(detail = ?detail, "console sign-in: the token endpoint failed");
+            idp_warn(
+                "token_endpoint",
+                &self.section.issuer,
+                &detail,
+                "console sign-in: the token endpoint failed",
+            );
             Refusal::IdpUnavailable
         };
         let mut resp = sent.map_err(|e| unavailable(jwks::error_chain(&e.without_url())))?;
@@ -856,7 +877,9 @@ fn cookie_bytes(value: &str) -> Option<[u8; 32]> {
 
 /// The claims of `claims` named in `read` (the claims the mappings in force read,
 /// [`roles::claims_read`]): strings, and lists of strings (at most [`MAX_CLAIM_VALUES`] kept).
-/// Kept with the session so that new mappings can be applied.
+/// Kept with the session so that new mappings can be applied. When `email` is read and the
+/// provider says it verified the address ([`roles::email_verified`]), `email_verified: true`
+/// is kept too, so that every request applies the rule of a mapping on `email`.
 fn mapped_claims(read: &[String], claims: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
     for claim in read {
@@ -876,7 +899,67 @@ fn mapped_claims(read: &[String], claims: &Map<String, Value>) -> Map<String, Va
         };
         out.insert(claim.clone(), kept);
     }
+    if read.iter().any(|c| c == roles::EMAIL_CLAIM)
+        && roles::email_verified(claims)
+        && !out.contains_key(roles::EMAIL_VERIFIED_CLAIM)
+    {
+        out.insert(roles::EMAIL_VERIFIED_CLAIM.into(), Value::Bool(true));
+    }
     out
+}
+
+/// The log of ID tokens refused for a reason the provider, not the browser, has to fix: at most
+/// one line per issuer and reason a minute.
+static REFUSED_ID_TOKEN_LOG: attenuo_core::log_limit::LogLimit =
+    attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+
+/// Log, within `limit`, a sign-in or step-up refused because the provider's ID token has a
+/// `sub` this server cannot use, or a header with `crit`: every sign-in through that provider
+/// fails the same way until it is fixed there. Names the reason and the console's `issuer`,
+/// never the token or its `sub`. Returns whether a line was written.
+fn warn_unusable_id_token(
+    limit: &attenuo_core::log_limit::LogLimit,
+    issuer: &str,
+    e: &IntakeError,
+) -> bool {
+    let (reason, rule) = match e {
+        IntakeError::SubjectInvalid(rule) => (e.description(), *rule),
+        IntakeError::CritHeader(why) => ("crit_header", *why),
+        _ => return false,
+    };
+    let Some(suppressed) = limit.allow(&format!("{issuer}\u{0}{reason}")) else {
+        return false;
+    };
+    tracing::warn!(
+        issuer = %issuer,
+        reason,
+        rule,
+        suppressed,
+        "console sign-in refused: the provider's ID token cannot be used; fix it at the provider"
+    );
+    true
+}
+
+/// Log once, at a sign-in or a step-up, that mappings on `email` were not applied because the
+/// provider did not say it verified the address. The address is not logged.
+fn warn_unverified_email(
+    state: &AppState,
+    mappings: &[ConsoleRoleMapping],
+    kept: &Map<String, Value>,
+    issuer: &str,
+    subject: &str,
+) {
+    let held = roles::unverified_email_mappings(state, mappings, kept);
+    if held > 0 {
+        tracing::warn!(
+            issuer = %issuer,
+            sub = ?subject,
+            mappings = held,
+            "console sign-in: a role mapping on `email` was not applied: the ID token does \
+             not say the provider verified the address (`email_verified`); see \
+             [admin_ui.oidc] allow_unverified_email"
+        );
+    }
 }
 
 /// A name to show: `name`, `preferred_username` or `email`, else `sub`; control characters
@@ -1185,11 +1268,19 @@ async fn finish_login(
         .verify_approval(&id_token, Some(&oidc.section.client_id), "", now)
         .await
         .map_err(|e| match e {
-            IntakeError::JwksUnavailable(m) => {
-                tracing::warn!(detail = ?m, "console sign-in: the provider's keys are unavailable");
+            IntakeError::JwksUnavailable { detail: m, .. } => {
+                idp_warn(
+                    "keys",
+                    &oidc.section.issuer,
+                    &m,
+                    "console sign-in: the provider's keys are unavailable",
+                );
                 Refusal::IdpUnavailable
             }
-            e => Refusal::IdTokenInvalid(e.description()),
+            e => {
+                warn_unusable_id_token(&REFUSED_ID_TOKEN_LOG, &oidc.section.issuer, &e);
+                Refusal::IdTokenInvalid(e.description())
+            }
         })?;
     let claims = &verified.claims;
     let nonce_ok = claims
@@ -1237,11 +1328,18 @@ async fn finish_login(
     let now_s = now.unix_timestamp();
     // Not ahead of the clock by more than the leeway, as at a step-up: the step-up gate would
     // otherwise read a sign-in from a clock ahead as recent for longer.
-    if auth_time.is_some_and(|t| t > now_s.saturating_add(CLOCK_STEP_SECONDS)) {
+    if auth_time.is_some_and(|t| auth_time_ahead(t, now_s)) {
         return Err(refuse(Refusal::IdTokenInvalid("auth_time_in_the_future")).await);
     }
     let roles = oidc.roles();
     let kept = mapped_claims(&roles::claims_read(&ctx.state, &roles), claims);
+    warn_unverified_email(
+        &ctx.state,
+        &roles,
+        &kept,
+        &verified.issuer,
+        &verified.subject,
+    );
     let mapped = roles::session_roles(&ctx.state, &roles, &kept);
     let Some(role) = mapped.highest() else {
         return Err(refuse(Refusal::NoRole).await);
@@ -1348,6 +1446,49 @@ async fn finish_login(
     Ok(resp)
 }
 
+/// The bound on the lines of [`idp_warn`].
+static IDP_LOG: attenuo_core::log_limit::LogLimit =
+    attenuo_core::log_limit::LogLimit::new(std::time::Duration::from_secs(60));
+
+/// Log that the console's identity provider `issuer` failed (`what`, a fixed key) with
+/// `detail`. Each sign-in that reaches the provider while it fails would write one, at the
+/// pace of whoever opens the sign-in page: a warn line a minute per kind and issuer, with the
+/// count left out, and the rest at debug ([`idp_warn_at`]).
+fn idp_warn(what: &'static str, issuer: &str, detail: &dyn std::fmt::Debug, message: &'static str) {
+    idp_warn_at(&IDP_LOG, Instant::now(), what, issuer, detail, message);
+}
+
+/// [`idp_warn`] with `limit` at `now`. The key is `what` and the issuer of the configuration,
+/// so one provider's outage does not hide another's, and the keys are few.
+fn idp_warn_at(
+    limit: &attenuo_core::log_limit::LogLimit,
+    now: Instant,
+    what: &'static str,
+    issuer: &str,
+    detail: &dyn std::fmt::Debug,
+    message: &'static str,
+) {
+    match limit.allow_at(&format!("{what}\0{issuer}"), now) {
+        Some(suppressed) => {
+            tracing::warn!(issuer = ?issuer, detail = ?detail, suppressed, "{message}");
+        }
+        None => tracing::debug!(issuer = ?issuer, detail = ?detail, "{message}"),
+    }
+}
+
+/// Is an ID token's `auth_time` ahead of the server's clock (`now`, in seconds) by more than
+/// [`CLOCK_STEP_SECONDS`]? Such a sign-in is refused: the step-up gate would read a sign-in
+/// from a clock ahead as recent for longer.
+fn auth_time_ahead(auth_time: i64, now: i64) -> bool {
+    auth_time > now.saturating_add(CLOCK_STEP_SECONDS)
+}
+
+/// Is the `auth_time` of a step-up's ID token fresh: no older than the step-up's start
+/// (`started`) and not ahead of `now`, each with [`CLOCK_STEP_SECONDS`] of leeway?
+fn step_up_fresh(auth_time: i64, started: i64, now: i64) -> bool {
+    auth_time >= started.saturating_sub(CLOCK_STEP_SECONDS) && !auth_time_ahead(auth_time, now)
+}
+
 /// The rest of a step-up's callback, after the ID token and its `nonce` verified: the ID token
 /// must have an `auth_time` no older than the step-up's start (`pending.created_at`, with
 /// [`CLOCK_STEP_SECONDS`] of leeway) and not ahead of the server's clock by more, the `acr` of
@@ -1387,9 +1528,7 @@ async fn finish_step_up(
     let Some(auth_time) = crate::idp::numeric_date(claims, "auth_time") else {
         return Err(refuse(Refusal::StepUpAuthTimeMissing).await);
     };
-    if auth_time < started.saturating_sub(CLOCK_STEP_SECONDS)
-        || auth_time > now.saturating_add(CLOCK_STEP_SECONDS)
-    {
+    if !step_up_fresh(auth_time, started, now) {
         return Err(refuse(Refusal::StepUpNotFresh).await);
     }
     let acr = claims.get("acr").and_then(Value::as_str);
@@ -1402,6 +1541,13 @@ async fn finish_step_up(
     // at the first sign-in: someone removed from a group at the provider since is not raised.
     let roles = oidc.roles();
     let kept = mapped_claims(&roles::claims_read(&ctx.state, &roles), claims);
+    warn_unverified_email(
+        &ctx.state,
+        &roles,
+        &kept,
+        &verified.issuer,
+        &verified.subject,
+    );
     let role = roles::session_roles(&ctx.state, &roles, &kept).highest();
     let grant = role.map(|r| (kept.clone(), r.as_str().to_owned()));
     let acr = acr.map(str::to_owned);
@@ -1722,10 +1868,11 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
         // unknown tenant; without a prefix, the platform's alone.
         let (tenant, prefixed) = crate::tenant::RoutedTenant::of_request(req.extensions());
         let routed = prefixed.then_some(&tenant);
-        let identity = match authenticate_bearer(&ctx.state, req.headers(), routed) {
-            Ok(i) => i,
-            Err(resp) => return *resp,
-        };
+        let identity =
+            match authenticate_bearer(&ctx.state, req.headers(), req.extensions(), routed) {
+                Ok(i) => i,
+                Err(resp) => return *resp,
+            };
         if let Err(resp) = check_scope(&ctx.state, &identity, &req) {
             return *resp;
         }
@@ -1750,7 +1897,7 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
     }
     if cookie(req.headers(), SESSION_COOKIE).is_none() {
         // As the admin API answers a request with no credential.
-        return match authenticate_bearer(&ctx.state, req.headers(), None) {
+        return match authenticate_bearer(&ctx.state, req.headers(), req.extensions(), None) {
             Err(resp) => *resp,
             Ok(_) => ApiError::internal("a request without a bearer authenticated").into_response(),
         };
@@ -2089,3 +2236,91 @@ pub async fn revoke_sessions(
 
 #[cfg(test)]
 mod flow_tests;
+
+#[cfg(test)]
+mod idp_log_tests {
+    use super::*;
+
+    /// The lines of a failing console identity provider are bounded per kind and issuer: a
+    /// second provider failing in the same minute writes its own line, and the next line of a
+    /// kind and issuer says how many were left out.
+    #[test]
+    fn idp_lines_are_bounded_per_kind_and_issuer() {
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .finish();
+        static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+        let limit = attenuo_core::log_limit::LogLimit::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let (a, b) = ("https://a.example", "https://b.example");
+        tracing::subscriber::with_default(sub, || {
+            idp_warn_at(&limit, at(0), "discovery", a, &"down", "discovery failed");
+            idp_warn_at(&limit, at(1), "discovery", a, &"down", "discovery failed");
+            idp_warn_at(&limit, at(2), "discovery", b, &"down", "discovery failed");
+            idp_warn_at(
+                &limit,
+                at(3),
+                "token_endpoint",
+                a,
+                &"down",
+                "token endpoint failed",
+            );
+            idp_warn_at(&limit, at(60), "discovery", a, &"down", "discovery failed");
+        });
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let warned: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
+        assert_eq!(warned.len(), 4, "{text}");
+        assert!(warned[0].contains("a.example") && warned[0].contains("discovery failed"));
+        assert!(warned[1].contains("b.example"), "{}", warned[1]);
+        assert!(warned[2].contains("token endpoint failed"), "{}", warned[2]);
+        assert!(
+            warned[3].contains("a.example") && warned[3].contains("suppressed=1"),
+            "{}",
+            warned[3]
+        );
+    }
+}
+
+#[cfg(test)]
+mod leeway_tests {
+    use super::*;
+
+    /// A fixed clock, a minute after the step-up started.
+    const STARTED: i64 = 1_800_000_000;
+    const NOW: i64 = STARTED + 60;
+
+    /// The leeway is exactly [`CLOCK_STEP_SECONDS`] (60) on each side: an `auth_time` 60
+    /// seconds ahead of the clock passes and 61 does not, at a first sign-in and at a step-up;
+    /// at a step-up one 60 seconds before its start passes and 61 does not.
+    #[test]
+    fn the_auth_time_leeway_is_sixty_seconds_each_way() {
+        assert_eq!(CLOCK_STEP_SECONDS, 60);
+        assert!(!auth_time_ahead(NOW + 60, NOW));
+        assert!(auth_time_ahead(NOW + 61, NOW));
+        assert!(!auth_time_ahead(i64::MIN, NOW));
+        assert!(!auth_time_ahead(i64::MAX, i64::MAX));
+        assert!(step_up_fresh(NOW + 60, STARTED, NOW));
+        assert!(!step_up_fresh(NOW + 61, STARTED, NOW));
+        assert!(step_up_fresh(STARTED - 60, STARTED, NOW));
+        assert!(!step_up_fresh(STARTED - 61, STARTED, NOW));
+        assert!(step_up_fresh(NOW, STARTED, NOW));
+        assert!(!step_up_fresh(i64::MIN, STARTED, NOW));
+        assert!(!step_up_fresh(i64::MAX, STARTED, NOW));
+    }
+}

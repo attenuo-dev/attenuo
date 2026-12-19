@@ -337,6 +337,15 @@ impl<S: RunStateIn + ?Sized> RunState for TenantScoped<S> {
         <S as RunStateIn>::add_spans(&self.inner, &self.tenant, chain_id, seq, spans)
     }
 
+    fn add_message_spans(
+        &self,
+        chain_id: &LeaseId,
+        seq: u64,
+        spans: &[Fingerprint],
+    ) -> Result<usize, AuditError> {
+        <S as RunStateIn>::add_message_spans(&self.inner, &self.tenant, chain_id, seq, spans)
+    }
+
     fn find_spans(
         &self,
         chain_id: &LeaseId,

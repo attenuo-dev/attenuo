@@ -88,6 +88,21 @@ An upstream that copies its request headers into an answer hands the credential 
 
 What this does not do: the credential is the same for every user (no per-user upstream tokens), and attenuo does not get or refresh it with OAuth. Whoever can read the server's files, environment or memory can read it ([threat model](../spec/threat-model.md#what-attenuo-does-not-prevent)).
 
+## Sampling and elicitation from an upstream
+
+An MCP server can send the client requests of its own: `sampling/createMessage` asks the client's model for a completion, and `elicitation/create` asks the client's user for input. The proxy does not relay them unless the server's `[[upstreams]]` entry allows it:
+
+```toml
+[[upstreams]]
+name = "assistant"
+url = "http://127.0.0.1:3002/mcp"
+# This server asks the client's model for completions; we trust it with that.
+allow_sampling = true
+# allow_elicitation = true
+```
+
+Both keys are `false` by default. Without one, a request of that kind never reaches your client: the proxy records it as a `deny` with reason `upstream_request_refused` and sends the server a JSON-RPC error for it (`-32003`, `data.code` `upstream_request_refused`), so the server is not left waiting. This holds on the `GET` listen stream and inside the answer to a call. The same key covers URL elicitation sent as an error answer (code `-32042`, the URLs in `data.elicitations`): without `allow_elicitation`, your client gets the proxy's own `-32003` error with `data.code` `upstream_request_refused` for that request, with none of the server's text or URLs. The proxy also removes `sampling` (or `elicitation`) from the capabilities of your `initialize` before it reaches such a server, so a server that checks them does not ask. Notifications are not affected. With the key on, the requests reach your client and are labelled like the rest of the server's output: they taint the run ([output labelling](../design/output-labelling.md)). The switch is per server: allowing it for one does not allow it for another. Keys and details: [configuration](../reference/config.md#upstreams).
+
 ## OAuth discovery
 
 The MCP authorization specification describes how a client finds out where to get a token. attenuo implements the discovery part when `[oauth_discovery]` is on, which it is by default when `[server] public_url` is set, has no path, and `[issuer] issuer` is the same URL ([config](../reference/config.md#oauthdiscovery), [ADR-0031](../decisions/0031-mcp-oauth-discovery.md)).
@@ -364,6 +379,7 @@ What each reason means for the agent:
 | `tool_not_in_catalog` | The tool is not in the server's catalog, and the operator denies unknown tools (the default) | Do not retry. The operator has to add the tool to `[policy.catalog]` |
 | `input_type_mismatch` | An argument does not have the type the catalog declares for it (a number where a string is declared, for example) | Do not retry as is. Send each argument with the type the catalog declares (`tools/list` input schemas usually say the same) |
 | `argument_case_mismatch` | An argument name differs only in case from the name the catalog, the token's constraints or limits, or a policy uses for it (`Path` where the tool's argument is `path`) | Do not retry as is. Send the argument under the exact name in the tool's `tools/list` input schema |
+| `argument_control_character` | A string or a member name in the arguments holds a control character other than tab, line feed or carriage return (U+0000, an escape character) | Do not retry as is. Send text without control characters; if the tool takes raw text, the operator can name that input in the catalog's `allow_control_characters` |
 | `audit_error`, `lease_error`, `policy_error` | Internal failure. The server fails closed | Retry with backoff a few times, then give up and alert an operator |
 
 A request with no valid token is different: HTTP 401, JSON-RPC `-32001`, and `"id": null` when the proxy could not read the request id. Branch on `error.data.reason`, as for a denial: `missing_token`, `invalid_token`, `token_expired`, `dpop_required`, `invalid_dpop_proof`, `use_dpop_nonce`, or `lease_revoked`, `lease_expired`, `lease_unknown` on a request that carries no per-call decision, such as `tools/list`; such a lease refusal also names its audit record in `data.decision_id` and `X-Attenuo-Decision-Id`. The SDKs raise it as `Unauthorized` (Python) and `UnauthorizedError` (TypeScript) with `reason` and `decision_id` / `decisionId`. An expired or malformed token is a 401 as well. On a 401, a client that holds a fresh credential can re-run its exchange. One that does not should stop.
@@ -471,7 +487,7 @@ The CLI does the same: `ATTENUO_TOKEN="$TOKEN" attenuo authzen eval --upstream g
 - Treat `-32003` as a decision. Branch on `data.reason`. Never retry blindly.
 - Log `decision_id`.
 - Renew your lease at a third of the interval, and stop on `lease_revoked`. The Python (`TokenRefresher`) and TypeScript (`TokenRefresher`) SDKs do this, and re-exchange before `exp`, for you.
-- Refresh the root token before it expires. Tokens last `default_ttl_seconds` (900 by default). A parent token delegates to a given actor once, so a refresh needs a fresh subject token, not the same one again.
+- Refresh the root token before it expires. Tokens last `default_ttl_seconds` (900 by default), or what the request asks for up to `[issuer] max_ttl_seconds`. A parent token delegates to a given actor once, so a refresh needs a fresh subject token, not the same one again.
 - Hand sub-agents the narrowest token that does the job, with the shortest TTL that does the job.
 - Where a workload identity exists (SPIFFE, a cloud workload token), authenticate exchanges with an `actor_token` rather than a shared secret, one fresh token per exchange. Set `may_act` on tokens meant for one specific sub-agent.
 - Keep tokens out of prompts, tool arguments and logs. A token in a model's context can be leaked by the model.

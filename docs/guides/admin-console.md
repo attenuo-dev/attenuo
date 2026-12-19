@@ -97,6 +97,8 @@ role = "viewer"
 
 Restart the server. It logs a warning that console sign-in is experimental. The console page now shows **Sign in**. A sign-in gets the highest role of the entries that match; someone who matches none is refused and gets no session. Every key is in the [config reference](../reference/config.md#adminuioidc).
 
+Map roles on a claim the account cannot set: `groups` that your identity team manages, or `sub`, the provider's own id for one account, to give one person a role. Avoid `email`. At many providers an account can show an address it does not own until the provider has verified it, so an entry with `claim = "email"` gives its role only when the ID token says `email_verified` is `true` (or the string `"true"`). When it does not, the entry is not applied, the sign-in gets what the other entries give (or is refused when none matches), and the server logs one warning for the sign-in that names the reason but not the address. For a provider that never sends `email_verified`, `allow_unverified_email = true` in `[admin_ui.oidc]` turns the rule off; do that only when the provider lets no account use an address it does not own. `preferred_username`, `upn` and `name` are as weak as an unverified `email` for a role mapping: at many providers the account chooses them, and no claim says the provider checked them.
+
 ### Sessions
 
 - A session ends after 15 minutes without a request (`session_idle_minutes`), 8 hours after the sign-in (`session_max_hours`), on **Sign out**, or when its role mapping is taken away. The page also signs out after 15 minutes without input.

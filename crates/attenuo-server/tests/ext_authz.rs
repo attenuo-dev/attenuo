@@ -861,3 +861,167 @@ async fn an_argument_in_another_case_is_refused_by_both_paths_sr133() {
         assert_eq!(e["record"]["tool"], "read_file");
     }
 }
+
+/// Every string of `v` at any depth, member names included.
+fn strings(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => items.iter().for_each(|i| strings(i, out)),
+        Value::Object(members) => members.iter().for_each(|(k, v)| {
+            out.push(k.clone());
+            strings(v, out);
+        }),
+        _ => {}
+    }
+}
+
+/// A control character in an argument is refused by both paths, before the policy: the
+/// `repo == "acme/secret"` forbid never sees `"acme/secret"` with U+0000 after it. The
+/// decision is recorded as a deny with its reason, and no record holds the character. An input
+/// the catalog lets carry them is decided as before.
+#[tokio::test]
+async fn a_control_character_in_an_argument_is_refused_by_both_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::start_with(dir.path(), |cfg| {
+        let read_file = cfg
+            .policy
+            .catalog
+            .get_mut("github")
+            .and_then(|tools| tools.get_mut("read_file"))
+            .unwrap();
+        read_file.allow_control_characters = vec!["text".into()];
+    })
+    .await;
+    let (token, _) = h.root(json!(["github:read_file"]), None, None).await;
+    let call = |args: Value| {
+        AgentReq::post(
+            &token,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "read_file", "arguments": args}}),
+        )
+    };
+    for (case, args, want) in [
+        (
+            "declared",
+            json!({"repo": "acme/secret\u{0}"}),
+            Err("argument_control_character".to_string()),
+        ),
+        (
+            "undeclared and deep",
+            json!({"repo": "acme/api", "opts": {"ref": ["main\u{1b}"]}}),
+            Err("argument_control_character".into()),
+        ),
+        (
+            "in a name",
+            json!({"repo": "acme/api", "p\u{7f}": 1}),
+            Err("argument_control_character".into()),
+        ),
+        (
+            "allowed input",
+            json!({"repo": "acme/api", "text": "\u{3}\u{1b}[A"}),
+            Ok(()),
+        ),
+        (
+            "tab and newline",
+            json!({"repo": "acme/api", "note": "a\tb\n"}),
+            Ok(()),
+        ),
+        (
+            "exact",
+            json!({"repo": "acme/secret"}),
+            Err("policy_deny".into()),
+        ),
+    ] {
+        assert_eq!(same_decision(&h, case, &call(args)).await, want, "{case}");
+    }
+    let audit = h.audit().await;
+    let refused: Vec<_> = audit
+        .iter()
+        .filter(|e| e["record"]["reason"] == "argument_control_character")
+        .collect();
+    assert_eq!(refused.len(), 6, "three cases, each through both paths");
+    for e in refused {
+        assert_eq!(e["record"]["decision"], "deny");
+        assert_eq!(e["record"]["tool"], "read_file");
+    }
+    let mut all = Vec::new();
+    for e in &audit {
+        strings(e, &mut all);
+    }
+    for s in all {
+        assert!(
+            !s.chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r')),
+            "{s:?}"
+        );
+    }
+}
+
+/// A message that is not well-formed JSON-RPC is refused by both paths, with nothing decided:
+/// before, the proxy forwarded such a message after the lease check and the adapter answered
+/// it `200`. A member JSON-RPC does not define is stripped by the proxy and refused by the
+/// adapter, whose gateway forwards the agent's own bytes.
+#[tokio::test]
+async fn malformed_messages_are_refused_by_both_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::start(dir.path()).await;
+    let (token, _) = h.root(json!(["github:read_file"]), None, None).await;
+    let before = h.audit().await.len();
+    for (case, msg) in [
+        (
+            "method not a string",
+            json!({"jsonrpc": "2.0", "id": 1, "method": 7}),
+        ),
+        (
+            "method an object",
+            json!({"jsonrpc": "2.0", "id": 1, "method": {"name": "tools/call"}}),
+        ),
+        (
+            "no method and no answer",
+            json!({"jsonrpc": "2.0", "id": 1}),
+        ),
+        ("no jsonrpc", json!({"id": 1, "method": "ping"})),
+        (
+            "jsonrpc 1.0",
+            json!({"jsonrpc": "1.0", "id": 1, "method": "ping"}),
+        ),
+        (
+            "id a boolean",
+            json!({"jsonrpc": "2.0", "id": true, "method": "ping"}),
+        ),
+        (
+            "result and error",
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}, "error": {"code": 1, "message": "x"}}),
+        ),
+        (
+            "method and result",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "result": {}}),
+        ),
+        ("answer without id", json!({"jsonrpc": "2.0", "result": {}})),
+    ] {
+        let req = AgentReq::post(&token, msg);
+        assert_eq!(
+            same_decision(&h, case, &req).await,
+            Err("malformed_message".to_string()),
+            "{case}"
+        );
+        let (s, _) = h.proxy(&req).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{case}");
+    }
+    assert_eq!(h.audit().await.len(), before, "nothing was decided");
+
+    let stray = AgentReq::post(
+        &token,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "x-extra": true}),
+    );
+    let (s, b) = h.proxy(&stray).await;
+    assert_eq!(outcome(s, &b), Ok(()), "{s} {b}");
+    let (s, b, _) = h.gateway(&stray).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(b["error"]["data"]["code"], "malformed_message");
+
+    // A client's answer to a request of the upstream's is still taken by both.
+    let answer = AgentReq::post(&token, json!({"jsonrpc": "2.0", "id": "s-1", "result": {}}));
+    let (s, _, _) = h.gateway(&answer).await;
+    assert_eq!(s, StatusCode::OK);
+}

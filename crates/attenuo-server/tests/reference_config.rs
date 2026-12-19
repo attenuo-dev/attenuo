@@ -85,6 +85,7 @@ step_up_max_age_seconds = 300
 step_up_acr = "urn:example:mfa"
 allow_token_login = true
 tenant_claims = ["groups"]
+allow_unverified_email = true
 
 [[admin_ui.oidc.roles]]
 claim = "groups"
@@ -100,6 +101,7 @@ trusted_peers = ["127.0.0.1/32"]
 [issuer]
 private_key_pem_path = "issuer.pem"
 previous_key_paths = ["old.pem"]
+max_ttl_seconds = 3600
 
 [issuer.vault]
 address = "https://vault.example:8200"
@@ -124,6 +126,7 @@ inputs = { repo = "string" }
 amount = "amount"
 destination = "to"
 outbound = ["url#host"]
+allow_control_characters = ["text"]
 
 [audit.sink]
 kind = "webhook"
@@ -209,6 +212,8 @@ secret_path = "notify.secret"
 [[upstreams]]
 name = "github"
 url = "http://127.0.0.1:3001/mcp"
+allow_sampling = true
+allow_elicitation = true
 
 [upstreams.credential]
 kind = "header"

@@ -13,8 +13,8 @@
 //! top-level argument name is not one the decision knows for the tool but differs only in case
 //! from one it does ([`check`]). The names the decision knows for a call are:
 //!
-//! - the tool's catalog entry: `inputs`, `amount`, `destination` and `outbound` (without
-//!   `#host`) ([`ToolAttrs::argument_names`]);
+//! - the tool's catalog entry: `inputs`, `amount`, `destination`, `outbound` (without
+//!   `#host`) and `allow_control_characters` ([`ToolAttrs::argument_names`]);
 //! - every constraint and every `sum`, `calls_per` and `distinct` limit of every capability, at
 //!   any hop of the chain, whose server and tool patterns match the call;
 //! - every name a loaded policy reads under `context.input` or compares with

@@ -35,6 +35,12 @@
 //! is denied with reason `argument_case_mismatch` (SR-133): an upstream that ignores case would
 //! read it as the name every check saw absent.
 //!
+//! Before that, a call is denied with reason `argument_control_character` when a string or a
+//! member name anywhere in its arguments holds a control character other than tab, line feed
+//! or carriage return (U+0000 to U+001F, U+007F, U+0080 to U+009F), unless the catalog lets
+//! that input carry them ([`ToolAttrs::allow_control_characters`]): every stage compares values
+//! as they are, so `"prod"` with U+0000 after it is not `"prod"` to them.
+//!
 //! # Request shape
 //!
 //! The Cedar request mirrors the shape used by AWS Bedrock AgentCore policies, so policies
@@ -257,6 +263,7 @@
 mod arg_names;
 pub mod authzen;
 mod catalog;
+mod control_chars;
 mod guard;
 pub use guard::{
     is_platform_id, tenant_policy_id_problem, Guard, PLATFORM_POLICY_PREFIX, POLICY_SOURCE_PLATFORM,
@@ -322,6 +329,12 @@ pub const REASON_ATTRIBUTE_TYPE_MISMATCH: &str = "attribute_type_mismatch";
 /// ([`ToolAttrs::inputs`]). Decided before Cedar, so never `policy_error`.
 pub const REASON_INPUT_TYPE_MISMATCH: &str = "input_type_mismatch";
 
+/// Reason code when a string value or a member name anywhere in a call's arguments holds a
+/// control character other than tab, line feed or carriage return, outside an input the
+/// catalog lets carry them ([`ToolAttrs::allow_control_characters`]). Decided before the
+/// capability stage, so no constraint or policy compares such a value.
+pub const REASON_ARGUMENT_CONTROL_CHARACTER: &str = "argument_control_character";
+
 /// Reason code when a top-level argument name differs only in case from a name the decision
 /// reads for the tool (its catalog entry, a constraint or run limit of a capability that
 /// covers it, or a loaded policy) without being that name. An upstream that matches names
@@ -332,6 +345,22 @@ pub const REASON_ARGUMENT_CASE_MISMATCH: &str = "argument_case_mismatch";
 /// Reason code when Cedar denies only through forbids annotated `@obligation("approval")`
 /// and would allow without them (ADR-0009). Always a deny.
 pub const REASON_APPROVAL_REQUIRED: &str = "approval_required";
+
+/// Every reason code the engine decides itself, one per `REASON_*` constant above. A run-limit
+/// refusal ([`BudgetRefusal`]) carries the reason the server gave it, which is not listed here.
+pub const REASONS: &[&str] = &[
+    REASON_CAPABILITY_DENIED,
+    REASON_POLICY_ALLOW,
+    REASON_POLICY_DENY,
+    REASON_POLICY_ERROR,
+    REASON_TOOL_NOT_IN_CATALOG,
+    REASON_INVALID_NAME,
+    REASON_ATTRIBUTE_TYPE_MISMATCH,
+    REASON_INPUT_TYPE_MISMATCH,
+    REASON_ARGUMENT_CONTROL_CHARACTER,
+    REASON_ARGUMENT_CASE_MISMATCH,
+    REASON_APPROVAL_REQUIRED,
+];
 
 /// The annotation that turns a `forbid` into a request for approval.
 pub const OBLIGATION_ANNOTATION: &str = "obligation";
@@ -561,7 +590,8 @@ pub enum PolicyError {
 pub struct Outcome {
     /// Allow or Deny. An approval requirement is a Deny with reason `approval_required`.
     pub decision: Decision,
-    /// One of `invalid_name`, `capability_denied`, `tool_not_in_catalog`, `attribute_type_mismatch`,
+    /// One of `invalid_name`, `argument_control_character`, `argument_case_mismatch`,
+    /// `capability_denied`, `tool_not_in_catalog`, `attribute_type_mismatch`,
     /// `input_type_mismatch`, `policy_allow`, `policy_deny`, `approval_required`, `policy_error`.
     pub reason: String,
     /// Ids of the policies that determined the decision (permits that matched for an allow,
@@ -1275,7 +1305,17 @@ impl PolicyEngine {
             return Outcome::deny(REASON_INVALID_NAME, vec![e.to_string()]);
         }
 
-        // Stage 0a: argument names (SR-133). Every stage below reads arguments by exact name,
+        // Stage 0a: control characters. Every stage below compares values as they are, and a
+        // value with a control character is another value to them than to a reader that stops
+        // at it or shows it as a command.
+        if let Err(e) = control_chars::check(
+            &call.arguments,
+            self.catalog.entry(&call.server, &call.tool),
+        ) {
+            return Outcome::deny(REASON_ARGUMENT_CONTROL_CHARACTER, vec![e]);
+        }
+
+        // Stage 0b: argument names (SR-133). Every stage below reads arguments by exact name,
         // and an upstream that ignores case would read `Path` as the `path` they saw absent.
         if let Err(e) = arg_names::check(
             call,

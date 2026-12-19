@@ -488,6 +488,23 @@ pub trait RunState: Send + Sync {
         spans: &[Fingerprint],
     ) -> Result<(), AuditError>;
 
+    /// Add the fingerprints of a message an upstream sent on its own (not a result) to the
+    /// span index of the run `chain_id`, tagged with `seq`, as [`add_spans`](Self::add_spans)
+    /// does, except that it evicts nothing: only the first of `spans` (distinct) that fit while
+    /// the run holds at most [`MESSAGE_SPAN_ROOM`](crate::spans::MESSAGE_SPAN_ROOM) are kept, so
+    /// messages never push a result's fingerprints out. Returns how many were kept (0 when the
+    /// run's index is that full already). The check and the write are one transaction.
+    ///
+    /// # Errors
+    ///
+    /// As [`add_spans`](Self::add_spans).
+    fn add_message_spans(
+        &self,
+        chain_id: &LeaseId,
+        seq: u64,
+        spans: &[Fingerprint],
+    ) -> Result<usize, AuditError>;
+
     /// Look `probes` up in the span index of the run `chain_id`: one [`SpanHit`] per probe and
     /// stored result that holds it, at most [`MAX_SEQS_PER_PROBE`] per probe (the lowest
     /// `seq`s), ordered by probe, then `seq`. Empty for a run with no index. One lookup per
@@ -1336,6 +1353,19 @@ pub trait RunStateIn: Send + Sync {
         seq: u64,
         spans: &[Fingerprint],
     ) -> Result<(), AuditError>;
+
+    /// [`RunState::add_message_spans`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunState::add_message_spans`].
+    fn add_message_spans(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        seq: u64,
+        spans: &[Fingerprint],
+    ) -> Result<usize, AuditError>;
 
     /// [`RunState::find_spans`] within `tenant`.
     ///
@@ -2208,6 +2238,15 @@ mod default_tenant {
             spans: &[Fingerprint],
         ) -> Result<(), AuditError> {
             <S as RunStateIn>::add_spans(self, &default(), chain_id, seq, spans)
+        }
+
+        fn add_message_spans(
+            &self,
+            chain_id: &LeaseId,
+            seq: u64,
+            spans: &[Fingerprint],
+        ) -> Result<usize, AuditError> {
+            <S as RunStateIn>::add_message_spans(self, &default(), chain_id, seq, spans)
         }
 
         fn find_spans(

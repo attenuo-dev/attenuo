@@ -1130,13 +1130,32 @@ pub fn issuer_config(platform: &Config, spec: &TenantSpec) -> anyhow::Result<Iss
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("[tenancy] needs [server] public_url"))?;
     let url = issuer_url(public, &spec.id);
+    let mut c = with_lifetimes(platform, spec);
+    c.issuer.issuer = url.clone();
+    c.issuer.audience = url;
+    crate::state::issuer_config(&c)
+}
+
+/// The longest lifetime of a root token of the tenant `spec` (`[issuer] max_ttl_seconds`):
+/// the tenant's, else the platform's, else the tenant's `default_ttl_seconds`.
+///
+/// # Errors
+///
+/// When the value is below the tenant's `default_ttl_seconds` (it was checked at load).
+pub fn max_ttl(platform: &Config, spec: &TenantSpec) -> anyhow::Result<time::Duration> {
+    crate::state::max_ttl(&with_lifetimes(platform, spec))
+}
+
+/// The platform's config with the lifetimes of the tenant `spec` over its own.
+fn with_lifetimes(platform: &Config, spec: &TenantSpec) -> Config {
     let mut c = platform.clone();
     if let Some(v) = spec.file.issuer.default_ttl_seconds {
         c.issuer.default_ttl_seconds = v;
     }
-    c.issuer.issuer = url.clone();
-    c.issuer.audience = url;
-    crate::state::issuer_config(&c)
+    if let Some(v) = spec.file.issuer.max_ttl_seconds {
+        c.issuer.max_ttl_seconds = Some(v);
+    }
+    c
 }
 
 /// The `[[idps]]` of the tenant `spec`, built as the platform's are, with the tenant's issuer
@@ -1292,9 +1311,9 @@ pub(crate) fn read_key(
     metrics: &Arc<Metrics>,
     missing: Missing,
 ) -> KeyRead {
-    match issuer_config(platform, spec) {
+    match issuer_config(platform, spec).and_then(|ic| Ok((ic, max_ttl(platform, spec)?))) {
         Err(e) => (String::new(), Err(KeyLoadError::Signer(format!("{e:#}")))),
-        Ok(ic) => {
+        Ok((ic, max_ttl)) => {
             let url = ic.issuer.clone();
             let loaded = if missing == Missing::Claim {
                 source.load_for_claim(&spec.id, ic, metrics)
@@ -1302,7 +1321,9 @@ pub(crate) fn read_key(
                 source.load(&spec.id, ic, metrics, missing == Missing::Make)
             };
             let keys = loaded.and_then(|issuer| {
-                IssuerKeys::new(issuer).map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
+                IssuerKeys::new(issuer)
+                    .map(|k| k.with_max_ttl(max_ttl))
+                    .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
             });
             (url, keys)
         }

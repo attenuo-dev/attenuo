@@ -11,7 +11,8 @@
 //!
 //! # Verification ([`ActorTrustRegistry::verify`])
 //!
-//! 1. Header and payload decode. A header `typ` naming another kind of token (`attenuo+jwt`,
+//! 1. Header and payload decode. A header with `crit` is refused (RFC 7515 section 4.1.11:
+//!    this server understands no extension). A header `typ` naming another kind of token (`attenuo+jwt`,
 //!    `oauth-id-jag+jwt`, `at+jwt`, `oauth-wag+jwt`) is refused, so a delegation token, an
 //!    ID-JAG, an access token or a Workload Authorization Grant cannot double as an actor
 //!    token.
@@ -92,8 +93,10 @@ pub enum ActorTokenError {
     InvalidSpiffeId(String),
     #[error("actor_token sub `{0}` does not map to an agent")]
     UnmappedSubject(String),
-    #[error("cannot fetch the actor token issuer's keys: {0}")]
-    JwksUnavailable(String),
+    /// The keys of the `[[actor_trust]]` entry `trust` (its issuer, or `spiffe://` and its
+    /// trust domain) cannot be fetched.
+    #[error("cannot fetch the actor token issuer's keys: {detail}")]
+    JwksUnavailable { trust: String, detail: String },
 }
 
 impl ActorTokenError {
@@ -113,8 +116,37 @@ impl ActorTokenError {
             ActorTokenError::MissingClaim(_) => "actor_token_missing_claim",
             ActorTokenError::InvalidSpiffeId(_) => "actor_token_invalid_spiffe_id",
             ActorTokenError::UnmappedSubject(_) => "actor_token_unmapped_subject",
-            ActorTokenError::JwksUnavailable(_) => "jwks_unavailable",
+            ActorTokenError::JwksUnavailable { .. } => "jwks_unavailable",
         }
+    }
+}
+
+/// The window of the `actor token issuer JWKS unavailable` line.
+static JWKS_LOG: attenuo_core::log_limit::LogLimit =
+    attenuo_core::log_limit::LogLimit::new(Duration::from_secs(60));
+
+/// Log that the keys of the `[[actor_trust]]` entry `trust` could not be fetched, for one
+/// request: at the caller's pace while the issuer is down, so a `warn` line per entry and
+/// minute (with `suppressed`, the lines left out since), and the rest at `debug`. Each entry
+/// has its own window. The entries are those of the configuration, so the keys are few.
+fn jwks_unavailable_line(
+    limit: &attenuo_core::log_limit::LogLimit,
+    now: std::time::Instant,
+    trust: &str,
+    detail: &str,
+) {
+    match limit.allow_at(trust, now) {
+        Some(suppressed) => tracing::warn!(
+            trust = ?trust,
+            detail = ?detail,
+            suppressed,
+            "actor token issuer JWKS unavailable"
+        ),
+        None => tracing::debug!(
+            trust = ?trust,
+            detail = ?detail,
+            "actor token issuer JWKS unavailable"
+        ),
     }
 }
 
@@ -124,8 +156,8 @@ impl From<ActorTokenError> for ApiError {
         match e {
             // The fetch error names the JWKS URL and the transport failure: log it, do not
             // return it (SR-17).
-            ActorTokenError::JwksUnavailable(detail) => {
-                tracing::warn!(detail = ?detail, "actor token issuer JWKS unavailable");
+            ActorTokenError::JwksUnavailable { trust, detail } => {
+                jwks_unavailable_line(&JWKS_LOG, std::time::Instant::now(), &trust, &detail);
                 ApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "temporarily_unavailable",
@@ -144,10 +176,15 @@ impl From<ActorTokenError> for ApiError {
     }
 }
 
-impl From<JwksError> for ActorTokenError {
-    fn from(e: JwksError) -> Self {
+impl ActorTokenError {
+    /// The refusal for `e`, an error fetching or choosing a key of the entry `trust`
+    /// ([`VerifiedActor::trust`]).
+    fn from_keys(e: JwksError, trust: &str) -> Self {
         match e {
-            JwksError::Unavailable(m) => ActorTokenError::JwksUnavailable(m),
+            JwksError::Unavailable(detail) => ActorTokenError::JwksUnavailable {
+                trust: trust.to_owned(),
+                detail,
+            },
             JwksError::UnknownKid => ActorTokenError::UnknownKid,
             JwksError::MissingKid => ActorTokenError::MissingKid,
             JwksError::AlgMismatch { .. } => ActorTokenError::UnsupportedAlg(e.to_string()),
@@ -281,6 +318,8 @@ impl ActorTrustRegistry {
         now: OffsetDateTime,
     ) -> Result<VerifiedActor, ActorTokenError> {
         let (header, payload) = peek(token)?;
+        attenuo_token::jose::check_crit(&header)
+            .map_err(|why| ActorTokenError::Malformed(why.into()))?;
         if let Some(typ) = header.get("typ").and_then(Value::as_str) {
             if FOREIGN_TYPS.iter().any(|t| crate::idp::typ_is(typ, t)) {
                 return Err(ActorTokenError::TypMismatch(typ.to_owned()));
@@ -306,7 +345,11 @@ impl ActorTrustRegistry {
             .filter(|a| entry.algs.contains(a))
             .ok_or_else(|| ActorTokenError::UnsupportedAlg(alg_name.to_owned()))?;
         let kid = header.get("kid").and_then(Value::as_str);
-        let key = entry.jwks.key_for(kid, alg).await?;
+        let key = entry
+            .jwks
+            .key_for(kid, alg)
+            .await
+            .map_err(|e| ActorTokenError::from_keys(e, &entry.label))?;
 
         let mut validation = Validation::new(alg);
         validation.validate_exp = false;
@@ -570,6 +613,58 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    /// The `actor token issuer JWKS unavailable` line is bounded per `[[actor_trust]]` entry:
+    /// one warn line per entry and minute, a second entry's outage in the same minute writes
+    /// its own, and the next line of an entry says how many of its lines were left out.
+    #[test]
+    fn jwks_unavailable_lines_are_bounded_per_trust_entry() {
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .finish();
+        // A dispatcher that lives as long as the process keeps tracing's cached interest in
+        // this test's events.
+        static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+
+        let limit = attenuo_core::log_limit::LogLimit::new(Duration::from_secs(60));
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        tracing::subscriber::with_default(sub, || {
+            super::jwks_unavailable_line(&limit, at(0), "ci-a", "down");
+            super::jwks_unavailable_line(&limit, at(1), "ci-a", "down");
+            super::jwks_unavailable_line(&limit, at(2), "ci-b", "down");
+            super::jwks_unavailable_line(&limit, at(3), "ci-b", "down");
+            super::jwks_unavailable_line(&limit, at(60), "ci-a", "down");
+        });
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let warned: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains("actor token issuer JWKS unavailable"))
+            .collect();
+        assert_eq!(warned.len(), 3, "{text}");
+        assert!(warned[0].contains("ci-a") && warned[0].contains("suppressed=0"));
+        assert!(warned[1].contains("ci-b"), "{}", warned[1]);
+        assert!(
+            warned[2].contains("ci-a") && warned[2].contains("suppressed=1"),
+            "{}",
+            warned[2]
+        );
+    }
+
     fn spiffe_cfg() -> ActorTrustConfig {
         ActorTrustConfig {
             issuer: None,
@@ -708,6 +803,44 @@ mod tests {
                 assert!(err.contains("must be https://"), "{bad}: {err}");
                 assert!(err.contains(bad), "{bad}: {err}");
             }
+        }
+    }
+
+    /// RFC 7515 section 4.1.11: an actor token with `crit` is `actor_token_malformed`, before
+    /// the entry is chosen. Without `crit` the same token goes on to that choice (it matches
+    /// no entry here).
+    #[tokio::test]
+    async fn an_actor_token_with_crit_is_refused_first() {
+        let enc = |v: Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v).unwrap());
+        let reg = ActorTrustRegistry::from_config(&[spiffe_cfg()]).unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
+        let token = |crit: Option<Value>| {
+            let mut header = serde_json::json!({"alg": "ES256", "kid": "k1", "typ": "JWT"});
+            if let Some(c) = crit {
+                header["crit"] = c;
+            }
+            format!(
+                "{}.{}.{}",
+                enc(header),
+                enc(
+                    serde_json::json!({"sub": "spiffe://evil.org/a", "aud": "attenuo",
+                                       "exp": 1_000_100})
+                ),
+                enc(serde_json::json!("sig")),
+            )
+        };
+        let e = reg.verify(&token(None), now).await.unwrap_err();
+        assert_eq!(e.description(), "actor_token_untrusted_issuer");
+        for crit in [
+            serde_json::json!(["exp"]),
+            serde_json::json!([]),
+            serde_json::json!("exp"),
+        ] {
+            let e = reg
+                .verify(&token(Some(crit.clone())), now)
+                .await
+                .unwrap_err();
+            assert_eq!(e.description(), "actor_token_malformed", "{crit}");
         }
     }
 

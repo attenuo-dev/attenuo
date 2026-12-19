@@ -1,0 +1,49 @@
+{
+  "_note": "AuthZEN 1.0 sections 5.5 and 10.1, a deny: a string of the input holds a control character (U+0000 after the repository's name). Every check of the decision compares values as they are, so the call is refused before the capability stage (reason argument_control_character, no policy ids), whether or not the catalog declares the input.",
+  "token": {
+    "capabilities": [
+      "github:create_issue"
+    ]
+  },
+  "steps": [
+    {
+      "path": "/access/v1/evaluation",
+      "body": {
+        "subject": {
+          "type": "agent",
+          "id": ""
+        },
+        "action": {
+          "name": "create_issue"
+        },
+        "resource": {
+          "type": "tool",
+          "id": "github/create_issue",
+          "properties": {
+            "server": "github"
+          }
+        },
+        "context": {
+          "input": {
+            "repo": "alice/public-site\u0000",
+            "labels": [
+              "ok"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "decision": false,
+          "context": {
+            "reason": "argument_control_character",
+            "policy_ids": [],
+            "diagnostics": [],
+            "decision_id": "<decision_id>"
+          }
+        }
+      }
+    }
+  ]
+}

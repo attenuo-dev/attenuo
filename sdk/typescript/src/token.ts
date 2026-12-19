@@ -251,17 +251,6 @@ export function checkResources(resources: readonly unknown[]): asserts resources
 }
 
 /**
- * Verify `jwt` against a JWKS document and return the decoded, verified token.
- *
- * Checks: `alg` is `EdDSA`, the Ed25519 signature (key chosen by `kid` when the header has one,
- * else the first Ed25519 key), `typ`, `exp`, `iss`/`aud` (pinned when given, otherwise only
- * required to be present), and that `sub` and `act` agree with `chain`. The detached `ou_sig`
- * over the user block is not checked here; the server checks it on every request. A token bound
- * to MCP endpoints has an array `aud`: the audience first, then its `Token.resources`;
- * `audience` pins the first member. Such a token is refused unless `resource` names one of its
- * resources (or `ignoreResources` is set by a caller that checks them itself).
- */
-/**
  * Check that `alg` is `EdDSA` and the Ed25519 signature of `jwt` verifies under the JWKS key its
  * `kid` names (the first Ed25519 key without a `kid`). Throws `VerificationError`.
  */
@@ -330,6 +319,26 @@ function audienceOf(aud: unknown): [unknown, string[]] {
   return [first, resources];
 }
 
+/**
+ * Verify `jwt` against a JWKS document and return the decoded, verified token.
+ *
+ * Checks: `alg` is `EdDSA`, the Ed25519 signature (key chosen by `kid` when the header has one,
+ * else the first Ed25519 key), `typ`, `exp`, `iss`/`aud` (see below), and that `sub` and `act`
+ * agree with `chain`. A token bound to MCP endpoints has an array `aud`: the audience first, then
+ * its `Token.resources`; `audience` pins the first member. Such a token is refused unless
+ * `resource` names one of its resources (or `ignoreResources` is set by a caller that checks
+ * them itself).
+ *
+ * **Issuer and audience are checked only when you pass them.** With `issuer` the `iss` claim
+ * must equal it, and with `audience` the audience must equal it. Without them the claims only
+ * have to be present, so any token signed by a key in `jwks` passes, whatever server or audience
+ * it was issued for. Pass both in production.
+ *
+ * **Not checked:** `nbf` and `iat` (only `exp` is compared with the clock, `now`), the detached
+ * `ou_sig` over the user block, the chain's own rules (each hop's expiry, and that each hop
+ * narrows the one before it), and the header's `crit`. The server checks all of them on every
+ * request.
+ */
 export async function verifyToken(
   jwt: string,
   jwks: Jwks,
