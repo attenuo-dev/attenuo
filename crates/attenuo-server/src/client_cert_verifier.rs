@@ -121,9 +121,7 @@ mod tests {
     use super::*;
 
     fn verifier() -> AnyClientCert {
-        AnyClientCert::new(
-            rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        AnyClientCert::new(crate::tls::ring_provider().signature_verification_algorithms)
     }
 
     fn self_signed(
@@ -146,7 +144,7 @@ mod tests {
         assert!(!v.requires_raw_public_keys());
         assert_eq!(
             v.supported_verify_schemes(),
-            rustls::crypto::ring::default_provider()
+            crate::tls::ring_provider()
                 .signature_verification_algorithms
                 .supported_schemes()
         );

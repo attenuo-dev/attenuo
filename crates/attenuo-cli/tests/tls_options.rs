@@ -493,7 +493,7 @@ impl rustls::server::danger::ClientCertVerifier for AnyClientCert {
 /// path and client certificate and answers `{}`, or a JSON-RPC result for `/mcp/*`.
 async fn recording_server(ca: &Ca) -> (String, Seen, tokio::task::JoinHandle<()>) {
     let (cert, key) = ca.leaf(&["127.0.0.1"]);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -907,4 +907,11 @@ async fn admin_tls_reload_puts_a_new_certificate_in_force() {
     assert!(!err.contains(s.dir.path().to_str().unwrap()), "{err}");
     ok(&run(s.cli(&["--tls-ca-cert", s.ca(), "health"])).await);
     s.stop().await;
+}
+
+/// The *ring* crypto provider, as the server builds its TLS with. rustls deprecates the
+/// constructor (no post-quantum key exchange); attenuo builds rustls with `ring` only.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
