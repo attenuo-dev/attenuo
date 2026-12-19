@@ -432,8 +432,9 @@ pub(crate) fn platform_keys_in_memory(audit: &dyn attenuo_audit::AuditStore) -> 
 /// them: which provider and client a sign-in is accepted from (`issuer`, `client_id`), which
 /// claims it asks for (`scopes`), which claims a tenant may map (`tenant_claims`), the
 /// step-up rule (`step_up_acr`, `step_up_max_age_seconds`), whether an admin token still
-/// opens the console (`allow_token_login`), whether the console may change state (`[admin_ui]
-/// allow_write`), and how long a session lives (`session_idle_minutes`,
+/// opens the console (`allow_token_login`), whether a mapping on `email` may match an address
+/// the provider did not verify (`allow_unverified_email`, only when on), whether the console may
+/// change state (`[admin_ui] allow_write`), and how long a session lives (`session_idle_minutes`,
 /// `session_max_hours`: sessions are kept in the shared store, so a node with longer ones
 /// would keep a session alive that another ended). Not `redirect_uri` (each node may be
 /// reached under its own name) nor the client secret. Every one of them is read at start and
@@ -452,7 +453,7 @@ pub(crate) fn console_settings(
         v.dedup();
         v
     };
-    json!({
+    let mut settings = json!({
         "allow_token_login": section.allow_token_login,
         "allow_write": allow_write,
         "client_id": section.client_id,
@@ -463,7 +464,13 @@ pub(crate) fn console_settings(
         "step_up_acr": section.step_up_acr,
         "step_up_max_age_seconds": section.step_up_max_age_seconds,
         "tenant_claims": set(&section.tenant_claims),
-    })
+    });
+    // Only when on: a node with the default gives the digest of a node of a release without
+    // the key, so a cluster can be upgraded one node at a time.
+    if section.allow_unverified_email {
+        settings["allow_unverified_email"] = json!(true);
+    }
+    settings
 }
 
 /// The [`CONSOLE_ROLES`] digest of the role mappings `roles` and the sign-in `settings`
@@ -3751,7 +3758,7 @@ mod tests {
         }
         // Each setting the digest covers, changed alone.
         type Change = fn(&mut crate::config::ConsoleOidcSection);
-        let changes: [Change; 9] = [
+        let changes: [Change; 10] = [
             |s| s.issuer = "https://other.example.com".into(),
             |s| s.client_id = "another".into(),
             |s| s.scopes.push("email".into()),
@@ -3761,6 +3768,7 @@ mod tests {
             |s| s.allow_token_login = !s.allow_token_login,
             |s| s.session_idle_minutes += 1,
             |s| s.session_max_hours += 1,
+            |s| s.allow_unverified_email = true,
         ];
         for change in changes {
             let mut s = section();
@@ -3768,6 +3776,25 @@ mod tests {
             other(&both, &console_settings(&s, true));
         }
         other(&both, &console_settings(&section(), false));
+        // `allow_unverified_email` is in the settings only when on, so a node with the default
+        // gives the digest of a node of a release without the key.
+        let mut names: Vec<&String> = settings.as_object().unwrap().keys().collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "allow_token_login",
+                "allow_write",
+                "client_id",
+                "issuer",
+                "scopes",
+                "session_idle_minutes",
+                "session_max_hours",
+                "step_up_acr",
+                "step_up_max_age_seconds",
+                "tenant_claims",
+            ]
+        );
         // Neither the redirect URI nor the secret file: each node may have its own.
         let mut s = section();
         s.redirect_uri = "https://node2.example.com/admin/ui/callback".into();
