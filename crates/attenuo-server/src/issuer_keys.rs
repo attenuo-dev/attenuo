@@ -44,6 +44,12 @@ pub struct IssuerKeys {
     pub jwks: Value,
     /// The same keys, by `kid`, for checking audit checkpoints and anchors.
     pub checkpoint_keys: CheckpointKeys,
+    /// `[issuer] max_ttl_seconds`: the longest lifetime of a root token minted with these
+    /// keys. It travels with the issuer's other lifetimes (its `default_ttl`), so a keys reload
+    /// puts both in force together. The issuer's `default_ttl` until
+    /// [`with_max_ttl`](Self::with_max_ttl) sets it, so keys built without it never mint a
+    /// root token longer than the default.
+    max_ttl: time::Duration,
     /// Counts the swaps: what the proxy's verified-token cache ties its entries to.
     generation: u64,
     /// The key files these keys were read from, as configured.
@@ -95,11 +101,13 @@ impl IssuerKeys {
         let verifier = issuer.verifier();
         let jwks = jwks_from_keys(&issuer.trusted_public_keys())?;
         let checkpoint_keys = CheckpointKeys::from_jwks(&jwks)?;
+        let max_ttl = issuer.config().default_ttl;
         Ok(Self {
             issuer,
             verifier,
             jwks,
             checkpoint_keys,
+            max_ttl,
             generation: 0,
             paths: KeyPaths::default(),
         })
@@ -110,6 +118,31 @@ impl IssuerKeys {
     pub fn with_paths(mut self, paths: KeyPaths) -> Self {
         self.paths = paths;
         self
+    }
+
+    /// The same keys, with `max_ttl` as the longest lifetime of a root token (the config's
+    /// `[issuer] max_ttl_seconds`, checked at load to be at least `default_ttl_seconds`).
+    #[must_use]
+    pub fn with_max_ttl(mut self, max_ttl: time::Duration) -> Self {
+        self.max_ttl = max_ttl;
+        self
+    }
+
+    /// The longest lifetime of a root token minted with these keys (`[issuer]
+    /// max_ttl_seconds`).
+    pub fn max_ttl(&self) -> time::Duration {
+        self.max_ttl
+    }
+
+    /// The lifetime of a root token (hop 0) asked for with `requested_seconds`: the issuer's
+    /// default when none is asked for, and never more than [`max_ttl`](Self::max_ttl). A
+    /// longer request is cut down, as an exchange's is to its parent's expiry; the caller
+    /// caps it further by the credential it mints from.
+    pub fn root_ttl(&self, requested_seconds: Option<u64>) -> time::Duration {
+        requested_seconds
+            .map(|s| time::Duration::seconds(i64::try_from(s).unwrap_or(i64::MAX)))
+            .unwrap_or(self.issuer.config().default_ttl)
+            .min(self.max_ttl)
     }
 
     /// The key files these keys were read from (empty unless set by
@@ -588,6 +621,19 @@ mod tests {
             max_depth: 4,
             default_ttl: time::Duration::minutes(5),
         })
+    }
+
+    /// Keys built without a cap mint a root token no longer than the default: the cap is the
+    /// default until set, and a request above it is cut down.
+    #[test]
+    fn keys_without_a_max_ttl_cap_a_root_token_at_the_default() {
+        let keys = IssuerKeys::new(issuer()).unwrap();
+        assert_eq!(keys.max_ttl(), time::Duration::minutes(5));
+        assert_eq!(keys.root_ttl(Some(3600)), time::Duration::minutes(5));
+        assert_eq!(keys.root_ttl(Some(60)), time::Duration::minutes(1));
+        let keys = keys.with_max_ttl(time::Duration::minutes(30));
+        assert_eq!(keys.root_ttl(None), time::Duration::minutes(5));
+        assert_eq!(keys.root_ttl(Some(u64::MAX)), time::Duration::minutes(30));
     }
 
     #[test]

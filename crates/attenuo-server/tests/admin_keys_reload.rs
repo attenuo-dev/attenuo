@@ -61,6 +61,8 @@ struct File<'a> {
     previous: &'a [&'a str],
     /// `[issuer] issuer`.
     issuer: &'a str,
+    /// More lines of `[issuer]`.
+    issuer_lines: &'a str,
     /// More sections.
     extra: &'a str,
 }
@@ -71,6 +73,7 @@ impl Default for File<'_> {
             signing: Some("k1.pem"),
             previous: &[],
             issuer: ISSUER,
+            issuer_lines: "",
             extra: "",
         }
     }
@@ -100,7 +103,7 @@ fn write_file(dir: &Path, file: &File) -> PathBuf {
     std::fs::write(
         &tmp,
         format!(
-            "[issuer]\nissuer = \"{}\"\n{signing}previous_key_paths = [{}]\n\n\
+            "[issuer]\nissuer = \"{}\"\n{signing}previous_key_paths = [{}]\n{}\n\
              [audit]\nsqlite_path = \"{}\"\ncheckpoint_every = 5\n\n\
              [audit.sink]\nkind = \"file\"\npath = \"{}\"\ninitial_backoff_ms = 5\n\
              max_backoff_seconds = 1\n\n\
@@ -111,6 +114,7 @@ fn write_file(dir: &Path, file: &File) -> PathBuf {
              [[agents]]\nid = \"tester\"\nsecret_sha256 = \"{}\"\n",
             file.issuer,
             previous.join(", "),
+            file.issuer_lines,
             dir.join("audit.sqlite").display(),
             dir.join("shipped.jsonl").display(),
             op("vera", "viewer"),
@@ -793,6 +797,53 @@ async fn the_reload_needs_the_admin_role_and_a_config_file() {
 /// `restart_needed` and not applied. A file whose `[issuer] issuer` differs needs
 /// `allow_mismatch`, and then only its keys are applied (`iss` stays). An agents reload after
 /// a key reload does not take the new key paths for another server's file.
+/// A keys reload changes keys, not lifetimes: `[issuer] max_ttl_seconds` stays in force, and
+/// a root token asked for longer still gets the cap.
+#[tokio::test]
+async fn a_keys_reload_keeps_the_max_ttl_in_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = write_keys(dir.path());
+    let file = File {
+        issuer_lines: "max_ttl_seconds = 1800\n",
+        ..File::default()
+    };
+    let cfg = Config::load(&write_file(dir.path(), &file)).unwrap();
+    let (router, state) = attenuo_server::build(&cfg).unwrap();
+    let h = Harness {
+        server: spawn_router(router).await.unwrap(),
+        state,
+        client: reqwest::Client::new(),
+        dir,
+        keys,
+        base: String::new(),
+    };
+    let lifetime = || async {
+        let resp = h
+            .client
+            .post(h.url("/admin/root-token"))
+            .bearer_auth(LEGACY)
+            .json(
+                &json!({"subject": "alice", "issuer": "https://idp.test", "agent": "planner",
+                          "capabilities": ["github:*"], "ttl_seconds": 36_000}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: Value = resp.json().await.unwrap();
+        v["expires_in"].as_i64().unwrap()
+    };
+    assert_eq!(lifetime().await, 1800);
+    h.write(&File {
+        signing: Some("k2.pem"),
+        previous: &["k1.pem"],
+        ..file
+    });
+    let v = h.reload().await;
+    assert_eq!(v["signing_kid"], h.keys.k2.as_str(), "{v}");
+    assert_eq!(lifetime().await, 1800);
+}
+
 #[tokio::test]
 async fn only_the_key_files_are_applied() {
     let h = Harness::start().await;

@@ -417,11 +417,9 @@ pub(crate) async fn handle(
         .check_capabilities(&req.resource, &capabilities)?;
     let resources = req.resource.clone();
 
-    // The root token never outlives the credential it was minted from.
-    let requested_ttl = req
-        .requested_ttl_seconds
-        .map(|s| Duration::seconds(i64::try_from(s).unwrap_or(i64::MAX)))
-        .unwrap_or(tenant.keys().issuer.config().default_ttl);
+    // The root token lives at most `[issuer] max_ttl_seconds`, a longer request cut down to it,
+    // and never outlives the credential it was minted from.
+    let requested_ttl = tenant.keys().root_ttl(req.requested_ttl_seconds);
     let remaining = Duration::seconds(verified.expires_at - now.unix_timestamp());
     if remaining < Duration::seconds(1) {
         return Err(ApiError::bad_request(
@@ -636,7 +634,8 @@ struct Wag<'a> {
 /// 8. The ceiling (the entry's `capabilities`, narrowed by the `scope` claim through the scope
 ///    map, cut down to the servers of `resource` when it is sent; `wag_ceiling_empty`,
 ///    `scope_exceeds_wag_ceiling`, the limit split and conflict codes); the TTL, at most
-///    `[issuer] default_ttl_seconds`, `max_token_ttl_seconds` and the WAG's `exp`
+///    `[issuer] default_ttl_seconds` and `max_ttl_seconds`, `max_token_ttl_seconds` and the
+///    WAG's `exp`
 ///    (`credential_expired`).
 /// 9. The entry's share of replay markers (`replay_cache_full`), the WAG used once
 ///    (`replayed`), the token issued, its lease registered and a `token.root` record written,
@@ -881,12 +880,12 @@ async fn handle_wag(
     let may_act = crate::config::resolve_may_act(None, req.may_act.clone())
         .map_err(|e| invalid_request("may_act_exceeds_grant", e))?;
 
-    // The token never outlives the WAG, nor the entry's cap, nor the default TTL.
-    let default_ttl = tenant.keys().issuer.config().default_ttl;
-    let requested_ttl = req
-        .requested_ttl_seconds
-        .map(|s| Duration::seconds(i64::try_from(s).unwrap_or(i64::MAX)))
-        .unwrap_or(default_ttl);
+    // The token never outlives the WAG, nor the entry's cap, nor the default TTL, nor
+    // `[issuer] max_ttl_seconds` (at least the default): the lowest wins.
+    let keys = tenant.keys();
+    let default_ttl = keys.issuer.config().default_ttl;
+    let requested_ttl = keys.root_ttl(req.requested_ttl_seconds);
+    drop(keys);
     let remaining = Duration::seconds(verified.expires_at - now.unix_timestamp());
     if remaining < Duration::seconds(1) {
         return Err(ApiError::bad_request(

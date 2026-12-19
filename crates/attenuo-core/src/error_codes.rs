@@ -370,7 +370,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("too_many_sessions", NONE, &[j(TOO_MANY, 429)], "The principal holds `[proxy] max_sessions_per_principal` live sessions at this upstream."),
     d("tool_not_in_catalog", NONE, DENY, "The tool is not in the catalog and unknown tools are denied."),
     d("tool_not_listed", NONE, DENY, "The upstream never listed the tool and the catalog does not know it."),
-    e("ttl_out_of_range", BAD_GRANT, NO_RPC, "The requested lifetime gives no representable expiry (`POST /admin/root-token`; an exchange clamps it to the parent's instead)."),
+    e("ttl_out_of_range", BAD_GRANT, NO_RPC, "The requested lifetime, cut down to `[issuer] max_ttl_seconds`, still gives no representable expiry (`POST /admin/root-token` under a cap past the year 9999; an exchange clamps it to the parent's instead)."),
     e("typ_mismatch", CREDENTIAL, NO_RPC, "The credential's `typ` header does not match its kind."),
     e("unknown_kid", CREDENTIAL, NO_RPC, "The credential's `kid` is not in its issuer's keys."),
     e("unknown_server", NONE, &[j(UNKNOWN_SERVER, 404)], "No `[[upstreams]]` entry has this name."),

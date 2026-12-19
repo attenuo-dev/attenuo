@@ -1980,6 +1980,7 @@ fn the_section_in_a_real_config_is_accepted_and_its_checks_apply() {
         .contains("attenuo_console_token_logins_total 0\n"));
 }
 
+mod email_tests;
 mod step_up_tests;
 mod tenant_views_tests;
 

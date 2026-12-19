@@ -381,6 +381,12 @@ impl ConsoleOidc {
         crate::cluster_status::console_settings(&self.section, self.allow_write)
     }
 
+    /// `allow_unverified_email`: a role mapping on `email` may match an address the provider
+    /// did not say it verified ([`roles::email_verified`]).
+    pub fn allow_unverified_email(&self) -> bool {
+        self.section.allow_unverified_email
+    }
+
     /// `allow_token_login`.
     pub fn allow_token_login(&self) -> bool {
         self.section.allow_token_login
@@ -856,7 +862,9 @@ fn cookie_bytes(value: &str) -> Option<[u8; 32]> {
 
 /// The claims of `claims` named in `read` (the claims the mappings in force read,
 /// [`roles::claims_read`]): strings, and lists of strings (at most [`MAX_CLAIM_VALUES`] kept).
-/// Kept with the session so that new mappings can be applied.
+/// Kept with the session so that new mappings can be applied. When `email` is read and the
+/// provider says it verified the address ([`roles::email_verified`]), `email_verified: true`
+/// is kept too, so that every request applies the rule of a mapping on `email`.
 fn mapped_claims(read: &[String], claims: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
     for claim in read {
@@ -876,7 +884,35 @@ fn mapped_claims(read: &[String], claims: &Map<String, Value>) -> Map<String, Va
         };
         out.insert(claim.clone(), kept);
     }
+    if read.iter().any(|c| c == roles::EMAIL_CLAIM)
+        && roles::email_verified(claims)
+        && !out.contains_key(roles::EMAIL_VERIFIED_CLAIM)
+    {
+        out.insert(roles::EMAIL_VERIFIED_CLAIM.into(), Value::Bool(true));
+    }
     out
+}
+
+/// Log once, at a sign-in or a step-up, that mappings on `email` were not applied because the
+/// provider did not say it verified the address. The address is not logged.
+fn warn_unverified_email(
+    state: &AppState,
+    mappings: &[ConsoleRoleMapping],
+    kept: &Map<String, Value>,
+    issuer: &str,
+    subject: &str,
+) {
+    let held = roles::unverified_email_mappings(state, mappings, kept);
+    if held > 0 {
+        tracing::warn!(
+            issuer = %issuer,
+            sub = ?subject,
+            mappings = held,
+            "console sign-in: a role mapping on `email` was not applied: the ID token does \
+             not say the provider verified the address (`email_verified`); see \
+             [admin_ui.oidc] allow_unverified_email"
+        );
+    }
 }
 
 /// A name to show: `name`, `preferred_username` or `email`, else `sub`; control characters
@@ -1242,6 +1278,13 @@ async fn finish_login(
     }
     let roles = oidc.roles();
     let kept = mapped_claims(&roles::claims_read(&ctx.state, &roles), claims);
+    warn_unverified_email(
+        &ctx.state,
+        &roles,
+        &kept,
+        &verified.issuer,
+        &verified.subject,
+    );
     let mapped = roles::session_roles(&ctx.state, &roles, &kept);
     let Some(role) = mapped.highest() else {
         return Err(refuse(Refusal::NoRole).await);
@@ -1402,6 +1445,13 @@ async fn finish_step_up(
     // at the first sign-in: someone removed from a group at the provider since is not raised.
     let roles = oidc.roles();
     let kept = mapped_claims(&roles::claims_read(&ctx.state, &roles), claims);
+    warn_unverified_email(
+        &ctx.state,
+        &roles,
+        &kept,
+        &verified.issuer,
+        &verified.subject,
+    );
     let role = roles::session_roles(&ctx.state, &roles, &kept).highest();
     let grant = role.map(|r| (kept.clone(), r.as_str().to_owned()));
     let acr = acr.map(str::to_owned);

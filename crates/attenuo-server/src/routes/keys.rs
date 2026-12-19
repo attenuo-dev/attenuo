@@ -241,7 +241,9 @@ pub async fn reload_keys(
     };
     let new = IssuerKeys::new(issuer)
         .map_err(|e| ApiError::internal(format!("{e:#}")))?
-        .with_paths(KeyPaths::of(&file.issuer));
+        .with_paths(KeyPaths::of(&file.issuer))
+        // The lifetimes in force stay: a reload changes keys, not `[issuer]` lifetimes.
+        .with_max_ttl(current.max_ttl());
     let (old_signing, new_signing) = (current.issuer.key_id(), new.issuer.key_id());
     let (old_kids, new_kids) = (current.kids(), new.kids());
     let kid_args = || {

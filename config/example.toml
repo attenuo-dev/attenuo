@@ -66,6 +66,9 @@ issuer = "http://127.0.0.1:8080"
 audience = "attenuo"
 max_depth = 8
 default_ttl_seconds = 900
+# The longest lifetime a root token can have, whatever the request asks for (a longer
+# request is cut down to it). Default: default_ttl_seconds. Must not be below it.
+# max_ttl_seconds = 3600
 # How long a hop's lease lives after issuance or POST /token/renew (capped by the token's
 # expiry). An agent that stops renewing is denied after this long; revocation is immediate.
 lease_interval_seconds = 300

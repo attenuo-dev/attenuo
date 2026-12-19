@@ -4,11 +4,11 @@
 //! The file may hold these top-level keys and nothing else:
 //!
 //! - `enabled` (default `true`) and `display_name`;
-//! - `[issuer]` with lifetimes only (`default_ttl_seconds`, `lease_interval_seconds`): the
-//!   issuer URL and audience are derived from the tenant's name, and the key location is set
-//!   by the platform (`[tenancy] keys_directory` or `[tenancy.vault]`), so `issuer`,
-//!   `audience`, `private_key_pem_path`, `previous_key_paths` and `[issuer.vault]` are
-//!   refused;
+//! - `[issuer]` with lifetimes only (`default_ttl_seconds`, `max_ttl_seconds`,
+//!   `lease_interval_seconds`): the issuer URL and audience are derived from the tenant's
+//!   name, and the key location is set by the platform (`[tenancy] keys_directory` or
+//!   `[tenancy.vault]`), so `issuer`, `audience`, `private_key_pem_path`,
+//!   `previous_key_paths` and `[issuer.vault]` are refused;
 //! - `[policy]`, `[[idps]]`, `[[agents]]`, `[[peps]]`, `[[actor_trust]]`, `[[root_grants]]`,
 //!   `[[upstreams]]`, `[[ext_authz]]`, `[approvals]` with `[approvals.notify]`,
 //!   `[leases.notify]` and `[[audit.export]]`, each with the platform's own keys and checks;
@@ -130,6 +130,10 @@ pub struct TenantIssuer {
     /// As the platform's `[issuer] default_ttl_seconds`; the platform's when unset.
     #[serde(default)]
     pub default_ttl_seconds: Option<u64>,
+    /// As the platform's `[issuer] max_ttl_seconds`; the platform's when unset, else this
+    /// tenant's `default_ttl_seconds`.
+    #[serde(default)]
+    pub max_ttl_seconds: Option<u64>,
     /// As the platform's `[issuer] lease_interval_seconds`; the platform's when unset.
     #[serde(default)]
     pub lease_interval_seconds: Option<u64>,
@@ -656,7 +660,7 @@ fn check_keys(table: &toml::Table) -> Result<(), String> {
     if let Some(issuer) = table.get("issuer").and_then(toml::Value::as_table) {
         for key in issuer.keys() {
             match key.as_str() {
-                "default_ttl_seconds" | "lease_interval_seconds" => {}
+                "default_ttl_seconds" | "max_ttl_seconds" | "lease_interval_seconds" => {}
                 "issuer" | "audience" => {
                     return Err(format!(
                         "[issuer] {key} is refused: a tenant's issuer URL and audience are \
@@ -673,7 +677,7 @@ fn check_keys(table: &toml::Table) -> Result<(), String> {
                 other => {
                     return Err(format!(
                         "[issuer] {other} is refused: a tenant's [issuer] holds lifetimes only \
-                         (default_ttl_seconds, lease_interval_seconds)"
+                         (default_ttl_seconds, max_ttl_seconds, lease_interval_seconds)"
                     ));
                 }
             }
@@ -1078,6 +1082,9 @@ pub(crate) fn as_config(platform: &Config, file: &TenantFile) -> Config {
     c.audit.export = file.audit.export.clone();
     if let Some(v) = file.issuer.default_ttl_seconds {
         c.issuer.default_ttl_seconds = v;
+    }
+    if let Some(v) = file.issuer.max_ttl_seconds {
+        c.issuer.max_ttl_seconds = Some(v);
     }
     if let Some(v) = file.issuer.lease_interval_seconds {
         c.issuer.lease_interval_seconds = v;

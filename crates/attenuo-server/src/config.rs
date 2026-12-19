@@ -973,6 +973,14 @@ pub struct IssuerSection {
     /// parent. Must be positive.
     #[serde(default = "default_ttl")]
     pub default_ttl_seconds: u64,
+    /// The longest lifetime a root token (hop 0) may have, in seconds, whatever the request
+    /// asks for: a longer request is cut down to it, and the response's `expires_in` says so.
+    /// It applies to every first mint: an ID token or an ID-JAG at `POST /token`, a workload
+    /// grant (which also has its own `max_token_ttl_seconds`; the lower one wins) and
+    /// `POST /admin/root-token`. Unset: `default_ttl_seconds`. A value below
+    /// `default_ttl_seconds` is refused at start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ttl_seconds: Option<u64>,
     /// How long a hop's lease lives after issuance or renewal (default 300). Revocation takes
     /// effect immediately; this bounds how long a lease the holder stopped renewing (for
     /// example a crashed agent) keeps authorizing calls. Always capped by the token's `exp`.
@@ -1175,6 +1183,7 @@ impl Default for IssuerSection {
             audience: default_audience(),
             max_depth: default_max_depth(),
             default_ttl_seconds: default_ttl(),
+            max_ttl_seconds: None,
             lease_interval_seconds: default_lease_interval(),
             private_key_pem_path: None,
             previous_key_paths: Vec::new(),

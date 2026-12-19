@@ -18,6 +18,15 @@
 //! request from it, for the route and the tenant of its path, and the gate then checks it as
 //! it checks a bearer (`check_scope`, `check_role`). A session whose claims map to no role
 //! anywhere is ended.
+//!
+//! **A mapping on `email`** (the platform's or a tenant's) matches only when the provider says
+//! it verified the address: `email_verified` is `true`, or the string `"true"`
+//! ([`email_verified`]). Many providers let an account show an address it does not own, so
+//! an unverified one says nothing about who signed in. `[admin_ui.oidc]
+//! allow_unverified_email = true` lifts the rule, for a provider that never sends the claim.
+//! The sign-in keeps the provider's answer with the session's claims, so the rule holds on
+//! every request; a mapping it holds back is logged once, at the sign-in
+//! ([`unverified_email_mappings`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -31,8 +40,26 @@ use crate::state::AppState;
 use attenuo_audit::ConsoleSession;
 use attenuo_core::TenantId;
 
+/// The claim whose mappings need an address the provider verified.
+pub const EMAIL_CLAIM: &str = "email";
+
+/// The claim in which the provider says it verified `email` (OpenID Connect Core 1.0,
+/// section 5.1).
+pub const EMAIL_VERIFIED_CLAIM: &str = "email_verified";
+
+/// Whether `claims` say the provider verified the address in `email`: `email_verified` is
+/// the boolean `true`, or the string `"true"`, which some providers send in its place. Any
+/// other value (`false`, `"false"`, `"True"`, `1`) or no claim at all is not verified.
+pub fn email_verified(claims: &Map<String, Value>) -> bool {
+    match claims.get(EMAIL_VERIFIED_CLAIM) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s == "true",
+        _ => false,
+    }
+}
+
 /// Whether `claims` has `claim` equal to `value`, or a list holding it.
-fn matches(claim: &str, value: &str, claims: &Map<String, Value>) -> bool {
+fn has_value(claim: &str, value: &str, claims: &Map<String, Value>) -> bool {
     match claims.get(claim) {
         Some(Value::String(s)) => s == value,
         Some(Value::Array(l)) => l.iter().any(|v| v.as_str() == Some(value)),
@@ -40,12 +67,44 @@ fn matches(claim: &str, value: &str, claims: &Map<String, Value>) -> bool {
     }
 }
 
+/// Whether a mapping on `claim` and `value` matches `claims`: [`has_value`], and for `email`
+/// an address the provider verified, unless `allow_unverified_email`.
+fn matches(
+    claim: &str,
+    value: &str,
+    claims: &Map<String, Value>,
+    allow_unverified_email: bool,
+) -> bool {
+    if claim == EMAIL_CLAIM && !allow_unverified_email && !email_verified(claims) {
+        return false;
+    }
+    has_value(claim, value, claims)
+}
+
+/// Whether the console's sign-in lets a mapping on `email` match an unverified address
+/// (`[admin_ui.oidc] allow_unverified_email`); `false` without sign-in.
+fn allows_unverified_email(state: &AppState) -> bool {
+    state
+        .console_oidc()
+        .is_some_and(|o| o.allow_unverified_email())
+}
+
 /// The highest role a mapping gives for `claims`: a mapping matches when its claim is its
-/// value, or is a list holding it. `None` when none matches.
+/// value, or is a list holding it, and a mapping on `email` only when the provider verified
+/// the address ([`email_verified`]). `None` when none matches.
 pub fn role_of(mappings: &[ConsoleRoleMapping], claims: &Map<String, Value>) -> Option<AdminRole> {
+    role_with(mappings, claims, false)
+}
+
+/// [`role_of`], with `allow_unverified_email` as `[admin_ui.oidc]` sets it.
+fn role_with(
+    mappings: &[ConsoleRoleMapping],
+    claims: &Map<String, Value>,
+    allow_unverified_email: bool,
+) -> Option<AdminRole> {
     mappings
         .iter()
-        .filter(|m| matches(&m.claim, &m.value, claims))
+        .filter(|m| matches(&m.claim, &m.value, claims, allow_unverified_email))
         .map(|m| m.role)
         .max()
 }
@@ -110,16 +169,17 @@ pub fn session_roles(
     mappings: &[ConsoleRoleMapping],
     claims: &Map<String, Value>,
 ) -> SessionRoles {
+    let allow = allows_unverified_email(state);
     if state.tenancy().is_none() {
         return SessionRoles {
-            unscoped: role_of(mappings, claims),
+            unscoped: role_with(mappings, claims, allow),
             ..SessionRoles::default()
         };
     }
     let best = |pick: &dyn Fn(&ConsoleRoleMapping) -> bool| {
         mappings
             .iter()
-            .filter(|m| pick(m) && matches(&m.claim, &m.value, claims))
+            .filter(|m| pick(m) && matches(&m.claim, &m.value, claims, allow))
             .map(|m| m.role)
             .max()
     };
@@ -131,7 +191,7 @@ pub fn session_roles(
     for (id, roles) in served_tenants(state) {
         let role = roles
             .iter()
-            .filter(|m| matches(&m.claim, &m.value, claims))
+            .filter(|m| matches(&m.claim, &m.value, claims, allow))
             .map(|m| m.role)
             .max();
         if let Some(role) = role {
@@ -157,6 +217,28 @@ pub fn claims_read(state: &AppState, mappings: &[ConsoleRoleMapping]) -> Vec<Str
     out.sort();
     out.dedup();
     out
+}
+
+/// How many mappings on `email` hold `claims`' address but are not applied, because the
+/// provider did not say it verified it and `[admin_ui.oidc] allow_unverified_email` is off:
+/// the platform's `mappings` and, with tenancy on, the `[[console_roles]]` of every tenant
+/// served here. A sign-in logs it once; the requests after it apply the same rule silently.
+pub fn unverified_email_mappings(
+    state: &AppState,
+    mappings: &[ConsoleRoleMapping],
+    claims: &Map<String, Value>,
+) -> usize {
+    if allows_unverified_email(state) || email_verified(claims) {
+        return 0;
+    }
+    let held = |claim: &str, value: &str| claim == EMAIL_CLAIM && has_value(claim, value, claims);
+    let mut n = mappings.iter().filter(|m| held(&m.claim, &m.value)).count();
+    if state.tenancy().is_some() {
+        for (_, roles) in served_tenants(state) {
+            n += roles.iter().filter(|m| held(&m.claim, &m.value)).count();
+        }
+    }
+    n
 }
 
 /// The credential a console session holds a platform access by (`POST
