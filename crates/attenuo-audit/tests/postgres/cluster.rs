@@ -1344,9 +1344,7 @@ fn call(
         ("ChangeUnit", "hold_run") => in_unit(log, |u| u.hold_run(l)),
         ("ChangeUnit", "add_label") => in_unit(log, |u| u.add_label(l, &label)),
         ("ChangeUnit", "add_spans") => in_unit(log, |u| u.add_spans(l, 1, &fp)),
-        ("ChangeUnit", "add_message_spans") => {
-            in_unit(log, |u| u.add_message_spans(l, 1, &fp))
-        }
+        ("ChangeUnit", "add_message_spans") => in_unit(log, |u| u.add_message_spans(l, 1, &fp)),
         ("ChangeUnit", "create_approval") => in_unit(log, |u| u.create_approval(&approval())),
         ("ChangeUnit", "decide_approval") => {
             in_unit(log, |u| u.decide_approval("a-1", true, &approver(), t))
