@@ -5074,7 +5074,8 @@ mod tests {
         kid: &str,
         edit: impl FnOnce(&mut rcgen::CertificateParams),
     ) -> (ClientCertificate, Value) {
-        let key = rcgen::KeyPair::generate().unwrap();
+        // Named, not rcgen's default: the JWK below is written for this curve.
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut params = rcgen::CertificateParams::new(vec!["client".to_string()]).unwrap();
         params.not_before = now() - time::Duration::days(1);
         params.not_after = now() + time::Duration::days(1);

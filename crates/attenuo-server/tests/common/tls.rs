@@ -338,7 +338,8 @@ impl ClientCert {
 
     /// Made with `edit` applied over [`ClientCert::new`]'s parameters.
     pub fn made(name: &str, edit: impl FnOnce(&mut rcgen::CertificateParams)) -> Self {
-        let key = rcgen::KeyPair::generate().unwrap();
+        // Named, not rcgen's default: `jwk` and `ring_key` below are written for this curve.
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let now = time::OffsetDateTime::now_utc();
         let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
         params
