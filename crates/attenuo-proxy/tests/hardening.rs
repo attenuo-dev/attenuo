@@ -158,6 +158,130 @@ async fn member_names_that_differ_only_in_case_never_reach_the_upstream_sr133() 
     Ok(())
 }
 
+/// A message that is not well-formed JSON-RPC never reaches the upstream. A single one is
+/// answered `400` with `-32600` and `malformed_message`; in a batch each one gets that error
+/// and the well-formed members go on. Before, the proxy forwarded a nested batch, a batch
+/// member that is no object and a message whose `method` is no string after the lease check.
+#[tokio::test]
+async fn malformed_messages_never_reach_the_upstream() -> anyhow::Result<()> {
+    let upstream = RawUpstream::default();
+    let up = spawn_router(upstream.router(json_ok)).await?;
+    let proxy = proxy_for(up.url("/mcp")).await?;
+
+    for (body, id) in [
+        (r#"{"jsonrpc":"2.0","id":1,"method":7}"#, json!(1)),
+        (r#"{"jsonrpc":"2.0","method":["tools/call"]}"#, Value::Null),
+        (r#"{"jsonrpc":"2.0","id":2}"#, json!(2)),
+        (r#"{"id":3,"method":"ping"}"#, json!(3)),
+        (r#"{"jsonrpc":"2.0 ","id":4,"method":"ping"}"#, json!(4)),
+        (r#"{"jsonrpc":2.0,"id":5,"method":"ping"}"#, json!(5)),
+        (r#"{"jsonrpc":"2.0","id":[6],"method":"ping"}"#, Value::Null),
+        (
+            r#"{"jsonrpc":"2.0","id":{"a":7},"method":"ping"}"#,
+            Value::Null,
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":false,"method":"ping"}"#,
+            Value::Null,
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":"r","result":{},"error":{"code":1,"message":"x"}}"#,
+            json!("r"),
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":9,"method":"ping","error":{"code":1,"message":"x"}}"#,
+            json!(9),
+        ),
+        (
+            r#"{"jsonrpc":"2.0","error":{"code":1,"message":"x"}}"#,
+            Value::Null,
+        ),
+    ] {
+        let resp = post_raw(&proxy, body).await?;
+        assert_eq!(resp.status(), 400, "{body}");
+        let v: Value = resp.json().await?;
+        assert_eq!(v["error"]["code"], -32600, "{body}: {v}");
+        assert_eq!(
+            v["error"]["data"]["code"], "malformed_message",
+            "{body}: {v}"
+        );
+        assert_eq!(v["id"], id, "{body}: {v}");
+    }
+    assert!(upstream.bodies().is_empty(), "{:?}", upstream.bodies());
+
+    // In a batch: each malformed member is answered, the rest is forwarded.
+    for body in [
+        r#"[[{"jsonrpc":"2.0","id":1,"method":"ping"}]]"#,
+        r#"["x",{"jsonrpc":"2.0","id":2,"method":"ping"}]"#,
+        r#"[1,null,{"jsonrpc":"2.0","id":3,"method":7},{"jsonrpc":"2.0","id":4,"method":"ping"}]"#,
+    ] {
+        let resp = post_raw(&proxy, body).await?;
+        assert_eq!(resp.status(), 200, "{body}");
+        let sent: Vec<Value> = serde_json::from_str(body)?;
+        let errors = match resp.json::<Value>().await? {
+            Value::Array(items) => items,
+            one => vec![one],
+        };
+        let malformed = errors
+            .iter()
+            .filter(|e| e["error"]["data"]["code"] == "malformed_message")
+            .count();
+        let ok = sent
+            .iter()
+            .filter(|m| m.is_object() && m["method"].is_string())
+            .count();
+        assert_eq!(malformed, sent.len() - ok, "{body}: {errors:?}");
+    }
+    let seen = upstream.bodies();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&seen[0])?,
+        json!([{"jsonrpc": "2.0", "id": 2, "method": "ping"}])
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&seen[1])?,
+        json!([{"jsonrpc": "2.0", "id": 4, "method": "ping"}])
+    );
+
+    // A member JSON-RPC does not define is stripped, as from what an upstream sends; a client's
+    // answer to a request of the upstream's is forwarded.
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping","extra":{"method":"tools/call"}}"#;
+    assert_eq!(post_raw(&proxy, body).await?.status(), 200, "{body}");
+    let body = r#"{"jsonrpc":"2.0","id":"s-1","result":{"ok":true},"x":1}"#;
+    assert!(
+        post_raw(&proxy, body).await?.status().is_success(),
+        "{body}"
+    );
+    let seen = upstream.bodies();
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&seen[2])?,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&seen[3])?,
+        json!({"jsonrpc": "2.0", "id": "s-1", "result": {"ok": true}})
+    );
+
+    // A batch of a malformed member and a notification: the client gets the member's error,
+    // the upstream only the notification, and no answer of the upstream's reaches the client.
+    let body = r#"[{"jsonrpc":"2.0","id":8,"method":7},{"jsonrpc":"2.0","method":"notifications/initialized"}]"#;
+    let resp = post_raw(&proxy, body).await?;
+    assert_eq!(resp.status(), 200, "{body}");
+    let answer: Value = resp.json().await?;
+    let items = answer.as_array().cloned().unwrap_or_else(|| vec![answer]);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["id"], 8, "{items:?}");
+    assert_eq!(items[0]["error"]["data"]["code"], "malformed_message");
+    let seen = upstream.bodies();
+    assert_eq!(seen.len(), 5, "{seen:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&seen[4])?,
+        json!([{"jsonrpc": "2.0", "method": "notifications/initialized"}])
+    );
+    Ok(())
+}
+
 /// SR-02: the upstream is untrusted; its redirects must not be followed by the proxy.
 #[tokio::test]
 async fn upstream_redirects_are_not_followed() -> anyhow::Result<()> {

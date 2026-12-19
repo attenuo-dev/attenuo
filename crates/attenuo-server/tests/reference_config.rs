@@ -126,6 +126,7 @@ inputs = { repo = "string" }
 amount = "amount"
 destination = "to"
 outbound = ["url#host"]
+allow_control_characters = ["text"]
 
 [audit.sink]
 kind = "webhook"
