@@ -104,10 +104,10 @@ jobs:
           cargo +nightly fuzz run "$TARGET" -- \
             -max_total_time=$((MINUTES * 60)) -print_final_stats=1 > "$log" 2>&1 || status=$?
           if [ "$status" -eq 0 ]; then
-            grep -E '^(Done [0-9]+ runs|stat::)' "$log" || true
+            grep -aE '^(Done [0-9]+ runs|stat::)' "$log" || true
             exit 0
           fi
-          seed=$(grep -m1 -oE '^INFO: Seed: [0-9]+' "$log" | grep -oE '[0-9]+' || true)
-          kind=$(grep -m1 -oE '^SUMMARY: [A-Za-z]+: [A-Za-z-]+' "$log" | sed 's/^SUMMARY: //' || true)
+          seed=$(grep -a -m1 -oE '^INFO: Seed: [0-9]+' "$log" | grep -oE '[0-9]+' || true)
+          kind=$(grep -a -m1 -oE '^SUMMARY: [A-Za-z]+: [A-Za-z-]+' "$log" | sed 's/^SUMMARY: //' || true)
           echo "::error::$TARGET stopped (${kind:-no summary line}), libFuzzer seed ${seed:-unknown}. Reproduce it locally and report it privately, see SECURITY.md."
           exit 1
