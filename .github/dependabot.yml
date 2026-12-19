@@ -82,6 +82,14 @@ updates:
     groups:
       npm-minor-and-patch:
         update-types: ["minor", "patch"]
+    ignore:
+      # The SDK supports Node 20 (`engines` in package.json) and CI tests it there. vitest 5
+      # runs on Node 22.12 or newer only, and newer majors of `@types/node` describe APIs that
+      # Node 20 does not have. Lift both when the SDK drops Node 20.
+      - dependency-name: vitest
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     labels: ["dependencies", "typescript"]
 
   # The example agent that CI builds and runs against the SDK (sdk-typescript.yml).
