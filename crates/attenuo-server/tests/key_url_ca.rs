@@ -237,7 +237,7 @@ impl std::io::Write for LogWriter {
     }
 }
 
-/// Installs, once per process, a global subscriber that keeps WARN lines in [`LOGS`]. Global,
+/// Installs, once per process, a global subscriber that keeps the lines from DEBUG up in [`LOGS`]. Global,
 /// not `with_default`: `tracing` caches each callsite's interest process-wide, and the server
 /// logs from tasks (see `install_capture` in `hardening.rs`). The tests of this binary run in
 /// parallel, so a test finds its own line by the key URL, whose port is its own.
@@ -246,7 +246,9 @@ fn capture_logs() {
     ONCE.call_once(|| {
         let subscriber = tracing_subscriber::fmt()
             .with_writer(|| LogWriter)
-            .with_max_level(tracing::Level::WARN)
+            // Debug too: a failed key fetch is a `warn` line once a minute per issuer or
+            // entry and a `debug` line otherwise, and the tests here share one process.
+            .with_max_level(tracing::Level::DEBUG)
             .with_ansi(false)
             .finish();
         tracing::subscriber::set_global_default(subscriber)
@@ -318,7 +320,6 @@ async fn a_bundle_endpoint_behind_a_private_ca_needs_the_entrys_ca() {
     let lines = fetch_failures(&keys.url("/bundle"));
     assert_eq!(lines.len(), 2, "{lines:#?}");
     for line in &lines {
-        assert!(line.contains("WARN"), "{line}");
         assert!(line.contains("invalid peer certificate"), "{line}");
         assert!(line.contains("UnknownIssuer"), "{line}");
     }
