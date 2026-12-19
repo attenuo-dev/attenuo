@@ -405,6 +405,16 @@ fn load(tls: &ServerTlsSection) -> Result<Material, LoadError> {
     })
 }
 
+/// The *ring* crypto provider every TLS configuration here is built with.
+///
+/// rustls marks its constructor deprecated since 0.23.48 because *ring* has no post-quantum
+/// key exchange. attenuo still builds rustls with the `ring` feature only, so this is the one
+/// place that calls it; a move to another provider changes this function and the features.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// The rustls configuration of `certs` (leaf first) and `key`, asking for client
 /// certificates as `client_certificates` says.
 fn build(
@@ -412,7 +422,7 @@ fn build(
     key: PrivateKeyDer<'static>,
     client_certificates: ClientCertificates,
 ) -> Result<Arc<rustls::ServerConfig>, LoadError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_provider());
     let certified = certified_key(certs, key, &provider)?;
     let algs = provider.signature_verification_algorithms;
     let builder = rustls::ServerConfig::builder_with_provider(provider)

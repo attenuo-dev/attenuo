@@ -112,6 +112,7 @@ Two new limits are on by default and count per peer address: `[limits] token_una
 - Behaviour: an ID token or ID-JAG whose `sub` is empty, over 255 bytes, holds a control or invisible formatting character, or starts or ends with white space is now refused with `invalid_subject`. Check that your IdP's subjects meet this rule before you upgrade.
 - Behaviour: a client that sends the proxy a JSON-RPC batch of more than 256 messages now gets `400` `batch_too_large` for the whole batch, and nothing of it is forwarded. MCP revisions from 2025-06-18 on have no batches; a client of 2025-03-26 that sends longer ones must split them.
 - Behaviour: an MCP server that answers a request with a URL elicitation error (`-32042`, or any error with `data.elicitations`) now has that answer replaced by the proxy's `-32003` `upstream_request_refused` error, with none of its text or URLs. If you trust a server to send its users to URLs, set `allow_elicitation = true` in its `[[upstreams]]` entry (for a tenant, in the tenant's file), then restart (a tenants reload for a tenant). Watch `proxy_upstream_requests_refused_total{kind="elicitation"}`.
+- Rust API: `attenuo_audit::SignedVerifyReport` has the new field `widest_checkpoint_gap` (`Option<CheckpointGap>`, set it to `None`), and `attenuo_server::routes::admin::VerifyAnswer` the new field `checkpoint_every` (`u64`). Set them where you build either with a struct literal. Reports read from JSON need no change: a report without the field reads as `None`.
 
 ## Upgrading from 0.4.1 to 0.5.0
 

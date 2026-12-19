@@ -41,7 +41,7 @@ impl TlsCollector {
     /// Serve a certificate for `names` issued by `server_ca`; with `client_ca`, require a
     /// client certificate that chains to it.
     async fn start(server_ca: &Ca, names: &[&str], client_ca: Option<&Ca>) -> Self {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(ring_provider());
         let (cert, key) = server_ca.leaf(names);
         let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
@@ -318,4 +318,11 @@ async fn the_collector_is_refused_without_its_ca_with_another_ca_or_another_name
         let e = last_error(&state);
         assert!(e.contains(case.error), "{}: {e}", case.what);
     }
+}
+
+/// The *ring* crypto provider, as the server builds its TLS with. rustls deprecates the
+/// constructor (no post-quantum key exchange); attenuo builds rustls with `ring` only.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }

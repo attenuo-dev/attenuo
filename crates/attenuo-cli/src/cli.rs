@@ -1519,6 +1519,15 @@ pub(crate) enum AuditCmd {
         /// file's form must agree with this seq, or the command refuses it.
         #[arg(long, value_name = "SEQ", requires = "source_jwks")]
         imported_through: Option<u64>,
+        /// The interval of count checkpoints to hold the log to (`[audit] checkpoint_every`
+        /// of the server that signed it). The report names the widest stretch of entries
+        /// between two neighbouring checkpoints; a stretch wider than this prints a warning,
+        /// which changes neither the result nor the exit code. Without `--file` the server's
+        /// own setting is used when this is not given; with `--file` nothing else gives it,
+        /// and without it the stretch is shown with no warning. 0 means count checkpoints
+        /// were off: no warning.
+        #[arg(long, value_name = "N")]
+        expect_checkpoint_every: Option<u64>,
     },
     /// Prune the start of the audit log through a checkpoint, after archiving it. Needs
     /// `[audit.retention] prune = "manual"` on the server.
