@@ -100,7 +100,10 @@ function checkPath(option: string, value: unknown): string {
   return value;
 }
 
-/** The error code of a failed `fs` call (`ENOENT`, ...), never its message. */
+/**
+ * The error code of a failed `fs` call (`ENOENT`, ...), never its message. The errors thrown
+ * with it carry no `cause` either: what `fs` says stays out of what the caller may log.
+ */
 function why(e: unknown): string {
   const code = (e as { code?: unknown } | null)?.code;
   return typeof code === "string" ? code : "an error";
@@ -117,6 +120,7 @@ function readFile(n: Node, option: string, path: string, max: number): Buffer {
   try {
     fd = fs.openSync(path, flags);
   } catch (e) {
+    // eslint-disable-next-line preserve-caught-error -- on purpose, see `why`
     throw new TypeError(`cannot read ${option} ${path}: ${why(e)}`);
   }
   let buf: Buffer;
@@ -126,6 +130,7 @@ function readFile(n: Node, option: string, path: string, max: number): Buffer {
     try {
       st = fs.fstatSync(fd);
     } catch (e) {
+      // eslint-disable-next-line preserve-caught-error -- on purpose, see `why`
       throw new TypeError(`cannot read ${option} ${path}: ${why(e)}`);
     }
     if (!st.isFile()) throw new TypeError(`${option} ${path} is not a regular file`);
@@ -137,6 +142,7 @@ function readFile(n: Node, option: string, path: string, max: number): Buffer {
         got = fs.readSync(fd, buf, len, buf.length - len, null);
       } catch (e) {
         buf.fill(0);
+        // eslint-disable-next-line preserve-caught-error -- on purpose, see `why`
         throw new TypeError(`cannot read ${option} ${path}: ${why(e)}`);
       }
       if (got === 0) break;
