@@ -1276,7 +1276,10 @@ fn get_in(conn: &Connection, t: &str, lease: &LeaseId) -> Result<Option<LeaseRow
 /// on: neither a revoked lease nor an expired one is read. An expiry written in UTC (`Z`) at or past the second after
 /// `now` is counted in SQL, through `leases_tenant_expiry_idx`; one that ends in the second of
 /// `now`, and one written with another offset (`leases_tenant_offset_idx`, whose text does not
-/// sort as time), is read and compared with `now` itself (`quota::second_bounds`).
+/// sort as time), is read and compared with `now` itself (`quota::second_bounds`). That last
+/// read names its index (`INDEXED BY`): left to choose, SQLite 3.55 takes
+/// `leases_tenant_expiry_idx`, which holds `expires_at` too, and reads every lease of the
+/// tenant that is not revoked instead of the few written with another offset.
 pub(super) fn live_leases(
     conn: &Connection,
     t: &str,
@@ -1292,7 +1295,8 @@ pub(super) fn live_leases(
     let mut stmt = conn.prepare_cached(
         "SELECT expires_at FROM leases WHERE tenant = ?1 AND expires_at >= ?2 \
          AND expires_at < ?3 AND substr(expires_at, -1) = 'Z' AND revoked_at IS NULL \
-         UNION ALL SELECT expires_at FROM leases WHERE tenant = ?1 \
+         UNION ALL SELECT expires_at FROM leases \
+         INDEXED BY leases_tenant_offset_idx WHERE tenant = ?1 \
          AND substr(expires_at, -1) <> 'Z' AND revoked_at IS NULL",
     )?;
     let mut rows = stmt.query(params![t, floor, next])?;

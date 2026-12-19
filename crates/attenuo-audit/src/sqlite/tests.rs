@@ -2817,20 +2817,24 @@ fn the_tenant_filter_keeps_each_hot_statement_on_its_index() {
             "tenant quota: live leases surely after now",
             "SELECT count(*) FROM leases WHERE tenant = ?1 AND expires_at >= ?2 \
              AND substr(expires_at, -1) = 'Z' AND revoked_at IS NULL",
+            // A covering read since SQLite 3.55, here and in the first read of the next
+            // statement: the index holds every column the statement names once its own
+            // `WHERE revoked_at IS NULL` stands for that term.
             &[
-                "SEARCH leases USING INDEX leases_tenant_expiry_idx (tenant=? AND expires_at>?)",
+                "SEARCH leases USING COVERING INDEX leases_tenant_expiry_idx (tenant=? AND expires_at>?)",
             ],
         ),
         (
             "tenant quota: live leases of the second of now, and not in UTC",
             "SELECT expires_at FROM leases WHERE tenant = ?1 AND expires_at >= ?2 \
              AND expires_at < ?3 AND substr(expires_at, -1) = 'Z' AND revoked_at IS NULL \
-             UNION ALL SELECT expires_at FROM leases WHERE tenant = ?1 \
+             UNION ALL SELECT expires_at FROM leases \
+             INDEXED BY leases_tenant_offset_idx WHERE tenant = ?1 \
              AND substr(expires_at, -1) <> 'Z' AND revoked_at IS NULL",
             &[
                 "COMPOUND QUERY",
                 "LEFT-MOST SUBQUERY",
-                "SEARCH leases USING INDEX leases_tenant_expiry_idx (tenant=? AND expires_at>? AND expires_at<?)",
+                "SEARCH leases USING COVERING INDEX leases_tenant_expiry_idx (tenant=? AND expires_at>? AND expires_at<?)",
                 "UNION ALL",
                 "SEARCH leases USING INDEX leases_tenant_offset_idx (tenant=?)",
             ],
