@@ -767,11 +767,23 @@ async fn a_message_that_is_both_request_and_response_is_dropped() {
 }
 
 /// What MCP allows still passes: the server's notifications and requests (sampling,
-/// elicitation, with ids of its own) inside the answer to a call, the call's answer with a
-/// string id, and the client's answer to a server request.
+/// elicitation, with ids of its own, from an upstream whose entry allows them) inside the
+/// answer to a call, the call's answer with a string id, and the client's answer to a server
+/// request.
 #[tokio::test(flavor = "multi_thread")]
 async fn honest_answers_pass() {
-    let h = Harness::start().await;
+    let h = Harness::start_configured(
+        |_| {},
+        ListFilterMode::Capabilities,
+        |mut c| {
+            for u in &mut c.upstreams {
+                u.allow_sampling = true;
+                u.allow_elicitation = true;
+            }
+            c
+        },
+    )
+    .await;
     let progress = json!({"jsonrpc": "2.0", "method": "notifications/progress",
                           "params": {"progressToken": "p", "progress": 1}});
     let sampling = json!({"jsonrpc": "2.0", "id": "s-1", "method": "sampling/createMessage",
