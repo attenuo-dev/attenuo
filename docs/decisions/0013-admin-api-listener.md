@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-11-12
-decision-makers: []
+status: accepted
+date: 2026-12-22
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -81,3 +81,7 @@ Chosen option: "`[admin] listen`, with a refusal off loopback unless `serve_on_m
 - Audit finding S-1 (admin plane on the agent listener); precedents: SR-38 (`[metrics] allow_public`), ADR-0008 (`[admin_ui]`), S-3 and S-9 (#241).
 - Configuration: `docs/reference/config.md#admin`; deployment: `docs/guides/deploying.md#network-exposure`.
 - Revisit with per-operator admin authentication (audit finding S-2), which may change what the admin listener authenticates, and if the CLI gains a separate admin URL.
+
+### Note 2026-12-22: text out of date at acceptance
+
+The CLI option for a separate admin URL, listed as later, exists too (`--admin-server`).

@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-11-29
-decision-makers: []
+status: accepted
+date: 2026-12-22
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -127,3 +127,7 @@ Two entries whose fetched sets overlap. Two entries with the same `jwks_url` are
 The `x5c` reads have a fuzz target, `client_x5c`: the whole `jwks` check with and without the setting, and the `SubjectPublicKeyInfo` comparison.
 
 Related: ADR-0017 (client keys and `jwks_url`), ADR-0019 (pinned self-signed certificates, which this extends), ADR-0021 (forwarded certificates), ADR-0022 (certificate-bound tokens), ADR-0024 (CRL files), ADR-0025 (ID-JAG bound to a certificate).
+
+### Note 2026-12-22: text out of date at acceptance
+
+The budget of two lookups per request is shared with the SPIFFE bundles of ADR-0028.

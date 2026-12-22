@@ -1,43 +1,17 @@
 # Implementation status of the proposed ADRs
 
-Many ADRs were built while their status still said `proposed`. This page says, for each ADR that is `proposed`, how much of it the code does. It changes no status: the maintainer accepts an ADR by editing its front matter ([process](README.md#process)).
+Some ADRs are built, in full or in part, while their status still says `proposed`. This page says, for each ADR that is `proposed`, how much of it the code does. It changes no status: the maintainer accepts an ADR by editing its front matter ([process](README.md#process)).
 
 State of `main` on 2026-12-22, just after 0.6.0. The answers come from reading the code, the tests and the [changelog](https://github.com/attenuo-dev/attenuo/blob/main/CHANGELOG.md) against each ADR's decision and its amendments. No test was run for this page. "Since" is the first version whose changelog section lists the work.
 
 | Group | ADRs | Count |
 | --- | --- | --- |
-| [Built](#built) | 0013, 0014, 0016 to 0033 | 20 |
 | [Built, with a condition the ADR sets for itself](#built-with-a-condition-the-adr-sets-for-itself) | 0034, 0035, 0036 | 3 |
 | [Built as an experimental feature](#built-as-an-experimental-feature) | 0042 | 1 |
 | [Partly built](#partly-built) | 0037, 0039, 0040 | 3 |
 | [Not built](#not-built) | 0041 | 1 |
 
-## Built
-
-Everything the decision asks for is in the code. The last column names text that later work made out of date, or that differs from the code. Once an ADR is accepted, only its `status`, `date` and More Information may change, so a correction goes there.
-
-| ADR | Subject | Since | Text that is out of date or differs |
-| --- | --- | --- | --- |
-| [0013](0013-admin-api-listener.md) | Admin API listener | 0.1.0 | The CLI option for a separate admin URL, listed as later, exists too (`--admin-server`). |
-| [0014](0014-request-limits.md) | Request limits | 0.1.0; limits on failed sign-ins 0.6.0 | The two limits on failed sign-ins are on by default, as the ADR's last update says. The title still says rate limits are off by default. |
-| [0016](0016-admin-operators.md) | Admin operators | 0.1.0 | "No OIDC login for operators" is out of date: ADR-0039 added console sign-in. |
-| [0017](0017-private-key-jwt.md) | `private_key_jwt` | 0.1.0; `jwks_url` 0.2.0 | The first text has no `jwks_uri` and needs a restart to change keys. The ADR's own updates replace both. |
-| [0018](0018-native-tls-listener.md) | Native TLS listener | 0.3.0 | The console listener can serve TLS now. The admin and metrics listeners are still plain HTTP. |
-| [0019](0019-self-signed-tls-client-auth.md) | Self-signed TLS client certificates | 0.3.0 | The ADR says no authorization server metadata is published. ADR-0031 added it. |
-| [0020](0020-pki-tls-client-auth.md) | TLS client certificates from a CA | 0.3.0 | `token_unauthenticated_requests_per_minute` is described as off by default. It is 1200 since 0.6.0. |
-| [0021](0021-forwarded-client-certificates.md) | Forwarded client certificates | 0.3.0 | The forwarding listener serves more routes than the ADR lists: OAuth metadata, `/leaderz` and the tenant routes. |
-| [0022](0022-certificate-bound-tokens.md) | Certificate-bound access tokens | 0.3.0 | The lines on approval tokens and on ID-JAG are replaced by ADR-0027 and ADR-0025, as the ADR says. |
-| [0023](0023-server-certificate-reload.md) | Server certificate reload | 0.3.0 | A reload whose audit record cannot be written answers `500`, as the ADR says, but `503` when the store or the signer is unavailable. The route also reloads `[admin_ui.tls]`. |
-| [0024](0024-client-certificate-crls.md) | CRL files for client certificates | 0.3.0 | None. The amendment of 2026-11-29 is built. |
-| [0025](0025-id-jag-certificate-binding.md) | ID-JAG bound to a client certificate | 0.3.0 | None. |
-| [0026](0026-x5c-in-client-jwks.md) | `x5c` in a client's JWK Set | 0.3.0 | The budget of two lookups per request is shared with the SPIFFE bundles of ADR-0028. |
-| [0027](0027-approval-holder-binding.md) | Approval bound to its holder | 0.3.0 | "Refusing the twin", listed as not done, is ADR-0033. |
-| [0028](0028-spiffe-x509-bundles.md) | SPIFFE X.509 bundles | 0.3.0 | `https_spiffe`, listed as not done, is ADR-0034. |
-| [0029](0029-declined-approvals.md) | Declined approvals | 0.3.0 | None. |
-| [0030](0030-upstream-credentials.md) | Upstream credentials | 0.3.0 | None. |
-| [0031](0031-mcp-oauth-discovery.md) | MCP OAuth discovery | 0.3.0 | With a `[[wag_issuers]]` entry the metadata also lists the grant of ADR-0042. |
-| [0032](0032-resource-indicators.md) | Resource indicators | 0.3.0 | None. |
-| [0033](0033-refusing-twin-approvals.md) | Refusing twin approvals | 0.3.0 | None. |
+The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed.
 
 ## Built, with a condition the ADR sets for itself
 
@@ -71,4 +45,4 @@ The code is complete, but each of these ADRs says that facts written from memory
 
 ## Keeping this page
 
-When a proposed ADR is accepted, delete its row and lower the count. A pull request changes a row when it changes what an operator can use: a setting the server now accepts, or a feature it no longer refuses. Steps that change neither are recorded in the plan only.
+When a proposed ADR is accepted, delete its row and lower the count. If its text is out of date by then, say so in its More Information. A pull request changes a row when it changes what an operator can use: a setting the server now accepts, or a feature it no longer refuses. Steps that change neither are recorded in the plan only.

@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-11-29
-decision-makers: []
+status: accepted
+date: 2026-12-22
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -162,3 +162,7 @@ Not done here:
 - A fetch at start. The first request pays for it, and `spiffe_bundles_unusable` counts sources not fetched yet.
 
 Related: ADR-0017 (key URLs and their fetch rules), ADR-0020 (the CA check this extends), ADR-0021 (forwarded certificates), ADR-0022 (certificate-bound tokens), ADR-0024 (CRL files), ADR-0026 (the lookup bounds this reuses).
+
+### Note 2026-12-22: text out of date at acceptance
+
+`https_spiffe`, listed as not done, is ADR-0034.
