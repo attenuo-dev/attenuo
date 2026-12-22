@@ -65,6 +65,7 @@ PR 12 (docs, runbooks, live runs) last
 - **Scope.** `scripts/kms-probe.sh` (not in CI): with AWS or GCP credentials present it creates one Ed25519 key, and for each backend found reports: determinism (one message signed 20 times); the AWS 4,096-byte boundary and the GCP `data` limit (bisect up to 64 KiB); latency (p50, p99 of 200 signatures); the throttling error's shape at a small burst within a set cost cap; the KMS JSON headers, the STS answer shape, the container and metadata answer shapes; `GetPublicKey` on a disabled key; the multi-Region key id prefix; whether a `Sign` or `asymmetricSign` appears in CloudTrail or Cloud Audit Logs with default settings (polling with a deadline). It deletes or schedules deletion of what it made and prints a summary that goes into ADR section 10. Skips with exit 0 without credentials.
 - **Tests.** The script's own dry run with no credentials (skips cleanly).
 - **Must not break.** Nothing.
+- **As built.** `scripts/kms-probe.sh` exists, with `scripts/test-kms-probe.sh`, which runs it against stand-ins for `aws`, `gcloud` and `curl` and is not wired into CI. The live run has not happened: the gate stays open and ADR section 10 is unchanged. It signs through `curl` (SigV4 for AWS, a bearer token for GCP) so that status, headers and timings are the service's own, and it makes the AWS key multi-Region to see the key id prefix.
 
 ### PR 1. Measure signing-input sizes (gate)
 
