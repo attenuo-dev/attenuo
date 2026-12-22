@@ -385,6 +385,14 @@ fn nothing_is_held_while_a_key_is_asked_for(f: &dyn Factory) {
         let unit = db.recorded.begin_change();
         let three = Mark(if tenant == "default" { "e" } else { "f" });
         three.issue(&db);
+        let third = three.approval();
+        assert!(db.leases.create_approval(&third).unwrap().1);
+        assert_eq!(db.leases.pending_approvals(10).unwrap(), [third.clone()]);
+        db.leases
+            .decide_approval(&third.id, true, &three.approver(), t0())
+            .unwrap();
+        let taken = three.take(&db).unwrap();
+        assert!(matches!(taken, ApprovalTake::Consumed(_)), "{taken:?}");
         let user = LeaseSelector::Subject(three.of("subject"));
         assert_eq!(db.leases.preview_selected(&user).unwrap().matched.len(), 2);
         let out = unit.revoke_selected(&user, "again", t0()).unwrap();
@@ -393,9 +401,8 @@ fn nothing_is_held_while_a_key_is_asked_for(f: &dyn Factory) {
             .unwrap();
         // Every read.
         let store = &db.leases;
-        assert_eq!(store.approvals(None, None, None, 10).unwrap().len(), 2);
+        assert_eq!(store.approvals(None, None, None, 10).unwrap().len(), 3);
         assert!(store.approval(&one.approval().id).unwrap().is_some());
-        assert_eq!(store.pending_approvals(10).unwrap().len(), 0);
         let granted = attenuo_audit::ApprovalState::Granted;
         let hash = one.of("call-hash");
         let found = store.approvals_for_call(&one.root(), &hash, granted);
