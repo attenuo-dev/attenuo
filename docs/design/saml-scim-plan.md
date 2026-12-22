@@ -1,11 +1,11 @@
 # SAML and SCIM for console operators: plan
 
-- Status: proposed, with [ADR-0045](../decisions/0045-saml-and-scim-for-console-operators.md). The owner's answers are recorded there (2026-12-22). PR 1, the bridge guide, is merged. No code is written. PR 2 to PR 6, the SCIM endpoint, are to be built next.
+- Status: proposed, with [ADR-0045](../decisions/0045-saml-and-scim-for-console-operators.md). The owner's answers are recorded there (2026-12-22). PR 1, the bridge guide, is merged. PR 2, the store part of the SCIM endpoint, is built and nothing uses it yet. PR 3 to PR 6 are to be built next.
 - Date: 2026-12-22. Base: schema 21.
 - Shape: no SAML in attenuo, a tested bridge guide instead; a small SCIM endpoint that can block a console account and end its sessions, lift that block, or end the sessions of a person who leaves a group, and can never give a role; off by default.
 - Builds on: [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 9 and PR 14 to PR 16 of the [multi-tenancy plan](multi-tenancy-plan.md) (console sign-in, sessions, step-up, revocation).
 
-The plan follows the owner's answers. What the ADR says about SCIM and about each IdP is from memory: each PR checks the facts it relies on, first against RFC 7643 and RFC 7644. New names (config keys, tables, codes, routes) are proposals.
+The plan follows the owner's answers. The facts about SCIM that PR 2 relies on were checked against RFC 7643 and RFC 7644, and the ADR lists them with their sections. What it says about each IdP, and the rest about SCIM, is from memory: each PR checks the facts it relies on. PR 4 and PR 5 first read RFC 7644 sections 3.12, 3.14 and 4, and the part about groups in RFC 7643 section 8.7.1. New names (config keys, tables, codes, routes) are proposals.
 
 ## 1. What each step touches
 
@@ -13,10 +13,10 @@ The plan follows the owner's answers. What the ADR says about SCIM and about eac
 |---|---|---|---|
 | Offboarding steps | `docs/guides/admin-console.md`, "Change who has which role" | a checklist that also covers static tokens and a bridge | 1 |
 | Console sign-in against a real provider | none (test providers only) | Keycloak, by a local script | 1 |
-| Operator list | none | table `console_accounts` | 2 |
+| Operator list | none | table `console_accounts`, and `console_scim_state` for the change counter and the join settings | 2 |
 | Groups | none | tables `console_groups`, `console_group_members` | 2 |
-| Session rows | `console_sessions` (`crates/attenuo-audit/src/sqlite/console.rs`, `postgres/migrations.rs`) | one more column, `external_id` | 2 |
-| Session store trait | `ConsoleSessionStore` (`crates/attenuo-audit/src/console.rs`) | account methods; the account check in `console_finish_sign_in` and `console_step_up_session` | 2 |
+| Session rows | `console_sessions` (`crates/attenuo-audit/src/sqlite/console.rs`, `postgres/migrations.rs`) | two more columns, `external_id` and `client_id` | 2 |
+| Session store trait | `ConsoleSessionStore` (`crates/attenuo-audit/src/console.rs`) | the account check in `console_finish_sign_in` and `console_step_up_session`; a trait of its own for accounts and groups, `ConsoleAccountStore` | 2 |
 | Sign-in and step-up | `finish_login`, `finish_step_up` (`crates/attenuo-server/src/console_oidc/mod.rs`) | read `join_claim`, apply the account rule and the change counter | 3 |
 | Listeners | main, admin, console, metrics, forwarded certificates | one more, for SCIM only | 3, 4 |
 | Audit names | `PLATFORM_TOOLS` (`crates/attenuo-server/src/routes/mod.rs`) | the `admin.console.accounts.*` names, then `admin.console.groups.*` | 4, 5 |
@@ -60,6 +60,45 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
 - **Tests.** Conformance cases on memory, SQLite and Postgres: a deactivate ends all sessions of that account and no other; the same `externalId` at another issuer is not touched; a deleted row still blocks; a create after a delete is active with a new id; the row cap refuses a create and never a deactivate. Groups: taking out one member ends that person's sessions and no other's; an add ends none; a `PUT` list without a member, a rename and a delete of the group each end the right ones; a call that takes one out and adds a known and an unknown one ends the first one's sessions, stores the known add, not the unknown one, and fails; a later `PUT` without that known one ends that person's sessions; a call that takes out a known and an unknown id ends the known one's sessions and fails; a changed `externalId` of a group ends its members' sessions; a member who did not fit in a full table leaves, and the next full list ends that person's sessions and clears `incomplete`; a create that stored one known member and failed, sent again without that member, ends that person's sessions; a rename and a delete of an incomplete group end all sessions, and the renamed group is still `incomplete`; a known account that is not a member loses its sessions; an unknown id to take out is an error. An account deleted and created again keeps its memberships and its `last_change`: a list without it then ends its sessions. A `PATCH` that replaces or removes all members of an incomplete group ends the sessions of everyone not on the list. A second group with an `externalId` in use is refused. A sign-in started before the change makes no session, also when the clock was set back in between, and one started after it does. The same for a deactivate followed by an activate, for a known account that is not a member and is named in a removal, for an account not on the list that completes an incomplete group, and for a rename and a delete of an incomplete group: in each, a sign-in started before makes no session. Races: a deactivate, and a group removal, against a callback, against a step-up, and against `console_revoke_subject`. No session is left, and Postgres reports no deadlock. A migration test from schema 21.
 - **Mutations.** Set the state without deleting the sessions. Delete the sessions in a second transaction. Skip the lock. Leave out the issuer in the `WHERE`. Remove the row on delete. Skip the account check in the callback, then in the step-up. Read the counter at the callback in place of the sign-in's start. Take the removed members from the request in place of the store. End sessions at an add. Write `last_change` only for stored members. Each fails a named case.
 - **Must not break.** Nothing calls it yet. Sessions made before the migration keep working while SCIM is off.
+- **As built.** `crates/attenuo-audit/src/console_accounts.rs` has the types, the trait `ConsoleAccountStore`, the rules and the memory store; `sqlite/console_accounts.rs` and `postgres/console_accounts.rs` have the statements. What is not in the scope above, or differs from it:
+  1. **The rules are in one place.** A store gives rows in one transaction and decides nothing. `plan_group_change` is the one function that works out who is taken out of a group, for a change, a repeated create and a delete.
+  2. **Names.** `userName` and `displayName` are compared in lower case (ADR section 5). The lower-case form is a column of its own, worked out in Rust, because SQLite lowers ASCII letters only.
+  3. **Three points wait for a decision in the ADR**, and each is in one place in the code. A refused `PATCH` of an account that says `active: false` sets a mark, `held`, beside the state (`plan_account_update`): the account is blocked, and the state stays as it was. A refused `PATCH` of a group stores no member and no name, still signs out whom it takes out, and marks the group (`plan_group_change`). A repeated create of a group answers that the group exists, stores nothing, signs out the members who are not on its list, and marks the group (`repeated_create`).
+  4. **People without a row.** When everyone but a list is signed out, the counter's value is also kept in `console_scim_state` as `unknown_change`. Under `"allow"`, a person without a row whose sign-in started before that has to start again. A new row starts with that value as its `last_change`, so a row made in between does not let such a sign-in through.
+  5. **Every write that leaves an account not usable signs it out**, also a repeated one.
+  6. **Caps.** A stored member keeps its place when a cap is lowered. New ones get the places left in the order in which the call names them. A deleted account that is created again needs no place.
+  7. **A create that is refused does nothing.** For a person with no row and `active: false`, when the user name is in use or the table is full, no session is ended. Under `"refuse"` such a person has none.
+  8. **`console_revoke_all` and `console_apply_join_settings`** are here for PR 3. New join settings mark every group, not only those of the issuer in force.
+  9. **`console_sessions.client_id`** is written at each sign-in from now on. The [removal plan](tenant-removal-plan.md) and the [plan for customer-held keys](byok-plan.md) need it.
+  10. **Postgres.** An account or group write, a callback and a step-up with an account rule take the lock `console_sessions` first. Every path takes rows in one order: sign-ins, groups, accounts, the state row, sessions by `id_sha256`. `console_revoke_subject` locks its sessions in that order now too. The order is written down in `postgres/console.rs`.
+  11. **An older build** refuses the store on SQLite and on Postgres (`SchemaTooNew`). **`store import`** copies the four tables. It refuses a file of the version before and leaves it as it is; once a server of this version has opened the file, it copies.
+
+  Mutations, each applied by hand, seen to fail, and taken back. Cases with no other note are conformance cases (`console_accounts_...`), run on memory and SQLite here; "Postgres test" is a test in `tests/postgres/console_accounts.rs`:
+
+  | Mutation | What failed |
+  |---|---|
+  | Set the state without ending the sessions | `a_block_ends_every_session_of_the_account_and_no_other` and 8 more |
+  | End the sessions in a second transaction (Postgres) | Postgres tests `a_step_up_and_a_change_leave_no_session`, `two_writes_that_end_the_same_sessions_do_not_deadlock` (it counts the transactions) |
+  | Skip the lock (Postgres) | Postgres tests `a_callback_waits_for_a_change_and_makes_no_session`, `a_change_waits_for_a_callback_and_ends_its_session` |
+  | Leave out the issuer in the delete of the sessions (each store by itself) | `an_account_of_another_issuer_keeps_its_sessions` |
+  | Remove the row on delete | `a_deleted_account_stays_blocked_until_it_is_created_again` and 3 more |
+  | Skip the account check in the callback | `a_sign_in_and_a_step_up_check_the_account` and 6 more |
+  | Skip it in the step-up | `a_sign_in_and_a_step_up_check_the_account` |
+  | Read the counter at the callback (SQLite) | `a_sign_in_started_before_a_change_makes_no_session` and 2 more |
+  | Read the counter at the callback (Postgres) | Postgres tests `a_callback_waits_for_a_change_and_makes_no_session`, `migration_22_adds_the_accounts_and_groups` |
+  | Take the removed members from the request | `a_change_of_a_group_ends_the_sessions_of_whoever_is_taken_out` and 3 more; 4 unit tests |
+  | End sessions at an add | `a_change_of_a_group_ends_the_sessions_of_whoever_is_taken_out` and 2 more; 3 unit tests |
+  | Write `last_change` only for stored members | `a_sign_in_started_before_a_change_makes_no_session`, `an_incomplete_group_signs_everyone_out_when_it_cannot_say_who_left` |
+  | Leave `held` out of the sign-in check | `a_refused_update_blocks_and_gives_nothing` |
+  | Store the members of a refused `PATCH` | `a_refused_patch_of_a_group_stores_nothing_and_signs_out`, `a_group_created_again_signs_out_who_is_not_on_its_list`; 1 unit test |
+  | Compare names with regard to case | `names_are_compared_without_case_and_external_ids_are_not` and 2 more |
+  | Leave `unknown_change` out of the sign-in check | `a_sign_in_started_before_a_change_makes_no_session` |
+  | Leave it out of a new row | `a_sign_in_started_before_a_change_makes_no_session` |
+  | Lock the sessions in no order, in an account write or in the revoke (Postgres) | Postgres test `two_writes_that_end_the_same_sessions_do_not_deadlock` |
+  | Do not mark a group whose list had an unknown id | `unknown_members_do_not_hide_the_known_ones`; unit tests `a_list_that_is_not_known_to_be_whole_marks_the_group`, `an_unknown_id_is_a_problem_and_the_others_count` |
+  | Take a change of case for no rename | `a_change_of_a_group_ends_the_sessions_of_whoever_is_taken_out`; 1 unit test |
+  | Do not mark the groups when everything is ended (memory) | `revoking_everyone_ends_everything_and_marks_every_group`, `new_join_settings_end_every_session_and_mark_every_group` |
+  | Leave `console_scim_state` out of `store import` | `import::a_pruned_store_round_trips` and 3 more |
 
 ### PR 3. Config and the login rule. Security-marked.
 
