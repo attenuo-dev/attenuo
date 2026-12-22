@@ -311,10 +311,11 @@ fn a_vault_that_answers_another_keys_ciphertext_opens_nothing() {
 
 /// The deadline the ring gives, held to [`KMS_TIMEOUT`], and from the test's word on cut to
 /// [`HURRIED`]: so the ring's first calls, which must succeed, have time on a busy machine, and
-/// the one that must not does not make the test wait.
+/// the one that must not does not make the test wait. What each hurried unwrap came to is kept.
 struct Hurried {
     inner: VaultWrapper,
     now: AtomicBool,
+    unwraps: Mutex<Vec<Option<WrapErrorKind>>>,
 }
 
 const KMS_TIMEOUT: Duration = Duration::from_secs(9);
@@ -353,7 +354,12 @@ impl KeyWrapper for Hurried {
         ctx: &WrapContext,
         by: Instant,
     ) -> Result<Zeroizing<[u8; KEY_LEN]>, WrapError> {
-        self.inner.unwrap(wrapped, ctx, self.by(by))
+        let result = self.inner.unwrap(wrapped, ctx, self.by(by));
+        if self.now.load(Ordering::SeqCst) {
+            let kind = result.as_ref().err().map(WrapError::kind);
+            self.unwraps.lock().unwrap().push(kind);
+        }
+        result
     }
     fn rewrap(
         &self,
@@ -366,7 +372,7 @@ impl KeyWrapper for Hurried {
 }
 
 /// A Vault slower than the ring's deadline holds a use up until then at most, and only the
-/// first of them.
+/// first of them: a hundred uses make one call, which ends at its deadline, and get the kept key.
 #[test]
 fn a_slow_vault_holds_up_one_use() {
     let fx = Fx::new();
@@ -377,19 +383,25 @@ fn a_slow_vault_holds_up_one_use() {
     let kek = Arc::new(Hurried {
         inner: fx.kek(ACME),
         now: AtomicBool::new(false),
+        unwraps: Mutex::default(),
     });
     let ring = fx.ring_with(ACME, kek.clone(), config);
     let sealed = fx.seal(&ring).unwrap();
-    fx.vault.set_mode(Mode::Slow(Duration::from_secs(120)));
+    // No answer for as long as the test runs, so only a deadline ends a call.
+    fx.vault
+        .set_mode(Mode::Slow(Duration::from_secs(24 * 3600)));
     kek.now.store(true, Ordering::SeqCst);
     fx.clock.advance(CACHE);
     let before = fx.vault.calls(Op::Decrypt);
-    let start = Instant::now();
     for _ in 0..50 {
         ring.open_record(sealed.envelope()).unwrap();
         ring.seal_value(&cell(ACME), b"v").unwrap();
     }
-    // Every use waiting would be 100 times that long.
-    assert!(start.elapsed() < 50 * HURRIED);
-    assert_eq!(fx.vault.calls(Op::Decrypt) - before, 1);
+    assert_eq!(
+        *kek.unwraps.lock().unwrap(),
+        [Some(WrapErrorKind::Timeout)],
+        "one use waited, until its deadline"
+    );
+    // None, when the time was over before the request got there.
+    assert!(fx.vault.calls(Op::Decrypt) - before <= 1);
 }

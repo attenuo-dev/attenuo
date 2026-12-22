@@ -511,7 +511,7 @@ fn a_deleted_key_and_one_made_again_are_the_keys_failures() {
 fn unanswered_lookups() -> Vec<Fault> {
     let mut out = vec![
         Fault::Drop,
-        Fault::Slow(Duration::from_secs(60)),
+        Fault::Slow(Duration::from_secs(3600)),
         vault_says(400, "bad request"),
         vault_says(404, "no handler for route"),
         vault_says(429, "request path rate limited"),
@@ -528,11 +528,25 @@ fn unanswered_lookups() -> Vec<Fault> {
     out
 }
 
-/// A deadline that ends a lookup which is too slow, and no other.
-fn time_for(lookup: &Fault) -> Instant {
-    match lookup {
-        Fault::Slow(_) => Instant::now() + Duration::from_millis(600),
-        _ => soon(),
+/// Run `call`, whose `lookup-self` goes wrong as `lookup` says, with a deadline that ends one
+/// which is too slow. When the time was over before Vault was asked for it, as it can be on a
+/// busy machine, `call` runs again with twice the time.
+fn with_a_lookup<T>(vault: &FakeVault, lookup: &Fault, call: impl Fn(Instant) -> T) -> T {
+    let mut time = match lookup {
+        Fault::Slow(_) => Duration::from_millis(200),
+        _ => Duration::from_secs(20),
+    };
+    loop {
+        let before = vault.calls(Op::LookupSelf);
+        let result = call(Instant::now() + time);
+        if vault.calls(Op::LookupSelf) > before {
+            return result;
+        }
+        assert!(
+            time < SEC * 60,
+            "{lookup:?}: Vault was not asked about the token"
+        );
+        time *= 2;
     }
 }
 
@@ -552,8 +566,8 @@ fn a_refusal_is_the_tokens_or_the_keys_only_when_vault_says_so() {
 
     for fault in unanswered_lookups() {
         fx.vault.set_fault(Op::LookupSelf, Some(fault.clone()));
-        let by = time_for(&fault);
-        let e = fx.kek.unwrap(&wrapped, &mine, by).unwrap_err();
+        let unwrap = |by| fx.kek.unwrap(&wrapped, &mine, by).unwrap_err();
+        let e = with_a_lookup(&fx.vault, &fault, unwrap);
         let shown = format!("{fault:?}").chars().take(120).collect::<String>();
         assert_eq!(e.class(), ErrorClass::Service, "{shown}: {e}");
     }
@@ -1104,10 +1118,12 @@ fn a_lookup_that_does_not_answer_withdraws_nothing() {
         let c = Cached::new();
         let held = c.get(0).unwrap();
         c.fx.vault.deny_wrap_key("kek-acme", true);
-        let by = time_for(&fault);
-        c.fx.vault.set_fault(Op::LookupSelf, Some(fault));
+        c.fx.vault.set_fault(Op::LookupSelf, Some(fault.clone()));
         c.clock.advance(CACHE);
-        c.get_by(0, by).unwrap();
+        with_a_lookup(&c.fx.vault, &fault, |by| {
+            c.get_by(0, by).unwrap();
+            c.clock.advance(RETRY_PAUSE);
+        });
         assert!(c.cache.is_current(&held));
         let failing = c.cache.failing("acme").unwrap();
         assert_eq!(failing.class(), ErrorClass::Service);
