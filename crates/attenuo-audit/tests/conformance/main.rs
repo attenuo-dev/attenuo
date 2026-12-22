@@ -36,6 +36,7 @@ mod differences;
 mod factory;
 mod harness;
 mod postgres;
+mod sealing;
 mod skips;
 mod support;
 

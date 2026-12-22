@@ -224,6 +224,10 @@ pub struct Options {
     pub checkpoints: Option<(DetachedSigner, u64)>,
     /// Seal every tenant's values with these keys ([`Sealed`]).
     pub sealing: Option<Arc<TestSealing>>,
+    /// How many connections each Postgres store of the database may open, instead of the
+    /// factory's own number.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub pool_size: Option<usize>,
 }
 
 /// One handle on a database, for one tenant.
@@ -504,6 +508,33 @@ pub trait Factory: Sync {
             "{} cannot change key rows behind the store (no Cap::RawKeyRows)",
             self.name()
         )
+    }
+
+    /// A handle on the database of `db` with no sealing, as a process that was given none has
+    /// ([`Cap::RawKeyRows`] only, as the four after it).
+    fn open_unsealed(&self, _db: &Db) -> Db {
+        panic!("{} has no second handle", self.name())
+    }
+
+    /// Run `sql` on the lease store's tables, behind the store.
+    fn exec(&self, _db: &Db, _sql: &str) {
+        panic!("{} cannot change rows behind the store", self.name())
+    }
+
+    /// The one value `sql` selects as text, or `None` when it is `NULL` or there is no row.
+    fn value(&self, _db: &Db, _sql: &str) -> Option<String> {
+        panic!("{} cannot read rows behind the store", self.name())
+    }
+
+    /// The SQL of the bytes column `column` read as text, and of the literal `text` as bytes.
+    fn bytes_sql(&self, _column: &str, _text: &str) -> (String, String) {
+        panic!("{} has no SQL", self.name())
+    }
+
+    /// Everything the lease store's tables hold, as text: on SQLite the bytes of the database
+    /// file and of the files beside it.
+    fn dump(&self, _db: &Db) -> String {
+        panic!("{} cannot read rows behind the store", self.name())
     }
 
     /// Whether this backend has `cap`.
@@ -917,6 +948,52 @@ impl Factory for Sqlite {
         sqlite_edit(db, edit);
     }
 
+    fn open_unsealed(&self, db: &Db) -> Db {
+        let (dir, path, opts) = db.file.clone().expect("a SQLite handle has its file");
+        let opts = Options {
+            sealing: None,
+            ..opts
+        };
+        Self::open_file(dir, path, opts).for_tenant(db.tenant.clone())
+    }
+
+    fn exec(&self, db: &Db, sql: &str) {
+        db.raw_audit()
+            .with_connection(|c| Ok(c.execute_batch(sql)?))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    fn value(&self, db: &Db, sql: &str) -> Option<String> {
+        db.raw_audit()
+            .with_connection(|c| {
+                let mut stmt = c.prepare(sql)?;
+                let mut rows = stmt.query([])?;
+                Ok(match rows.next()? {
+                    Some(r) => r.get::<_, Option<String>>(0)?,
+                    None => None,
+                })
+            })
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    }
+
+    fn bytes_sql(&self, column: &str, text: &str) -> (String, String) {
+        (
+            format!("CAST({column} AS TEXT)"),
+            format!("CAST('{}' AS BLOB)", text.replace('\'', "''")),
+        )
+    }
+
+    fn dump(&self, db: &Db) -> String {
+        let (dir, _, _) = db.file.clone().expect("a SQLite handle has its file");
+        let mut out = String::new();
+        for entry in std::fs::read_dir(dir.path()).expect("list the directory") {
+            let path = entry.expect("a directory entry").path();
+            let bytes = std::fs::read(&path).expect("read a file of the database");
+            out.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        out
+    }
+
     /// A commitment in capitals, which the table's own check refuses; a writer of the file
     /// sets `ignore_check_constraints`. The log's connection reaches the lease store's
     /// table: both are on the one file.
@@ -997,6 +1074,8 @@ mod pg {
     use std::sync::Arc;
 
     use attenuo_audit::{PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore};
+
+    use attenuo_audit::value_seal::testing::TestSealing;
 
     use super::{Db, Edit, Factory, Options, Parts, POSTGRES_CAPS};
     use crate::factory::Cap;
@@ -1127,6 +1206,10 @@ mod pg {
 
         fn schema(&self, opts: Options) -> Result<Arc<Schema>, attenuo_audit::AuditError> {
             let mut config = self.base.clone();
+            if let Some(size) = opts.pool_size {
+                config.pool_size = size;
+                config.checkout_timeout = std::time::Duration::from_secs(5);
+            }
             config.schema = format!("conformance_{}", uuid::Uuid::new_v4().simple());
             PostgresLeaseStore::migrate(&config)?;
             let fence = attenuo_audit::postgres::lead_for_tests(&config)?;
@@ -1145,9 +1228,14 @@ mod pg {
         }
 
         fn handle(schema: Arc<Schema>) -> Db {
+            let sealing = schema.opts.sealing.clone();
+            Self::handle_with(schema, sealing)
+        }
+
+        fn handle_with(schema: Arc<Schema>, sealing: Option<Arc<TestSealing>>) -> Db {
             let mut leases = PostgresLeaseStore::open(&schema.runtime, &schema.fence)
                 .expect("open the Postgres store");
-            if let Some(sealing) = &schema.opts.sealing {
+            if let Some(sealing) = &sealing {
                 leases = leases.with_value_sealing(sealing.clone());
             }
             let leases = Arc::new(leases);
@@ -1160,7 +1248,7 @@ mod pg {
             if let Some((signer, every)) = &schema.opts.checkpoints {
                 log = log.with_checkpointing(signer.clone(), *every);
             }
-            if let Some(sealing) = &schema.opts.sealing {
+            if let Some(sealing) = &sealing {
                 log = log.with_value_sealing(sealing.clone());
             }
             let log = Arc::new(log);
@@ -1271,6 +1359,60 @@ mod pg {
                     ))
                 })
                 .expect("edit the Postgres database");
+        }
+
+        fn open_unsealed(&self, db: &Db) -> Db {
+            let schema = db.pg.as_ref().expect("a Postgres handle has its schema");
+            Self::handle_with(schema.clone(), None).for_tenant(db.tenant.clone())
+        }
+
+        fn exec(&self, db: &Db, sql: &str) {
+            let schema = db.pg.clone().expect("a Postgres handle has its schema");
+            schema
+                .admin
+                .with_write_tx(|_, tx| tx.batch(sql))
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+
+        fn value(&self, db: &Db, sql: &str) -> Option<String> {
+            let schema = db.pg.clone().expect("a Postgres handle has its schema");
+            // `n` for no value, so that an empty text is told from none.
+            let sql = format!("SELECT coalesce((SELECT 'v' || ({sql})::text), 'n')");
+            let text = schema
+                .admin
+                .with_write_tx(|_, tx| tx.value_text(&sql))
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            text.strip_prefix('v').map(str::to_owned)
+        }
+
+        fn bytes_sql(&self, column: &str, text: &str) -> (String, String) {
+            (
+                format!("convert_from({column}, 'UTF8')"),
+                format!("convert_to({}, 'UTF8')", lit(text)),
+            )
+        }
+
+        fn dump(&self, db: &Db) -> String {
+            [
+                "approvals",
+                "notice_outbox",
+                "lease_subjects",
+                "hop_limits",
+                "leases",
+                "lease_bindings",
+            ]
+            .iter()
+            .map(|table| {
+                // A row as text shows bytes in hexadecimal.
+                let row = if *table == "notice_outbox" {
+                    "r::text || convert_from(r.body, 'UTF8')"
+                } else {
+                    "r::text"
+                };
+                let sql = format!("SELECT string_agg({row}, ' ') FROM {table} r");
+                self.value(db, &sql).unwrap_or_default()
+            })
+            .collect()
         }
 
         /// A creation time of the stored form that is no time (30 February): the form is a
