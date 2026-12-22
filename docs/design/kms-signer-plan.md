@@ -113,7 +113,8 @@ PR 12 (docs, runbooks, live runs) last
   10. **`signer_message_too_large`** is `400 invalid_scope` for a token, as the other tokens that would be too large (`ChainError::TooLarge`), and the exchange is recorded as refused. For a message of the audit log it is `500 server_error`: nobody's request can mend it. It is not a value of `signer_requests_total`, since the service is never asked.
   11. `Retry-After: 1` is new on every `503 signer_unavailable`; there was no such header before.
   12. The log lines keep their text and gain a `class` field.
-  13. Each mutation was applied, the tests run, and the change reverted. Tests with no file named are unit tests of `external_signer`:
+  13. **The core holds the pins and the bound.** `external_signer/pins.rs` holds `pin` and `Pinned`, whose fields are private to it, and `Signer::new` takes its keys only as a `Pinned`, so a backend cannot sign with a version it did not check. `Link::start` refuses a `timeout_ms` and `max_attempts` that let one signature wait more than 2,500 ms, whatever the backend's own check of its section let through.
+  14. Each mutation was applied, the tests run, and the change reverted. Tests with no file named are unit tests of `external_signer`:
 
       | Mutation | Tests that fail |
       |---|---|
@@ -141,6 +142,10 @@ PR 12 (docs, runbooks, live runs) last
       | The limit is accepted with `[tenancy.vault]`, at start | `the_enabled_checks` (`config::tenancy`) |
       | The same, by a keys reload | `a_limit_the_tenants_do_not_share_is_refused` (`routes::keys`) |
       | A limit below 5 is accepted | `the_section_is_checked_before_anything_is_read` |
+      | A field of `Pinned` is open to the other modules, or `Signer::new` takes bare versions | `a_pinned_key_is_made_by_pin_alone` |
+      | `pin` does not hold the signing version to `expected_kids` | `only_expected_kids_are_pinned`, `only_pinned_versions_are_trusted_and_the_signing_one_must_be` |
+      | `pin` trusts the other versions it does not find in `expected_kids` | the same two |
+      | The core starts with any wait | `no_backend_starts_with_a_longer_wait` |
       | `/readyz` and the metrics take one class for the other | `signer_metrics_are_kept_by_class`, `an_outage_of_one_class_leaves_the_other_signing` (`tests/vault_signer.rs`) and three more |
 
 ### PR 3. Delegated token keys. Security review.

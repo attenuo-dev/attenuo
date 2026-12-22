@@ -89,11 +89,8 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 
 ### Every BREAKING change since 0.6.0
 
-<<<<<<< HEAD
 - Rust API: set `max_signatures_per_second` (to `None`) where `attenuo_server::config::VaultSignerSection` is built with a struct literal, add the arms `Throttled` and `MessageTooLarge` where `attenuo_token::SignerErrorKind` is matched exhaustively, and pass a `SignatureClass` to `Metrics::signer_request` and `signer_failing`. Config files and the HTTP API need no change for this.
-=======
 - Rust API: a store implemented outside this repository must implement the new required method `import_rows` of `attenuo_audit::AuditTenancy` (run the conformance suite against it). Set `imported_chains` where you build `attenuo_audit::TenancyFacts` with a struct literal. `attenuo_server::tenancy::keys::KeyLoadError::Import` now carries an `Unjudged` as its second field. Config files, policies and the HTTP API need no change for this.
->>>>>>> origin/main
 
 ## Upgrading from 0.5.0 to 0.6.0
 

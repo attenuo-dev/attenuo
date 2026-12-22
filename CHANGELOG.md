@@ -23,9 +23,6 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 - `503` `signer_unavailable` now has `Retry-After: 1`.
 - The log lines about the signer's failures and its 2 s window have a new field, `class` (`audit` or `token`).
 - BREAKING (Rust API): `attenuo_server::config::VaultSignerSection` has a new public field, `max_signatures_per_second` (`Option<u32>`, `None` for no limit), `attenuo_token::SignerErrorKind` has the new variants `Throttled` and `MessageTooLarge`, and `attenuo_server::metrics::Metrics::signer_request` and `signer_failing` take a `SignatureClass`. Code that builds the section with a struct literal must set the field, code that matches the kinds exhaustively must add the arms, and code that calls the two methods must say which class. The config file needs no change.
-
-### Changed
-
 - BREAKING (Rust API): `attenuo_audit::AuditTenancy` has a new required method, `import_rows`, which reads the first own row of an imported tenant's chain and its twin in the platform chain; a store implemented outside this repository must implement it (see the conformance case `the_first_own_record_of_an_import_is_its_import_record`). `attenuo_audit::TenancyFacts` has a new public field, `imported_chains: Vec<(String, u64)>`; code that builds it with a struct literal must set it. The second field of `attenuo_server::tenancy::keys::KeyLoadError::Import` is now an `Unjudged`, not a `String`; it displays the same text.
 
 ### Fixed

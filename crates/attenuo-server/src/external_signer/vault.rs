@@ -33,11 +33,9 @@ use reqwest::header::HeaderValue;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use super::core::{
-    self, pin, Backend, Link, Listing, PinRefusal, Pinned, Signer, Wanted, Words, BACKOFF_MAX_MS,
-    LOG_TARGET, MAX_WAIT_MS,
-};
+use super::core::{self, Backend, Link, Signer, Words, BACKOFF_MAX_MS, LOG_TARGET, MAX_WAIT_MS};
 use super::limiter::{Limiter, SystemTime, MIN_RATE};
+use super::pins::{self, pin, Listing, PinRefusal, Pinned, Wanted};
 use crate::config::{url_host_is_loopback, VaultKeyVersion, VaultSignerSection};
 use crate::metrics::Metrics;
 
@@ -265,7 +263,7 @@ pub(crate) struct Vault {
 }
 
 /// One version of a Transit key: its number (Vault's `key_version`) and raw public key.
-type KeyVersion = core::KeyVersion<u64>;
+type KeyVersion = pins::KeyVersion<u64>;
 
 /// The versions of the key Vault lists, and its latest.
 type Versions = Listing<u64>;
@@ -415,14 +413,14 @@ pub(crate) fn connect(
     let versions = link
         .read_listing(wanted(c))
         .map_err(|e| anyhow::anyhow!("[issuer.vault] reading the key {label}: {e}"))?;
-    let (signing, others) = pinned_versions(c, &label, versions)?;
+    let keys = pinned_versions(c, &label, versions)?;
     // A limiter of this connection alone. Two keys of one Vault do not share it, which is why
     // the config refuses the limit where a server signs with more than one Vault key
     // ([`crate::config::check_signature_limit`]).
     let share = c
         .max_signatures_per_second
         .map(|rate| Limiter::new(rate, Arc::new(SystemTime)).share(&label));
-    Ok(Signer::new(link, signing, others, label, share))
+    Ok(Signer::new(link, keys, label, share))
 }
 
 /// The version `key_version` asks for.
@@ -451,7 +449,7 @@ fn host_is_loopback_address(url: &reqwest::Url) -> bool {
 fn listing(versions: &[KeyVersion]) -> String {
     versions
         .iter()
-        .map(|v| format!("version {} kid `{}`", v.version, core::kid(v)))
+        .map(|v| format!("version {} kid `{}`", v.version, pins::kid(v)))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -468,19 +466,14 @@ fn pinned_versions(
     c: &VaultSignerSection,
     label: &str,
     versions: Versions,
-) -> anyhow::Result<(KeyVersion, Vec<KeyVersion>)> {
+) -> anyhow::Result<Pinned<u64>> {
     let at = "[issuer.vault]";
     let listed = listing(&versions.versions);
     let want = match c.key_version {
         VaultKeyVersion::Number(n) => n,
         VaultKeyVersion::Latest => versions.latest,
     };
-    let Pinned {
-        signing,
-        others,
-        ignored,
-        missing,
-    } = pin(&wanted(c), &c.expected_kids, &versions).map_err(|refusal| match refusal {
+    let keys = pin(&wanted(c), &c.expected_kids, &versions).map_err(|refusal| match refusal {
         PinRefusal::NoExpectedKids => anyhow::anyhow!(
             "{at} expected_kids is empty. Vault answered for {label} with {listed}. Check \
              these kids against the key in Vault from a session you trust (the deploying \
@@ -499,26 +492,26 @@ fn pinned_versions(
              expected_kids. Vault lists {listed}"
         ),
     })?;
-    if !ignored.is_empty() {
+    if !keys.ignored().is_empty() {
         tracing::warn!(
             target: LOG_TARGET,
             key = %label,
-            ignored = %listing(&ignored),
+            ignored = %listing(keys.ignored()),
             "[issuer.vault]: Vault lists versions whose kid expected_kids does not list; \
              they are not trusted and not in the JWKS"
         );
     }
-    if !missing.is_empty() {
+    if !keys.missing().is_empty() {
         tracing::warn!(
             target: LOG_TARGET,
             key = %label,
-            missing = ?missing,
+            missing = ?keys.missing(),
             "[issuer.vault]: expected_kids lists kids that no version Vault lists has \
              (trimmed, or below min_decryption_version); they are not in the JWKS, and tokens \
              and audit checkpoints they signed no longer verify"
         );
     }
-    Ok((signing, others))
+    Ok(keys)
 }
 
 fn error(kind: SignerErrorKind, detail: impl Into<String>) -> SignerError {
@@ -1029,14 +1022,17 @@ mod tests {
         assert!(err.contains(&kid(k2)), "{err}");
         // Version 1 pinned: it signs, version 2 is left out.
         c.key_version = VaultKeyVersion::Number(1);
-        let (signing, others) = pinned_versions(&c, "t/k", versions(&[k1, k2, k3])).unwrap();
-        assert_eq!(signing.public_key, k1);
-        assert!(others.is_empty());
+        let keys = pinned_versions(&c, "t/k", versions(&[k1, k2, k3])).unwrap();
+        assert_eq!(keys.signing().public_key, k1);
+        assert!(keys.others().is_empty());
         // Version 3 pinned too: trusted, not signing.
         c.expected_kids.push(kid(k3));
-        let (signing, others) = pinned_versions(&c, "t/k", versions(&[k1, k2, k3])).unwrap();
-        assert_eq!(signing.version, 1);
-        assert_eq!(others.iter().map(|v| v.version).collect::<Vec<_>>(), [3]);
+        let keys = pinned_versions(&c, "t/k", versions(&[k1, k2, k3])).unwrap();
+        assert_eq!(keys.signing().version, 1);
+        assert_eq!(
+            keys.others().iter().map(|v| v.version).collect::<Vec<_>>(),
+            [3]
+        );
         // A pinned version Vault no longer lists: refused, with the reason it may have gone.
         c.key_version = VaultKeyVersion::Number(4);
         let err = format!(
@@ -1050,8 +1046,8 @@ mod tests {
         // A pinned kid Vault does not list is only a warning.
         c.key_version = VaultKeyVersion::Latest;
         c.expected_kids = vec![kid(k1), kid(k2)];
-        let (signing, _) = pinned_versions(&c, "t/k", versions(&[k1])).unwrap();
-        assert_eq!(signing.version, 1);
+        let keys = pinned_versions(&c, "t/k", versions(&[k1])).unwrap();
+        assert_eq!(keys.signing().version, 1);
     }
 
     #[test]

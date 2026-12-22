@@ -1,6 +1,6 @@
 //! What every external signer shares, whatever the key service (ADR-0041): the thread that
 //! runs the calls ([`Runner`]), the bound on one signature with its retries ([`Link`]), the
-//! fail-fast window, the check of the keys against `expected_kids` ([`pin`]), the check of
+//! fail-fast window, the check of the keys against `expected_kids` ([`super::pins`]), the check of
 //! every signature against the signing version's public key, and the metrics.
 //!
 //! A key service is a [`Backend`]: it lists the key's versions, asks for one signature, and
@@ -32,6 +32,7 @@ use attenuo_token::{ExternalSigner, SignatureClass, SignerError, SignerErrorKind
 use ring::signature::{UnparsedPublicKey, ED25519};
 
 use super::limiter::{Share, SystemTime, Time};
+use super::pins::{KeyVersion, Listing, Pinned, Wanted};
 use crate::metrics::Metrics;
 
 /// The longest one signature may wait in all: `timeout_ms` x `max_attempts`, plus
@@ -107,102 +108,6 @@ pub(crate) struct Words<V> {
     pub(super) window_opened: &'static str,
     /// The log line when it closes.
     pub(super) window_closed: &'static str,
-}
-
-/// The versions the config asks for.
-pub(crate) enum Wanted<V> {
-    /// The version the service calls its latest.
-    Latest,
-    /// These versions; the first one signs.
-    Named(Vec<V>),
-}
-
-/// One version of a key: its name and raw Ed25519 public key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct KeyVersion<V> {
-    /// The version (Vault's `key_version`).
-    pub(crate) version: V,
-    /// The raw 32-byte public key.
-    pub(crate) public_key: [u8; 32],
-}
-
-/// The versions of the key the backend reported, and its latest.
-pub(crate) struct Listing<V> {
-    pub(super) latest: V,
-    pub(super) versions: Vec<KeyVersion<V>>,
-}
-
-/// A [`Listing`] held to `expected_kids`.
-pub(super) struct Pinned<V> {
-    /// The version that signs. Its kid is in `expected_kids`.
-    pub(super) signing: KeyVersion<V>,
-    /// The other versions whose kid is in `expected_kids`.
-    pub(super) others: Vec<KeyVersion<V>>,
-    /// The other versions, which are not trusted.
-    pub(super) ignored: Vec<KeyVersion<V>>,
-    /// The `expected_kids` that no listed version has.
-    pub(super) missing: Vec<String>,
-}
-
-/// Why [`pin`] refused a [`Listing`].
-pub(super) enum PinRefusal {
-    /// `expected_kids` is empty.
-    NoExpectedKids,
-    /// The version that should sign is not listed.
-    NotListed,
-    /// The version that should sign has this kid, which `expected_kids` does not list.
-    NotExpected(String),
-}
-
-/// The `kid` of a version.
-pub(super) fn kid<V>(v: &KeyVersion<V>) -> String {
-    attenuo_token::Issuer::public_key_id(v.public_key)
-}
-
-/// The signing version and the other trusted versions of `listing`, held to `wanted` and
-/// `expected_kids`.
-///
-/// # Errors
-///
-/// When `expected_kids` is empty, when the version `wanted` names is not listed, and when the
-/// signing version's kid is not in `expected_kids`.
-pub(super) fn pin<V: Clone + Eq>(
-    wanted: &Wanted<V>,
-    expected_kids: &[String],
-    listing: &Listing<V>,
-) -> Result<Pinned<V>, PinRefusal> {
-    if expected_kids.is_empty() {
-        return Err(PinRefusal::NoExpectedKids);
-    }
-    let want = match wanted {
-        Wanted::Latest => Some(&listing.latest),
-        Wanted::Named(versions) => versions.first(),
-    };
-    let Some(signing) = listing.versions.iter().find(|v| Some(&v.version) == want) else {
-        return Err(PinRefusal::NotListed);
-    };
-    let signing_kid = kid(signing);
-    if !expected_kids.contains(&signing_kid) {
-        return Err(PinRefusal::NotExpected(signing_kid));
-    }
-    let (others, ignored) = listing
-        .versions
-        .iter()
-        .filter(|v| v.version != signing.version)
-        .cloned()
-        .partition(|v| expected_kids.contains(&kid(v)));
-    let seen: Vec<String> = listing.versions.iter().map(kid).collect();
-    let missing = expected_kids
-        .iter()
-        .filter(|k| !seen.contains(k))
-        .cloned()
-        .collect();
-    Ok(Pinned {
-        signing: signing.clone(),
-        others,
-        ignored,
-        missing,
-    })
 }
 
 /// The longest one signature waits: every attempt's `timeout_ms` and the longest pause between
@@ -288,13 +193,25 @@ impl<B: Backend> Link<B> {
     ///
     /// # Errors
     ///
-    /// When the thread or its runtime cannot be started.
+    /// When one signature could wait more than [`MAX_WAIT_MS`], whatever the backend's own check
+    /// of its section let through, or could not be asked for at all (`timeout_ms` or
+    /// `max_attempts` 0); and when the thread or its runtime cannot be started.
     pub(super) fn start(
         backend: B,
         timeout_ms: u64,
         max_attempts: u32,
         metrics: Option<Arc<Metrics>>,
     ) -> anyhow::Result<Arc<Self>> {
+        let wait = max_wait(timeout_ms, max_attempts);
+        if timeout_ms == 0 || max_attempts == 0 || wait > Duration::from_millis(MAX_WAIT_MS) {
+            anyhow::bail!(
+                "the {} signer's timeout_ms {timeout_ms} and max_attempts {max_attempts} let one \
+                 signature wait {} ms; both must be at least 1, and the wait at most \
+                 {MAX_WAIT_MS} ms",
+                B::NAME,
+                wait.as_millis()
+            );
+        }
         Self::start_at(
             backend,
             timeout_ms,
@@ -497,8 +414,7 @@ impl Drop for ProbeGuard<'_> {
 /// public keys of the other versions `expected_kids` lists.
 pub(crate) struct Signer<B: Backend> {
     link: Arc<Link<B>>,
-    signing: KeyVersion<B::Version>,
-    others: Vec<KeyVersion<B::Version>>,
+    keys: Pinned<B::Version>,
     label: String,
     /// One fail-fast window per [`SignatureClass`], in the order of [`SignatureClass::ALL`].
     windows: [Mutex<FailFast>; 2],
@@ -507,20 +423,19 @@ pub(crate) struct Signer<B: Backend> {
 }
 
 impl<B: Backend> Signer<B> {
-    /// The signer of the versions [`pin`] let through. `label` names the key in logs. With a
+    /// The signer of the versions [`super::pins::pin`] let through, which is the only way to
+    /// have a [`Pinned`]. `label` names the key in logs. With a
     /// `share`, every request takes a slot of its limiter; several signers may hold shares of
     /// one limiter.
     pub(super) fn new(
         link: Arc<Link<B>>,
-        signing: KeyVersion<B::Version>,
-        others: Vec<KeyVersion<B::Version>>,
+        keys: Pinned<B::Version>,
         label: String,
         share: Option<Share>,
     ) -> Self {
         Self {
             link,
-            signing,
-            others,
+            keys,
             label,
             windows: Default::default(),
             share,
@@ -529,13 +444,13 @@ impl<B: Backend> Signer<B> {
 
     /// The version that signs.
     pub(crate) fn signing_version(&self) -> &KeyVersion<B::Version> {
-        &self.signing
+        self.keys.signing()
     }
 
     /// The key's other pinned versions (older ones, and newer ones when the config pins an
     /// older one): trusted for verification, never used to sign.
     pub(crate) fn other_versions(&self) -> &[KeyVersion<B::Version>] {
-        &self.others
+        self.keys.others()
     }
 
     /// The key's name, for logs.
@@ -608,7 +523,7 @@ impl<B: Backend> Signer<B> {
         deadline: Instant,
     ) -> Result<Vec<u8>, SignerError> {
         let input: Arc<[u8]> = message.into();
-        let version = &self.signing.version;
+        let version = &self.signing_version().version;
         self.link
             .call_by(
                 |link, by| {
@@ -619,7 +534,7 @@ impl<B: Backend> Signer<B> {
                 || self.slot(class, deadline).is_some(),
             )
             .and_then(|sig| {
-                let ok = UnparsedPublicKey::new(&ED25519, &self.signing.public_key)
+                let ok = UnparsedPublicKey::new(&ED25519, &self.signing_version().public_key)
                     .verify(message, &sig)
                     .is_ok();
                 if ok {
@@ -648,7 +563,7 @@ impl<B: Backend> Signer<B> {
             tracing::warn!(
                 target: LOG_TARGET,
                 key = %self.label,
-                version = &self.signing.version,
+                version = &self.signing_version().version,
                 class = class.label(),
                 kind = e.kind.label(),
                 error = %e.detail,
@@ -666,7 +581,7 @@ impl<B: Backend> ExternalSigner for Signer<B> {
     }
 
     fn public_key(&self) -> [u8; 32] {
-        self.signing.public_key
+        self.signing_version().public_key
     }
 
     fn is_deterministic(&self) -> bool {
@@ -755,6 +670,7 @@ impl<B: Backend> ExternalSigner for Signer<B> {
 #[cfg(test)]
 mod tests {
     use super::super::limiter::{Limiter, ManualTime};
+    use super::super::pins::{kid, pin};
     use super::*;
     use ring::signature::KeyPair as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -800,6 +716,23 @@ mod tests {
         assert!(settle(true, last));
         assert_eq!(admit(last), Gate::Ask);
     }
+
+    /// The bound on one signature is the core's: no backend can start with a longer one, even
+    /// one whose own checks forgot it.
+    #[test]
+    fn no_backend_starts_with_a_longer_wait() {
+        let start = |timeout_ms, attempts| {
+            Link::start(Memory::new(ManualTime::new()), timeout_ms, attempts, None).map(|_| ())
+        };
+        for (timeout_ms, attempts) in [(2_500, 1), (1_200, 2), (1, 5)] {
+            start(timeout_ms, attempts).unwrap();
+        }
+        for (timeout_ms, attempts) in [(2_501, 1), (1_201, 2), (u64::MAX, 5), (0, 1), (1, 0)] {
+            let e = start(timeout_ms, attempts).unwrap_err().to_string();
+            assert!(e.contains("at most 2500 ms"), "{e}");
+        }
+    }
+
     /// What [`Memory`] answers to one request.
     #[derive(Clone, Copy)]
     enum Answer {
@@ -817,6 +750,21 @@ mod tests {
         answers: Mutex<Vec<Answer>>,
         asked: AtomicUsize,
         refreshed: AtomicUsize,
+    }
+
+    impl Memory {
+        fn new(time: Arc<ManualTime>) -> Self {
+            let rng = ring::rand::SystemRandom::new();
+            let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+            Self {
+                key: ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap(),
+                time,
+                takes: Mutex::default(),
+                answers: Mutex::default(),
+                asked: AtomicUsize::new(0),
+                refreshed: AtomicUsize::new(0),
+            }
+        }
     }
 
     /// The longest message [`Memory`] signs.
@@ -894,18 +842,8 @@ mod tests {
         }
 
         fn with(share: Option<Share>, time: Arc<ManualTime>, attempts: u32) -> Self {
-            let rng = ring::rand::SystemRandom::new();
-            let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-            let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-            let public_key = key.public_key().as_ref().try_into().unwrap();
-            let memory = Memory {
-                key,
-                time: time.clone(),
-                takes: Mutex::default(),
-                answers: Mutex::default(),
-                asked: AtomicUsize::new(0),
-                refreshed: AtomicUsize::new(0),
-            };
+            let memory = Memory::new(time.clone());
+            let public_key = memory.key.public_key().as_ref().try_into().unwrap();
             let metrics = Metrics::new();
             let millis = u64::try_from(TIMEOUT.as_millis()).unwrap();
             let link = Link::start_at(
@@ -916,12 +854,19 @@ mod tests {
                 time.clone(),
             )
             .unwrap();
-            let signing = KeyVersion {
-                version: 1,
-                public_key,
+            let listing = Listing {
+                latest: 1,
+                versions: vec![KeyVersion {
+                    version: 1,
+                    public_key,
+                }],
+            };
+            let kids = [kid(&listing.versions[0])];
+            let Ok(keys) = pin(&Wanted::Latest, &kids, &listing) else {
+                panic!("the one version is pinned");
             };
             Self {
-                signer: Signer::new(link, signing, Vec::new(), "k".into(), share),
+                signer: Signer::new(link, keys, "k".into(), share),
                 time,
                 metrics,
             }

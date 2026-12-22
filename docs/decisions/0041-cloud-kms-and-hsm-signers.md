@@ -16,7 +16,9 @@ Which of these can hold attenuo's key, what should the key service sign (every t
 
 This revision follows an architecture review of the first draft. The review found that the AWS message limit bites ordinary tokens, not only deep chains, that checkpoints share the quota and the fail-fast window with tokens, and several errors about the code. Each point was checked against the code; where this ADR now differs from the first draft, it says why.
 
-### What exists today (read from the code)
+### What existed when this was written (read from the code on 2026-12-09)
+
+The [plan](../design/kms-signer-plan.md) says what has changed since: `vault_signer.rs` is now `external_signer/`, with the shared core apart from the Vault calls (PR 2a) and a window per signature class (PR 2b).
 
 - **One key signs everything.** The issuer key signs access tokens (JWS, `alg` `EdDSA`: `Header::new(Algorithm::EdDSA)` in `crates/attenuo-token/src/issuer.rs`), the originating-user signature `ou_sig`, approval tokens, audit checkpoints and prune anchors. The audit chain is signed through `issuer.detached_signer()`, handed to `open_storage` in `crates/attenuo-server/src/state.rs` (around line 484): that is the seam where a separate audit key would go.
 - **A token carries every hop's full capability set.** `Hop` in `crates/attenuo-core/src/chain.rs` holds `agent`, `capabilities`, `issued_at`, `expires_at` and `lease`; `Claims` in `crates/attenuo-token/src/claims.rs` adds `iss`, `aud`, `resources`, `sub`, a nested `act` per hop, `jti`, `iat`, `exp`, `typ`, `ou_sig`, `ou_sig_v`, `ou_kid` and `cnf`. A hop may hold up to `MAX_CAPABILITIES` = 1,024 capabilities (`crates/attenuo-core/src/capability.rs`). `[issuer] max_depth` defaults to 8 and has no upper bound in `config.rs`. The verified-token cache already allows 16 KiB entries ([performance](../design/performance.md)).
