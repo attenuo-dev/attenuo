@@ -55,6 +55,21 @@ export function b64urlDecode(part: string): Uint8Array<ArrayBuffer> {
   return out;
 }
 
+/** Strict unpadded base64url: no padding, no stray characters, no non-zero trailing bits. */
+export function b64urlStrict(text: string): Uint8Array | undefined {
+  if (!/^[A-Za-z0-9_-]*$/.test(text) || text.length % 4 === 1) return undefined;
+  let raw: Uint8Array;
+  try {
+    raw = b64urlDecode(text);
+  } catch {
+    return undefined;
+  }
+  let binary = "";
+  for (const b of raw) binary += String.fromCharCode(b);
+  const again = btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return again === text ? raw : undefined;
+}
+
 function decodeJsonPart(part: string): Record<string, unknown> {
   let v: unknown;
   try {

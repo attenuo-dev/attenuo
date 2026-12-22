@@ -685,7 +685,7 @@ fn read_chain(source: &Source, now: OffsetDateTime) -> Result<ChainImport, Tenan
                 e.seq
             ));
         }
-        if e.record.format_version() != attenuo_core::RECORD_FORMAT_FIRST {
+        if e.format_version() != attenuo_core::RECORD_FORMAT_FIRST {
             return bad(format!(
                 "the record at seq {} is of a record format past the first",
                 e.seq

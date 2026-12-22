@@ -849,6 +849,7 @@ pub fn enable_record(
         tenant: None,
         tenancy: Some(info),
         access: None,
+        encryption: None,
     }
 }
 

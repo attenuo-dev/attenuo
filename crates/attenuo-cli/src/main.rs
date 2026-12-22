@@ -1756,6 +1756,13 @@ fn verify_lines(resp: &Value) -> Vec<String> {
             resp["first_bad_seq"], resp["entries"]
         ));
     }
+    // What is sealed was not read, so an OK does not speak for it.
+    if let Some(n) = resp["sealed_entries"].as_u64().filter(|n| *n > 0) {
+        out.push(format!(
+            "sealed entries: {n}. Their hashes, links and clear headers were checked, not what \
+             is sealed in them: that needs the key"
+        ));
+    }
     let n = resp["checkpoints"].as_u64().unwrap_or(0);
     match resp["last_signed_seq"].as_u64() {
         Some(seq) => out.push(format!(

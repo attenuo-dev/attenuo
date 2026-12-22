@@ -1,0 +1,263 @@
+//! Sealed entries in a chain, as they are read without the key (ADR-0040 section 2): what the
+//! clear header of an envelope gives as a [`DecisionRecord`], and the rule on clear entries
+//! after a sealed one.
+//!
+//! A chain that holds a sealed entry has no clear entry after it but two kinds, each of one
+//! fixed form:
+//!
+//! 1. a **key record** ([`key_record`]): a data key or an index key taken into use;
+//! 2. a **header-only record**: a denial while the tenant's key is unavailable
+//!    ([`header_only_denial`]), or an operator's lease revocation at such a time
+//!    ([`header_only_revocation`]). It holds the id, the time, the kind, the decision, a fixed
+//!    reason, the lease ids and, of a denial, the chain id; and of a revocation the operator,
+//!    the server and the tool in the clear. Nothing else.
+//!
+//! [`clear_after_sealed`] decides it by making the record again from its free members and
+//! comparing the two whole, so a member outside the form is found whichever it is. The rule
+//! looks at the entries only: no position is stored, so nothing in the database can move it.
+
+use attenuo_core::digest::sha256_json;
+use attenuo_core::{AgentId, Decision, DecisionRecord, EncryptionInfo, LeaseId, RecordKind};
+use serde_json::Value;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::key_rows::{
+    valid_commitment, valid_kek_backend, valid_kek_ref, valid_key_id, valid_node_id,
+};
+use crate::log::AuditEntry;
+use crate::seal::{RecordHeader, SealError, MAX_ROW_KEY_INT};
+
+/// The tool of the record of a data key taken into use.
+pub const DEK_CREATED_TOOL: &str = "encryption.dek_created";
+/// The tool of the record of an index key taken into use.
+pub const INDEX_KEY_CREATED_TOOL: &str = "encryption.index_key_created";
+/// The tools of the key records whose form is fixed so far. ADR-0040 section 2 names more; each
+/// gets its form with the code that writes it, and until then a clear record of that tool after
+/// a sealed entry is a break like any other.
+pub const KEY_RECORD_TOOLS: [&str; 2] = [DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL];
+
+/// The reason of a denial recorded while the tenant's key is unavailable.
+pub const KEY_UNAVAILABLE_REASON: &str = "encryption_key_unavailable";
+
+/// The tool of an operator's lease revocation.
+const REVOKE_TOOL: &str = "admin.lease.revoke";
+const SERVER: &str = "attenuo";
+const ADMIN_ACTION: &str = "admin_action";
+const ADMIN_SUBJECT: &str = "urn:attenuo:admin";
+/// The longest name after [`ADMIN_SUBJECT`] and its `:`.
+const MAX_ADMIN_NAME: usize = 256;
+
+/// The record with `id`, `at`, `kind`, `decision` and `reason`, and every other member empty.
+fn empty_record(
+    id: Uuid,
+    at: OffsetDateTime,
+    kind: RecordKind,
+    decision: Decision,
+    reason: &str,
+) -> DecisionRecord {
+    DecisionRecord {
+        id,
+        at,
+        kind,
+        chain_id: None,
+        decision,
+        reason: reason.to_owned(),
+        originating_subject: String::new(),
+        agents: Vec::new(),
+        chain_depth: 0,
+        chain_digest: String::new(),
+        leases: Vec::new(),
+        server: String::new(),
+        tool: String::new(),
+        arguments_digest: String::new(),
+        session_id: None,
+        policy_ids: Vec::new(),
+        policy_source: None,
+        dpop_bound: false,
+        cert_bound: false,
+        decision_id: None,
+        result: None,
+        labels: None,
+        approval: None,
+        budget: None,
+        usage: None,
+        search: None,
+        id_jag_ceiling: None,
+        upstream_credential: None,
+        single_writer: None,
+        tenant: None,
+        tenancy: None,
+        access: None,
+        encryption: None,
+    }
+}
+
+/// What the clear header of a sealed record says, as a record: its id, time, kind, decision,
+/// reason, chain id, lease ids and tenant as they are, the header's keyed tags in place of the
+/// subject, the agents, the server and the tool, and every other member empty. It is not the
+/// sealed record, and its canonical JSON is not what the chain hashes.
+///
+/// # Errors
+///
+/// [`SealError::Malformed`] when the id, the time, the kind or the decision is not one a record
+/// has, written as a record writes it.
+pub fn header_record(header: &RecordHeader) -> Result<DecisionRecord, SealError> {
+    let id = Uuid::parse_str(&header.id)
+        .ok()
+        .filter(|id| id.to_string() == header.id)
+        .ok_or(SealError::Malformed("id"))?;
+    let at = OffsetDateTime::parse(&header.at, &Rfc3339)
+        .ok()
+        .filter(|at| at.format(&Rfc3339).is_ok_and(|text| text == header.at))
+        .ok_or(SealError::Malformed("at"))?;
+    let kind: RecordKind = header
+        .kind
+        .parse()
+        .map_err(|_| SealError::Malformed("kind"))?;
+    let decision = match header.decision.as_str() {
+        "allow" => Decision::Allow,
+        "deny" => Decision::Deny,
+        _ => return Err(SealError::Malformed("decision")),
+    };
+    Ok(DecisionRecord {
+        chain_id: header.chain_id.clone(),
+        originating_subject: header.subject.clone(),
+        agents: header.agents.iter().cloned().map(AgentId).collect(),
+        leases: header.leases.iter().cloned().map(LeaseId).collect(),
+        server: header.server.clone(),
+        tool: header.tool.clone(),
+        tenant: header.tenant.clone(),
+        ..empty_record(id, at, kind, decision, &header.reason)
+    })
+}
+
+/// The record of a key taken into use: an allowed admin record of the server, `tool` one of
+/// [`KEY_RECORD_TOOLS`], made by `subject` (`urn:attenuo:admin`, or that, `:` and a name).
+/// `at` is when the key went into use. The store sets its tenant.
+pub fn key_record(
+    tool: &str,
+    info: EncryptionInfo,
+    subject: &str,
+    id: Uuid,
+    at: OffsetDateTime,
+) -> DecisionRecord {
+    DecisionRecord {
+        originating_subject: subject.to_owned(),
+        chain_digest: sha256_json(&Value::Null),
+        server: SERVER.to_owned(),
+        tool: tool.to_owned(),
+        arguments_digest: sha256_json(&info),
+        encryption: Some(info),
+        ..empty_record(id, at, RecordKind::Admin, Decision::Allow, ADMIN_ACTION)
+    }
+}
+
+/// A denial recorded while the tenant's key is unavailable: what the header of the sealed
+/// record would show in the clear, and nothing else. The store sets its tenant.
+pub fn header_only_denial(
+    kind: RecordKind,
+    chain_id: Option<String>,
+    leases: Vec<LeaseId>,
+    id: Uuid,
+    at: OffsetDateTime,
+) -> DecisionRecord {
+    DecisionRecord {
+        chain_id,
+        leases,
+        ..empty_record(id, at, kind, Decision::Deny, KEY_UNAVAILABLE_REASON)
+    }
+}
+
+/// An operator's lease revocation recorded while the tenant's key is unavailable: the lease
+/// ids and the operator's `subject`, and nothing of what was asked. The store sets its tenant.
+pub fn header_only_revocation(
+    subject: &str,
+    leases: Vec<LeaseId>,
+    id: Uuid,
+    at: OffsetDateTime,
+) -> DecisionRecord {
+    let kind = RecordKind::LeaseRevoke;
+    DecisionRecord {
+        leases,
+        originating_subject: subject.to_owned(),
+        server: SERVER.to_owned(),
+        tool: REVOKE_TOOL.to_owned(),
+        ..empty_record(id, at, kind, Decision::Allow, ADMIN_ACTION)
+    }
+}
+
+/// Whether `subject` is an operator's or the server's own under the admin name:
+/// `urn:attenuo:admin`, or that, `:` and 1 to 256 of `A-Z a-z 0-9 . _ : -`.
+fn is_admin_subject(subject: &str) -> bool {
+    subject.strip_prefix(ADMIN_SUBJECT).is_some_and(|rest| {
+        rest.is_empty()
+            || rest.strip_prefix(':').is_some_and(|name| {
+                (1..=MAX_ADMIN_NAME).contains(&name.len())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+            })
+    })
+}
+
+/// Whether each member of a key record's `encryption` is of the form the store's key rows
+/// have. The epoch is below 2^53, so that a reader whose numbers are doubles holds it exactly.
+fn is_key_info(i: &EncryptionInfo) -> bool {
+    valid_key_id(&i.key_id)
+        && valid_commitment(&i.commitment)
+        && valid_kek_backend(&i.kek_backend)
+        && valid_kek_ref(&i.kek_ref)
+        && i.kek_version > 0
+        && valid_node_id(&i.node)
+        && i.epoch < MAX_ROW_KEY_INT
+}
+
+/// Whether the clear record `r` may follow a sealed entry: it is a key record or a header-only
+/// record, member for member (the module's text). Its `tenant` is not looked at here: the walk
+/// checks it against the chain for every record.
+pub fn clear_after_sealed(r: &DecisionRecord) -> bool {
+    let want = match (&r.encryption, r.kind, &r.decision) {
+        (Some(info), ..) => {
+            if !KEY_RECORD_TOOLS.contains(&r.tool.as_str())
+                || !is_key_info(info)
+                || !is_admin_subject(&r.originating_subject)
+            {
+                return false;
+            }
+            key_record(&r.tool, info.clone(), &r.originating_subject, r.id, r.at)
+        }
+        (None, kind, Decision::Deny) => {
+            header_only_denial(kind, r.chain_id.clone(), r.leases.clone(), r.id, r.at)
+        }
+        (None, RecordKind::LeaseRevoke, Decision::Allow) => {
+            if !is_admin_subject(&r.originating_subject) {
+                return false;
+            }
+            header_only_revocation(&r.originating_subject, r.leases.clone(), r.id, r.at)
+        }
+        _ => return false,
+    };
+    *r == DecisionRecord {
+        tenant: r.tenant.clone(),
+        ..want
+    }
+}
+
+/// The rule on clear entries after a sealed one, as a walk applies it, entry by entry. Kept
+/// across the pages of one walk and across the files of one log.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AfterSealed(bool);
+
+impl AfterSealed {
+    /// Whether `e` may come next.
+    pub(crate) fn allows(self, e: &AuditEntry) -> bool {
+        !self.0 || e.is_sealed() || clear_after_sealed(&e.record)
+    }
+
+    /// `e` was walked.
+    pub(crate) fn passed(&mut self, e: &AuditEntry) {
+        self.0 |= e.is_sealed();
+    }
+}

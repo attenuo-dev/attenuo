@@ -520,12 +520,7 @@ mod tests {
                 .last()
                 .map_or(e.prev_hash.clone(), |p| p.entry_hash.clone());
             let entry_hash = crate::log::compute_entry_hash(e.seq, &prev, &r);
-            rewritten.push(crate::log::AuditEntry {
-                seq: e.seq,
-                prev_hash: prev,
-                record: r,
-                entry_hash,
-            });
+            rewritten.push(crate::log::AuditEntry::clear(e.seq, prev, r, entry_hash));
         }
         assert_eq!(verify(&b, &rewritten).first_bad_seq, Some(1));
         // The default chain takes neither.

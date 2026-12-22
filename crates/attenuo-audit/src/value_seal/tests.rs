@@ -21,6 +21,7 @@ const TENANT: &str = "acme";
 type Row = BTreeMap<&'static str, Option<Vec<u8>>>;
 
 /// One table: two row keys, how a row is written and how it is read. A row's content
+/// holds the marker it is written with.
 struct Table {
     name: &'static str,
     keys: [&'static str; 2],
@@ -563,14 +564,42 @@ fn a_sealed_value_with_no_sealer_is_refused() {
     each_column(|t, c| {
         let row = clear(t, t.keys[0], "zq");
         let one = with(&row, c, &sealed(&s, t, t.keys[0], "zq")[c.column]);
-        for values_sealed in [false, true] {
-            assert_refused(
-                read(None, values_sealed, t, t.keys[0], &one),
-                c,
-                "no sealer",
-            );
+        // The arguments are judged by the hash beside them (the test below).
+        if c.column != "arguments" {
+            for values_sealed in [false, true] {
+                let got = read(None, values_sealed, t, t.keys[0], &one);
+                assert_refused(got, c, "no sealer");
+            }
         }
     });
+}
+
+/// With no sealer the call hash says what the arguments are: beside a hash they are a
+/// caller's content, whatever they look like, and beside a tag they are never read.
+#[test]
+fn with_no_sealer_the_call_hash_says_whether_the_arguments_are_clear() {
+    let s = TestSealer::new(TENANT);
+    let ready = s.prepare().unwrap();
+    let sealed = ValueWriter::new(TENANT, Some(&*ready))
+        .approval(&approval("approval-1", "zq"))
+        .unwrap();
+    let clear = ValueWriter::new(TENANT, None);
+    let reader = ValueReader::new(TENANT, None, false).unwrap();
+    for arguments in [
+        serde_json::from_str(&sealed.arguments).unwrap(),
+        json!({ "sealed": "attenuo-sealed-x" }),
+        json!({ "ct": "A", "sealed": SEALED_VALUE_V1 }),
+    ] {
+        let mut like = approval("approval-1", "zq");
+        like.arguments = arguments;
+        let mut cells = clear.approval(&like).unwrap();
+        let read = reader.approval("approval-1", &cells).unwrap();
+        assert_eq!(read.arguments, like.arguments);
+        cells.call_hash.clone_from(&sealed.call_hash);
+        let e = reader.approval("approval-1", &cells).err().unwrap();
+        assert!(matches!(e, AuditError::Sealing { .. }), "{e}");
+    }
+    assert!(reader.approval("approval-1", &sealed).is_err());
 }
 
 /// Texts that are damaged, or of another sealed form, made from `envelope`.
@@ -581,6 +610,12 @@ fn broken(envelope: &str) -> Vec<(&'static str, String)> {
         ("an extra member", v.to_string()),
         ("a space", envelope.replacen(':', ": ", 1)),
         ("cut short", envelope[..envelope.len() - 1].to_owned()),
+        (
+            "cut within its mark",
+            envelope[..envelope.len() - 2].to_owned(),
+        ),
+        ("cut in half", envelope[..envelope.len() / 2].to_owned()),
+        ("only its start", envelope[..8].to_owned()),
         ("its start cut", envelope[1..].to_owned()),
         ("text after it", format!("{envelope} ")),
         (
@@ -631,7 +666,9 @@ fn a_broken_envelope_is_never_clear() {
             let clear = with(&clear(t, t.keys[0], "zq"), c, &some(bad));
             assert_refused(read(Some(&s), true, t, t.keys[0], &sealed), c, what);
             assert_refused(read(Some(&s), false, t, t.keys[0], &clear), c, what);
-            assert_refused(read(None, false, t, t.keys[0], &clear), c, what);
+            if c.column != "arguments" {
+                assert_refused(read(None, false, t, t.keys[0], &clear), c, what);
+            }
         }
     });
 }
@@ -700,8 +737,6 @@ fn a_clear_value_of_the_form_of_a_sealed_one_is_not_written() {
     let tag = ready.tag(TagField::Subject, "alice").unwrap().tag;
     let clear = ValueWriter::new(TENANT, None);
     let mut like = approval("approval-1", "zq");
-    like.arguments = serde_json::from_str(&envelope).unwrap();
-    assert!(clear.approval(&like).is_err());
     like.arguments = json!({ "body": envelope });
     clear.approval(&like).unwrap();
     like.arguments = json!({ "note": SEALED_VALUE_V1 });
@@ -825,6 +860,13 @@ fn a_lookup_covers_every_index_key_and_the_clear_value_while_it_is_read() {
     assert_eq!(lookup(Some(&s as &dyn TenantSealer), false), both);
     assert_eq!(lookup(None, false), ["alice"]);
     assert_eq!(lookup(None, true), ["alice"]);
+
+    // A name of the form of a tag does not match the rows of the user whose tag it is.
+    let reader = ValueReader::new(TENANT, Some(&s), false).unwrap();
+    let alices = &tags[0];
+    let found = reader.lookup(TagField::Subject, alices, true).unwrap();
+    assert_eq!(found.len(), 2);
+    assert!(!found.contains(alices));
 }
 
 /// What the cells hold is content: their `Debug` does not show it.
