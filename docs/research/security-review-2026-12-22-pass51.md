@@ -28,7 +28,7 @@ The readers marked a point as one to fix, one for a later part, or a nit. A nit 
 |---|---|---|---|---|
 | SR-600 | Not recorded | read rule | A sealed value that was cut short could read as clear content | Fixed: it is read as broken |
 | SR-601 | Not recorded | ready keys | A key in use was reported as withdrawn when the key service had refused another key of the tenant | Fixed: only getting the keys ready says that a key was withdrawn |
-| SR-602 | Not recorded | old clear rows | A clear row whose arguments look like a sealed value could fail a whole listing | Fixed in part: not in a store without encryption. For a tenant with encryption on, the step that seals old rows has to take such a row (plan PR 13) |
+| SR-602 | Not recorded | old clear rows | A clear row whose arguments look like a sealed value could fail a whole listing | Fixed in part: not in a store without encryption. The rest, for a tenant with encryption on, is open before customer-held keys are turned on |
 | SR-603 | Info | lookup | A lookup by a text of the form of a tag matched another user's rows | Fixed |
 | SR-604 | Info | tests | A test waited for a fixed time | Fixed |
 | SR-605 | Info | docs | A sentence was cut off | Fixed |
