@@ -1006,6 +1006,45 @@ fn one_imports_acknowledgement_stops_no_other_chain() {
     assert!(ours.chain_verify(&b).unwrap().ok);
 }
 
+/// A tenant's chain that cannot take its acknowledgement for another reason takes no other
+/// record either, and the default chain goes on; its next append writes the acknowledgement
+/// first once the store takes it.
+#[test]
+fn a_chain_whose_acknowledgement_waits_takes_no_other_record() {
+    use super::SingleWriterAck;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attenuo.sqlite");
+    let b = t("chain-b");
+    let theirs = SqliteAudit::open(&path).unwrap();
+    theirs.append(record(0)).unwrap();
+    theirs.chain_append(&b, record(0), PLAIN).unwrap();
+    plant_latch(&path, &b, 1);
+    super::single_writer_latch(&path, SingleWriterAck::Head(1)).unwrap();
+    exec(
+        &theirs,
+        &format!(
+            "CREATE TRIGGER no_ack BEFORE INSERT ON tenant_audit \
+             WHEN json_extract(NEW.record_json, '$.tool') = '{}' \
+             BEGIN SELECT RAISE(ABORT, 'not now'); END",
+            super::ACKNOWLEDGE_TOOL
+        ),
+    )
+    .unwrap();
+    let ours = SqliteAudit::open(&path)
+        .unwrap()
+        .with_single_writer()
+        .unwrap();
+    ours.append(record(1)).unwrap();
+    let e = ours.chain_append(&b, record(2), PLAIN).unwrap_err();
+    assert!(e.to_string().contains("not now"), "{e}");
+    assert_eq!(ours.chain_range(&b, 2, 10).unwrap().len(), 0);
+    exec(&theirs, "DROP TRIGGER no_ack").unwrap();
+    ours.chain_append(&b, record(3), PLAIN).unwrap();
+    let own = ours.chain_range(&b, 2, 10).unwrap();
+    assert_eq!(own.len(), 2, "{own:?}");
+    assert_eq!(own[0].record.tool, super::ACKNOWLEDGE_TOOL);
+}
+
 /// The marker a latch on `chain`'s head leaves in the file.
 fn plant_latch(path: &std::path::Path, chain: &TenantId, found: u64) {
     let marker = serde_json::json!({

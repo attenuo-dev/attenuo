@@ -1781,3 +1781,24 @@ async fn a_hold_takes_only_the_keys_that_were_checked() {
     assert_eq!(held, ["gamma"]);
     assert!(next["gamma"].keys().is_err());
 }
+
+/// A tenants reload finds a served tenant's key among the keys of another tenant's import, one
+/// made after the tenant got its key: the tenant is held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenants_reload_holds_a_served_tenant_whose_key_an_import_brings() {
+    let (f, _) = Fixture::new().pending();
+    let source = attenuo_token::Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    tenant_with_key(&f, "zeta", &source.private_key_pem());
+    let state = std::sync::Arc::new(tokio::task::block_in_place(|| f.start()).unwrap());
+    let zeta = TenantId::parse("zeta").unwrap();
+    assert!(state.tenants().routable(&zeta).is_some());
+    imported_by_hand(&f, &source, |_| {});
+    reload_tenants(&state).await;
+    let entry = state.tenants().tenant_keys("zeta").unwrap();
+    let Err(why) = entry.keys() else {
+        panic!("zeta is held");
+    };
+    assert_eq!(why.code(), "tenant_key_shared", "{why}");
+    assert!(state.tenants().routable(&zeta).is_none());
+    assert_eq!(state.unscoped_audit().chain_signer_kid(&zeta), None);
+}
