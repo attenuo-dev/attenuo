@@ -54,12 +54,12 @@ PR 7 (GCP token) ---------------------------+--> PR 8 (GCP KMS) ---------+--> PR
 PR 2b --> PR 10 (PKCS#11)
 PR 11 (approval cache) independent
 PR 12 (docs, runbooks, live runs) last of these
-ADR-0047, PR 4, PR 6, PR 8, PR 10, PR 11 --> PR 13 (tokens signed directly with ES256)
+ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or PR 10), 13e
 ```
 
 1. PR 0, PR 1, PR 2a, PR 5, PR 7 and PR 11 can start at once.
 2. PR 3 and PR 4 need PR 2b. PR 6 needs PR 3, PR 4, PR 5 and the gate. PR 8 needs PR 3, PR 4 and PR 7.
-3. PR 9a needs PR 6; PR 9b needs PR 8. PR 10 needs PR 2b. PR 12 is last of these: it does not wait for PR 13. PR 13 needs ADR-0047 accepted, PR 4, PR 6, PR 8, PR 10 and PR 11.
+3. PR 9a needs PR 6; PR 9b needs PR 8. PR 10 needs PR 2b. PR 12 is last of these: it does not wait for PR 13. PR 13 (tokens signed directly with ES256) needs ADR-0047 accepted. Its step for AWS, 13c, needs PR 4, PR 6 and PR 11, and waits for neither PR 8 nor PR 10. 13d needs the backend it is for.
 
 ### PR 0. A live probe against real accounts
 
@@ -185,6 +185,6 @@ ADR-0047, PR 4, PR 6, PR 8, PR 10, PR 11 --> PR 13 (tokens signed directly with 
 ### PR 13. Tokens signed directly by the key service, with ES256. Security review.
 
 - **Scope.** Opt-in: `token_signing = "direct"` on AWS KMS with an `ECC_NIST_P256` key for tokens, for organisations that allow no token key outside the KMS or an HSM. The design and the split into steps 13a to 13e are in [ADR-0047](../decisions/0047-tokens-signed-with-es256.md): verifiers first, then the issuer, then AWS, then PKCS#11 and Google Cloud KMS, and last the audit chain, which Azure and Google's HSM keys need. The audit chain stays Ed25519 on AWS.
-- **Why last.** A second algorithm touches the server, the proxy, both SDKs and `ou_sig`. PR 6, PR 8 and PR 10 can be used without it.
+- **Why last.** A second algorithm touches the server, the proxy, both SDKs and `ou_sig`. The backends of PR 6, PR 8 and PR 10 can be used without it.
 - **Until then.** AWS CloudHSM through PR 10 is the one route on AWS with no token key outside an HSM, in non-FIPS mode only.
 - **Must not break.** A verifier that knows only Ed25519 refuses an ES256 token and does not guess. A server with an Ed25519 key issues the same bytes as before.
