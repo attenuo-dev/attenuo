@@ -372,10 +372,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// mounted there later is seen only by a read that begins after it.
 const READ_GIVEN_UP_AFTER: Duration = Duration::from_secs(30);
 
-/// How long a read may take that began after `given_up` others had been given up in a row:
-/// twice as long for each, and at most 32 minutes, since each of them can keep a thread for good.
-fn patience(given_up: u32) -> Duration {
-    READ_GIVEN_UP_AFTER * (1 << given_up.min(6))
+/// How long a read may take that begins while `hung` others, given up, have not ended: twice as
+/// long for each, and at most 32 minutes, since each of them can keep a thread for good.
+fn patience(hung: u32) -> Duration {
+    READ_GIVEN_UP_AFTER * (1 << hung.min(6))
 }
 
 /// The token in use and how it is read again, shared with the thread that reads.
@@ -384,15 +384,22 @@ struct Tokens {
     /// The read under way. Held only to look at it and to put its result in place, never while
     /// the source is read, so a source that hangs holds up nothing here. Taken before
     /// `current` when both are.
-    reading: Mutex<Option<Arc<Reading>>>,
+    reading: Mutex<Reads>,
     source: Option<TokenReader>,
 }
 
+/// The reads of the token's source that have not ended.
+#[derive(Default)]
+struct Reads {
+    /// The one that counts, and when it is given up.
+    under_way: Option<(Arc<Reading>, Instant)>,
+    /// How many were given up and still hold their thread.
+    hung: u32,
+}
+
 /// One read of the token's source, for everyone who waits for it.
+#[derive(Default)]
 struct Reading {
-    /// When it is given up if it has not ended, and how many before it were, in a row.
-    until: Instant,
-    given_up: u32,
     outcome: Mutex<Option<TokenRefresh>>,
     /// Wakes the threads that wait, `ended` the tasks.
     done: Condvar,
@@ -400,17 +407,6 @@ struct Reading {
 }
 
 impl Reading {
-    /// A read that begins now, after `given_up` others in a row were given up.
-    fn begin(given_up: u32) -> Self {
-        Self {
-            until: Instant::now() + patience(given_up),
-            given_up,
-            outcome: Mutex::default(),
-            done: Condvar::new(),
-            ended: Notify::new(),
-        }
-    }
-
     fn end(&self, outcome: TokenRefresh) {
         *lock(&self.outcome) = Some(outcome);
         self.done.notify_all();
@@ -461,24 +457,31 @@ impl Tokens {
         if self.source.is_none() {
             return Err(TokenRefresh::NoSource);
         }
-        let mut reading = lock(&self.reading);
+        let mut reads = lock(&self.reading);
         if !self.current().is(refused) {
             return Err(TokenRefresh::Replaced);
         }
-        let given_up = match &*reading {
-            Some(under_way) if Instant::now() < under_way.until => {
-                return Ok(Arc::clone(under_way));
-            }
-            Some(hung) => hung.given_up.saturating_add(1),
-            None => 0,
+        let now = Instant::now();
+        let overdue = match &reads.under_way {
+            Some((read, until)) if now < *until => return Ok(Arc::clone(read)),
+            Some((read, _)) => Some(Arc::clone(read)),
+            None => None,
         };
-        let started = Arc::new(Reading::begin(given_up));
+        let started = Arc::new(Reading::default());
         let (tokens, read) = (Arc::clone(self), Arc::clone(&started));
         std::thread::Builder::new()
             .name("attenuo-vault-token".into())
             .spawn(move || tokens.read_source(&read))
             .map_err(|e| TokenRefresh::Failed(format!("starting the thread that reads it: {e}")))?;
-        *reading = Some(Arc::clone(&started));
+        if overdue.is_some() {
+            reads.hung = reads.hung.saturating_add(1);
+        }
+        reads.under_way = Some((Arc::clone(&started), now + patience(reads.hung)));
+        drop(reads);
+        if let Some(given_up) = overdue {
+            // Those who still wait for it come back here and wait for the new one.
+            given_up.end(TokenRefresh::StillReading);
+        }
         Ok(started)
     }
 
@@ -492,16 +495,17 @@ impl Tokens {
         let outcome = {
             // Both under one hold: whoever is refused from now on finds the new token, or
             // starts a read of its own.
-            let mut reading = lock(&self.reading);
-            if reading.as_ref().is_some_and(|r| Arc::ptr_eq(r, read)) {
-                *reading = None;
-                match raw {
-                    None => TokenRefresh::NoSource,
-                    Some(Err(why)) => TokenRefresh::Failed(why),
-                    Some(Ok(raw)) => self.put(&raw),
-                }
-            } else {
-                TokenRefresh::StillReading
+            let mut reads = lock(&self.reading);
+            let counts = |(r, _): &(Arc<Reading>, Instant)| Arc::ptr_eq(r, read);
+            if !reads.under_way.as_ref().is_some_and(counts) {
+                reads.hung = reads.hung.saturating_sub(1);
+                return;
+            }
+            reads.under_way = None;
+            match raw {
+                None => TokenRefresh::NoSource,
+                Some(Err(why)) => TokenRefresh::Failed(why),
+                Some(Ok(raw)) => self.put(&raw),
             }
         };
         read.end(outcome);
@@ -625,7 +629,7 @@ impl VaultClient {
             namespace,
             tokens: Arc::new(Tokens {
                 current: Mutex::new(TokenInUse(Arc::new(token))),
-                reading: Mutex::new(None),
+                reading: Mutex::default(),
                 source: c.read_again,
             }),
         })
@@ -644,12 +648,18 @@ impl VaultClient {
     /// thread of its own; calls made while it runs wait for that one. A source that hangs so
     /// costs each call its time until `by`, and holds up no request that does not come here. A
     /// read that has not ended after 30 seconds is given up: the next call starts another, so a
-    /// source that works again is read again. Each further one is given twice the time of the
-    /// one before it, up to 32 minutes, which bounds the threads that hang.
+    /// source that works again is read again. The time is twice as long for each given up before
+    /// that still hangs, up to 32 minutes, which bounds the threads.
     pub fn refresh_token(&self, refused: &TokenInUse, by: Instant) -> TokenRefresh {
-        match self.tokens.read_after(refused) {
-            Ok(read) => blocking(|| read.wait(by)),
-            Err(answer) => answer,
+        loop {
+            let told = match self.tokens.read_after(refused) {
+                Ok(read) => blocking(|| read.wait(by)),
+                Err(answer) => return answer,
+            };
+            // Before its time that is a read given up for a later one: wait for that one.
+            if told != TokenRefresh::StillReading || Instant::now() >= by {
+                return told;
+            }
         }
     }
 
@@ -659,9 +669,15 @@ impl VaultClient {
         refused: &TokenInUse,
         by: Instant,
     ) -> TokenRefresh {
-        match self.tokens.read_after(refused) {
-            Ok(read) => read.wait_in_task(by).await,
-            Err(answer) => answer,
+        loop {
+            let told = match self.tokens.read_after(refused) {
+                Ok(read) => read.wait_in_task(by).await,
+                Err(answer) => return answer,
+            };
+            // As in `refresh_token`.
+            if told != TokenRefresh::StillReading || Instant::now() >= by {
+                return told;
+            }
         }
     }
 
@@ -889,7 +905,7 @@ fn join_errors(errors: &[String]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{channel, Sender};
 
     fn vault_errors(doc: &Value) -> String {
@@ -1112,94 +1128,137 @@ mod tests {
         assert!(client.token().same(&new));
     }
 
+    /// Wait until `what` holds.
+    fn wait_until(what: impl Fn() -> bool) {
+        let by = soon();
+        while !what() {
+            assert!(Instant::now() < by, "it never came to that");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Say that the read under way began so long ago that it is given up.
     fn make_overdue(client: &VaultClient) {
-        let mut reading = lock(&client.tokens.reading);
-        let hung = reading.as_ref().expect("a read is under way");
-        *reading = Some(Arc::new(Reading {
-            until: Instant::now(),
-            given_up: hung.given_up,
-            outcome: Mutex::default(),
-            done: Condvar::new(),
-            ended: Notify::new(),
-        }));
+        let mut reads = lock(&client.tokens.reading);
+        let (_, until) = reads.under_way.as_mut().expect("a read is under way");
+        *until = Instant::now();
+    }
+
+    /// The reads given up that still hang.
+    fn hung(client: &VaultClient) -> u32 {
+        lock(&client.tokens.reading).hung
     }
 
     /// A read that never ends (its mount went away) is given up, and the next refused call
-    /// reads again. What the first one gives if it ends after all is not used.
+    /// reads again. Who still waits for the first one gets what the second one gives, and what
+    /// the first one gives if it ends after all is not used.
     #[test]
     fn a_read_that_never_ends_is_given_up_for_another() {
         let (old, stale, new) = ("a".repeat(24), "c".repeat(24), "b".repeat(24));
         let reads = Arc::new(AtomicUsize::new(0));
         let (release, released) = channel::<()>();
-        let (gone, is_gone) = channel::<()>();
-        let (released, gone) = (Mutex::new(released), Mutex::new(Some(gone)));
+        let released = Mutex::new(released);
         let mut c = config("https://vault.example", &old);
-        let (begun, late, fresh) = (Arc::clone(&reads), stale.clone(), new.clone());
+        let (begun, late, fresh) = (Arc::clone(&reads), stale, new.clone());
         c.read_again = Some(Box::new(move || {
             if begun.fetch_add(1, Ordering::SeqCst) > 0 {
                 return Ok(Zeroizing::new(fresh.clone()));
             }
             let _ = released.lock().unwrap().recv();
-            // Dropped once this read returns: near the end of its thread.
-            let _gone = gone.lock().unwrap().take();
             Ok(Zeroizing::new(late.clone()))
         }));
         let client = VaultClient::new(c).unwrap();
         let refused = client.token();
-        let short = || Instant::now() + Duration::from_millis(5);
-        assert_eq!(
-            client.refresh_token(&refused, short()),
-            TokenRefresh::StillReading
-        );
-        let hung = lock(&client.tokens.reading).clone().unwrap();
-        make_overdue(&client);
-        assert_eq!(client.refresh_token(&refused, soon()), TokenRefresh::New);
+        let long = soon();
+        std::thread::scope(|s| {
+            let first = s.spawn(|| client.refresh_token(&refused, long));
+            let task = s.spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(client.refresh_token_in_task(&refused, long))
+            });
+            wait_until(|| reads.load(Ordering::SeqCst) == 1);
+            make_overdue(&client);
+            let told = [
+                client.refresh_token(&refused, soon()),
+                first.join().unwrap(),
+                task.join().unwrap(),
+            ];
+            for t in &told {
+                assert!(
+                    matches!(t, TokenRefresh::New | TokenRefresh::Replaced),
+                    "{told:?}"
+                );
+            }
+        });
         assert_eq!(reads.load(Ordering::SeqCst), 2);
         assert!(client.token().same(&new));
+        assert_eq!(hung(&client), 1);
 
         release.send(()).unwrap();
-        assert!(is_gone.recv().is_err(), "the first read returned");
-        // `hung` is the read the first thread ends.
-        assert_eq!(hung.wait(soon()), TokenRefresh::StillReading);
-        assert!(lock(&hung.outcome).is_some(), "the first read ended");
+        wait_until(|| hung(&client) == 0);
         assert!(client.token().same(&new), "the older token is not put back");
     }
 
-    /// Reads given up in a row are each given twice the time, so a source that hangs for a day
-    /// keeps some fifty threads and not one for each refused call; a read that ends starts the
-    /// count again.
+    /// Each read given up that still hangs gives the next one twice the time, so a source that
+    /// hangs for a day keeps some fifty threads and not one for each refused call, also when it
+    /// fails or answers between. A read that ends no longer counts.
     #[test]
-    fn each_read_given_up_gives_the_next_more_time() {
+    fn each_read_that_hangs_gives_the_next_more_time() {
         let secs: Vec<u64> = (0..9).map(|n| patience(n).as_secs()).collect();
         assert_eq!(secs, [30, 60, 120, 240, 480, 960, 1920, 1920, 1920]);
         assert_eq!(patience(u32::MAX).as_secs(), 1920);
 
-        let (client, tell, reads) = told_what_it_reads(&"a".repeat(24));
+        // A read hangs until it is told, or fails at once when the test says so.
+        let (tell, told) = channel::<()>();
+        let (told, begun) = (Mutex::new(told), Arc::new(AtomicUsize::new(0)));
+        let fails = Arc::new(AtomicBool::new(false));
+        let mut c = config("https://vault.example", &"a".repeat(24));
+        let (count, fail) = (Arc::clone(&begun), Arc::clone(&fails));
+        c.read_again = Some(Box::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            if !fail.load(Ordering::SeqCst) {
+                let _ = told.lock().unwrap().recv();
+            }
+            Err("no file".into())
+        }));
+        let client = VaultClient::new(c).unwrap();
         let refused = client.token();
-        let given_up = || lock(&client.tokens.reading).as_ref().map(|r| r.given_up);
+        let ask = |by| client.refresh_token(&refused, by);
         let short = || Instant::now() + Duration::from_millis(5);
-        for n in 0..3 {
-            let _ = client.refresh_token(&refused, short());
-            assert_eq!(given_up(), Some(n));
-            // Not overdue: joined.
-            let _ = client.refresh_token(&refused, short());
-            assert_eq!(given_up(), Some(n));
+        let given = |began: Instant| {
+            let reads = lock(&client.tokens.reading);
+            reads.under_way.as_ref().unwrap().1.duration_since(began)
+        };
+        for n in 0..3u32 {
+            let began = Instant::now();
+            for _ in 0..2 {
+                // The second time the read under way is joined.
+                assert_eq!(ask(short()), TokenRefresh::StillReading);
+            }
+            assert_eq!(hung(&client), n);
+            assert!(given(began) >= patience(n), "read {n}");
+            wait_until(|| begun.load(Ordering::SeqCst) == n as usize + 1);
             make_overdue(&client);
         }
-        let _ = client.refresh_token(&refused, short());
-        assert_eq!(given_up(), Some(3));
+        // One that fails at once takes nothing from the count.
+        fails.store(true, Ordering::SeqCst);
+        assert_eq!(ask(soon()), TokenRefresh::Failed("no file".into()));
+        assert_eq!(hung(&client), 3);
+        fails.store(false, Ordering::SeqCst);
+        let began = Instant::now();
+        assert_eq!(ask(short()), TokenRefresh::StillReading);
+        assert!(given(began) >= patience(3));
+        // All of them end.
         for _ in 0..4 {
-            tell.send("a".repeat(24)).unwrap();
+            tell.send(()).unwrap();
         }
-        let by = soon();
-        while given_up().is_some() {
-            assert!(Instant::now() < by, "the read under way never ended");
-            std::thread::yield_now();
-        }
-        assert!(reads.load(Ordering::SeqCst) <= 4);
-        let _ = client.refresh_token(&refused, short());
-        assert_eq!(given_up().unwrap_or(0), 0, "the count starts again");
+        wait_until(|| {
+            let reads = lock(&client.tokens.reading);
+            reads.hung == 0 && reads.under_way.is_none()
+        });
     }
 
     /// Those who wait for a read go on as soon as it ends, on a thread and in a task: a

@@ -489,8 +489,7 @@ impl Vault {
             TokenRefresh::StillReading => {
                 tracing::warn!(
                     target: LOG_TARGET,
-                    error = "token_path has not been read within the signature's time; it is \
-                             used once it is",
+                    error = "token_path has not been read within the signature's time",
                     "[issuer.vault]: re-reading the token"
                 );
                 false
