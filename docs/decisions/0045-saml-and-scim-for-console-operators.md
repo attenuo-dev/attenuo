@@ -78,7 +78,7 @@ A1, because SAML would add a large amount of dangerous code for a login the cons
 
 ### 1. SAML: a bridge, with a tested guide
 
-The guide shows two ways, in this order:
+The [guide](../guides/console-saml-bridge.md) shows two ways, in this order:
 
 1. **Add an OIDC app at the IdP you have.** Most IdPs that offer SAML also offer OIDC. Then no bridge is needed.
 2. **Run a bridge** when only SAML is possible. The guide uses Keycloak, because it is the one provider this repository already runs for real (`scripts/live-keycloak-smoke.sh`, for `POST /token`, not for the console).
@@ -87,9 +87,9 @@ A bridge changes some things, and the guide must say so:
 
 - **The bridge is now trusted.** Whoever runs it can sign in as anyone.
 - **`issuer` and `sub` are the bridge's**, not the company IdP's.
-- **The bridge has a login session of its own.** If it lasts 10 hours, a removed person can get a *new* console session from the bridge without asking the company's IdP. The guide sets this session short.
+- **The bridge has a login session of its own.** While it lasts, a removed person can get a *new* console session from the bridge without asking the company's IdP. The guide turns its reuse off, so that every sign-in goes to the company's IdP.
 - **Groups can be old.** A bridge can copy groups at the first login and never again. The guide sets the mapper to update at every login, and tests it.
-- **Step-up must reach the real IdP.** attenuo sends `prompt=login` and `max_age=0`. The guide shows whether the bridge passes this on. If it does not, `auth_time` only proves a login at the bridge, and the guide says that.
+- **Step-up must reach the real IdP.** attenuo sends `prompt=login` and `max_age=0`. Keycloak 26.8.2 passes this on as `ForceAuthn` (tested, see the guide). The company's IdP may still ignore it. Then `auth_time` only proves a login at the bridge, and the guide says that.
 
 ### 2. Why not SAML in attenuo now
 
@@ -299,5 +299,5 @@ The PRs that rely on these must check them.
 8. An IdP does not always send a deactivate for a user it never created in the target system.
 9. Back-channel logout: Keycloak and Auth0 support it. Okta, Entra ID and Google do not offer it to ordinary OIDC apps in the standard form.
 10. Most IdPs that offer SAML apps also offer OIDC apps.
-11. Keycloak can be a SAML client of another IdP, has its own login session (10 hours by default), imports mapped groups once unless told to update at each login, and may or may not pass a forced login on. Dex has a SAML connector that its project advises against, and may send no `auth_time`.
+11. Keycloak can be a SAML client of another IdP, has its own login session (10 hours by default), imports mapped groups once unless told to update at each login. Dex has a SAML connector that its project advises against, and may send no `auth_time`.
 12. An IdP refuses a refresh token of a disabled user. Whether the answer has a new ID token with groups differs per IdP.

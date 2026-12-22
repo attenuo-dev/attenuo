@@ -11,6 +11,7 @@
   - [STDIO MCP servers](guides/stdio-servers.md)
   - [Binding tokens to keys](guides/binding-tokens-to-keys.md)
   - [Admin console](guides/admin-console.md)
+  - [Console sign-in with a SAML-only provider](guides/console-saml-bridge.md)
   - [Observability](guides/observability.md)
   - [Audit records to a SIEM](guides/audit-to-siem.md)
   - [agentgateway](guides/agentgateway.md)
