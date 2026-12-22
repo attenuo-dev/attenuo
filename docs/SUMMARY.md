@@ -52,6 +52,9 @@
   - [Enabling tenancy and importing a tenant (proposed)](design/tenancy-enable-and-import.md)
 - [Customer-held encryption keys plan (proposed)](design/byok-plan.md)
 - [Cloud KMS and HSM signers plan (proposed)](design/kms-signer-plan.md)
+- [Removing a tenant's data plan (proposed, not built)](design/tenant-removal-plan.md)
+- [Usage counts per tenant plan (proposed, not built)](design/usage-counts-plan.md)
+- [SAML and SCIM for console operators plan (proposed, not built)](design/saml-scim-plan.md)
 - [OpenTelemetry export (built, off by default)](design/otel-export.md)
 - [Run limits phase 3 (proposed, step 1 built)](design/run-limits-phase3.md)
 - [Read-side exfiltration (proposed, steps 1 and 2 built)](design/read-side-exfiltration.md)
@@ -131,6 +134,9 @@
   - [ADR-0040: Customer-held encryption keys](decisions/0040-customer-held-encryption-keys.md)
   - [ADR-0041: Cloud KMS and HSM signers](decisions/0041-cloud-kms-and-hsm-signers.md)
   - [ADR-0042: Workload Authorization Grant intake (proposed; first part built, experimental)](decisions/0042-workload-authorization-grant-intake.md)
+  - [ADR-0043: Removing a tenant's data (proposed, not built)](decisions/0043-removing-a-tenants-data.md)
+  - [ADR-0044: Usage counts per tenant (proposed, not built)](decisions/0044-usage-counts-per-tenant.md)
+  - [ADR-0045: SAML and SCIM for console operators (proposed, not built)](decisions/0045-saml-and-scim-for-console-operators.md)
 
 # Research
 
