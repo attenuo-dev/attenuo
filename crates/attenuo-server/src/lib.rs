@@ -85,6 +85,7 @@
 pub(crate) mod actor;
 // Used by the integration tests.
 pub mod admin_ui;
+pub(crate) mod approval_tokens;
 pub mod audit_export;
 // Used by the integration tests.
 pub mod auto_prune;
