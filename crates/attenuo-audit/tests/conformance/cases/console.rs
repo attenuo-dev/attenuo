@@ -75,6 +75,8 @@ fn session(n: u32, subject: &str, at: i64) -> ConsoleSession {
         created_at: at,
         last_seen: at,
         expires_at: at + 8 * 3600,
+        external_id: Some(format!("ext-{subject}")),
+        client_id: Some("attenuo-console".into()),
     }
 }
 
@@ -737,6 +739,7 @@ fn up_raw(
                 acr,
                 grant,
             },
+            None,
             &LIMITS,
             now,
         )
@@ -934,7 +937,7 @@ pub fn a_step_up_takes_the_new_claims_and_no_role_ends_the_session(f: &dyn Facto
     for state in [l.state_sha256, key(0x51, 10), key(0x51, 99)] {
         assert_eq!(
             s(&db)
-                .console_step_up_session(&key(0x5e, 3), &state, &req, &LIMITS, NOW + 70)
+                .console_step_up_session(&key(0x5e, 3), &state, &req, None, &LIMITS, NOW + 70)
                 .unwrap(),
             StepUp::SignInGone,
             "{name}"
@@ -965,7 +968,7 @@ pub fn a_callback_finishes_only_with_its_taken_sign_in(f: &dyn Factory) {
     for other in [l.state_sha256, key(0x51, 99)] {
         assert_eq!(
             s(&db)
-                .console_finish_sign_in(&other, &session(9, "alice", NOW), &LIMITS, NOW)
+                .console_finish_sign_in(&other, &session(9, "alice", NOW), None, &LIMITS, NOW)
                 .unwrap(),
             SessionPut::SignInGone,
             "{name}"
@@ -974,7 +977,7 @@ pub fn a_callback_finishes_only_with_its_taken_sign_in(f: &dyn Factory) {
     assert!(read(&db, 9, NOW).is_none(), "{name}");
     assert_eq!(
         s(&db)
-            .console_finish_sign_in(&state, &session(1, "alice", NOW), &LIMITS, NOW)
+            .console_finish_sign_in(&state, &session(1, "alice", NOW), None, &LIMITS, NOW)
             .unwrap(),
         SessionPut::Created { ended: 0 },
         "{name}"
@@ -983,7 +986,7 @@ pub fn a_callback_finishes_only_with_its_taken_sign_in(f: &dyn Factory) {
     // Used once.
     assert_eq!(
         s(&db)
-            .console_finish_sign_in(&state, &session(3, "alice", NOW), &LIMITS, NOW)
+            .console_finish_sign_in(&state, &session(3, "alice", NOW), None, &LIMITS, NOW)
             .unwrap(),
         SessionPut::SignInGone,
         "{name}"
@@ -999,7 +1002,7 @@ pub fn a_callback_finishes_only_with_its_taken_sign_in(f: &dyn Factory) {
     let state = pending(&db, 4, NOW);
     assert_eq!(
         s(&db)
-            .console_finish_sign_in(&state, &session(4, "bob", NOW), &LIMITS, NOW)
+            .console_finish_sign_in(&state, &session(4, "bob", NOW), None, &LIMITS, NOW)
             .unwrap(),
         SessionPut::Full,
         "{name}"
@@ -1008,7 +1011,7 @@ pub fn a_callback_finishes_only_with_its_taken_sign_in(f: &dyn Factory) {
     assert!(s(&db).console_delete_session(&key(0x5e, 10)).unwrap());
     assert_eq!(
         s(&db)
-            .console_finish_sign_in(&state, &session(4, "bob", NOW), &LIMITS, NOW)
+            .console_finish_sign_in(&state, &session(4, "bob", NOW), None, &LIMITS, NOW)
             .unwrap(),
         SessionPut::Created { ended: 0 },
         "{name}: the refusal used up the taken sign-in"
@@ -1066,7 +1069,7 @@ pub fn revoking_an_account_ends_all_its_sessions_and_only_them(f: &dyn Factory) 
     }
     assert_eq!(
         s(&db)
-            .console_finish_sign_in(&held, &session(6, "carol", later), &LIMITS, later)
+            .console_finish_sign_in(&held, &session(6, "carol", later), None, &LIMITS, later)
             .unwrap(),
         SessionPut::SignInGone,
         "{name}: a taken sign-in survived"
@@ -1118,6 +1121,7 @@ pub fn a_step_up_racing_a_revocation_leaves_no_session(f: &dyn Factory) {
                             acr: None,
                             grant: Some((&admins, "admin")),
                         },
+                        None,
                         &LIMITS,
                         NOW + 60,
                     )
@@ -1159,7 +1163,13 @@ pub fn a_callback_racing_a_revocation_leaves_no_session(f: &dyn Factory) {
             let x = scope.spawn(|| {
                 barrier.wait();
                 s(&a)
-                    .console_finish_sign_in(&state, &session(round, "alice", NOW), &LIMITS, NOW)
+                    .console_finish_sign_in(
+                        &state,
+                        &session(round, "alice", NOW),
+                        None,
+                        &LIMITS,
+                        NOW,
+                    )
                     .unwrap()
             });
             let y = scope.spawn(|| {
@@ -1199,7 +1209,7 @@ pub fn a_callback_racing_a_revocation_leaves_no_session(f: &dyn Factory) {
                     f.name()
                 );
             }
-            SessionPut::Full => panic!("{} round {round}: full", f.name()),
+            other => panic!("{} round {round}: {other:?}", f.name()),
         }
         assert!(
             read(&a, round, NOW + 1).is_none(),
@@ -1214,7 +1224,13 @@ pub fn a_callback_racing_a_revocation_leaves_no_session(f: &dyn Factory) {
 /// (and uses it up, making the session `n`, which is then deleted to leave room).
 fn still_taken(db: &Db, state: &[u8; 32], n: u32, now: i64) -> bool {
     match s(db)
-        .console_finish_sign_in(state, &session(n, &format!("t{n}"), now), &LIMITS, now)
+        .console_finish_sign_in(
+            state,
+            &session(n, &format!("t{n}"), now),
+            None,
+            &LIMITS,
+            now,
+        )
         .unwrap()
     {
         SessionPut::Created { .. } => {
@@ -1222,7 +1238,7 @@ fn still_taken(db: &Db, state: &[u8; 32], n: u32, now: i64) -> bool {
             true
         }
         SessionPut::SignInGone => false,
-        SessionPut::Full => panic!("the total cap of sessions"),
+        other => panic!("the total cap of sessions: {other:?}"),
     }
 }
 
@@ -1428,7 +1444,7 @@ pub fn a_step_up_is_undone_only_while_the_session_holds_it(f: &dyn Factory) {
     let step = |n: u32, r: &StepUpRequest<'_>, now: i64| {
         let state = pending(&db, n, now);
         s(&db)
-            .console_step_up_session(&key(0x5e, 1), &state, r, &LIMITS, now)
+            .console_step_up_session(&key(0x5e, 1), &state, r, None, &LIMITS, now)
             .unwrap()
     };
     let first = req(

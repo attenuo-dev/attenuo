@@ -33,9 +33,10 @@
 //! directly; a build without it, the release build, has no such methods.)
 //!
 //! [`LeaseStore`] is the four tenant-taking traits and [`StoreRetention`] together; [`ServerStore`]
-//! adds [`ReplayStore`], [`LeaseTreeIn`], [`NoticeOutbox`], [`NodeMarker`] and
-//! [`ConsoleSessionStore`] (the console's sign-ins and sessions, platform rows), and is what the
-//! server holds. [`MemoryLeaseStore`](crate::MemoryLeaseStore),
+//! adds [`ReplayStore`], [`LeaseTreeIn`], [`NoticeOutbox`], [`NodeMarker`],
+//! [`ConsoleSessionStore`] (the console's sign-ins and sessions, platform rows) and
+//! [`ConsoleAccountStore`] (the accounts and groups of its operators, platform rows), and is
+//! what the server holds. [`MemoryLeaseStore`](crate::MemoryLeaseStore),
 //! [`SqliteLeaseStore`](crate::SqliteLeaseStore) and the Postgres store implement every trait.
 
 use std::collections::BTreeMap;
@@ -48,6 +49,7 @@ use time::OffsetDateTime;
 use crate::approval::{Approval, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf};
 use crate::budget::{ChargeOutcome, CounterSummary, HopLimit};
 use crate::console::ConsoleSessionStore;
+use crate::console_accounts::ConsoleAccountStore;
 use crate::error::AuditError;
 use crate::lease::{
     IssuedLease, LeasePrune, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree, RunLabel,
@@ -1971,15 +1973,22 @@ impl<T> TenantServerStore for T where T: TenantLeaseStore + LeaseTree + NoticeOu
 {}
 
 /// Everything the server keeps beside the audit log: [`LeaseStore`], [`ReplayStore`],
-/// [`LeaseTreeIn`], [`NoticeOutboxIn`], [`NodeMarker`] and [`ConsoleSessionStore`] together (and `Debug`, which the
-/// server's notifiers print). Implemented for every type that implements all of them, so
+/// [`LeaseTreeIn`], [`NoticeOutboxIn`], [`NodeMarker`], [`ConsoleSessionStore`] and
+/// [`ConsoleAccountStore`] together (and `Debug`, which the server's notifiers print). Implemented for every type that implements all of them, so
 /// there is nothing to implement here; the server holds one `Arc<dyn ServerStore>`.
 ///
 /// # Errors
 ///
 /// Store faults are listed on [`LeaseStore`].
 pub trait ServerStore:
-    LeaseStore + ReplayStore + LeaseTreeIn + NoticeOutboxIn + NodeMarker + ConsoleSessionStore + Debug
+    LeaseStore
+    + ReplayStore
+    + LeaseTreeIn
+    + NoticeOutboxIn
+    + NodeMarker
+    + ConsoleSessionStore
+    + ConsoleAccountStore
+    + Debug
 {
     /// Tests: the store as [`Any`](std::any::Any), so that the test access below can reach
     /// the SQLite store. Not in a build without the `testing` feature, so code outside the
@@ -1997,6 +2006,7 @@ where
         + NoticeOutboxIn
         + NodeMarker
         + ConsoleSessionStore
+        + ConsoleAccountStore
         + Debug
         + 'static,
 {

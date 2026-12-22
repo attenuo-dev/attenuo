@@ -1,0 +1,1824 @@
+//! The accounts and groups of console operators (`ConsoleAccountStore`, schema 22, ADR-0045),
+//! and what they do to sessions and sign-ins.
+//!
+//! What every store must do: a write that blocks a person ends every session of that person and
+//! no other, in the write itself; a person taken out of a group, by any call, signs in again; a
+//! group with a missing member ends everyone's sessions where it cannot name who is out; a
+//! refused call takes away and gives nothing; a name is compared without regard to case and an
+//! `externalId` is not; and a sign-in that started before a change makes no session after it,
+//! whatever the clocks say. The rules alone are tested in `src/console_accounts/tests.rs`.
+//!
+//! These are platform rows: every case calls the unscoped store (`db.raw`), the same on the
+//! second run for another tenant. The concurrent cases start their threads on a barrier.
+
+use std::sync::Barrier;
+
+use attenuo_audit::{
+    AccountBounds, AccountCreate, AccountProblem, AccountRule, AccountState, AccountUpdate,
+    AccountUpdated, ConsoleAccount, ConsoleAccountStore, ConsoleGroup, ConsoleLimits, ConsoleLogin,
+    ConsoleRevoke, ConsoleSession, ConsoleSessionStore, GroupChange, GroupChanged, GroupCreate,
+    GroupProblem, JoinSettings, MemberOp, NewAccount, NewGroup, SessionPut, StepUp, StepUpRequest,
+    UnknownAccounts,
+};
+use serde_json::Map;
+
+use crate::factory::{Db, Factory};
+use crate::harness::other_handle;
+
+const NOW: i64 = 1_800_000_000;
+const ISSUER: &str = "https://idp.example";
+const OTHER_ISSUER: &str = "https://other.example";
+
+const LIMITS: ConsoleLimits = ConsoleLimits {
+    idle_seconds: 900,
+    touch_every_seconds: 60,
+    clock_step_seconds: 60,
+    max_sessions: 50,
+    max_sessions_per_subject: 5,
+    max_pending_logins: 50,
+    max_pending_logins_per_client: 50,
+};
+
+const BOUNDS: AccountBounds = AccountBounds {
+    sessions: LIMITS,
+    max_accounts: 20,
+    max_groups: 5,
+    max_members: 20,
+};
+
+fn key(tag: u8, n: u32) -> [u8; 32] {
+    let mut k = [tag; 32];
+    k[..4].copy_from_slice(&n.to_be_bytes());
+    k
+}
+
+fn sessions(db: &Db) -> &dyn ConsoleSessionStore {
+    &*db.raw
+}
+
+fn accounts(db: &Db) -> &dyn ConsoleAccountStore {
+    &*db.raw
+}
+
+/// The `externalId` of the person `who`.
+fn ext(who: &str) -> String {
+    format!("ext-{who}")
+}
+
+/// The session `n` of the person `who`. Each person has one `sub` at each issuer.
+fn session(n: u32, issuer: &str, who: &str, at: i64) -> ConsoleSession {
+    ConsoleSession {
+        id_sha256: key(0x5e, n),
+        issuer: issuer.into(),
+        subject: format!("sub-{who}"),
+        display: who.into(),
+        claims: Map::new(),
+        role: "admin".into(),
+        csrf_sha256: key(0xc5, n),
+        auth_time: Some(at),
+        acr: None,
+        created_at: at,
+        last_seen: at,
+        expires_at: at + 8 * 3600,
+        external_id: None,
+        client_id: Some("attenuo-console".into()),
+    }
+}
+
+/// Start the sign-in `n` and take it, as a callback does; its `state`.
+fn start(db: &Db, n: u32, at: i64) -> [u8; 32] {
+    let login = ConsoleLogin {
+        state_sha256: key(0x51, n),
+        binding_sha256: key(0xb1, n),
+        client: "192.0.2.1".into(),
+        created_at: at,
+        expires_at: at + 600,
+    };
+    sessions(db).console_put_login(&login, &LIMITS, at).unwrap();
+    assert!(sessions(db)
+        .console_take_login(&login.state_sha256, &LIMITS, at)
+        .unwrap()
+        .is_some());
+    login.state_sha256
+}
+
+fn rule(external_id: &str, unknown: UnknownAccounts) -> AccountRule<'_> {
+    AccountRule {
+        external_id,
+        unknown,
+    }
+}
+
+/// Finish the sign-in `state` of `who` as the session `n`.
+fn finish(
+    db: &Db,
+    state: &[u8; 32],
+    n: u32,
+    who: &str,
+    unknown: UnknownAccounts,
+    at: i64,
+) -> SessionPut {
+    let external_id = ext(who);
+    sessions(db)
+        .console_finish_sign_in(
+            state,
+            &session(n, ISSUER, who, at),
+            Some(&rule(&external_id, unknown)),
+            &LIMITS,
+            at,
+        )
+        .unwrap()
+}
+
+const CREATED: SessionPut = SessionPut::Created { ended: 0 };
+
+/// Sign `who` in as the session `n`, with an account or, under `Allow`, without one.
+fn sign_in(db: &Db, n: u32, who: &str) {
+    let state = start(db, n, NOW);
+    assert_eq!(
+        finish(db, &state, n, who, UnknownAccounts::Allow, NOW),
+        CREATED,
+        "{who} signs in"
+    );
+}
+
+/// Which of the sessions 1 to `max` are live.
+fn live(db: &Db, max: u32) -> Vec<u32> {
+    (1..=max)
+        .filter(|n| {
+            sessions(db)
+                .console_peek_session(&key(0x5e, *n), &LIMITS, NOW)
+                .unwrap()
+                .is_some()
+        })
+        .collect()
+}
+
+fn new_account(who: &str, active: bool) -> NewAccount {
+    NewAccount {
+        external_id: ext(who),
+        user_name: format!("{who}@corp.example"),
+        active,
+    }
+}
+
+fn create(db: &Db, new: &NewAccount) -> AccountCreate {
+    accounts(db)
+        .console_create_account(ISSUER, new, &BOUNDS, NOW)
+        .unwrap()
+}
+
+/// A new active account of `who`.
+fn person(db: &Db, who: &str) -> ConsoleAccount {
+    match create(db, &new_account(who, true)) {
+        AccountCreate::Created { account, .. } => account,
+        other => panic!("{who} was not created: {other:?}"),
+    }
+}
+
+/// A new active account for each name, signed in as the sessions 1, 2 and so on.
+fn people(db: &Db, names: &[&str]) -> Vec<ConsoleAccount> {
+    (1..)
+        .zip(names)
+        .map(|(n, who)| {
+            let a = person(db, who);
+            sign_in(db, n, who);
+            a
+        })
+        .collect()
+}
+
+fn update(db: &Db, id: &str, update: &AccountUpdate) -> AccountUpdated {
+    accounts(db)
+        .console_update_account(ISSUER, id, update, &BOUNDS, NOW)
+        .unwrap()
+        .expect("the account is there")
+}
+
+fn active(on: bool) -> AccountUpdate {
+    AccountUpdate {
+        active: Some(on),
+        ..AccountUpdate::default()
+    }
+}
+
+/// Block an account and let it in again.
+fn off_and_on(db: &Db, id: &str) {
+    assert!(!update(db, id, &active(false)).after.usable());
+    assert!(update(db, id, &active(true)).after.usable());
+}
+
+fn ids(of: &[&ConsoleAccount]) -> Vec<String> {
+    of.iter().map(|a| a.id.clone()).collect()
+}
+
+fn new_group(name: &str, members: &[&ConsoleAccount]) -> NewGroup {
+    NewGroup {
+        display_name: name.into(),
+        external_id: Some(format!("ext-{name}")),
+        members: ids(members),
+        refused: false,
+    }
+}
+
+fn create_group(db: &Db, new: &NewGroup, bounds: &AccountBounds) -> GroupCreate {
+    accounts(db)
+        .console_create_group(ISSUER, new, bounds, NOW)
+        .unwrap()
+}
+
+/// A new group with these members, stored in full.
+fn group(db: &Db, name: &str, members: &[&ConsoleAccount]) -> ConsoleGroup {
+    match create_group(db, &new_group(name, members), &BOUNDS) {
+        GroupCreate::Created { group, problems } if problems.is_empty() => {
+            assert!(!group.incomplete);
+            group
+        }
+        other => panic!("{name} was not created in full: {other:?}"),
+    }
+}
+
+/// A new group marked `incomplete` with these members: one more was named, and is not known.
+fn marked_group(db: &Db, name: &str, members: &[&ConsoleAccount]) -> ConsoleGroup {
+    let mut new = new_group(name, members);
+    new.members.push("nobody".into());
+    match create_group(db, &new, &BOUNDS) {
+        GroupCreate::Created { group, problems } => {
+            assert_eq!(
+                problems,
+                [GroupProblem::UnknownMembers(vec!["nobody".into()])]
+            );
+            assert!(group.incomplete);
+            group
+        }
+        other => panic!("{name} was not created: {other:?}"),
+    }
+}
+
+fn change(db: &Db, id: &str, change: &GroupChange) -> GroupChanged {
+    accounts(db)
+        .console_change_group(ISSUER, id, change, &BOUNDS, NOW)
+        .unwrap()
+        .expect("the group is there")
+}
+
+fn ops(ops: Vec<MemberOp>) -> GroupChange {
+    GroupChange {
+        ops,
+        ..GroupChange::default()
+    }
+}
+
+fn set(ids: Vec<String>) -> MemberOp {
+    MemberOp::Set { ids, whole: true }
+}
+
+fn rename(name: &str) -> GroupChange {
+    GroupChange {
+        display_name: Some(name.into()),
+        ..GroupChange::default()
+    }
+}
+
+/// The names of the members the group shows, in order.
+fn members(db: &Db, id: &str) -> Vec<String> {
+    let shown = accounts(db).console_group(ISSUER, id).unwrap().unwrap();
+    let mut names: Vec<String> = shown
+        .members
+        .iter()
+        .map(|a| a.external_id["ext-".len()..].to_owned())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+fn stored(db: &Db, id: &str) -> ConsoleAccount {
+    accounts(db).console_account(ISSUER, id).unwrap().unwrap()
+}
+
+/// The account of `who` in any state, from the list with the deleted ones.
+fn any_state(db: &Db, who: &str) -> ConsoleAccount {
+    accounts(db)
+        .console_list_accounts(ISSUER, true, 0, 100)
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|a| a.external_id == ext(who))
+        .unwrap()
+}
+
+pub fn a_block_ends_every_session_of_the_account_and_no_other(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let ann = &people(&db, &["ann", "bob"])[0];
+    // The same `externalId` at another issuer is another person.
+    let away = accounts(&db)
+        .console_create_account(OTHER_ISSUER, &new_account("ann", true), &BOUNDS, NOW)
+        .unwrap();
+    let AccountCreate::Created { account: away, .. } = away else {
+        panic!("{name}: {away:?}");
+    };
+    sign_in(&db, 3, "ann");
+    // A session of hers that ended by idle time: deleted with the others, and not counted.
+    let old = ConsoleSession {
+        external_id: Some(ext("ann")),
+        ..session(4, ISSUER, "ann", NOW - 2_000)
+    };
+    sessions(&db)
+        .console_create_session(&old, &LIMITS, NOW)
+        .unwrap();
+    let done = update(&db, &ann.id, &active(false));
+    assert_eq!(done.sessions, 2, "{name}: the live ones");
+    assert_eq!(done.after.state, AccountState::Inactive, "{name}");
+    assert!(done.problems.is_empty(), "{name}");
+    assert_eq!(live(&db, 4), [2], "{name}: bob stays");
+    assert!(
+        !sessions(&db).console_delete_session(&key(0x5e, 4)).unwrap(),
+        "{name}: the ended one is gone too"
+    );
+    assert_eq!(stored(&db, &ann.id), done.after, "{name}: as answered");
+    assert!(done.after.last_change > ann.last_change, "{name}");
+    assert_eq!(
+        accounts(&db)
+            .console_account(OTHER_ISSUER, &away.id)
+            .unwrap()
+            .as_ref(),
+        Some(&away),
+        "{name}: another issuer's row is not touched"
+    );
+    // A row of another issuer cannot be reached by its id.
+    for (issuer, id) in [(OTHER_ISSUER, &ann.id), (ISSUER, &away.id)] {
+        assert_eq!(accounts(&db).console_account(issuer, id).unwrap(), None);
+        assert_eq!(
+            accounts(&db)
+                .console_update_account(issuer, id, &active(false), &BOUNDS, NOW)
+                .unwrap(),
+            None,
+            "{name}"
+        );
+        assert_eq!(
+            accounts(&db)
+                .console_delete_account(issuer, id, &BOUNDS, NOW)
+                .unwrap(),
+            None,
+            "{name}"
+        );
+    }
+    // A block of someone without a session is written down too, and never goes back.
+    let again = update(&db, &ann.id, &active(false));
+    assert_eq!(again.sessions, 0, "{name}");
+    assert!(again.after.last_change > done.after.last_change, "{name}");
+}
+
+pub fn an_account_of_another_issuer_keeps_its_sessions(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let ann = person(&db, "ann");
+    sign_in(&db, 1, "ann");
+    let theirs = ConsoleSession {
+        external_id: Some(ext("ann")),
+        ..session(2, OTHER_ISSUER, "ann", NOW)
+    };
+    sessions(&db)
+        .console_create_session(&theirs, &LIMITS, NOW)
+        .unwrap();
+    assert_eq!(update(&db, &ann.id, &active(false)).sessions, 1, "{name}");
+    assert_eq!(live(&db, 2), [2], "{name}: a block");
+    // Nor does a sign-out of everyone reach another issuer.
+    let g = marked_group(&db, "g", &[]);
+    change(&db, &g.id, &rename("h"));
+    assert_eq!(live(&db, 2), [2], "{name}: everyone");
+}
+
+pub fn a_deleted_account_stays_blocked_until_it_is_created_again(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let all = people(&db, &["ann", "bob"]);
+    let (ann, bob) = (&all[0], &all[1]);
+    let g = group(&db, "admins", &[ann, bob]);
+    let deleted = accounts(&db)
+        .console_delete_account(ISSUER, &ann.id, &BOUNDS, NOW)
+        .unwrap()
+        .unwrap();
+    assert_eq!((deleted.sessions, &deleted.before), (1, ann), "{name}");
+    assert_eq!(live(&db, 2), [2], "{name}");
+    // The row stays and blocks, and only the admin's list shows it.
+    let state = start(&db, 10, NOW);
+    assert_eq!(
+        finish(&db, &state, 10, "ann", UnknownAccounts::Allow, NOW),
+        SessionPut::AccountInactive,
+        "{name}"
+    );
+    let row = any_state(&db, "ann");
+    assert_eq!(row.state, AccountState::Deleted, "{name}");
+    assert_eq!(
+        accounts(&db).console_account(ISSUER, &ann.id).unwrap(),
+        None
+    );
+    for found in [
+        accounts(&db).console_account_by_user_name(ISSUER, &ann.user_name),
+        accounts(&db).console_account_by_external_id(ISSUER, &ann.external_id),
+    ] {
+        assert_eq!(found.unwrap(), None, "{name}");
+    }
+    assert_eq!(members(&db, &g.id), ["bob"], "{name}: not shown");
+    assert_eq!(
+        accounts(&db)
+            .console_groups_of_account(ISSUER, &ann.id)
+            .unwrap(),
+        [],
+        "{name}"
+    );
+    assert_eq!(
+        accounts(&db)
+            .console_delete_account(ISSUER, &ann.id, &BOUNDS, NOW)
+            .unwrap(),
+        None,
+        "{name}: deleted twice"
+    );
+    // Her user name is free, and while another has it she cannot come back with it.
+    let cat = NewAccount {
+        user_name: ann.user_name.clone(),
+        ..new_account("cat", true)
+    };
+    assert!(matches!(create(&db, &cat), AccountCreate::Created { .. }));
+    assert_eq!(
+        create(&db, &new_account("ann", true)),
+        AccountCreate::UserNameTaken,
+        "{name}"
+    );
+    assert_eq!(any_state(&db, "ann"), row, "{name}: nothing changed");
+    // Created again, also at the cap: a new id, her memberships and her `last_change`.
+    let full = AccountBounds {
+        max_accounts: 0,
+        ..BOUNDS
+    };
+    let back = NewAccount {
+        user_name: "ann.new@corp.example".into(),
+        ..new_account("ann", true)
+    };
+    let made = accounts(&db)
+        .console_create_account(ISSUER, &back, &full, NOW + 5)
+        .unwrap();
+    let AccountCreate::Created {
+        account,
+        again: true,
+        sessions: 0,
+    } = made
+    else {
+        panic!("{name}: {made:?}");
+    };
+    assert_ne!(account.id, ann.id, "{name}: a new id");
+    assert!(account.usable(), "{name}");
+    assert_eq!(account.last_change, row.last_change, "{name}: kept");
+    assert_eq!(account.created_at, NOW + 5, "{name}");
+    assert_eq!(members(&db, &g.id), ["ann", "bob"], "{name}: moved");
+    assert_eq!(stored(&db, &account.id), account, "{name}");
+    // Taken out of the group later, she is signed out: the membership was hers.
+    sign_in(&db, 1, "ann");
+    let done = change(
+        &db,
+        &g.id,
+        &ops(vec![MemberOp::Remove {
+            ids: vec![account.id],
+        }]),
+    );
+    assert_eq!((done.sessions, live(&db, 2)), (1, vec![2]), "{name}");
+}
+
+pub fn an_account_is_created_once_and_a_create_can_block(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let ann = person(&db, "ann");
+    sign_in(&db, 1, "ann");
+    // Sent again with another user name: it is there, and nothing changes.
+    let other = NewAccount {
+        user_name: "other@corp.example".into(),
+        ..new_account("ann", true)
+    };
+    assert_eq!(
+        create(&db, &other),
+        AccountCreate::Exists {
+            before: ann.clone(),
+            after: ann.clone(),
+            sessions: 0
+        },
+        "{name}"
+    );
+    assert_eq!(live(&db, 1), [1], "{name}");
+    // Sent again with `active: false`: she is blocked, and the rest is not stored.
+    let AccountCreate::Exists {
+        before,
+        after,
+        sessions: 1,
+    } = create(
+        &db,
+        &NewAccount {
+            active: false,
+            ..other
+        },
+    )
+    else {
+        panic!("{name}: not there");
+    };
+    assert_eq!(before, ann, "{name}");
+    assert_eq!(after.state, AccountState::Inactive, "{name}");
+    assert_eq!(after.user_name, ann.user_name, "{name}");
+    assert_eq!(stored(&db, &ann.id), after, "{name}");
+    assert_eq!(live(&db, 1), [] as [u32; 0], "{name}");
+    // One that is there and inactive is not let in by a create.
+    assert!(matches!(
+        create(&db, &new_account("ann", true)),
+        AccountCreate::Exists { after: a, .. } if a == after
+    ));
+    // A new account that is inactive from the start ends what the person had without a row.
+    sign_in(&db, 2, "bob");
+    let pending = start(&db, 3, NOW);
+    let made = create(&db, &new_account("bob", false));
+    assert!(
+        matches!(&made, AccountCreate::Created { sessions: 1, account, .. } if !account.usable()),
+        "{name}: {made:?}"
+    );
+    assert_eq!(live(&db, 2), [] as [u32; 0], "{name}");
+    assert_eq!(
+        finish(&db, &pending, 3, "bob", UnknownAccounts::Allow, NOW),
+        SessionPut::AccountInactive,
+        "{name}"
+    );
+}
+
+pub fn the_account_cap_refuses_a_create_and_never_a_block(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let all = people(&db, &["ann", "bob"]);
+    accounts(&db)
+        .console_delete_account(ISSUER, &all[1].id, &BOUNDS, NOW)
+        .unwrap()
+        .unwrap();
+    let full = AccountBounds {
+        max_accounts: 2,
+        ..BOUNDS
+    };
+    let make = |issuer: &str, who: &str| {
+        accounts(&db)
+            .console_create_account(issuer, &new_account(who, true), &full, NOW)
+            .unwrap()
+    };
+    assert_eq!(
+        make(ISSUER, "cat"),
+        AccountCreate::Full,
+        "{name}: a deleted row counts"
+    );
+    assert!(
+        matches!(make(OTHER_ISSUER, "cat"), AccountCreate::Created { .. }),
+        "{name}: another issuer's rows do not"
+    );
+    let done = accounts(&db)
+        .console_update_account(ISSUER, &all[0].id, &active(false), &full, NOW)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.sessions, 1, "{name}");
+    let listed = accounts(&db)
+        .console_list_accounts(ISSUER, true, 0, 10)
+        .unwrap();
+    assert_eq!(listed.total, 2, "{name}: a refused create stores nothing");
+}
+
+pub fn a_refused_update_blocks_and_gives_nothing(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let all = people(&db, &["ann", "bob", "cat"]);
+    let (ann, bob, cat) = (&all[0], &all[1], &all[2]);
+    let refused = |on: Option<bool>, atomic: bool| AccountUpdate {
+        user_name: Some("new@corp.example".into()),
+        active: on,
+        refused: true,
+        atomic,
+        ..AccountUpdate::default()
+    };
+    // A PATCH: refused as a whole, so the row is as it was, and the person is held.
+    let done = update(&db, &ann.id, &refused(Some(false), true));
+    assert_eq!(done.problems, [AccountProblem::Refused], "{name}");
+    assert_eq!(done.sessions, 1, "{name}");
+    assert_eq!(done.after.state, AccountState::Active, "{name}");
+    assert_eq!(done.after.user_name, ann.user_name, "{name}");
+    assert!(done.after.held, "{name}");
+    assert_eq!(stored(&db, &ann.id), done.after, "{name}");
+    assert_eq!(live(&db, 3), [2, 3], "{name}");
+    let state = start(&db, 10, NOW);
+    assert_eq!(
+        finish(&db, &state, 10, "ann", UnknownAccounts::Allow, NOW),
+        SessionPut::AccountInactive,
+        "{name}: a held account cannot sign in"
+    );
+    // Neither a refused `active: true` nor a call without `active` lets her in.
+    assert!(update(&db, &ann.id, &refused(Some(true), true)).after.held);
+    let done = update(
+        &db,
+        &ann.id,
+        &AccountUpdate {
+            user_name: Some("ann.b@corp.example".into()),
+            ..AccountUpdate::default()
+        },
+    );
+    assert!(done.problems.is_empty() && done.after.held, "{name}");
+    let done = update(&db, &ann.id, &active(true));
+    assert!(done.after.usable(), "{name}");
+    let state = start(&db, 11, NOW);
+    assert_eq!(
+        finish(&db, &state, 11, "ann", UnknownAccounts::Refuse, NOW),
+        CREATED,
+        "{name}"
+    );
+    // A PUT: made inactive, and nothing else is stored.
+    let done = update(&db, &bob.id, &refused(Some(false), false));
+    assert_eq!(done.after.state, AccountState::Inactive, "{name}");
+    assert_eq!(done.after.user_name, bob.user_name, "{name}");
+    assert!(!done.after.held, "{name}");
+    assert_eq!(live(&db, 3), [3], "{name}");
+    // Every reason to refuse is one.
+    for (update_, problem) in [
+        (
+            AccountUpdate {
+                external_id: Some("EXT-cat".into()),
+                ..active(true)
+            },
+            AccountProblem::ExternalIdChanged,
+        ),
+        (
+            AccountUpdate {
+                user_name: Some(bob.user_name.to_uppercase()),
+                ..AccountUpdate::default()
+            },
+            AccountProblem::UserNameTaken,
+        ),
+    ] {
+        let done = update(&db, &cat.id, &update_);
+        assert_eq!(done.problems, [problem], "{name}");
+        assert_eq!((&done.after, done.sessions), (&done.before, 0), "{name}");
+        assert_eq!(live(&db, 3), [3], "{name}");
+        let done = update(
+            &db,
+            &cat.id,
+            &AccountUpdate {
+                active: Some(false),
+                atomic: true,
+                ..update_
+            },
+        );
+        assert!(done.after.held, "{name}");
+        update(&db, &cat.id, &active(true));
+        sign_in(&db, 3, "cat");
+    }
+}
+
+pub fn names_are_compared_without_case_and_external_ids_are_not(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let accounts = accounts(&db);
+    let make = |external_id: &str, user_name: &str| {
+        create(
+            &db,
+            &NewAccount {
+                external_id: external_id.into(),
+                user_name: user_name.into(),
+                active: true,
+            },
+        )
+    };
+    // Letters outside ASCII too, which SQLite's own `lower()` leaves alone.
+    let AccountCreate::Created {
+        account: elodie, ..
+    } = make("E-1", "Élodie@Corp.Example")
+    else {
+        panic!("{name}");
+    };
+    assert_eq!(
+        make("E-2", "éLODIE@corp.example"),
+        AccountCreate::UserNameTaken,
+        "{name}"
+    );
+    let found = accounts
+        .console_account_by_user_name(ISSUER, "ÉLODIE@CORP.EXAMPLE")
+        .unwrap();
+    assert_eq!(found.as_ref(), Some(&elodie), "{name}: shown as given");
+    // An `externalId` in another case is another person.
+    assert!(matches!(
+        make("e-1", "other@corp.example"),
+        AccountCreate::Created { .. }
+    ));
+    let by = |e: &str| {
+        accounts
+            .console_account_by_external_id(ISSUER, e)
+            .unwrap()
+            .map(|a| a.user_name)
+    };
+    assert_eq!(by("E-1").as_deref(), Some("Élodie@Corp.Example"), "{name}");
+    assert_eq!(by("e-1").as_deref(), Some("other@corp.example"), "{name}");
+    assert_eq!(by("E-9"), None, "{name}");
+    // Her own user name in another case is hers, and changes nobody's sign-in.
+    let done = update(
+        &db,
+        &elodie.id,
+        &AccountUpdate {
+            user_name: Some("élodie@corp.example".into()),
+            ..AccountUpdate::default()
+        },
+    );
+    assert!(done.problems.is_empty(), "{name}: {:?}", done.problems);
+    assert_eq!(done.after.user_name, "élodie@corp.example", "{name}");
+
+    // Groups: without an `externalId`, the name says which group it is.
+    let plain = |name: &str| NewGroup {
+        external_id: None,
+        ..new_group(name, &[])
+    };
+    let GroupCreate::Created { group: first, .. } = create_group(&db, &plain("Équipe"), &BOUNDS)
+    else {
+        panic!("{name}");
+    };
+    assert!(
+        matches!(create_group(&db, &plain("éQUIPE"), &BOUNDS),
+            GroupCreate::Exists { before, .. } if before == first),
+        "{name}"
+    );
+    // With one, groups may share a name; a search by the name finds each.
+    let named = |external_id: &str| NewGroup {
+        external_id: Some(external_id.into()),
+        ..new_group("ÉQUIPE", &[])
+    };
+    for e in ["G-1", "g-1"] {
+        assert!(
+            matches!(
+                create_group(&db, &named(e), &BOUNDS),
+                GroupCreate::Created { .. }
+            ),
+            "{name}: {e}"
+        );
+    }
+    let found = accounts
+        .console_groups_by_display_name(ISSUER, "équipe")
+        .unwrap();
+    assert_eq!(found.len(), 3, "{name}");
+    let by = |e: &str| {
+        accounts
+            .console_group_by_external_id(ISSUER, e)
+            .unwrap()
+            .and_then(|g| g.external_id)
+    };
+    assert_eq!(by("g-1").as_deref(), Some("g-1"), "{name}");
+    assert_eq!(by("G-2"), None, "{name}");
+}
+
+pub fn a_change_of_a_group_ends_the_sessions_of_whoever_is_taken_out(f: &dyn Factory) {
+    let name = f.name();
+    let run = |what: &str, change_: &dyn Fn(&[ConsoleAccount]) -> GroupChange, left: &[u32]| {
+        let db = f.open();
+        // The sessions: ann 1, bob 2 and cat 3 are members, dan 4 and eve 5 (no account) not.
+        let mut all = people(&db, &["ann", "bob", "cat"]);
+        all.push(person(&db, "dan"));
+        sign_in(&db, 4, "dan");
+        sign_in(&db, 5, "eve");
+        let g = group(&db, "admins", &[&all[0], &all[1], &all[2]]);
+        let done = change(&db, &g.id, &change_(&all));
+        assert!(done.problems.is_empty(), "{name}: {what}");
+        assert_eq!(live(&db, 5), left, "{name}: {what}");
+        assert_eq!(done.sessions, 5 - left.len(), "{name}: {what}");
+        assert!(!done.after.incomplete, "{name}: {what}");
+        (db, g, all)
+    };
+    let one = |a: &ConsoleAccount| vec![a.id.clone()];
+    let (db, g, _) = run(
+        "one member removed",
+        &|p| ops(vec![MemberOp::Remove { ids: one(&p[1]) }]),
+        &[1, 3, 4, 5],
+    );
+    assert_eq!(members(&db, &g.id), ["ann", "cat"], "{name}");
+    let (db, g, all) = run(
+        "one member added",
+        &|p| ops(vec![MemberOp::Add { ids: one(&p[3]) }]),
+        &[1, 2, 3, 4, 5],
+    );
+    assert_eq!(members(&db, &g.id), ["ann", "bob", "cat", "dan"], "{name}");
+    assert_eq!(
+        accounts(&db)
+            .console_groups_of_account(ISSUER, &all[3].id)
+            .unwrap()
+            .len(),
+        1,
+        "{name}"
+    );
+    let (db, g, _) = run(
+        "a list without one member",
+        &|p| ops(vec![set(ids(&[&p[0], &p[2], &p[3]]))]),
+        &[1, 3, 4, 5],
+    );
+    assert_eq!(members(&db, &g.id), ["ann", "cat", "dan"], "{name}");
+    run("an empty list", &|_| ops(vec![set(Vec::new())]), &[4, 5]);
+    run(
+        "removed and added again",
+        &|p| {
+            ops(vec![
+                MemberOp::Remove { ids: one(&p[0]) },
+                MemberOp::Add { ids: one(&p[0]) },
+            ])
+        },
+        &[2, 3, 4, 5],
+    );
+    let (db, g, _) = run(
+        "a known account that is no member",
+        &|p| ops(vec![MemberOp::Remove { ids: one(&p[3]) }]),
+        &[1, 2, 3, 5],
+    );
+    assert_eq!(members(&db, &g.id), ["ann", "bob", "cat"], "{name}");
+    let (db, g, _) = run("a new name", &|_| rename("operators"), &[4, 5]);
+    let now = accounts(&db).console_group(ISSUER, &g.id).unwrap().unwrap();
+    assert_eq!(now.group.display_name, "operators", "{name}");
+    run("the name in another case", &|_| rename("Admins"), &[4, 5]);
+    run("the same name", &|_| rename("admins"), &[1, 2, 3, 4, 5]);
+    run(
+        "a new externalId",
+        &|_| GroupChange {
+            external_id: Some("ext-new".into()),
+            ..GroupChange::default()
+        },
+        &[4, 5],
+    );
+    // A new name also signs out whoever the same call adds.
+    run(
+        "a new name and a new member",
+        &|p| GroupChange {
+            display_name: Some("operators".into()),
+            ..ops(vec![MemberOp::Add { ids: one(&p[3]) }])
+        },
+        &[5],
+    );
+    // A delete.
+    let db = f.open();
+    let all = people(&db, &["ann", "bob"]);
+    let g = group(&db, "admins", &[&all[0]]);
+    for issuer in [OTHER_ISSUER, ISSUER, ISSUER] {
+        let done = accounts(&db)
+            .console_delete_group(issuer, &g.id, &BOUNDS, NOW)
+            .unwrap();
+        if let Some(done) = done {
+            assert_eq!(issuer, ISSUER, "{name}");
+            assert_eq!((done.sessions, done.before), (1, g.clone()), "{name}");
+            assert_eq!(live(&db, 2), [2], "{name}");
+        }
+    }
+    assert_eq!(accounts(&db).console_group(ISSUER, &g.id).unwrap(), None);
+    assert_eq!(
+        accounts(&db)
+            .console_groups_of_account(ISSUER, &all[0].id)
+            .unwrap(),
+        [],
+        "{name}"
+    );
+    assert_eq!(
+        accounts(&db)
+            .console_change_group(ISSUER, &g.id, &rename("x"), &BOUNDS, NOW)
+            .unwrap(),
+        None,
+        "{name}"
+    );
+}
+
+pub fn unknown_members_do_not_hide_the_known_ones(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let all = people(&db, &["ann", "bob", "cat"]);
+    let (ann, bob, cat) = (&all[0], &all[1], &all[2]);
+    let g = group(&db, "admins", &[ann, bob]);
+    // One taken out, a known one added, an unknown one added.
+    let done = change(
+        &db,
+        &g.id,
+        &ops(vec![
+            MemberOp::Remove { ids: ids(&[ann]) },
+            MemberOp::Add {
+                ids: vec![cat.id.clone(), "nobody".into()],
+            },
+        ]),
+    );
+    let unknown = [GroupProblem::UnknownMembers(vec!["nobody".into()])];
+    assert_eq!(done.problems, unknown, "{name}");
+    assert!(done.after.incomplete && done.members_changed, "{name}");
+    assert_eq!(members(&db, &g.id), ["bob", "cat"], "{name}");
+    assert_eq!(live(&db, 3), [2, 3], "{name}");
+    // The next whole list without the known one ends that person's sessions.
+    let done = change(&db, &g.id, &ops(vec![set(ids(&[bob]))]));
+    assert!(!done.after.incomplete, "{name}: stored in full");
+    assert_eq!(live(&db, 3), [2], "{name}");
+    // An unknown id to take out is a problem, and the known one is taken out.
+    sign_in(&db, 1, "ann");
+    let done = change(
+        &db,
+        &g.id,
+        &ops(vec![MemberOp::Remove {
+            ids: vec!["nobody".into(), bob.id.clone()],
+        }]),
+    );
+    assert_eq!(done.problems, unknown, "{name}");
+    assert_eq!(live(&db, 3), [1], "{name}");
+    assert_eq!(members(&db, &g.id), [] as [&str; 0], "{name}");
+    // An account of another issuer is not known here.
+    let away = accounts(&db)
+        .console_create_account(OTHER_ISSUER, &new_account("zoe", true), &BOUNDS, NOW)
+        .unwrap();
+    let AccountCreate::Created { account: away, .. } = away else {
+        panic!("{name}");
+    };
+    let done = change(&db, &g.id, &ops(vec![MemberOp::Add { ids: ids(&[&away]) }]));
+    assert_eq!(
+        done.problems,
+        [GroupProblem::UnknownMembers(ids(&[&away]))],
+        "{name}"
+    );
+}
+
+pub fn a_member_that_did_not_fit_is_signed_out_by_the_next_whole_list(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let all = people(&db, &["ann", "bob", "cat"]);
+    let (ann, bob, cat) = (&all[0], &all[1], &all[2]);
+    // The other group's membership counts toward the cap.
+    group(&db, "others", &[ann]);
+    let g = group(&db, "admins", &[ann]);
+    let full = AccountBounds {
+        max_members: 3,
+        ..BOUNDS
+    };
+    let put = |list: &[&ConsoleAccount], bounds: &AccountBounds| {
+        accounts(&db)
+            .console_change_group(ISSUER, &g.id, &ops(vec![set(ids(list))]), bounds, NOW)
+            .unwrap()
+            .unwrap()
+    };
+    let done = put(&[ann, bob, cat], &full);
+    assert_eq!(
+        done.problems,
+        [GroupProblem::MembersFull(ids(&[cat]))],
+        "{name}"
+    );
+    assert!(done.after.incomplete, "{name}");
+    assert_eq!(members(&db, &g.id), ["ann", "bob"], "{name}");
+    assert_eq!(live(&db, 3), [1, 2, 3], "{name}: nobody was taken out");
+    // cat leaves the group at the provider. She was never stored, so the store cannot name her:
+    // the whole list ends everyone who is not on it, and clears the mark.
+    let done = put(&[ann, bob], &full);
+    assert!(!done.after.incomplete && done.problems.is_empty(), "{name}");
+    assert_eq!(live(&db, 3), [1, 2], "{name}");
+    assert_eq!(done.sessions, 1, "{name}");
+    let done = put(&[ann, bob], &full);
+    assert_eq!(done.sessions, 0, "{name}: once");
+}
+
+pub fn a_group_created_again_signs_out_who_is_not_on_its_list(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let all = people(&db, &["ann", "bob"]);
+    let (ann, bob) = (&all[0], &all[1]);
+    // The first create stored one known member and was refused for another part.
+    let first = NewGroup {
+        refused: true,
+        ..new_group("admins", &[ann])
+    };
+    let GroupCreate::Created { group: g, problems } = create_group(&db, &first, &BOUNDS) else {
+        panic!("{name}");
+    };
+    assert_eq!(problems, [GroupProblem::Refused], "{name}");
+    assert!(g.incomplete, "{name}");
+    // Sent again without that member: she has left.
+    let GroupCreate::Exists {
+        before,
+        after,
+        sessions: 1,
+    } = create_group(&db, &new_group("admins", &[bob]), &BOUNDS)
+    else {
+        panic!("{name}");
+    };
+    assert_eq!((&before, after.incomplete), (&g, true), "{name}");
+    assert_eq!(live(&db, 2), [2], "{name}");
+    assert_eq!(members(&db, &g.id), ["ann"], "{name}: nothing is stored");
+    // A complete group is marked by it, as its list may name someone who is not stored.
+    let g = group(&db, "others", &[bob]);
+    let again = create_group(&db, &new_group("others", &[bob]), &BOUNDS);
+    assert!(
+        matches!(&again, GroupCreate::Exists { before, after, sessions: 0 }
+            if *before == g && after.incomplete),
+        "{name}: {again:?}"
+    );
+    assert_eq!(live(&db, 2), [2], "{name}");
+}
+
+pub fn an_incomplete_group_signs_everyone_out_when_it_cannot_say_who_left(f: &dyn Factory) {
+    let name = f.name();
+    let setup = || {
+        let db = f.open();
+        let mut all = people(&db, &["ann", "bob"]);
+        sign_in(&db, 3, "nora");
+        // A session from before accounts were used.
+        sessions(&db)
+            .console_create_session(&session(4, ISSUER, "old", NOW), &LIMITS, NOW)
+            .unwrap();
+        // Blocked and deleted accounts are signed out as well: `last_change` goes up.
+        all.push(person(&db, "cat"));
+        update(&db, &all[2].id, &active(false));
+        let g = marked_group(&db, "admins", &[&all[0]]);
+        assert_eq!(live(&db, 4), [1, 2, 3, 4], "{name}");
+        (db, g, all)
+    };
+    let (db, g, all) = setup();
+    let before = any_state(&db, "cat").last_change;
+    let done = change(&db, &g.id, &rename("operators"));
+    assert_eq!((done.sessions, live(&db, 4)), (4, vec![]), "{name}: rename");
+    assert!(done.after.incomplete, "{name}: it stays marked");
+    assert!(any_state(&db, "cat").last_change > before, "{name}");
+    for who in ["ann", "bob"] {
+        assert_eq!(
+            any_state(&db, who).last_change,
+            any_state(&db, "cat").last_change,
+            "{name}: one step of the counter for one call"
+        );
+    }
+    sign_in(&db, 1, "ann");
+    sign_in(&db, 2, "bob");
+    let done = accounts(&db)
+        .console_delete_group(ISSUER, &g.id, &BOUNDS, NOW)
+        .unwrap()
+        .unwrap();
+    assert_eq!((done.sessions, live(&db, 4)), (2, vec![]), "{name}: delete");
+    drop(all);
+    // The two forms a PATCH empties or replaces a group with are whole lists: everyone who is
+    // not on them goes, and the mark is cleared.
+    for keep in [0, 1] {
+        let (db, g, all) = setup();
+        let list: Vec<&ConsoleAccount> = all.iter().take(keep).collect();
+        let done = change(
+            &db,
+            &g.id,
+            &GroupChange {
+                atomic: true,
+                ..ops(vec![set(ids(&list))])
+            },
+        );
+        assert!(done.problems.is_empty() && !done.after.incomplete, "{name}");
+        assert_eq!(live(&db, 4), [1][..keep], "{name}: whole list of {keep}");
+    }
+}
+
+pub fn a_refused_patch_of_a_group_stores_nothing_and_signs_out(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let all = people(&db, &["ann", "bob", "cat", "dan"]);
+    let g = group(&db, "admins", &[&all[0], &all[1]]);
+    let patch = GroupChange {
+        display_name: None,
+        external_id: None,
+        ops: vec![
+            MemberOp::Remove {
+                ids: ids(&[&all[0], &all[2]]),
+            },
+            MemberOp::Add {
+                ids: vec![all[3].id.clone(), "nobody".into()],
+            },
+        ],
+        refused: false,
+        atomic: true,
+    };
+    let done = change(&db, &g.id, &patch);
+    assert_eq!(
+        done.problems,
+        [GroupProblem::UnknownMembers(vec!["nobody".into()])],
+        "{name}"
+    );
+    assert!(!done.members_changed && done.after.incomplete, "{name}");
+    assert_eq!(members(&db, &g.id), ["ann", "bob"], "{name}: as it was");
+    assert_eq!(live(&db, 4), [2, 4], "{name}: ann and cat are signed out");
+    assert!(
+        accounts(&db)
+            .console_group(ISSUER, &g.id)
+            .unwrap()
+            .unwrap()
+            .group
+            .incomplete,
+        "{name}"
+    );
+    // The next whole list settles it: dan was named and is not on it.
+    let done = change(&db, &g.id, &ops(vec![set(ids(&[&all[1]]))]));
+    assert!(!done.after.incomplete, "{name}");
+    assert_eq!(live(&db, 4), [2], "{name}");
+    // A refused new name is not stored, and signs the members out.
+    let done = change(
+        &db,
+        &g.id,
+        &GroupChange {
+            refused: true,
+            atomic: true,
+            ..rename("operators")
+        },
+    );
+    assert_eq!(done.after.display_name, "admins", "{name}");
+    assert_eq!((done.sessions, live(&db, 4)), (1, vec![]), "{name}");
+}
+
+pub fn a_group_name_or_external_id_in_use_is_refused(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let all = people(&db, &["ann", "bob"]);
+    group(&db, "first", &[&all[0]]);
+    let second = group(&db, "second", &[&all[1]]);
+    let done = change(
+        &db,
+        &second.id,
+        &GroupChange {
+            external_id: Some("ext-first".into()),
+            ..GroupChange::default()
+        },
+    );
+    assert_eq!(done.problems, [GroupProblem::ExternalIdTaken], "{name}");
+    assert_eq!(done.after.external_id.as_deref(), Some("ext-second"));
+    assert_eq!(live(&db, 2), [1], "{name}: its members sign in again");
+    // The same id at another issuer is free.
+    let away = accounts(&db)
+        .console_create_group(OTHER_ISSUER, &new_group("first", &[]), &BOUNDS, NOW)
+        .unwrap();
+    assert!(matches!(away, GroupCreate::Created { .. }), "{name}");
+    // Without an `externalId`, the name is used once.
+    let plain = |n: &str| NewGroup {
+        external_id: None,
+        ..new_group(n, &[])
+    };
+    assert!(matches!(
+        create_group(&db, &plain("Third"), &BOUNDS),
+        GroupCreate::Created { .. }
+    ));
+    let GroupCreate::Created { group: fourth, .. } = create_group(&db, &plain("fourth"), &BOUNDS)
+    else {
+        panic!("{name}");
+    };
+    let done = change(&db, &fourth.id, &rename("THIRD"));
+    assert_eq!(done.problems, [GroupProblem::DisplayNameTaken], "{name}");
+    assert_eq!(done.after.display_name, "fourth", "{name}");
+    let done = change(&db, &fourth.id, &rename("Fourth"));
+    assert!(done.problems.is_empty(), "{name}: its own name");
+    // The cap of groups.
+    let full = AccountBounds {
+        max_groups: 4,
+        ..BOUNDS
+    };
+    assert_eq!(
+        create_group(&db, &new_group("fifth", &[]), &full),
+        GroupCreate::Full,
+        "{name}"
+    );
+    assert!(
+        matches!(
+            create_group(&db, &new_group("first", &[]), &full),
+            GroupCreate::Exists { .. }
+        ),
+        "{name}"
+    );
+}
+
+/// Each change, and whom it signs out. A sign-in that started before the change makes no
+/// session after it, one that starts after does. The clock is set back in between, so by the
+/// clock the first one is the newest of all: a store that compares times lets it through.
+pub fn a_sign_in_started_before_a_change_makes_no_session(f: &dyn Factory) {
+    let name = f.name();
+    type Act = fn(&Db, &[ConsoleAccount]);
+    let people_ = ["ann", "bob", "cat"];
+    // What, who signs in, whether the person has an account, the preparation, the change.
+    let none: Act = |_, _| {};
+    let cases: &[(&str, &str, Act, Act)] = &[
+        ("off and on", "ann", none, |db, p| off_and_on(db, &p[0].id)),
+        ("held and let in", "ann", none, |db, p| {
+            let refused = AccountUpdate {
+                refused: true,
+                atomic: true,
+                ..active(false)
+            };
+            assert!(update(db, &p[0].id, &refused).after.held);
+            assert!(update(db, &p[0].id, &active(true)).after.usable());
+        }),
+        ("deleted and created again", "ann", none, |db, p| {
+            accounts(db)
+                .console_delete_account(ISSUER, &p[0].id, &BOUNDS, NOW)
+                .unwrap()
+                .unwrap();
+            person(db, "ann");
+        }),
+        (
+            "a member taken out",
+            "ann",
+            |db, p| {
+                group(db, "g", &[&p[0]]);
+            },
+            |db, p| {
+                let g = accounts(db)
+                    .console_group_by_external_id(ISSUER, "ext-g")
+                    .unwrap()
+                    .unwrap();
+                change(
+                    db,
+                    &g.id,
+                    &ops(vec![MemberOp::Remove { ids: ids(&[&p[0]]) }]),
+                );
+            },
+        ),
+        (
+            "a known account that is no member taken out",
+            "bob",
+            |db, p| {
+                group(db, "g", &[&p[0]]);
+            },
+            |db, p| {
+                let g = accounts(db)
+                    .console_group_by_external_id(ISSUER, "ext-g")
+                    .unwrap()
+                    .unwrap();
+                change(
+                    db,
+                    &g.id,
+                    &ops(vec![MemberOp::Remove { ids: ids(&[&p[1]]) }]),
+                );
+            },
+        ),
+        (
+            "not on the list that completes a group",
+            "bob",
+            |db, p| {
+                marked_group(db, "g", &[&p[0]]);
+            },
+            |db, p| {
+                let g = accounts(db)
+                    .console_group_by_external_id(ISSUER, "ext-g")
+                    .unwrap()
+                    .unwrap();
+                change(db, &g.id, &ops(vec![set(ids(&[&p[0]]))]));
+            },
+        ),
+        (
+            "an incomplete group renamed",
+            "bob",
+            |db, _| {
+                marked_group(db, "g", &[]);
+            },
+            |db, _| {
+                let g = accounts(db)
+                    .console_group_by_external_id(ISSUER, "ext-g")
+                    .unwrap()
+                    .unwrap();
+                change(db, &g.id, &rename("h"));
+            },
+        ),
+        (
+            "an incomplete group deleted",
+            "bob",
+            |db, _| {
+                marked_group(db, "g", &[]);
+            },
+            |db, _| {
+                let g = accounts(db)
+                    .console_group_by_external_id(ISSUER, "ext-g")
+                    .unwrap()
+                    .unwrap();
+                accounts(db)
+                    .console_delete_group(ISSUER, &g.id, &BOUNDS, NOW)
+                    .unwrap()
+                    .unwrap();
+            },
+        ),
+        (
+            "an incomplete group renamed, for a person without an account",
+            "nora",
+            |db, _| {
+                marked_group(db, "g", &[]);
+            },
+            |db, _| {
+                let g = accounts(db)
+                    .console_group_by_external_id(ISSUER, "ext-g")
+                    .unwrap()
+                    .unwrap();
+                change(db, &g.id, &rename("h"));
+            },
+        ),
+        (
+            "an incomplete group renamed, and an account made for the person after it",
+            "nora",
+            |db, _| {
+                marked_group(db, "g", &[]);
+            },
+            |db, _| {
+                let g = accounts(db)
+                    .console_group_by_external_id(ISSUER, "ext-g")
+                    .unwrap()
+                    .unwrap();
+                change(db, &g.id, &rename("h"));
+                person(db, "nora");
+            },
+        ),
+    ];
+    for (what, who, before, change_) in cases {
+        let db = f.open();
+        let all: Vec<ConsoleAccount> = people_.iter().map(|w| person(&db, w)).collect();
+        before(&db, &all);
+        let old = start(&db, 1, NOW + 30);
+        change_(&db, &all);
+        let later = start(&db, 2, NOW);
+        assert_eq!(
+            finish(&db, &old, 1, who, UnknownAccounts::Allow, NOW),
+            SessionPut::SignInAgain,
+            "{name}: {what}"
+        );
+        assert_eq!(
+            finish(&db, &old, 1, who, UnknownAccounts::Allow, NOW),
+            SessionPut::SignInGone,
+            "{name}: {what}: a refused sign-in is used up"
+        );
+        assert_eq!(
+            finish(&db, &later, 2, who, UnknownAccounts::Allow, NOW),
+            CREATED,
+            "{name}: {what}: started after the change"
+        );
+        assert_eq!(
+            sessions(&db).console_live_sessions(&LIMITS, NOW).unwrap(),
+            1,
+            "{name}: {what}"
+        );
+    }
+    // Someone whom no change took out goes on with the sign-in that was started.
+    let db = f.open();
+    let all: Vec<ConsoleAccount> = people_.iter().map(|w| person(&db, w)).collect();
+    let g = marked_group(&db, "g", &[&all[0]]);
+    let state = start(&db, 1, NOW);
+    change(&db, &g.id, &ops(vec![set(ids(&[&all[0]]))]));
+    assert_eq!(
+        finish(&db, &state, 1, "ann", UnknownAccounts::Refuse, NOW),
+        CREATED,
+        "{name}: on the list"
+    );
+}
+
+pub fn a_sign_in_and_a_step_up_check_the_account(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let ann = person(&db, "ann");
+    // A person without an account.
+    let state = start(&db, 1, NOW);
+    assert_eq!(
+        finish(&db, &state, 1, "nora", UnknownAccounts::Refuse, NOW),
+        SessionPut::AccountUnknown,
+        "{name}"
+    );
+    assert_eq!(
+        finish(&db, &state, 1, "nora", UnknownAccounts::Allow, NOW),
+        SessionPut::SignInGone,
+        "{name}: used up"
+    );
+    assert_eq!(live(&db, 1), [] as [u32; 0], "{name}");
+    sign_in(&db, 1, "nora");
+    // The account's row, and the session with the account's `external_id`.
+    let state = start(&db, 2, NOW);
+    assert_eq!(
+        finish(&db, &state, 2, "ann", UnknownAccounts::Refuse, NOW),
+        CREATED,
+        "{name}"
+    );
+    let kept = sessions(&db)
+        .console_peek_session(&key(0x5e, 2), &LIMITS, NOW)
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.external_id, Some(ext("ann")), "{name}");
+    assert_eq!(kept.client_id.as_deref(), Some("attenuo-console"), "{name}");
+    // The `externalId` is exact, and an account of another issuer is not this one.
+    let state = start(&db, 3, NOW);
+    let upper = ext("ann").to_uppercase();
+    assert_eq!(
+        sessions(&db)
+            .console_finish_sign_in(
+                &state,
+                &session(3, ISSUER, "ann", NOW),
+                Some(&rule(&upper, UnknownAccounts::Refuse)),
+                &LIMITS,
+                NOW
+            )
+            .unwrap(),
+        SessionPut::AccountUnknown,
+        "{name}"
+    );
+    let state = start(&db, 3, NOW);
+    let external_id = ext("ann");
+    assert_eq!(
+        sessions(&db)
+            .console_finish_sign_in(
+                &state,
+                &session(3, OTHER_ISSUER, "ann", NOW),
+                Some(&rule(&external_id, UnknownAccounts::Refuse)),
+                &LIMITS,
+                NOW
+            )
+            .unwrap(),
+        SessionPut::AccountUnknown,
+        "{name}"
+    );
+    // A full table refuses with nothing changed, the sign-in included.
+    let state = start(&db, 3, NOW);
+    let full = ConsoleLimits {
+        max_sessions: 2,
+        ..LIMITS
+    };
+    assert_eq!(
+        sessions(&db)
+            .console_finish_sign_in(
+                &state,
+                &session(3, ISSUER, "ann", NOW),
+                Some(&rule(&external_id, UnknownAccounts::Refuse)),
+                &full,
+                NOW
+            )
+            .unwrap(),
+        SessionPut::Full,
+        "{name}"
+    );
+    assert_eq!(
+        finish(&db, &state, 3, "ann", UnknownAccounts::Refuse, NOW),
+        CREATED,
+        "{name}"
+    );
+
+    // Step-ups.
+    let claims = Map::new();
+    let up = |n: u32, who: &str, external_id: &str, unknown, grant: bool| {
+        let subject = format!("sub-{who}");
+        let state = start(&db, 100 + n, NOW);
+        let r = rule(external_id, unknown);
+        sessions(&db)
+            .console_step_up_session(
+                &key(0x5e, n),
+                &state,
+                &StepUpRequest {
+                    issuer: ISSUER,
+                    subject: &subject,
+                    auth_time: NOW + 1,
+                    acr: None,
+                    grant: grant.then_some((&claims, "admin")),
+                },
+                Some(&r),
+                &LIMITS,
+                NOW,
+            )
+            .unwrap()
+    };
+    use UnknownAccounts::{Allow, Refuse};
+    assert!(matches!(
+        up(2, "ann", &ext("ann"), Refuse, true),
+        StepUp::Raised { .. }
+    ));
+    // The same `sub` with another `externalId` is another account: nothing changes.
+    assert_eq!(
+        up(2, "ann", &ext("nora"), Allow, true),
+        StepUp::OtherAccount,
+        "{name}"
+    );
+    assert_eq!(live(&db, 3), [1, 2, 3], "{name}");
+    assert!(matches!(
+        up(1, "nora", &ext("nora"), Allow, true),
+        StepUp::Raised { .. }
+    ));
+    assert_eq!(
+        up(1, "nora", &ext("nora"), Refuse, true),
+        StepUp::AccountUnknown,
+        "{name}"
+    );
+    assert_eq!(live(&db, 3), [2, 3], "{name}: the session is deleted");
+    // A blocked account has no session to raise. One put there without the check, as an older
+    // build would have, is deleted at the step-up, whatever the new claims say.
+    update(&db, &ann.id, &active(false));
+    assert_eq!(live(&db, 3), [] as [u32; 0], "{name}");
+    for grant in [true, false] {
+        let left = ConsoleSession {
+            external_id: Some(ext("ann")),
+            ..session(2, ISSUER, "ann", NOW)
+        };
+        sessions(&db)
+            .console_create_session(&left, &LIMITS, NOW)
+            .unwrap();
+        assert_eq!(
+            up(2, "ann", &ext("ann"), Allow, grant),
+            StepUp::AccountInactive,
+            "{name}"
+        );
+        assert_eq!(live(&db, 3), [] as [u32; 0], "{name}");
+    }
+}
+
+pub fn new_join_settings_end_every_session_and_mark_every_group(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let settings = JoinSettings {
+        issuer: ISSUER.into(),
+        client_id: "attenuo-console".into(),
+        join_claim: "oid".into(),
+        unknown_accounts: UnknownAccounts::Refuse,
+    };
+    let apply = |s: Option<&JoinSettings>| {
+        sessions(&db)
+            .console_apply_join_settings(s, &LIMITS, NOW)
+            .unwrap()
+    };
+    let ann = person(&db, "ann");
+    let g = group(&db, "admins", &[&ann]);
+    sign_in(&db, 1, "ann");
+    assert_eq!(apply(None), None, "{name}: off and still off");
+    assert_eq!(live(&db, 1), [1], "{name}");
+    let marked = || {
+        accounts(&db)
+            .console_group(ISSUER, &g.id)
+            .unwrap()
+            .unwrap()
+            .group
+            .incomplete
+    };
+    assert!(!marked(), "{name}");
+    assert!(sessions(&db).console_delete_session(&key(0x5e, 1)).unwrap());
+    // Each setting counts, and so do on and off.
+    let changes = [
+        Some(settings.clone()),
+        Some(JoinSettings {
+            issuer: OTHER_ISSUER.into(),
+            ..settings.clone()
+        }),
+        Some(JoinSettings {
+            client_id: "other".into(),
+            ..settings.clone()
+        }),
+        Some(JoinSettings {
+            join_claim: "sub".into(),
+            ..settings.clone()
+        }),
+        Some(JoinSettings {
+            unknown_accounts: UnknownAccounts::Allow,
+            ..settings
+        }),
+        None,
+    ];
+    for s in &changes {
+        change(&db, &g.id, &ops(vec![set(ids(&[&ann]))]));
+        assert!(!marked(), "{name}");
+        sign_in(&db, 1, "ann");
+        let state = start(&db, 2, NOW);
+        assert_eq!(
+            apply(s.as_ref()),
+            Some(ConsoleRevoke {
+                sessions: 1,
+                sign_ins: 1
+            }),
+            "{name}: {s:?}"
+        );
+        assert!(marked(), "{name}: {s:?}");
+        assert_eq!(live(&db, 1), [] as [u32; 0], "{name}: {s:?}");
+        assert_eq!(
+            finish(&db, &state, 2, "ann", UnknownAccounts::Allow, NOW),
+            SessionPut::SignInGone,
+            "{name}: {s:?}"
+        );
+        sign_in(&db, 1, "ann");
+        assert_eq!(apply(s.as_ref()), None, "{name}: the same: {s:?}");
+        assert_eq!(live(&db, 1), [1], "{name}: {s:?}");
+        assert!(sessions(&db).console_delete_session(&key(0x5e, 1)).unwrap());
+    }
+    assert_eq!(members(&db, &g.id), ["ann"], "{name}: the rows stay");
+    // The counter is not lost with the settings: a block after them still counts.
+    let state = start(&db, 3, NOW);
+    off_and_on(&db, &ann.id);
+    assert_eq!(
+        finish(&db, &state, 3, "ann", UnknownAccounts::Allow, NOW),
+        SessionPut::SignInAgain,
+        "{name}"
+    );
+}
+
+pub fn revoking_everyone_ends_everything_and_marks_every_group(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let all = people(&db, &["ann", "bob"]);
+    let g = group(&db, "admins", &[&all[0]]);
+    sessions(&db)
+        .console_create_session(&session(3, OTHER_ISSUER, "zoe", NOW), &LIMITS, NOW)
+        .unwrap();
+    let state = start(&db, 4, NOW);
+    let revoke = || sessions(&db).console_revoke_all(&LIMITS, NOW + 1).unwrap();
+    assert_eq!(
+        revoke(),
+        ConsoleRevoke {
+            sessions: 3,
+            sign_ins: 1
+        },
+        "{name}"
+    );
+    assert_eq!(live(&db, 3), [] as [u32; 0], "{name}");
+    assert_eq!(
+        finish(&db, &state, 4, "ann", UnknownAccounts::Allow, NOW),
+        SessionPut::SignInGone,
+        "{name}"
+    );
+    let now = accounts(&db).console_group(ISSUER, &g.id).unwrap().unwrap();
+    assert!(now.group.incomplete, "{name}");
+    assert_eq!(now.group.updated_at, NOW + 1, "{name}");
+    assert_eq!(now.members, [stored(&db, &all[0].id)], "{name}");
+    assert_eq!(stored(&db, &all[0].id), all[0], "{name}: the accounts stay");
+    assert_eq!(revoke(), ConsoleRevoke::default(), "{name}: nothing left");
+    sign_in(&db, 1, "ann");
+}
+
+pub fn lists_are_paged_in_one_order(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let accounts = accounts(&db);
+    let empty = accounts.console_list_accounts(ISSUER, true, 0, 10).unwrap();
+    assert_eq!((empty.rows.len(), empty.total), (0, 0), "{name}");
+    // Two of the five share a second: the id decides between them.
+    let mut made = Vec::new();
+    for (n, at) in [(1, 30), (2, 10), (3, 20), (4, 20), (5, 40)] {
+        let who = format!("p{n}");
+        let new = new_account(&who, true);
+        let a = accounts
+            .console_create_account(ISSUER, &new, &BOUNDS, NOW + at)
+            .unwrap();
+        let AccountCreate::Created { account, .. } = a else {
+            panic!("{name}: {a:?}");
+        };
+        made.push(account);
+    }
+    made.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    let page = |with_deleted, offset, limit| {
+        accounts
+            .console_list_accounts(ISSUER, with_deleted, offset, limit)
+            .unwrap()
+    };
+    assert_eq!(page(false, 0, 10).rows, made, "{name}");
+    for offset in 0..6 {
+        let p = page(false, offset, 2);
+        let end = (offset + 2).min(5);
+        assert_eq!(p.rows, made[offset.min(5)..end], "{name}: from {offset}");
+        assert_eq!(p.total, 5, "{name}");
+    }
+    assert_eq!(page(false, 0, 0).total, 5, "{name}: a count alone");
+    accounts
+        .console_delete_account(ISSUER, &made[1].id, &BOUNDS, NOW)
+        .unwrap()
+        .unwrap();
+    assert_eq!(page(false, 0, 10).total, 4, "{name}");
+    assert_eq!(page(true, 0, 10).total, 5, "{name}");
+    assert_eq!(page(true, 1, 1).rows[0].state, AccountState::Deleted);
+    assert_eq!(
+        accounts
+            .console_list_accounts(OTHER_ISSUER, true, 0, 10)
+            .unwrap()
+            .total,
+        0,
+        "{name}"
+    );
+    let groups: Vec<ConsoleGroup> = ["a", "b", "c"]
+        .iter()
+        .map(|n| group(&db, n, &[&made[0]]))
+        .collect();
+    let mut want = groups.clone();
+    want.sort_by(|a, b| a.id.cmp(&b.id));
+    let p = accounts.console_list_groups(ISSUER, 1, 5).unwrap();
+    assert_eq!((p.rows, p.total), (want[1..].to_vec(), 3), "{name}");
+    let p = accounts.console_list_groups(OTHER_ISSUER, 0, 5).unwrap();
+    assert_eq!((p.rows.len(), p.total), (0, 0), "{name}");
+    assert_eq!(
+        accounts
+            .console_groups_of_account(ISSUER, &made[0].id)
+            .unwrap(),
+        want,
+        "{name}"
+    );
+    assert_eq!(
+        accounts
+            .console_groups_of_account(OTHER_ISSUER, &made[0].id)
+            .unwrap(),
+        [],
+        "{name}"
+    );
+}
+
+/// How a race takes a person's access away.
+#[derive(Debug, Clone, Copy)]
+enum Cut {
+    Block,
+    TakeOut,
+}
+
+/// Run `cut` on ann against `other`, on two handles, twenty times each way: whatever goes
+/// first, no session of hers is left.
+fn race(
+    f: &dyn Factory,
+    prepare: impl Fn(&Db, u32) -> [u8; 32],
+    other: impl Fn(&Db, &[u8; 32], u32) + Sync,
+) {
+    for cut in [Cut::Block, Cut::TakeOut] {
+        let a = f.open();
+        let b = other_handle(f, &a);
+        let ann = person(&a, "ann");
+        let g = group(&a, "admins", &[&ann]);
+        for round in 1..=20u32 {
+            update(&a, &ann.id, &active(true));
+            change(&a, &g.id, &ops(vec![set(ids(&[&ann]))]));
+            let state = prepare(&a, round);
+            let barrier = Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    other(&b, &state, round);
+                });
+                barrier.wait();
+                match cut {
+                    Cut::Block => {
+                        update(&a, &ann.id, &active(false));
+                    }
+                    Cut::TakeOut => {
+                        change(&a, &g.id, &ops(vec![set(Vec::new())]));
+                    }
+                }
+            });
+            assert_eq!(
+                live(&a, round),
+                [] as [u32; 0],
+                "{} {cut:?} round {round}: a session outlived the change",
+                f.name()
+            );
+        }
+    }
+}
+
+pub fn a_callback_racing_a_change_leaves_no_session(f: &dyn Factory) {
+    race(
+        f,
+        |db, round| start(db, round, NOW),
+        |db, state, round| {
+            let made = finish(db, state, round, "ann", UnknownAccounts::Refuse, NOW);
+            assert!(
+                matches!(
+                    made,
+                    SessionPut::Created { .. }
+                        | SessionPut::AccountInactive
+                        | SessionPut::SignInAgain
+                ),
+                "{made:?}"
+            );
+        },
+    );
+}
+
+pub fn a_step_up_racing_a_change_leaves_no_session(f: &dyn Factory) {
+    race(
+        f,
+        |db, round| {
+            sign_in(db, round, "ann");
+            start(db, 100 + round, NOW)
+        },
+        |db, state, round| {
+            let claims = Map::new();
+            let external_id = ext("ann");
+            let up = sessions(db)
+                .console_step_up_session(
+                    &key(0x5e, round),
+                    state,
+                    &StepUpRequest {
+                        issuer: ISSUER,
+                        subject: "sub-ann",
+                        auth_time: NOW,
+                        acr: None,
+                        grant: Some((&claims, "admin")),
+                    },
+                    Some(&rule(&external_id, UnknownAccounts::Refuse)),
+                    &LIMITS,
+                    NOW,
+                )
+                .unwrap();
+            assert!(matches!(up, StepUp::Raised { .. } | StepUp::Gone), "{up:?}");
+        },
+    );
+}
+
+pub fn a_revocation_racing_a_change_leaves_no_session(f: &dyn Factory) {
+    race(
+        f,
+        |db, round| {
+            for n in 0..4 {
+                sign_in(db, round * 4 - n, "ann");
+            }
+            [0; 32]
+        },
+        |db, _, _| {
+            sessions(db)
+                .console_revoke_subject(ISSUER, "sub-ann", &LIMITS, NOW)
+                .unwrap();
+        },
+    );
+}

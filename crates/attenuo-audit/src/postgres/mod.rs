@@ -133,6 +133,7 @@ mod approvals;
 mod budgets;
 mod cluster;
 mod console;
+mod console_accounts;
 mod deliveries;
 pub(crate) mod digest;
 mod enable;

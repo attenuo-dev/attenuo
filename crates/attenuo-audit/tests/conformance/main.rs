@@ -316,6 +316,29 @@ macro_rules! with_cases {
             console_a_login_flood_never_displaces_a_taken_sign_in => cases::console::a_login_flood_never_displaces_a_taken_sign_in, [];
             console_a_step_up_replaces_an_auth_time_ahead_of_the_clock => cases::console::a_step_up_replaces_an_auth_time_ahead_of_the_clock, [];
             console_a_step_up_is_undone_only_while_the_session_holds_it => cases::console::a_step_up_is_undone_only_while_the_session_holds_it, [];
+            // The accounts and groups of console operators (ADR-0045).
+            console_accounts_a_block_ends_every_session_of_the_account_and_no_other => cases::console_accounts::a_block_ends_every_session_of_the_account_and_no_other, [];
+            console_accounts_an_account_of_another_issuer_keeps_its_sessions => cases::console_accounts::an_account_of_another_issuer_keeps_its_sessions, [];
+            console_accounts_a_deleted_account_stays_blocked_until_it_is_created_again => cases::console_accounts::a_deleted_account_stays_blocked_until_it_is_created_again, [];
+            console_accounts_an_account_is_created_once_and_a_create_can_block => cases::console_accounts::an_account_is_created_once_and_a_create_can_block, [];
+            console_accounts_the_account_cap_refuses_a_create_and_never_a_block => cases::console_accounts::the_account_cap_refuses_a_create_and_never_a_block, [];
+            console_accounts_a_refused_update_blocks_and_gives_nothing => cases::console_accounts::a_refused_update_blocks_and_gives_nothing, [];
+            console_accounts_names_are_compared_without_case_and_external_ids_are_not => cases::console_accounts::names_are_compared_without_case_and_external_ids_are_not, [];
+            console_accounts_a_change_of_a_group_ends_the_sessions_of_whoever_is_taken_out => cases::console_accounts::a_change_of_a_group_ends_the_sessions_of_whoever_is_taken_out, [];
+            console_accounts_unknown_members_do_not_hide_the_known_ones => cases::console_accounts::unknown_members_do_not_hide_the_known_ones, [];
+            console_accounts_a_member_that_did_not_fit_is_signed_out_by_the_next_whole_list => cases::console_accounts::a_member_that_did_not_fit_is_signed_out_by_the_next_whole_list, [];
+            console_accounts_a_group_created_again_signs_out_who_is_not_on_its_list => cases::console_accounts::a_group_created_again_signs_out_who_is_not_on_its_list, [];
+            console_accounts_an_incomplete_group_signs_everyone_out_when_it_cannot_say_who_left => cases::console_accounts::an_incomplete_group_signs_everyone_out_when_it_cannot_say_who_left, [];
+            console_accounts_a_refused_patch_of_a_group_stores_nothing_and_signs_out => cases::console_accounts::a_refused_patch_of_a_group_stores_nothing_and_signs_out, [];
+            console_accounts_a_group_name_or_external_id_in_use_is_refused => cases::console_accounts::a_group_name_or_external_id_in_use_is_refused, [];
+            console_accounts_a_sign_in_started_before_a_change_makes_no_session => cases::console_accounts::a_sign_in_started_before_a_change_makes_no_session, [];
+            console_accounts_a_sign_in_and_a_step_up_check_the_account => cases::console_accounts::a_sign_in_and_a_step_up_check_the_account, [];
+            console_accounts_new_join_settings_end_every_session_and_mark_every_group => cases::console_accounts::new_join_settings_end_every_session_and_mark_every_group, [];
+            console_accounts_revoking_everyone_ends_everything_and_marks_every_group => cases::console_accounts::revoking_everyone_ends_everything_and_marks_every_group, [];
+            console_accounts_lists_are_paged_in_one_order => cases::console_accounts::lists_are_paged_in_one_order, [];
+            console_accounts_a_callback_racing_a_change_leaves_no_session => cases::console_accounts::a_callback_racing_a_change_leaves_no_session, [];
+            console_accounts_a_step_up_racing_a_change_leaves_no_session => cases::console_accounts::a_step_up_racing_a_change_leaves_no_session, [];
+            console_accounts_a_revocation_racing_a_change_leaves_no_session => cases::console_accounts::a_revocation_racing_a_change_leaves_no_session, [];
             // The store's tenancy state and the marker of `attenuo store enable-tenancy`
             // (ADR-0039 section 7).
             tenancy_a_new_store_is_not_enabled => cases::tenancy::a_new_store_is_not_enabled, [];

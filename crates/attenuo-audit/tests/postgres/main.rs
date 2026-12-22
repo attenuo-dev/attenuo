@@ -13,7 +13,8 @@
 //! and row-level security on the tenant tables (`row_security.rs`); and the audit chains of
 //! the tenants other than the default, their triggers and their checkpoints (`tenant_chain.rs`);
 //! and each tenant's quotas: their counts' own tenant filters, and migration 16 (`quotas.rs`);
-//! and `attenuo store enable-tenancy`, its checks and who may write the marker (`enable.rs`).
+//! and `attenuo store enable-tenancy`, its checks and who may write the marker (`enable.rs`);
+//! and the locks of the accounts of console operators (`console_accounts.rs`).
 //!
 //! The database comes from `ATTENUO_TEST_POSTGRES_URL` (no password in it; `PGPASSWORD` gives
 //! one), as for the conformance suite; without it these tests print why and pass, unless
@@ -38,6 +39,7 @@ mod cluster_lease;
 mod cluster_rules;
 mod cluster_tables;
 mod connection;
+mod console_accounts;
 mod customer_keys;
 mod enable;
 mod fault_matrix;
@@ -556,26 +558,26 @@ fn the_migration_gate() {
     let a = &schema.admin;
     a.execute_batch(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
-         VALUES (22, 21, 'a later step this build can run on')",
+         VALUES (23, 22, 'a later step this build can run on')",
     )
     .unwrap();
     PostgresLeaseStore::open(&schema.config, &schema.fence).expect("compatible");
     a.execute_batch(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
-         VALUES (23, 23, 'a later step this build cannot run on')",
+         VALUES (24, 24, 'a later step this build cannot run on')",
     )
     .unwrap();
     let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
     assert!(
-        matches!(err, AuditError::SchemaTooNew { found: 23, .. }),
+        matches!(err, AuditError::SchemaTooNew { found: 24, .. }),
         "{err:?}"
     );
     let err = PostgresLeaseStore::migrate(&schema.config).unwrap_err();
     assert!(matches!(err, AuditError::SchemaTooNew { .. }), "{err:?}");
-    a.execute_batch("DELETE FROM schema_migrations WHERE version >= 21")
+    a.execute_batch("DELETE FROM schema_migrations WHERE version >= 22")
         .unwrap();
     let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
-    assert!(err.to_string().contains("version 20"), "{err}");
+    assert!(err.to_string().contains("version 21"), "{err}");
 }
 
 /// A wrong password is refused without the password in the error, its `Debug` output, or the
@@ -807,10 +809,12 @@ fn the_role_script_limits_the_runtime_role() {
             created_at: 1_000,
             last_seen: 1_000,
             expires_at: 9_000,
+            external_id: None,
+            client_id: None,
         };
         assert!(matches!(
             store
-                .console_finish_sign_in(&first, &session, &limits, 1_000)
+                .console_finish_sign_in(&first, &session, None, &limits, 1_000)
                 .unwrap(),
             SessionPut::Created { .. }
         ));
@@ -830,7 +834,7 @@ fn the_role_script_limits_the_runtime_role() {
             grant: Some((&claims, "viewer")),
         };
         let StepUp::Raised { undo } = store
-            .console_step_up_session(&id, &second, &up, &limits, 1_100)
+            .console_step_up_session(&id, &second, &up, None, &limits, 1_100)
             .unwrap()
         else {
             panic!("the step-up did not raise the session");
@@ -847,6 +851,107 @@ fn the_role_script_limits_the_runtime_role() {
                 sessions: 0,
                 sign_ins: 1
             }
+        );
+    }
+    // And of the accounts and groups of the operators.
+    {
+        use attenuo_audit::{
+            AccountBounds, AccountCreate, AccountUpdate, ConsoleAccountStore, ConsoleLimits,
+            ConsoleSessionStore, GroupChange, GroupCreate, JoinSettings, MemberOp, NewAccount,
+            NewGroup, UnknownAccounts,
+        };
+        let limits = ConsoleLimits {
+            idle_seconds: 900,
+            touch_every_seconds: 60,
+            clock_step_seconds: 60,
+            max_sessions: 4,
+            max_sessions_per_subject: 2,
+            max_pending_logins: 4,
+            max_pending_logins_per_client: 2,
+        };
+        let bounds = AccountBounds {
+            sessions: limits,
+            max_accounts: 100,
+            max_groups: 100,
+            max_members: 100,
+        };
+        let issuer = &fresh("https://idp.example/");
+        let settings = JoinSettings {
+            issuer: issuer.clone(),
+            client_id: "attenuo-console".into(),
+            join_claim: "oid".into(),
+            unknown_accounts: UnknownAccounts::Refuse,
+        };
+        for s in [Some(&settings), None] {
+            assert!(store
+                .console_apply_join_settings(s, &limits, 1_000)
+                .unwrap()
+                .is_some());
+        }
+        let new = NewAccount {
+            external_id: "e".into(),
+            user_name: "ann".into(),
+            active: true,
+        };
+        let create = || {
+            store
+                .console_create_account(issuer, &new, &bounds, 1_000)
+                .unwrap()
+        };
+        let AccountCreate::Created { account, .. } = create() else {
+            panic!("the account was not created");
+        };
+        let new_group = NewGroup {
+            display_name: "admins".into(),
+            external_id: None,
+            members: vec![account.id.clone()],
+            refused: false,
+        };
+        let made = store
+            .console_create_group(issuer, &new_group, &bounds, 1_000)
+            .unwrap();
+        let GroupCreate::Created { group, .. } = made else {
+            panic!("{made:?}");
+        };
+        let update = AccountUpdate {
+            active: Some(false),
+            ..AccountUpdate::default()
+        };
+        store
+            .console_update_account(issuer, &account.id, &update, &bounds, 1_000)
+            .unwrap()
+            .unwrap();
+        store
+            .console_delete_account(issuer, &account.id, &bounds, 1_000)
+            .unwrap()
+            .unwrap();
+        // A new id for the row and for its membership.
+        assert!(matches!(
+            create(),
+            AccountCreate::Created { again: true, .. }
+        ));
+        let change = GroupChange {
+            ops: vec![MemberOp::Set {
+                ids: Vec::new(),
+                whole: true,
+            }],
+            ..GroupChange::default()
+        };
+        store
+            .console_change_group(issuer, &group.id, &change, &bounds, 1_000)
+            .unwrap()
+            .unwrap();
+        store
+            .console_delete_group(issuer, &group.id, &bounds, 1_000)
+            .unwrap()
+            .unwrap();
+        store.console_revoke_all(&limits, 1_000).unwrap();
+        assert_eq!(
+            store
+                .console_list_accounts(issuer, true, 0, 10)
+                .unwrap()
+                .total,
+            1
         );
     }
     for ddl in [

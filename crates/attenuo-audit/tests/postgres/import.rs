@@ -369,6 +369,8 @@ fn console_rows(path: &Path) {
         created_at: 1_000,
         last_seen: 1_000,
         expires_at: 9_000,
+        external_id: None,
+        client_id: None,
     };
     store
         .console_create_session(&session, &limits, 1_000)

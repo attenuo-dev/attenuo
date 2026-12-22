@@ -184,7 +184,7 @@ impl Sessions {
                 if tenant_only {
                     l.max_sessions = tenant_share(l.max_sessions);
                 }
-                s.console_finish_sign_in(&login_state, &session, &l, now)
+                s.console_finish_sign_in(&login_state, &session, None, &l, now)
             })
             .await?;
         #[cfg(test)]
@@ -194,6 +194,12 @@ impl Sessions {
             SessionPut::Full if tenant_only => Err(SessionStoreError::TenantShareFull),
             SessionPut::Full => Err(SessionStoreError::SessionsFull),
             SessionPut::SignInGone => Err(SessionStoreError::SignInGone),
+            // Answers of an account rule, and none is given: no session was made.
+            SessionPut::AccountUnknown | SessionPut::AccountInactive | SessionPut::SignInAgain => {
+                Err(SessionStoreError::Store(
+                    "the store checked an account, and no account rule was given".into(),
+                ))
+            }
         }
     }
 
@@ -268,6 +274,7 @@ impl Sessions {
                         acr: acr.as_deref(),
                         grant: grant.as_ref().map(|(c, r)| (c, r.as_str())),
                     },
+                    None,
                     l,
                     now,
                 )
@@ -401,6 +408,8 @@ mod tests {
             created_at: now,
             last_seen: now,
             expires_at: now + 3600,
+            external_id: None,
+            client_id: None,
         };
         (state, session)
     }

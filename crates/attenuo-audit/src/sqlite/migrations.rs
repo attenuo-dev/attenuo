@@ -48,7 +48,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 21;
+pub const SCHEMA_VERSION: u32 = 22;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -252,6 +252,16 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       are; a sealed audit row refused in a form the schema does not know, \
                       before min_reader_version is 3, or under a key the file does not hold; no row of a chain is written",
         apply: v21_customer_keys,
+    },
+    Migration {
+        version: 22,
+        description: "accounts and groups of console operators (ADR-0045): `console_accounts`, \
+                      `console_groups`, `console_group_members` and `console_scim_state`, \
+                      platform tables with no `tenant` column, empty; `console_logins` gets \
+                      `started_at_change` (0 for a sign-in in progress), `console_sessions` \
+                      gets `external_id` and `client_id` (null for a session made before); no \
+                      row is rewritten",
+        apply: v22_console_accounts,
     },
 ];
 
@@ -1209,6 +1219,13 @@ fn v21_customer_keys(conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
+/// Migration 22: the accounts and groups of console operators (see [`crate::console_accounts`]).
+/// `console_scim_state` stays empty: no row reads as zeros and no settings.
+fn v22_console_accounts(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(super::console_accounts::CONSOLE_ACCOUNTS_SCHEMA)?;
+    Ok(())
+}
+
 /// The file's `min_reader_version` (`audit_meta`), read on `conn`: the record format gate of
 /// an append.
 ///
@@ -1253,6 +1270,29 @@ fn read_reader_version(conn: &Connection) -> Result<Option<String>, AuditError> 
 /// [`AuditError::Storage`], saying what was found.
 pub(super) fn check_reader_version(conn: &Connection, reader: u32) -> Result<(), AuditError> {
     crate::log::check_reader_version(read_reader_version(conn)?.as_deref(), reader)
+}
+
+/// The SQL of [`undo_console_accounts_sql`].
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_console_accounts {
+    () => {
+        "DROP TABLE console_scim_state; DROP TABLE console_group_members; \
+         DROP TABLE console_groups; DROP TABLE console_accounts; \
+         DROP INDEX console_sessions_account_idx; \
+         ALTER TABLE console_sessions DROP COLUMN client_id; \
+         ALTER TABLE console_sessions DROP COLUMN external_id; \
+         ALTER TABLE console_logins DROP COLUMN started_at_change; "
+    };
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to version 21, before
+/// migration 22: the account and group tables dropped with their rows, and the columns it added
+/// to the console tables. The other `undo_` SQL of this module, which go back further, do this
+/// first.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_console_accounts_sql() -> &'static str {
+    undo_console_accounts!()
 }
 
 /// The SQL of [`undo_customer_keys_sql`] but for the export cursor tables: the encryption
@@ -1338,6 +1378,7 @@ macro_rules! undo_tenant_cursors_wrapped {
 macro_rules! undo_customer_keys {
     () => {
         concat!(
+            undo_console_accounts!(),
             undo_customer_keys_tables!(),
             " ",
             undo_audit_cursors_wrapped!(),
@@ -1348,9 +1389,10 @@ macro_rules! undo_customer_keys {
 }
 
 /// Tests only (`testing` feature): SQL that takes a current file back to version 20, before
-/// migration 21: the encryption tables dropped, `entry_hash_sealed` deleted, the record id
+/// migration 21 (after [`undo_console_accounts_sql`]: the encryption tables dropped,
+/// `entry_hash_sealed` deleted, the record id
 /// indexes made again not unique, and the export cursor tables made again without
-/// `blind_key_wrapped`, their rows copied (it fails on a cursor whose blind key is wrapped).
+/// `blind_key_wrapped`, their rows copied; it fails on a cursor whose blind key is wrapped).
 /// The other `undo_` SQL of this module, which go back further, do this first.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
@@ -1728,7 +1770,9 @@ pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(concat!(
         "DROP TABLE IF EXISTS chain_meta; DROP TABLE IF EXISTS tenant_audit; \
          DROP TABLE IF EXISTS tenant_checkpoints; DROP TABLE IF EXISTS tenant_audit_anchors; ",
-        "DROP TABLE IF EXISTS console_logins; DROP TABLE IF EXISTS console_sessions;"
+        "DROP TABLE IF EXISTS console_logins; DROP TABLE IF EXISTS console_sessions; \
+         DROP TABLE IF EXISTS console_accounts; DROP TABLE IF EXISTS console_groups; \
+         DROP TABLE IF EXISTS console_group_members; DROP TABLE IF EXISTS console_scim_state;"
     ))?;
     // The index of migration 11 holds the column, so it goes first and comes back after.
     conn.execute_batch("DROP INDEX IF EXISTS run_spans_seq_idx;")?;

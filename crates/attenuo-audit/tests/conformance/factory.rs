@@ -15,11 +15,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use attenuo_audit::{
-    AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, AuditTenancy, ConsoleSessionStore,
-    KeyRowsIn, LeasePrune, LeaseStore, LeaseTree, LeaseTreeIn, MemoryAudit, MemoryLeaseStore,
-    NodeMarker, NoticeOutbox, NoticeOutboxIn, PendingRecords, RecordedChanges, RecordedChangesIn,
-    ReplayOutcome, ReplayStore, RunStatePrune, SessionPrune, SqliteAudit, SqliteLeaseStore,
-    StoreRetention, TenantAuditStore, TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
+    AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, AuditTenancy, ConsoleAccountStore,
+    ConsoleSessionStore, KeyRowsIn, LeasePrune, LeaseStore, LeaseTree, LeaseTreeIn, MemoryAudit,
+    MemoryLeaseStore, NodeMarker, NoticeOutbox, NoticeOutboxIn, PendingRecords, RecordedChanges,
+    RecordedChangesIn, ReplayOutcome, ReplayStore, RunStatePrune, SessionPrune, SqliteAudit,
+    SqliteLeaseStore, StoreRetention, TenantAuditStore, TenantLeaseStore, TenantScoped, TwoStep,
+    WindowPrune,
 };
 use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
@@ -87,15 +88,28 @@ impl Cap {
 }
 
 /// The unscoped lease store a backend implements: every tenant's rows, each call naming its
-/// tenant, the replay markers, the console's sign-ins and sessions (platform rows), and the
-/// key rows of customer-held encryption keys.
+/// tenant, the replay markers, the console's sign-ins, sessions, accounts and groups (platform
+/// rows), and the key rows of customer-held encryption keys.
 pub trait RawLeases:
-    LeaseStore + ReplayStore + LeaseTreeIn + ConsoleSessionStore + KeyRowsIn + Debug
+    LeaseStore
+    + ReplayStore
+    + LeaseTreeIn
+    + ConsoleSessionStore
+    + ConsoleAccountStore
+    + KeyRowsIn
+    + Debug
 {
 }
 
 impl<
-        T: LeaseStore + ReplayStore + LeaseTreeIn + ConsoleSessionStore + KeyRowsIn + Debug + ?Sized,
+        T: LeaseStore
+            + ReplayStore
+            + LeaseTreeIn
+            + ConsoleSessionStore
+            + ConsoleAccountStore
+            + KeyRowsIn
+            + Debug
+            + ?Sized,
     > RawLeases for T
 {
 }
