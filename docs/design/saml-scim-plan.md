@@ -1,0 +1,109 @@
+# SAML and SCIM for console operators: plan
+
+- Status: proposed, with [ADR-0045](../decisions/0045-saml-and-scim-for-console-operators.md). Nothing is built. Nothing is built before the owner has answered the decisions in ADR section 10.
+- Date: 2026-12-22. Base: schema 21.
+- Shape: no SAML in attenuo, a tested bridge guide instead; a small SCIM endpoint that can block a console account and end its sessions, or lift that block, and can never give a role; off by default.
+- Builds on: [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 9 and PR 14 to PR 16 of the [multi-tenancy plan](multi-tenancy-plan.md) (console sign-in, sessions, step-up, revocation).
+
+The plan assumes the recommended answer to each owner decision. If decision 3 is "no", only PR 1 is built. If decision 5 is "yes" (groups set roles), this plan does not cover it, and the ADR must be changed first. New names (config keys, tables, codes, routes) are proposals.
+
+## 1. What each step touches
+
+| Part | Where today | Becomes | PR |
+|---|---|---|---|
+| Offboarding steps | `docs/guides/admin-console.md`, "Change who has which role" | a checklist that also covers static tokens and a bridge | 1 |
+| Console sign-in against a real provider | none (test providers only) | Keycloak, by a local script | 1 |
+| Operator list | none | table `console_accounts` | 2 |
+| Session rows | `console_sessions` (`crates/attenuo-audit/src/sqlite/console.rs`, `postgres/migrations.rs`) | one more column, `external_id` | 2 |
+| Session store trait | `ConsoleSessionStore` (`crates/attenuo-audit/src/console.rs`) | account methods; the account check in `console_finish_sign_in` and `console_step_up_session` | 2 |
+| Sign-in and step-up | `finish_login`, `finish_step_up` (`crates/attenuo-server/src/console_oidc/mod.rs`) | read `join_claim`, apply the account rule | 3 |
+| Listeners | main, admin, console, metrics, forwarded certificates | one more, for SCIM only | 3, 4 |
+| Audit names | `PLATFORM_TOOLS` (`crates/attenuo-server/src/routes/mod.rs`) | the `admin.console.accounts.*` names | 4 |
+
+## 2. Rules for every PR
+
+- With `[admin_ui.scim]` absent, every route, record and cookie is as before.
+- `[admin_ui.scim]` is refused at start until PR 4. Tests turn it on through a test-only constructor.
+- **One schema change.** All of it is in PR 2. Its number is assigned when it lands, and no other schema change may be in work at that time.
+- `Refs: ADR-0045` in each commit.
+- No token-shaped text in tests or docs. Tokens are made at run time.
+- Race tests use hooks, not sleeps.
+- Each mutation is applied by hand, the named test fails, and the change is taken back. It is never committed.
+- A security-marked PR gets its own written pass under `docs/research/`, linked from `docs/status.md`.
+
+## 3. Steps
+
+```
+PR 1 (guide)            alone, any time
+PR 2 (schema) --> PR 3 (login rule) --> PR 4 (SCIM routes) --> PR 5 (docs, real IdPs)
+```
+
+None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-and-import.md). Section 4 says what would.
+
+### PR 1. Bridge guide and offboarding checklist
+
+- **Scope.** A new guide for IdPs that speak only SAML: first "add an OIDC app at your IdP", then "run Keycloak as a bridge". It covers a short bridge session, groups updated at every login, the company user id passed on as a claim, and step-up. A script in the style of `scripts/live-keycloak-smoke.sh`: one realm is the SAML IdP, another is the bridge, and a real `attenuo-server` runs with `[admin_ui.oidc]`. The offboarding checklist: disable at the IdP; end the bridge session; call the revoke route; remove the person's `[[admin.operators]]` entry and reload; change `[admin] token` if they knew it. The advice `session_max_hours = 1` for sites that want a smaller gap now.
+- **Tests.** The script signs in through SAML and the bridge, and checks: the role from a group; a step-up, and whether the SAML IdP was really asked again; a group removed at the SAML IdP is gone at the next sign-in; a disabled user gets no new session after the bridge session ends. It needs docker, so it is not in CI, as the Keycloak script is not. The guide says which statements the script checked, and with which version.
+- **Mutations.** Not security-marked. In the script, set the group mapper to "import once": the removed-group check must fail.
+- **Must not break.** No server code changes. If step-up does not reach the SAML IdP, the guide says so in clear words. It is not hidden.
+
+### PR 2. Accounts in the store. Security-marked.
+
+- **Scope.** The table `console_accounts` and the column `console_sessions.external_id`, on SQLite and Postgres. **Needs a migration, number to be assigned.** Store methods to create, read, find by `userName` or `externalId`, list by page, and set the state. Setting `inactive` or `deleted` deletes the account's sessions in the same transaction, under the `console_sessions` lock on Postgres. `console_finish_sign_in` and `console_step_up_session` check the account row in their own transaction when the caller asks for it. The new table joins the runtime grants, the list of platform tables in `tests/tenant_sql.rs`, and the tables `store import` does not copy.
+- **Tests.** Conformance cases on memory, SQLite and Postgres: a deactivate ends all sessions of that account and no other; the same `externalId` at another issuer is not touched; a deleted row still blocks; a create after a delete is active with a new id; the row cap refuses a create and never a deactivate. Races: a deactivate against a callback, against a step-up, and against `console_revoke_subject`. No session is left, and Postgres reports no deadlock. A migration test from schema 21.
+- **Mutations.** Set the state without deleting the sessions. Delete the sessions in a second transaction. Skip the lock. Leave out the issuer in the `WHERE`. Remove the row on delete. Skip the account check in the callback, then in the step-up. Each fails a named case.
+- **Must not break.** Nothing calls it yet. Sessions made before the migration keep working while SCIM is off.
+
+### PR 3. Config and the login rule. Security-marked.
+
+- **Scope.** `[admin_ui.scim]` parsed and checked, still refused at start: `listen`, `name`, one or two `token_sha256`, each with an optional expiry, `join_claim`, `unknown_accounts` (required, no default), TLS. It needs `[admin_ui.oidc]`. `email`, `preferred_username`, `upn` and the claims about the token (such as `iss`, `aud`, `exp`) are refused as `join_claim`; `sub` is allowed. The callback and the step-up read the claim and apply the rule table of ADR section 6. New codes `console_account_inactive` and `console_account_unknown`, in `ERROR_CODES` and the docs table. The settings that decide who may sign in join the cluster's `console_roles` digest, so nodes with different values are noticed.
+- **Tests.** Each row of the rule table, for a sign-in and for a step-up. An ID token without the claim, with a list, or with an empty value is refused. The first start with SCIM on, or with another `join_claim`, ends each session without `external_id`, under `"refuse"` and `"allow"` alike. A token digest equal to that of an admin token or operator refuses to start. The reload swaps the digests: the old token stops, the new one works. Break-glass token login still works when every account is inactive.
+- **Mutations.** Read a missing claim as "unknown, allow". Compare without case. Apply the rule at sign-in only. Keep old sessions under `"allow"`. Accept `email` as `join_claim`.
+- **Must not break.** The flow and step-up tests of `console_oidc` pass with no edits.
+
+### PR 4. The SCIM routes. Security-marked.
+
+- **Scope.** The listener, `/scim/v2/Users` and the three description routes, as in ADR section 7. SCIM error bodies. The bearer check comes before the body is read, in constant time. Audit records, limits, metrics, leader only. The config is accepted, as experimental, with a warning at start, and the config and HTTP references are written in the same PR. A second warning at start when the section was removed but blocked rows remain, because they then block nobody.
+- **Tests.** One negative test for each point of ADR section 9:
+  1. A create or change with `roles`, `groups` or `entitlements` for a platform admin gives no role, and nothing of it is stored.
+  2. The SCIM token gets `401` on the admin, console and main listeners. `[admin] token`, an operator's token and a session cookie get `401` on the SCIM listener. A source test lists the routes mounted there.
+  3. A row of another issuer is `404`.
+  4. A login held at the fake IdP while the account is deactivated makes no session.
+  5. `active` as `"False"` blocks. `"no"`, `0`, `null` and an unknown `PATCH` path that names `active` are refused, and the account does not become active.
+  6. The admin credentials in force are the same before and after every SCIM call.
+  7. A store fault answers `500`, never success.
+
+  Also: a deactivate stands without its record, a create does not; a repeated call writes no record; a wrong token writes no record; deactivates get through while lookups are at their limit; `503 not_leader` on a standby. A fuzz target for the filter and the `PATCH` body.
+- **Mutations.** Read an unknown `active` value as true. Mount an admin route on the listener. Check the token after the body. Answer success on a store fault. Let lookups use the share kept for deactivates. Drop the actor's `scim:` part.
+- **Must not break.** The admin API, the console and `ROUTE_ROLES`. `POST /admin/console/sessions/revoke` works as before.
+
+### PR 5. Docs, and real IdPs when there are test accounts
+
+- **Scope.** The threat model (a stolen SCIM token, an open port, a wrong `join_claim`), the upgrading guide, and a setup page per IdP with the day-one test.
+- **Tests.** The docs' config shapes are parsed by the real server. Then, by hand, each IdP the owner has a test tenant for: create, look up, deactivate, activate, delete, wrong token, and how long a change takes.
+- **Must not break.** An IdP that was not tried is marked **untested**. The experimental mark stays until at least one commercial IdP was tried for sign-in and for SCIM.
+
+## 4. What depends on tenancy
+
+| Item | Needs 13c-8? |
+|---|---|
+| PR 1 to PR 5 | No. One console provider, one connection, platform tables. PR 2 only waits its turn for the schema |
+| Records in the platform chain, not the default chain | Follows tenancy by itself (`audit_platform` chooses the chain) |
+| A SCIM connection per tenant | Yes, and first a console provider per tenant, which has no design. It needs its own ADR |
+
+## 5. Local proof and real proof
+
+| Question | Local | Real IdP |
+|---|---|---|
+| A blocked account cannot get in, races included | yes | |
+| A SCIM call gives no role | yes | |
+| SAML through Keycloak works | yes, realm to realm | the company's IdP |
+| The IdP accepts our answers at setup | | yes |
+| `join_claim` equals `externalId` | | yes, per IdP |
+| How long a removal takes | | yes, per IdP |
+
+## 6. Later, only if asked
+
+- **B5, asking the IdP again with a refresh token:** when users cannot open a port. It needs its own design for keeping the token sealed.
+- **B4, back-channel logout:** when users of an IdP that sends it ask.
+- **A2, SAML in attenuo:** only under owner decision 2, with its own ADR.
