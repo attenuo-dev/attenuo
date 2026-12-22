@@ -3581,6 +3581,12 @@ mod tests {
             ("telemetry.rs", ".swap(", 1, "the exporter's state"),
         ];
         // (file, interior-mutable fields, what they hold)
+        //
+        // Only this crate and attenuo-proxy are scanned. attenuo-kms is not: its Vault client's
+        // token says which credential attenuo presents to Vault, not what this node allows or
+        // refuses, and every node reads its own token file. Its key cache (`cache.rs`) is not a
+        // set in force either: it drops keys by its own bounds, in any term. No running server
+        // builds one yet; byok plan PR 7, which does, decides again for the cache.
         const FIELDS: &[(&str, usize, &str)] = &[
             ("routes/authzen.rs", 1, "one request's own state"),
             ("authz/authorizer.rs", 1, "verified chains, keyed by the keys generation they were verified under: a reload starts a new one"),
