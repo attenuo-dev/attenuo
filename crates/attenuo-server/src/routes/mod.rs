@@ -659,9 +659,9 @@ pub(crate) type RevokeAgain<'a, T> =
 ///   [`attenuo_audit::PendingRecords`]): never refused at the log's bound, it is chained
 ///   once the log takes it, and the answer names it. So it is after a unit that committed a
 ///   revocation by user and then found a lease of that user under a newer index key
-///   (ADR-0040 section 6): `joined` puts the two answers together. Should that fail too, the revocation
-///   is made alone (`plain`) and its record logged as unaudited, as before units; a failure
-///   of that is the route's error.
+///   (ADR-0040 section 6): `joined` puts the two answers together. Should that fail too, the
+///   revocation is made alone (`plain`) and its record logged as unaudited, as before units;
+///   a failure of that is the route's error.
 ///
 /// The record uses the checkpoint slack when the revocation revoked a lease ([`Slack`]).
 ///

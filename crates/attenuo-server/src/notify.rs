@@ -420,8 +420,9 @@ pub(crate) const TENANT_OUTBOX_OPEN_MAX: u64 = 10_000;
 
 /// A store error that may pass if tried again soon: the pool, a job's connection or a share
 /// was busy (`Overloaded`), the database could not be reached or answered with an error
-/// (`Storage`, `Database`), or the tenant's keys cannot be had now (`Sealing`, `Unavailable`). On Postgres the notifiers of every tenant share one connection
-/// per kind of work, so a busy connection is an everyday event, not a fault.
+/// (`Storage`, `Database`), or the tenant's keys cannot be had now (`Sealing`, `Unavailable`).
+/// On Postgres the notifiers of every tenant share one connection per kind of work, so a busy
+/// connection is an everyday event, not a fault.
 fn transient(e: &AuditError) -> bool {
     matches!(
         e,

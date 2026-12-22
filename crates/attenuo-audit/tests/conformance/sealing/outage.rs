@@ -387,7 +387,10 @@ fn nothing_is_held_while_a_key_is_asked_for(f: &dyn Factory) {
         three.issue(&db);
         let third = three.approval();
         assert!(db.leases.create_approval(&third).unwrap().1);
-        assert_eq!(db.leases.pending_approvals(10).unwrap(), [third.clone()]);
+        assert_eq!(
+            db.leases.pending_approvals(10).unwrap(),
+            std::slice::from_ref(&third)
+        );
         db.leases
             .decide_approval(&third.id, true, &three.approver(), t0())
             .unwrap();
