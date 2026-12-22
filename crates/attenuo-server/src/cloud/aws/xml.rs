@@ -4,7 +4,8 @@
 //! STS answers with one known document, so anything unusual is refused rather than understood:
 //! an entity or character reference, a `DOCTYPE`, `CDATA`, a comment, a processing instruction
 //! past the declaration, tags that do not nest, an element missing, given twice or in another
-//! place, and a value with whitespace inside it. The errors are fixed texts and quote nothing
+//! place (the elements around the four values too, so all four are of one set of credentials),
+//! and a value with whitespace inside it. The errors are fixed texts and quote nothing
 //! of the answer.
 
 /// Largest document read. An answer is about 2 KiB, most of it the session token.
@@ -21,7 +22,7 @@ const NAMES: [&str; 4] = [
     "Expiration",
 ];
 
-/// Where they are.
+/// Where they are. Each of these is there once, too.
 const PARENT: [&str; 3] = [
     "AssumeRoleWithWebIdentityResponse",
     "AssumeRoleWithWebIdentityResult",
@@ -72,6 +73,7 @@ pub fn sts_credentials(document: &[u8]) -> Result<StsCredentials<'_>, &'static s
         rest = after;
     }
     let mut found: [Option<&str>; 4] = [None; 4];
+    let mut parents_seen = [false; 3];
     let mut open: Vec<&str> = Vec::new();
     let mut root_seen = false;
     while let Some(lt) = rest.find('<') {
@@ -101,8 +103,14 @@ pub fn sts_credentials(document: &[u8]) -> Result<StsCredentials<'_>, &'static s
             root_seen = true;
         }
         let Some(at) = NAMES.iter().position(|n| *n == name) else {
-            if name == PARENT[2] && open.as_slice() != &PARENT[..2] {
-                return Err("an element of the credentials is in another place");
+            if let Some(depth) = PARENT.iter().position(|p| *p == name) {
+                if open.as_slice() != &PARENT[..depth] {
+                    return Err("an element of the credentials is in another place");
+                }
+                // A second one could hold values of other credentials.
+                if std::mem::replace(&mut parents_seen[depth], true) {
+                    return Err("an element of the credentials is given twice");
+                }
             }
             if !empty {
                 if open.len() == MAX_DEPTH {
@@ -283,9 +291,58 @@ mod tests {
                 assert!(refused(&doc).contains("empty"), "{empty}");
             }
         }
-        // A second `Credentials` gives each value a second time.
-        let two = around(FIELDS, &format!("<Credentials>{FIELDS}</Credentials>"));
-        assert!(refused(&two).contains("twice"));
+    }
+
+    /// The four values cannot come from two sets of credentials: each element around them is
+    /// there once, whether or not the second one holds a value.
+    #[test]
+    fn each_element_around_the_values_is_there_once() {
+        let half = FIELDS.find("<SessionToken>").unwrap();
+        let (one, two) = FIELDS.split_at(half);
+        let result = |inner: &str| {
+            format!("<AssumeRoleWithWebIdentityResult>{inner}</AssumeRoleWithWebIdentityResult>")
+        };
+        let set = |inner: &str| format!("<Credentials>{inner}</Credentials>");
+        let response = |inner: &str| {
+            format!(
+                "<AssumeRoleWithWebIdentityResponse>{inner}</AssumeRoleWithWebIdentityResponse>"
+            )
+        };
+        assert!(sts_credentials(response(&result(&set(FIELDS))).as_bytes()).is_ok());
+        for doc in [
+            // The four values, once each, over two parents.
+            response(&result(&format!("{}{}", set(one), set(two)))),
+            response(&format!("{}{}", result(&set(one)), result(&set(two)))),
+            // A second parent that is empty, before the real one and after it.
+            response(&result(&format!("<Credentials/>{}", set(FIELDS)))),
+            response(&result(&format!("{}{}", set(FIELDS), set("")))),
+            response(&format!(
+                "<AssumeRoleWithWebIdentityResult/>{}",
+                result(&set(FIELDS))
+            )),
+            response(&format!("{}{}", result(&set(FIELDS)), result(""))),
+            // The whole set twice.
+            response(&result(&set(FIELDS).repeat(2))),
+        ] {
+            assert!(refused(&doc).contains("twice"), "{doc}");
+        }
+        let whole = response(&result(&set(FIELDS)));
+        assert!(refused(&whole.repeat(2)).contains("more than one root"));
+        for doc in [
+            response(&format!(
+                "<Other>{}</Other>{}",
+                response(""),
+                result(&set(FIELDS))
+            )),
+            response(&format!("{}{}", result(&set(FIELDS)), response(""))),
+            response(&format!(
+                "<Other>{}</Other>{}",
+                result(""),
+                result(&set(FIELDS))
+            )),
+        ] {
+            assert!(refused(&doc).contains("another place"), "{doc}");
+        }
     }
 
     #[test]

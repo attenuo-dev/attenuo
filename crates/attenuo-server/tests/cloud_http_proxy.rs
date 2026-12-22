@@ -1,5 +1,6 @@
-//! `cloud::http` over plain `http://` never goes through a proxy named by the environment: the
-//! proxy would read the bearer token. A test binary of its own, with one test, since it sets
+//! `cloud::http` over plain `http://`, or to a loopback address, never goes through a proxy named
+//! by the environment: the proxy would read the bearer token, or reach another host's
+//! loopback. A test binary of its own, with one test, since it sets
 //! the process's environment.
 
 use std::io::{Read as _, Write as _};
@@ -28,13 +29,20 @@ fn server() -> (String, Arc<AtomicUsize>) {
 }
 
 #[test]
-fn a_plain_http_request_does_not_use_the_environments_proxy() {
+fn requests_in_plain_http_or_to_loopback_do_not_use_the_environments_proxy() {
     let (proxy, proxied) = server();
     let (url, direct) = server();
     for name in ["NO_PROXY", "no_proxy"] {
         std::env::remove_var(name);
     }
-    for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+    for name in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
         std::env::set_var(name, &proxy);
     }
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -56,4 +64,18 @@ fn a_plain_http_request_does_not_use_the_environments_proxy() {
         .header("authorization", secret_header("made-up").unwrap());
     assert_eq!(rt.block_on(client.send(request, 10)).unwrap().status, 200);
     assert_eq!(count(), (1, 1));
+
+    // `https://`: the fakes speak no TLS, so each request fails, at the one it was sent to.
+    let port = url.rsplit(':').next().unwrap();
+    let send = |url: String| {
+        let endpoint = Endpoint::parse(&url, &[]).unwrap();
+        let client = Client::new(endpoint, Duration::from_secs(5), None).unwrap();
+        let request = client.request(reqwest::Method::GET, "/").unwrap();
+        rt.block_on(client.send(request, 10)).unwrap_err();
+    };
+    send(format!("https://127.0.0.1:{port}"));
+    assert_eq!(count(), (1, 2));
+    // The environment is in effect for `https://` too: a name goes through the proxy.
+    send(format!("https://localhost:{port}"));
+    assert_eq!(count(), (2, 2));
 }

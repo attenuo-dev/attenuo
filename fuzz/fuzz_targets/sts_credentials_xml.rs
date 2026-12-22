@@ -4,11 +4,13 @@
 //! Properties beyond "no panic":
 //!
 //! 1. A document that is accepted is at most 64 KiB, holds no `&` and no `<!`, and holds the
-//!    start tag of each of the four elements exactly once. Each value is a part of the
-//!    document, not empty, with no whitespace, control character, `<` or `&` in it.
+//!    start tag of each of the four elements, and of the three around them, exactly once. Each
+//!    value is a part of the document, not empty, with no whitespace, control character, `<`
+//!    or `&` in it.
 //! 2. An answer with four plain values reads back exactly those, whatever their order, the
 //!    whitespace around them, and other elements beside them. The same answer with an element
-//!    given twice, left out or put in another place, or with a `DOCTYPE` before it, is refused.
+//!    given twice, left out or put in another place, with the four values split over two
+//!    parents, with a second parent that is empty, or with a `DOCTYPE` before it, is refused.
 //! 3. A refusal is a fixed text: `Err` holds a `&'static str`.
 #![no_main]
 
@@ -21,6 +23,13 @@ const NAMES: [&str; 4] = [
     "SecretAccessKey",
     "SessionToken",
     "Expiration",
+];
+
+/// The elements around them.
+const PARENTS: [&str; 3] = [
+    "AssumeRoleWithWebIdentityResponse",
+    "AssumeRoleWithWebIdentityResult",
+    "Credentials",
 ];
 
 #[derive(Arbitrary, Debug)]
@@ -45,7 +54,7 @@ fn check(document: &[u8]) {
     assert!(document.len() <= MAX_DOCUMENT);
     let text = std::str::from_utf8(document).unwrap();
     assert!(!text.contains('&') && !text.contains("<!"));
-    for name in NAMES {
+    for name in NAMES.into_iter().chain(PARENTS) {
         // A `<` cannot be anywhere but at the start of a tag, so this counts start tags.
         let starts = text
             .match_indices(&format!("<{name}"))
@@ -118,6 +127,16 @@ fuzz_target!(|input: Input| {
         answer(&all.replacen(&changed, "", 1), &other),
         answer(&all, &format!("{other}{changed}")),
         format!("<!DOCTYPE a>{good}"),
+        good.replacen("<Credentials>", "<Credentials/><Credentials>", 1),
+        good.replacen(&changed, &format!("</Credentials><Credentials>{changed}"), 1),
+        good.replacen(
+            &changed,
+            &format!(
+                "</Credentials></AssumeRoleWithWebIdentityResult>\
+                 <AssumeRoleWithWebIdentityResult><Credentials>{changed}"
+            ),
+            1,
+        ),
     ] {
         assert!(sts_credentials(bad.as_bytes()).is_err(), "{bad}");
     }

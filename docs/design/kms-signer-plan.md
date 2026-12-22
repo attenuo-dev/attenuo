@@ -122,16 +122,16 @@ PR 12 (docs, runbooks, live runs) last
 - **Mutations.** Standard 7 and 8; read the token once at start; two concurrent refreshes.
 - **Must not break.** The S3 sink's requests byte for byte.
 - **As built.** Library code only: no config section names a cloud signer, so nothing in a running server builds a client or a provider, and `/readyz`, the config and the error codes are unchanged. `cloud/aws/sigv4.rs` holds the code moved from the S3 sink, which keeps its names by re-export. `cloud/http.rs` is a client bound to one endpoint; `cloud/aws/creds.rs` the provider; `cloud/aws/xml.rs` the reader of the STS answer, with the fuzz target `sts_credentials_xml`; `cloud::check_egress` the egress check. Tests: `tests/aws_credentials.rs` (a fake STS and container endpoint over HTTP on loopback), `tests/cloud_http_proxy.rs`, and the unit tests of each file. PR 6 fills `CredentialSettings` from its section, calls `check_egress` at start when tenancy is on, and shows `CredentialProvider::status` as `checks.signer_credentials`. Where the ADR left a detail open:
-  1. The refresh thread is the only code that asks for credentials after the start. Callers that need new ones wait for the refresh in progress and share its outcome. A failed refresh is tried again after 1 s, then after twice as long each time, up to 60 s. Two refreshes on demand are at least 1 s apart. The start tries three times when the endpoint cannot be reached or answers `5xx` or `429`.
-  2. The status follows the time left only, as ADR section 4 says: a failed refresh with more than 5 minutes left is a log line, and the status stays `ok`. Expired credentials are never handed out.
+  1. The refresh thread is the only code that asks for credentials after the start. Callers that need new ones wait for the refresh in progress and share its outcome. A failed refresh is tried again after 1 s, then after twice as long each time, up to 60 s. A refresh starts 1 s after the end of the one before it at the earliest, whatever that one gave, so callers cannot ask faster however short the credentials live. The start tries three times when the endpoint cannot be reached or answers `5xx` or `429`, or when STS answers `400` with `IDPCommunicationError`, `Throttling`, `ThrottlingException` or `RequestLimitExceeded`. A provider dropped during a refresh gives the request up and logs nothing.
+  2. The status follows the time left only, as ADR section 4 says: a failed refresh with more than 5 minutes left is a log line, and the status stays `ok`. Expired credentials are never handed out: when those of the last refresh have expired and it is too soon for another one, the caller gets an error of the kind `Expired`.
   3. An answer whose `Expiration` has passed is refused. Credentials are refreshed at least every 12 hours, whatever their expiry.
   4. `RoleSessionName`, which STS requires, is always `attenuo`. No `DurationSeconds` is sent, so sessions last the default 3,600 s.
   5. The container source may have no token file, since ECS may give none. The members it reads (`AccessKeyId`, `SecretAccessKey`, `Token`, `Expiration`) are still unverified (ADR section 10).
   6. A token file that others can read is taken, with a warning at start: Kubernetes chooses the mode of a projected token. The files of a static key must not be open to others.
   7. `ca_pem_path` gives the only roots trusted for its endpoint, as for Vault. The credential endpoint has a setting of its own, apart from the one of the KMS endpoint.
   8. Plain `http://`, and any request to a loopback address, never uses a proxy from the environment. Requests to an `https://` name may, through a tunnel the proxy cannot read.
-  9. The reader of the STS answer refuses `&` and `<!` anywhere in the document, and each of the four elements in any other place.
-  10. The egress check reads ranges as `egress_allow` does. A range of NAT64 addresses is not read as the IPv4 addresses in it. The IPv6 address of the EKS Pod Identity agent (`[fd00:ec2::23]`) is neither taken by the container source nor checked in `egress_allow`; the ADR names IPv4 addresses only.
+  9. The reader of the STS answer refuses `&` and `<!` anywhere in the document, and each of the four elements, and of the three around them, given twice or in any other place.
+  10. The egress check reads ranges as `egress_allow` does, and covers the IPv6 addresses too: `fd00:ec2::254` (AWS instance metadata) and `fd00:ec2::23` (EKS Pod Identity agent), both named in the source of the AWS SDK, and `fd20:ce::254` (Google Cloud metadata), as Google documents it. A range of NAT64 addresses is not read as the IPv4 addresses in it. Limit: the container source takes plain `http://` to the IPv4 addresses only, so it refuses `http://[fd00:ec2::23]`, and a cluster with IPv6 only cannot use Pod Identity with it.
 
   Mutations, each applied, seen to fail the test named, and reverted:
 
@@ -141,18 +141,30 @@ PR 12 (docs, runbooks, live runs) last
   | Take plain `http://` to any host (standard 7) | `plain_http_is_refused_off_the_literal_addresses_before_anything_is_read` and `plain_http_is_taken_to_the_listed_literal_addresses_only` |
   | Take plain `http://` to `localhost` (standard 7) | `plain_http_is_refused_off_the_literal_addresses_before_anything_is_read` |
   | Send a request that is not for the client's endpoint (standard 7) | `a_client_sends_to_its_own_endpoint_only` |
-  | Use the environment's proxy for plain `http://` (standard 7) | `a_plain_http_request_does_not_use_the_environments_proxy` |
+  | Use the environment's proxy for plain `http://` (standard 7) | `requests_in_plain_http_or_to_loopback_do_not_use_the_environments_proxy` |
+  | Use the environment's proxy for `https://` to a loopback address (standard 7) | `requests_in_plain_http_or_to_loopback_do_not_use_the_environments_proxy` |
   | Show the secret key in `Debug` (standard 8) | `no_secret_reaches_a_log_line_or_debug_output` |
   | Log the web identity token (standard 8) | `no_secret_reaches_a_log_line_or_debug_output` |
   | Pass on the JSON parser's message, which can quote the answer (standard 8) | `an_answer_that_is_not_credentials_is_refused_and_not_quoted` |
+  | Log the path of the container's URL (standard 8) | `no_secret_reaches_a_log_line_or_debug_output` |
   | Show an answer's body in `Debug` (standard 8) | `a_secret_header_is_sensitive_and_its_error_does_not_quote_it` |
   | Read the token file once at start | `a_refresh_comes_before_expiry_and_reads_the_token_file_again` |
   | Let each waiting caller start a refresh of its own | `concurrent_callers_share_one_refresh` |
   | Refresh at expiry instead of at two thirds | `a_refresh_comes_before_expiry_and_reads_the_token_file_again` |
   | Hand out expired credentials | `failed_refreshes_show_as_expiring_then_failing` |
+  | Give the outcome of a refresh without checking that it is still valid | `expired_credentials_are_never_an_answer` |
+  | Hold the 1 s between refreshes only after a failed one | `credentials_that_live_shortly_do_not_let_callers_ask_more_often` and `expired_credentials_are_never_an_answer` |
+  | Read the count of refreshes after the lock is released | `a_refresh_that_ends_after_the_look_is_the_answer` |
+  | Go on with a refresh when the provider is dropped | `a_provider_dropped_during_a_refresh_ends_it` |
+  | Take each STS `400` as a refusal | `the_start_tries_again_only_what_may_pass` |
+  | Leave the wall clock, or the monotonic one, out of when a refresh is due (two mutations) | `a_refresh_is_due_when_either_clock_says_so` |
+  | Use `block_in_place` in a runtime of one thread | `connect_works_inside_a_runtime_of_one_thread` |
+  | Build the runtime before its thread starts | `a_thread_that_cannot_start_is_an_error` |
   | Drop valid credentials when a refresh fails | `a_failed_refresh_leaves_long_lived_credentials_ok` |
-  | Leave `169.254.170.23` out of the egress check | `egress_allow_must_not_cover_a_credential_address` |
+  | Leave `169.254.170.23`, `fd00:ec2::254`, `fd00:ec2::23` or `fd20:ce::254` out of the egress check (four mutations) | `egress_allow_must_not_cover_a_credential_address` |
   | Accept an element given twice | `each_element_is_there_exactly_once` |
+  | Accept a second element around the four values | `each_element_around_the_values_is_there_once` |
+  | Take a JSON array as the container's answer | `an_answer_that_is_not_credentials_is_refused_and_not_quoted` |
   | Accept an element in another place | `an_element_in_another_place_is_refused` |
   | Accept an entity | `entities_doctype_cdata_and_comments_are_refused` |
 

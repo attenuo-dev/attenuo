@@ -530,6 +530,139 @@ fn the_start_tries_again_only_what_may_pass() {
     let e = refused(&web_identity(fake.url(), &path));
     assert!(e.contains("HTTP 403 (AccessDenied)"), "{e}");
     assert_eq!(fake.count(), 1);
+
+    // A 400 is about the token or the role, but for these codes.
+    for (code, requests) in [
+        ("IDPCommunicationError", 3),
+        ("Throttling", 3),
+        ("ThrottlingException", 3),
+        ("RequestLimitExceeded", 3),
+        ("InvalidIdentityToken", 1),
+        ("ExpiredTokenException", 1),
+    ] {
+        let fake = Fake::start(move |_, _| error("400 Bad Request", code));
+        let e = refused(&web_identity(fake.url(), &path));
+        assert!(e.contains(&format!("HTTP 400 ({code})")), "{e}");
+        assert_eq!(fake.count(), requests, "{code}");
+    }
+}
+
+/// Credentials that live for less than 1 s: callers get them while they are valid and an error
+/// after, and together drive no more than one request a second.
+#[tokio::test(flavor = "multi_thread")]
+async fn credentials_that_live_shortly_do_not_let_callers_ask_more_often() {
+    let dir = Dir::new();
+    let tag = unique("short");
+    let fake = Fake::start(move |n, _| {
+        let lifetime = if n == 1 { 1000 } else { 300 };
+        sts(&format!("{tag}n{n}"), Duration::from_millis(lifetime))
+    });
+    let p = connect(&web_identity(fake.url(), &dir.file("token", &unique("t"))));
+    let started = Instant::now();
+    let mut expired = 0;
+    while started.elapsed() < Duration::from_secs(4) {
+        if let Err(e) = p.credentials().await {
+            assert_eq!(e.kind, CredentialErrorKind::Expired, "{e}");
+            expired += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(expired > 0);
+    let got = fake.got();
+    assert!(got.len() >= 3, "{} requests", got.len());
+    for two in got.windows(2) {
+        let between = two[1].at.duration_since(two[0].at).unwrap();
+        assert!(between > Duration::from_millis(990), "{between:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_that_goes_away_leaves_the_provider_working() {
+    let dir = Dir::new();
+    let tag = unique("gone");
+    let t = tag.clone();
+    let fake = Fake::start(move |n, _| {
+        if n > 1 {
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        sts(&format!("{t}n{n}"), HOUR)
+    });
+    let p = connect(&web_identity(fake.url(), &dir.file("token", &unique("t"))));
+    let old = p.credentials().await.unwrap();
+    tokio::time::sleep(PAUSE).await;
+    let gone = tokio::time::timeout(Duration::from_millis(100), p.refresh(&old)).await;
+    assert!(gone.is_err(), "it did not wait for the refresh");
+    // The next caller shares the refresh that the first one asked for.
+    let c = p.refresh(&old).await.unwrap();
+    assert_eq!(c.access_key_id, format!("ID{tag}n2"));
+    assert_eq!(fake.count(), 2);
+    tokio::time::sleep(PAUSE).await;
+    let c = p.refresh(&c).await.unwrap();
+    assert_eq!(c.access_key_id, format!("ID{tag}n3"));
+}
+
+/// `connect` blocks, and a runtime of one thread has no way to move other work off it.
+#[tokio::test(flavor = "current_thread")]
+async fn connect_works_inside_a_runtime_of_one_thread() {
+    let dir = Dir::new();
+    let tag = unique("one");
+    let t = tag.clone();
+    let fake = Fake::start(move |_, _| sts(&t, HOUR));
+    let p = connect(&web_identity(fake.url(), &dir.file("token", &unique("t"))));
+    let c = p.credentials().await.unwrap();
+    assert_eq!(c.access_key_id, format!("ID{tag}"));
+}
+
+/// A provider dropped while it waits for an answer: the request is given up at once, and no
+/// log line says that credentials were refreshed.
+#[test]
+fn a_provider_dropped_during_a_refresh_ends_it() {
+    let dir = Dir::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let tag = unique("dropped");
+    let (asked_tx, asked) = std::sync::mpsc::channel();
+    let (ended_tx, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let answer = |stream: &mut TcpStream, lifetime| {
+            let (status, _, body) = sts(&tag, lifetime);
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        };
+        let (mut first, _) = listener.accept().unwrap();
+        read_request(&mut first).unwrap();
+        // Refreshed after 2 s.
+        answer(&mut first, Duration::from_secs(3));
+        let (mut second, _) = listener.accept().unwrap();
+        read_request(&mut second).unwrap();
+        asked_tx.send(()).unwrap();
+        // The client closes the connection, or this side answers after all.
+        second
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let closed = matches!(second.read(&mut [0; 16]), Ok(0));
+        if !closed {
+            answer(&mut second, HOUR);
+        }
+        ended_tx.send(closed).unwrap();
+    });
+    let mut s = web_identity(url, &dir.file("token", &unique("t")));
+    s.section = "[test.dropped]";
+    let p = connect(&s);
+    asked.recv_timeout(Duration::from_secs(10)).unwrap();
+    drop(p);
+    let closed = ended.recv_timeout(Duration::from_secs(10)).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !logs().contains("[test.dropped]"),
+        "a log line of a provider that is gone"
+    );
+    assert!(closed, "the request went on");
 }
 
 #[test]
@@ -573,6 +706,8 @@ fn an_answer_that_is_not_credentials_is_refused_and_not_quoted() {
     for body in [
         marker.clone(),
         format!("[{quoted}]"),
+        // The values in order, as an array.
+        format!("[{quoted},{quoted},{quoted},{later}]"),
         // The JSON parser's own message quotes this one.
         quoted.clone(),
         good(&quoted, &format!("[{quoted}]"), &quoted, &later),
@@ -712,7 +847,8 @@ fn the_static_source_reads_two_files_and_never_expires() {
     }
 }
 
-/// No token, secret or session token in any log line at any level, nor in `Debug` of what
+/// No token, secret, session token or path of a container's URL in any log line at any level,
+/// nor in `Debug` of what
 /// holds one, over good and failed refreshes of both sources that use the network.
 #[test]
 fn no_secret_reaches_a_log_line_or_debug_output() {
@@ -737,7 +873,12 @@ fn no_secret_reaches_a_log_line_or_debug_output() {
         }
         let s = match &secrets[..] {
             [] => web_identity(fake.url(), &path),
-            _ => container_at(format!("{}/{}", fake.url(), unique("path")), Some(&path)),
+            _ => {
+                let url_path = unique("path");
+                let s = container_at(format!("{}/{url_path}", fake.url()), Some(&path));
+                secrets.push(url_path);
+                s
+            }
         };
         let p = connect(&s);
         shown += &format!("{p:?} {:?}", rt.block_on(p.credentials()));

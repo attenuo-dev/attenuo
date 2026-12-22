@@ -209,7 +209,7 @@ Credentials come from a source named in the config, with every path, role and UR
 
 ### Egress now carries weight
 
-The credential endpoints are link-local addresses, and the credentials they hand out can sign with the organisation's KMS key. A tenant's URLs (webhooks, JWKS URLs, upstreams) are held by `tenancy/egress.rs`, whose `is_public` treats `169.254.0.0/16` as non-public, so a tenant cannot reach them unless the operator lists that range in `egress_allow`. With a cloud signer configured, the server refuses to start when `egress_allow` covers `169.254.169.254`, `169.254.170.2` or `169.254.170.23`. The platform's own URLs are not held by egress (the default tenant's config is the operator's), which the guide states.
+The credential endpoints are link-local addresses, and the credentials they hand out can sign with the organisation's KMS key. A tenant's URLs (webhooks, JWKS URLs, upstreams) are held by `tenancy/egress.rs`, whose `is_public` treats `169.254.0.0/16` as non-public, so a tenant cannot reach them unless the operator lists that range in `egress_allow`. With a cloud signer configured, the server refuses to start when `egress_allow` covers `169.254.169.254`, `169.254.170.2` or `169.254.170.23`, or one of the IPv6 addresses `fd00:ec2::254`, `fd00:ec2::23` (AWS) and `fd20:ce::254` (Google Cloud). The platform's own URLs are not held by egress (the default tenant's config is the operator's), which the guide states.
 
 ## 5. Determinism, checked first
 

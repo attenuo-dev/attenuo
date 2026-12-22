@@ -10,7 +10,9 @@
 //! - over plain `http://`, and to a loopback address, no proxy from the environment is used (a
 //!   proxy would read the request);
 //! - each request has a deadline and each answer a size limit;
-//! - no error, log line or `Debug` holds a header, a body, or a URL past its host.
+//! - no error, log line or `Debug` holds a body, a header, or more of a URL than its scheme,
+//!   host and port. Of an answer they show its status and, for a redirect, the scheme, host
+//!   and port its `Location` names; nothing else.
 
 use std::net::IpAddr;
 use std::path::Path;
@@ -118,7 +120,9 @@ fn origin_of(url: &reqwest::Url) -> String {
     format!("{}://{}{port}", url.scheme(), url.host_str().unwrap_or("?"))
 }
 
-/// Why a request gave no answer. Its text holds no header, body or URL past the host.
+/// Why a request gave no answer. Its text holds no body, and no more of a URL than its scheme,
+/// host and port: the endpoint's, or those a redirect's `Location` names, the one part of an
+/// answer's headers it shows.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HttpError {
     /// No whole answer within the client's timeout.

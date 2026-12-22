@@ -35,6 +35,12 @@ fn main() {
          </AssumeRoleWithWebIdentityResponse>"
     );
     write("sts_credentials_xml", "answer.xml", answer.as_bytes());
+    // Refused: the four values over two parents.
+    let split = answer.replace(
+        "<SessionToken>",
+        "</Credentials><Credentials><SessionToken>",
+    );
+    write("sts_credentials_xml", "two_parents.xml", split.as_bytes());
 
     let a = attenuo_fuzz::audit_fixture();
     write(
