@@ -503,7 +503,8 @@ fn a_chain_ceiling_never_widens_a_source_key() {
         CheckpointTrust::of_keys(&keys(&target)).with_source_keys(&source_keys),
     )
     .unwrap();
-    assert_eq!(log.chain_append(&a, record(9), PLAIN).unwrap().seq, 5);
+    let first = crate::tenant_chain::first_own(&schema, &log, &a, &source);
+    assert_eq!(log.chain_append(&a, first, PLAIN).unwrap().seq, 5);
     log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
         .unwrap();
     let six = log.chain_append(&a, record(10), PLAIN).unwrap();

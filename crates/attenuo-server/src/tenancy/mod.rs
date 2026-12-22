@@ -74,6 +74,12 @@ pub struct Tenancy {
     /// Held by `POST /admin/tenants/reload` from reading the directory to the swap, so two
     /// reloads cannot cross. Taken owned, as the other reloads' locks.
     pub(crate) reload: Arc<tokio::sync::Mutex<()>>,
+    /// Held while the `tenant.import` records of one import are read and written
+    /// ([`imports`]). Taken on the blocking pool with no keyring lock held.
+    pub(crate) import_writes: std::sync::Mutex<()>,
+    /// The imports in the store that no served tenant stands for and that do not agree with
+    /// their marker, as the last pass over them found ([`imports::Imports::note_others`]).
+    pub(crate) import_faults: std::sync::Mutex<BTreeMap<String, String>>,
     /// Tests: run by a tenant's keys reload with the tenant's name once it has read and
     /// checked the key, right before it takes the keyring lock, so a test can make another
     /// reload run in between.
@@ -212,6 +218,8 @@ impl Tenancy {
             totals: crate::config::TenantTotals::of(config),
             platform: Arc::new(config.clone()),
             reload: Arc::new(tokio::sync::Mutex::new(())),
+            import_writes: std::sync::Mutex::default(),
+            import_faults: std::sync::Mutex::default(),
             #[cfg(test)]
             before_keyring_lock: std::sync::Mutex::new(None),
             #[cfg(test)]

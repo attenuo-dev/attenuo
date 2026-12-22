@@ -2041,21 +2041,29 @@ impl TenancyAtStart {
     }
 
     /// The tenants brought in by `attenuo tenant import` ([`crate::tenancy::imports`]), at a
-    /// SQLite start once the keys and the platform key are in force and before the state
-    /// serves: a tenant whose keys hold a key of an import is held, then the `tenant.import`
-    /// records of every other imported tenant are written; a tenant whose records cannot be
-    /// written, or do not agree with its marker, is held. A held tenant has no keys and its
-    /// chain none (fail closed). Nothing for a store with no imported tenant.
+    /// start once the keys are in force and before the state serves: a tenant whose keys hold
+    /// a key of an import is held; on SQLite (`writes`) the `tenant.import` records of every
+    /// other imported tenant are written; a tenant whose records are not written, or do not
+    /// agree with its marker, is held. A Postgres node does not lead yet and writes nothing:
+    /// its takeover does. A held tenant has no keys and its chain none (fail closed). Every
+    /// other import of the store is checked too. Nothing for a store with no import.
     ///
     /// # Errors
     ///
-    /// A store fault reading the import markers: the start fails.
-    fn complete_imports(
+    /// A store fault reading the imports: the start fails.
+    fn check_imports(
         &self,
         audit: &dyn AuditStore,
+        writes: bool,
         now: OffsetDateTime,
     ) -> Result<(), attenuo_audit::AuditError> {
-        let markers = audit.tenancy_facts()?.import_markers;
+        use crate::tenancy::imports::{Imports, Unwritten};
+        let imports = Imports::read(audit)?;
+        let unwritten = if writes {
+            Unwritten::Write(now, &self.tenancy.import_writes)
+        } else {
+            Unwritten::Hold
+        };
         let mut slot = self
             .keyring
             .lock()
@@ -2063,29 +2071,15 @@ impl TenancyAtStart {
         let Some(keyring) = slot.as_ref() else {
             return Ok(());
         };
-        let mut held = crate::tenancy::imports::screen(keyring, &markers);
-        let mut others = (**keyring).clone();
-        others.retain(|name, _| !held.contains_key(name));
-        held.extend(crate::tenancy::imports::complete_all(
-            audit, &others, &markers, now,
-        ));
-        if held.is_empty() {
-            return Ok(());
-        }
         let mut next = (**keyring).clone();
-        for (name, why) in held {
-            tracing::error!(
-                tenant = %name,
-                code = why.code(),
-                reason = %why,
-                "an imported tenant is held with no keys"
-            );
+        for (name, why) in imports.check_keyring(audit, keyring, unwritten) {
             if let Some(k) = next.get(&name) {
                 let refused = k.replaced(k.issuer_url().to_owned(), Err(why));
                 next.insert(name.clone(), Arc::new(refused));
             }
             install_chain_key_on(audit, &name, None);
         }
+        imports.note_others(audit, &next, &self.tenancy.import_faults);
         *slot = Some(Arc::new(next));
         Ok(())
     }
@@ -2162,8 +2156,9 @@ pub(crate) fn install_chain_keys_on<
 ///
 /// A tenant brought in by `attenuo tenant import` gets the keys of its source again, from its
 /// import marker, marked as a source's: they vouch for its imported section only
-/// ([`crate::tenancy::imports`]). A marker that does not read, or keys of the tenant that hold
-/// one of its source's keys, leave its chain with no keys (fail closed).
+/// ([`crate::tenancy::imports`]). An import whose chain, marker and records do not agree, or
+/// keys of the tenant that hold one of its source's keys, leave its chain with no keys (fail
+/// closed).
 pub(crate) fn install_chain_key_on<
     A: attenuo_audit::AuditChainsIn + attenuo_audit::AuditTenancy + ?Sized,
 >(
@@ -2182,7 +2177,8 @@ pub(crate) fn install_chain_key_on<
             tracing::error!(
                 tenant = %name,
                 error = %e,
-                "the tenant's import marker does not read: its chain has no key and fails closed"
+                "the tenant's import does not agree with its marker or cannot be read: its chain has \
+                 no key and fails closed"
             );
             return install_chain_key_on(audit, name, None);
         }
@@ -3155,7 +3151,7 @@ fn open_storage(
         finish_enable_at_start(&as_store, rules, enable, at_start)?;
         // The records of each imported tenant, before anything else of its chain.
         if let Some(t) = at_start {
-            t.complete_imports(&*as_store, OffsetDateTime::now_utc())?;
+            t.check_imports(&*as_store, true, OffsetDateTime::now_utc())?;
         }
         watch_append_shedding(&wal_metrics, &audit);
         watch_db_size(&wal_metrics, &audit);
@@ -3225,7 +3221,7 @@ fn open_storage(
     finish_enable_at_start(&as_store, rules, enable, at_start)?;
     // The records of each imported tenant, before anything else of its chain.
     if let Some(t) = at_start {
-        t.complete_imports(&*as_store, OffsetDateTime::now_utc())?;
+        t.check_imports(&*as_store, true, OffsetDateTime::now_utc())?;
     }
     // Weak: the store's checkpoint hook holds the metrics, so a strong reference back would
     // keep the store (and its final WAL checkpoint on drop) alive forever.
@@ -3386,6 +3382,10 @@ fn open_postgres(
             );
             if let Some(t) = at_start {
                 t.hold(&*audit, start_check.take_held());
+                // This node does not lead yet: an import whose records are missing holds its
+                // tenant until a takeover writes them.
+                t.check_imports(&*audit, false, OffsetDateTime::now_utc())
+                    .context("the tenants' imports")?;
             }
         }
         Err(attenuo_audit::RollbackVerdict::Rollback(why)) => anyhow::bail!(

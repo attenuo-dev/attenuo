@@ -25,8 +25,11 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::audit_store::AuditStore;
+use crate::chain_engine::ImportedBy;
 use crate::checkpoint::CheckpointKeys;
+use crate::enable::AuditTenancy;
 use crate::error::AuditError;
+#[cfg(any(test, feature = "testing"))]
 use crate::log::AuditEntry;
 use crate::pending::ChainOptions;
 
@@ -303,6 +306,101 @@ fn is_the_record(
     *found == want
 }
 
+/// Hold the first record of an imported chain's own section to the chain's import marker: run
+/// by the store in the transaction that would write `record` at `first_own` onto `head`
+/// (`chain_engine::append_in`). The marker must be the one the import wrote for this chain (it
+/// names the head of the imported section), and `record` the tenant chain's `tenant.import`
+/// record it names, with only its time free. So whatever a caller appends first, the chain's
+/// own section starts with that record or stays empty.
+///
+/// # Errors
+///
+/// [`AuditError::Tenancy`]: [`TENANT_IMPORT_UNRECORDED`] with no marker,
+/// [`TENANT_IMPORT_MISMATCH`] for a marker that does not parse or names another head,
+/// [`TENANT_IMPORT_PENDING`] for any other record.
+pub(crate) fn check_first_own_record(
+    by: Option<&ImportedBy>,
+    record: &DecisionRecord,
+    head: (u64, &str),
+    first_own: u64,
+) -> Result<(), AuditError> {
+    let Some((tenant, text)) = by.and_then(|b| Some((&b.tenant, b.marker.as_deref()?))) else {
+        return Err(AuditError::Tenancy {
+            code: TENANT_IMPORT_UNRECORDED,
+            detail: "the chain is of the imported form, but the store holds no import marker \
+                     for it: nothing is appended to it"
+                .into(),
+        });
+    };
+    let marker = TenantImportMarker::parse(text)?;
+    if head.0.checked_add(1) != Some(first_own)
+        || (marker.source_head_seq, marker.source_head_hash.as_str()) != head
+    {
+        return Err(mismatch(format!(
+            "the import marker of tenant `{tenant}` names a source head that is not the head \
+             of its chain's imported section: nothing is appended to it"
+        )));
+    }
+    if !is_the_record(record, &marker, tenant, ImportRecord::Tenant, tenant) {
+        return Err(AuditError::Tenancy {
+            code: TENANT_IMPORT_PENDING,
+            detail: format!(
+                "the chain of tenant `{tenant}` takes no record before the `tenant.import` \
+                 record its import marker names"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Refuse a `tenant.import` record among `records`, which would follow the first own record of
+/// an imported chain: the store writes one, once, so of two runs of [`complete_import`] at the
+/// same time only one writes it.
+///
+/// # Errors
+///
+/// [`AuditError::Tenancy`] ([`TENANT_IMPORT_MISMATCH`]).
+pub(crate) fn refuse_another_import_record(records: &[DecisionRecord]) -> Result<(), AuditError> {
+    let is_import = |r: &DecisionRecord| {
+        r.kind == RecordKind::Admin
+            && r.server == crate::enable::ENABLE_SERVER
+            && r.tool == IMPORT_TOOL
+    };
+    if records.iter().any(is_import) {
+        return Err(mismatch(
+            "an imported chain takes one `tenant.import` record, as the first record of its \
+             own section",
+        ));
+    }
+    Ok(())
+}
+
+/// The tenant chain's `tenant.import` record of the import `by` describes, stamped for its
+/// chain, at `now`: what a store puts before a record of its own making that would otherwise
+/// be the first of the chain's own section.
+///
+/// # Errors
+///
+/// [`AuditError::Tenancy`]: [`TENANT_IMPORT_UNRECORDED`] with no marker,
+/// [`TENANT_IMPORT_MISMATCH`] for one that does not parse.
+pub(crate) fn first_own_record(
+    by: Option<&ImportedBy>,
+    now: OffsetDateTime,
+) -> Result<DecisionRecord, AuditError> {
+    let Some((tenant, text)) = by.and_then(|b| Some((&b.tenant, b.marker.as_deref()?))) else {
+        return Err(AuditError::Tenancy {
+            code: TENANT_IMPORT_UNRECORDED,
+            detail: "the chain is of the imported form, but the store holds no import marker \
+                     for it"
+                .into(),
+        });
+    };
+    let marker = TenantImportMarker::parse(text)?;
+    let mut record = import_record(&marker, tenant, ImportRecord::Tenant, now);
+    record.tenant = Some(tenant.as_str().to_owned());
+    Ok(record)
+}
+
 /// Where the import into a tenant stands, read from the store ([`import_progress`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportProgress {
@@ -341,35 +439,53 @@ pub fn marker_in<'a>(markers: &'a [(String, String)], tenant: &TenantId) -> Opti
         .map(|(_, v)| v.as_str())
 }
 
-/// The import into `tenant` as the store holds it: its chain's form, its marker and the two
-/// records. A chain of the imported form needs its marker, and a marker needs a chain of the
-/// imported form; a record found must be the marker's, member for member, the tenant's at
-/// `v2_from_seq` exactly (a record pruned with the rows after it is taken as written, since
-/// the store prunes only past what the tenant wrote itself).
+/// What `facts` alone say of the import into `tenant`: a read any node may make, the leader or
+/// not. `Ok(None)` for a tenant with no imported chain and no marker, else its marker, which
+/// agrees with the chain's form. Whether the two records are written is not in the facts
+/// ([`import_progress`] reads it).
 ///
 /// # Errors
 ///
 /// [`AuditError::Tenancy`]: [`TENANT_IMPORT_UNRECORDED`] for an imported chain with no marker,
 /// [`TENANT_IMPORT_MISMATCH`] for a marker that does not parse, names no imported chain, or
-/// whose records are not the ones the server writes for it; a store fault.
-pub fn import_progress(
-    store: &dyn AuditStore,
+/// names another head than the last seq of the chain's imported section.
+pub fn import_in_facts(
+    facts: &crate::TenancyFacts,
     tenant: &TenantId,
-) -> Result<ImportProgress, AuditError> {
-    let facts = store.tenancy_facts()?;
-    progress_with(store, tenant, marker_in(&facts.import_markers, tenant))
+) -> Result<Option<TenantImportMarker>, AuditError> {
+    let first_own = facts
+        .imported_chains
+        .iter()
+        .find(|(t, _)| t == tenant.as_str())
+        .map(|(_, first)| *first);
+    judge_marker(tenant, first_own, marker_in(&facts.import_markers, tenant))
 }
 
-/// [`import_progress`] with the marker's text already read.
-fn progress_with(
-    store: &dyn AuditStore,
+/// Every name `facts` hold an imported chain or an import marker for, in order, as stored: a
+/// start and a takeover look at each of them, whatever tenants the files name.
+pub fn imports_named(facts: &crate::TenancyFacts) -> std::collections::BTreeSet<&str> {
+    facts
+        .imported_chains
+        .iter()
+        .map(|(t, _)| t.as_str())
+        .chain(
+            facts
+                .import_markers
+                .iter()
+                .map(|(k, _)| k.strip_prefix(IMPORT_MARKER_PREFIX).unwrap_or(k)),
+        )
+        .collect()
+}
+
+/// The marker's text against the form of the chain: `first_own` is the first seq of an
+/// imported chain's own section, `None` for a chain that is not imported.
+fn judge_marker(
     tenant: &TenantId,
+    first_own: Option<u64>,
     text: Option<&str>,
-) -> Result<ImportProgress, AuditError> {
-    let meta = store.chain_meta(tenant)?;
-    let imported = meta.filter(|m| m.is_imported());
-    let (meta, text) = match (imported, text) {
-        (None, None) => return Ok(ImportProgress::NotImported),
+) -> Result<Option<TenantImportMarker>, AuditError> {
+    let (first_own, text) = match (first_own, text) {
+        (None, None) => return Ok(None),
         (Some(_), None) => {
             return Err(AuditError::Tenancy {
                 code: TENANT_IMPORT_UNRECORDED,
@@ -386,19 +502,56 @@ fn progress_with(
                  the imported form"
             )))
         }
-        (Some(meta), Some(text)) => (meta, text),
+        (Some(first_own), Some(text)) => (first_own, text),
     };
     let marker = TenantImportMarker::parse(text)?;
-    let v2_from = meta.v2_from_seq();
-    if marker.source_head_seq.checked_add(1) != Some(v2_from) {
+    if marker.source_head_seq.checked_add(1) != Some(first_own) {
         return Err(mismatch(format!(
             "the import marker of tenant `{tenant}` names a source head that is not the last \
              seq of its chain's imported section"
         )));
     }
-    let tenant_done = match store.chain_range(tenant, v2_from, 1)?.first() {
+    Ok(Some(marker))
+}
+
+/// The import into `tenant` as the store holds it: its chain's form, its marker and the two
+/// records. A chain of the imported form needs its marker, and a marker needs a chain of the
+/// imported form; a record found must be the marker's, member for member, the tenant's at
+/// `v2_from_seq` exactly (a record pruned with the rows after it is taken as written, since
+/// the store prunes only past what the tenant wrote itself).
+///
+/// # Errors
+///
+/// [`AuditError::Tenancy`]: [`TENANT_IMPORT_UNRECORDED`] for an imported chain with no marker,
+/// [`TENANT_IMPORT_MISMATCH`] for a marker that does not parse, names no imported chain, or
+/// whose records are not the ones the server writes for it; a store fault.
+pub fn import_progress<S: AuditTenancy + ?Sized>(
+    store: &S,
+    tenant: &TenantId,
+) -> Result<ImportProgress, AuditError> {
+    progress_in(store, &store.tenancy_facts()?, tenant)
+}
+
+/// [`import_progress`] with the store's facts already read. On Postgres a plain read, made by
+/// any node, the leader or not.
+///
+/// # Errors
+///
+/// As [`import_progress`].
+pub fn progress_in<S: AuditTenancy + ?Sized>(
+    store: &S,
+    facts: &crate::TenancyFacts,
+    tenant: &TenantId,
+) -> Result<ImportProgress, AuditError> {
+    let Some(marker) = import_in_facts(facts, tenant)? else {
+        return Ok(ImportProgress::NotImported);
+    };
+    // The facts' check: the chain's own section starts one past the source's head.
+    let first_own = marker.source_head_seq.saturating_add(1);
+    let rows = store.import_rows(tenant, first_own, marker.platform_record_id)?;
+    let tenant_done = match &rows.first_own {
         None => false,
-        Some(e) if e.seq == v2_from => {
+        Some(e) if e.seq == first_own => {
             if !is_the_record(&e.record, &marker, tenant, ImportRecord::Tenant, tenant) {
                 return Err(mismatch(format!(
                     "the first record of tenant `{tenant}`'s own section is not the \
@@ -411,26 +564,24 @@ fn progress_with(
         Some(_) => true,
     };
     let platform = TenantId::platform();
-    let platform_done =
-        match store.chain_entry_by_record_id(&platform, &marker.platform_record_id.to_string()) {
-            Ok(Some(e)) => {
-                if !is_the_record(
-                    &e.record,
-                    &marker,
-                    tenant,
-                    ImportRecord::Platform,
-                    &platform,
-                ) {
-                    return Err(mismatch(format!(
-                        "the platform chain's record with the id the import marker of tenant \
+    let platform_done = match &rows.twin {
+        None => false,
+        Some(e) => {
+            if !is_the_record(
+                &e.record,
+                &marker,
+                tenant,
+                ImportRecord::Platform,
+                &platform,
+            ) {
+                return Err(mismatch(format!(
+                    "the platform chain's record with the id the import marker of tenant \
                      `{tenant}` names is not its `tenant.import` record"
-                    )));
-                }
-                true
+                )));
             }
-            Ok(None) => false,
-            Err(e) => return Err(e),
-        };
+            true
+        }
+    };
     let marker = Box::new(marker);
     if tenant_done && platform_done {
         Ok(ImportProgress::Done(marker))
@@ -463,8 +614,9 @@ pub enum ImportPoint {
 ///
 /// The refusals of [`import_progress`]; [`AuditError::Tenancy`] with
 /// [`TENANT_IMPORT_PENDING`] for an append whose outcome is not known (the next run looks the
-/// record up again), or a tenant record that did not land at `v2_from_seq`; the append's own
-/// errors.
+/// record up again); the append's own errors. Two runs for one tenant at the same time are the
+/// caller's to keep apart: the store refuses a second record in the tenant's chain, not in the
+/// platform chain.
 pub fn complete_import(
     store: &dyn AuditStore,
     tenant: &TenantId,
@@ -486,17 +638,22 @@ pub fn complete_import(
     if !tenant_done {
         hook(ImportPoint::BeforeTenant)?;
         let record = import_record(&marker, tenant, ImportRecord::Tenant, now);
-        let entry: AuditEntry = store.chain_append(tenant, record, opts).map_err(unknown)?;
-        let v2_from = store.chain_meta(tenant)?.map_or(0, |m| m.v2_from_seq());
-        if entry.seq != v2_from {
-            return Err(AuditError::Tenancy {
-                code: TENANT_IMPORT_PENDING,
-                detail: format!(
-                    "the `tenant.import` record of tenant `{tenant}` landed at seq {}, not at \
-                     the first seq of its own section",
-                    entry.seq
-                ),
-            });
+        // The store takes it as the first record of the chain's own section or not at all
+        // (`check_first_own_record`). Refused because it is there already (another run wrote
+        // it, or the store did): the read finds it.
+        if let Err(e) = store.chain_append(tenant, record, opts) {
+            let there = matches!(&e, AuditError::Tenancy { .. })
+                && matches!(
+                    import_progress(store, tenant)?,
+                    ImportProgress::Done(_)
+                        | ImportProgress::Pending {
+                            tenant_done: true,
+                            ..
+                        }
+                );
+            if !there {
+                return Err(unknown(e));
+            }
         }
         hook(ImportPoint::AfterTenant)?;
     }
@@ -525,6 +682,44 @@ fn unknown(e: AuditError) -> AuditError {
         }
     } else {
         e
+    }
+}
+
+/// Tests: the marker the import writes for a chain whose imported head is `head`, with the
+/// public keys of `source` as the source's.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn marker_for_tests(head: &AuditEntry, source: &attenuo_token::Issuer) -> TenantImportMarker {
+    use base64::Engine as _;
+    let mut keys: Vec<(String, serde_json::Value)> = source
+        .trusted_public_keys()
+        .into_iter()
+        .map(|(kid, pem)| {
+            let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+            let der = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .expect("a PEM body");
+            let x = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(&der[der.len().saturating_sub(32)..]);
+            let jwk = serde_json::json!({"kty": "OKP", "crv": "Ed25519", "kid": kid, "x": x});
+            (kid.to_string(), jwk)
+        })
+        .collect();
+    keys.sort_by(|a, b| a.0.cmp(&b.0));
+    let (kids, jwks): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
+    TenantImportMarker {
+        state: IMPORT_MARKER_DONE.into(),
+        source_head_seq: head.seq,
+        source_head_hash: head.entry_hash.clone(),
+        source_digest: "cd".repeat(32),
+        source_kids: kids,
+        source_jwks: serde_json::json!({ "keys": jwks }),
+        operator: "ops".into(),
+        at: OffsetDateTime::now_utc()
+            .replace_nanosecond(0)
+            .expect("a whole second"),
+        tenant_record_id: Uuid::new_v4(),
+        platform_record_id: Uuid::new_v4(),
     }
 }
 

@@ -653,6 +653,7 @@ pub(crate) fn at_reload(
         );
         let id = record.id.to_string();
         let platform = crate::routes::platform_audit(s).map_err(|e| e.detail)?;
+        crate::tenancy::imports::finish_before_record(s, tenant, now);
         let tenant_chain = s.stores_of(tenant.clone()).audit;
         attenuo_audit::AuditSink::append(&*tenant_chain, record.clone())
             .map_err(|e| format!("the tenant's chain: {e}"))?;
@@ -811,6 +812,8 @@ fn retire_under_lock(
         }
     }
     let platform = crate::routes::platform_audit(s)?;
+    // An imported tenant retired before it was ever served: its import records first.
+    crate::tenancy::imports::finish_before_record(s, tenant, now);
     let args = json!({"tenant": tenant.as_str(), "reason": reason});
     let id = uuid::Uuid::new_v4();
     let record = |decision: Decision, why: &str| {

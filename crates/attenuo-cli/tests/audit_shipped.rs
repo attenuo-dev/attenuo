@@ -407,7 +407,7 @@ fn audit_verify_checks_the_platform_chains_export() {
 /// names the chain and its form; `--tenant default` takes no source keys.
 #[test]
 fn audit_verify_pins_where_an_imported_chain_was_imported() {
-    use attenuo_audit::tenant_import::{import_record, ImportRecord, TenantImportMarker};
+    use attenuo_audit::tenant_import::{import_record, marker_for_tests, ImportRecord};
     use attenuo_audit::{
         AuditChainsIn, ChainImport, ChainOptions, CheckpointKeys, CheckpointTrust,
     };
@@ -442,19 +442,16 @@ fn audit_verify_pins_where_an_imported_chain_was_imported() {
         .unwrap();
     let head = import.entries.last().unwrap();
     let at = time::OffsetDateTime::now_utc();
-    let marker: TenantImportMarker = serde_json::from_value(json!({
-        "state": attenuo_audit::tenant_import::IMPORT_MARKER_DONE,
-        "source_head_seq": head.seq,
-        "source_head_hash": head.entry_hash,
-        "source_digest": "cd".repeat(32),
-        "source_kids": [source.key_id()],
-        "source_jwks": jwks_of(&[&source]),
-        "operator": "ops",
-        "at": "2026-12-01T00:00:00Z",
-        "tenant_record_id": audit_common::record(100).id,
-        "platform_record_id": audit_common::record(101).id,
-    }))
-    .unwrap();
+    let marker = marker_for_tests(head, &source);
+    store
+        .with_connection(|c| {
+            c.execute(
+                "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:acme', ?1)",
+                [marker.to_text()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let plain = ChainOptions {
         slack: false,
         synced: false,

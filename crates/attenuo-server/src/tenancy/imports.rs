@@ -15,26 +15,46 @@
 //! tenant whose keys hold a key of another tenant's import is refused as for any key another
 //! chain holds (`tenant_key_shared`).
 //!
-//! **The records and the hold.** At a SQLite start, once the keys are in force and before the
-//! server serves, the two `tenant.import` records of each imported tenant are written
-//! ([`attenuo_audit::tenant_import::complete_import`]). A tenant whose records cannot be written
-//! or do not agree with its marker is held with no keys (`tenant_import_pending`,
-//! `tenant_import_mismatch`, `tenant_import_unrecorded`): no route and no worker. A Postgres
-//! node writes nothing at its start, since it does not lead yet; there, and at a tenants reload
-//! or a takeover, the records are not written by this version, and an imported tenant whose
-//! records are missing is held only at a start (the known limit stated in the design's "As
-//! built" note).
+//! **The records and the hold.** A tenant is served only once the two `tenant.import` records
+//! its marker names are written ([`attenuo_audit::tenant_import::complete_import`]). Every
+//! path that gives a tenant keys asks [`Imports::check`] first, with what that path may do
+//! with an import whose records are missing ([`Unwritten`]):
+//!
+//! - a SQLite start, a tenants reload and a tenant's keys reload, each on the node that leads,
+//!   write them;
+//! - a Postgres start writes nothing, since the node does not lead yet: it holds the tenant;
+//! - a takeover's reloads write nothing either, since a takeover may still be refused for its
+//!   digests: the keys stay in memory, no request is served, and the promotion's last step
+//!   ([`finish_takeover`]) writes the records before the node serves.
+//!
+//! A tenant whose records cannot be written or do not agree with its marker is held with no
+//! keys (`tenant_import_pending`, `tenant_import_mismatch`, `tenant_import_unrecorded`): no
+//! route and no worker. The hold keeps the digest of the keys read, so nodes with the same key
+//! files report the same digests whether they hold the tenant or serve it
+//! (`crate::cluster_status::tenant_keys_digest`). The next tenants reload, keys reload,
+//! takeover or start checks it again. The store itself refuses every other first record of an
+//! imported chain, so a held tenant's import can always still be finished.
+//!
+//! **Imports no tenant with keys stands for.** A start, a takeover and a tenants reload also
+//! look at every other imported chain and import marker of the store (a tenant that is
+//! disabled, has no directory, or whose keys do not load) and log the ones that do not agree
+//! ([`Imports::note_others`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use attenuo_audit::tenant_import::{
-    complete_import, marker_in, ImportPoint, ImportProgress, TenantImportMarker,
-    TENANT_IMPORT_MISMATCH, TENANT_IMPORT_PENDING, TENANT_KEY_IMPORTED,
+    complete_import, import_progress, imports_named, progress_in, ImportProgress,
+    TenantImportMarker, IMPORT_MARKER_PREFIX, TENANT_IMPORT_MISMATCH, TENANT_IMPORT_PENDING,
+    TENANT_IMPORT_UNRECORDED, TENANT_KEY_IMPORTED,
 };
-use attenuo_audit::{AuditError, AuditStore, AuditTenancy, CheckpointKeys};
+use attenuo_audit::{AuditError, AuditStore, AuditTenancy, CheckpointKeys, TenancyFacts};
 use attenuo_core::TenantId;
+use time::OffsetDateTime;
 
-use crate::tenancy::keys::{kids_of, KeyLoadError, Keyring};
+use crate::issuer_keys::IssuerKeys;
+use crate::state::AppState;
+use crate::tenancy::keys::{kids_of, KeyLoadError, KeyRead, Keyring, Unjudged};
 
 /// The keys of a tenant's import, from its marker.
 #[derive(Debug, Clone)]
@@ -45,32 +65,14 @@ pub(crate) struct SourceKeys {
     pub(crate) keys: CheckpointKeys,
 }
 
-/// The keys of the import of `tenant`, as its marker in `markers` holds them (key and value,
-/// as [`attenuo_audit::TenancyFacts::import_markers`] holds them); `None` for a tenant with no
-/// marker.
+/// The keys of the import of `tenant`, from its marker, once its chain, its marker and its
+/// records agree; `None` for a tenant that was not imported. An import whose records are only
+/// not written yet has its keys: its chain holds nothing of its own to sign.
 ///
 /// # Errors
 ///
-/// [`AuditError::Tenancy`] (`tenant_import_mismatch`) for a marker that does not read.
-pub(crate) fn source_keys_in(
-    markers: &[(String, String)],
-    tenant: &TenantId,
-) -> Result<Option<SourceKeys>, AuditError> {
-    let Some(text) = marker_in(markers, tenant) else {
-        return Ok(None);
-    };
-    let marker = TenantImportMarker::parse(text)?;
-    Ok(Some(SourceKeys {
-        kids: marker.source_kids.iter().cloned().collect(),
-        keys: marker.source_keys()?,
-    }))
-}
-
-/// [`source_keys_in`] with the markers read from `audit`.
-///
-/// # Errors
-///
-/// As [`source_keys_in`], and a store fault.
+/// [`AuditError::Tenancy`] (`tenant_import_mismatch`, `tenant_import_unrecorded`) for an import
+/// that does not agree; a store fault. The chain then gets no keys.
 pub(crate) fn source_keys<A: AuditTenancy + ?Sized>(
     audit: &A,
     tenant: &TenantId,
@@ -78,136 +80,338 @@ pub(crate) fn source_keys<A: AuditTenancy + ?Sized>(
     if tenant.is_default() {
         return Ok(None);
     }
-    let facts = audit.tenancy_facts()?;
-    source_keys_in(&facts.import_markers, tenant)
+    let progress = import_progress(audit, tenant)?;
+    let Some(marker) = progress.marker() else {
+        return Ok(None);
+    };
+    Ok(Some(SourceKeys {
+        kids: marker.source_kids.iter().cloned().collect(),
+        keys: marker.source_keys()?,
+    }))
 }
 
-/// The tenants of `keyring` whose keys hold a key of an import: their own
-/// (`tenant_key_imported`) or another tenant's (`tenant_key_shared`), with why. A marker that
-/// does not read holds its tenant (`tenant_import_mismatch`).
-pub(crate) fn screen(
-    keyring: &Keyring,
-    markers: &[(String, String)],
-) -> BTreeMap<String, KeyLoadError> {
-    let mut sources: BTreeMap<String, Result<BTreeSet<String>, String>> = BTreeMap::new();
-    for (key, text) in markers {
-        let Some(name) = key.strip_prefix(attenuo_audit::tenant_import::IMPORT_MARKER_PREFIX)
-        else {
-            continue;
-        };
-        let read = TenantImportMarker::parse(text)
-            .map(|m| m.source_kids.into_iter().collect())
-            .map_err(|e| e.to_string());
-        sources.insert(name.to_owned(), read);
+/// What a path does with an import whose records are not written.
+#[derive(Clone, Copy)]
+pub(crate) enum Unwritten<'a> {
+    /// Write them now, at the time given: the node leads and is not taking over. The lock is
+    /// [`crate::tenancy::Tenancy::import_writes`]: one completion at a time.
+    Write(OffsetDateTime, &'a std::sync::Mutex<()>),
+    /// Leave them to the promotion's last step ([`finish_takeover`]); the keys may be put in
+    /// memory.
+    Later,
+    /// Hold the tenant: a node that does not lead.
+    Hold,
+}
+
+/// The imports of a store, read once for one pass over the tenants.
+pub(crate) struct Imports {
+    facts: TenancyFacts,
+    /// The source's `kid`s of each import, by tenant; `Err` for a marker that does not read.
+    sources: BTreeMap<String, Result<BTreeSet<String>, AuditError>>,
+}
+
+impl Imports {
+    /// The imports `audit` holds: a plain read, made by any node.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub(crate) fn read<A: AuditTenancy + ?Sized>(audit: &A) -> Result<Self, AuditError> {
+        let facts = audit.tenancy_facts()?;
+        let sources = facts
+            .import_markers
+            .iter()
+            .filter_map(|(key, text)| {
+                let name = key.strip_prefix(IMPORT_MARKER_PREFIX)?;
+                let kids =
+                    TenantImportMarker::parse(text).map(|m| m.source_kids.into_iter().collect());
+                Some((name.to_owned(), kids))
+            })
+            .collect();
+        Ok(Self { facts, sources })
     }
-    let mut held = BTreeMap::new();
-    for (name, entry) in keyring {
-        let Ok(keys) = entry.keys() else { continue };
-        let kids = kids_of(&keys);
-        if let Some(Err(why)) = sources.get(name) {
-            held.insert(
-                name.clone(),
-                KeyLoadError::Import(
-                    TENANT_IMPORT_MISMATCH,
-                    format!("its import marker does not read: {why}"),
-                ),
-            );
-            continue;
-        }
-        for (owner, read) in &sources {
-            let Ok(source) = read else { continue };
+
+    /// Whether the tenant `name` may get `keys`: they hold no key of an import, its own
+    /// (`tenant_key_imported`) or another tenant's (`tenant_key_shared`), and, for an imported
+    /// tenant, its chain, its marker and its records agree and the records are written, or
+    /// `unwritten` says otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Why the tenant gets no keys. An import that is pending or does not agree keeps the
+    /// digest of `keys`.
+    pub(crate) fn check(
+        &self,
+        audit: &dyn AuditStore,
+        name: &str,
+        keys: &IssuerKeys,
+        unwritten: Unwritten<'_>,
+    ) -> Result<(), KeyLoadError> {
+        let kids = kids_of(keys);
+        for (owner, source) in &self.sources {
+            let Ok(source) = source else { continue };
             let Some(kid) = kids.iter().find(|k| source.contains(*k)) else {
                 continue;
             };
-            let refusal = if owner == name {
+            return Err(if owner == name {
                 KeyLoadError::Import(
                     TENANT_KEY_IMPORTED,
                     format!(
                         "its key {kid} signed the store it was imported from: give it a new \
                          signing key of its own, and keep the source's keys out of its key files"
-                    ),
+                    )
+                    .into(),
                 )
             } else {
                 KeyLoadError::Shared(format!(
                     "its key {kid} signed the store tenant `{owner}` was imported from"
                 ))
-            };
-            held.insert(name.clone(), refusal);
-            break;
-        }
-    }
-    held
-}
-
-/// Write the `tenant.import` records of each tenant of `keyring` that has keys and an import
-/// (a marker in `markers`, or a chain of the imported form) whose records are not all written ([`complete_import`]), at `now`. Answers each tenant that
-/// must be held, with why: its records could not be written, or what the store holds of its
-/// import does not agree with its marker.
-pub(crate) fn complete_all(
-    audit: &dyn AuditStore,
-    keyring: &Keyring,
-    markers: &[(String, String)],
-    now: time::OffsetDateTime,
-) -> BTreeMap<String, KeyLoadError> {
-    let mut held = BTreeMap::new();
-    for (name, entry) in keyring {
-        if entry.keys().is_err() {
-            continue;
+            });
         }
         let Ok(tenant) = TenantId::parse(name) else {
-            continue;
+            return Ok(());
         };
-        // Only a tenant with an import marker or a chain of the imported form: the others have
-        // nothing to write and nothing to check.
-        let imported = match audit.chain_meta(&tenant) {
-            Ok(meta) => meta.is_some_and(|m| m.is_imported()),
-            Err(e) => {
-                held.insert(
-                    name.clone(),
-                    KeyLoadError::Import(
-                        TENANT_IMPORT_PENDING,
-                        format!("its chain's form could not be read: {e}"),
-                    ),
-                );
-                continue;
-            }
+        let held = |code: &'static str, why: String| {
+            KeyLoadError::Import(code, Unjudged::of(why, Some(keys)))
         };
-        if !imported && marker_in(markers, &tenant).is_none() {
-            continue;
-        }
-        let mut go = |_: ImportPoint| Ok(());
-        match complete_import(audit, &tenant, now, &mut go) {
-            Ok(ImportProgress::NotImported) => {}
-            Ok(ImportProgress::Done(marker)) => {
-                tracing::info!(
-                    tenant = %name,
-                    tenant_record = %marker.tenant_record_id,
-                    platform_record = %marker.platform_record_id,
-                    "the tenant's import is recorded in its chain and the platform chain"
-                );
-            }
-            Ok(ImportProgress::Pending { .. }) => {
-                held.insert(
-                    name.clone(),
-                    KeyLoadError::Import(
-                        TENANT_IMPORT_PENDING,
-                        "its import records are not written yet".into(),
-                    ),
-                );
-            }
-            Err(AuditError::Tenancy { code, detail }) => {
-                held.insert(name.clone(), KeyLoadError::Import(code, detail));
-            }
-            Err(e) => {
-                held.insert(
-                    name.clone(),
-                    KeyLoadError::Import(
-                        TENANT_IMPORT_PENDING,
-                        format!("its import records could not be written: {e}"),
-                    ),
-                );
-            }
+        match self.progress(audit, &tenant, unwritten) {
+            Ok(ImportProgress::NotImported | ImportProgress::Done(_)) => Ok(()),
+            Ok(ImportProgress::Pending { .. }) => match unwritten {
+                Unwritten::Later => Ok(()),
+                _ => Err(held(
+                    TENANT_IMPORT_PENDING,
+                    "its import records are not written yet: the node that leads writes them"
+                        .into(),
+                )),
+            },
+            Err(AuditError::Tenancy { code, detail }) => Err(held(code, detail)),
+            Err(e) => Err(held(
+                TENANT_IMPORT_PENDING,
+                format!("its import records could not be checked or written: {e}"),
+            )),
         }
     }
-    held
+
+    /// Where the import into `tenant` stands, its records written first when `unwritten` says
+    /// so.
+    fn progress(
+        &self,
+        audit: &dyn AuditStore,
+        tenant: &TenantId,
+        unwritten: Unwritten<'_>,
+    ) -> Result<ImportProgress, AuditError> {
+        let progress = progress_in(audit, &self.facts, tenant)?;
+        let (ImportProgress::Pending { .. }, Unwritten::Write(now, writes)) =
+            (&progress, unwritten)
+        else {
+            return Ok(progress);
+        };
+        // One completion at a time: the platform chain takes any record, so two runs for one
+        // tenant could both write its twin there. The state is read again under the lock.
+        let _writing = writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let done = complete_import(audit, tenant, now, &mut |_| Ok(()))?;
+        if let ImportProgress::Done(marker) = &done {
+            tracing::info!(
+                tenant = %tenant,
+                tenant_record = %marker.tenant_record_id,
+                platform_record = %marker.platform_record_id,
+                "the tenant's import is recorded in its chain and the platform chain"
+            );
+        }
+        Ok(done)
+    }
+
+    /// [`check`](Self::check) for each tenant of `read` whose keys were read: a tenant refused
+    /// gets the refusal in place of its keys.
+    pub(crate) fn check_reads(
+        &self,
+        audit: &dyn AuditStore,
+        read: BTreeMap<String, KeyRead>,
+        unwritten: Unwritten<'_>,
+    ) -> BTreeMap<String, KeyRead> {
+        read.into_iter()
+            .map(|(name, (url, keys))| {
+                let keys = keys.and_then(|k| {
+                    self.check(audit, &name, &k, unwritten)
+                        .inspect_err(|why| log_held(&name, why))
+                        .map(|()| k)
+                });
+                (name, (url, keys))
+            })
+            .collect()
+    }
+
+    /// The tenants of `keyring` with keys that [`check`](Self::check) refuses, with why.
+    pub(crate) fn check_keyring(
+        &self,
+        audit: &dyn AuditStore,
+        keyring: &Keyring,
+        unwritten: Unwritten<'_>,
+    ) -> BTreeMap<String, KeyLoadError> {
+        keyring
+            .iter()
+            .filter_map(|(name, entry)| {
+                let keys = entry.keys().ok()?;
+                let why = self.check(audit, name, &keys, unwritten).err()?;
+                log_held(name, &why);
+                Some((name.clone(), why))
+            })
+            .collect()
+    }
+
+    /// The imported chains and import markers no tenant of `keyring` with keys stands for,
+    /// whose chain, marker and records do not agree, by name with the code. No such tenant is
+    /// served (it has no keys), and [`check`](Self::check) refuses it keys for as long as they
+    /// do not agree. One whose records are only not written yet is left out: they are written
+    /// when the tenant gets keys.
+    pub(crate) fn others_that_disagree(
+        &self,
+        audit: &dyn AuditStore,
+        keyring: &Keyring,
+    ) -> BTreeMap<String, String> {
+        imports_named(&self.facts)
+            .into_iter()
+            .filter(|name| !keyring.get(*name).is_some_and(|k| k.keys().is_ok()))
+            .filter_map(|name| {
+                let found = match TenantId::parse(name) {
+                    Ok(t) => progress_in(audit, &self.facts, &t).err()?,
+                    Err(_) => AuditError::Tenancy {
+                        code: TENANT_IMPORT_MISMATCH,
+                        detail: "an import is stored for a name that is no tenant's".into(),
+                    },
+                };
+                Some((name.to_owned(), found.to_string()))
+            })
+            .collect()
+    }
+
+    /// Log each import of [`others_that_disagree`](Self::others_that_disagree) that `known`,
+    /// what the last pass found, does not hold, and keep what was found there.
+    pub(crate) fn note_others(
+        &self,
+        audit: &dyn AuditStore,
+        keyring: &Keyring,
+        known: &std::sync::Mutex<BTreeMap<String, String>>,
+    ) {
+        let found = self.others_that_disagree(audit, keyring);
+        let mut known = known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (name, why) in &found {
+            if known.get(name) != Some(why) {
+                tracing::error!(
+                    tenant = ?name,
+                    reason = %why,
+                    "an import in the store does not agree with its marker: the tenant is not \
+                     served"
+                );
+            }
+        }
+        *known = found;
+    }
+}
+
+fn log_held(name: &str, why: &KeyLoadError) {
+    tracing::error!(
+        tenant = %name,
+        code = why.code(),
+        reason = %why,
+        "a tenant is given no keys for its import"
+    );
+}
+
+/// What the path that runs on this task does with import records that are not written: the
+/// reloads of a takeover leave them to its last step, every other reload writes them.
+pub(crate) fn unwritten_of<'a>(
+    state: &AppState,
+    tenancy: &'a crate::tenancy::Tenancy,
+    now: OffsetDateTime,
+) -> Unwritten<'a> {
+    if crate::cluster_status::holding(state) {
+        Unwritten::Later
+    } else {
+        Unwritten::Write(now, &tenancy.import_writes)
+    }
+}
+
+/// The end of a takeover, once its digests passed, the platform key is on its chain and the
+/// promotion is recorded, and before the node serves: write the records of every import that
+/// waits for them and check every import of the store. A tenant whose import cannot be
+/// finished or does not agree is held with no keys; the takeover goes on without it.
+/// Blocking.
+///
+/// # Errors
+///
+/// The store's imports cannot be read, or the takeover ended: the node does not serve.
+pub(crate) fn finish_takeover(s: &AppState) -> Result<(), String> {
+    let Some(tenancy) = s.tenancy() else {
+        return Ok(());
+    };
+    let audit = &**s.unscoped_audit();
+    let imports =
+        Imports::read(audit).map_err(|e| format!("the tenants' imports could not be read: {e}"))?;
+    // Outside the keyring lock: an append may wait on its chain.
+    let checked = s.tenants().keyring();
+    let write = Unwritten::Write(s.now(), &tenancy.import_writes);
+    let held = imports.check_keyring(audit, &checked, write);
+    if !held.is_empty() {
+        let _keyring = s.tenants().lock_keyring();
+        let mut next = (*s.tenants().keyring()).clone();
+        let mut taken = Vec::new();
+        for (name, why) in held {
+            // An entry changed meanwhile was checked by the reload that changed it.
+            let same = matches!(
+                (next.get(&name), checked.get(&name)),
+                (Some(a), Some(b)) if Arc::ptr_eq(a, b)
+            );
+            if same {
+                let refused =
+                    checked[&name].replaced(checked[&name].issuer_url().to_owned(), Err(why));
+                next.insert(name.clone(), Arc::new(refused));
+                taken.push(name);
+            }
+        }
+        s.leadership
+            .change_memory(|c| s.tenants().replace_keyring(c, Arc::new(next)))
+            .map_err(|e| format!("the held tenants could not be put in force: {}", e.detail))?;
+        for name in &taken {
+            crate::state::install_chain_key(s, name, None);
+        }
+        crate::tenancy::forget_unserved(s);
+    }
+    imports.note_others(audit, &s.tenants().keyring(), &tenancy.import_faults);
+    Ok(())
+}
+
+/// Before the server appends a record of its own to the chain of `tenant` for a change that
+/// needs no keys of it (a retire, a reused name): write the records of an import that waits
+/// for them, which the store takes first. Nothing for any other tenant. A failure is logged,
+/// and the append that follows is refused by the store.
+pub(crate) fn finish_before_record(s: &AppState, tenant: &TenantId, now: OffsetDateTime) {
+    let Some(tenancy) = s.tenancy() else { return };
+    let audit = &**s.unscoped_audit();
+    let write = Unwritten::Write(now, &tenancy.import_writes);
+    if let Err(e) = Imports::read(audit).and_then(|i| i.progress(audit, tenant, write)) {
+        tracing::error!(
+            tenant = %tenant,
+            error = %e,
+            "the tenant's import records could not be written"
+        );
+    }
+}
+
+/// Whether `e` is the store's refusal of a record because the chain's import is not finished
+/// or does not agree with its marker.
+pub(crate) fn refused_for_import(e: &AuditError) -> bool {
+    matches!(
+        e,
+        AuditError::Tenancy { code, .. } if [
+            TENANT_IMPORT_PENDING,
+            TENANT_IMPORT_MISMATCH,
+            TENANT_IMPORT_UNRECORDED,
+        ]
+        .contains(code)
+    )
 }

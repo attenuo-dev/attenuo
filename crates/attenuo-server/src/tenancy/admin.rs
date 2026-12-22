@@ -323,6 +323,19 @@ pub(crate) async fn reload_tenants(
     if let Some(found) = crate::tenancy::key_reload::rollback_found(&state) {
         return Err(found);
     }
+    // A tenant brought in by an import gets keys only once its import records are written
+    // (here, on a node that leads and is not taking over) and agree with its import marker.
+    // Before the keyring lock: an append may wait on its chain.
+    let imports_of = Arc::clone(&tenancy);
+    let (read, imports) = state
+        .blocking(move |s| {
+            s.leadership.may_change()?;
+            let audit = &**s.unscoped_audit();
+            let imports = crate::tenancy::imports::Imports::read(audit)?;
+            let unwritten = crate::tenancy::imports::unwritten_of(s, &imports_of, now);
+            Ok::<_, ApiError>((imports.check_reads(audit, read, unwritten), imports))
+        })
+        .await?;
     // The record and the swap: one task on the blocking pool that owns the reload lock, as
     // the other reloads. On a leader on Postgres the digests in force, with each tenant's new
     // digest, commit with the record.
@@ -385,6 +398,7 @@ pub(crate) async fn reload_tenants(
                 }
             })?;
             crate::state::install_chain_keys(s, &keyring, &before);
+            imports.note_others(&**s.unscoped_audit(), &keyring, &keys_of.import_faults);
             // A tenant given keys, disabled or removed keeps no digest of the last leader's.
             crate::cluster_status::prune_kept(s);
             crate::tenancy::forget_unserved(s);

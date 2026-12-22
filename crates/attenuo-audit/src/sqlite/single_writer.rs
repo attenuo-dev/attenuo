@@ -527,14 +527,18 @@ impl super::log::Inner {
         }
         groups.sort_by_key(|(c, _)| c.tenant().is_some());
         let mut done = Vec::with_capacity(groups.len());
-        for (chain, records) in groups {
-            let appended = chain_engine::append_in(
-                &mut super::tenant_chain::AnyTx::new(&tx, &chain),
-                records,
-                None,
-                false,
-            )
-            .map_err(|(e, _)| e)?;
+        for (chain, mut records) in groups {
+            let mut chain_tx = super::tenant_chain::AnyTx::new(&tx, &chain);
+            // An imported chain's own section starts with its `tenant.import` record: put it
+            // first, or the store would refuse the acknowledgement, and with it every append.
+            if chain_engine::awaits_import_record(&mut chain_tx)? {
+                let by = chain_engine::ChainTx::imported_by(&mut chain_tx)?;
+                let now = time::OffsetDateTime::now_utc();
+                let first = crate::tenant_import::first_own_record(by.as_ref(), now)?;
+                records.insert(0, first);
+            }
+            let appended =
+                chain_engine::append_in(&mut chain_tx, records, None, false).map_err(|(e, _)| e)?;
             match chain.tenant() {
                 None => self.check_single_writer(&appended)?,
                 Some(t) => {
