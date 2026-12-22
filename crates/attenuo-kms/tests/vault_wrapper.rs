@@ -867,10 +867,14 @@ fn nothing_secret_is_printed() {
     let newer = fx.vault.rotate_token();
     write_token(&fx.token_path, &newer, 0o666);
     note(fx.kek.unwrap(&wrapped, &mine, soon()).unwrap_err());
+    // What the file holds is not a token: two of them on a line.
+    write_token(&fx.token_path, &format!("{newer} {newer}"), 0o600);
+    note(fx.kek.unwrap(&wrapped, &mine, soon()).unwrap_err());
 
     let log = String::from_utf8_lossy(&log().lock().unwrap()).into_owned();
     assert!(log.contains("read a new Vault token from its file"));
     assert!(log.contains("cannot be read again"));
+    assert!(log.contains("does not hold a token"));
     let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
     for secret in [
         old,

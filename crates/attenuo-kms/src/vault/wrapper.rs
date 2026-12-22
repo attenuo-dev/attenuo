@@ -748,6 +748,13 @@ impl Key {
                     "the Vault token was refused and its file cannot be read again"
                 );
             }
+            Ok(TokenRefresh::NotAToken) => {
+                tracing::warn!(
+                    key_ref = %self.key_ref,
+                    "the Vault token was refused and its file, read again, does not hold a \
+                     token (one line of printable ASCII with no space); the old one is kept"
+                );
+            }
             _ => {}
         }
         !self.client.token().is(used)

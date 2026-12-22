@@ -362,13 +362,12 @@ pub(crate) fn read_checked(path: &Path, max: u64) -> Result<Zeroizing<Vec<u8>>, 
 /// file is read.
 #[cfg(not(unix))]
 pub(crate) fn read_checked(_: &Path, _: u64) -> Result<Zeroizing<Vec<u8>>, Unread> {
-    Err(Unread::Refused(NO_OWNER_AND_MODE.into()))
+    Err(Unread::Refused(
+        "this system has no Unix file owners and modes, so who can read the file cannot be \
+         checked"
+            .into(),
+    ))
 }
-
-/// The refusal on a system without Unix owners and modes.
-#[cfg_attr(unix, allow(dead_code))]
-const NO_OWNER_AND_MODE: &str = "the file backend needs Unix file owners and modes to check who \
-     can read the key, and this system has none";
 
 /// The KEK in the file at `path`, after every file rule.
 fn read_key_file(path: &Path) -> Result<Box<Zeroizing<[u8; KEY_LEN]>>, WrapError> {
@@ -517,11 +516,6 @@ mod tests {
         assert!(key_mode_ok(0, 0o660, me).is_err());
         assert!(key_mode_ok(me, 0o4600, me).is_err());
         assert!(key_mode_ok(1001, 0o600, me).is_err());
-    }
-
-    #[test]
-    fn without_owner_and_mode_the_backend_is_refused() {
-        assert!(NO_OWNER_AND_MODE.contains("Unix file owners and modes"));
     }
 
     #[test]
