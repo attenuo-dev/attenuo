@@ -11,6 +11,7 @@
   - [STDIO MCP servers](guides/stdio-servers.md)
   - [Binding tokens to keys](guides/binding-tokens-to-keys.md)
   - [Admin console](guides/admin-console.md)
+  - [Console sign-in with a SAML-only provider](guides/console-saml-bridge.md)
   - [Observability](guides/observability.md)
   - [Audit records to a SIEM](guides/audit-to-siem.md)
   - [agentgateway](guides/agentgateway.md)
@@ -52,6 +53,10 @@
   - [Enabling tenancy and importing a tenant (proposed)](design/tenancy-enable-and-import.md)
 - [Customer-held encryption keys plan (proposed)](design/byok-plan.md)
 - [Cloud KMS and HSM signers plan (proposed)](design/kms-signer-plan.md)
+- [Removing a tenant's data plan (proposed, not built)](design/tenant-removal-plan.md)
+- [Usage counts per tenant plan (proposed, not built)](design/usage-counts-plan.md)
+- [SAML and SCIM for console operators plan (proposed, not built)](design/saml-scim-plan.md)
+- [Per-user upstream credentials plan (proposed, not built)](design/per-user-credentials-plan.md)
 - [OpenTelemetry export (built, off by default)](design/otel-export.md)
 - [Run limits phase 3 (proposed, step 1 built)](design/run-limits-phase3.md)
 - [Read-side exfiltration (proposed, steps 1 and 2 built)](design/read-side-exfiltration.md)
@@ -88,6 +93,7 @@
 # Decisions
 
 - [Architecture decision records](decisions/README.md)
+  - [Implementation status of the proposed ADRs](decisions/implementation-status.md)
   - [ADR template](decisions/0000-adr-template.md)
   - [ADR-0001: Separate enforcement layer](decisions/0001-separate-enforcement-layer.md)
   - [ADR-0002: Cedar for policy](decisions/0002-cedar-for-policy.md)
@@ -131,6 +137,10 @@
   - [ADR-0040: Customer-held encryption keys](decisions/0040-customer-held-encryption-keys.md)
   - [ADR-0041: Cloud KMS and HSM signers](decisions/0041-cloud-kms-and-hsm-signers.md)
   - [ADR-0042: Workload Authorization Grant intake (proposed; first part built, experimental)](decisions/0042-workload-authorization-grant-intake.md)
+  - [ADR-0043: Removing a tenant's data (proposed, not built)](decisions/0043-removing-a-tenants-data.md)
+  - [ADR-0044: Usage counts per tenant (proposed, not built)](decisions/0044-usage-counts-per-tenant.md)
+  - [ADR-0045: SAML and SCIM for console operators (proposed, not built)](decisions/0045-saml-and-scim-for-console-operators.md)
+  - [ADR-0046: Per-user upstream credentials (proposed, not built)](decisions/0046-per-user-upstream-credentials.md)
 
 # Research
 

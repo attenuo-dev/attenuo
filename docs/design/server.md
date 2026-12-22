@@ -585,7 +585,7 @@ What each route does on `OutcomeUnknown`:
 
 ### Load limits (`[limits]`)
 
-The rest of S-4, added later; `/admin/*` moved to a listener of its own separately (ADR-0013). Choices are in [ADR-0014](../decisions/0014-request-limits.md) (proposed); the keys in the [configuration reference](../reference/config.md#limits).
+The rest of S-4, added later; `/admin/*` moved to a listener of its own separately (ADR-0013). Choices are in [ADR-0014](../decisions/0014-request-limits.md); the keys in the [configuration reference](../reference/config.md#limits).
 
 - **Accept loop.** `listen::serve` replaces `axum::serve`: hyper's HTTP/1 server per connection with a tokio timer and `header_read_timeout` (which also bounds the idle time of a kept-alive connection), the peer address inserted as `ConnectInfo<SocketAddr>`, and the same graceful shutdown (stop accepting, `graceful_shutdown` on every connection, wait for the last connection task). `hyper`, `hyper-util` and `tower` were already in the tree through axum; they are now direct dependencies with the features axum already turned on.
 - **In-flight cap.** `limits::shed`, a `from_fn` layer on the main router with a `tokio::sync::Semaphore` and `try_acquire_owned`, not `tower::limit::ConcurrencyLimit`, which waits for a permit (an unbounded queue of waiting requests) and cannot exempt `/healthz` and `/readyz` or answer in the route's error shape. The permit is held until the handler returns its response, so a streamed body runs without one.

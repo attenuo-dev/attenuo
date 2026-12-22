@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-11-24
-decision-makers: []
+status: accepted
+date: 2026-12-22
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -106,3 +106,7 @@ Confirmation: `cert_binding::tests::a_bound_token_is_capped_at_the_certificate_n
 ### Update 2026-11-29: approvals are bound to the certificate
 
 The audit of 2026-11-29 (item I1) found that an approval of a certificate-bound hop could be consumed without the certificate: by a `[[peps]]` entry's unsigned chain (`[authzen] allow_unsigned_chain`), with the approval token or by retrying the identical call. The approval token carried no binding, and the approval did not record one. [ADR-0027](0027-approval-holder-binding.md) replaces the "Approval tokens" item above. When a certificate-bound hop's gated call creates an approval, the approval records the certificate's SHA-256, and its approval token carries `cnf.x5t#S256`. Only a request that shows that certificate consumes it, by token or by identical retry; anything else is denied `approval_invalid` and consumes nothing. Approvals stored before the upgrade have no binding and behave as before. The lease-store schema goes to version 6.
+
+### Note 2026-12-22: text out of date at acceptance
+
+The lines on approval tokens and on ID-JAG are replaced by ADR-0027 and ADR-0025, as the ADR says.
