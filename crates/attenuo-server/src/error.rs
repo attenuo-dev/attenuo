@@ -348,7 +348,7 @@ impl IntoResponse for ApiError {
 /// | `LeaderFenced`, `NotLeader`, `ReplicationRefused` (Postgres only: this node does not lead) | 503 | `temporarily_unavailable`, code `not_leader`, `Retry-After: 1` |
 /// | `RollbackDetected` (Postgres only: the database lost entries this node saw) | 503 | `temporarily_unavailable`, code `audit_rollback_detected`, `Retry-After: 1` |
 /// | `Sealing` of kind `Unavailable` (the keys of sealed values cannot be had now) | 503 | `temporarily_unavailable`, code `overloaded`, a fixed detail, `Retry-After: 1`; `[encryption]` gets a code of its own when it is turned on |
-/// | `Sealing` of another kind | 500 | `server_error`, no detail (SR-43) |
+/// | `Sealing` of another kind | 500 | `server_error`, no detail |
 ///
 /// A route whose answer depends on more than the variant keeps its own arm before falling back
 /// to this: `POST /token/renew` refuses a revoked or unknown own lease as `invalid_grant` with
@@ -549,7 +549,7 @@ impl From<attenuo_audit::AuditError> for ApiError {
     }
 }
 
-/// The `detail` of the `503` sent while the keys of sealed values cannot be had: fixed (SR-43).
+/// The `detail` of the `503` sent while the keys of sealed values cannot be had: fixed.
 pub const SEALING_UNAVAILABLE_DETAIL: &str = "the keys of the stored values this request needs \
      cannot be used right now; nothing was changed; retry later";
 
