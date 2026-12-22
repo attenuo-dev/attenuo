@@ -1115,7 +1115,7 @@ impl<'a, 'c> PgChainTx<'a, 'c> {
             tool.push(r.tool.clone());
             args.push(r.arguments_digest.clone());
             session.push(r.session_id.clone());
-            policies.push(serde_json::to_string(&r.policy_ids)?);
+            policies.push(e.policy_ids_column()?);
             json.push(j.clone());
             kind.push(r.kind.as_str().to_owned());
             chain.push(r.chain_id.clone());
@@ -1292,6 +1292,17 @@ impl CheckpointTx for PgChainTx<'_, '_> {
             super::deliveries::mark_shipped(self.tx, self.trust, sink, found)?;
         }
         Ok(a)
+    }
+
+    fn first_sealed_row(&mut self, after: u64, through: u64) -> Result<Option<u64>, AuditError> {
+        self.flush()?;
+        let row = self.tx.query_one(
+            "SELECT min(seq) FROM audit WHERE seq > $1 AND seq <= $2 \
+             AND (record_json::json -> 'sealed') IS NOT NULL",
+            &[&big(after, "seq")?, &big(through, "seq")?],
+        )?;
+        let min: Option<i64> = get(&row, 0)?;
+        Ok(min.and_then(|s| u64::try_from(s).ok()))
     }
 }
 

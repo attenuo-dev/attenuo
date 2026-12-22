@@ -1,11 +1,18 @@
 //! The hash chain: entry layout, hashing and verification shared by every sink.
+//!
+//! An entry's stored record is either a [`DecisionRecord`] in the clear or a sealed one, a
+//! [`RecordEnvelope`] (ADR-0040 section 2). Each has its own entry hash construction, picked
+//! by the stored JSON: an object with a member `sealed` is an envelope. This module reads and
+//! checks a sealed entry without its key.
 
 use attenuo_core::digest::sha256_bytes;
 use attenuo_core::{jcs, DecisionRecord};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::chain::ChainRef;
 use crate::error::AuditError;
+use crate::seal::{entry_hash_sealed, RecordEnvelope, SealError};
+use crate::sealed_log::{header_record, AfterSealed};
 
 /// `prev_hash` of the first entry: 64 hex zeros.
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -29,30 +36,37 @@ pub const READER_VERSION: u32 = 1;
 #[doc(hidden)]
 pub const TENANCY_READER_VERSION: u32 = attenuo_core::RECORD_FORMAT_TENANCY;
 
+/// Tests only (`testing` feature): the reader version of a build that reads record format 3,
+/// sealed records. No shipped code names it.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub const SEALED_READER_VERSION: u32 = attenuo_core::RECORD_FORMAT_SEALED;
+
 /// The record format this build reads for the store at `place` (a SQLite file's path, or a
 /// Postgres schema's name): [`READER_VERSION`]. In a build with the `testing` feature, a
-/// place a test named with [`read_as_tenancy_build_for_tests`] is read as a build that reads
-/// format 2 would, so that a test can run a store tenancy was turned on for. A shipped build
-/// has no such list: this is the constant.
+/// place a test named with [`read_as_tenancy_build_for_tests`] or
+/// [`read_as_sealed_build_for_tests`] is read as a build that reads that format would, so that
+/// a test can run a store tenancy or encryption was turned on for. A shipped build has no such
+/// list: this is the constant.
 pub(crate) fn reader_for(place: &str) -> u32 {
     #[cfg(any(test, feature = "testing"))]
     {
         let key = reader_place(place);
-        let list = TENANCY_READERS
+        let list = TEST_READERS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if list.contains(&key) {
-            return TENANCY_READER_VERSION;
+        if let Some(version) = list.get(&key) {
+            return *version;
         }
     }
     let _ = place;
     READER_VERSION
 }
 
-/// Tests only: the places read as a build that reads format 2.
+/// Tests only: the places read as a build that reads a later format, and that format.
 #[cfg(any(test, feature = "testing"))]
-static TENANCY_READERS: std::sync::Mutex<std::collections::BTreeSet<String>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static TEST_READERS: std::sync::Mutex<std::collections::BTreeMap<String, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// `place` as the list keeps it: a path that exists, made canonical.
 #[cfg(any(test, feature = "testing"))]
@@ -69,10 +83,24 @@ fn reader_place(place: &str) -> String {
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub fn read_as_tenancy_build_for_tests(place: &str) {
-    TENANCY_READERS
+    read_as_for_tests(place, TENANCY_READER_VERSION);
+}
+
+/// Tests only (`testing` feature): [`read_as_tenancy_build_for_tests`] for a build that reads
+/// record format 3 ([`SEALED_READER_VERSION`]): what a test does to read a store that holds
+/// sealed records.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn read_as_sealed_build_for_tests(place: &str) {
+    read_as_for_tests(place, SEALED_READER_VERSION);
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn read_as_for_tests(place: &str, version: u32) {
+    TEST_READERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(reader_place(place));
+        .insert(reader_place(place), version);
 }
 
 /// The record format gate of an append: refuse `record` when it needs readers of a format
@@ -127,16 +155,94 @@ pub(crate) fn parse_reader_version(value: &str) -> Option<u32> {
 }
 
 /// One link in the audit chain. Sequence numbers start at 1 and are contiguous.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// It is written as a JSON object of `seq`, `prev_hash`, `record` and `entry_hash`, where
+/// `record` is what the chain hashes: the record, or for a sealed entry its envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditEntry {
     /// Position in the log, from 1.
     pub seq: u64,
     /// `entry_hash` of the entry before, or [`GENESIS_HASH`] for the first.
     pub prev_hash: String,
-    /// The decision the entry records.
+    /// The decision the entry records. Of a sealed entry ([`AuditEntry::is_sealed`]) only what
+    /// its clear header says ([`header_record`]): the subject, the agents, the server and the
+    /// tool are keyed tags, and the members the header does not have are empty.
     pub record: DecisionRecord,
-    /// [`compute_entry_hash`] of the three fields above.
+    /// [`compute_entry_hash`] of the three fields above; of a sealed entry,
+    /// [`entry_hash_sealed`] of its seq, `prev_hash` and envelope.
     pub entry_hash: String,
+    form: Form,
+}
+
+/// How an entry's record is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Form {
+    /// In the clear: `record` is what the chain hashes.
+    Clear,
+    /// Read from JSON that is not the canonical JSON of `record` (a member no record has, a
+    /// time in another spelling): no store writes it, so its hash never matches.
+    NotAsWritten,
+    /// Sealed: the envelope is what the chain hashes.
+    Sealed(Box<RecordEnvelope>),
+}
+
+/// The JSON of an [`AuditEntry`].
+#[derive(Serialize, Deserialize)]
+struct EntryJson<R> {
+    seq: u64,
+    prev_hash: String,
+    record: R,
+    entry_hash: String,
+}
+
+impl Serialize for AuditEntry {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Stored<'a> {
+            Clear(&'a DecisionRecord),
+            Sealed(&'a RecordEnvelope),
+        }
+        EntryJson {
+            seq: self.seq,
+            prev_hash: self.prev_hash.clone(),
+            record: match &self.form {
+                Form::Sealed(e) => Stored::Sealed(e),
+                Form::Clear | Form::NotAsWritten => Stored::Clear(&self.record),
+            },
+            entry_hash: self.entry_hash.clone(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AuditEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let e = EntryJson::<serde_json::Value>::deserialize(deserializer)?;
+        let text = jcs::to_string(&e.record).map_err(D::Error::custom)?;
+        let (record, form) = if e.record.get("sealed").is_some() {
+            let envelope = RecordEnvelope::parse(&text).map_err(D::Error::custom)?;
+            let record = header_record(envelope.header()).map_err(D::Error::custom)?;
+            (record, Form::Sealed(Box::new(envelope)))
+        } else {
+            let record: DecisionRecord =
+                serde_json::from_value(e.record).map_err(D::Error::custom)?;
+            let form = if canonical_record_json(&record) == text {
+                Form::Clear
+            } else {
+                Form::NotAsWritten
+            };
+            (record, form)
+        };
+        Ok(Self {
+            seq: e.seq,
+            prev_hash: e.prev_hash,
+            record,
+            entry_hash: e.entry_hash,
+            form,
+        })
+    }
 }
 
 impl AuditEntry {
@@ -155,17 +261,113 @@ impl AuditEntry {
             None => (1, chain.genesis_hash()),
         };
         let entry_hash = compute_entry_hash(seq, &prev_hash, &record);
+        Self::clear(seq, prev_hash, record, entry_hash)
+    }
+
+    /// [`next_in`](Self::next_in) for a sealed record.
+    ///
+    /// # Errors
+    ///
+    /// As [`header_record`].
+    pub fn next_sealed_in(
+        chain: &ChainRef,
+        prev: Option<&AuditEntry>,
+        envelope: RecordEnvelope,
+    ) -> Result<Self, SealError> {
+        let (seq, prev_hash) = match prev {
+            Some(p) => (p.seq + 1, p.entry_hash.clone()),
+            None => (1, chain.genesis_hash()),
+        };
+        let entry_hash = entry_hash_sealed(seq, &prev_hash, &envelope);
+        Self::sealed(seq, prev_hash, envelope, entry_hash)
+    }
+
+    /// An entry whose record is stored in the clear, with the hash as given.
+    pub(crate) fn clear(
+        seq: u64,
+        prev_hash: String,
+        record: DecisionRecord,
+        entry_hash: String,
+    ) -> Self {
         Self {
             seq,
             prev_hash,
             record,
             entry_hash,
+            form: Form::Clear,
         }
     }
 
-    /// Recompute the hash from the stored fields and compare.
+    /// An entry whose record is stored sealed, with the hash as given.
+    fn sealed(
+        seq: u64,
+        prev_hash: String,
+        envelope: RecordEnvelope,
+        entry_hash: String,
+    ) -> Result<Self, SealError> {
+        Ok(Self {
+            seq,
+            prev_hash,
+            record: header_record(envelope.header())?,
+            entry_hash,
+            form: Form::Sealed(Box::new(envelope)),
+        })
+    }
+
+    /// The envelope of a sealed entry, `None` for one in the clear.
+    pub fn envelope(&self) -> Option<&RecordEnvelope> {
+        match &self.form {
+            Form::Sealed(e) => Some(e),
+            Form::Clear | Form::NotAsWritten => None,
+        }
+    }
+
+    /// The format of the entry's record: [`RECORD_FORMAT_SEALED`](attenuo_core::RECORD_FORMAT_SEALED)
+    /// of a sealed one, or what its members need ([`DecisionRecord::format_version`]).
+    pub fn format_version(&self) -> u32 {
+        if self.is_sealed() {
+            attenuo_core::RECORD_FORMAT_SEALED
+        } else {
+            self.record.format_version()
+        }
+    }
+
+    /// The text of the entry's `policy_ids` column: empty for a sealed entry, whose header
+    /// does not name them.
+    pub(crate) fn policy_ids_column(&self) -> serde_json::Result<String> {
+        if self.is_sealed() {
+            Ok(String::new())
+        } else {
+            serde_json::to_string(&self.record.policy_ids)
+        }
+    }
+
+    /// Whether the entry's record is sealed.
+    pub fn is_sealed(&self) -> bool {
+        self.envelope().is_some()
+    }
+
+    /// The canonical JSON the store keeps for the record: what the chain hashes.
+    pub fn stored_json(&self) -> String {
+        match self.envelope() {
+            Some(e) => e.to_json(),
+            None => canonical_record_json(&self.record),
+        }
+    }
+
+    /// Recompute the hash from the stored fields and compare. For a sealed entry `record` must
+    /// also be what the envelope's header says.
     pub fn hash_matches(&self) -> bool {
-        compute_entry_hash(self.seq, &self.prev_hash, &self.record) == self.entry_hash
+        match &self.form {
+            Form::Clear => {
+                compute_entry_hash(self.seq, &self.prev_hash, &self.record) == self.entry_hash
+            }
+            Form::NotAsWritten => false,
+            Form::Sealed(e) => {
+                header_record(e.header()).is_ok_and(|r| r == self.record)
+                    && entry_hash_sealed(self.seq, &self.prev_hash, e) == self.entry_hash
+            }
+        }
     }
 }
 
@@ -234,10 +436,13 @@ pub(crate) struct EntryColumns {
 /// column (say, flips `decision` from `deny` to `allow`) without touching the JSON, the hash would
 /// still verify, so the mismatch is surfaced as a corrupt entry instead.
 ///
+/// The columns of a sealed row are copies of its envelope's clear header, tags included. What
+/// the header does not have is `''` there, NULL for `session_id` and 0 for `chain_depth`.
+///
 /// # Errors
 ///
 /// [`AuditError::Corrupt`] for a negative seq, a `record_json` that does not decode or is not
-/// the canonical encoding of its record, or a column that disagrees with it;
+/// the canonical encoding of its record or envelope, or a column that disagrees with it;
 /// [`AuditError::Serde`] when a list cannot be encoded for the comparison.
 pub(crate) fn entry_from_columns(c: EntryColumns) -> Result<AuditEntry, AuditError> {
     let seq = u64::try_from(c.seq).map_err(|_| AuditError::Corrupt {
@@ -245,6 +450,11 @@ pub(crate) fn entry_from_columns(c: EntryColumns) -> Result<AuditEntry, AuditErr
         detail: format!("negative seq {}", c.seq),
     })?;
     let corrupt = |detail: String| AuditError::Corrupt { seq, detail };
+    // A record has no member `sealed` at any depth, and inside a string the quotes would be
+    // escaped, so only an envelope (or text no store writes) takes the second path.
+    if c.record_json.contains("\"sealed\":") {
+        return sealed_from_columns(seq, c);
+    }
     let record: DecisionRecord =
         serde_json::from_str(&c.record_json).map_err(|e| corrupt(format!("record_json: {e}")))?;
     // The hash covers the *decoded* record, and some decoders are lenient (RFC 3339 accepts any
@@ -257,6 +467,34 @@ pub(crate) fn entry_from_columns(c: EntryColumns) -> Result<AuditEntry, AuditErr
         ));
     }
 
+    let policy_ids = serde_json::to_string(&record.policy_ids)?;
+    check_columns(seq, &c, &record, &policy_ids)?;
+    Ok(AuditEntry::clear(seq, c.prev_hash, record, c.entry_hash))
+}
+
+/// [`entry_from_columns`] for a row whose record is sealed: the envelope is parsed strictly
+/// ([`RecordEnvelope::parse`]) and its header checked against the columns. No key is needed,
+/// and nothing is said of what is sealed.
+fn sealed_from_columns(seq: u64, c: EntryColumns) -> Result<AuditEntry, AuditError> {
+    let corrupt = |e: SealError| AuditError::Corrupt {
+        seq,
+        detail: format!("record_json: {e}"),
+    };
+    let envelope = RecordEnvelope::parse(&c.record_json).map_err(corrupt)?;
+    let record = header_record(envelope.header()).map_err(corrupt)?;
+    check_columns(seq, &c, &record, "")?;
+    AuditEntry::sealed(seq, c.prev_hash, envelope, c.entry_hash).map_err(corrupt)
+}
+
+/// Each indexed column of `c` against `record` (of a sealed row: what its header says), with
+/// `policy_ids` as that column holds them.
+fn check_columns(
+    seq: u64,
+    c: &EntryColumns,
+    record: &DecisionRecord,
+    policy_ids: &str,
+) -> Result<(), AuditError> {
+    let corrupt = |detail: String| AuditError::Corrupt { seq, detail };
     let expect = |name: &str, stored: &str, actual: &str| -> Result<(), AuditError> {
         if stored == actual {
             Ok(())
@@ -290,11 +528,7 @@ pub(crate) fn entry_from_columns(c: EntryColumns) -> Result<AuditEntry, AuditErr
         &c.arguments_digest,
         &record.arguments_digest,
     )?;
-    expect(
-        "policy_ids",
-        &c.policy_ids,
-        &serde_json::to_string(&record.policy_ids)?,
-    )?;
+    expect("policy_ids", &c.policy_ids, policy_ids)?;
     if c.session_id != record.session_id {
         return Err(corrupt(format!(
             "column `session_id` ({:?}) disagrees with record_json ({:?})",
@@ -307,13 +541,7 @@ pub(crate) fn entry_from_columns(c: EntryColumns) -> Result<AuditEntry, AuditErr
             c.chain_depth, record.chain_depth
         )));
     }
-
-    Ok(AuditEntry {
-        seq,
-        prev_hash: c.prev_hash,
-        record,
-        entry_hash: c.entry_hash,
-    })
+    Ok(())
 }
 
 /// Result of walking the chain from the first entry to the head.
@@ -335,7 +563,10 @@ pub struct VerifyReport {
 
 /// Verify an ordered stream of entries. An entry is bad when its seq is not the previous seq + 1
 /// (starting at 1), its `prev_hash` does not equal the previous `entry_hash`, its own hash
-/// does not recompute, or its seq is `u64::MAX` (no entry could follow it). An item carrying
+/// does not recompute, its seq is `u64::MAX` (no entry could follow it), or it is in the clear
+/// after a sealed entry and not one of the records that may be
+/// ([`clear_after_sealed`](crate::sealed_log::clear_after_sealed)). A sealed entry is checked
+/// without its key: its hash covers the envelope. An item carrying
 /// [`AuditError::Corrupt`] (a row that could not be decoded) is reported as a break at that seq.
 ///
 /// # Errors
@@ -375,6 +606,21 @@ pub(crate) fn walk_entries<I>(
     chain: &ChainRef,
     entries: I,
     first: Option<(u64, String)>,
+    on_ok: impl FnMut(&AuditEntry),
+) -> Result<VerifyReport, AuditError>
+where
+    I: IntoIterator<Item = Result<AuditEntry, AuditError>>,
+{
+    walk_page(chain, entries, first, &mut AfterSealed::default(), on_ok)
+}
+
+/// [`walk_entries`] for one page of a longer walk. `after_sealed` says whether an entry before
+/// the page was sealed, and is moved on for the next page.
+pub(crate) fn walk_page<I>(
+    chain: &ChainRef,
+    entries: I,
+    first: Option<(u64, String)>,
+    after_sealed: &mut AfterSealed,
     mut on_ok: impl FnMut(&AuditEntry),
 ) -> Result<VerifyReport, AuditError>
 where
@@ -410,6 +656,7 @@ where
             && entry.seq == expected_seq
             && entry.prev_hash == expected_prev
             && chain.check_record_at(entry.seq, &entry.record).is_ok()
+            && after_sealed.allows(&entry)
             && entry.hash_matches();
         let Some(next_seq) = next_seq.filter(|_| good) else {
             return Ok(VerifyReport {
@@ -419,6 +666,7 @@ where
                 unauthenticated_start: None,
             });
         };
+        after_sealed.passed(&entry);
         on_ok(&entry);
         expected_seq = next_seq;
         expected_prev = entry.entry_hash;

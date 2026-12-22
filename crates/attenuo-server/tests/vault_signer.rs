@@ -986,6 +986,7 @@ fn old_record(i: usize, days_ago: i64) -> attenuo_core::DecisionRecord {
         tenant: None,
         tenancy: None,
         access: None,
+        encryption: None,
     }
 }
 

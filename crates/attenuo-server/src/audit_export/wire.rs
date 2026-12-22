@@ -19,8 +19,8 @@
 
 use attenuo_audit::AuditEntry;
 use attenuo_core::{
-    AccessInfo, ApprovalInfo, CeilingInfo, DecisionRecord, RecordLabels, ResultInfo, SearchInfo,
-    SingleWriterInfo, TenancyInfo,
+    AccessInfo, ApprovalInfo, CeilingInfo, DecisionRecord, EncryptionInfo, RecordLabels,
+    ResultInfo, SearchInfo, SingleWriterInfo, TenancyInfo,
 };
 use serde_json::{json, Map, Value};
 
@@ -158,7 +158,8 @@ fn remove_path(v: &mut Value, path: &str) {
 /// `tenancy.platform_genesis` on the default chain's record (both of the platform chain).
 /// What stays tells what happened without the values: the decision and its `reason` (a
 /// `budget_exhausted` deny still says a limit refused the call), the tool, the chain's
-/// subjects and depth, and the other labels.
+/// subjects and depth, and the other labels. `encryption.commitment` stays too: it commits to
+/// random key bytes, which no guess reaches.
 ///
 /// Every member of the record, and of each part with a member under these rules, is named
 /// below with no `..`: a member added later does not compile until it is placed under one of
@@ -199,6 +200,7 @@ pub fn omit_arguments(record: &DecisionRecord, blind: Option<&Blind>) -> (Value,
         tenant: _,
         tenancy,
         access,
+        encryption,
     } = &mut r;
     o.removed.push("arguments_digest");
     o.seal("chain_digest", chain_digest, blind);
@@ -301,6 +303,16 @@ pub fn omit_arguments(record: &DecisionRecord, blind: Option<&Blind>) -> (Value,
         platform_record_id: _,
     }) = access
     {}
+    if let Some(EncryptionInfo {
+        key_id: _,
+        commitment: _,
+        kek_backend: _,
+        kek_ref: _,
+        kek_version: _,
+        node: _,
+        epoch: _,
+    }) = encryption
+    {}
     let mut v = serde_json::to_value(&r).unwrap_or(Value::Null);
     for path in &o.removed {
         remove_path(&mut v, path);
@@ -312,7 +324,14 @@ pub fn omit_arguments(record: &DecisionRecord, blind: Option<&Blind>) -> (Value,
 
 /// The line object for `entry` (not yet serialized).
 pub fn line_value(entry: &AuditEntry, info: &StreamInfo<'_>) -> Value {
-    let (record, omitted) = if info.omit_arguments {
+    let (record, omitted) = if entry.is_sealed() {
+        // The envelope as it is stored, which the hash covers. Its clear header is not the
+        // record, and what `omit_arguments` leaves out is sealed in it.
+        (
+            serde_json::from_str(&entry.stored_json()).unwrap_or(Value::Null),
+            Omitted::default(),
+        )
+    } else if info.omit_arguments {
         omit_arguments(&entry.record, info.blind)
     } else {
         (
@@ -453,6 +472,29 @@ mod tests {
         let back: AuditEntry = serde_json::from_value(v).unwrap();
         assert!(back.hash_matches());
         assert!(!line.contains('\n'));
+    }
+
+    /// A sealed entry goes out as the envelope that is stored, with and without
+    /// `omit_arguments`: never as the record its clear header gives, which its hash does not
+    /// cover.
+    #[test]
+    fn a_sealed_entry_goes_out_as_its_envelope() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file = dir.join("../../testdata/sealed-logs/sealed.jsonl");
+        let export = attenuo_audit::parse_export(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let e = export.entries.iter().find(|e| e.is_sealed()).unwrap();
+        for omit_arguments in [false, true] {
+            let info = StreamInfo {
+                sink: "siem",
+                prev_seq: 4,
+                dropped: 0,
+                omit_arguments,
+                blind: None,
+            };
+            let v: Value = serde_json::from_str(&webhook_line(e, &info)).unwrap();
+            assert_eq!(canonical(&v["record"]), e.stored_json());
+            assert!(v["stream"].get("omitted").is_none(), "{v}");
+        }
     }
 
     /// A `budget_exhausted` deny with `budget.refused`, `usage` (with a user window) and

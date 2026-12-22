@@ -1,12 +1,12 @@
 ---
 status: proposed
 date: 2026-12-22
-decision-makers: []
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
 
-# ADR-0045. SAML and SCIM for console operators: no SAML in attenuo, a tested OIDC bridge guide instead; a small SCIM endpoint that can block a console account or lift a block and can never give a role, one connection for the one console provider, on a listener of its own
+# ADR-0045. SAML and SCIM for console operators: no SAML in attenuo, a tested OIDC bridge guide instead; a small SCIM endpoint that can block a console account, lift that block, or end sessions when a person leaves a group, and can never give a role, one connection for the one console provider, on a listener of its own
 
 ## Context and Problem Statement
 
@@ -16,7 +16,7 @@ This ADR is about **console operators** only: the people who log in to the admin
 
 Should the console accept SAML logins itself? Should attenuo offer a SCIM endpoint, so that the IdP can switch off a console operator? If yes, what is the smallest safe version? If no, what do we document?
 
-The build steps are in the [SAML and SCIM plan](../design/saml-scim-plan.md). Nothing is built until the owner has answered section 10.
+The build steps are in the [SAML and SCIM plan](../design/saml-scim-plan.md). The bridge guide is written. The SCIM endpoint is to be built next, and none of it exists yet. The owner's answers are in section 10. This ADR stays `proposed` until the endpoint is built. Most facts here about SCIM, and about what each IdP does, are written from memory and **not checked**; they are listed at the end.
 
 ### What the code does today
 
@@ -30,7 +30,7 @@ Read from the code at schema 21 (`SCHEMA_VERSION` in `crates/attenuo-audit/src/s
 - **An admin can end a person's sessions** with `POST /admin/console/sessions/revoke`. It needs the `admin` role, cancels every login in progress of everybody, and is limited to 6 calls a minute per caller (`revoke_sessions`). It does not block the next login.
 - **There is no back-channel logout** and no later check with the IdP. The [multi-tenancy plan](../design/multi-tenancy-plan.md) lists that check as owed under PR 14. [ADR-0039](0039-multi-tenancy-and-console-sso.md) lists SAML, SCIM and back-channel logout as out of scope (section 11).
 - **Static tokens are separate.** `[admin] token` and `[[admin.operators]]` do not come from the IdP. No SSO feature can take them away from a person who has left.
-- **Console sign-in is experimental.** It has been tried only against test providers ([admin console guide](../guides/admin-console.md#console-sign-in)).
+- **Console sign-in is experimental.** It has been tried against test providers, and against Keycloak 26.8.2 as a SAML bridge ([bridge guide](../guides/console-saml-bridge.md)). No commercial IdP was tried ([admin console guide](../guides/admin-console.md#console-sign-in)).
 
 ### How big the gap is
 
@@ -65,16 +65,17 @@ Login:
 Removing access:
 
 - **B1. Nothing new.** Short sessions, the revoke route, a checklist in the guide.
-- **B2. A small SCIM endpoint that can block an account, lift that block, and nothing more.**
-- **B3. Full SCIM**, with groups, bulk, sorting and all filters.
+- **B2. A small SCIM endpoint for accounts** that can block an account, lift that block, and nothing more.
+- **B2+. B2, and groups that can only take away:** when a person leaves a group, their sessions end, and the next sign-in takes the role from the IdP again.
+- **B3. Full SCIM**, where groups give roles, with bulk, sorting and all filters.
 - **B4. OIDC back-channel logout.** The IdP calls attenuo when a login session ends.
 - **B5. attenuo asks the IdP again** during a session, with a refresh token.
 
 ## Decision Outcome
 
-**A1 and B2.** B1's checklist is written first, with the bridge guide. A2 waits for a real user who cannot use OIDC in any way. A3 is never built. B5 is the fallback for sites where the IdP cannot reach attenuo.
+**A1 and B2+.** B1's checklist was written first, with the bridge guide. A2 waits for a real user who cannot use OIDC in any way. A3 is never built. B5 is the fallback for sites where the IdP cannot reach attenuo.
 
-A1, because SAML would add a large amount of dangerous code for a login the console already has another way. B2, because it closes the reading gap for a removed person and cannot give anyone a role.
+A1, because SAML would add a large amount of dangerous code for a login the console already has another way. B2+, because it closes the reading gap both for a person who left and for one who changed teams, and it cannot give anyone a role.
 
 ### 1. SAML: a bridge, with a tested guide
 
@@ -98,22 +99,23 @@ A bridge changes some things, and the guide must say so:
 - **Writing it by hand is possible but large.** `ring`, already a dependency, can check the signature itself. attenuo would still need a strict XML parser, canonicalization, the SAML rules, certificate changes and fuzzing.
 - **It does not fit the login cookie.** The SAML answer arrives as a form `POST` from another site. The login cookie is `SameSite=Lax` (`login_cookie`), so the browser would not send it. A second, weaker cookie would be needed.
 
-If the owner later says yes to A2, it needs its own ADR. That ADR starts from these limits: only logins that attenuo started, matched once to a stored request; HTTP-POST for the answer; the assertion itself signed; one pinned certificate list; no encryption, no SHA-1, no DTD; and data read only from the exact bytes whose signature was checked.
+If a user meets the condition of decision 2, A2 needs its own ADR. That ADR starts from these limits: only logins that attenuo started, matched once to a stored request; HTTP-POST for the answer; the assertion itself signed; one pinned certificate list; no encryption, no SHA-1, no DTD; and data read only from the exact bytes whose signature was checked.
 
 **A3 is never built.** A login that starts at the IdP answers no question attenuo asked. So a stolen or planted answer cannot be told apart from a real one by the check that OIDC `state` gives us today.
 
-### 3. SCIM: a block, never a role
+### 3. SCIM: it takes away, and never gives a role
 
-A SCIM row says one thing: this account **may** sign in, or **may not**. It never says what the account can do.
+A SCIM account row says one thing: this account **may** sign in, or **may not**. It never says what the account can do. A SCIM group change says one thing too: this person must **sign in again**.
 
-- **Roles still come only from ID token claims.** `roles`, `groups` and `entitlements` in a SCIM request are ignored and not stored.
+- **Roles still come only from ID token claims.** `roles`, `groups` and `entitlements` in a SCIM user are ignored and not stored. The code that works out a role never reads the group tables.
 - A row that says "active" gives nothing by itself. The person still needs a login at the IdP and a claim that maps to a role.
 - Admin tokens keep working whatever SCIM says, so nobody is locked out for good.
 
 **What a stolen SCIM token can do.** It can:
 
 - block every operator, and end their sessions;
-- read the list of accounts and user names;
+- end the sessions of anyone, again and again, through accounts or groups;
+- read the list of accounts, user names, groups and members;
 - lift a block. This matters when the person can still sign in at the provider: they were taken out of the SCIM app but not disabled, or a bridge still has a login session for them (section 1);
 - add an account the IdP never assigned, which `unknown_accounts = "refuse"` would have stopped. That person still needs a login and a claim that maps to a role;
 - fill the table, so that no new operator can be added;
@@ -121,7 +123,18 @@ A SCIM row says one thing: this account **may** sign in, or **may not**. It neve
 
 It can not give a role, and can not reach any other route.
 
-This leaves one case open. If Priya moves to another team but stays in the company, her old groups stay in her session until it ends or until a step-up. Her step-up actions stop at the next step-up. Her reads go on. Section 10, decision 5, is about this.
+**Groups: a change can only take away.** If Priya moves to another team but stays in the company, her account stays active, and her old groups stay in her session until it ends or until a step-up. With accounts alone her reads would go on. So the endpoint takes groups too, with one effect:
+
+- **When a person is taken out of a group, all their console sessions end.** They sign in again, the IdP gives a new ID token, and the role comes from the groups in it. If no role is left, the sign-in is refused.
+- **Adding a person to a group ends nothing**, unless the group is marked `incomplete` (section 5). A session has the highest role that any claim matches (`role_of`), so one more group can never mean less access. The new role comes with the next sign-in. This also means that the first sync, which only adds, signs nobody out.
+- **Deleting a group, or changing its `displayName` or `externalId`, counts as taking every member out.** A role mapping may use either value. After a change the members stay stored, and only their sessions end.
+- attenuo does not know which SCIM group is which claim value: one may be a name and the other an id. So it does not try to tell if a group matters for a role. Every removal from a pushed group ends the person's sessions. Usually that costs one redirect, because the login session at the IdP still lives. The guide says to push only the groups that the role mappings use.
+
+**Why this is safe where B3 is not.** The call deletes sessions and stops sign-ins in progress, and that is all it does to access. It writes no role and no claim, and it never changes an account's `state`, so it cannot lift a block either. A stolen token gains a way to sign people out, which it has already. The list of members is new personal data, and a new thing the token can read.
+
+**A sign-in in progress must not get past it.** Priya starts a sign-in, the IdP issues a token with the old groups, the group change arrives, and then her browser comes back with the old token. So the store keeps one counter of such changes *(proposed)*. A sign-in stores the counter's value when it **starts**. Every write that ends a person's sessions under this section or section 5, or that leaves an account in any state but `active`, raises the counter and writes the new value on the account row (`last_change`), in the same transaction that deletes the sessions. It does so for every account whose sessions the rule ends, also when the account has no session at that moment, and also when it was not a stored member: a known account that a removal names, everyone who is not on the list that completes an `incomplete` group, and everyone at a rename or a delete of such a group. A callback whose sign-in started with a lower value than the account's `last_change` makes no session, and she starts again. No clock is involved, neither the IdP's nor that of another attenuo node. `last_change` never goes down, also when a deleted account is created again. A deactivate followed quickly by an activate has the same gap, and the same rule closes it. A step-up needs nothing extra: it belongs to a session, and that session is gone.
+
+**What it does not cover.** It works only if the IdP sends groups, and only as fast as it sends them. If Priya left a group before that group was first pushed, no removal is ever sent. A role that depends on another claim, such as a department, still changes at the next sign-in or step-up only. If the IdP's ID token still has the old group when Priya signs in again, she gets the old role back, and nothing ends that session early. That can happen when the IdP sends the change before its own login service has seen it, or when a bridge keeps old groups (section 1). The day-one test of the guide checks it: remove a test user from a group, see the session end, sign in, and look at the role.
 
 ### 4. One connection, for the one provider
 
@@ -140,7 +153,13 @@ This is the hardest part. SCIM and OIDC may use different ids for one person. If
 - The operator names one ID token claim, `join_claim` (proposed). It must hold the same value as SCIM's `externalId`. At some IdPs this is `sub`. At others it is another claim, and the IdP admin must choose what is sent as `externalId`.
 - Values are compared exactly, byte for byte. `email`, `preferred_username` and `upn` are refused as `join_claim`: names change, and can be given to a new person.
 - With SCIM on, an ID token without the claim is refused.
-- A create without `externalId` is refused. A change of `externalId` on an existing user is refused.
+- **The rule behind all the rules below:** attenuo answers success to a SCIM call only when what it has stored afterwards is what the call said, for every field that it keeps. When it cannot read or store a part, it first takes away what it can, and then answers an error. A case that is not listed here follows this rule.
+- **A group member is named by the SCIM id that attenuo gave the account.** Adding a member that attenuo does not know, or a group inside a group, is refused. It is never skipped in silence: a member who was not stored could be taken out later with no effect. Taking out an account that attenuo knows, but does not have as a member, still ends its sessions: the IdP's list and ours differ, and signing someone out is the safe side. Taking out an id that attenuo does not know is an error, never a success. The present SCIM id of an account that is `deleted` is no error here: the account is blocked and has no session, so success is true. An id from before the account was created again is unknown. If the same call also takes out people attenuo does know, their removal is committed first, and then the call answers the error.
+- **Removals are not held up by a bad member.** When one call takes people out and also adds someone unknown, a group or one member too many, the removals are committed first. Otherwise a `PUT` without Priya but with an unknown Tom would fail at every retry, and Priya would stay. Then every member that attenuo knows is stored, as far as there is room, and the call answers an error that says which ones it could not store. Storing a known member gives nobody access, and a member who is not stored could leave by a later `PUT` with no effect. A `POST /Groups` with an unknown member works the same way: the group and its known members are stored. A repeat of the create finds the group by `externalId`, does not make a second one, and is handled as a `PUT` of the whole list: a stored member who is not on it is taken out.
+- **A group that is not complete is marked.** When a call could not store every member, attenuo cannot tell later that the missing one has left. So the group is marked `incomplete`. The next whole list that is stored in full also ends the sessions of every account that is not on it, and clears the mark. A whole list is a `PUT` that holds a list of members, a repeated create, a `PATCH` that replaces all of `members`, or a `PATCH` that removes all of them, which is an empty list. A `remove` on `members` that carries a list of members takes out those members only, and is not a whole list. With an empty list or `null` as its value it takes every member out, as without a value. Until such a list comes, a person who was never stored and has left keeps the session until it ends, and each call that does not fit answers an error. While the mark is there, a rename or a delete of the group ends the sessions of every account, because attenuo does not know who was in it. A rename without a whole list keeps the mark, since the members are still not all stored. That costs one new sign-in each. It happens after an error, and once for each group after a start with other settings or after `{"all": true}` (section 6), also when the list only adds someone. With an IdP that never sends a whole list the mark stays, and each rename or delete of a group signs everyone out. The guide says so.
+- A repeat of a call that takes someone out and answers an error ends the sessions again, until the IdP stops sending it. We accept that limit. It is worth changing when a real IdP is seen to repeat such a call for hours.
+- Deleting an account keeps its memberships in the store, but they are not shown. An account created again has a new SCIM id and takes these memberships with it, in the same transaction. The IdP may still count the person in the group and send nothing, and a later list without them must end their sessions. A stored membership gives no access. A list that names the present SCIM id of a deleted account whose membership is stored keeps it and is no error. A whole list without the person, or a delete of the group, removes the membership as usual, also while the account is deleted.
+- A create of an account without `externalId` is refused. A group may come without one. A repeat of its create is then found by `displayName`, among the groups of the issuer that have no `externalId`, and is handled as a `PUT` in the same way. A change of `externalId` on an existing user is refused. A `PUT` without `externalId` leaves it as it is. A create with a `userName` that another account of the issuer has, and that is not `deleted`, answers `409`. A change of `userName` to one in use is refused in the same way, after a block in the same call. Among groups without `externalId` a `displayName` is used once: a rename to one in use is refused, after the removals. The guide says that such an IdP must not push two groups with one name.
 - With a bridge (section 1), the bridge must pass the company IdP's user id on as a claim.
 - The guide has a test to do on day one: deactivate a test user and see its session end.
 
@@ -159,7 +178,7 @@ unknown_accounts = "refuse"     # or "allow"; no default
 
 - **Listener.** An IdP in the cloud must be able to call this address. The console and the admin API must not be opened for that. So SCIM has its own listener that serves `/scim/v2/` and nothing else. Off loopback it needs TLS, at the listener or at a proxy the operator names.
 - **Token.** Only its SHA-256 is in the config, as for `[[admin.operators]]`. It works on this listener only. No other token works there. `POST /admin/operators/reload` would read the digests again, so a leaked token can be stopped without a restart. Each entry can have an expiry, as `[[admin.operators]]` entries do with `expires_at`; the shape of the key is left to the plan.
-- **Table.** `console_accounts (id, issuer, external_id, user_name, state, created_at, updated_at)`, unique on `(issuer, external_id)`; `state` is `active`, `inactive` or `deleted`. It is a platform table like `console_sessions`. `console_sessions` gets one more column, `external_id`. **This needs a migration, number to be assigned.**
+- **Table.** `console_accounts (id, issuer, external_id, user_name, state, created_at, updated_at)`, unique on `(issuer, external_id)`; `state` is `active`, `inactive` or `deleted`. It is a platform table like `console_sessions`. `console_sessions` gets one more column, `external_id`. `console_accounts` also has `last_change`, `console_logins` gets `started_at_change`, and one row holds the counter (section 3). Groups are two more platform tables: `console_groups (id, issuer, display_name, external_id, incomplete, created_at, updated_at)` and `console_group_members (group_id, account_id)`. The members are stored because a `PUT` sends the new list only, so the server must know who was on the old one. `console_groups` is unique on `(issuer, external_id)` where there is an `external_id`. A change to a value in use is refused, after the removals (section 7). As for accounts, every group call reaches only the groups of the issuer in force. **All of this needs a migration, number to be assigned.**
 - **Deleted rows stay**, as `deleted`. If the row were removed, the block would go with it. A later create with the same `externalId` sets it to `active` with a new SCIM id.
 
 The login rule, with SCIM on:
@@ -170,13 +189,29 @@ The login rule, with SCIM on:
 | `inactive` or `deleted` | Refused, `console_account_inactive` (proposed) |
 | none | `unknown_accounts` decides |
 
-**One transaction ends the access.** A deactivate or delete sets the state and deletes the person's sessions together. Every node reads sessions from the store on each request, so the next request is refused everywhere.
+**One transaction ends the access.** A deactivate, a delete, or a create with `active: false` sets the state and deletes the person's sessions together. A group change stores the new members, writes `last_change` and deletes the sessions of everyone whose sessions it ends (sections 3 and 5), also in one transaction. Every node reads sessions from the store on each request, so the next request is refused everywhere.
 
 **No race.** On Postgres, the callback already takes the `console_sessions` lock before it makes a session (`console_finish_sign_in` in `crates/attenuo-audit/src/postgres/console.rs`). It will read the account row under that lock, and the deactivate takes the same lock. So either the session is made first and then deleted, or the callback sees `inactive`. SQLite runs one write at a time. This is why SCIM must not call today's revoke: it does not have to cancel everybody's logins in progress.
 
-A session made before SCIM was on has no `external_id`, so a deactivate could not find it. So the first start with SCIM on, or with another `join_claim`, ends every session that has none, whatever `unknown_accounts` says. Those people sign in again.
+A session made before SCIM was on has no `external_id`, so a deactivate could not find it. A session made with another `join_claim` has a value that no longer matches. So the row of the counter also stores the issuer, the `client_id`, the `join_claim` and `unknown_accounts` in use, or that SCIM is off. When a server starts to lead with other values, it ends every console session and every sign-in in progress, whatever `unknown_accounts` says, and stores the new ones. People sign in again. This covers the first start with SCIM, a changed claim, issuer or client, the change from `"allow"` to `"refuse"`, and SCIM turned off and on again. It does not make the rows new: after SCIM was off, or another issuer was in use, the first two steps under *Copies and restores* are done as well. The same start marks every group of the issuer `incomplete`, and so does the call of step 3: attenuo may have missed a member, and the next whole list then ends the sessions of everyone who is not on it.
 
-**Turning SCIM off lifts every block.** Without the section, nobody reads the account rows, and a blocked person whose IdP login still works can sign in. The server warns at start when blocked rows are left (plan PR 4). In the first version no admin route lists or unblocks accounts. An admin who must let someone in while the IdP is wrong uses an admin token, or turns SCIM off for everybody.
+After a change of `join_claim`, or of a `client_id` that changes the claim's values, the stored accounts have the old values. They are deleted over SCIM and created again; the guide says so, and says to do it with `"refuse"`.
+
+**A step-up keeps the account.** Its new ID token must hold the same `join_claim` value as the session's `external_id`, besides the same issuer and `sub` as today.
+
+**Lock order on Postgres.** A revoke takes the `console_logins` lock today and not `console_sessions`, and then deletes session rows. So that it and a SCIM write cannot wait for each other, both take the session rows in one fixed order, by `id_sha256`. A call with `{"all": true}` deletes the sign-ins first, then marks the groups, then deletes the sessions, in one transaction. It does not take the `console_sessions` lock after the sign-ins: a callback takes them the other way round.
+
+**Copies and restores.** Accounts, groups, members and the counter are copied by `store import`; sessions and sign-ins are not, as today. A restored backup, or a failover that lost the last commits, can bring back an account that was blocked, and an IdP does not send an old change again by itself (from memory, not checked). So after either one, the operator keeps the console closed, or accepts the gap, until three things are done:
+
+1. A full sync at the IdP. It must look every account and group up again, since a restore can bring back older SCIM ids. An account or group for which the IdP then still gets `404` is deleted with the SCIM token and created again.
+2. A comparison. A sync may say nothing about a person who is no longer assigned, so every account that `GET /admin/console/accounts` shows as `active` must be assigned at the IdP today. For one that is not, the IdP admin assigns the person and takes them out again, so that the change is sent. If the person no longer exists there, the admin sends the `DELETE` for that account to attenuo with the SCIM token; the guide shows the call.
+3. Every session and sign-in that came back with the restore is ended, in one call: `POST /admin/console/sessions/revoke` with `{"all": true}` *(proposed)*. Today the route ends one account's sessions at a time.
+
+The guide says so, and says how.
+
+**Turning SCIM off lifts every block.** Without the section, nobody reads the account rows, and a blocked person whose IdP login still works can sign in. The server warns at start when blocked rows are left (plan PR 4).
+
+**An admin can look, and cannot overrule.** `GET /admin/console/accounts` (proposed; a platform route, role `admin`) lists the accounts with their state, their groups and the time of the last change, so that an admin can answer "why can she not sign in?". No route lifts a block. The company's directory is the one place that says who works there, and an exception made in attenuo would stay after everyone forgot it. The fix for a wrong block is made at the IdP. Until it arrives, the person can be given an operator token with an `expires_at`, which is a recorded and time-limited exception.
 
 ### 7. Which parts of SCIM
 
@@ -186,64 +221,80 @@ A session made before SCIM was on has no `external_id`, so a deactivate could no
 | `PATCH /Users/{id}` | yes, for a few fields | Some IdPs deactivate only this way |
 | `GET /Users?filter=` | only `userName eq "x"` and `externalId eq "x"` | IdPs look a user up before they create it |
 | `ServiceProviderConfig`, `ResourceTypes`, `Schemas` | yes, fixed answers | Setup pages read them |
-| `/Groups`, `/Bulk`, sorting, other filters, `/Me` | no | Not needed to remove a person |
+| `POST /Groups`, `GET`, `PUT`, `PATCH`, `DELETE /Groups/{id}` | yes, `displayName`, `externalId` and `members` only | Leaving a group ends sessions (section 3) |
+| `GET /Groups?filter=` | only `displayName eq "x"` and `externalId eq "x"` | IdPs look a group up before they create it |
+| `/Bulk`, sorting, other filters, `/Me` | no | Not needed to take access away |
 
-So "no PATCH and no filters" would be too small to work. Both are here in the smallest form.
+So "no PATCH and no filters" would be too small to work. Both are here in the smallest form. Why IdPs need them is from memory and not checked.
 
-`active` is read strictly: `true`, `false`, or those words as a string in any case, because one large IdP is known to send strings. Any other value is refused. It is never read as "active".
+**A block is never held up by the rest of the call.** A valid `active: false` for a known account is applied first, whatever else the call holds. The account is found by the SCIM id in the path. If another part of the call is refused (a changed `externalId`, a value we do not take), the block stays and the call answers an error. The error for a changed `externalId` says that the user name belongs to another account, and that the old account must be deleted first. The guide says to delete an account before its user name is given to someone else.
+
+Names of fields, paths and operations are read without regard to case, with or without the schema's URN in front. Fields that attenuo does not keep are ignored and are not an error. That never holds for a field, a path or an operation that names `active` on a user, or `members`, `displayName` or `externalId` on a group, in a form we do not read: that is an error, never a success. Taking `active` away (`remove`) is such a form. An `active: true` in a call that is refused is not applied. A key that is in one object twice counts like two values. For `members`, only those on every one of the lists stay, the group is marked `incomplete`, and the call answers an error. A call that sets `active` twice with different values blocks, and answers success with `active: false`.
+
+The same holds for groups. Every removal that attenuo can read, for a group it knows, is committed first, whatever else the call holds: an operation we do not read, a name we do not take, or a member we cannot store. Then the call answers an error for the rest. The operations of one `PATCH` are read in their order, and the members stored are those left at the end. Everyone whom one of them takes out is signed out, also when a later one adds the person again. The body limit for groups is large enough for a list with as many members as the cap allows, so a full list is never refused for its size.
+
+A create for an account that is `active` or `inactive` answers `409`, and changes nothing but this: with `active: false` it blocks. Only a deleted account can be created again. To every call but a create, a removal from a group, and a member list that names a membership already stored (section 5), a deleted account is unknown: `404` by its SCIM id, and not in the answer to a filter.
+
+attenuo applies calls in the order in which they arrive. An old `active: true` that arrives after a deactivate lifts the block, until the next sync.
+
+`active` is read strictly: `true`, `false`, or those words as a string in any case, because one large IdP is known to send strings. Any other value is refused. It is never read as "active". A `PUT` or `PATCH` that does not hold `active` leaves the state as it is, so it never lifts a block. Only a create without `active` makes an active account. `null` is a value we do not take. A `PUT` of a group without `members`, or with `null`, takes every member out, and marks the group `incomplete`, because the IdP may only have left the list out. A `PUT` with an empty list takes every member out and is a whole list.
 
 ### 8. Audit records, limits and nodes
 
-- **Records.** Create, deactivate, activate and delete each write one record in the platform's chain (`audit_platform`), or the default chain with tenancy off. The proposed names are `admin.console.accounts.*`, and they join `PLATFORM_TOOLS`. The actor is `urn:attenuo:admin:scim:<name>` (proposed). The record holds the issuer, `externalId`, and how many sessions ended. It does not hold the user name or the request body.
-- **When a record cannot be written:** a deactivate or delete still stands, as the revoke route does today. A create or activate does not.
+- **Records.** Create, deactivate, activate and delete each write one record in the platform's chain (`audit_platform`), or the default chain with tenancy off. So does a group change that ends sessions, and the create, rename or delete of a group. The proposed names are `admin.console.accounts.*` and `admin.console.groups.*`, and they join `PLATFORM_TOOLS`. The actor is `urn:attenuo:admin:scim:<name>` (proposed). The record holds the issuer, `externalId`, and how many sessions ended. It does not hold the user name or the request body.
+- **When a record cannot be written:** a deactivate or delete still stands, as the revoke route does today, and so does a group change that takes someone out. A create or activate does not.
 - **A repeated call that changes nothing writes no record.** IdPs send the same thing many times.
 - **A wrong token** is counted and logged with a bound. It is not written to the chain, so a stranger cannot grow it.
-- **Limits.** A limit on calls per minute, with `429` and `Retry-After`; a separate limit on wrong tokens per address; small bodies; a cap on rows. A full table refuses a create, never a deactivate. Calls that remove access have their own share of the limit, so a flood of lookups cannot hold them up.
+- **Limits.** A limit on calls per minute, with `429` and `Retry-After`; a separate limit on wrong tokens per address; small bodies; a cap on rows, for accounts, groups and members. The three caps are settings of `[admin_ui.scim]` with a default, read at start, because deleted accounts stay and count. So a table that is full, from years of use or from a stolen token, is opened again by a higher number and a restart. Only rows of the issuer in force count. The server warns in the log from 80 percent on, and the refusal names the setting. A full table refuses a create or a new member, never a deactivate or a removal (section 5). Calls that remove access have their own share of the limit, so a flood of lookups cannot hold them up.
 - **Several nodes.** Only the leader answers. Others answer `503 not_leader`, as for the admin API, and the IdP tries again.
 
 ### 9. What must never happen
 
-1. A SCIM call gives a role, on the platform or in a tenant.
+1. A SCIM call gives or raises a role, on the platform or in a tenant. A group call makes a session or lifts a block.
 2. A SCIM token works on the admin, console or main listener, or any other token works for SCIM.
 3. A SCIM call changes an account of another issuer. If tenants get their own connection later: tenant A's token reads or changes anything of tenant B.
-4. While SCIM is on, a deactivated or deleted account gets a session, also when its login was already in progress.
+4. While SCIM is on, a deactivated or deleted account gets a session, also when its login was already in progress. A person taken out of a group gets a session from a login that started before.
 5. A value attenuo does not understand is read as "active".
 6. A SCIM call changes `[admin] token` or `[[admin.operators]]`.
-7. A deactivate that failed answers success.
+7. A deactivate or a group removal that failed, or that attenuo could not match to an account, answers success.
 
 ### 10. Owner decisions
 
-1. **SAML in attenuo?** Recommended: **no; write the bridge guide.** Example: a bank's IdP team only allows SAML apps. Today: they cannot sign in to the console. With the guide: they run Keycloak between the two and sign in the same day. With native SAML: they need no Keycloak, but every attenuo release carries SAML code that must never have a bug.
-2. **What would change that answer?** Recommended: **one real user who cannot use an OIDC app and cannot run a bridge, and says so in writing.** Example: a prospect ticks "SAML" in a form. We send the guide and ask if it works for them. We do not start building because of the form.
-3. **Build the small SCIM endpoint?** Recommended: **yes, after the guide.** Example: Priya leaves on Friday at 5 pm with the console open. Today: if she keeps using it, she can read the audit log until 8 hours after her sign-in, or until an admin runs the revoke command. With SCIM: her session ends when the IdP sends the change. That takes seconds at some IdPs and up to about 40 minutes at others.
-4. **What about an account SCIM never sent?** Recommended: **refuse it.** Example: Tom signs in, but the IdP admin forgot to assign him to the SCIM app. With "allow": he gets in, and when he leaves nobody tells attenuo. With "refuse": he is stopped on day one, and someone fixes it. Use "allow" only during the first sync.
-5. **Should SCIM groups set roles?** Recommended: **no, not in the first version.** Example: Priya moves from Platform to Sales. Without groups: she can read the console until her session ends (8 hours at most by default), and her next step-up is refused. With groups: it ends sooner, but a stolen SCIM token could make anyone an admin.
-6. **Wait for tenancy?** Recommended: **no.** Example: a company with one attenuo and no tenants wants SCIM next month. Nothing in this design needs tenancy, so it does not have to wait. Only the schema change must take its turn, because one schema change is in work at a time.
-7. **The IdP must be able to call attenuo. Is that acceptable?** Recommended: **yes, on a port of its own and off by default.** Example: a hospital allows no calls from the internet. It leaves SCIM off, sets `session_max_hours = 1`, and Priya's reading ends within an hour. If several users are like this, build B5.
-8. **Who gives us test accounts at real IdPs?** Recommended: **the owner opens test tenants before the feature stops being called experimental.** Example: our fake IdP sends `active: false` and all tests pass, but a real IdP sends it in another shape. Only a real tenant shows that.
-9. **May the IdP lift a block, or only an attenuo admin?** Recommended: **the IdP may.** Example: Priya was blocked by mistake, and the IdP team puts her back. With "the IdP may": she signs in after the next sync, but a stolen SCIM token could lift a block too. With "only an admin": a stolen token cannot, but every mistake and every returning employee needs an attenuo admin, and a new admin route.
+On 2026-12-22 the owner accepted the recommended answers as a whole, from a shorter list than this one. **Decided** gives the answer in that list. The owner then asked for long-term choices and no short first versions, so number 5 was changed to fit that. The owner has not confirmed the new number 5 separately yet. A note marked *Not in the question* is a detail of this design that the answer did not cover. It is settled before the pull request that builds it.
+
+1. **SAML in attenuo?** Decided: **no; the bridge guide.** It is written. Example: a bank's IdP team only allows SAML apps. With the guide, they run Keycloak between the two and sign in the same day. With native SAML they would need no Keycloak, but every attenuo release would carry SAML code that must never have a bug.
+2. **What would change that answer?** Decided: **one real user who cannot use an OIDC app and cannot run a bridge, and says so in writing.** Example: a prospect ticks "SAML" in a form. We send the guide and ask if it works for them. We do not start building because of the form.
+3. **Build the small SCIM endpoint?** Decided: **yes.** Example: Priya leaves on Friday at 5 pm with the console open. Today, if she keeps using it, she can read the audit log until 8 hours after her sign-in, or until an admin runs the revoke command. With SCIM, her session ends when the IdP sends the change. How long that takes differs per IdP: seconds at some and up to about 40 minutes at others, from memory and not checked.
+4. **What about an account SCIM never sent?** Decided: **refuse it.** Example: Tom signs in, but the IdP admin forgot to assign him to the SCIM app. He is stopped on day one, and someone fixes it. If he got in, nobody would tell attenuo when he leaves. *Not in the question:* the setting `"allow"` exists, for the time of the first sync only.
+5. **Should SCIM groups set roles?** The answer given was "no, not in the first version". **Changed after that: no, never, but leaving a group ends the person's sessions** (section 3). Example: Priya moves from Platform to Sales. Her sessions end when the IdP sends the change, and her next sign-in gives what Sales may do. A stolen SCIM token still cannot make anyone an admin.
+6. **Wait for tenancy?** Decided: **no.** Example: a company with one attenuo and no tenants wants SCIM next month. Nothing in this design needs tenancy, so it does not have to wait. Only the schema change must take its turn, because one schema change is in work at a time.
+7. **The IdP must be able to call attenuo. Is that acceptable?** Decided: **yes, on a port of its own and off by default.** Example: a hospital allows no calls from the internet. It leaves SCIM off, sets `session_max_hours = 1`, and Priya's reading ends within an hour. If several users are like this, B5 is the next step.
+8. **Who gives us test accounts at real IdPs?** Decided: **the owner opens test tenants before the feature stops being called experimental.** Example: our fake IdP sends `active: false` and all tests pass, but a real IdP sends it in another shape. Only a real tenant shows that.
+9. **May the IdP lift a block, or only an attenuo admin?** Decided: **the IdP may.** Example: Priya was blocked by mistake, and the IdP team puts her back. She signs in after the next sync. *Not in the question:* a stolen SCIM token could lift a block too (section 3).
 
 ### Consequences
 
 - Good, because a company that only speaks SAML gets a tested path, and attenuo gets no XML code.
 - Good, because a removed person loses the console with no action by an attenuo admin, once the IdP sends the change.
+- Good, because a person who changes teams loses the old access too, when the IdP sends groups.
 - Good, because the new code can block people but cannot give them a role.
 - Good, because the bridge test is also the first run of console sign-in against a real provider.
 - Bad, because "SAML: through a bridge" is a weaker answer in a buyer's form, and the bridge is one more service to run and patch.
 - Bad, because the IdP must reach a new open port. Many self-hosted sites will not want that.
 - Bad, because a wrong `join_claim` blocks nobody. `unknown_accounts = "refuse"` turns most such mistakes into a refused login, which people notice.
-- Bad, because attenuo now keeps a list of operators, with user names. That is personal data it did not keep before.
+- Bad, because attenuo now keeps a list of operators, with user names and groups. That is personal data it did not keep before.
+- Bad, because groups add two tables, five calls and one more rule in the sign-in, and a group that no role uses still signs people out when it is pushed.
 - Neutral, because static admin tokens are not covered. The checklist tells the admin to remove them by hand.
 
 ### Confirmation
 
 What local tests can prove:
 
-- **Bridge:** a script like `scripts/live-keycloak-smoke.sh`, with one Keycloak realm as the SAML IdP and another as the bridge. It signs in to the console, does a step-up, removes a group and disables a user.
+- **Bridge:** done, by `scripts/live-saml-bridge-smoke.sh`, with one Keycloak realm as the SAML IdP and another as the bridge. It signs in to the console, does a step-up, removes a group and disables a user. It needs docker and does not run in CI.
 - **SCIM:** HTTP tests with a fake SCIM client. Request bodies are written from the RFCs and from what vendors publish. There is one negative test for each point of section 9.
-- **Store:** conformance cases on memory, SQLite and Postgres, with a deactivate racing a callback, a step-up and a revoke.
+- **Store:** conformance cases on memory, SQLite and Postgres, with a deactivate and a group removal each racing a callback, a step-up and a revoke.
 
-What needs a real IdP: the exact bodies, order and retries that Okta, Entra ID and others send; which claim equals `externalId`; how long a change takes; whether their setup page accepts our answers. Until then the feature is marked experimental, and the docs name each IdP as untested.
+What needs a real IdP: the exact bodies, order and retries that Okta, Entra ID and others send; which claim equals `externalId`; how groups are sent; whether the ID token already has the new groups when the change arrives; how long a change takes; whether their setup page accepts our answers. Until then the feature is marked experimental, and the docs name each IdP as untested.
 
 ## Pros and Cons of the Options
 
@@ -251,8 +302,9 @@ What needs a real IdP: the exact bodies, order and retries that Okta, Entra ID a
 - **A2, SAML started at attenuo.** Good: buyers ask for it by name, and no bridge is needed. Bad: one bug in the signature check lets anyone sign in as an admin; a new parser, a second login path to test and a weaker login cookie.
 - **A3, SAML started at the IdP too.** Good: a tile in the IdP's app list works (with OIDC, a tile can link to `/admin/ui/login` for the same result). Bad: attenuo cannot tie the answer to a login it started.
 - **B1, nothing new.** Good: it costs nothing. `session_max_hours = 1` already cuts the gap to one hour, and an offboarding script can call the revoke route today. Bad: that script needs an `admin` credential, which can do far more, and each call makes everyone who is signing in start again.
-- **B2, a small SCIM endpoint.** Good: it is what buyers ask for, and it acts when the person is removed, not when they log out. Bad: it needs a table, an open port and a correct match of ids.
-- **B3, full SCIM.** Good: group changes would also apply quickly. Bad: a SCIM token could then give roles, and there is much more code to get right.
+- **B2, accounts only.** Good: it is what buyers ask for, and it acts when the person is removed, not when they log out. Bad: it needs a table, an open port and a correct match of ids. A person who changes teams keeps reading until the session ends.
+- **B2+, and groups that only take away.** Good: it covers the change of team, and adds no way to gain access. Bad: more code and more personal data than B2, and it helps only where the IdP sends groups.
+- **B3, full SCIM.** Good: a new role would apply without a new sign-in. Bad: a SCIM token could then give roles, and there is much more code to get right.
 
 ### B4. OIDC back-channel logout, compared with SCIM
 
@@ -269,13 +321,15 @@ At sign-in, attenuo also gets a refresh token. Every few minutes it uses it. If 
 - Good, because attenuo calls out. No open port is needed, which fits self-hosting best. It also sees a changed group.
 - Bad, because attenuo must keep a long-lived secret per session. Today these tables hold no usable secret (`crates/attenuo-audit/src/console.rs`). It could be sealed with a key made from the session cookie, which only the browser holds.
 - Bad, because IdPs differ in when they give a refresh token and what they send back, and one IdP outage could end every session.
-- It is not "SCIM" on a buyer's form. It is the best next step if decision 7 shows that open ports are a problem.
+- It is not "SCIM" on a buyer's form.
+
+**This is a limit of the design today.** A site that cannot open a port gets only short sessions (`session_max_hours`, 1 hour at the least), the revoke route and the checklist. B5 is not designed. It is worth designing when one user with a closed network needs access to end sooner than that. Its design starts with where the refresh token is kept and what happens when the IdP is down.
 
 ## Out of scope
 
 - Users and agents at `POST /token`. Switching off an end user there is a different problem (revoking leases).
 - Creating, changing or removing static admin tokens through SCIM.
-- SCIM groups, bulk, and SCIM as a client.
+- Roles from SCIM groups, groups inside groups, bulk, and SCIM as a client.
 - A console login provider per tenant.
 - SAML logout, and SAML for anything but the console.
 
@@ -285,9 +339,9 @@ Related: [ADR-0008](0008-admin-console.md), [ADR-0013](0013-admin-api-listener.m
 
 Look at this again when a user meets decision 2, when tenants get their own console provider, or when a real IdP behaves unlike the list below.
 
-### Facts used from memory, not verified
+### Facts from memory, not checked
 
-The PRs that rely on these must check them.
+None of these was checked against an RFC, a vendor's page or a running IdP for this ADR, except where the text above says "tested" (Keycloak 26.8.2, in the bridge guide). This holds for every statement here about SCIM and about Okta, Entra ID, Google Workspace and Auth0. The PR that relies on one must check it first, and change this text if it is wrong.
 
 1. SAML: the answer comes back by HTTP-POST as a cross-site form post; `InResponseTo` names the request; a login started at the IdP has none; `ForceAuthn` and `AuthnInstant` are the counterparts of `prompt=login` and `auth_time`.
 2. SAML libraries in several languages have had login bypasses from signature wrapping, comments in `NameID` and canonicalization. `xmlsec1` is the common C library; it needs `libxml2` and a crypto library, often OpenSSL. Rust XML signature crates are young.
@@ -296,8 +350,9 @@ The PRs that rely on these must check them.
 5. Okta looks a user up by `userName`, then creates it, and deactivates with `PATCH` or `PUT` depending on the app. Its `externalId` is the Okta user id, which is also the `sub` of its ID tokens.
 6. Entra ID deactivates with `PATCH`, has sent `active` as the string `"False"`, and runs about every 40 minutes. Its `sub` differs per app, so `oid` would be the `join_claim`, and `externalId` must be mapped to the object id. It can leave the groups claim out when a person is in many groups.
 7. Google Workspace offers automatic provisioning to a fixed list of apps, so a custom SCIM endpoint may not be possible. Its ID tokens carry no groups.
-8. An IdP does not always send a deactivate for a user it never created in the target system.
-9. Back-channel logout: Keycloak and Auth0 support it. Okta, Entra ID and Google do not offer it to ordinary OIDC apps in the standard form.
-10. Most IdPs that offer SAML apps also offer OIDC apps.
-11. Keycloak can be a SAML client of another IdP, has its own login session (10 hours by default), imports mapped groups once unless told to update at each login. Dex has a SAML connector that its project advises against, and may send no `auth_time`.
-12. An IdP refuses a refresh token of a disabled user. Whether the answer has a new ID token with groups differs per IdP.
+8. Okta and Entra ID can push groups through SCIM, with `PATCH` to add and remove members by SCIM id, or `PUT` with the whole list. Entra ID can leave the members out of what it reads back. Nested groups may be sent flat or not at all.
+9. An IdP does not always send a deactivate for a user it never created in the target system.
+10. Back-channel logout: Keycloak and Auth0 support it. Okta, Entra ID and Google do not offer it to ordinary OIDC apps in the standard form.
+11. Most IdPs that offer SAML apps also offer OIDC apps.
+12. Keycloak can be a SAML client of another IdP, has its own login session (10 hours by default), imports mapped groups once unless told to update at each login. Dex has a SAML connector that its project advises against, and may send no `auth_time`.
+13. An IdP refuses a refresh token of a disabled user. Whether the answer has a new ID token with groups differs per IdP.

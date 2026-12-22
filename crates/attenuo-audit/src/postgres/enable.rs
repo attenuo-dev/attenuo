@@ -662,6 +662,7 @@ fn default_chain_verifies(tx: &mut Tx<'_>) -> Result<(), EnableCommandError> {
     // page holds at most `PAGE` rows.
     let mut report = None;
     let mut expected = Some(first);
+    let mut after_sealed = crate::sealed_log::AfterSealed::default();
     loop {
         let rows = tx.query(
             concat!(
@@ -682,10 +683,11 @@ fn default_chain_verifies(tx: &mut Tx<'_>) -> Result<(), EnableCommandError> {
             .last()
             .and_then(|e| e.as_ref().ok())
             .map(|e| (e.seq, e.entry_hash.clone()));
-        let page = crate::log::walk_entries(
+        let page = crate::log::walk_page(
             &crate::chain::ChainRef::default_chain(),
             entries.drain(..),
             expected.take(),
+            &mut after_sealed,
             |_| {},
         )?;
         if !page.ok {

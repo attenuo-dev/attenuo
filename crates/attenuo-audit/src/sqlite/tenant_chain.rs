@@ -681,7 +681,7 @@ impl ChainTx for TenantTx<'_> {
                 r.tool,
                 r.arguments_digest,
                 r.session_id,
-                serde_json::to_string(&r.policy_ids)?,
+                entry.policy_ids_column()?,
                 record_json,
                 r.kind.as_str(),
                 r.chain_id,
@@ -755,6 +755,10 @@ impl CheckpointTx for TenantTx<'_> {
 
     fn newest_anchor(&mut self) -> Result<Option<crate::prune::StoredAnchor>, AuditError> {
         super::tenant_retention::tenant_newest_anchor(self.conn, self.tenant)
+    }
+
+    fn first_sealed_row(&mut self, after: u64, through: u64) -> Result<Option<u64>, AuditError> {
+        super::log::first_sealed_row(self.conn, Some(self.tenant.as_str()), after, through)
     }
 }
 
@@ -907,6 +911,13 @@ impl CheckpointTx for AnyTx<'_> {
         match self {
             Self::Default(t) => t.newest_anchor(),
             Self::Tenant(t) => t.newest_anchor(),
+        }
+    }
+
+    fn first_sealed_row(&mut self, after: u64, through: u64) -> Result<Option<u64>, AuditError> {
+        match self {
+            Self::Default(t) => t.first_sealed_row(after, through),
+            Self::Tenant(t) => t.first_sealed_row(after, through),
         }
     }
 }
@@ -1848,7 +1859,7 @@ pub(crate) fn import_in(
     let mut ttx = TenantTx::new(conn, chain)
         .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
     for entry in &import.entries {
-        let json = crate::log::canonical_record_json(&entry.record);
+        let json = entry.stored_json();
         ttx.insert_entry(entry, &json)?;
     }
     for cp in &import.checkpoints {
