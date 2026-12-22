@@ -616,6 +616,9 @@ enum Refusal {
     SignInsFull,
     /// The provider cannot be reached, or its discovery document is refused.
     IdpUnavailable,
+    /// The keys of the stored sessions cannot be used for now
+    /// ([`SessionStoreError::KeysUnavailable`]).
+    KeysUnavailable,
     /// The session store failed.
     Store,
     /// A step-up's ID token has no `auth_time`.
@@ -633,6 +636,13 @@ enum Refusal {
     StepUpSessionGone,
 }
 
+/// The `detail` of the `503` sent while the keys of the stored sessions cannot be used: fixed.
+/// It does not say that nothing was changed: the end of an account's sessions can have ended
+/// some of them, and a callback has used up its sign-in.
+const KEYS_UNAVAILABLE_DETAIL: &str = "the keys of the stored console sessions cannot be used \
+     right now, so the request was not completed; a sign-in has to be started again, and a \
+     session it ended stays ended; retry later";
+
 impl Refusal {
     fn code(self) -> &'static str {
         match self {
@@ -644,6 +654,7 @@ impl Refusal {
             Refusal::SessionsFull | Refusal::TenantSessionsFull => "console_sessions_full",
             Refusal::SignInsFull => "console_sign_ins_full",
             Refusal::IdpUnavailable => "console_idp_unavailable",
+            Refusal::KeysUnavailable => crate::limits::OVERLOADED,
             Refusal::Store => "server_error",
             Refusal::StepUpAuthTimeMissing => "console_step_up_auth_time_missing",
             Refusal::StepUpNotFresh => "console_step_up_not_fresh",
@@ -705,6 +716,13 @@ impl Refusal {
                 "the identity provider cannot be reached; try again later, or log in with an \
                  admin token",
             ),
+            Refusal::KeysUnavailable => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                KEYS_UNAVAILABLE_DETAIL,
+            )
+            .with_description(crate::limits::OVERLOADED)
+            .with_retry_after(1),
             Refusal::Store => ApiError::internal("the console session store failed"),
             Refusal::StepUpAuthTimeMissing => ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -754,6 +772,10 @@ impl From<SessionStoreError> for Refusal {
             SessionStoreError::SignInsFull => Refusal::SignInsFull,
             // A revocation cancelled the sign-in in progress: it must start again.
             SessionStoreError::SignInGone => Refusal::StateInvalid,
+            SessionStoreError::KeysUnavailable(m) => {
+                tracing::error!(detail = ?m, "the keys of the console sessions cannot be used");
+                Refusal::KeysUnavailable
+            }
             SessionStoreError::Store(m) => {
                 tracing::error!(detail = ?m, "console session store failed");
                 Refusal::Store

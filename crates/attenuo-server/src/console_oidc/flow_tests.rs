@@ -2221,6 +2221,7 @@ fn each_refusal_answers_its_own_code() {
         Refusal::SessionsFull,
         Refusal::TenantSessionsFull,
         Refusal::IdpUnavailable,
+        Refusal::KeysUnavailable,
         Refusal::Store,
         Refusal::StepUpAuthTimeMissing,
         Refusal::StepUpNotFresh,
