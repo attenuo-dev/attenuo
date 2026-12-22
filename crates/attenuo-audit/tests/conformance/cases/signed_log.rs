@@ -327,6 +327,56 @@ pub fn a_batch_at_an_unsignable_boundary(f: &dyn Factory) {
     assert!(log.verify_chain_signed(&keys(&issuer)).unwrap().ok);
 }
 
+/// An empty log and a log of one entry have nothing to prune, and the refusal says why.
+pub fn prune_of_a_short_log(f: &dyn Factory) {
+    let (_, _, db) = signed(f, 1000);
+    let log = db.audit();
+    let refused =
+        |through: u64| match prune(log, through, DIGEST, &PruneExpect::default(), &limits()) {
+            Err(AuditError::PruneRefused { guard, detail }) => (guard, detail),
+            other => panic!("expected a refused prune, got {other:?}"),
+        };
+    let nothing_below = |(guard, detail): (PruneGuard, String)| {
+        assert_eq!(guard, PruneGuard::AlreadyPruned);
+        assert!(detail.contains("first retained seq is 1"), "{detail}");
+    };
+    let no_checkpoint = |(guard, detail): (PruneGuard, String)| {
+        assert_eq!(guard, PruneGuard::NotAtCheckpoint);
+        assert!(detail.contains("no signed checkpoint"), "{detail}");
+    };
+    nothing_below(refused(0));
+    no_checkpoint(refused(1));
+    fill(log, 0, 1);
+    nothing_below(refused(0));
+    no_checkpoint(refused(1));
+    no_checkpoint(refused(2));
+    assert_eq!(head(log), 1);
+    assert_eq!(checkpoint_seqs(log), Vec::<u64>::new());
+}
+
+/// A prune signs the head, so a head that cannot be read stops it before anything is signed, as
+/// the same kind of error in every store.
+pub fn prune_with_a_head_that_is_not_json(f: &dyn Factory) {
+    let (_, _, db) = signed(f, 1000);
+    fill(&*db.log, 0, 3);
+    let log = db.audit();
+    f.edit(
+        &db,
+        Edit::RecordTool {
+            seq: 3,
+            from: "create_issue".into(),
+            to: "a\"b".into(),
+        },
+    );
+    let r = prune(log, 1, DIGEST, &PruneExpect::default(), &limits());
+    assert!(
+        matches!(&r, Err(AuditError::Corrupt { seq: 3, .. })),
+        "{r:?}"
+    );
+    assert_eq!(checkpoint_seqs(log), Vec::<u64>::new());
+    assert_eq!(log.verify_chain().unwrap().first_bad_seq, Some(3));
+}
+
 pub fn prune_and_anchors(f: &dyn Factory) {
     let (_, issuer, db) = signed(f, 2);
     let log = db.audit();

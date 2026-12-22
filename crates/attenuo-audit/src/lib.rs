@@ -193,4 +193,5 @@ pub use store::{
     LeaseTreeIn, NodeMarker, NoticeOutbox, NoticeOutboxIn, RunLimits, RunLimitsIn, RunState,
     RunStateIn, ServerStore, StoreRetention, TenantLeaseStore, TenantServerStore,
 };
+pub use strict_json::strict_json;
 pub use window::{window_prunable, WindowPrune};

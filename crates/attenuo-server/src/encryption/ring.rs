@@ -444,8 +444,8 @@ pub struct SealedValue {
 }
 
 /// The keys to seal and tag the values of one operation with, got ready by
-/// [`KeyRing::prepare_values`]. They hold no more than the ring does: a use fails once the
-/// ring or the cache dropped them.
+/// [`KeyRing::prepare_values`]. They hold no more than the ring does: a use fails once a
+/// forget or a refusal dropped them, or they left the cache.
 pub struct ReadyKeys {
     ix: Arc<HeldIndex>,
     dek: Arc<HeldDek>,
@@ -2023,7 +2023,7 @@ impl KeyRing {
     ///
     /// # Errors
     ///
-    /// As [`KeyRing::seal_record`], without [`RingError::Seal`].
+    /// As [`KeyRing::seal_record`]; [`RingError::Seal`] only when a key cannot be made.
     pub fn prepare_values(&self) -> Result<(ReadyKeys, Vec<KeyRecord>), RingError> {
         self.retire_deferred();
         let generation = self.generation();

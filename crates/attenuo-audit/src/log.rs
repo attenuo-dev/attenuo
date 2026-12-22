@@ -406,6 +406,11 @@ pub fn entry_hash_from_json(seq: u64, prev_hash: &str, record_json: &str) -> Str
     sha256_bytes(&buf)
 }
 
+/// What the text of a stored row holds when it is read as a sealed one. A record in the clear has
+/// no member `sealed` at any depth (`no_record_has_a_member_named_sealed`), and inside a string
+/// the quotes would be escaped, so only an envelope has it, or text that no store writes.
+pub(crate) const SEALED_MEMBER: &str = "\"sealed\":";
+
 /// The columns of one stored audit row, as a database store reads them (SQLite and
 /// Postgres keep the same columns), for [`entry_from_columns`].
 pub(crate) struct EntryColumns {
@@ -450,9 +455,7 @@ pub(crate) fn entry_from_columns(c: EntryColumns) -> Result<AuditEntry, AuditErr
         detail: format!("negative seq {}", c.seq),
     })?;
     let corrupt = |detail: String| AuditError::Corrupt { seq, detail };
-    // A record has no member `sealed` at any depth, and inside a string the quotes would be
-    // escaped, so only an envelope (or text no store writes) takes the second path.
-    if c.record_json.contains("\"sealed\":") {
+    if c.record_json.contains(SEALED_MEMBER) {
         return sealed_from_columns(seq, c);
     }
     let record: DecisionRecord =

@@ -142,11 +142,24 @@ pub async fn readyz(
             "leases": leases_status,
         },
     });
-    // An external signer (ADR-0035) whose last signature failed: no token can be minted and
-    // the audit log stops at its next checkpoint. Shown, not counted against readiness:
-    // tokens already issued still verify here, and every replica shares the one signer.
-    if let Some(failing) = state.metrics.signer_failing() {
-        body["checks"]["signer"] = json!(if failing { "failing" } else { "ok" });
+    // An external signer (ADR-0035) whose last signature of a class failed. The token class:
+    // no token can be minted. The audit class: the audit log stops at its next checkpoint.
+    // Shown, not counted against readiness: tokens already issued still verify here, and
+    // every replica shares the one signer. `signer` is failing while either class is.
+    let word = |failing: bool| json!(if failing { "failing" } else { "ok" });
+    let classes = [
+        ("signer_audit", attenuo_token::SignatureClass::Audit),
+        ("signer_token", attenuo_token::SignatureClass::Token),
+    ];
+    let mut signer = None;
+    for (check, class) in classes {
+        if let Some(failing) = state.metrics.signer_failing(class) {
+            body["checks"][check] = word(failing);
+            signer = Some(failing || signer == Some(true));
+        }
+    }
+    if let Some(failing) = signer {
+        body["checks"]["signer"] = word(failing);
         // Logged when it changes, not on every probe: a probe every few seconds during an
         // outage would fill the log with one line.
         let before = state.metrics.signer_shown(failing);

@@ -1,6 +1,6 @@
 //! What every external signer shares, whatever the key service (ADR-0041): the thread that
 //! runs the calls ([`Runner`]), the bound on one signature with its retries ([`Link`]), the
-//! fail-fast window, the check of the keys against `expected_kids` ([`pin`]), the check of
+//! fail-fast window, the check of the keys against `expected_kids` ([`super::pins`]), the check of
 //! every signature against the signing version's public key, and the metrics.
 //!
 //! A key service is a [`Backend`]: it lists the key's versions, asks for one signature, and
@@ -11,10 +11,16 @@
 //! in `expected_kids` are used, and the signing version's must be.
 //!
 //! One signature waits at most [`max_wait`], which a backend holds to [`MAX_WAIT_MS`]
-//! (attempts, the pauses between them and a credential read again included). After a failed
-//! signature the signer fails fast for [`FAIL_FAST`], then lets one request through as a
-//! probe, so callers queued behind an outage do not each wait the full bound. A backend that
-//! is down, slow or refuses is an error, never an unsigned token.
+//! (attempts, the pauses between them, a credential read again and the limiter's wait
+//! included). After a failed signature the signer fails fast for [`FAIL_FAST`], then lets one
+//! request through as a probe, so callers queued behind an outage do not each wait the full
+//! bound. A backend that is down, slow or refuses is an error, never an unsigned token.
+//!
+//! The audit log's signatures and the tokens are two classes ([`SignatureClass`]), each with
+//! its own fail-fast window and probe, so that no failure of a token signature stops the audit
+//! log from being signed, or the reverse. A signature passes, in this order: the backend's
+//! message limit, the window of its class, the limiter ([`super::limiter`]) when there is one.
+//! What one of these refuses was never asked of the backend, so it opens no window.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -22,20 +28,22 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use attenuo_token::{ExternalSigner, SignerError, SignerErrorKind};
+use attenuo_token::{ExternalSigner, SignatureClass, SignerError, SignerErrorKind};
 use ring::signature::{UnparsedPublicKey, ED25519};
 
+use super::limiter::{Share, SystemTime, Time};
+use super::pins::{KeyVersion, Listing, Pinned, Wanted};
 use crate::metrics::Metrics;
 
 /// The longest one signature may wait in all: `timeout_ms` x `max_attempts`, plus
-/// [`BACKOFF_MAX_MS`] between attempts. An audit checkpoint is signed while the audit writer
-/// holds the SQLite write lock, and other writers of the file (a lease revocation, a lease
-/// registration) wait for it up to the 5 s busy timeout; half of that leaves them room.
+/// [`BACKOFF_MAX_MS`] between attempts. While a checkpoint is signed, an append at the bound of
+/// unsigned entries waits for it, and so does everything while a prune signs, up to the 5 s
+/// busy timeout; half of that leaves room.
 pub(super) const MAX_WAIT_MS: u64 = 2_500;
 /// The longest pause between two attempts (jittered, from a quarter of it).
 pub(super) const BACKOFF_MAX_MS: u64 = 100;
-/// After a failed signature, how long every signature fails at once, without asking the
-/// backend.
+/// After a failed signature, how long every signature of its class fails at once, without
+/// asking the backend.
 const FAIL_FAST: Duration = Duration::from_secs(2);
 /// The target of the signer's log lines. It is the path of the module this code was first in,
 /// kept because the target is part of every line and operators filter on it with `RUST_LOG`.
@@ -51,6 +59,9 @@ pub(crate) trait Backend: Send + Sync + 'static {
     const NAME: &'static str;
     /// The words of its messages.
     const WORDS: Words<Self::Version>;
+    /// Whether the service signs one message twice with the same bytes
+    /// ([`ExternalSigner::is_deterministic`]).
+    const DETERMINISTIC: bool;
     /// What names a version of the key.
     type Version: Clone + Eq + tracing::Value + Send + Sync + 'static;
 
@@ -74,6 +85,10 @@ pub(crate) trait Backend: Send + Sync + 'static {
     /// and the call is worth making again. Called at most once per signature, on the caller's
     /// thread.
     fn refresh_credential(&self) -> bool;
+
+    /// The longest message the service signs, in bytes, when it has a limit. A longer one is
+    /// refused without asking.
+    fn max_message(&self) -> Option<usize>;
 }
 
 /// The words a backend's messages use: they name its config section and its service, so an
@@ -93,102 +108,6 @@ pub(crate) struct Words<V> {
     pub(super) window_opened: &'static str,
     /// The log line when it closes.
     pub(super) window_closed: &'static str,
-}
-
-/// The versions the config asks for.
-pub(crate) enum Wanted<V> {
-    /// The version the service calls its latest.
-    Latest,
-    /// These versions; the first one signs.
-    Named(Vec<V>),
-}
-
-/// One version of a key: its name and raw Ed25519 public key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct KeyVersion<V> {
-    /// The version (Vault's `key_version`).
-    pub(crate) version: V,
-    /// The raw 32-byte public key.
-    pub(crate) public_key: [u8; 32],
-}
-
-/// The versions of the key the backend reported, and its latest.
-pub(crate) struct Listing<V> {
-    pub(super) latest: V,
-    pub(super) versions: Vec<KeyVersion<V>>,
-}
-
-/// A [`Listing`] held to `expected_kids`.
-pub(super) struct Pinned<V> {
-    /// The version that signs. Its kid is in `expected_kids`.
-    pub(super) signing: KeyVersion<V>,
-    /// The other versions whose kid is in `expected_kids`.
-    pub(super) others: Vec<KeyVersion<V>>,
-    /// The other versions, which are not trusted.
-    pub(super) ignored: Vec<KeyVersion<V>>,
-    /// The `expected_kids` that no listed version has.
-    pub(super) missing: Vec<String>,
-}
-
-/// Why [`pin`] refused a [`Listing`].
-pub(super) enum PinRefusal {
-    /// `expected_kids` is empty.
-    NoExpectedKids,
-    /// The version that should sign is not listed.
-    NotListed,
-    /// The version that should sign has this kid, which `expected_kids` does not list.
-    NotExpected(String),
-}
-
-/// The `kid` of a version.
-pub(super) fn kid<V>(v: &KeyVersion<V>) -> String {
-    attenuo_token::Issuer::public_key_id(v.public_key)
-}
-
-/// The signing version and the other trusted versions of `listing`, held to `wanted` and
-/// `expected_kids`.
-///
-/// # Errors
-///
-/// When `expected_kids` is empty, when the version `wanted` names is not listed, and when the
-/// signing version's kid is not in `expected_kids`.
-pub(super) fn pin<V: Clone + Eq>(
-    wanted: &Wanted<V>,
-    expected_kids: &[String],
-    listing: &Listing<V>,
-) -> Result<Pinned<V>, PinRefusal> {
-    if expected_kids.is_empty() {
-        return Err(PinRefusal::NoExpectedKids);
-    }
-    let want = match wanted {
-        Wanted::Latest => Some(&listing.latest),
-        Wanted::Named(versions) => versions.first(),
-    };
-    let Some(signing) = listing.versions.iter().find(|v| Some(&v.version) == want) else {
-        return Err(PinRefusal::NotListed);
-    };
-    let signing_kid = kid(signing);
-    if !expected_kids.contains(&signing_kid) {
-        return Err(PinRefusal::NotExpected(signing_kid));
-    }
-    let (others, ignored) = listing
-        .versions
-        .iter()
-        .filter(|v| v.version != signing.version)
-        .cloned()
-        .partition(|v| expected_kids.contains(&kid(v)));
-    let seen: Vec<String> = listing.versions.iter().map(kid).collect();
-    let missing = expected_kids
-        .iter()
-        .filter(|k| !seen.contains(k))
-        .cloned()
-        .collect();
-    Ok(Pinned {
-        signing: signing.clone(),
-        others,
-        ignored,
-        missing,
-    })
 }
 
 /// The longest one signature waits: every attempt's `timeout_ms` and the longest pause between
@@ -266,6 +185,7 @@ pub(super) struct Link<B> {
     /// [`max_wait`]: the deadline of one call.
     max_wait: Duration,
     metrics: Option<Arc<Metrics>>,
+    time: Arc<dyn Time>,
 }
 
 impl<B: Backend> Link<B> {
@@ -273,12 +193,41 @@ impl<B: Backend> Link<B> {
     ///
     /// # Errors
     ///
-    /// When the thread or its runtime cannot be started.
+    /// When one signature could wait more than [`MAX_WAIT_MS`], whatever the backend's own check
+    /// of its section let through, or could not be asked for at all (`timeout_ms` or
+    /// `max_attempts` 0); and when the thread or its runtime cannot be started.
     pub(super) fn start(
         backend: B,
         timeout_ms: u64,
         max_attempts: u32,
         metrics: Option<Arc<Metrics>>,
+    ) -> anyhow::Result<Arc<Self>> {
+        let wait = max_wait(timeout_ms, max_attempts);
+        if timeout_ms == 0 || max_attempts == 0 || wait > Duration::from_millis(MAX_WAIT_MS) {
+            anyhow::bail!(
+                "the {} signer's timeout_ms {timeout_ms} and max_attempts {max_attempts} let one \
+                 signature wait {} ms; both must be at least 1, and the wait at most \
+                 {MAX_WAIT_MS} ms",
+                B::NAME,
+                wait.as_millis()
+            );
+        }
+        Self::start_at(
+            backend,
+            timeout_ms,
+            max_attempts,
+            metrics,
+            Arc::new(SystemTime),
+        )
+    }
+
+    /// [`Link::start`] with a clock of the caller's.
+    fn start_at(
+        backend: B,
+        timeout_ms: u64,
+        max_attempts: u32,
+        metrics: Option<Arc<Metrics>>,
+        time: Arc<dyn Time>,
     ) -> anyhow::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             runner: Runner::start(&B::WORDS)?,
@@ -287,6 +236,7 @@ impl<B: Backend> Link<B> {
             max_attempts,
             max_wait: max_wait(timeout_ms, max_attempts),
             metrics,
+            time,
         }))
     }
 
@@ -301,31 +251,36 @@ impl<B: Backend> Link<B> {
                 let wanted = Arc::clone(&wanted);
                 async move { link.backend.read_listing(&wanted, by).await }
             },
-            Instant::now() + self.max_wait,
+            self.time.now() + self.max_wait,
+            || true,
         )
     }
 
     /// Run `attempt` on the signer's thread up to `max_attempts` times while it fails with
     /// [`SignerErrorKind::Unavailable`] or [`SignerErrorKind::Timeout`], with a short jittered
     /// pause between attempts, and once more after [`Backend::refresh_credential`] when the
-    /// backend refuses the credential. Everything ends by `deadline`: an attempt that would
-    /// start after it is not made, and the wait for one is cut at it. That `deadline` is at
-    /// most `max_wait` from now is the caller's business; the budget of an audit transaction
-    /// can end it sooner.
+    /// backend refuses the credential. A backend that says it is asked too often
+    /// ([`SignerErrorKind::Throttled`]) is not asked again. Every attempt but the first is made
+    /// only when `again` allows it (the limiter's slot; the first one's is the caller's
+    /// business), and the last error stands when it does not. Everything ends by `deadline`: an
+    /// attempt that would start after it is not made, and the wait for one is cut at it. That
+    /// `deadline` is at most `max_wait` from now is the caller's business; the budget of an
+    /// audit transaction can end it sooner.
     fn call_by<T: Send + 'static, F>(
         self: &Arc<Self>,
         attempt: impl Fn(Arc<Self>, Instant) -> F,
         deadline: Instant,
+        again: impl Fn() -> bool,
     ) -> Result<T, SignerError>
     where
         F: Future<Output = Result<T, SignerError>> + Send + 'static,
     {
-        let started = Instant::now();
+        let started = self.time.now();
         let mut refresh = true;
         let mut tries = 0;
         loop {
             tries += 1;
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.saturating_duration_since(self.time.now());
             if left.is_zero() {
                 return Err(error::<B>(
                     SignerErrorKind::Timeout,
@@ -341,7 +296,7 @@ impl<B: Backend> Link<B> {
             let wait = left.min(self.timeout + Duration::from_millis(50));
             let result = self
                 .runner
-                .run(attempt(Arc::clone(self), Instant::now() + wait), wait)
+                .run(attempt(Arc::clone(self), self.time.now() + wait), wait)
                 .unwrap_or_else(|| {
                     Err(error::<B>(
                         SignerErrorKind::Timeout,
@@ -356,13 +311,16 @@ impl<B: Backend> Link<B> {
                     ) && tries < self.max_attempts =>
                 {
                     let pause =
-                        backoff(tries).min(deadline.saturating_duration_since(Instant::now()));
-                    std::thread::sleep(pause);
+                        backoff(tries).min(deadline.saturating_duration_since(self.time.now()));
+                    self.time.sleep(pause);
+                    if !again() {
+                        return Err(e);
+                    }
                     continue;
                 }
                 Err(e) if e.kind == SignerErrorKind::Denied && refresh => {
                     refresh = false;
-                    if self.backend.refresh_credential() {
+                    if self.backend.refresh_credential() && again() {
                         continue;
                     }
                     return Err(e);
@@ -393,7 +351,7 @@ pub(super) fn backoff(tries: u32) -> Duration {
     Duration::from_millis(ceiling / 2 + ceiling * random / 255 / 2)
 }
 
-/// The fail-fast window: after a failed signature, every signature fails at once until
+/// The fail-fast window of one class: after a failed signature, every one fails at once until
 /// `open_until`; then one is let through as a probe, and the others still fail while it runs.
 /// Only the probe's own end clears `probing` ([`ProbeGuard`]): a signature that was already
 /// in flight when the window opened, and ends while the probe runs, does not let a second
@@ -456,38 +414,43 @@ impl Drop for ProbeGuard<'_> {
 /// public keys of the other versions `expected_kids` lists.
 pub(crate) struct Signer<B: Backend> {
     link: Arc<Link<B>>,
-    signing: KeyVersion<B::Version>,
-    others: Vec<KeyVersion<B::Version>>,
+    keys: Pinned<B::Version>,
     label: String,
-    fail_fast: Mutex<FailFast>,
+    /// One fail-fast window per [`SignatureClass`], in the order of [`SignatureClass::ALL`].
+    windows: [Mutex<FailFast>; 2],
+    /// Its part of the limiter, when the config sets a limit.
+    share: Option<Share>,
 }
 
 impl<B: Backend> Signer<B> {
-    /// The signer of the versions [`pin`] let through. `label` names the key in logs.
+    /// The signer of the versions [`super::pins::pin`] let through, which is the only way to
+    /// have a [`Pinned`]. `label` names the key in logs. With a
+    /// `share`, every request takes a slot of its limiter; several signers may hold shares of
+    /// one limiter.
     pub(super) fn new(
         link: Arc<Link<B>>,
-        signing: KeyVersion<B::Version>,
-        others: Vec<KeyVersion<B::Version>>,
+        keys: Pinned<B::Version>,
         label: String,
+        share: Option<Share>,
     ) -> Self {
         Self {
             link,
-            signing,
-            others,
+            keys,
             label,
-            fail_fast: Mutex::new(FailFast::default()),
+            windows: Default::default(),
+            share,
         }
     }
 
     /// The version that signs.
     pub(crate) fn signing_version(&self) -> &KeyVersion<B::Version> {
-        &self.signing
+        self.keys.signing()
     }
 
     /// The key's other pinned versions (older ones, and newer ones when the config pins an
     /// older one): trusted for verification, never used to sign.
     pub(crate) fn other_versions(&self) -> &[KeyVersion<B::Version>] {
-        &self.others
+        self.keys.others()
     }
 
     /// The key's name, for logs.
@@ -495,19 +458,28 @@ impl<B: Backend> Signer<B> {
         &self.label
     }
 
-    /// Record how a signature that was asked of the backend went ([`FailFast::settle`]), and
-    /// log when the window opens or closes.
-    fn settle(&self, ok: bool) {
+    /// The fail-fast window of `class`.
+    fn window(&self, class: SignatureClass) -> &Mutex<FailFast> {
+        match class {
+            SignatureClass::Audit => &self.windows[0],
+            SignatureClass::Token => &self.windows[1],
+        }
+    }
+
+    /// Record how a signature of `class` that was asked of the backend went
+    /// ([`FailFast::settle`]), and log when the window of the class opens or closes.
+    fn settle(&self, class: SignatureClass, ok: bool) {
         let was_open = self
-            .fail_fast
+            .window(class)
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .settle(ok, Instant::now());
+            .settle(ok, self.link.time.now());
         if ok {
             if was_open {
                 tracing::info!(
                     target: LOG_TARGET,
                     key = %self.label,
+                    class = class.label(),
                     "{}",
                     B::WORDS.window_closed
                 );
@@ -517,6 +489,7 @@ impl<B: Backend> Signer<B> {
                 tracing::warn!(
                     target: LOG_TARGET,
                     key = %self.label,
+                    class = class.label(),
                     seconds = FAIL_FAST.as_secs(),
                     "{}",
                     B::WORDS.window_opened
@@ -525,22 +498,43 @@ impl<B: Backend> Signer<B> {
         }
     }
 
+    /// Take a slot of the limiter for one request of `class`: how long it waited for one, or
+    /// `None` when there is none. With no limiter there always is.
+    fn slot(&self, class: SignatureClass, deadline: Instant) -> Option<Duration> {
+        self.share
+            .as_ref()
+            .map_or(Some(Duration::ZERO), |s| s.take(class, deadline))
+    }
+
+    /// The error of a signature of `class` that the limiter held back, counted. The backend is
+    /// not known to have failed, so the caller opens no window for it.
+    fn held_back(&self, class: SignatureClass, detail: impl Into<String>) -> SignerError {
+        if let Some(m) = &self.link.metrics {
+            m.signer_rate_limited(class);
+        }
+        error::<B>(SignerErrorKind::Throttled, detail)
+    }
+
     /// Ask the backend for a signature of `message`, by `deadline`, and check it.
-    fn sign_now(&self, message: &[u8], deadline: Instant) -> Result<Vec<u8>, SignerError> {
-        let started = Instant::now();
+    fn sign_now(
+        &self,
+        class: SignatureClass,
+        message: &[u8],
+        deadline: Instant,
+    ) -> Result<Vec<u8>, SignerError> {
         let input: Arc<[u8]> = message.into();
-        let version = &self.signing.version;
-        let result = self
-            .link
+        let version = &self.signing_version().version;
+        self.link
             .call_by(
                 |link, by| {
                     let (version, input) = (version.clone(), Arc::clone(&input));
                     async move { link.backend.sign_once(&version, &input, by).await }
                 },
                 deadline,
+                || self.slot(class, deadline).is_some(),
             )
             .and_then(|sig| {
-                let ok = UnparsedPublicKey::new(&ED25519, &self.signing.public_key)
+                let ok = UnparsedPublicKey::new(&ED25519, &self.signing_version().public_key)
                     .verify(message, &sig)
                     .is_ok();
                 if ok {
@@ -551,20 +545,32 @@ impl<B: Backend> Signer<B> {
                         (B::WORDS.bad_signature)(&self.label, version),
                     ))
                 }
-            });
+            })
+    }
+
+    /// Count a signature that was asked of the backend, log why there is none, and settle the
+    /// window of its class.
+    fn done(
+        &self,
+        class: SignatureClass,
+        result: Result<Vec<u8>, SignerError>,
+        took: Duration,
+    ) -> Result<Vec<u8>, SignerError> {
         if let Some(m) = &self.link.metrics {
-            m.signer_request(result.as_ref().err().map(|e| e.kind), started.elapsed());
+            m.signer_request(class, result.as_ref().err().map(|e| e.kind), took);
         }
         if let Err(e) = &result {
             tracing::warn!(
                 target: LOG_TARGET,
                 key = %self.label,
-                version,
+                version = &self.signing_version().version,
+                class = class.label(),
                 kind = e.kind.label(),
                 error = %e.detail,
                 "the external signer gave no usable signature"
             );
         }
+        self.settle(class, result.is_ok());
         result
     }
 }
@@ -575,22 +581,51 @@ impl<B: Backend> ExternalSigner for Signer<B> {
     }
 
     fn public_key(&self) -> [u8; 32] {
-        self.signing.public_key
+        self.signing_version().public_key
     }
 
+    fn is_deterministic(&self) -> bool {
+        B::DETERMINISTIC
+    }
+
+    /// A signature whose class nobody stated is a token's.
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
-        self.sign_by(message, Instant::now() + self.link.max_wait)
+        self.sign_class(SignatureClass::Token, message, None)
     }
 
-    /// Ends its wait by `deadline` or after `max_wait`, whichever comes first.
+    /// As [`ExternalSigner::sign`], ending its wait by `deadline`.
     fn sign_by(&self, message: &[u8], deadline: Instant) -> Result<Vec<u8>, SignerError> {
-        let gate = self
-            .fail_fast
+        self.sign_class(SignatureClass::Token, message, Some(deadline))
+    }
+
+    /// Ends its wait, the limiter's included, by `deadline` or after `max_wait`, whichever
+    /// comes first.
+    fn sign_class(
+        &self,
+        class: SignatureClass,
+        message: &[u8],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<u8>, SignerError> {
+        let longest = self.link.backend.max_message();
+        if let Some(longest) = longest.filter(|longest| message.len() > *longest) {
+            return Err(error::<B>(
+                SignerErrorKind::MessageTooLarge,
+                format!(
+                    "the message to sign is {} bytes and the key service signs at most \
+                     {longest}; it was not asked",
+                    message.len()
+                ),
+            ));
+        }
+        let time = &self.link.time;
+        let window = self.window(class);
+        let gate = window
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .admit(Instant::now());
-        // Dropped at the end of this call (also when it unwinds), after `settle`.
-        let _probe = (gate == Gate::Probe).then(|| ProbeGuard(&self.fail_fast));
+            .admit(time.now());
+        // Dropped at the end of this call (also when it unwinds), after `settle`; a probe the
+        // limiter holds back leaves the window as it was, and the next request is the probe.
+        let _probe = (gate == Gate::Probe).then(|| ProbeGuard(window));
         if gate == Gate::Refuse {
             if let Some(m) = &self.link.metrics {
                 m.signer_fail_fast();
@@ -600,16 +635,46 @@ impl<B: Backend> ExternalSigner for Signer<B> {
                 (B::WORDS.failing_fast)(FAIL_FAST),
             ));
         }
-        let deadline = deadline.min(Instant::now() + self.link.max_wait);
-        let result = self.sign_now(message, deadline);
-        self.settle(result.is_ok());
-        result
+        let bound = time.now() + self.link.max_wait;
+        let deadline = deadline.map_or(bound, |d| d.min(bound));
+        let Some(waited) = self.slot(class, deadline) else {
+            return Err(self.held_back(
+                class,
+                "max_signatures_per_second is used up, so this signature was not asked for",
+            ));
+        };
+        let started = time.now();
+        let result = self.sign_now(class, message, deadline);
+        if !waited.is_zero() {
+            // The limiter's wait can leave the backend less than one attempt's time. An answer
+            // that did not come in what was left says nothing about the backend.
+            let left = deadline.saturating_duration_since(started);
+            if left < self.link.timeout
+                && matches!(&result, Err(e) if e.kind == SignerErrorKind::Timeout)
+            {
+                return Err(self.held_back(
+                    class,
+                    format!(
+                        "max_signatures_per_second was used up, and the wait for it left {} ms \
+                         for the answer, which did not come in them",
+                        left.as_millis()
+                    ),
+                ));
+            }
+        }
+        let took = time.now().saturating_duration_since(started);
+        self.done(class, result, took)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::limiter::{Limiter, ManualTime};
+    use super::super::pins::{kid, pin};
     use super::*;
+    use ring::signature::KeyPair as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use SignatureClass::{Audit, Token};
 
     /// L-1: one probe at a time. While the probe runs every other signature fails at once,
     /// even past the window's time and even when a signature that was already in flight ends
@@ -650,5 +715,498 @@ mod tests {
         // A success closes the window for everyone.
         assert!(settle(true, last));
         assert_eq!(admit(last), Gate::Ask);
+    }
+
+    /// The bound on one signature is the core's: no backend can start with a longer one, even
+    /// one whose own checks forgot it.
+    #[test]
+    fn no_backend_starts_with_a_longer_wait() {
+        let start = |timeout_ms, attempts| {
+            Link::start(Memory::new(ManualTime::new()), timeout_ms, attempts, None).map(|_| ())
+        };
+        for (timeout_ms, attempts) in [(2_500, 1), (1_200, 2), (1, 5)] {
+            start(timeout_ms, attempts).unwrap();
+        }
+        for (timeout_ms, attempts) in [(2_501, 1), (1_201, 2), (u64::MAX, 5), (0, 1), (1, 0)] {
+            let e = start(timeout_ms, attempts).unwrap_err().to_string();
+            assert!(e.contains("at most 2500 ms"), "{e}");
+        }
+    }
+
+    /// What [`Memory`] answers to one request.
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Fails(SignerErrorKind),
+        /// Bytes that do not verify.
+        Garbage,
+    }
+
+    /// A key in memory with the answers a test asks for, then good signatures.
+    struct Memory {
+        key: ring::signature::Ed25519KeyPair,
+        time: Arc<ManualTime>,
+        /// How long an answer takes, on the test's clock.
+        takes: Mutex<Duration>,
+        answers: Mutex<Vec<Answer>>,
+        asked: AtomicUsize,
+        refreshed: AtomicUsize,
+    }
+
+    impl Memory {
+        fn new(time: Arc<ManualTime>) -> Self {
+            let rng = ring::rand::SystemRandom::new();
+            let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+            Self {
+                key: ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap(),
+                time,
+                takes: Mutex::default(),
+                answers: Mutex::default(),
+                asked: AtomicUsize::new(0),
+                refreshed: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    /// The longest message [`Memory`] signs.
+    const LONGEST: usize = 100;
+
+    impl Backend for Memory {
+        const NAME: &'static str = "memory";
+        const WORDS: Words<u64> = Words {
+            thread: "memory-signer",
+            no_runtime: "no runtime",
+            no_thread: "no thread",
+            failing_fast: |_| "failing fast".into(),
+            bad_signature: |label, version| format!("{label} {version} does not verify"),
+            window_opened: "failing",
+            window_closed: "signing again",
+        };
+        const DETERMINISTIC: bool = true;
+        type Version = u64;
+
+        async fn read_listing(
+            &self,
+            _: &Wanted<u64>,
+            _: Instant,
+        ) -> Result<Listing<u64>, SignerError> {
+            Err(error::<Self>(SignerErrorKind::Unavailable, "no listing"))
+        }
+
+        async fn sign_once(
+            &self,
+            _: &u64,
+            message: &[u8],
+            by: Instant,
+        ) -> Result<Vec<u8>, SignerError> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let takes = *self.takes.lock().unwrap();
+            self.time
+                .advance(takes.min(by.saturating_duration_since(self.time.now())));
+            let answer = {
+                let mut answers = self.answers.lock().unwrap();
+                (!answers.is_empty()).then(|| answers.remove(0))
+            };
+            match answer {
+                None => Ok(self.key.sign(message).as_ref().to_vec()),
+                Some(Answer::Fails(kind)) => Err(error::<Self>(kind, "as asked")),
+                Some(Answer::Garbage) => Ok(vec![0; 64]),
+            }
+        }
+
+        fn refresh_credential(&self) -> bool {
+            self.refreshed.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+
+        fn max_message(&self) -> Option<usize> {
+            Some(LONGEST)
+        }
+    }
+
+    /// A [`Signer`] over [`Memory`] with a clock moved by hand.
+    struct Fixture {
+        signer: Signer<Memory>,
+        time: Arc<ManualTime>,
+        metrics: Arc<Metrics>,
+    }
+
+    /// The time one attempt has, on both clocks: far more than an answer from memory takes.
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    impl Fixture {
+        /// `rate` signatures a second when there is one, and up to `attempts` for each.
+        fn new(rate: Option<u32>, attempts: u32) -> Self {
+            let time = ManualTime::new();
+            let share = rate.map(|r| Limiter::new(r, time.clone()).share("k"));
+            Self::with(share, time, attempts)
+        }
+
+        fn with(share: Option<Share>, time: Arc<ManualTime>, attempts: u32) -> Self {
+            let memory = Memory::new(time.clone());
+            let public_key = memory.key.public_key().as_ref().try_into().unwrap();
+            let metrics = Metrics::new();
+            let millis = u64::try_from(TIMEOUT.as_millis()).unwrap();
+            let link = Link::start_at(
+                memory,
+                millis,
+                attempts,
+                Some(metrics.clone()),
+                time.clone(),
+            )
+            .unwrap();
+            let listing = Listing {
+                latest: 1,
+                versions: vec![KeyVersion {
+                    version: 1,
+                    public_key,
+                }],
+            };
+            let kids = [kid(&listing.versions[0])];
+            let Ok(keys) = pin(&Wanted::Latest, &kids, &listing) else {
+                panic!("the one version is pinned");
+            };
+            Self {
+                signer: Signer::new(link, keys, "k".into(), share),
+                time,
+                metrics,
+            }
+        }
+
+        fn memory(&self) -> &Memory {
+            &self.signer.link.backend
+        }
+
+        /// The next requests answer so.
+        fn answer(&self, answers: &[Answer]) {
+            *self.memory().answers.lock().unwrap() = answers.to_vec();
+        }
+
+        /// Sign as `class`: how it went, and how many requests that took.
+        fn sign(&self, class: SignatureClass) -> (Result<(), SignerErrorKind>, usize) {
+            self.sign_until(class, None)
+        }
+
+        fn sign_until(
+            &self,
+            class: SignatureClass,
+            within: Option<Duration>,
+        ) -> (Result<(), SignerErrorKind>, usize) {
+            let before = self.memory().asked.load(Ordering::SeqCst);
+            let deadline = within.map(|d| self.time.now() + d);
+            let got = self.signer.sign_class(class, b"message", deadline);
+            let asked = self.memory().asked.load(Ordering::SeqCst) - before;
+            (got.map(|_| ()).map_err(|e| e.kind), asked)
+        }
+
+        /// The value of one series.
+        fn metric(&self, series: &str) -> u64 {
+            let out = self.metrics.render();
+            let line = out
+                .lines()
+                .find_map(|l| l.strip_prefix(series)?.strip_prefix(' '));
+            line.unwrap_or_else(|| panic!("no {series}"))
+                .parse()
+                .unwrap()
+        }
+
+        /// Every signature asked of the signer so far, as `signer_request_duration_seconds`
+        /// counts them.
+        fn counted(&self) -> u64 {
+            self.metric("attenuo_signer_request_duration_seconds_count")
+        }
+    }
+
+    const DOWN: Answer = Answer::Fails(SignerErrorKind::Unavailable);
+    const BUSY: Answer = Answer::Fails(SignerErrorKind::Throttled);
+
+    /// A class whose signatures fail closes its own window only, in both directions, and each
+    /// class has its own probe.
+    #[test]
+    fn a_failing_class_leaves_the_other_one_signing() {
+        for (down, up) in [(Token, Audit), (Audit, Token)] {
+            let f = Fixture::new(None, 1);
+            f.answer(&[DOWN]);
+            assert_eq!(f.sign(down), (Err(SignerErrorKind::Unavailable), 1));
+            assert_eq!(f.sign(down), (Err(SignerErrorKind::Unavailable), 0));
+            assert_eq!(f.sign(up), (Ok(()), 1));
+            // The other class's success closed nothing.
+            assert_eq!(f.sign(down), (Err(SignerErrorKind::Unavailable), 0));
+            assert_eq!(f.metrics.signer_failing(down), Some(true));
+            assert_eq!(f.metrics.signer_failing(up), Some(false));
+            // Both windows open: a probe of one is not the probe of the other.
+            f.answer(&[DOWN]);
+            assert_eq!(f.sign(up), (Err(SignerErrorKind::Unavailable), 1));
+            f.time.advance(FAIL_FAST);
+            f.answer(&[DOWN]);
+            assert_eq!(f.sign(up), (Err(SignerErrorKind::Unavailable), 1));
+            assert_eq!(f.sign(down), (Ok(()), 1));
+            assert_eq!(f.sign(up), (Err(SignerErrorKind::Unavailable), 0));
+            f.time.advance(FAIL_FAST);
+            assert_eq!(f.sign(up), (Ok(()), 1));
+        }
+    }
+
+    /// A signature whose class nobody stated is a token's.
+    #[test]
+    fn a_signature_without_a_class_is_a_tokens() {
+        let f = Fixture::new(None, 1);
+        f.answer(&[DOWN]);
+        assert!(f.signer.sign(b"m").is_err());
+        assert_eq!(f.sign(Token), (Err(SignerErrorKind::Unavailable), 0));
+        assert_eq!(f.sign(Audit), (Ok(()), 1));
+        let by = f.time.now() + TIMEOUT;
+        assert!(f.signer.sign_by(b"m", by).is_err());
+        assert_eq!(f.metrics.signer_failing(Token), Some(true));
+    }
+
+    /// The service saying it is asked too often opens the window of the class that asked, is
+    /// not asked again for that signature, and the probe after the window closes it.
+    #[test]
+    fn a_throttled_service_closes_the_window_of_its_class() {
+        for (class, other) in [(Token, Audit), (Audit, Token)] {
+            let f = Fixture::new(None, 5);
+            f.answer(&[BUSY]);
+            assert_eq!(f.sign(class), (Err(SignerErrorKind::Throttled), 1));
+            assert_eq!(f.sign(class), (Err(SignerErrorKind::Unavailable), 0));
+            assert_eq!(f.sign(other), (Ok(()), 1));
+            f.time.advance(FAIL_FAST);
+            assert_eq!(f.sign(class), (Ok(()), 1));
+            assert_eq!(f.sign(class), (Ok(()), 1));
+            let throttled = "attenuo_signer_requests_total{result=\"throttled\"}";
+            assert_eq!(f.metric(throttled), 1);
+            // Not the limiter's doing.
+            let held = format!(
+                "attenuo_signer_rate_limited_total{{class=\"{}\"}}",
+                class.label()
+            );
+            assert_eq!(f.metric(&held), 0);
+        }
+    }
+
+    /// A message longer than the service signs is refused before everything: no request, no
+    /// slot, no window opened, no count of a failure, also inside an open window.
+    #[test]
+    fn a_message_too_long_counts_nothing() {
+        let f = Fixture::new(Some(5), 1);
+        let long = [0u8; LONGEST + 1];
+        for class in SignatureClass::ALL {
+            for _ in 0..10 {
+                let e = f.signer.sign_class(class, &long, None).unwrap_err();
+                assert_eq!(e.kind, SignerErrorKind::MessageTooLarge);
+                assert!(e.detail.contains("101 bytes"), "{}", e.detail);
+            }
+            assert_eq!(f.metrics.signer_failing(class), None);
+        }
+        assert_eq!(f.memory().asked.load(Ordering::SeqCst), 0);
+        assert_eq!(f.counted(), 0);
+        // No window, and every slot is still there: three for tokens, two kept for the audit log.
+        for _ in 0..3 {
+            assert_eq!(f.sign(Token), (Ok(()), 1));
+        }
+        f.answer(&[DOWN]);
+        assert_eq!(f.sign(Audit), (Err(SignerErrorKind::Unavailable), 1));
+        let e = f.signer.sign_class(Audit, &long, None).unwrap_err();
+        assert_eq!(e.kind, SignerErrorKind::MessageTooLarge);
+        // It was not the probe either.
+        f.time.advance(FAIL_FAST);
+        assert!(f.signer.sign_class(Audit, &long, None).is_err());
+        assert_eq!(f.sign(Audit), (Ok(()), 1));
+        // The longest message is signed.
+        let longest = [0u8; LONGEST];
+        assert!(f.signer.sign_class(Audit, &longest, None).is_ok());
+    }
+
+    /// Every request takes a slot: a signature that is tried again stops when there is none
+    /// left, and answers what the service said.
+    #[test]
+    fn a_retry_takes_a_slot() {
+        let f = Fixture::new(Some(5), 5);
+        f.answer(&[DOWN; 5]);
+        // Three slots are not reserved. The pauses add up to less than one more.
+        assert_eq!(f.sign(Token), (Err(SignerErrorKind::Unavailable), 3));
+        assert!(f.time.passed() < Duration::from_millis(200));
+        // The service failed, so the window is open, and the limiter held no signature back.
+        assert_eq!(f.sign(Token), (Err(SignerErrorKind::Unavailable), 0));
+        let held = "attenuo_signer_rate_limited_total{class=\"token\"}";
+        assert_eq!(f.metric(held), 0);
+        // Without the limit, all five.
+        let f = Fixture::new(None, 5);
+        f.answer(&[DOWN; 5]);
+        assert_eq!(f.sign(Token), (Err(SignerErrorKind::Unavailable), 5));
+    }
+
+    /// The request after the credential was read again takes a slot too.
+    #[test]
+    fn the_request_with_a_new_credential_takes_a_slot() {
+        let denied = Answer::Fails(SignerErrorKind::Denied);
+        for (used, want) in [(1, (Ok(()), 2)), (2, (Err(SignerErrorKind::Denied), 1))] {
+            let f = Fixture::new(Some(5), 1);
+            for _ in 0..used {
+                assert_eq!(f.sign(Token), (Ok(()), 1));
+            }
+            f.answer(&[denied]);
+            assert_eq!(f.sign(Token), want, "{used} used");
+            assert_eq!(f.memory().refreshed.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// Only what may pass by itself is asked again.
+    #[test]
+    fn a_refusal_and_a_bad_signature_are_not_asked_again() {
+        for (answer, kind) in [
+            (BUSY, SignerErrorKind::Throttled),
+            (
+                Answer::Fails(SignerErrorKind::BadResponse),
+                SignerErrorKind::BadResponse,
+            ),
+            (Answer::Garbage, SignerErrorKind::BadSignature),
+        ] {
+            let f = Fixture::new(None, 5);
+            f.answer(&[answer]);
+            assert_eq!(f.sign(Token), (Err(kind), 1));
+        }
+    }
+
+    /// With its slots used up a token signature fails at once, asks nothing, opens no window
+    /// and is no failure of the service; the audit log still has its slots.
+    #[test]
+    fn the_limiter_refuses_tokens_without_opening_a_window() {
+        let f = Fixture::new(Some(5), 1);
+        for _ in 0..3 {
+            assert_eq!(f.sign(Token), (Ok(()), 1));
+        }
+        for _ in 0..4 {
+            assert_eq!(f.sign(Token), (Err(SignerErrorKind::Throttled), 0));
+        }
+        assert_eq!(f.time.passed(), Duration::ZERO, "a token signature waited");
+        assert_eq!(
+            f.metric("attenuo_signer_rate_limited_total{class=\"token\"}"),
+            4
+        );
+        assert_eq!(f.counted(), 3);
+        assert_eq!(f.metrics.signer_failing(Token), Some(false));
+        for _ in 0..2 {
+            assert_eq!(f.sign(Audit), (Ok(()), 1));
+        }
+        assert_eq!(f.time.passed(), Duration::ZERO);
+        // The next slot after the reserve is whole again: no window holds it back.
+        f.time.advance(Duration::from_millis(600));
+        assert_eq!(f.sign(Token), (Ok(()), 1));
+        assert_eq!(f.metric("attenuo_signer_fail_fast_total"), 0);
+    }
+
+    /// The window comes before the limiter: what it refuses takes no slot. A probe that finds
+    /// no slot leaves the window as it was, and the next request is the probe.
+    #[test]
+    fn a_probe_without_a_slot_leaves_the_next_one_to_probe() {
+        let f = Fixture::new(Some(5), 1);
+        f.answer(&[DOWN]);
+        assert_eq!(f.sign(Token), (Err(SignerErrorKind::Unavailable), 1));
+        for _ in 0..20 {
+            assert_eq!(f.sign(Token), (Err(SignerErrorKind::Unavailable), 0));
+        }
+        f.time.advance(FAIL_FAST);
+        for _ in 0..5 {
+            assert_eq!(f.sign(Audit), (Ok(()), 1));
+        }
+        for _ in 0..2 {
+            assert_eq!(f.sign(Token), (Err(SignerErrorKind::Throttled), 0));
+        }
+        assert_eq!(f.metrics.signer_failing(Token), Some(true));
+        f.time.advance(Duration::from_secs(1));
+        // Still the one probe: its failure opens the window again.
+        f.answer(&[DOWN]);
+        assert_eq!(f.sign(Token), (Err(SignerErrorKind::Unavailable), 1));
+        assert_eq!(f.sign(Token), (Err(SignerErrorKind::Unavailable), 0));
+        f.time.advance(FAIL_FAST);
+        assert_eq!(f.sign(Token), (Ok(()), 1));
+        assert_eq!(f.sign(Token), (Ok(()), 1));
+    }
+
+    /// The bound on one signature holds with the limiter's wait in it, retries and all.
+    #[test]
+    fn the_limiters_wait_is_part_of_the_bound() {
+        let f = Fixture::new(Some(5), 2);
+        for _ in 0..5 {
+            assert_eq!(f.sign(Audit), (Ok(()), 1));
+        }
+        *f.memory().takes.lock().unwrap() = TIMEOUT;
+        f.answer(&[Answer::Fails(SignerErrorKind::Timeout); 2]);
+        assert_eq!(f.sign(Audit), (Err(SignerErrorKind::Timeout), 2));
+        let bound = max_wait(2_000, 2);
+        assert_eq!(f.time.passed(), bound);
+        // The first attempt had its whole time, so the service failed.
+        assert_eq!(f.sign(Audit), (Err(SignerErrorKind::Unavailable), 0));
+        // The caller's deadline ends the wait for a slot too: none comes in 100 ms.
+        let f = Fixture::new(Some(5), 2);
+        for _ in 0..5 {
+            assert_eq!(f.sign(Audit), (Ok(()), 1));
+        }
+        let soon = Some(Duration::from_millis(100));
+        assert_eq!(
+            f.sign_until(Audit, soon),
+            (Err(SignerErrorKind::Throttled), 0)
+        );
+        assert_eq!(f.time.passed(), Duration::ZERO);
+        // One comes in 200 ms, and the signature with it: no window was opened.
+        assert_eq!(f.sign(Audit), (Ok(()), 1));
+        assert_eq!(f.time.passed(), Duration::from_millis(200));
+        assert_eq!(
+            f.metric("attenuo_signer_rate_limited_total{class=\"audit\"}"),
+            1
+        );
+    }
+
+    /// An answer that did not come in the little time the limiter's wait left says nothing
+    /// about the service: no window opens. Any other failure still does, and so does the same
+    /// deadline without a wait.
+    #[test]
+    fn a_wait_that_leaves_too_little_time_opens_no_window() {
+        let late = Answer::Fails(SignerErrorKind::Timeout);
+        let within = Some(Duration::from_millis(1_200));
+        for (used, answer, want, open) in [
+            (5, late, SignerErrorKind::Throttled, false),
+            (5, DOWN, SignerErrorKind::Unavailable, true),
+            (0, late, SignerErrorKind::Timeout, true),
+        ] {
+            let f = Fixture::new(Some(5), 1);
+            for _ in 0..used {
+                assert_eq!(f.sign(Audit), (Ok(()), 1));
+            }
+            let counted = f.counted();
+            f.answer(&[answer]);
+            assert_eq!(f.sign_until(Audit, within), (Err(want), 1));
+            assert_eq!(f.counted() - counted, u64::from(open));
+            f.time.advance(Duration::from_secs(1));
+            let after = f.sign(Audit);
+            if open {
+                assert_eq!(after, (Err(SignerErrorKind::Unavailable), 0));
+            } else {
+                assert_eq!(after, (Ok(()), 1));
+            }
+        }
+    }
+
+    /// Two signers with shares of one limiter ask for no more than its rate together, and one
+    /// that signs all it can leaves the other its part.
+    #[test]
+    fn signers_share_one_limiter() {
+        let time = ManualTime::new();
+        let limiter = Limiter::new(10, time.clone());
+        let [a, b] =
+            ["a", "b"].map(|name| Fixture::with(Some(limiter.share(name)), time.clone(), 1));
+        time.advance(Duration::from_secs(1));
+        let signed = |f: &Fixture| (0..20).filter(|_| f.sign(Token).0.is_ok()).count();
+        assert_eq!((signed(&a), signed(&b)), (4, 4));
+        // The reserve is one for both. The next slot is 100 ms away.
+        // The slots are asked for directly: a request to the backend within so short a time
+        // would hang on how fast this machine is.
+        const SOON: Duration = Duration::from_millis(90);
+        let audits = |f: &Fixture| {
+            (0..5)
+                .filter(|_| f.signer.slot(Audit, time.now() + SOON).is_some())
+                .count()
+        };
+        assert_eq!((audits(&a), audits(&b)), (2, 0));
     }
 }

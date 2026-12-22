@@ -12,11 +12,17 @@ use attenuo_audit::{
     entry_line, parse_export, AuditChainsIn, AuditEntry, AuditError, AuditLog, AuditRetention,
     AuditSink, ChainRef, CheckpointKeys, Export, PruneLimits, SqliteAudit,
 };
-use attenuo_core::TenantId;
+use attenuo_core::{
+    AccessInfo, AgentId, ApprovalInfo, BudgetCharge, BudgetRefused, CeilingInfo, Decision,
+    DecisionRecord, EncryptionInfo, LeaseId, LimitKind, OutputLabel, RecordBudget, RecordKind,
+    RecordLabels, RecordUsage, RecordUserWindow, RecordWindow, ResultInfo, SearchInfo,
+    SingleWriterInfo, TenancyInfo, TenancyStep, TenantId, UntrustedArg, UntrustedKind,
+};
 use attenuo_token::{Issuer, IssuerConfig};
 use common::{record, t0};
 use rusqlite::{params, Connection};
 use time::Duration;
+use uuid::Uuid;
 
 fn golden(name: &str) -> String {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/sealed-logs");
@@ -467,5 +473,329 @@ fn a_chain_with_a_sealed_entry_is_not_pruned() {
         let before = count(&log);
         refuses_every_prune(&log);
         assert_eq!(count(&log), before, "{end:?}");
+    }
+}
+
+/// A record with every member there is, at every depth. Each struct is written out in full, so
+/// that a new member must be set here.
+fn full_record() -> DecisionRecord {
+    let text = || "x".to_string();
+    let window = RecordWindow {
+        start: 1,
+        calls: 1,
+        amount: 1,
+    };
+    DecisionRecord {
+        id: Uuid::nil(),
+        at: t0(),
+        kind: RecordKind::Decision,
+        chain_id: Some(text()),
+        decision: Decision::Deny,
+        reason: text(),
+        originating_subject: text(),
+        agents: vec![AgentId::new("a")],
+        chain_depth: 1,
+        chain_digest: text(),
+        leases: vec![LeaseId::new("l")],
+        server: text(),
+        tool: text(),
+        arguments_digest: text(),
+        session_id: Some(text()),
+        policy_ids: vec![text()],
+        policy_source: Some(text()),
+        dpop_bound: true,
+        cert_bound: true,
+        decision_id: Some(Uuid::nil()),
+        result: Some(ResultInfo {
+            digest: text(),
+            size: 1,
+            error: true,
+            label: OutputLabel::Untrusted,
+            fingerprints: 1,
+        }),
+        labels: Some(RecordLabels {
+            tainted_by: vec![1],
+            untrusted_args: vec![UntrustedArg {
+                arg: text(),
+                seq: Some(1),
+                kind: UntrustedKind::Leaf,
+            }],
+        }),
+        approval: Some(ApprovalInfo {
+            id: Uuid::nil(),
+            by: Some(text()),
+            call_hash: Some(text()),
+            expires_at: Some(t0()),
+            approver: Some(text()),
+            method: Some(text()),
+            outcome: Some(text()),
+            presented: Some(text()),
+            blocked_until: Some(t0()),
+        }),
+        budget: Some(RecordBudget {
+            charged: vec![BudgetCharge {
+                hop: 1,
+                cap: 1,
+                kind: LimitKind::Calls,
+                arg: Some(text()),
+                used_after: 1,
+                max: 1,
+            }],
+            refused: Some(BudgetRefused {
+                hop: 1,
+                cap: 1,
+                kind: LimitKind::Calls,
+                arg: Some(text()),
+                max: 1,
+                used: 1,
+                requested: 1,
+            }),
+        }),
+        usage: Some(RecordUsage {
+            calls: 1,
+            amount: 1,
+            destination_seen: true,
+            user_window: Some(RecordUserWindow {
+                hour: Some(window),
+                day: Some(window),
+            }),
+        }),
+        search: Some(SearchInfo {
+            evaluated: 1,
+            permitted: 1,
+        }),
+        id_jag_ceiling: Some(CeilingInfo {
+            claims: vec![text()],
+            claims_digest: text(),
+        }),
+        upstream_credential: Some(text()),
+        single_writer: Some(SingleWriterInfo {
+            expected_seq: Some(1),
+            expected_hash: Some(text()),
+            found_seq: Some(1),
+            found_hash: Some(text()),
+            latched_at: Some(text()),
+            unreadable_marker_sha256: Some(text()),
+            head_seq: 1,
+            head_hash: text(),
+            acknowledged_at: text(),
+            chain: Some(text()),
+        }),
+        tenant: Some(text()),
+        tenancy: Some(TenancyInfo {
+            step: TenancyStep::PlatformStart,
+            platform_genesis: text(),
+            platform_kid: text(),
+            default_head_seq: Some(1),
+            default_head_hash: Some(text()),
+            platform_first_hash: Some(text()),
+            marker: text(),
+        }),
+        access: Some(AccessInfo {
+            tenant: text(),
+            reason: text(),
+            expires_at: t0(),
+            tenant_record_id: Uuid::nil(),
+            platform_record_id: Uuid::nil(),
+        }),
+        encryption: Some(EncryptionInfo {
+            key_id: text(),
+            commitment: text(),
+            kek_backend: text(),
+            kek_ref: text(),
+            kek_version: 1,
+            node: text(),
+            epoch: 1,
+        }),
+    }
+}
+
+/// The path of every member of `v`, at any depth.
+fn members(at: &str, v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(o) => {
+            for (name, v) in o {
+                let path = format!("{at}{name}");
+                members(&format!("{path}."), v, out);
+                out.push(path);
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|v| members(at, v, out)),
+        _ => {}
+    }
+}
+
+/// Every member a record in the clear can have.
+const RECORD_MEMBERS: &[&str] = &[
+    "access",
+    "access.expires_at",
+    "access.platform_record_id",
+    "access.reason",
+    "access.tenant",
+    "access.tenant_record_id",
+    "agents",
+    "approval",
+    "approval.approver",
+    "approval.blocked_until",
+    "approval.by",
+    "approval.call_hash",
+    "approval.expires_at",
+    "approval.id",
+    "approval.method",
+    "approval.outcome",
+    "approval.presented",
+    "arguments_digest",
+    "at",
+    "budget",
+    "budget.charged",
+    "budget.charged.arg",
+    "budget.charged.cap",
+    "budget.charged.hop",
+    "budget.charged.kind",
+    "budget.charged.max",
+    "budget.charged.used_after",
+    "budget.refused",
+    "budget.refused.arg",
+    "budget.refused.cap",
+    "budget.refused.hop",
+    "budget.refused.kind",
+    "budget.refused.max",
+    "budget.refused.requested",
+    "budget.refused.used",
+    "cert_bound",
+    "chain_depth",
+    "chain_digest",
+    "chain_id",
+    "decision",
+    "decision_id",
+    "dpop_bound",
+    "encryption",
+    "encryption.commitment",
+    "encryption.epoch",
+    "encryption.kek_backend",
+    "encryption.kek_ref",
+    "encryption.kek_version",
+    "encryption.key_id",
+    "encryption.node",
+    "id",
+    "id_jag_ceiling",
+    "id_jag_ceiling.claims",
+    "id_jag_ceiling.claims_digest",
+    "kind",
+    "labels",
+    "labels.tainted_by",
+    "labels.untrusted_args",
+    "labels.untrusted_args.arg",
+    "labels.untrusted_args.kind",
+    "labels.untrusted_args.seq",
+    "leases",
+    "originating_subject",
+    "policy_ids",
+    "policy_source",
+    "reason",
+    "result",
+    "result.digest",
+    "result.error",
+    "result.fingerprints",
+    "result.label",
+    "result.size",
+    "search",
+    "search.evaluated",
+    "search.permitted",
+    "server",
+    "session_id",
+    "single_writer",
+    "single_writer.acknowledged_at",
+    "single_writer.chain",
+    "single_writer.expected_hash",
+    "single_writer.expected_seq",
+    "single_writer.found_hash",
+    "single_writer.found_seq",
+    "single_writer.head_hash",
+    "single_writer.head_seq",
+    "single_writer.latched_at",
+    "single_writer.unreadable_marker_sha256",
+    "tenancy",
+    "tenancy.default_head_hash",
+    "tenancy.default_head_seq",
+    "tenancy.marker",
+    "tenancy.platform_first_hash",
+    "tenancy.platform_genesis",
+    "tenancy.platform_kid",
+    "tenancy.step",
+    "tenant",
+    "tool",
+    "upstream_credential",
+    "usage",
+    "usage.amount",
+    "usage.calls",
+    "usage.destination_seen",
+    "usage.user_window",
+    "usage.user_window.day",
+    "usage.user_window.day.amount",
+    "usage.user_window.day.calls",
+    "usage.user_window.day.start",
+    "usage.user_window.hour",
+    "usage.user_window.hour.amount",
+    "usage.user_window.hour.calls",
+    "usage.user_window.hour.start",
+];
+
+/// A stored row is read as a sealed one when its text holds `"sealed":`, and an exported record
+/// when it has the member. So no record in the clear may have a member of that name at any
+/// depth, nor a member that is a map, whose names are data: do not add one to the list here.
+#[test]
+fn no_record_has_a_member_named_sealed() {
+    let record = full_record();
+    // A member left out would not be looked at.
+    let shown = format!("{record:?}");
+    for unset in ["None", "[]", "false", "{}"] {
+        assert!(!shown.contains(unset), "a member is {unset}: {shown}");
+    }
+    // Each enum is written as a name: this does not compile for one that holds data. A new enum
+    // in a record belongs here too.
+    let _ = (
+        Decision::Deny as u8,
+        RecordKind::Decision as u8,
+        OutputLabel::Untrusted as u8,
+        UntrustedKind::Leaf as u8,
+        LimitKind::Calls as u8,
+        TenancyStep::PlatformStart as u8,
+    );
+    let mut found = Vec::new();
+    members("", &serde_json::to_value(&record).unwrap(), &mut found);
+    found.sort();
+    assert_eq!(found, RECORD_MEMBERS);
+    let json = String::from_utf8(attenuo_core::jcs::to_vec(&record).unwrap()).unwrap();
+    assert!(!json.contains("\"sealed\":"), "{json}");
+    // The same words in a value are escaped.
+    let mut quoted = record;
+    quoted.tool = r#""sealed":"#.into();
+    let json = String::from_utf8(attenuo_core::jcs::to_vec(&quoted).unwrap()).unwrap();
+    assert!(!json.contains("\"sealed\":"), "{json}");
+}
+
+/// A row that is not JSON is the verify's to report. It stops neither the signer nor a prune
+/// from finding the sealed entry above it.
+#[test]
+fn a_row_that_is_not_json_hides_no_sealed_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = open(&store(dir.path(), End::ClearAbove))
+        .with_checkpointing(issuer().detached_signer(), 1000);
+    drop_triggers(&log);
+    log.with_connection(|c| {
+        for table in ["audit", "tenant_audit"] {
+            let sql = format!("UPDATE {table} SET record_json = 'not json' WHERE seq = 1");
+            assert_eq!(c.execute(&sql, [])?, 1);
+        }
+        Ok(())
+    })
+    .unwrap();
+    refuses_every_prune(&log);
+    for err in [
+        log.checkpoint_signed(t0()).unwrap_err(),
+        log.chain_checkpoint_signed(&acme(), t0()).unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("is sealed"), "{err}");
     }
 }

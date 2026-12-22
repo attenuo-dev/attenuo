@@ -39,6 +39,10 @@ pub(super) struct Chain {
     pub(super) written: Mutex<Vec<KeyRecord>>,
     pub(super) lookups: AtomicU64,
     pub(super) lists: AtomicU64,
+    /// Fail the next list of the index keys.
+    pub(super) fail_list: AtomicBool,
+    /// Leave this index key out of the lists.
+    pub(super) left_out: Mutex<Option<String>>,
 }
 
 impl Chain {
@@ -88,6 +92,10 @@ impl ChainCommitments for Chain {
 
     fn index_keys(&self, tenant: &TenantId) -> Result<Vec<String>, AuditError> {
         self.lists.fetch_add(1, Ordering::SeqCst);
+        if self.fail_list.swap(false, Ordering::SeqCst) {
+            return Err(AuditError::Storage("the chain cannot be read".into()));
+        }
+        let left_out = self.left_out.lock().unwrap().clone();
         Ok(self
             .held
             .lock()
@@ -95,6 +103,7 @@ impl ChainCommitments for Chain {
             .keys()
             .filter(|(t, p, _)| t == tenant.as_str() && *p == KeyRowPurpose::Index)
             .map(|(_, _, id)| id.clone())
+            .filter(|id| left_out.as_ref() != Some(id))
             .collect())
     }
 }

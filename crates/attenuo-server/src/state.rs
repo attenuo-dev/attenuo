@@ -548,11 +548,7 @@ impl AppState {
         let issuer = load_issuer(config, &metrics)?;
         // Server DPoP nonces are keyed by the issuer's private key (see `crate::dpop`), or, for
         // an external signer, by its signature over a fixed message (ADR-0035).
-        let key_secret = zeroize::Zeroizing::new(
-            issuer
-                .secret_material()
-                .context("[issuer.vault]: the key's secret material could not be signed")?,
-        );
+        let key_secret = crate::external_signer::secret::key_secret(&issuer, None)?;
         let dpop = crate::dpop::Dpop::new(
             config.token.dpop,
             config.token.dpop_max_age_seconds,

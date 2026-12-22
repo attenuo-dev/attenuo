@@ -231,11 +231,15 @@ fn a_forget_as_the_keys_are_got_ready_gives_none() {
     let fx = Fx::new();
     let ring = Arc::new(fx.ring(ACME));
     ready(&fx, &ring);
-    let weak = Arc::downgrade(&ring);
-    *ring.hooks.before_use.lock().unwrap() = Some(Box::new(move || {
-        weak.upgrade().unwrap().drop_all_for_tests();
-    }));
-    assert!(matches!(ring.prepare_values(), Err(RingError::Dropped)));
+    // The keys alone, which leaves them in the cache, and a whole forget.
+    for drop_keys in [KeyRing::drop_all_for_tests, KeyRing::forget] {
+        let weak = Arc::downgrade(&ring);
+        *ring.hooks.before_use.lock().unwrap() = Some(Box::new(move || {
+            drop_keys(&weak.upgrade().unwrap());
+        }));
+        assert!(matches!(ring.prepare_values(), Err(RingError::Dropped)));
+        ready(&fx, &ring);
+    }
 }
 
 /// The operation the keys were got ready for goes on past the DEK's age, and stops only at
@@ -296,6 +300,55 @@ fn a_lookup_covers_the_index_keys_of_every_epoch() {
     }
     // A tenant with no index key has no stored tag.
     assert!(lookup(&fx.ring(GLOBEX), "alice", false).is_empty());
+}
+
+/// Nothing shortens the kept list: not a forget, not a chain that could not be read the
+/// first time, and not a list that leaves out a key read before.
+#[test]
+fn the_kept_list_of_index_keys_is_never_shorter() {
+    let mut fx = Fx::new();
+    let ring = fx.ring(ACME);
+    let first = ready(&fx, &ring).index_key_id().to_owned();
+    next_epoch(&fx);
+    ready(&fx, &ring);
+    let want = lookup(&ring, "alice", true);
+    assert_eq!(want.len(), 2);
+    ring.forget();
+    assert_eq!(lookup(&ring, "alice", false), want, "after a forget");
+
+    fx.restart();
+    let ring = fx.ring(ACME);
+    fx.chain.fail_list.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        ring.lookup_tags(TagField::Subject, "alice", false),
+        Err(RingError::Store(_))
+    ));
+    assert_eq!(lookup(&ring, "alice", false), want, "after a failed read");
+
+    *fx.chain.left_out.lock().unwrap() = Some(first);
+    assert_eq!(lookup(&ring, "alice", true), want, "a key left out");
+}
+
+/// A key that leaves the cache before it can be used fails the lookup, too.
+#[test]
+fn a_lookup_fails_when_an_index_key_leaves_the_cache() {
+    let mut fx = Fx::new();
+    let ring = fx.ring(ACME);
+    ready(&fx, &ring);
+    next_epoch(&fx);
+    ready(&fx, &ring);
+    drop(ring);
+    fx.restart();
+    let ring = fx.ring(ACME);
+    let cache = fx.cache.clone();
+    *ring.hooks.before_build.lock().unwrap() = Some(Box::new(move || {
+        cache.forget_tenant(ACME);
+    }));
+    assert!(matches!(
+        ring.lookup_tags(TagField::Subject, "alice", false),
+        Err(RingError::NotKept)
+    ));
+    assert_eq!(lookup(&ring, "alice", false).len(), 2);
 }
 
 /// Two index keys, then a process that holds neither, whose first key is damaged by `harm`.
