@@ -89,7 +89,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 
 ### Every BREAKING change since 0.6.0
 
-None yet.
+- Rust API: set `max_signatures_per_second` (to `None`) where `attenuo_server::config::VaultSignerSection` is built with a struct literal, add the arms `Throttled` and `MessageTooLarge` where `attenuo_token::SignerErrorKind` is matched exhaustively, and pass a `SignatureClass` to `Metrics::signer_request` and `signer_failing`. Config files and the HTTP API need no change for this.
 
 ## Upgrading from 0.5.0 to 0.6.0
 

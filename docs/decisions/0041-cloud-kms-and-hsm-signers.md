@@ -142,7 +142,7 @@ trait Backend: Send + Sync + 'static {
 }
 ```
 
-`Wanted` is `Latest` or a list of named versions; `Listing` holds every version the backend reported and the latest, so Vault's messages ("Vault lists version 1 kid ..., version 2 kid ...") and `"latest"` keep working. The first draft's `read_versions(wanted)` could not express either. The trait as built differs in a few places, listed in the [plan](../design/kms-signer-plan.md) under PR 2a.
+`Wanted` is `Latest` or a list of named versions; `Listing` holds every version the backend reported and the latest, so Vault's messages ("Vault lists version 1 kid ..., version 2 kid ...") and `"latest"` keep working. The first draft's `read_versions(wanted)` could not express either. The trait as built differs in a few places, listed in the [plan](../design/kms-signer-plan.md) under PR 2a and PR 2b.
 
 ### Rate limiting and priority classes
 
@@ -157,7 +157,7 @@ Every signature has a class: **audit** (checkpoints and anchors, on which every 
 
 ### Health and `/readyz`
 
-No health probes (a probe `Sign` costs quota and fills the KMS log). `/readyz` keeps `checks.signer`, now one value per class, without changing `ready`, and gains `checks.signer_credentials` (`ok`, `expiring`, `failing`) from the background credential refresh. `audit_unsigned_tail` already shows how close the log is to its bound.
+No health probes (a probe `Sign` costs quota and fills the KMS log). `/readyz` keeps `checks.signer`, with one more value per class (`checks.signer_audit`, `checks.signer_token`), without changing `ready`, and gains `checks.signer_credentials` (`ok`, `expiring`, `failing`) from the background credential refresh. `audit_unsigned_tail` already shows how close the log is to its bound.
 
 ### Per-backend mapping
 

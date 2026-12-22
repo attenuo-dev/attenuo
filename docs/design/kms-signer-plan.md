@@ -1,6 +1,6 @@
 # Cloud KMS and HSM signers: plan
 
-- Status: proposed, with [ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md). Built: PR 2a. Revised 2026-12-09 after an architecture review.
+- Status: proposed, with [ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md). Built: PR 1, PR 2a, PR 2b. Revised 2026-12-09 after an architecture review.
 - Date: 2026-12-09. Base: `main` at a5861082.
 - Shape: the KMS key signs the audit chain directly and certifies short-lived token keys made in memory; AWS KMS, Google Cloud KMS and PKCS#11 behind a backend-neutral core with priority classes and a rate limiter; hand-written HTTP clients; credentials from workload identity through one shared provider per connection.
 - Builds on: [ADR-0035](../decisions/0035-external-signer.md) and its Vault backend, [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) for tenant keys.
@@ -11,7 +11,7 @@ Section 1 lists what the work touches, read from the code. Section 2 lists the r
 
 | What | Where today | Becomes |
 |---|---|---|
-| Signer trait, error kinds | `attenuo-token/src/signer.rs` | Trait unchanged; `SignerErrorKind::Throttled` (PR 2b) |
+| Signer trait, error kinds | `attenuo-token/src/signer.rs` | Two methods with default bodies, `sign_class` and `is_deterministic`; `SignerErrorKind::Throttled` and `MessageTooLarge` (PR 2b) |
 | Self-test, secret material | `Issuer::self_test`, `Issuer::secret_material` (`issuer.rs`) | Equality check per backend; `secret_material_path` fallback (PR 2b) |
 | Runner, fail-fast, wait bound, pins, metrics | `vault_signer.rs` | `external_signer/core.rs` (PR 2a), classes and limiter (PR 2b) |
 | Vault calls; `429` as `Unavailable` | `vault_signer.rs` | `external_signer/vault.rs` (PR 2a); `429` as `Throttled` (PR 2b) |
@@ -19,7 +19,7 @@ Section 1 lists what the work touches, read from the code. Section 2 lists the r
 | Checkpoint keys, audit `kid` check | `IssuerKeys::checkpoint_keys`, `check_external_audit_kids` (skips file keys) | The audit key set; key history for every source (PR 4) |
 | JWKS | `IssuerKeys::jwks`, from the snapshot | Plus delegated keys from the store (PR 3) |
 | SigV4, S3 credentials | `sink.rs` (`sigv4_authorization`; `S3Deliver::from_config`) | `cloud/aws/sigv4.rs`, `cloud/aws/creds.rs` (PR 5) |
-| Tenant keys | `tenancy/keys.rs`: section cloned, one client, thread and window per tenant | Shared provider and limiter, per-tenant rate shares (PR 2b, PR 9a, PR 9b) |
+| Tenant keys | `tenancy/keys.rs`: section cloned, one client, thread and window per tenant | Per-tenant rate shares in the limiter (PR 2b); shared provider, and the limiter wired to the tenants (PR 9a, PR 9b) |
 | Egress | `tenancy/egress.rs` (`is_public` refuses `169.254.0.0/16`) | Start refused when `egress_allow` covers a credential endpoint (PR 5) |
 | Approval tokens | signed each time a granted approval is shown | Cached (PR 11) |
 
@@ -100,6 +100,48 @@ PR 12 (docs, runbooks, live runs) last
 - **Tests.** A token-class outage leaves checkpoints signing; an exhausted bucket fails token signatures at once and leaves the audit share; one tenant at its share cannot take another's; throttling opens only its class's window and a probe closes it; an over-long message counts nothing; a hedged in-memory signer passes with `secret_material_path` and is refused without it.
 - **Mutations.** Standard 4, 5, 6; give the audit class no reserve; let an over-long message open the window.
 - **Must not break.** The Vault suite except the `429` cases, which are updated and listed.
+- **As built.** `SignatureClass` is in `attenuo-token`; `external_signer/limiter.rs` holds the limiter and `external_signer/secret.rs` the secret from a file. The Vault suite had no `429` case, so none changed; one test changed because of the split windows (`vault_down_mints_nothing_fails_fast_and_the_server_recovers`: the first checkpoint after a failed token signature now asks Vault). Choices, and where the build differs from the scope above:
+  1. **The class.** `ExternalSigner::sign_class(class, message, deadline)` has a default body that calls `sign` or `sign_by`, so a signer written before it works. `DetachedSigner` signs as audit: it is what signs the checkpoints and anchors of every chain (the default one, the tenants', the platform's) and, on Postgres, the delivery rows, the key ceilings and the records of the digests in force. `Issuer` signs everything else, as token. A signature with no class is a token's.
+  2. **The order.** The message's length, then the window of the class, then the limiter, then the call. What one of them refuses was never asked, so it counts nothing as a failure and opens no window. A probe that finds no slot leaves the window as it was, and the next request is the probe.
+  3. **The bucket** holds one second's worth, so in any `t` seconds at most `rate` x (1 + `t`) requests are sent. An operator who sets the limit equal to a hard quota can pass it by a burst: the guide says to stay below. Each node has its own bucket, and a keys reload starts a new one, full. Reading the key at start and at a reload takes no slot.
+  4. **The minimum is 5.** The reserve is a fifth, at least 2, so 5 leaves 3 slots for tokens: what a start signs at once (the self-test's two signatures and the secret material), none of which waits. At 2 the token class would have nothing, and at 3 or 4 no server could start.
+  5. **Every request takes a slot**, a retry and the request after a credential read again included. When there is none for a retry, the signature ends with the error the service gave.
+  6. **The limiter's wait is inside the bound** of one signature (2,500 ms, and the audit log's signing budget). When the wait left less than one attempt's `timeout_ms` and no answer came in it, the result is `throttled` and opens no window: too little time was given to say that the service failed. The requests sent then are not in `signer_requests_total`.
+  7. **Tenant shares.** Each tenant earns credit at (unreserved rate) / tenants, up to one second of it, at least one slot. It starts with none, so registering again gains nothing. A tenant without credit may take only what the others' credit leaves. The promise needs at least as many unreserved slots a second as tenants, and an audit log that signs no more than its reserve; above that, tenants with credit compete for what there is.
+  8. **Wiring the tenants is left to PR 9a** (or an earlier step that turns tenancy on). A tenant's signer is made by `state::external_issuer(config, section, metrics)`, called from `tenancy/keys.rs`, which passes neither the tenant's name nor anything shared but the metrics, so each would get a limiter, and the whole rate, of its own. Until then `max_signatures_per_second` is refused with `[tenancy.vault]`, at the start of tenancy (`TenancySection::check_enabled`) and by `POST /admin/keys/reload`. The step must: make one `Limiter` per connection and keep it over keys reloads; pass it and the tenant's name to `external_signer::vault::connect`, which takes `Limiter::share(name)`; give the default tenant's and the platform chain's signers shares of the same limiter; refuse, or warn about, a limit whose unreserved part is below the number of tenants; and then remove `config::check_signature_limit` and its two calls.
+  9. **`secret_material_path` has no config key yet.** `external_signer::secret::key_secret(issuer, path)` is the seam, and `state.rs` calls it with `None`. The first backend that PR 0 finds not deterministic adds the key to its own section (PR 6, PR 8 or PR 10) by setting `Backend::DETERMINISTIC` to `false`. The file is read by the rules of a private key file, holds 32 to 4,096 bytes, and is used as it is. A file set for a deterministic key is refused, as it would not be read.
+  10. **`signer_message_too_large`** is `400 invalid_scope` for a token, as the other tokens that would be too large (`ChainError::TooLarge`), and the exchange is recorded as refused. For a message of the audit log it is `500 server_error`: nobody's request can mend it. It is not a value of `signer_requests_total`, since the service is never asked.
+  11. `Retry-After: 1` is new on every `503 signer_unavailable`; there was no such header before.
+  12. The log lines keep their text and gain a `class` field.
+  13. Each mutation was applied, the tests run, and the change reverted. Tests with no file named are unit tests of `external_signer`:
+
+      | Mutation | Tests that fail |
+      |---|---|
+      | Standard 4: a signature that does not verify is asked for again | `a_refusal_and_a_bad_signature_are_not_asked_again` |
+      | Standard 4: a `4xx` is asked for again | `a_refusal_and_a_bad_signature_are_not_asked_again`, `one_failed_request_is_retried` (`tests/vault_signer.rs`) |
+      | A `throttled` answer is asked for again | `a_throttled_service_closes_the_window_of_its_class`, `a_refusal_and_a_bad_signature_are_not_asked_again`, `a_vault_that_is_asked_too_often_is_not_asked_again` (`tests/vault_signer.rs`) |
+      | Vault's `429` is `unavailable` as before | `a_vault_that_is_asked_too_often_is_not_asked_again` (`tests/vault_signer.rs`) |
+      | Standard 5: both classes share one window | `a_failing_class_leaves_the_other_one_signing` and three more unit tests, `an_outage_of_one_class_leaves_the_other_signing` and two more (`tests/vault_signer.rs`) |
+      | `DetachedSigner` signs as token | `detached_signatures_are_of_the_audit_class`, `each_signature_is_asked_for_in_its_class` (`attenuo-token`) |
+      | Standard 6: a token signature waits for the bucket | `tokens_leave_the_reserve_and_are_refused_at_once`, `the_limiter_refuses_tokens_without_opening_a_window` and four more unit tests, `the_limit_holds_tokens_back_and_leaves_the_audit_log_its_part` (`tests/vault_signer.rs`) |
+      | Standard 6: the limiter's wait is added to the bound | `the_limiters_wait_is_part_of_the_bound`, `a_wait_that_leaves_too_little_time_opens_no_window` |
+      | Standard 6: an audit signature waits for a slot past its deadline | `an_audit_signature_waits_for_the_next_slot_and_not_past_its_deadline`, `the_limiters_wait_is_part_of_the_bound` and three more |
+      | The audit class has no reserve | `the_reserve_is_a_fifth_and_at_least_two`, `tokens_leave_the_reserve_and_are_refused_at_once`, `threads_together_never_get_more_than_the_rate` and six more |
+      | The audit reserve is lent to a tenant past its share | `a_tenant_at_its_share_leaves_the_others_theirs`, `the_reserve_is_a_fifth_and_at_least_two` and seven more |
+      | A tenant past its share takes another's credit | `a_tenant_at_its_share_leaves_the_others_theirs`, `signers_share_one_limiter` |
+      | A message that is too long opens the window | `a_message_too_long_counts_nothing` |
+      | A refusal by the limiter opens the window | `the_limiter_refuses_tokens_without_opening_a_window` and two more, `the_limit_holds_tokens_back_and_leaves_the_audit_log_its_part` (`tests/vault_signer.rs`) |
+      | An answer cut short by the limiter's wait opens the window | `a_wait_that_leaves_too_little_time_opens_no_window` |
+      | A probe without a slot leaves `probing` set | `a_probe_without_a_slot_leaves_the_next_one_to_probe` |
+      | A retry takes no slot | `a_retry_takes_a_slot`, `the_request_with_a_new_credential_takes_a_slot` |
+      | The request after a credential read again takes no slot | `the_request_with_a_new_credential_takes_a_slot` |
+      | A request the window refuses takes a slot | `a_probe_without_a_slot_leaves_the_next_one_to_probe` and seven more |
+      | A signer that is not deterministic is accepted without the file | `a_hedged_signer_needs_the_file` |
+      | A signer that says it is deterministic and is not passes the self-test | `a_hedged_signer_must_say_so_and_gives_no_secret_material` (`attenuo-token`) |
+      | The limit is accepted with `[tenancy.vault]`, at start | `the_enabled_checks` (`config::tenancy`) |
+      | The same, by a keys reload | `a_limit_the_tenants_do_not_share_is_refused` (`routes::keys`) |
+      | A limit below 5 is accepted | `the_section_is_checked_before_anything_is_read` |
+      | `/readyz` and the metrics take one class for the other | `signer_metrics_are_kept_by_class`, `an_outage_of_one_class_leaves_the_other_signing` (`tests/vault_signer.rs`) and three more |
 
 ### PR 3. Delegated token keys. Security review.
 
