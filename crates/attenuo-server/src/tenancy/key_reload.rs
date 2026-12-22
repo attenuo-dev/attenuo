@@ -322,6 +322,36 @@ fn settle_against(
     }
 }
 
+/// The answer of a tenant's keys reload held for its import, by the `code` of the hold.
+fn refused_import(code: &'static str, text: String) -> ApiError {
+    use attenuo_audit::tenant_import as import;
+    match code {
+        // Not written for now (the store could not take them): try again.
+        import::TENANT_IMPORT_PENDING => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            text,
+        )
+        .with_description("tenant_import_pending"),
+        import::TENANT_IMPORT_MISMATCH => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "tenant_import_mismatch",
+            text,
+        ),
+        import::TENANT_IMPORT_UNRECORDED => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "tenant_import_unrecorded",
+            text,
+        ),
+        import::TENANT_KEY_IMPORTED => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "tenant_key_imported",
+            text,
+        ),
+        other => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, other, text),
+    }
+}
+
 /// Reload the keys of `tenant` (a tenant other than the default) for the operator `who`, and
 /// answer as the default tenant's keys reload does, with `tenant` and `issuer` added:
 /// `signing_kid`, `previous_signing_kid` (`null` for a tenant that had no keys), `changed`,
@@ -480,15 +510,7 @@ pub async fn reload_tenant_keys(
                     text,
                 )
                 .with_description("tenant_chain_unjudged"),
-                // Not written for now (the store could not take them): try again.
-                KeyLoadError::Import(attenuo_audit::tenant_import::TENANT_IMPORT_PENDING, _) => {
-                    ApiError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "temporarily_unavailable",
-                        text,
-                    )
-                    .with_description(attenuo_audit::tenant_import::TENANT_IMPORT_PENDING)
-                }
+                KeyLoadError::Import(code, _) => refused_import(code, text),
                 KeyLoadError::NotInForce(_) => ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "tenant_keys_not_in_force",
