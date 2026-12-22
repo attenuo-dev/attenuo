@@ -159,7 +159,20 @@ pub(super) fn facts_in(
         default_at_head,
         default_pruned_after_head,
         import_markers: import_markers_in(tx)?,
+        imported_chains: imported_chains_in(tx)?,
     })
+}
+
+/// The chains of the imported form and where each one's own section starts, in name order.
+fn imported_chains_in(tx: &mut Tx<'_>) -> Result<Vec<(String, u64)>, AuditError> {
+    tx.query(
+        "SELECT tenant, v2_from_seq FROM chain_meta WHERE genesis_version = 1 \
+         ORDER BY tenant COLLATE \"C\"",
+        &[],
+    )?
+    .iter()
+    .map(|r| Ok((get(r, 0)?, u64::try_from(get::<i64>(r, 1)?).unwrap_or(0))))
+    .collect()
 }
 
 /// The import markers (`tenant_import:<tenant>`), key and value, in key order.
@@ -291,6 +304,45 @@ impl AuditTenancy for PostgresAudit {
         self.inner
             .store
             .platform_snapshot(|tx| facts_in(tx, &trust))
+    }
+
+    fn import_rows(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        first_own: u64,
+        twin: uuid::Uuid,
+    ) -> Result<crate::ImportRows, AuditError> {
+        crate::chains::tenant_chain(tenant)?;
+        let from = i64::try_from(first_own).unwrap_or(i64::MAX);
+        let (t, twin) = (tenant.as_str(), twin.to_string());
+        self.inner.store.platform_snapshot(|tx| {
+            let first_own = tx
+                .query_opt(
+                    concat!(
+                        "SELECT ",
+                        columns!(),
+                        " FROM tenant_audit WHERE tenant = $1 AND seq >= $2 AND seq <= \
+                         (SELECT seq FROM tenant_audit_heads WHERE tenant = $1) \
+                         ORDER BY seq LIMIT 1"
+                    ),
+                    &[&t, &from],
+                )?
+                .map(|r| entry_of(&r))
+                .transpose()?;
+            let rows = tx.query(
+                concat!(
+                    "SELECT ",
+                    columns!(),
+                    " FROM tenant_audit WHERE tenant = 'platform' AND record_id = $1 \
+                     ORDER BY seq"
+                ),
+                &[&twin],
+            )?;
+            Ok(crate::ImportRows {
+                first_own,
+                twin: first_with_id(&rows, &twin)?,
+            })
+        })
     }
 
     fn enable_mark(&self, marker: &TenancyMarker) -> Result<TenancyMarker, AuditError> {

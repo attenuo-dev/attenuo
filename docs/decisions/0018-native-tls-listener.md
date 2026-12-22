@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-11-24
-decision-makers: []
+status: accepted
+date: 2026-12-22
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -113,3 +113,7 @@ The decision above stands. A proxy that ends TLS in front of attenuo can now for
 ### Update 2026-11-25: certificate reload and handshake metrics
 
 The decision above stands, with one change: the files are no longer read only at start. `POST /admin/tls/reload` (`attenuo admin tls reload`) reads them again from the same paths and puts the new certificate in force for new connections, with the startup checks and a few more: the certificate's dates, no CA certificate first, the chain's length ([ADR-0023](0023-server-certificate-reload.md)). The consequence "a renewed certificate takes a restart" no longer holds. Failed handshakes are now counted in `tls_handshake_failures_total`, by a fixed reason.
+
+### Note 2026-12-22: text out of date at acceptance
+
+The console listener can serve TLS now. The admin and metrics listeners are still plain HTTP.

@@ -2140,23 +2140,47 @@ fn chain_json(chain: &attenuo_audit::ChainRef) -> Value {
     })
 }
 
-/// Whether a file verified as `chain` vouches for the form its header gives (`report` is
-/// the file's): only a file that verified, and for a chain started here one that starts at its
-/// genesis (seq 1, with the genesis value of that form). For an imported chain the file must
-/// hold the first of the chain's own rows, which must be its `tenant.import` record under a
-/// checkpoint of the tenant's own keys: a file that starts at seq 1 with the source's genesis
-/// value but ends below that row says nothing of where the import ended. Otherwise the form is
-/// only what the header states, and nothing signs the header.
-fn form_signed(chain: &attenuo_audit::ChainRef, report: &attenuo_audit::ExportReport) -> bool {
-    let meta = chain.meta();
-    let v2_from = meta.v2_from_seq();
-    let vouched = if meta.is_imported() {
-        report.first_seq.is_some_and(|f| f <= v2_from)
-            && report.last_seq.is_some_and(|l| v2_from <= l)
-    } else {
-        report.from_genesis
+/// Whether the signatures checked in a file prove the form its header gives `chain` (`report`
+/// is the file's, `ok` its whole answer, the shipped items included). Nothing signs the
+/// header, so a file that verified proves its form only with a verified checkpoint, and:
+///
+/// - a chain started here: from its genesis (seq 1, with the genesis value of that form). A
+///   checkpoint does not name the form, so one over later rows alone proves nothing of where
+///   the chain started;
+/// - an imported chain: where the import ended, by a checkpoint of the tenant's own keys over
+///   the first of the chain's own rows (its `tenant.import` record), and where the imported
+///   rows start (`base_seq`), by the source's genesis when that is 0, or by the header's
+///   anchor at `base_seq` under a key of the source's (`keys`).
+///
+/// Otherwise the form is only what the header states.
+fn form_signed(
+    chain: &attenuo_audit::ChainRef,
+    export: &attenuo_audit::Export,
+    report: &attenuo_audit::ExportReport,
+    keys: &attenuo_audit::CheckpointKeys,
+    ok: bool,
+) -> bool {
+    // The newest seq a checkpoint of the file covers, among the checkpoints that verified.
+    let Some(signed) = report.report.last_signed_seq else {
+        return false;
     };
-    report.report.ok && vouched
+    if !(ok && report.report.ok) {
+        return false;
+    }
+    let meta = chain.meta();
+    if !meta.is_imported() {
+        return report.from_genesis;
+    }
+    let v2_from = meta.v2_from_seq();
+    let end = report.first_seq.is_some_and(|f| f <= v2_from) && v2_from <= signed;
+    let base = if meta.base_seq() == 0 {
+        report.from_genesis
+    } else {
+        let anchor = export.header.as_ref().and_then(|h| h.anchor.as_ref());
+        report.from_anchor
+            && anchor.is_some_and(|a| a.through_seq == meta.base_seq() && keys.is_source(&a.kid))
+    };
+    end && base
 }
 
 /// The key files of `audit verify --file`: `--jwks`, and `--source-jwks` with
@@ -2292,7 +2316,6 @@ async fn audit_verify_files(
             .with_context(|| format!("{}", files[i].display()))?;
         let mut v = serde_json::to_value(&report)?;
         v["chain"] = chain_json(&chains[i]);
-        v["chain"]["form_signed"] = json!(form_signed(&chains[i], &report));
         add_checkpoint_spacing(&mut v, checks.expect_checkpoint_every);
         let mut file_ok = report.report.ok;
         if let Some((checkpoints, anchors)) = &shipped {
@@ -2303,6 +2326,10 @@ async fn audit_verify_files(
             v["shipped_anchors"] = serde_json::to_value(&anchors)?;
             v["ok"] = json!(file_ok);
         }
+        // Last: a file the shipped items disagree with proves nothing. They add no proof of
+        // their own either.
+        let signed = form_signed(&chains[i], export, &report, &keys, file_ok);
+        v["chain"]["form_signed"] = json!(signed);
         ok &= file_ok;
         reports.push(v);
     }
@@ -3231,58 +3258,287 @@ mod tests {
     }
 
     /// A file's report, as `verify_export_in` gives it, with `ok`, its first and last seq,
-    /// and whether it starts at its chain's genesis.
+    /// where it starts (`genesis`, `anchor` or `window`) and the newest seq a verified
+    /// checkpoint of it covers.
     fn file_report(
         ok: bool,
-        first: u64,
-        last: u64,
-        from_genesis: bool,
+        (first, last): (u64, u64),
+        start: &str,
+        signed: Option<u64>,
     ) -> attenuo_audit::ExportReport {
         serde_json::from_value(json!({
-            "entries": last - first + 1, "ok": ok, "first_bad_seq": null, "checkpoints": 1,
-            "last_signed_seq": last, "unsigned_tail": 0, "bad_checkpoints": [],
-            "first_seq": first, "last_seq": last, "from_genesis": from_genesis,
-            "truncated": false, "outside_range": 0, "unsigned_tail_rejected": false,
+            "entries": last - first + 1, "ok": ok, "first_bad_seq": null,
+            "checkpoints": u64::from(signed.is_some()), "last_signed_seq": signed,
+            "unsigned_tail": last - signed.unwrap_or(first - 1), "bad_checkpoints": [],
+            "first_seq": first, "last_seq": last, "from_genesis": start == "genesis",
+            "from_anchor": start == "anchor", "truncated": false, "outside_range": 0,
+            "unsigned_tail_rejected": false,
         }))
         .unwrap()
     }
 
-    /// A file vouches for the form its header gives only when it verified; a chain started
-    /// here needs the file to start at its genesis; an imported chain needs the file to hold
-    /// the first of its own rows, so a file from the source's genesis that ends below it does
-    /// not vouch for where the import ended.
+    /// An export whose header holds only an anchor through `anchor.0` signed by the key
+    /// `anchor.1`, or none: what [`form_signed`] reads of a file besides its report.
+    fn file_with_anchor(anchor: Option<(u64, &str)>) -> attenuo_audit::Export {
+        let mut header = attenuo_audit::ExportHeader::new(1, 9, "2026-12-01T00:00:00Z".into());
+        header.anchor = anchor.map(|(through, kid)| {
+            serde_json::from_value(json!({
+                "through_seq": through, "through_hash": "0", "prune_seq": through + 2,
+                "prune_entry_hash": "0", "previous_through_seq": null, "archive_sha256": null,
+                "at": "2026-12-01T00:00:00Z", "kid": kid, "signature": "",
+            }))
+            .unwrap()
+        });
+        attenuo_audit::parse_export(&attenuo_audit::header_line(&header)).unwrap()
+    }
+
+    /// The keys of a tenant (`own`) and of the store its chain was imported from (`source`),
+    /// as the command reads them, with their `kid`s.
+    fn own_and_source() -> (attenuo_audit::CheckpointKeys, String, String) {
+        let key = || {
+            attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+                issuer: "https://attenuo.test".into(),
+                audience: "attenuo".into(),
+                max_depth: 4,
+                default_ttl: time::Duration::minutes(5),
+            })
+        };
+        let (own, source) = (key(), key());
+        let of = |k: &attenuo_token::Issuer| {
+            use base64::Engine as _;
+            let pem = k.public_key_pem();
+            let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+            let der = base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .unwrap();
+            let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&der[der.len() - 32..]);
+            attenuo_audit::CheckpointKeys::from_jwks(&json!({"keys": [
+                {"kty": "OKP", "crv": "Ed25519", "kid": k.key_id(), "x": x}
+            ]}))
+            .unwrap()
+        };
+        let keys = attenuo_audit::CheckpointTrust::of_keys(&of(&own))
+            .with_source_keys(&of(&source))
+            .uncapped_keys();
+        (keys, own.key_id(), source.key_id())
+    }
+
+    /// The form of a chain started here is signed only by a file that verified, starts at the
+    /// chain's genesis and holds a checkpoint that verified. A file with no checkpoint (its
+    /// unsigned tail allowed) proves nothing, and neither does one over later rows.
     #[test]
-    fn a_file_vouches_for_its_form_only_when_it_verified_and_holds_what_pins_it() {
+    fn a_native_chains_form_is_signed_by_a_verified_checkpoint_from_its_genesis() {
+        let (keys, _, _) = own_and_source();
         let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
-        let native = attenuo_audit::ChainRef::of(&alpha);
-        // Imported rows 1 to 4, the tenant's own rows from 5.
-        let imported = attenuo_audit::ChainRef::with_meta(
-            &alpha,
-            attenuo_audit::ChainMeta::imported(0, 5).unwrap(),
-        )
-        .unwrap();
-        let (n, i, r) = (&native, &imported, file_report);
-        for (chain, report, want, case) in [
-            (n, r(true, 1, 9, true), true, "native, from genesis"),
-            (n, r(false, 1, 9, true), false, "native, failed"),
-            (n, r(true, 3, 9, false), false, "native, not from genesis"),
-            (
-                i,
-                r(true, 1, 4, true),
-                false,
-                "imported, below the boundary",
-            ),
-            (i, r(true, 1, 9, true), true, "imported, from seq 1 over it"),
-            (
-                i,
-                r(true, 4, 6, false),
-                true,
-                "imported, holds the boundary",
-            ),
-            (i, r(false, 4, 6, false), false, "imported, failed"),
-            (i, r(true, 6, 9, false), false, "imported, above it"),
+        let file = file_with_anchor(None);
+        for chain in [
+            attenuo_audit::ChainRef::of(&alpha),
+            attenuo_audit::ChainRef::default_chain(),
         ] {
-            assert_eq!(form_signed(chain, &report), want, "{case}");
+            for (report, ok, want, case) in [
+                (
+                    file_report(true, (1, 9), "genesis", Some(9)),
+                    true,
+                    true,
+                    "whole",
+                ),
+                (
+                    file_report(true, (1, 9), "genesis", Some(4)),
+                    true,
+                    true,
+                    "unsigned tail",
+                ),
+                (
+                    file_report(true, (1, 9), "genesis", None),
+                    true,
+                    false,
+                    "no checkpoint",
+                ),
+                (
+                    file_report(false, (1, 9), "genesis", Some(9)),
+                    true,
+                    false,
+                    "failed",
+                ),
+                (
+                    file_report(true, (1, 9), "genesis", Some(9)),
+                    false,
+                    false,
+                    "shipped failed",
+                ),
+                (
+                    file_report(true, (3, 9), "window", Some(9)),
+                    true,
+                    false,
+                    "a window",
+                ),
+                (
+                    file_report(true, (3, 9), "anchor", Some(9)),
+                    true,
+                    false,
+                    "after a prune",
+                ),
+            ] {
+                assert_eq!(
+                    form_signed(&chain, &file, &report, &keys, ok),
+                    want,
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// The form of an imported chain is signed only by a file that proves both ends of the
+    /// import: its end by a verified checkpoint over the first of the tenant's own rows, its
+    /// start by the source's genesis, or by the source's anchor at `base_seq`.
+    #[test]
+    fn an_imported_chains_form_is_signed_only_with_both_ends_of_the_import() {
+        let (keys, own, source) = own_and_source();
+        let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+        let imported = |base: u64, v2_from: u64| {
+            let meta = attenuo_audit::ChainMeta::imported(base, v2_from).unwrap();
+            attenuo_audit::ChainRef::with_meta(&alpha, meta).unwrap()
+        };
+        // Imported rows 1 to 4, or 3 to 4 after a prune through 2; the tenant's own from 5.
+        let (whole, pruned) = (imported(0, 5), imported(2, 5));
+        let r = |ok, range, start, signed| file_report(ok, range, start, signed);
+        let none = || file_with_anchor(None);
+        let at = |seq: u64, kid: &str| file_with_anchor(Some((seq, kid)));
+        for (chain, file, report, ok, want, case) in [
+            (
+                &whole,
+                none(),
+                r(true, (1, 9), "genesis", Some(9)),
+                true,
+                true,
+                "whole",
+            ),
+            (
+                &whole,
+                none(),
+                r(true, (1, 9), "genesis", Some(5)),
+                true,
+                true,
+                "signed at 5",
+            ),
+            (
+                &whole,
+                none(),
+                r(true, (1, 9), "genesis", Some(4)),
+                true,
+                false,
+                "signed at 4",
+            ),
+            (
+                &whole,
+                none(),
+                r(true, (1, 9), "genesis", None),
+                true,
+                false,
+                "no checkpoint",
+            ),
+            (
+                &whole,
+                none(),
+                r(false, (1, 9), "genesis", Some(9)),
+                true,
+                false,
+                "failed",
+            ),
+            (
+                &whole,
+                none(),
+                r(true, (1, 9), "genesis", Some(9)),
+                false,
+                false,
+                "shipped failed",
+            ),
+            (
+                &whole,
+                none(),
+                r(true, (1, 4), "genesis", Some(4)),
+                true,
+                false,
+                "imported rows",
+            ),
+            (
+                &whole,
+                none(),
+                r(true, (4, 6), "window", Some(6)),
+                true,
+                false,
+                "over the end",
+            ),
+            (
+                &whole,
+                none(),
+                r(true, (5, 9), "window", Some(9)),
+                true,
+                false,
+                "own rows",
+            ),
+            (
+                &whole,
+                none(),
+                r(true, (6, 9), "window", Some(9)),
+                true,
+                false,
+                "above the end",
+            ),
+            (
+                &pruned,
+                at(2, &source),
+                r(true, (3, 9), "anchor", Some(9)),
+                true,
+                true,
+                "pruned",
+            ),
+            (
+                &pruned,
+                at(2, &own),
+                r(true, (3, 9), "anchor", Some(9)),
+                true,
+                false,
+                "own anchor",
+            ),
+            (
+                &pruned,
+                at(3, &source),
+                r(true, (4, 9), "anchor", Some(9)),
+                true,
+                false,
+                "above it",
+            ),
+            (
+                &pruned,
+                at(2, &source),
+                r(true, (3, 9), "window", Some(9)),
+                true,
+                false,
+                "unproved",
+            ),
+            (
+                &pruned,
+                none(),
+                r(true, (3, 9), "window", Some(9)),
+                true,
+                false,
+                "no anchor",
+            ),
+            (
+                &pruned,
+                none(),
+                r(true, (1, 9), "genesis", Some(9)),
+                true,
+                false,
+                "not pruned",
+            ),
+        ] {
+            assert_eq!(
+                form_signed(chain, &file, &report, &keys, ok),
+                want,
+                "{case}"
+            );
         }
     }
 

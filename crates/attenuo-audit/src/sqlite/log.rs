@@ -1312,9 +1312,21 @@ impl Inner {
         if let Err(e) = self.single.refuse_if_latched() {
             return Err(GroupsFailure::NotCommitted(e, records_back(groups)));
         }
-        // An operator's acknowledgement found at open goes into the log first (ADR-0038).
-        if let Err(e) = self.record_acknowledgements(conn) {
-            return Err(GroupsFailure::NotCommitted(e, records_back(groups)));
+        // An operator's acknowledgement found at open goes into the log first (ADR-0038). A
+        // tenant's chain that cannot take its own refuses its records; a batch that holds
+        // other chains too is tried again chain by chain, and those go on.
+        if groups
+            .iter()
+            .any(|g| self.single.ack_pending(g.chain.tenant()))
+        {
+            let ready = self.record_acknowledgements(conn).and_then(|()| {
+                groups
+                    .iter()
+                    .try_for_each(|g| self.single.refuse_if_ack_pending(g.chain.tenant()))
+            });
+            if let Err(e) = ready {
+                return Err(GroupsFailure::NotCommitted(e, records_back(groups)));
+            }
         }
         // Declared before the transaction, so an early return rolls back before releasing it.
         let gate = self.gate.hold();
@@ -2818,7 +2830,7 @@ impl SqliteAudit {
             // signer pass or prune; if that fails, the next append tries again, and nothing is
             // signed or pruned until it is in.
             if !super::latch_marker::read_acknowledgements(&conn)?.is_empty() {
-                self.inner.single.set_ack_pending(true);
+                self.inner.single.acks_found();
                 if let Err(e) = self.inner.record_acknowledgements(&mut conn) {
                     tracing::error!(
                         error = %e,

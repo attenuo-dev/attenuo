@@ -378,7 +378,9 @@ fn kids_digest(signing: &str, mut kids: Vec<String>) -> String {
 
 /// The keys digest of the tenant `name`'s `entry` in the keyring, from `source`: of the keys
 /// in force (loaded from files or from Vault), or of the keys it read and holds while its
-/// chain is not judged ([`crate::tenancy::keys::Unjudged`]); [`UNREADABLE`] for a tenant
+/// chain is not judged or its import is not finished ([`crate::tenancy::keys::Unjudged`]): the
+/// digests compare the nodes' files, and a hold comes from the store they share, so a node
+/// that holds the tenant and a leader that serves it with the same key files agree; [`UNREADABLE`] for a tenant
 /// whose keys could not be read, or not in time (a key file that cannot be read or is not a
 /// key, Vault's answer); [`NOKEY`] for a tenant whose keys were refused as another's (another tenant's, or the
 /// imported store's), held
@@ -391,14 +393,15 @@ pub(crate) fn tenant_keys_digest(
     use crate::tenancy::keys::KeyLoadError;
     match entry.keys() {
         Ok(keys) => keys_digest(&keys),
-        Err(KeyLoadError::Unjudged(held)) => held.read_digest().unwrap_or(NOKEY).to_owned(),
+        Err(KeyLoadError::Unjudged(held) | KeyLoadError::Import(_, held)) => {
+            held.read_digest().unwrap_or(NOKEY).to_owned()
+        }
         Err(KeyLoadError::File(..) | KeyLoadError::Signer(_)) if !has_key(source, name) => {
             NOKEY.to_owned()
         }
         Err(KeyLoadError::File(..) | KeyLoadError::Signer(_)) => UNREADABLE.to_owned(),
-        // Keys refused as another's: a key another tenant holds, or a key of the store this
-        // tenant was imported from. None of them is in force.
-        Err(KeyLoadError::Shared(_) | KeyLoadError::Import(..)) => NOKEY.to_owned(),
+        // Keys refused as another's: none of them is in force.
+        Err(KeyLoadError::Shared(_)) => NOKEY.to_owned(),
         // Only for a tenant with a kept digest, which stands for it ([`settle_keys`]).
         Err(KeyLoadError::NotInForce(_)) => UNREADABLE.to_owned(),
     }
@@ -1472,7 +1475,16 @@ pub(crate) async fn promote(
     let _ = (term, epoch, rollback_check);
     finish_platform(state, platform).await?;
     state.leadership.keys_in_force();
-    write_held(state, held, true).await
+    write_held(state, held, true).await?;
+    finish_imports(state).await
+}
+
+/// The last step of a takeover ([`crate::tenancy::imports::finish_takeover`]): nothing of a
+/// takeover refused for its digests is written, since those were compared before.
+async fn finish_imports(state: &Arc<AppState>) -> Result<(), String> {
+    state
+        .blocking(crate::tenancy::imports::finish_takeover)
+        .await
 }
 
 /// Put the platform key the takeover read on the platform chain
@@ -1761,7 +1773,7 @@ async fn promote_on_postgres(
         reloads = ?reloaded,
         "promotion recorded (cluster.promote); the digests in force are this node's"
     );
-    Ok(())
+    finish_imports(state).await
 }
 
 /// Keep the tenants' keys digests of `in_force` (the newest record of the digests in force,
@@ -3538,6 +3550,26 @@ mod tests {
         assert_eq!(
             tenant_keys_digest(&files, "acme", &TenantKeys::for_tests(Err(held))),
             keys_digest(&k2)
+        );
+        // A tenant held for its import reports what its key files give, as the leader that
+        // serves it does; one refused its source's key holds no key of its own.
+        use attenuo_audit::tenant_import as import;
+        for code in [
+            import::TENANT_IMPORT_PENDING,
+            import::TENANT_IMPORT_MISMATCH,
+            import::TENANT_IMPORT_UNRECORDED,
+        ] {
+            let held = KeyLoadError::Import(code, Unjudged::of("held".into(), Some(&k1)));
+            assert_eq!(
+                tenant_keys_digest(&files, "acme", &TenantKeys::for_tests(Err(held))),
+                loaded(&k1),
+                "{code}"
+            );
+        }
+        let source = KeyLoadError::Import(import::TENANT_KEY_IMPORTED, "its source's".into());
+        assert_eq!(
+            tenant_keys_digest(&files, "acme", &TenantKeys::for_tests(Err(source))),
+            NOKEY
         );
         let none = KeyLoadError::Unjudged("held".into());
         assert_eq!(

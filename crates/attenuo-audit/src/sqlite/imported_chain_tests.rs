@@ -144,7 +144,9 @@ fn an_imported_chain_is_held_to_its_form_by_the_file() {
 
     // The tenant's own rows go on at seq 8, naming it; a version 1 checkpoint is refused from
     // then on, and an imported anchor too.
-    let eight = log.chain_append(&a, record(9), PLAIN).unwrap();
+    let eight = log
+        .chain_append(&a, the_import_record(&log, &a, &source_issuer), PLAIN)
+        .unwrap();
     assert_eq!(eight.seq, 8);
     refused(
         &log,
@@ -176,7 +178,8 @@ fn the_rows_of_an_imported_chain_keep_its_form() {
     let keys = checkpoint_keys(&[&source_issuer, &target]);
     let a = t("chain-a");
     log.chain_import(&a, &import, &keys).unwrap();
-    log.chain_append(&a, record(9), PLAIN).unwrap();
+    log.chain_append(&a, the_import_record(&log, &a, &source_issuer), PLAIN)
+        .unwrap();
 
     // The form, by the table's checks: a version 1 chain's genesis is the default chain's.
     refused(
@@ -362,7 +365,9 @@ fn the_bound_of_an_append_counts_from_the_imported_head() {
     switch.set(SwitchMode::Down);
     // The most entries an ordinary append leaves past the newest checkpoint.
     let bound = ordinary_tail_limit(every) - 1;
-    let mut written = 0;
+    log.chain_append(&a, the_import_record(&log, &a, &source_issuer), PLAIN)
+        .unwrap();
+    let mut written = 1;
     let refused = loop {
         assert!(written < 50, "no bound");
         match log.chain_append(&a, record(100 + i64::try_from(written).unwrap()), PLAIN) {
@@ -455,7 +460,16 @@ fn a_forged_imported_section_holds_up_the_tenants_first_row() {
         ),
     )
     .unwrap();
+    // With no import marker the store takes nothing.
     let r = log.chain_append(&victim, record(9), PLAIN);
+    assert!(
+        matches!(&r, Err(AuditError::Tenancy { code, .. })
+            if *code == crate::tenant_import::TENANT_IMPORT_UNRECORDED),
+        "{r:?}"
+    );
+    // With a marker forged too, the file still refuses the first own row.
+    let first = the_import_record(&log, &victim, &source_issuer);
+    let r = log.chain_append(&victim, first.clone(), PLAIN);
     assert!(
         matches!(&r, Err(e) if e.to_string().contains("needs the checkpoint of its head")),
         "{r:?}"
@@ -470,7 +484,7 @@ fn a_forged_imported_section_holds_up_the_tenants_first_row() {
          signature FROM tenant_checkpoints WHERE tenant = 'chain-a' AND seq = 2",
     )
     .unwrap();
-    log.chain_append(&victim, record(9), PLAIN).unwrap();
+    log.chain_append(&victim, first, PLAIN).unwrap();
     let report = log.chain_verify_signed(&victim, &keys).unwrap();
     assert!(!report.ok, "{report:?}");
     assert!(
@@ -548,7 +562,8 @@ fn a_source_key_vouches_for_the_imported_section_only() {
     let trust = crate::CheckpointTrust::of_keys(&checkpoint_keys(&[&target]))
         .with_source_keys(&source_keys);
     log.chain_apply_trust(&a, trust.clone()).unwrap();
-    assert_eq!(log.chain_append(&a, record(9), PLAIN).unwrap().seq, 7);
+    let first = the_import_record(&log, &a, &source_issuer);
+    assert_eq!(log.chain_append(&a, first, PLAIN).unwrap().seq, 7);
     log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
         .unwrap();
     let eight = log.chain_append(&a, record(10), PLAIN).unwrap();
@@ -614,7 +629,8 @@ fn a_repeated_checkpoint_is_ignored_only_when_it_is_the_same() {
     let keys = checkpoint_keys(&[&source_issuer, &target]);
     let a = t("chain-a");
     log.chain_import(&a, &import, &keys).unwrap();
-    log.chain_append(&a, record(9), PLAIN).unwrap();
+    log.chain_append(&a, the_import_record(&log, &a, &source_issuer), PLAIN)
+        .unwrap();
     let again = |hash: &str| {
         format!(
             "INSERT INTO tenant_checkpoints SELECT tenant, seq, {hash}, at, kid, signature \
@@ -714,8 +730,7 @@ fn an_imported_chains_export_names_its_form_and_needs_the_source_keys() {
     let trust = crate::CheckpointTrust::of_keys(&checkpoint_keys(&[&target]))
         .with_source_keys(&source_keys);
     log.chain_apply_trust(&a, trust.clone()).unwrap();
-    let head = import.entries.last().unwrap();
-    log.chain_append(&a, the_import_record(&a, head), PLAIN)
+    log.chain_append(&a, the_import_record(&log, &a, &source_issuer), PLAIN)
         .unwrap();
     log.chain_append(&a, record(9), PLAIN).unwrap();
     log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
@@ -824,24 +839,223 @@ fn an_imported_chains_export_names_its_form_and_needs_the_source_keys() {
     }
 }
 
-/// The tenant chain's `tenant.import` record of an import whose source head is `head`, as the
-/// server writes it at `v2_from_seq`.
-fn the_import_record(tenant: &TenantId, head: &crate::AuditEntry) -> attenuo_core::DecisionRecord {
-    use crate::tenant_import::{import_record, ImportRecord, TenantImportMarker};
-    let at = time::OffsetDateTime::now_utc();
-    let marker = TenantImportMarker {
-        state: crate::tenant_import::IMPORT_MARKER_DONE.into(),
-        source_head_seq: head.seq,
-        source_head_hash: head.entry_hash.clone(),
-        source_digest: "cd".repeat(32),
-        source_kids: vec!["source".into()],
-        source_jwks: serde_json::json!({ "keys": [] }),
-        operator: "ops".into(),
-        at,
-        tenant_record_id: uuid::Uuid::new_v4(),
-        platform_record_id: uuid::Uuid::new_v4(),
+/// The tenant chain's `tenant.import` record of the import into `tenant` from `source`, whose
+/// import marker is written into the file as the import writes it: the first record the store
+/// takes at `v2_from_seq`.
+fn the_import_record(
+    log: &SqliteAudit,
+    tenant: &TenantId,
+    source: &attenuo_token::Issuer,
+) -> attenuo_core::DecisionRecord {
+    use crate::tenant_import::{import_record, marker_for_tests, ImportRecord};
+    let marker = marker_for_tests(&log.chain_head(tenant).unwrap().unwrap(), source);
+    exec(
+        log,
+        &format!(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:{tenant}', '{}')",
+            marker.to_text()
+        ),
+    )
+    .unwrap();
+    import_record(&marker, tenant, ImportRecord::Tenant, marker.at)
+}
+
+/// The single-writer latch closed on an imported chain whose own section is still empty, and
+/// acknowledged: the next store writes the chain's `tenant.import` record first and the
+/// record of the acknowledgement after it, and every chain is written again.
+#[test]
+fn an_acknowledged_latch_writes_the_import_record_first() {
+    use super::{Acknowledged, SingleWriterAck};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attenuo.sqlite");
+    let (source_issuer, import) = source(false);
+    let a = t("chain-a");
+    let head = import.entries.last().unwrap().seq;
+    let first = {
+        let ours = SqliteAudit::open(&path)
+            .unwrap()
+            .with_single_writer()
+            .unwrap();
+        ours.append(record(0)).unwrap();
+        // Another process imports the chain while this one runs.
+        let theirs = SqliteAudit::open(&path).unwrap();
+        theirs
+            .chain_import(&a, &import, &checkpoint_keys(&[&source_issuer]))
+            .unwrap();
+        let first = the_import_record(&theirs, &a, &source_issuer);
+        assert!(matches!(
+            ours.chain_append(&a, first.clone(), PLAIN),
+            Err(AuditError::SingleWriterLatched { .. })
+        ));
+        first
     };
-    import_record(&marker, tenant, ImportRecord::Tenant, at)
+    let r = super::single_writer_latch(&path, SingleWriterAck::Head(head)).unwrap();
+    assert_eq!(r.outcome, Acknowledged::Acknowledged);
+    let again = SqliteAudit::open(&path)
+        .unwrap()
+        .with_single_writer()
+        .unwrap();
+    let own = again.chain_range(&a, head + 1, 10).unwrap();
+    assert_eq!(own.len(), 2, "{own:?}");
+    assert_eq!(own[0].record.id, first.id);
+    assert_eq!(own[1].record.tool, super::ACKNOWLEDGE_TOOL);
+    again.chain_append(&a, record(1), PLAIN).unwrap();
+    again.append(record(2)).unwrap();
+    assert!(again.chain_verify(&a).unwrap().ok);
+}
+
+/// An acknowledgement that names an imported chain with no import marker, whose own section
+/// takes no record: the other chains go on, their acknowledgements written, their records and
+/// checkpoints too. That chain takes nothing, its acknowledgement stays pending, and it is
+/// written after the import record once the store finds the marker again.
+#[test]
+fn one_imports_acknowledgement_stops_no_other_chain() {
+    use super::{Acknowledged, SingleWriterAck};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attenuo.sqlite");
+    let (source_issuer, import) = source(false);
+    let (a, b) = (t("chain-a"), t("chain-b"));
+    let head = import.entries.last().unwrap().seq;
+    let open = || {
+        SqliteAudit::open(&path)
+            .unwrap()
+            .with_single_writer()
+            .unwrap()
+            .with_checkpointing(issuer().detached_signer(), 0)
+    };
+    let acks = |r: &super::SingleWriterReport| (r.outcome, r.pending_acknowledgements);
+    {
+        let ours = open();
+        ours.append(record(0)).unwrap();
+        ours.chain_append(&b, record(0), PLAIN).unwrap();
+        let theirs = SqliteAudit::open(&path).unwrap();
+        theirs
+            .chain_import(&a, &import, &checkpoint_keys(&[&source_issuer]))
+            .unwrap();
+        assert!(matches!(
+            ours.chain_append(&a, record(1), PLAIN),
+            Err(AuditError::SingleWriterLatched { .. }) | Err(AuditError::Tenancy { .. })
+        ));
+    }
+    let latched = super::single_writer_latch(&path, SingleWriterAck::Show).unwrap();
+    if latched.marker.is_none() {
+        // The import's own rule refused the append before the latch looked: plant the latch
+        // the other process's write would have closed.
+        plant_latch(&path, &a, head);
+    }
+    let r = super::single_writer_latch(&path, SingleWriterAck::Head(head)).unwrap();
+    assert_eq!(acks(&r), (Acknowledged::Acknowledged, 1));
+    let own = |log: &SqliteAudit| log.chain_range(&a, head + 1, 10).unwrap();
+    let pending = || {
+        super::single_writer_latch(&path, SingleWriterAck::Show)
+            .unwrap()
+            .pending_acknowledgements
+    };
+    let default_head = {
+        // The default chain moves under this store too, so both chains are acknowledged.
+        let ours = open();
+        ours.append(record(1)).expect("the default chain goes on");
+        ours.chain_append(&b, record(1), PLAIN)
+            .expect("another tenant's chain goes on");
+        let e = ours.chain_append(&a, record(2), PLAIN).unwrap_err();
+        assert!(matches!(e, AuditError::Tenancy { .. }), "{e}");
+        let cp = ours.checkpoint_signed(time::OffsetDateTime::now_utc());
+        cp.expect("the default chain is signed");
+        // One batch with all three chains: only the imported one's record is refused.
+        let batch = [None, Some(&a), Some(&b)].map(|t| {
+            let chain = t.map_or_else(crate::ChainRef::default_chain, crate::ChainRef::of);
+            let stamped = chain.stamp(record(7)).unwrap();
+            (chain, vec![stamped], vec![false])
+        });
+        let conn = ours.inner.conn.lock().unwrap();
+        let out = ours.inner.append_chains(conn, batch.into(), false);
+        assert_eq!(
+            out.iter().map(|r| r[0].is_ok()).collect::<Vec<_>>(),
+            [true, false, true],
+            "{out:?}"
+        );
+        let theirs = SqliteAudit::open(&path).unwrap();
+        theirs.append(record(3)).unwrap();
+        assert!(matches!(
+            ours.append(record(4)),
+            Err(AuditError::SingleWriterLatched { .. })
+        ));
+        assert!(own(&ours).is_empty());
+        theirs.head().unwrap().unwrap().seq
+    };
+    let r = super::single_writer_latch(&path, SingleWriterAck::Head(default_head)).unwrap();
+    assert_eq!(acks(&r), (Acknowledged::Acknowledged, 2));
+    {
+        let ours = open();
+        let newest = ours.head().unwrap().unwrap();
+        assert_eq!(newest.record.tool, super::ACKNOWLEDGE_TOOL);
+        ours.append(record(5)).unwrap();
+        assert!(own(&ours).is_empty());
+    }
+    assert_eq!(pending(), 1, "the imported chain's stays");
+    // The marker is back: the store's next open writes the record, after the import's.
+    let first = the_import_record(&SqliteAudit::open(&path).unwrap(), &a, &source_issuer);
+    let ours = open();
+    let own = own(&ours);
+    assert_eq!(own.len(), 2, "{own:?}");
+    assert_eq!(own[0].record.id, first.id);
+    assert_eq!(own[1].record.tool, super::ACKNOWLEDGE_TOOL);
+    assert_eq!(pending(), 0);
+    ours.chain_append(&a, record(6), PLAIN).unwrap();
+    assert!(ours.chain_verify(&a).unwrap().ok);
+    assert!(ours.chain_verify(&b).unwrap().ok);
+}
+
+/// A tenant's chain that cannot take its acknowledgement for another reason takes no other
+/// record either, and the default chain goes on; its next append writes the acknowledgement
+/// first once the store takes it.
+#[test]
+fn a_chain_whose_acknowledgement_waits_takes_no_other_record() {
+    use super::SingleWriterAck;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attenuo.sqlite");
+    let b = t("chain-b");
+    let theirs = SqliteAudit::open(&path).unwrap();
+    theirs.append(record(0)).unwrap();
+    theirs.chain_append(&b, record(0), PLAIN).unwrap();
+    plant_latch(&path, &b, 1);
+    super::single_writer_latch(&path, SingleWriterAck::Head(1)).unwrap();
+    exec(
+        &theirs,
+        &format!(
+            "CREATE TRIGGER no_ack BEFORE INSERT ON tenant_audit \
+             WHEN json_extract(NEW.record_json, '$.tool') = '{}' \
+             BEGIN SELECT RAISE(ABORT, 'not now'); END",
+            super::ACKNOWLEDGE_TOOL
+        ),
+    )
+    .unwrap();
+    let ours = SqliteAudit::open(&path)
+        .unwrap()
+        .with_single_writer()
+        .unwrap();
+    ours.append(record(1)).unwrap();
+    let e = ours.chain_append(&b, record(2), PLAIN).unwrap_err();
+    assert!(e.to_string().contains("not now"), "{e}");
+    assert_eq!(ours.chain_range(&b, 2, 10).unwrap().len(), 0);
+    exec(&theirs, "DROP TRIGGER no_ack").unwrap();
+    ours.chain_append(&b, record(3), PLAIN).unwrap();
+    let own = ours.chain_range(&b, 2, 10).unwrap();
+    assert_eq!(own.len(), 2, "{own:?}");
+    assert_eq!(own[0].record.tool, super::ACKNOWLEDGE_TOOL);
+}
+
+/// The marker a latch on `chain`'s head leaves in the file.
+fn plant_latch(path: &std::path::Path, chain: &TenantId, found: u64) {
+    let marker = serde_json::json!({
+        "expected_seq": 0, "expected_hash": zeros(), "found_seq": found,
+        "found_hash": zeros(), "at": "2026-12-01T00:00:00Z", "chain": chain.as_str(),
+    });
+    exec(
+        &SqliteAudit::open(path).unwrap(),
+        &format!("INSERT INTO audit_meta (key, value) VALUES ('single_writer_latch', '{marker}')"),
+    )
+    .unwrap();
 }
 
 /// An export file's text: `header`, then `entries`, then `checkpoints`.
@@ -896,12 +1110,8 @@ fn moved() -> Moved {
     let trust = crate::CheckpointTrust::of_keys(&checkpoint_keys(&[&target]))
         .with_source_keys(&source_keys);
     log.chain_apply_trust(&a, trust.clone()).unwrap();
-    log.chain_append(
-        &a,
-        the_import_record(&a, import.entries.last().unwrap()),
-        PLAIN,
-    )
-    .unwrap();
+    log.chain_append(&a, the_import_record(&log, &a, &source), PLAIN)
+        .unwrap();
     log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
         .unwrap();
     log.chain_append(&a, record(9), PLAIN).unwrap();
@@ -1013,7 +1223,13 @@ fn a_file_forged_with_the_source_key_fails_at_the_boundary() {
     assert!(verifies(&m.chain, &honest, &keys));
     let mut entries = honest.entries.clone();
     let prev = entries[5].clone();
-    let mut forged = the_import_record(&m.a, &prev);
+    let marker = crate::tenant_import::marker_for_tests(&prev, &m.source);
+    let mut forged = crate::tenant_import::import_record(
+        &marker,
+        &m.a,
+        crate::tenant_import::ImportRecord::Tenant,
+        marker.at,
+    );
     forged.tenant = Some(m.a.as_str().into());
     let row = crate::AuditEntry::next_in(&m.chain, Some(&prev), forged);
     entries[6] = row.clone();
@@ -1187,12 +1403,8 @@ fn an_imported_anchor_signed_by_an_ordinary_key_fails() {
     let trust = crate::CheckpointTrust::of_keys(&checkpoint_keys(&[&target]))
         .with_source_keys(&source_keys);
     log.chain_apply_trust(&a, trust.clone()).unwrap();
-    log.chain_append(
-        &a,
-        the_import_record(&a, import.entries.last().unwrap()),
-        PLAIN,
-    )
-    .unwrap();
+    log.chain_append(&a, the_import_record(&log, &a, &source_issuer), PLAIN)
+        .unwrap();
     log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
         .unwrap();
     let chain =

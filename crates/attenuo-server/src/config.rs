@@ -1002,8 +1002,8 @@ pub struct IssuerSection {
 }
 
 /// `[issuer.vault]`: sign with an Ed25519 key of HashiCorp Vault's Transit secrets engine
-/// (ADR-0035, `crate::vault_signer`). Holds no secret: the Vault token is read from the
-/// variable `token_env` names or the file `token_path` names.
+/// (ADR-0035, `crate::external_signer::vault`). Holds no secret: the Vault token is read from
+/// the variable `token_env` names or the file `token_path` names.
 ///
 /// `token_env` should be a variable's name, but a token can be written there by mistake, so it
 /// is never shown: `Debug` prints `[redacted]`, and serialization writes `sha256:<hex>` of it,

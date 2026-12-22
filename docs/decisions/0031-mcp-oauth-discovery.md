@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-11-29
-decision-makers: []
+status: accepted
+date: 2026-12-22
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -250,3 +250,7 @@ Follow-ups, not in this change:
 - Per-upstream `resource_name`.
 - An audience per MCP endpoint (RFC 8707): done in [ADR-0032](0032-resource-indicators.md).
 - Support for a `public_url` with a path.
+
+### Note 2026-12-22: text out of date at acceptance
+
+With a `[[wag_issuers]]` entry the metadata also lists the grant of ADR-0042.
