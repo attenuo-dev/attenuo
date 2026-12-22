@@ -586,6 +586,8 @@ async fn expired_approval_is_gated() {
         .admin_get(&format!("/admin/approvals/{}", g.approval_id))
         .await;
     assert_eq!(shown["expired"], true);
+    assert_eq!(shown["state"], "granted");
+    assert!(shown.get("approval_token").is_none(), "{shown}");
     // The refused grant counts as expired; the granted one that lapsed unused does not
     // (expiry is not a state, nothing sees it go).
     assert_eq!(metric(&h, "attenuo_approvals_expired_total"), 1);

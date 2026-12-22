@@ -175,6 +175,26 @@ PR 12 (docs, runbooks, live runs) last
 - **Tests.** Two polls sign once; a key reload signs again; a revoked or expired approval shows no token.
 - **Mutations.** Serve a cached token after a key reload.
 - **Must not break.** The approval token's bytes and lifetime.
+- **As built.** `crates/attenuo-server/src/approval_tokens.rs` (`ApprovalTokens`), asked by `approval_body` in `routes/approvals.rs`, the one place that shows a token (the grant's answer and both `GET`s; the list never carries one). No schema change and no setting.
+  1. The approval is read from the store on every request, and the caller, a hold, the state and the expiry are checked as before. Only then is a kept token looked up. So what is kept decides nothing about who may see a token.
+  2. An entry holds the token, its `exp` and a digest of all it was signed from: the generation of the keys in force, the signing `kid`, `iss`, `aud` and every field of the grant. It is used only when the digest is the same and `exp` has not passed. Every keys reload starts a new generation, so the token is signed again after one, also when the key stays the same.
+  3. Each tenant's state has its own `ApprovalTokens`. A state built again (after a change of the tenant's file or keys) starts with none.
+  4. At most 1,024 tokens are kept for one tenant. Expired ones are dropped when a new one is kept. If that is not enough, the one that expires first goes, and is signed again if it is asked for.
+  5. **Limits.** Tokens are kept in the memory of one process. In a cluster each node may sign a token once, and so does a node after a restart. The lock is not held while signing, so requests that find no token at the same moment may each sign; later ones share the first token. The grant's own answer signs the token, so polls normally find it. The token is the same bytes on every node, since Ed25519 signatures are deterministic.
+  6. While the external signer is down, an approval whose token was signed before still shows it. One whose token was not signed is shown without it, as before. `tests/vault_signer.rs` had to change for this: its test expected no token after Vault went down, for an approval already shown with one.
+  7. Mutations, each applied and reverted:
+
+     | Mutation | Test that fails |
+     | --- | --- |
+     | Serve a kept token after a keys reload (no generation and no `kid` in the digest) | `a_token_signed_before_a_key_reload_is_not_served`, `a_granted_approval_shown_again_is_not_signed_again` |
+     | Leave the generation out of the digest, keep the `kid` | `a_token_signed_before_a_key_reload_is_not_served` |
+     | Skip the state check before a kept token is looked up | `a_kept_token_is_not_shown_once_the_approval_is_not_live` |
+     | Skip the check of a hold | `a_kept_token_is_not_shown_once_the_approval_is_not_live` |
+     | Serve a kept token past its `exp` | `a_kept_token_is_not_served_past_its_exp` |
+     | One map for all tenants, by approval id alone | `a_kept_token_is_never_shown_to_another_tenant` |
+     | Look up by approval id alone, in each tenant's own map | `any_other_input_signs_again` |
+     | Drop nothing when full | `the_kept_tokens_are_bounded` |
+     | Keep nothing | `a_token_is_signed_once_and_is_the_token_the_issuer_makes`, `a_granted_approval_shown_again_is_not_signed_again`, `an_approval_token_is_signed_by_vault` |
 
 ### PR 12. Docs, runbooks and the live runs
 
