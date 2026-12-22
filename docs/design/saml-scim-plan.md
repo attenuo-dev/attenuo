@@ -46,6 +46,12 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
 - **Tests.** The script signs in through SAML and the bridge, and checks: the role from a group; a step-up, and whether the SAML IdP was really asked again; a group removed at the SAML IdP is gone at the next sign-in; a disabled user gets no new session after the bridge session ends. It needs docker, so it is not in CI, as the Keycloak script is not. The guide says which statements the script checked, and with which version.
 - **Mutations.** Not security-marked. In the script, set the group mapper to "import once": the removed-group check must fail.
 - **Must not break.** No server code changes. If step-up does not reach the SAML IdP, the guide says so in clear words. It is not hidden.
+- **As built.** [The guide](../guides/console-saml-bridge.md), [the checklist](../guides/admin-console.md#when-a-person-leaves) and `scripts/live-saml-bridge-smoke.sh`, run with Keycloak 26.8.2 on 2026-12-22. What differs from the scope above:
+  1. The bridge's own session is not made short. Its reuse is turned off (the `Cookie` step of the browser flow), so every sign-in goes to the SAML IdP. The script shows both: with the step on, a disabled user gets a new session; with it off, they are refused.
+  2. Step-up does reach the SAML IdP: Keycloak turns `prompt=login` into `ForceAuthn`, also with "Force authentication" off.
+  3. The company's user id is not passed on as a claim. Nothing uses it before PR 3, which adds it to the guide with `join_claim`.
+  4. The mutation: `GROUP_SYNC=IMPORT` makes check 4 of the script fail.
+  5. The script also checks that a response signed with another key is refused.
 
 ### PR 2. Accounts in the store. Security-marked.
 
