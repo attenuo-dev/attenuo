@@ -1,6 +1,6 @@
 # Customer-held encryption keys: plan
 
-- Status: proposed, with [ADR-0040](../decisions/0040-customer-held-encryption-keys.md). PR 1 (the sealing primitives), PR 2 (the key wrapper crate), PR 3 (the schema) and PR 4 (key rows and the key ring) are built; nothing else is. Revised after review on 2026-12-09.
+- Status: proposed, with [ADR-0040](../decisions/0040-customer-held-encryption-keys.md). PR 1 (the sealing primitives), PR 2 (the key wrapper crate), PR 3 (the schema), PR 4 (key rows and the key ring) and part 1 of 3 of PR 6 (the interfaces, codecs and ring methods of sealed values, which no store uses yet) are built; nothing else is. Revised after review on 2026-12-09.
 - Date: 2026-12-09. Base: `main` at a5861082 (schema 17).
 - Shape: stored content sealed with AES-256-GCM under per-process data keys (DEKs), wrapped by a key encryption key (KEK) per tenant held in a local file or the customer's KMS; the audit chain hashed over the sealed envelope (entry hash v3), whose header is bound as associated data; DEK commitments in the chain; keyed tags for filters; off by default.
 - Builds on: [ADR-0035](../decisions/0035-external-signer.md) (the Vault client), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) (Postgres, record format gate), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) and the [multi-tenancy plan](multi-tenancy-plan.md) (tenant column, tenant chains, platform-placed keys).
@@ -245,6 +245,57 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
 - **Tests.** Conformance with sealing on. No plaintext of known values in the files (SQLite scan, raw Postgres query). Values moved between cells or tenants fail. Identical-retry approvals, revoke by user, the lease tree and ending sessions by subject work. A rollback of a cell to an older ciphertext of the same cell opens: a test pins this documented limit.
 - **Mutations.** Standard 1 per table, 2, 5. Look approvals up by the plain call hash: the retry test fails.
 - **Must not break.** ADR-0027 and ADR-0033 holder binding, notice delivery, the Postgres fault suite.
+- **As built, part 1 of 3: the interfaces, the codecs and the ring's part.** Part 2 puts the sealer into the lease stores and the outbox, part 3 into the console's sessions; until then no store reads or writes a sealed value. `crates/attenuo-audit/src/value_seal.rs` (the traits, the read rules, the codec of each table; tests beside it), `TagField::CallHash` with its entries in the vectors, `AuditError::Sealing`, `KeyRowsIn::values_sealed_at`; in `crates/attenuo-server/src/encryption/`: the ring's `prepare_values`, `seal_value_ready`, `tag_ready`, `tag_under` and `lookup_tags` (tests in `ring_value_tests.rs`) and `sealer.rs` (`RingSealer`, `KeyRecorder`; tests in `sealer_tests.rs`). Nothing in the server builds a sealer, `[encryption]` is still refused at start, and there is no schema change. Choices, and where the build differs from the plan:
+  1. The sealer sits in the SQLite and Postgres stores, not in the scoped store handle as the scope above says: the stores' traits take typed rows, the stores compare values inside their transactions, and records are built inside them. The scoped handle still only names the tenant, which picks the sealer. The memory store does not seal.
+  2. A store may hold no lock of its own and no open transaction while the ring does I/O, since the key rows are in that same store. So there are two traits: `TenantSealer::prepare` (and `open`, `tag_under`, `lookup_tags`) can call the KEK, the store and the chain, and the `ReadySealer` it gives works from memory only. A test holds the ring's lock for making keys, and counts the calls to the KEK, the store and the chain, while ready keys are used.
+  3. Ready keys are for one operation. They fail once the ring forgot its keys, a key left the cache or was withdrawn, or the DEK is at its hard limit of 2^28 encryptions, and never ask for a key again. All of these give `SealingFault::Unavailable`: the store ends its transaction, prepares again and runs the operation once more. A use of ready keys never says that a key was withdrawn; the next `prepare` asks the KEK and says so if it was, since the cache also drops every key of a tenant when one damaged row is refused. A DEK that reaches its age or `max_seals_per_dek` during the operation still seals for it, also when the timer retired its row meanwhile.
+  4. `RingSealer::prepare` has the key records written before it gives out keys: the index key's record, then the DEK's, through a `KeyRecorder`, which the audit writer implements in PR 7 (idempotent by key id, since the writer can have written the same record with a sealed audit record). A recorder that fails confirms nothing, and the same records come again. A second lock makes operations that find the same records pending write them once; no lock of the ring is held during the call, and a recorder may use the ring, but not `prepare` of the same sealer.
+  5. Lookups by tag use one tag per index key the chain vouches for (`ChainCommitments::index_keys`, a new required method), for approvals too. A vouched key whose row is gone, or that does not open or match its commitment, is an error and never a shorter list; a row with no chain record is ignored. The ring keeps the ids it read and adds its own; `fresh` reads the chain again. The kept list can miss a key another process made since, so a lookup that must find every row asks for a fresh one. That is not enough alone: a key can be made and a row stored under it between the lookup and the store's transaction, so a revocation by user looks up again after it, until the list no longer grows (part 2).
+  6. The row keys in the associated data are the table's primary key, but for `approvals` (`id`) and `notice_outbox` (`event_id`): their primary key is a number the database gives at the insert (`approvals` on SQLite only), after the value is sealed. Both columns are unique and never change.
+  7. A tag column holds only the tag. The value itself and the id of the index key are in the envelope of a sibling cell: `call_hash` in `approvals.arguments`, `subject` in `lease_subjects.issuer` and in `console_sessions.display`. Every read makes the tag again and compares it. A sealed `lease_subjects` row therefore always has an issuer cell, which says itself whether an issuer was recorded.
+  8. A subject's tag uses the field name of the audit record's header (`subject`), so under one index key a user has the same tag in `lease_subjects` and in the log. Whoever reads the database can join the two, as the lease ids already let them.
+  9. The read rules are one function, `stored_form`. A text is an envelope, broken, or clear. Broken means that it is a JSON object whose own `sealed` member starts with `attenuo-sealed-`, or is not JSON and starts as an envelope does (`{"ct":"`) or holds the string `"attenuo-sealed-value-v1"`, and is not a valid value envelope. Valid JSON that holds that string, or an envelope, anywhere below its top is clear, so a caller's arguments may name the format. A clear value that would be read as an envelope or as broken is refused when it is written (`ValueWriter` with no sealer): it fails its own write, not a later listing. `approvals.arguments` is the exception, since a caller chooses its whole text: with no sealer the server's own `call_hash` beside it says that it is clear, so a store without encryption takes and reads any arguments, as before.
+  10. While `values_sealed_at` is not set, an encrypted tenant's clear values are read and a lookup matches the clear value beside the tags; once set, clear values are refused. A store keeps a set time in memory, since it never changes, and reads an unset one again. Nothing shipped sets it yet (PR 13).
+  11. The errors name the table, the column, the key id and the kind of failure, never a value, a tag, an envelope or the key service's own words (those go to the log at `debug`). `Unavailable` answers 503 `temporarily_unavailable` with `Retry-After`, under the code `overloaded` that exists today; the other two kinds answer 500. PR 7 gives them their own codes.
+  12. Known limits. An older ciphertext of the same cell opens (ADR-0040 section 1; a test pins it). A column that may be `NULL` can be set to `NULL` with no trace in the row. An opened index key keeps working from memory after its row is deleted, until the ring lets go of it. A prune that takes an index key's record from the chain must not take the key from `index_keys` while a row can hold a tag made under it: the implementation in the server (PR 7) has to see to that. The kept list of index key ids is never shortened. An envelope changed so that it is still valid JSON but no longer names a sealed form reads as clear while clear values are read; beside a tag it is refused. While an encrypted tenant still has clear rows, a clear row whose arguments have the form of a sealed value is refused on read; the step that seals old rows (PR 13) has to take it.
+
+  Mutations made by hand, each reverted; the tests that failed:
+
+  | Mutation | Failed |
+  |---|---|
+  | a value written clear where a sealer is there (standard 1) | `every_column_is_sealed_in_its_own_cell_and_reads_back` and 13 more |
+  | the tenant left out of the associated data (standard 2) | `the_tenant_is_in_every_cell`; both vector tests |
+  | the table left out | `a_value_round_trips_and_does_not_open_in_another_cell`; both vector tests |
+  | the column left out | `a_value_moved_to_another_column_is_refused`; both vector tests |
+  | the row key left out | `a_value_moved_to_another_row_is_refused`; both vector tests |
+  | the DEK id left out | both vector tests |
+  | a codec names a fixed tenant, table, column or row key | `every_column_is_sealed_in_its_own_cell_and_reads_back`, `the_tenant_is_in_every_cell` |
+  | the tag of a row not compared (standard 4) | `a_tag_is_checked_against_the_rows_value_and_index_key` and 6 more |
+  | a tag beside a clear value accepted | `a_clear_value_is_read_until_every_value_is_sealed` and 3 more |
+  | a clear value accepted once every value is sealed | `the_read_rule_of_each_kind_of_text` and 2 more |
+  | a broken envelope read as clear | `a_broken_envelope_is_never_clear`, `the_read_rule_of_each_kind_of_text` |
+  | the mark looked for anywhere in valid JSON | `the_read_rule_of_each_kind_of_text`, `a_clear_value_of_the_form_of_a_sealed_one_is_not_written` |
+  | an envelope read as clear with no sealer | `a_sealed_value_with_no_sealer_is_refused`, `the_read_rule_of_each_kind_of_text` |
+  | a clear value of the form of an envelope written | `a_clear_value_of_the_form_of_a_sealed_one_is_not_written` |
+  | the clear value left out of a lookup while clear rows are read | `a_lookup_covers_every_index_key_and_the_clear_value_while_it_is_read` |
+  | an unset `values_sealed_at` kept, or read without its tenant | `the_sealing_time_of_values_is_each_tenants_own` |
+  | an index key that does not open skipped in a lookup | `a_lookup_fails_when_one_vouched_index_key_cannot_be_used` and 1 more |
+  | only the index key in use looked up | `a_lookup_covers_the_index_keys_of_every_epoch` and 5 more |
+  | the store's rows listed instead of the chain's keys | `a_lookup_ignores_an_index_row_no_chain_record_vouches_for` and 2 more |
+  | `fresh` ignored | `a_fresh_lookup_sees_a_key_another_process_recorded_since` |
+  | a key of this ring not added to the kept list | `a_lookup_with_the_kept_list_sees_every_key_this_ring_sealed_values_with` |
+  | the generation not checked when ready keys are used | `ready_keys_are_not_used_once_they_were_dropped_or_withdrawn` |
+  | ready keys asked for again from the KEK, or the lock for making keys taken | `ready_use_makes_no_call_and_waits_for_no_lock` |
+  | an envelope cut short judged by its mark alone | `a_broken_envelope_is_never_clear`, `the_read_rule_of_each_kind_of_text` |
+  | `prepare_values` leaves the rows an open let go of | `every_use_but_an_open_retires_the_rows_an_open_let_go_of` |
+  | the clear form of a tag looked up | `a_lookup_covers_every_index_key_and_the_clear_value_while_it_is_read` |
+  | the kept list cleared by a forget, marked read before the chain answered, or replaced by a fresh one | `the_kept_list_of_index_keys_is_never_shorter` |
+  | an index key that left the cache skipped in a lookup | `a_lookup_fails_when_an_index_key_leaves_the_cache` |
+  | `prepare_values` goes on after a forget | `a_forget_as_the_keys_are_got_ready_gives_none` |
+  | records confirmed before they are written | `a_recorder_that_fails_confirms_nothing` |
+  | the DEK's record before the index key's | `the_index_keys_record_is_written_before_the_data_keys_and_once` and 3 more |
+  | no second look under the recording lock, or no lock | `two_operations_at_once_record_each_key_once` |
+  | a DEK at its limit reported as refused | `the_kind_of_a_failed_ready_use`, `each_error_of_the_ring_has_its_kind` |
 
 ### PR 7. Turn it on: the default tenant with a key file
 

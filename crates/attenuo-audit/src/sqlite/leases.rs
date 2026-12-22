@@ -80,6 +80,9 @@ pub struct SqliteLeaseStore {
     /// `budget_counters`, 2 `approvals`) and the `rowid` of the last row a pass looked at in
     /// it, 0 to start from the first.
     run_state_cursor: Mutex<HashMap<String, (u8, i64)>>,
+    /// The tenants whose values are all sealed ([`crate::KeyRowsIn::values_sealed_at`]). Its
+    /// lock is never held with `conn`.
+    pub(super) sealed_since: crate::key_rows::SealedSince,
     /// The file's schema version and what this open did to it.
     schema: SchemaState,
     /// Tests: every charge commit and the `synchronous` level it ran at.
@@ -259,6 +262,7 @@ impl SqliteLeaseStore {
             session_cursor: Mutex::default(),
             lease_prune: Mutex::default(),
             run_state_cursor: Mutex::default(),
+            sealed_since: crate::key_rows::SealedSince::default(),
             schema,
             #[cfg(test)]
             probe: None,

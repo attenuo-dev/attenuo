@@ -176,10 +176,12 @@ pub enum SealError {
     NonceUnavailable,
 }
 
-/// The field a keyed tag is made for; its name is the header member that holds the tag.
+/// The field a keyed tag is made for. For a record's header it is named as the member that
+/// holds the tag; for a column value it is the column's name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TagField {
-    /// The originating user's subject (header `subject`).
+    /// The originating user's subject (header `subject`), and the subject columns of the
+    /// lease store and the console sessions.
     Subject,
     /// One agent of the chain (header `agents`, one tag per agent).
     Agents,
@@ -187,16 +189,21 @@ pub enum TagField {
     Server,
     /// The tool (header `tool`).
     Tool,
+    /// The digest that finds an identical retry of an approval (`approvals.call_hash`). No
+    /// record header holds it.
+    CallHash,
 }
 
 impl TagField {
-    /// The name used in the tag's message, which is also the header member's name.
+    /// The name used in the tag's message, which is also the header member's or the column's
+    /// name.
     pub fn as_str(self) -> &'static str {
         match self {
             TagField::Subject => "subject",
             TagField::Agents => "agents",
             TagField::Server => "server",
             TagField::Tool => "tool",
+            TagField::CallHash => "call_hash",
         }
     }
 }
