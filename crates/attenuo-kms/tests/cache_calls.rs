@@ -1,6 +1,7 @@
 //! How often the cache calls the key service: one call per key however many requests find it
 //! due, and a pause after a failure. The cache's times are moved by hand; threads meet at a
-//! gate inside the key service, so nothing sleeps.
+//! gate inside the key service, and a deadline that has to pass during a call is made to pass
+//! ([`KeyCache::deadlines_pass`]), so nothing sleeps and no test needs to be fast.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -316,12 +317,14 @@ fn a_call_past_its_deadline_is_not_joined() {
     let start = f.clock.now();
     std::thread::scope(|s| {
         let go = f.kms.hold();
-        let late = s.spawn(|| f.get_by(&k, Instant::now() + Duration::from_millis(30)));
+        let late = s.spawn(|| f.get(&k));
         f.kms.wait_for_calls(3);
-        // Waits for it and gives up, with the kept key.
-        let h = f
-            .get_by(&k, Instant::now() + Duration::from_millis(60))
-            .unwrap();
+        let waits = s.spawn(|| f.get(&k));
+        f.wait_until_under_way(2);
+        assert_eq!(f.cache.failing("acme"), None);
+        f.cache.deadlines_pass("acme");
+        // It gives up, with the kept key.
+        let h = waits.join().unwrap().unwrap();
         assert_eq!(h.expose(), &k.bytes);
         assert_eq!(f.cache.failing("acme"), Some(WrapErrorKind::Timeout));
         f.ok(&other);
@@ -342,6 +345,53 @@ fn a_call_past_its_deadline_is_not_joined() {
     f.clock.advance(CACHE - SEC);
     f.ok(&k);
     assert_eq!(f.kms.calls(), 4);
+}
+
+/// The failure of a call that was given up long ago says nothing about the tenant once a newer
+/// call was answered, for the same key or for another.
+#[test]
+fn a_late_failure_of_a_call_given_up_says_nothing() {
+    for same_key in [true, false] {
+        let f = Fixture::new();
+        let k = f.key("acme", "dek-1");
+        let other = f.key("acme", "dek-2");
+        f.ok(&k);
+        f.clock.advance(CACHE);
+        std::thread::scope(|s| {
+            let go = f.kms.hold();
+            let late = s.spawn(|| f.get(&k));
+            f.kms.wait_for_calls(2);
+            f.cache.deadlines_pass("acme");
+            f.ok(if same_key { &k } else { &other });
+            assert_eq!(f.kms.calls(), 3);
+            go.send(Then::Fail(WrapErrorKind::Unavailable)).unwrap();
+            // It still has the kept key.
+            assert_eq!(late.join().unwrap().unwrap().expose(), &k.bytes);
+        });
+        assert_eq!(f.cache.failing("acme"), None, "the same key: {same_key}");
+        // Nor is there a pause.
+        let new = f.key("acme", "dek-3");
+        f.ok(&new);
+        assert_eq!(f.kms.calls(), 4);
+    }
+}
+
+/// The same with a failure that comes late but is still the last word: it counts.
+#[test]
+fn a_late_failure_with_no_answer_since_counts() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    std::thread::scope(|s| {
+        let go = f.kms.hold();
+        let late = s.spawn(|| f.get(&k));
+        f.kms.wait_for_calls(1);
+        f.cache.deadlines_pass("acme");
+        go.send(Then::Fail(WrapErrorKind::Timeout)).unwrap();
+        assert!(late.join().unwrap().is_err());
+    });
+    assert_eq!(f.cache.failing("acme"), Some(WrapErrorKind::Timeout));
+    assert!(f.get(&k).is_err());
+    assert_eq!(f.kms.calls(), 1, "paused");
 }
 
 #[test]

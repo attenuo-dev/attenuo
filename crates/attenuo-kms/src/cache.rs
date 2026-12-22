@@ -241,6 +241,9 @@ struct Flight {
     deadline: Instant,
     outcome: Mutex<Option<Outcome>>,
     done: Condvar,
+    /// Set by a test: the deadlines of the call and of those that wait for it have passed.
+    #[cfg(feature = "testing")]
+    time_is_up: std::sync::atomic::AtomicBool,
 }
 
 impl Flight {
@@ -249,6 +252,8 @@ impl Flight {
             deadline,
             outcome: Mutex::new(None),
             done: Condvar::new(),
+            #[cfg(feature = "testing")]
+            time_is_up: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -268,6 +273,9 @@ impl Flight {
             if outcome.is_some() {
                 return outcome.clone();
             }
+            if self.told_time_is_up() {
+                return None;
+            }
             let left = deadline.checked_duration_since(Instant::now())?;
             if left.is_zero() {
                 return None;
@@ -281,7 +289,18 @@ impl Flight {
     }
 
     fn overdue(&self) -> bool {
-        Instant::now() >= self.deadline
+        self.told_time_is_up() || Instant::now() >= self.deadline
+    }
+
+    #[cfg(feature = "testing")]
+    fn told_time_is_up(&self) -> bool {
+        self.time_is_up.load(Ordering::SeqCst)
+    }
+
+    #[cfg(not(feature = "testing"))]
+    #[allow(clippy::unused_self)]
+    fn told_time_is_up(&self) -> bool {
+        false
     }
 }
 
@@ -373,7 +392,15 @@ impl TenantState {
             .insert(row.clone(), Pause::new(now, error.clone()));
     }
 
-    /// The call `flight` for `row` ended. Whether it was still the one to join.
+    /// The key service gave a good answer: the tenant's pause ends. Calls past their deadline
+    /// were given up; what one of them comes to later is older than this answer, so none of
+    /// them is current any more.
+    fn answered(&mut self) {
+        self.pause = None;
+        self.flights.retain(|_, f| !f.overdue());
+    }
+
+    /// The call `flight` for `row` ended. Whether it was still the current one.
     fn landed(&mut self, row: &RowKey, flight: &Arc<Flight>) -> bool {
         if let Some(p) = &mut self.pause {
             if p.probe.as_ref().is_some_and(|f| Arc::ptr_eq(f, flight)) {
@@ -509,7 +536,8 @@ static CACHE_IDS: AtomicU64 = AtomicU64::new(0);
 ///   wait for its answer, without the cache's lock and at most until their own deadline, and
 ///   take it: its key, a key-class error as a withdrawal, any other error as their own call's.
 ///   If the calling request panics, one of them calls instead. A call still under way after
-///   its own deadline is not joined.
+///   its own deadline is not joined, and once the key service gave another good answer, or
+///   another call was made for its row, its failure says nothing about the tenant any more.
 /// - At most `max_cached_keys` keys are held per tenant; the tenant's least recently used
 ///   goes first, so one tenant's reads never push out another's keys.
 ///
@@ -780,7 +808,7 @@ impl KeyCache {
         let out = {
             let mut guard = self.lock();
             let inner = &mut *guard;
-            let joinable = inner.tenant(tenant).landed(row, &leading.flight);
+            let current = inner.tenant(tenant).landed(row, &leading.flight);
             match result {
                 Ok(bytes) => {
                     let used = next(&mut inner.uses);
@@ -788,7 +816,7 @@ impl KeyCache {
                     let st = inner.tenant(tenant);
                     if st.generation == generation {
                         st.failing = None;
-                        st.pause = None;
+                        st.answered();
                         st.bad_rows.remove(row);
                         let same = st
                             .keys
@@ -839,11 +867,12 @@ impl KeyCache {
                 }
                 Err(e) => {
                     let st = inner.tenant(tenant);
-                    if st.generation == generation {
+                    // A call given up already says nothing: its failure may be older than another
+                    // call's good answer.
+                    if st.generation == generation && current {
                         st.failing = Some(e.kind());
-                        // Not for a call that never had time, nor for one given up already,
-                        // whose failure may be older than another call's good answer.
-                        if in_time && joinable {
+                        // Not for a call that never had time.
+                        if in_time {
                             st.pause_after(row, now, &e, self.config.max_cached_keys);
                         }
                     }
@@ -928,7 +957,7 @@ impl KeyCache {
     /// pause after a failure ends, so that the next unwrap makes a call.
     pub fn service_answered(&self, tenant: &str) {
         if let Some(st) = self.lock().tenants.get_mut(tenant) {
-            st.pause = None;
+            st.answered();
         }
     }
 
@@ -936,6 +965,20 @@ impl KeyCache {
     #[cfg(feature = "testing")]
     pub fn under_way(&self, tenant: &str) -> usize {
         self.lock().tenants.get(tenant).map_or(0, |s| s.under_way)
+    }
+
+    /// The deadlines of `tenant`'s calls under way, and of the requests that wait for them, pass
+    /// now. Tests only, so that none of them has to sleep until a deadline.
+    #[cfg(feature = "testing")]
+    pub fn deadlines_pass(&self, tenant: &str) {
+        if let Some(st) = self.lock().tenants.get(tenant) {
+            for f in st.flights.values() {
+                // Under the lock a waiting request checks the flag with, so that none misses it.
+                let _held = f.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+                f.time_is_up.store(true, Ordering::SeqCst);
+                f.done.notify_all();
+            }
+        }
     }
 
     /// After `old` was rewrapped into `new` by `wrapper` for `ctx`: if the cache holds the
@@ -1110,5 +1153,22 @@ impl KeyCache {
     /// The kind of `tenant`'s last failed call, until a call for it succeeds.
     pub fn failing(&self, tenant: &str) -> Option<WrapErrorKind> {
         self.lock().tenants.get(tenant).and_then(|s| s.failing)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A call is overdue from its deadline on, and nobody waits past their own.
+    #[test]
+    fn a_deadline_is_a_time() {
+        let now = Instant::now();
+        assert!(Flight::new(now).overdue());
+        let call = Flight::new(now + Duration::from_secs(3600));
+        assert!(!call.overdue());
+        assert!(call.wait(now).is_none());
+        call.finish(Outcome::Abandoned);
+        assert!(call.wait(now).is_some(), "an answer that is there is taken");
     }
 }
