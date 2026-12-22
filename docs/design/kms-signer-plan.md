@@ -116,7 +116,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 
 ### PR 4. The audit key and the rollback guard. Security review.
 
-- **Scope.** An optional audit key per backend, wired at the `open_storage` seam; its public keys in `/.well-known/attenuo-audit-keys.json`, never in the token JWKS; `CheckpointKeys` and `check_external_audit_kids` over the audit set; a key history in the store (each signing `kid` and its source) and the start and reload refusing, for every key source, when a `kid` that signed as an external key is no longer trusted.
+- **Scope.** An optional audit key per backend, wired at the `open_storage` seam; its public keys in `/.well-known/attenuo-audit-keys.json`, never in the token JWKS; `CheckpointKeys` and `check_external_audit_kids` over the audit set; a key history in the store (each signing `kid` and its source) and the start and reload refusing, for every key source, when a `kid` that signed as an external key is no longer trusted. A setting for public keys that verify the audit chain only, `[issuer] previous_audit_key_paths`, for retired audit keys: they never join the JWKS for tokens.
 - **Tests.** Checkpoints signed by the audit key verify with `audit verify --jwks <audit set>`; a token signed by the audit key is refused; a move from Vault back to a file key that forgets the Vault keys is refused at start, and one that keeps them starts; a file-only history is not refused (today's behaviour).
 - **Mutations.** Standard 9; skip the history check for file keys when the `kid` signed as external.
 - **Must not break.** Deployments without an audit key: the same JWKS and checkpoint keys.

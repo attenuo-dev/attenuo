@@ -135,7 +135,8 @@ credentials          = "web_identity"                                  # with it
 ```
 
 - Two keys, both required. The start check refuses a token key that is not `ECC_NIST_P256` for signing, and an audit key that is not Ed25519.
-- **The type of a key decides where it is published.** With direct signing on AWS, P-256 keys go into the JWKS for tokens and nowhere else, and Ed25519 keys into the set of audit keys and nowhere else. That holds for `verify_key_arns` as well, which can list both. So an audit key can never verify a token. A key of any other type is refused. `expected_kids` has to name every one of them.
+- **The type of a key in KMS decides where it is published**, with either value of `token_signing`. Of the ARNs in this section, P-256 keys go into the JWKS for tokens and nowhere else, and Ed25519 keys into the set of audit keys and nowhere else. That holds for `verify_key_arns` as well, which can list both. A key of any other type is refused. `expected_kids` has to name every one of them.
+- **Public keys given as files** say by the setting what they are for. `[issuer] previous_key_paths` stays what it is: keys that signed tokens, which join the JWKS, and the audit set too when they are Ed25519. `previous_audit_key_paths` *(proposed, plan PR 4)* is for keys that verify the audit chain only, such as a retired audit key; they never join the JWKS. A key that is in use as an audit key (`audit_key_arn`) is refused in `previous_key_paths`.
 - Delegated keys that were in use before the switch stay in the JWKS too, until their time is over (section 8).
 - **No fallback.** When the key service does not answer, tokens fail with `signer_unavailable`. The server never makes a token key in memory instead.
 - The limiter of the token class applies: `max_signatures_per_second` is required, and the audit chain keeps its part.
@@ -154,10 +155,10 @@ An SDK from before this step refuses ES256 tokens with "unsupported alg". So doe
 
 1. Upgrade everything that verifies: every attenuo server and proxy, a standby above all, since it would refuse the tokens in use after a takeover; the CLI; the SDKs; and other libraries whose list of algorithms must gain `ES256`. Nothing changes yet.
 2. Publish the P-256 key without signing with it: its ARN in `verify_key_arns`, its `kid` in `expected_kids`, and a reload on every node. For a deployment that signs with a file or with Vault, `[issuer] previous_key_paths` takes the P-256 public key. It refuses one today; 13b changes that. Wait until every verifier has read the JWKS again.
-3. Switch `token_signing` on every node, a standby first. A standby that still says `delegated` would make a token key in memory after a takeover. New tokens are ES256. Tokens signed with the old key verify, and can be exchanged, until they expire. Delegated keys that were listed stay in the JWKS until their `not_after` plus the longest token lifetime, whatever `token_signing` says by then.
-4. Take the old key out of the JWKS once the longest token lifetime has passed. Its public key must stay trusted for the audit chain as long as the log holds a checkpoint it signed. Today both use one list of keys, so this needs the separate set of audit keys of KMS plan PR 4.
+3. Switch `token_signing` on every node, a standby first. A standby that still says `delegated` would make a token key in memory after a takeover. New tokens are ES256. Tokens signed with the old key verify, and can be exchanged, until they expire. Delegated keys that were listed stay in the JWKS until their `not_after` plus the longest token lifetime, whatever `token_signing` says by then. The promise that no token key exists outside the key service begins when the last of them, or the old file key, has left the JWKS.
+4. Take the old key out of the JWKS once the longest token lifetime has passed. Its public key must stay trusted for the audit chain as long as the log holds a checkpoint it signed. Today both use one list of keys, so this needs the separate set of audit keys of KMS plan PR 4: the old public key moves from `previous_key_paths` to `previous_audit_key_paths`.
 
-**Going back to a file key or to Vault** is the same in the other direction: publish the Ed25519 key, wait, switch, and remove the P-256 key later. **Going back to delegated keys** has no key that an operator could publish first, because the server makes it. So the server does it: after the reload it certifies and lists the delegated key, goes on signing with the P-256 key for `jwks_publish_ahead_seconds`, and only then signs with the new one. The P-256 key stays in `verify_key_arns` until the last token it signed has expired.
+**Going back to a file key or to Vault** is the same in the other direction: publish the Ed25519 key, wait, switch, and remove the P-256 key later. **Going back to delegated keys** has no key that an operator could publish first, because the server makes it. So the operator sets `token_signing = "delegated"` and leaves `token_key_arn` in place. A node with both signs with the P-256 key until its own delegated key has been certified and listed for `jwks_publish_ahead_seconds`, and with that one afterwards. A restart or a takeover in between follows the same rule, since the list is in the store. Once the last token of the P-256 key has expired, `token_key_arn` is taken out.
 
 ### 9. Azure, and Google's HSM
 
@@ -207,7 +208,7 @@ Tests every step has to pass, beside its own:
 - A token with an Ed25519 `ou_sig` under an ES256 signature, and the reverse, verifies in Rust.
 - A server with an Ed25519 key issues byte for byte what it issued before, and the existing test files do not change.
 - A signature with padding, a stray character, or unused bits in its last character is refused by all three.
-- In direct mode, a token signed with the audit key is refused, wherever that key was listed in the configuration.
+- A token signed with an audit key is refused, whether that key came from `audit_key_arn`, `verify_key_arns` or `previous_audit_key_paths`.
 - After a switch in either direction no token is signed with a key that was not listed for `jwks_publish_ahead_seconds`, and every key stays listed until the last token it signed has expired.
 - A mixed JWKS, in either order, verifies tokens of both kinds, with and without a `kid`.
 - Each check is taken out once by hand, and a named test fails.
