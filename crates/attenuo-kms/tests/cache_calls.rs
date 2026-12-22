@@ -177,10 +177,10 @@ fn together(
     then: Then,
     during: impl FnOnce(),
 ) -> Vec<Result<KeyHandle, WrapError>> {
-    let go = f.kms.hold();
     std::thread::scope(|s| {
-        // Dropped if this thread panics, so that the held call ends and the test does too.
-        let go = go;
+        // Made here, so that it is dropped if this thread panics: the held call then ends, and
+        // the test does too.
+        let go = f.kms.hold();
         let threads: Vec<_> = (0..n).map(|_| s.spawn(|| f.get(k))).collect();
         f.wait_until_under_way(n);
         during();
@@ -285,8 +285,8 @@ fn a_request_waits_only_until_its_own_deadline() {
     let f = Fixture::new();
     let k = f.key("acme", "dek-1");
     let other = f.key("acme", "dek-2");
-    let go = f.kms.hold();
     std::thread::scope(|s| {
+        let go = f.kms.hold();
         let leader = s.spawn(|| f.ok(&k));
         f.kms.wait_for_calls(1);
         let e = f
@@ -314,8 +314,8 @@ fn a_call_past_its_deadline_is_not_joined() {
     f.ok(&k);
     f.clock.advance(CACHE);
     let start = f.clock.now();
-    let go = f.kms.hold();
     std::thread::scope(|s| {
+        let go = f.kms.hold();
         let late = s.spawn(|| f.get_by(&k, Instant::now() + Duration::from_millis(30)));
         f.kms.wait_for_calls(3);
         // Waits for it and gives up, with the kept key.
@@ -516,8 +516,8 @@ fn after_the_pause_one_call_is_let_through() {
     f.ok(&keys[0]);
     let calls = f.kms.calls();
     f.clock.advance(RETRY_PAUSE);
-    let go = f.kms.hold();
     std::thread::scope(|s| {
+        let go = f.kms.hold();
         let probe = s.spawn(|| f.ok(&keys[0]));
         f.kms.wait_for_calls(usize::try_from(calls).unwrap() + 1);
         // While it is under way: kept keys, its own included, are served at once, and a key
