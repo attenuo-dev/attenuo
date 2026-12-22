@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-11-29
-decision-makers: []
+status: accepted
+date: 2026-12-22
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -103,3 +103,7 @@ What a PEP on the unsigned path can do now:
 ## More Information
 
 Related: [ADR-0009](0009-output-labelling.md) (approvals), [ADR-0022](0022-certificate-bound-tokens.md) (certificate-bound tokens), [ADR-0017](0017-private-key-jwt.md) (PEP authentication). The unsigned chain is described in the [AuthZEN reference](../reference/authzen.md) and the [threat model](../spec/threat-model.md).
+
+### Note 2026-12-22: text out of date at acceptance
+
+"Refusing the twin", listed as not done, is ADR-0033.

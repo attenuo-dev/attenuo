@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-11-24
-decision-makers: []
+status: accepted
+date: 2026-12-22
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -98,3 +98,7 @@ Related: ADR-0018, the TLS listener; ADR-0019, self-signed certificates, whose r
 ### Update 2026-11-24: forwarded certificates
 
 The decision above stands. A CA-issued certificate can now also come from a trusted proxy, with its intermediates in `Client-Cert-Chain` (at most 4, as here), through `[server.forwarded_client_cert]` ([ADR-0021](0021-forwarded-client-certificates.md)). The checks are the same. The answer cache is kept per request there, not per connection, since one proxy connection carries many clients.
+
+### Note 2026-12-22: text out of date at acceptance
+
+`token_unauthenticated_requests_per_minute` is described as off by default. It is 1200 since 0.6.0.
