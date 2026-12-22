@@ -136,3 +136,9 @@ updates:
       npm-minor-and-patch:
         update-types: ["minor", "patch"]
     labels: ["dependencies", "typescript"]
+    # TypeScript 7 breaks `npm run lint` here: the parser inside Remotion's ESLint config
+    # (@remotion/eslint-config-flat) does not load with it. Take this out when that config
+    # supports TypeScript 7.
+    ignore:
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
