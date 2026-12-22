@@ -135,6 +135,7 @@ on_both!(
     an_older_value_of_the_same_cell_opens,
     no_content_is_stored_in_clear,
     a_sealed_looking_text_is_stored_nowhere_without_keys,
+    arguments_of_the_form_of_a_sealed_value_are_read_without_keys,
 );
 
 /// Each column is sealed, answers its content, and refuses the value of another row, of
@@ -292,8 +293,71 @@ fn no_content_is_stored_in_clear(f: &dyn Factory) {
     }
 }
 
+/// The arguments of a call are the caller's own text, so a store with no keys can hold ones of
+/// the form of a sealed value, also from a release that knew no such form. They are content:
+/// the approval is listed with the others, decided and used. A pending twin of it is found.
+fn arguments_of_the_form_of_a_sealed_value_are_read_without_keys(f: &dyn Factory) {
+    for like in [
+        r#"{"sealed":"attenuo-sealed-x"}"#.to_owned(),
+        format!(r#"{{"ct":"A","sealed":"{SEALED_VALUE_V1}"}}"#),
+    ] {
+        let db = f.open();
+        let store = &db.leases;
+        A.issue(&db);
+        B.issue(&db);
+        let (a, b) = (A.approval(), B.approval());
+        assert!(store.create_approval(&a).unwrap().1);
+        assert!(store.create_approval(&b).unwrap().1);
+        // As the older release stored it.
+        f.exec(
+            &db,
+            &format!(
+                "UPDATE approvals SET arguments = '{like}' WHERE id = '{}'",
+                a.id
+            ),
+        );
+        let mut want = a.clone();
+        want.arguments = serde_json::from_str(&like).unwrap();
+        let check = |list: Result<Vec<attenuo_audit::Approval>, AuditError>, n: usize| {
+            let list = list.unwrap();
+            assert_eq!(list.len(), n);
+            let got = list.iter().find(|x| x.id == want.id).expect("it is listed");
+            assert_eq!(got.arguments, want.arguments);
+        };
+        let pending = attenuo_audit::ApprovalState::Pending;
+        check(store.pending_approvals(10), 2);
+        let page = store.approvals(None, None, None, 10);
+        check(page.map(|p| p.into_iter().map(|(_, a)| a).collect()), 2);
+        check(
+            store.approvals_for_call(&A.root(), &a.call_hash, pending),
+            1,
+        );
+        assert_eq!(store.approval(&a.id).unwrap().as_ref(), Some(&want));
+        // This release stores such arguments too, and joins a pending approval of them.
+        let mut again = want.clone();
+        again.id = "00000000-0000-4000-8000-000000000009".into();
+        assert_eq!(
+            store.create_approval(&again).unwrap(),
+            (want.clone(), false)
+        );
+        again.call_hash = A.of("another-call");
+        assert_eq!(
+            store.create_approval(&again).unwrap(),
+            (again.clone(), true)
+        );
+        let decided = store.decide_approval(&a.id, true, &A.approver(), t0());
+        assert_eq!(decided.unwrap().arguments, want.arguments);
+        let taken = A.take(&db).unwrap();
+        assert!(
+            matches!(&taken, attenuo_audit::ApprovalTake::Consumed(t) if t.arguments == want.arguments),
+            "{taken:?}"
+        );
+    }
+}
+
 /// With no keys, a text of the form of a sealed value is not stored: the write fails, or, for
-/// the reason of a revocation, the reason is left out and the revocation stands.
+/// the reason of a revocation, the reason is left out and the revocation stands. The arguments
+/// of an approval are the exception (the test above).
 fn a_sealed_looking_text_is_stored_nowhere_without_keys(f: &dyn Factory) {
     let db = f.open();
     let looks = serde_json::json!({ "sealed": SEALED_VALUE_V1, "x": 1 }).to_string();

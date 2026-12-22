@@ -90,6 +90,7 @@ on_both!(
     an_approval_that_does_not_open_stays_as_it_was,
     nothing_is_held_while_a_key_is_asked_for,
     a_dropped_key_is_got_ready_again_once,
+    a_key_found_withdrawn_stores_nothing_and_stops_no_revocation,
     the_sealer_of_the_row_s_own_tenant_is_used,
 );
 
@@ -490,6 +491,71 @@ fn a_dropped_key_is_got_ready_again_once(f: &dyn Factory) {
     assert_eq!(store.revoke(&A.root(), "why", t0()).unwrap(), 2);
     assert_eq!(reason(A), None);
     bed.keys.drop_ready(0);
+}
+
+/// A ready key that is gone says only that it cannot be used; the keys are got ready again, and
+/// that call can find them withdrawn. A write then fails as withdrawn, is not run again and
+/// stores nothing. A revocation by lease, chain or session goes on without its reason, and so
+/// does one by user whose lookup had the keys.
+fn a_key_found_withdrawn_stores_nothing_and_stops_no_revocation(f: &dyn Factory) {
+    let withdrawn = || AuditError::Sealing {
+        kind: SealingFault::Withdrawn,
+        detail: "the key service refuses the key".into(),
+    };
+    type Revoke<'a> = Box<dyn Fn(&Db) -> u64 + 'a>;
+    let selected = |s: LeaseSelector| -> Revoke<'_> {
+        Box::new(move |db| {
+            let out = db.leases.revoke_selected(&s, "why", t0()).unwrap();
+            out.revoked.len() as u64
+        })
+    };
+    let revocations: Vec<Revoke<'_>> = vec![
+        Box::new(|db| db.leases.revoke(&A.root(), "why", t0()).unwrap()),
+        Box::new(|db| in_unit(db, 1, |u| u.revoke(&A.root(), "why", t0()))),
+        selected(LeaseSelector::Chain(A.root())),
+        selected(LeaseSelector::Session("sess-1".into())),
+        selected(LeaseSelector::Subject(A.of("subject"))),
+    ];
+    // How many times the keys are got ready before they are found withdrawn.
+    for good in [0, 1] {
+        for (i, revoke) in revocations.iter().enumerate() {
+            let bed = Bed::new(f);
+            A.issue(&bed.db);
+            bed.db
+                .leases
+                .record_session("sess-1", "github", &A.root(), t0())
+                .unwrap();
+            let withdraw = || {
+                let prepares = AtomicU32::new(0);
+                bed.keys.on_call(move |_, call| match call {
+                    Call::Prepare if prepares.fetch_add(1, Ordering::SeqCst) >= good => {
+                        Err(withdrawn())
+                    }
+                    _ => Ok(()),
+                });
+                bed.keys.drop_ready(u64::from(good));
+            };
+            withdraw();
+            let got = bed.db.leases.register_issued(&B.issued());
+            assert!(
+                matches!(
+                    got,
+                    Err(AuditError::Sealing {
+                        kind: SealingFault::Withdrawn,
+                        ..
+                    })
+                ),
+                "{got:?}"
+            );
+            assert_eq!(bed.count("leases"), "2");
+            withdraw();
+            assert_eq!(revoke(&bed.db), 2, "revocation {i}, {good} good");
+            assert_eq!(bed.revoked(A), "2");
+            let row = bed.db.tree().get(&A.root()).unwrap().unwrap();
+            assert_eq!(row.revoke_reason, None, "revocation {i}, {good} good");
+            bed.keys.drop_ready(0);
+        }
+    }
 }
 
 /// Each tenant's rows are opened by that tenant's keys, and by no other's.
