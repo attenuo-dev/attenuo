@@ -29,6 +29,8 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../logs/mod.rs"]
+mod logs;
 
 mod cases;
 mod coverage;

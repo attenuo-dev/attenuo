@@ -2,7 +2,9 @@
 //! user whose leases are issued while an index key is made.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use attenuo_audit::value_seal::testing::{unavailable, Call};
 use attenuo_audit::{
@@ -14,7 +16,8 @@ use attenuo_core::LeaseId;
 
 use super::{elsewhere, is_refused, is_unavailable, Bed, Mark};
 use crate::common::t0;
-use crate::factory::Factory;
+use crate::factory::{Cap, Factory};
+use crate::logs::logged;
 use crate::support::revocation;
 
 const A: Mark = Mark("a");
@@ -43,6 +46,7 @@ on_both!(
     an_approval_asked_for_twice_while_a_key_is_made_is_one,
     a_key_that_cannot_be_used_fails_every_lookup,
     a_lease_issued_under_a_new_key_during_a_revocation_is_revoked,
+    a_lease_committed_before_or_during_the_revocations_transaction_is_not_missed,
     a_unit_that_misses_a_lease_of_the_user_says_so,
     a_revocation_that_cannot_finish_is_an_error,
 );
@@ -225,6 +229,101 @@ fn a_lease_issued_under_a_new_key_during_a_revocation_is_revoked(f: &dyn Factory
     all_three(&out.value, &bed);
 }
 
+/// When the other process commits its lease, seen from the revocation that read the keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Commits {
+    /// Before the revocation's transaction begins.
+    Before,
+    /// While that transaction is open, once it has read the leases it revokes. SQLite has one
+    /// writer, so there the other process waits for its end.
+    During,
+}
+
+/// Once the next revocation by user has read the keys, another process records a new index
+/// key and issues [`late`] under it, committed as `when` says. The revocation's process does
+/// not know that key until it reads the keys again.
+fn issue_beside_the_transaction(bed: &Bed<'_>, when: Commits) {
+    let other = bed.f.open_second(&bed.db).leases;
+    let sealer = bed.keys.sealer(DEFAULT_TENANT);
+    bed.keys.remember(1);
+    if when == Commits::Before {
+        bed.keys.after_next_lookup(move || {
+            sealer.rotate_index();
+            elsewhere(move || other.register_issued(&late(A))).expect("issue a lease");
+        });
+        return;
+    }
+    let commits_within = bed.f.has(Cap::AtomicRecords);
+    let done = |rx: Receiver<Result<(), AuditError>>| {
+        rx.recv_timeout(Duration::from_secs(20))
+            .expect("no answer: a lock is held")
+            .expect("issue a lease");
+    };
+    let waiting = Arc::new(Mutex::new(None));
+    let kept = waiting.clone();
+    bed.keys.at_next_seal("revoke_reason", move || {
+        sealer.rotate_index();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || tx.send(other.register_issued(&late(A))));
+        if commits_within {
+            done(rx);
+        } else {
+            *kept.lock().unwrap() = Some(rx);
+        }
+    });
+    bed.keys.on_call(move |_, call| {
+        if matches!(call, Call::Lookup { .. }) {
+            if let Some(rx) = waiting.lock().unwrap().take() {
+                done(rx);
+            }
+        }
+        Ok(())
+    });
+}
+
+/// A lease of the user that another process commits under a new index key, once the revocation
+/// has read the keys, is revoked too: through the store and with a pending record. A change
+/// unit revokes it or fails as applied, so that the server revokes again.
+fn a_lease_committed_before_or_during_the_revocations_transaction_is_not_missed(f: &dyn Factory) {
+    for when in [Commits::Before, Commits::During] {
+        let bed = Bed::new(f);
+        A.issue(&bed.db);
+        issue_beside_the_transaction(&bed, when);
+        let out = bed.db.leases.revoke_selected(&by_user(A), "left", t0());
+        all_three(&out.unwrap(), &bed);
+
+        let bed = Bed::new(f);
+        A.issue(&bed.db);
+        issue_beside_the_transaction(&bed, when);
+        let unit = bed.db.recorded.begin_change();
+        let first = unit.revoke_selected(&by_user(A), "left", t0()).unwrap();
+        let committed = unit.commit_with(vec![revocation(1)], ChainOptions::default());
+        let Some(pending) = &bed.db.pending else {
+            committed.unwrap();
+            all_three(&first, &bed);
+            continue;
+        };
+        assert_eq!(first.revoked.len(), 2, "{when:?}");
+        let failed = committed.expect_err("a lease of the user is active");
+        assert!(failed.applied, "{when:?}");
+        assert!(is_unavailable(&Err::<(), _>(failed.error)), "{when:?}");
+        let again = pending
+            .revoke_selected_recorded(&by_user(A), "left", t0(), &|_| revocation(2))
+            .unwrap();
+        all_three(&first.joined(again.value), &bed);
+
+        let bed = Bed::new(f);
+        A.issue(&bed.db);
+        issue_beside_the_transaction(&bed, when);
+        let out = bed
+            .db
+            .pending()
+            .revoke_selected_recorded(&by_user(A), "left", t0(), &|_| revocation(1))
+            .unwrap();
+        all_three(&out.value, &bed);
+    }
+}
+
 /// A change unit commits before the keys are read again. When that read finds a lease it did
 /// not revoke, the unit fails as applied, and the same revocation made again covers it. A unit
 /// that is not atomic revokes as the store does.
@@ -265,7 +364,8 @@ fn a_unit_that_misses_a_lease_of_the_user_says_so(f: &dyn Factory) {
 }
 
 /// When the read after the first pass fails, the call fails, though what it revoked stays
-/// revoked: it never answers that the user has no active lease left.
+/// revoked: it never answers that the user has no active lease left. The log names what was
+/// revoked, since the answer and the caller's record do not.
 fn a_revocation_that_cannot_finish_is_an_error(f: &dyn Factory) {
     let failing = |bed: &Bed<'_>| {
         let reads = AtomicUsize::new(0);
@@ -279,9 +379,21 @@ fn a_revocation_that_cannot_finish_is_an_error(f: &dyn Factory) {
     let bed = Bed::new(f);
     A.issue(&bed.db);
     failing(&bed);
-    let out = bed.db.leases.revoke_selected(&by_user(A), "left", t0());
+    let revoke = || bed.db.leases.revoke_selected(&by_user(A), "left", t0());
+    let (out, log) = logged(revoke);
     assert!(is_unavailable(&out), "{out:?}");
     assert_eq!(bed.revoked(A), "2");
+    let line = log.lines().find(|l| l.contains("did not finish"));
+    let line = line.unwrap_or_else(|| panic!("nothing is logged: {log}"));
+    assert!(
+        line.contains("ERROR") && line.contains("revoked=2"),
+        "{line}"
+    );
+    assert!(
+        line.contains(&A.root().0) && line.contains(&A.hop().0),
+        "{line}"
+    );
+    assert!(!line.contains(&A.of("subject")), "{line}");
 
     if let Some(pending) = &bed.db.pending {
         let bed = Bed::new(f);

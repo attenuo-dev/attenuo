@@ -52,6 +52,7 @@ pub enum Call {
 }
 
 type OnCall = Arc<dyn Fn(&str, &Call) -> Result<(), AuditError> + Send + Sync>;
+type Once = Box<dyn FnOnce() + Send>;
 
 /// What the sealers of one [`TestSealing`] share: what they count and what they are told.
 #[derive(Default)]
@@ -65,6 +66,10 @@ struct Watch {
     /// How many index keys, the oldest first, a lookup with no `fresh` knows, or 0 for all.
     remembered: AtomicUsize,
     on_call: Mutex<Option<OnCall>>,
+    /// Run once, when the next lookup has its tags.
+    after_lookup: Mutex<Option<Once>>,
+    /// Run once, when a ready sealer is next given a value of this column.
+    at_seal: Mutex<Option<(String, Once)>>,
 }
 
 impl Watch {
@@ -191,11 +196,16 @@ impl TenantSealer for TestSealer {
             n if n > 0 && !fresh => n,
             _ => usize::MAX,
         };
-        Ok(lock(&self.0.indexes)
+        let tags = lock(&self.0.indexes)
             .iter()
             .take(known)
             .map(|k| k.tag(field, value))
-            .collect())
+            .collect();
+        let after = lock(&self.0.watch.after_lookup).take();
+        if let Some(f) = after {
+            f();
+        }
+        Ok(tags)
     }
 }
 
@@ -207,6 +217,10 @@ struct TestReady {
 impl ReadySealer for TestReady {
     fn seal(&self, cell: &Cell<'_>, plain: &[u8]) -> Result<String, AuditError> {
         self.keys.watch.ready()?;
+        let at_seal = lock(&self.keys.watch.at_seal).take_if(|(column, _)| column == cell.column);
+        if let Some((_, f)) = at_seal {
+            f();
+        }
         self.keys
             .dek
             .seal_value(cell, plain)
@@ -259,6 +273,18 @@ impl TestSealing {
     /// Undo [`on_call`](Self::on_call).
     pub fn no_hook(&self) {
         *lock(&self.watch.on_call) = None;
+    }
+
+    /// Run `f` once, when the next lookup has its tags and before the store gets them: what
+    /// another process does then, the lookup did not see.
+    pub fn after_next_lookup(&self, f: impl FnOnce() + Send + 'static) {
+        *lock(&self.watch.after_lookup) = Some(Box::new(f));
+    }
+
+    /// Run `f` once, when a ready sealer next seals a value of the column `column`: inside the
+    /// transaction of a store that seals there.
+    pub fn at_next_seal(&self, column: &str, f: impl FnOnce() + Send + 'static) {
+        *lock(&self.watch.at_seal) = Some((column.to_owned(), Box::new(f)));
     }
 
     /// How many calls that can block were made.

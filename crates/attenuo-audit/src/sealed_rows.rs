@@ -181,6 +181,9 @@ pub(crate) fn wanted(
 /// rotation, so more than a few in one call means something is wrong.
 const READS_OF_THE_KEYS: usize = 8;
 
+/// How many leases the log line of an unfinished revocation names.
+const LOGGED_LEASES: usize = 100;
+
 /// Run a revocation by `selector` until it covers every form its user is stored in. `pass`
 /// revokes what one [`Wanted`] names and commits it.
 ///
@@ -192,7 +195,8 @@ const READS_OF_THE_KEYS: usize = 8;
 ///
 /// # Errors
 ///
-/// Of the first read, with nothing changed; of anything after it, though earlier passes stand.
+/// Of the first read, with nothing changed; of anything after it, though earlier passes stand:
+/// what they revoked is then logged.
 pub(crate) fn revoke_until_stable(
     selector: &LeaseSelector,
     values: impl FnOnce() -> Result<TenantValues, AuditError>,
@@ -208,18 +212,37 @@ pub(crate) fn revoke_until_stable(
     let mut subjects = values.subjects(subject, true)?;
     let mut covered = BTreeSet::new();
     let mut out = SelectorRevocation::default();
-    for _ in 1..READS_OF_THE_KEYS {
-        covered.extend(subjects.values.iter().cloned());
-        out = out.joined(pass(&Wanted { selector, subjects })?);
-        if !values.sealed() {
-            return Ok(out);
+    let mut passes = || {
+        for _ in 1..READS_OF_THE_KEYS {
+            covered.extend(subjects.values.iter().cloned());
+            let done = pass(&Wanted {
+                selector,
+                subjects: std::mem::take(&mut subjects),
+            })?;
+            out = std::mem::take(&mut out).joined(done);
+            if !values.sealed() {
+                return Ok(());
+            }
+            subjects = values.subjects_beyond(subject, &covered)?;
+            if subjects.values.is_empty() {
+                return Ok(());
+            }
         }
-        subjects = values.subjects_beyond(subject, &covered)?;
-        if subjects.values.is_empty() {
-            return Ok(out);
-        }
+        Err(keys_kept_changing())
+    };
+    let ended = passes();
+    if let (Err(e), false) = (&ended, out.revoked.is_empty()) {
+        // The caller gets the error only, so no answer or record of its own names them.
+        let named: Vec<&str> = out.revoked.iter().map(|l| l.0.as_str()).collect();
+        tracing::error!(
+            error = %e,
+            revoked = named.len(),
+            leases = ?&named[..named.len().min(LOGGED_LEASES)],
+            "a revocation by user did not finish: these leases are revoked, others of the user \
+             may be active, and the audit log may have no record of it; revoke again"
+        );
     }
-    Err(keys_kept_changing())
+    ended.map(|()| out)
 }
 
 /// A revocation by user a change unit made and did not commit yet: the keys are read again
