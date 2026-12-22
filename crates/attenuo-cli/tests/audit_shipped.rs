@@ -120,6 +120,37 @@ fn audit_verify_cross_checks_shipped_checkpoints_sr21() {
     );
     assert!(text.contains("shipped checkpoints: OK"), "{text}");
 
+    // The same entries with no checkpoint at all, their unsigned tail allowed: they verify,
+    // and no signature says what chain they are of, whatever the shipped file holds.
+    let whole = std::fs::read_to_string(path("genuine.jsonl")).unwrap();
+    let bare: String = whole
+        .lines()
+        .filter(|l| !l.contains("\"checkpoint\""))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert_ne!(bare, whole);
+    std::fs::write(path("bare.jsonl"), bare).unwrap();
+    for (file, extra, signed) in [
+        ("genuine.jsonl", vec!["--json"], true),
+        ("bare.jsonl", vec!["--json", "--allow-unsigned-tail"], false),
+        (
+            "bare.jsonl",
+            vec![
+                "--json",
+                "--allow-unsigned-tail",
+                "--checkpoints",
+                shipped_arg,
+            ],
+            false,
+        ),
+    ] {
+        let out = run(file, &extra);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["entries"], 6, "{file}: {v}");
+        assert_eq!(v["unsigned_tail"], if signed { 0 } else { 6 }, "{v}");
+        assert_eq!(v["chain"]["form_signed"], signed, "{file} {extra:?}: {v}");
+    }
+
     // Alone, the tampered export verifies: the attacker had the key.
     let out = run("tampered.jsonl", &[]);
     assert_eq!(out.status.code(), Some(0));
@@ -139,6 +170,7 @@ fn audit_verify_cross_checks_shipped_checkpoints_sr21() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ok"], false);
     assert_eq!(v["shipped"]["ok"], false);
+    assert_eq!(v["chain"]["form_signed"], false, "{v}");
     assert_eq!(v["shipped"]["mismatches"].as_array().unwrap().len(), 3);
     assert_eq!(v["shipped"]["mismatches"][0]["seq"], 2);
 
@@ -507,6 +539,13 @@ fn audit_verify_pins_where_an_imported_chain_was_imported() {
     let moved = own_text.replacen("\"base_seq\":0", "\"base_seq\":3", 1);
     assert_ne!(moved, own_text);
     std::fs::write(path("own-moved.jsonl"), moved).unwrap();
+    // `tail.jsonl` relabelled as a chain started here.
+    let tail = std::fs::read_to_string(path("tail.jsonl")).unwrap();
+    let native = tail
+        .replacen("\"genesis_version\":1", "\"genesis_version\":2", 1)
+        .replacen("\"v2_from_seq\":7", "\"v2_from_seq\":1", 1);
+    assert_ne!(native, tail);
+    std::fs::write(path("native.jsonl"), native).unwrap();
 
     let run = |files: &[&str], keys: &str, extra: &[&str], json: bool| {
         let mut c = attenuo();
@@ -579,10 +618,26 @@ fn audit_verify_pins_where_an_imported_chain_was_imported() {
     assert_eq!(code, Some(0), "{out} {err}");
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["chain"]["form_signed"], false, "{v}");
-    // The tenant's own rows, from its `tenant.import` record: they vouch for the form.
-    let (code, out, err) = run(&["own.jsonl"], "jwks.json", &args(&pinned("6")), false);
+    // The tenant's own rows, from its `tenant.import` record: they show where the import
+    // ended, not where it started (`own-moved.jsonl` is the same file with another
+    // `base_seq`, and verifies as well), so the form is the header's.
+    for f in ["own.jsonl", "own-moved.jsonl"] {
+        let (code, out, err) = run(&[f], "jwks.json", &args(&pinned("6")), false);
+        assert_eq!(code, Some(0), "{f}: {out} {err}");
+        assert!(
+            out.contains("as the header states, not signed"),
+            "{f}: {out}"
+        );
+    }
+    // The tenant's last row with a header that calls the chain a native one: it verifies
+    // under the tenant's checkpoint, which does not name the form, so the form is the
+    // header's.
+    let (code, out, err) = run(&["native.jsonl"], "jwks.json", &["--tenant", "acme"], true);
     assert_eq!(code, Some(0), "{out} {err}");
-    assert!(!out.contains("as the header states"), "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["chain"]["genesis_version"], 2, "{v}");
+    assert!(v["last_signed_seq"].is_u64(), "{v}");
+    assert_eq!(v["chain"]["form_signed"], false, "{v}");
     // The imported rows alone start at seq 1 but end below the tenant's first own row: they
     // verify, but say nothing of where the import ended, so the form is the header's.
     let (code, out, err) = run(&["imported.jsonl"], "jwks.json", &args(&pinned("6")), true);
