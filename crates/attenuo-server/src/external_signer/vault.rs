@@ -23,12 +23,13 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use attenuo_kms::vault::{
-    check_address, check_key, check_mount, check_namespace, check_token, ClientError,
-    ClientErrorKind, TokenReader, TokenRefresh, VaultClient, VaultClientConfig, MAX_TOKEN_BYTES,
+    check_address, check_key, check_mount, check_namespace, check_token, Answer, ClientError,
+    ClientErrorKind, TokenInUse, TokenReader, TokenRefresh, VaultClient, VaultClientConfig,
+    MAX_TOKEN_BYTES,
 };
 use attenuo_token::{SignerError, SignerErrorKind};
 use base64::engine::general_purpose::STANDARD;
@@ -193,6 +194,19 @@ fn read_token_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
 pub(crate) struct Vault {
     client: VaultClient,
     key: String,
+    /// The last refusal of the token, for [`Backend::refresh_credential`], which is told
+    /// neither the token nor the time that is left.
+    refused: Mutex<Option<Refused>>,
+}
+
+/// A request that Vault refused.
+#[derive(Clone)]
+struct Refused {
+    /// The token it was made with.
+    token: TokenInUse,
+    /// How long the signature may wait for the token file: until the core would have stopped
+    /// waiting for the request, which is within the signature's deadline.
+    by: Instant,
 }
 
 /// One version of a Transit key: its number (Vault's `key_version`) and raw public key.
@@ -234,9 +248,11 @@ impl Backend for Vault {
     async fn read_listing(
         &self,
         _wanted: &Wanted<u64>,
-        _by: Instant,
+        by: Instant,
     ) -> Result<Versions, SignerError> {
+        let token = self.client.token();
         let answer = self.client.get(&format!("keys/{}", self.key)).await;
+        self.note_refusal(&answer, token, by);
         parse_key(&answer.and_then(|a| a.json()).map_err(signer_error)?)
     }
 
@@ -246,10 +262,11 @@ impl Backend for Vault {
         &self,
         version: &u64,
         message: &[u8],
-        _by: Instant,
+        by: Instant,
     ) -> Result<Vec<u8>, SignerError> {
         let input = STANDARD.encode(message);
         let body = serde_json::json!({ "input": input, "key_version": version }).to_string();
+        let token = self.client.token();
         let answer = self
             .client
             .post(
@@ -257,6 +274,7 @@ impl Backend for Vault {
                 Zeroizing::new(body.into_bytes()),
             )
             .await;
+        self.note_refusal(&answer, token, by);
         parse_signature(
             &answer.and_then(|a| a.json()).map_err(signer_error)?,
             *version,
@@ -323,6 +341,7 @@ pub(crate) fn connect(
     let vault = Vault {
         client,
         key: c.key.clone(),
+        refused: Mutex::new(None),
     };
     let link = Link::start(vault, c.timeout_ms, c.max_attempts, metrics)?;
     let label = format!("{}/{}", c.mount, c.key);
@@ -420,9 +439,37 @@ fn error(kind: SignerErrorKind, detail: impl Into<String>) -> SignerError {
 }
 
 impl Vault {
-    /// Read the token file again; `true` when it now holds another token.
+    fn refused(&self) -> std::sync::MutexGuard<'_, Option<Refused>> {
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keep `token` and `by`, with which a request began, if `answer` to it is a refusal.
+    fn note_refusal(
+        &self,
+        answer: &Result<Answer, ClientError>,
+        token: TokenInUse,
+        mut by: Instant,
+    ) {
+        if matches!(answer, Err(e) if e.kind() == ClientErrorKind::Denied) {
+            let mut refused = self.refused();
+            // Two signatures refused at once share this place, so the earlier time is kept:
+            // neither waits past its own.
+            if let Some(other) = refused.as_ref().filter(|r| Instant::now() < r.by) {
+                by = by.min(other.by);
+            }
+            *refused = Some(Refused { token, by });
+        }
+    }
+
+    /// Read the token file again, unless the refused token was replaced since; `true` when
+    /// another token than the refused one is in use now. A file that cannot be read to its end
+    /// (a mount that hangs) does not hold the signature past its bound.
     fn reread_token(&self) -> bool {
-        match self.client.refresh_token() {
+        // There is one: the core calls this for a refusal only.
+        let Some(Refused { token, by }) = self.refused().clone() else {
+            return false;
+        };
+        match self.client.refresh_token(&token, by) {
             TokenRefresh::New => {
                 tracing::info!(
                     target: LOG_TARGET,
@@ -430,10 +477,20 @@ impl Vault {
                 );
                 true
             }
+            TokenRefresh::Replaced => true,
             TokenRefresh::Failed(error) => {
                 tracing::warn!(
                     target: LOG_TARGET,
                     error = %error,
+                    "[issuer.vault]: re-reading the token"
+                );
+                false
+            }
+            TokenRefresh::StillReading => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    error = "token_path has not been read within the signature's time; it is \
+                             used once it is",
                     "[issuer.vault]: re-reading the token"
                 );
                 false
@@ -903,6 +960,221 @@ mod tests {
                 SignerErrorKind::BadResponse,
                 "{bad}"
             );
+        }
+    }
+
+    /// A Transit mount that signs for one token, on threads of its own.
+    struct Transit {
+        address: String,
+        pair: ring::signature::Ed25519KeyPair,
+        token: Mutex<String>,
+        /// The requests refused so far; an answer to one waits until there are `hold` of them.
+        refused: (Mutex<usize>, std::sync::Condvar),
+        hold: usize,
+    }
+
+    impl Transit {
+        fn start(token: &str, hold: usize) -> Arc<Self> {
+            let doc =
+                ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+                    .unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let transit = Arc::new(Self {
+                address: format!("http://{}", listener.local_addr().unwrap()),
+                pair: ring::signature::Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),
+                token: Mutex::new(token.to_owned()),
+                refused: Default::default(),
+                hold,
+            });
+            let serving = Arc::clone(&transit);
+            // It ends with the test's process.
+            std::thread::spawn(move || {
+                for io in listener.incoming().flatten() {
+                    let transit = Arc::clone(&serving);
+                    std::thread::spawn(move || transit.answer(io));
+                }
+            });
+            transit
+        }
+
+        fn answer(&self, io: std::net::TcpStream) {
+            use std::io::{BufRead as _, Read as _, Write as _};
+            let mut io = std::io::BufReader::new(io);
+            let (mut token, mut length) = (String::new(), 0);
+            loop {
+                let mut line = String::new();
+                io.read_line(&mut line).unwrap();
+                let line = line.trim_end();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(": ") {
+                    match name.to_ascii_lowercase().as_str() {
+                        "x-vault-token" => value.clone_into(&mut token),
+                        "content-length" => length = value.parse().unwrap(),
+                        _ => {}
+                    }
+                }
+            }
+            let mut body = vec![0; length];
+            io.read_exact(&mut body).unwrap();
+            let known = *self.token.lock().unwrap() == token;
+            let (status, answer) = if known {
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                let message = STANDARD.decode(v["input"].as_str().unwrap()).unwrap();
+                let sig = STANDARD.encode(self.pair.sign(&message));
+                let sig = format!("vault:v1:{sig}");
+                (200, json!({"data": {"signature": sig}}))
+            } else {
+                let mut refused = self.refused.0.lock().unwrap();
+                *refused += 1;
+                self.refused.1.notify_all();
+                drop(self.refused.1.wait_while(refused, |n| *n < self.hold));
+                (403, json!({"errors": ["permission denied"]}))
+            };
+            let answer = answer.to_string();
+            let length = answer.len();
+            let _ = write!(
+                io.get_mut(),
+                "HTTP/1.1 {status} X\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{answer}"
+            );
+        }
+
+        /// This mount as a signer with `token` knows it, which reads the token again with
+        /// `read_again`.
+        fn vault(&self, token: &str, timeout_ms: u64, read_again: Option<TokenReader>) -> Vault {
+            let client = VaultClient::new(VaultClientConfig {
+                section: SECTION,
+                carries: CARRIES,
+                address: &self.address,
+                mount: "transit",
+                namespace: None,
+                timeout: Duration::from_millis(timeout_ms),
+                roots: None,
+                token: Zeroizing::new(token.to_owned()),
+                read_again,
+            });
+            Vault {
+                client: client.unwrap(),
+                key: "issuer".into(),
+                refused: Mutex::new(None),
+            }
+        }
+
+        fn link(&self, token: &str, timeout_ms: u64, read_again: TokenReader) -> Arc<Link<Vault>> {
+            let vault = self.vault(token, timeout_ms, Some(read_again));
+            Link::start(vault, timeout_ms, 1, None).unwrap()
+        }
+
+        /// A signer on `link`, with no failure behind it that it would fail fast for.
+        fn signer(&self, link: &Arc<Link<Vault>>) -> VaultSigner {
+            let public_key = ring::signature::KeyPair::public_key(&self.pair)
+                .as_ref()
+                .try_into()
+                .unwrap();
+            let signing = KeyVersion {
+                version: 1,
+                public_key,
+            };
+            Signer::new(
+                Arc::clone(link),
+                signing,
+                Vec::new(),
+                "transit/issuer".into(),
+            )
+        }
+    }
+
+    /// Two signatures refused with the old token at a rotation: the file is read once, and both
+    /// are made with the new token.
+    #[test]
+    fn two_signatures_refused_at_a_rotation_both_succeed() {
+        use attenuo_token::ExternalSigner as _;
+        let (old, new) = ("a".repeat(24), "b".repeat(24));
+        let transit = Transit::start(&new, 2);
+        let reads = Arc::new(Mutex::new(0));
+        let (begun, file) = (Arc::clone(&reads), new.clone());
+        let read_again = Box::new(move || {
+            *begun.lock().unwrap() += 1;
+            Ok(Zeroizing::new(file.clone()))
+        });
+        let signer = transit.signer(&transit.link(&old, 20_000, read_again));
+        std::thread::scope(|s| {
+            for signature in [0, 1].map(|_| s.spawn(|| signer.sign(b"message"))) {
+                signature.join().unwrap().unwrap();
+            }
+        });
+        assert_eq!(*transit.refused.0.lock().unwrap(), 2);
+        assert_eq!(*reads.lock().unwrap(), 1);
+    }
+
+    /// A token file that hangs: every signature ends in its own time, as refused, and one read
+    /// is begun for all of them. Once the file answers, its token is used.
+    #[test]
+    fn a_token_file_that_hangs_holds_no_signature_past_its_bound() {
+        // A signature whose time was over before Vault refused it says nothing here; on a busy
+        // machine that can be, so it gets more.
+        let mut timeout_ms = 300;
+        while !refused_while_the_file_hangs(timeout_ms) {
+            timeout_ms *= 2;
+            assert!(timeout_ms < 20_000, "no signature was refused in time");
+        }
+    }
+
+    fn refused_while_the_file_hangs(timeout_ms: u64) -> bool {
+        use attenuo_token::ExternalSigner as _;
+        use std::sync::mpsc::channel;
+        let (old, new) = ("a".repeat(24), "b".repeat(24));
+        let transit = Transit::start(&new, 1);
+        let ((tell, told), (begin, begun)) = (channel::<String>(), channel::<()>());
+        let source = Mutex::new((told, begin));
+        let read_again = Box::new(move || {
+            let (told, begin) = &*source.lock().unwrap();
+            let _ = begin.send(());
+            told.recv().map(Zeroizing::new).map_err(|e| e.to_string())
+        });
+        let link = transit.link(&old, timeout_ms, read_again);
+        for _ in 0..2 {
+            let signer = transit.signer(&link);
+            let (done, ended) = channel();
+            std::thread::spawn(move || done.send(signer.sign(b"message")));
+            // The file is not read before `tell` is used below.
+            let refused = ended
+                .recv_timeout(Duration::from_secs(60))
+                .expect("a signature is held up by the file")
+                .unwrap_err();
+            if refused.kind == SignerErrorKind::Timeout {
+                return false;
+            }
+            assert_eq!(refused.kind, SignerErrorKind::Denied);
+        }
+        assert_eq!(begun.try_iter().count(), 1, "one read for both");
+        tell.send(new).unwrap();
+        let give_up = Instant::now() + Duration::from_secs(20);
+        while transit.signer(&link).sign(b"message").is_err() {
+            assert!(Instant::now() < give_up, "the new token is not used");
+        }
+        true
+    }
+
+    /// The time a refused signature waits for the token file is within its own bound, also when
+    /// another one that has more time is refused right after it.
+    #[test]
+    fn a_refusal_keeps_the_earlier_time() {
+        let vault = Transit::start("one", 1).vault("another", 20_000, None);
+        let refusal = || {
+            let body = Zeroizing::new(br#"{"input": ""}"#.to_vec());
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(vault.client.post("sign/issuer", body))
+        };
+        let now = Instant::now();
+        let [past, soon, late] = [0, 60, 120].map(|s| now + Duration::from_secs(s));
+        for (by, want) in [(past, past), (late, late), (soon, soon), (late, soon)] {
+            vault.note_refusal(&refusal(), vault.client.token(), by);
+            assert_eq!(vault.refused().as_ref().unwrap().by, want);
         }
     }
 }

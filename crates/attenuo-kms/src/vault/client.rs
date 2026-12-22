@@ -1,20 +1,24 @@
 //! The HTTP client of a Vault Transit mount: the checks on what the config says, the token and
 //! reading it again, one request with every failure mapped.
 //!
-//! What it never does: print the token (no message or `Debug` holds it, and the header is
-//! marked sensitive), follow a redirect, send the token over plain `http://` off loopback, or
+//! What it never does: print the token (it is in no `Debug` and no message of its own, the
+//! header is marked sensitive, and an answer that repeats the start of it is not quoted), follow
+//! a redirect, send the token over plain `http://` off loopback, or
 //! reach a loopback Vault through a forward proxy. It logs nothing: a caller logs under its
 //! own name.
 
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderValue, CONTENT_TYPE, LOCATION};
 use serde_json::Value;
 use subtle::ConstantTimeEq;
+use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
+use crate::blocking::blocking;
 use crate::net::{error_chain, host_is_loopback_address, url_host_is_loopback};
 
 /// Longest Vault token accepted, in bytes.
@@ -166,15 +170,20 @@ pub fn check_token(at: &str, raw: &str) -> Result<Zeroizing<String>, VaultConfig
 }
 
 /// Reads the token again from where it came from. The error text must not hold what was read.
+/// It runs on a thread of its own, one run at a time for each client.
 pub type TokenReader = Box<dyn Fn() -> Result<Zeroizing<String>, String> + Send + Sync>;
 
 /// What reading the token again gave ([`VaultClient::refresh_token`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TokenRefresh {
-    /// Another token than the one held: it is used from now on.
+    /// Another token than the refused one was read: it is used from now on. One caller is told
+    /// so for each new token, and those that waited with it get [`TokenRefresh::Replaced`].
     New,
-    /// The token held already.
+    /// The refused token had been replaced already, by a read for another caller: a request
+    /// made now uses the new one.
+    Replaced,
+    /// The refused token again.
     Same,
     /// The token has no source to read again.
     NoSource,
@@ -182,6 +191,8 @@ pub enum TokenRefresh {
     NotAToken,
     /// It could not be read, for this reason; the one held is kept.
     Failed(String),
+    /// The read did not end in time. It goes on, and what it reads is used once it ends.
+    StillReading,
 }
 
 /// How to reach a Transit mount.
@@ -328,9 +339,16 @@ pub(crate) fn not_json() -> ClientError {
     ClientError::new(ClientErrorKind::BadResponse, "the answer is not JSON")
 }
 
-/// A token as one request used it, so that a later request can use the same one.
+/// A token as one request used it ([`VaultClient::token`]), so that a later request can use the
+/// same one and [`VaultClient::refresh_token`] knows which one was refused.
 #[derive(Clone)]
-pub(crate) struct TokenInUse(Arc<Zeroizing<String>>);
+pub struct TokenInUse(Arc<Zeroizing<String>>);
+
+impl fmt::Debug for TokenInUse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TokenInUse([redacted])")
+    }
+}
 
 impl TokenInUse {
     /// Whether both are the same token.
@@ -340,6 +358,132 @@ impl TokenInUse {
 
     fn same(&self, other: &str) -> bool {
         bool::from(self.0.as_bytes().ct_eq(other.as_bytes()))
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The token in use and how it is read again, shared with the thread that reads.
+struct Tokens {
+    current: Mutex<TokenInUse>,
+    /// The read under way. Held only to look at it and to put its result in place, never while
+    /// the source is read, so a source that hangs holds up nothing here. Taken before
+    /// `current` when both are.
+    reading: Mutex<Option<Arc<Reading>>>,
+    source: Option<TokenReader>,
+}
+
+/// One read of the token's source, for everyone who waits for it.
+#[derive(Default)]
+struct Reading {
+    outcome: Mutex<Option<TokenRefresh>>,
+    /// Wakes the threads that wait, `ended` the tasks.
+    done: Condvar,
+    ended: Notify,
+}
+
+impl Reading {
+    fn end(&self, outcome: TokenRefresh) {
+        *lock(&self.outcome) = Some(outcome);
+        self.done.notify_all();
+        self.ended.notify_waiters();
+    }
+
+    /// What the read came to, if it ended. The first to ask of a new token is told that it is
+    /// new, so that it is logged once.
+    fn result(outcome: &mut Option<TokenRefresh>) -> Option<TokenRefresh> {
+        match outcome {
+            Some(TokenRefresh::New) => outcome.replace(TokenRefresh::Replaced),
+            other => other.clone(),
+        }
+    }
+
+    /// Wait for the end of the read on this thread, until `by`.
+    fn wait(&self, by: Instant) -> TokenRefresh {
+        let left = by.saturating_duration_since(Instant::now());
+        let (mut outcome, _) = self
+            .done
+            .wait_timeout_while(lock(&self.outcome), left, |o| o.is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        Self::result(&mut outcome).unwrap_or(TokenRefresh::StillReading)
+    }
+
+    /// Wait for the end of the read in a task, until `by`.
+    async fn wait_in_task(&self, by: Instant) -> TokenRefresh {
+        let ended = self.ended.notified();
+        tokio::pin!(ended);
+        // From here on the end is not missed.
+        ended.as_mut().enable();
+        if lock(&self.outcome).is_none() {
+            let _ = tokio::time::timeout_at(by.into(), ended).await;
+        }
+        Self::result(&mut lock(&self.outcome)).unwrap_or(TokenRefresh::StillReading)
+    }
+}
+
+impl Tokens {
+    fn current(&self) -> TokenInUse {
+        lock(&self.current).clone()
+    }
+
+    /// The read that a caller whose token `refused` was refused waits for: the one under way,
+    /// or one started now on a thread of its own. An error is the answer when there is nothing
+    /// to wait for.
+    fn read_after(self: &Arc<Self>, refused: &TokenInUse) -> Result<Arc<Reading>, TokenRefresh> {
+        if self.source.is_none() {
+            return Err(TokenRefresh::NoSource);
+        }
+        let mut reading = lock(&self.reading);
+        if !self.current().is(refused) {
+            return Err(TokenRefresh::Replaced);
+        }
+        if let Some(under_way) = &*reading {
+            return Ok(Arc::clone(under_way));
+        }
+        let started = Arc::new(Reading::default());
+        let (tokens, read) = (Arc::clone(self), Arc::clone(&started));
+        std::thread::Builder::new()
+            .name("attenuo-vault-token".into())
+            .spawn(move || tokens.read_source(&read))
+            .map_err(|e| TokenRefresh::Failed(format!("starting the thread that reads it: {e}")))?;
+        *reading = Some(Arc::clone(&started));
+        Ok(started)
+    }
+
+    /// Read the source, put what it holds in use and end `read`.
+    fn read_source(&self, read: &Reading) {
+        let raw = self.source.as_ref().map(|source| {
+            catch_unwind(AssertUnwindSafe(source))
+                .unwrap_or_else(|_| Err("reading it panicked".into()))
+        });
+        let outcome = {
+            // Both under one hold: whoever is refused from now on finds the new token, or
+            // starts a read of its own.
+            let mut reading = lock(&self.reading);
+            *reading = None;
+            match raw {
+                None => TokenRefresh::NoSource,
+                Some(Err(why)) => TokenRefresh::Failed(why),
+                Some(Ok(raw)) => self.put(&raw),
+            }
+        };
+        read.end(outcome);
+    }
+
+    /// Use the token in `raw` from now on, if it is one.
+    fn put(&self, raw: &str) -> TokenRefresh {
+        let fresh = strip_one_newline(raw);
+        if fresh.is_empty() || !fresh.bytes().all(|b| b.is_ascii_graphic()) {
+            return TokenRefresh::NotAToken;
+        }
+        let mut current = lock(&self.current);
+        if current.same(fresh) {
+            return TokenRefresh::Same;
+        }
+        *current = TokenInUse(Arc::new(Zeroizing::new(fresh.to_owned())));
+        TokenRefresh::New
     }
 }
 
@@ -369,11 +513,7 @@ pub struct VaultClient {
     /// `<address>/v1/<mount>/`.
     base: reqwest::Url,
     namespace: Option<HeaderValue>,
-    token: Mutex<TokenInUse>,
-    /// Held while the token is read again and stored. `token` is not held meanwhile, so a
-    /// source that hangs holds up no request that does not read it too.
-    refreshing: Mutex<()>,
-    read_again: Option<TokenReader>,
+    tokens: Arc<Tokens>,
 }
 
 impl fmt::Debug for VaultClient {
@@ -448,45 +588,44 @@ impl VaultClient {
             root: url(&[])?,
             base: url(&mount)?,
             namespace,
-            token: Mutex::new(TokenInUse(Arc::new(token))),
-            refreshing: Mutex::new(()),
-            read_again: c.read_again,
+            tokens: Arc::new(Tokens {
+                current: Mutex::new(TokenInUse(Arc::new(token))),
+                reading: Mutex::new(None),
+                source: c.read_again,
+            }),
         })
     }
 
-    /// The token requests use now.
-    pub(crate) fn token(&self) -> TokenInUse {
-        self.token
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    /// The token requests use now. A caller that may have to tell
+    /// [`VaultClient::refresh_token`] which token was refused takes it before its request.
+    pub fn token(&self) -> TokenInUse {
+        self.tokens.current()
     }
 
-    /// Read the token again from its source, and use what was read from now on if it is a
-    /// token. Calls made at once read one after the other, so that what is used is what the
-    /// last of them read.
-    pub fn refresh_token(&self) -> TokenRefresh {
-        let Some(read) = &self.read_again else {
-            return TokenRefresh::NoSource;
-        };
-        let _one_at_a_time = self
-            .refreshing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let raw = match read() {
-            Ok(raw) => raw,
-            Err(why) => return TokenRefresh::Failed(why),
-        };
-        let fresh = strip_one_newline(&raw);
-        if fresh.is_empty() || !fresh.bytes().all(|b| b.is_ascii_graphic()) {
-            return TokenRefresh::NotAToken;
+    /// Read the token again from its source after Vault refused `refused`, and use what was
+    /// read from now on if it is a token. Waits for the read on this thread, until `by`.
+    ///
+    /// When another token is in use by now, nothing is read. One read runs at a time, on a
+    /// thread of its own; calls made while it runs wait for that one. A source that hangs so
+    /// costs one thread and each call its time until `by`, and holds up no request that does
+    /// not come here.
+    pub fn refresh_token(&self, refused: &TokenInUse, by: Instant) -> TokenRefresh {
+        match self.tokens.read_after(refused) {
+            Ok(read) => blocking(|| read.wait(by)),
+            Err(answer) => answer,
         }
-        let mut token = self.token.lock().unwrap_or_else(PoisonError::into_inner);
-        if token.same(fresh) {
-            return TokenRefresh::Same;
+    }
+
+    /// [`VaultClient::refresh_token`], waiting in a task.
+    pub(crate) async fn refresh_token_in_task(
+        &self,
+        refused: &TokenInUse,
+        by: Instant,
+    ) -> TokenRefresh {
+        match self.tokens.read_after(refused) {
+            Ok(read) => read.wait_in_task(by).await,
+            Err(answer) => answer,
         }
-        *token = TokenInUse(Arc::new(Zeroizing::new(fresh.to_owned())));
-        TokenRefresh::New
     }
 
     /// `GET /v1/<mount>/<path>`.
@@ -713,6 +852,8 @@ fn join_errors(errors: &[String]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{channel, Sender};
 
     fn vault_errors(doc: &Value) -> String {
         join_errors(&error_list(doc).unwrap_or_default().strings)
@@ -827,6 +968,10 @@ mod tests {
         assert!(!e.to_string().contains(&token), "{e}");
     }
 
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(20)
+    }
+
     #[test]
     fn a_token_is_read_again_from_its_source() {
         let (one, two) = ("a".repeat(24), "b".repeat(24));
@@ -838,58 +983,138 @@ mod tests {
         }));
         let client = VaultClient::new(c).unwrap();
         let used = client.token();
-        assert_eq!(client.refresh_token(), TokenRefresh::Same);
+        let read = || client.refresh_token(&used, soon());
+        assert_eq!(read(), TokenRefresh::Same);
         assert!(client.token().same(&used.0));
         for bad in ["", "\n", "two words"] {
             *answer.lock().unwrap() = Ok(bad.to_owned());
-            assert_eq!(client.refresh_token(), TokenRefresh::NotAToken, "{bad:?}");
+            assert_eq!(read(), TokenRefresh::NotAToken, "{bad:?}");
         }
         *answer.lock().unwrap() = Err("no file".to_owned());
-        assert_eq!(
-            client.refresh_token(),
-            TokenRefresh::Failed("no file".into())
-        );
+        assert_eq!(read(), TokenRefresh::Failed("no file".into()));
         assert!(client.token().same(&used.0));
-        *answer.lock().unwrap() = Ok(two);
-        assert_eq!(client.refresh_token(), TokenRefresh::New);
-        assert!(!client.token().same(&used.0));
+        *answer.lock().unwrap() = Ok(two.clone());
+        assert_eq!(read(), TokenRefresh::New);
+        assert!(client.token().same(&two));
+        assert!(!format!("{:?}", client.token()).contains(&two));
 
         let fixed = VaultClient::new(config("https://vault.example", &one)).unwrap();
-        assert_eq!(fixed.refresh_token(), TokenRefresh::NoSource);
+        assert_eq!(
+            fixed.refresh_token(&fixed.token(), soon()),
+            TokenRefresh::NoSource
+        );
     }
 
-    /// A read that began before the token was replaced does not put the old one back after a
-    /// later read stored the new one.
+    /// A client whose source gives what the test sends, one text for each read, and the count
+    /// of the reads begun.
+    fn told_what_it_reads(token: &str) -> (VaultClient, Sender<String>, Arc<AtomicUsize>) {
+        let (tell, told) = channel::<String>();
+        let (told, reads) = (Mutex::new(told), Arc::new(AtomicUsize::new(0)));
+        let mut c = config("https://vault.example", token);
+        let begun = Arc::clone(&reads);
+        c.read_again = Some(Box::new(move || {
+            begun.fetch_add(1, Ordering::SeqCst);
+            let told = told.lock().unwrap().recv();
+            told.map(Zeroizing::new)
+                .map_err(|_| "the test ended".into())
+        }));
+        (VaultClient::new(c).unwrap(), tell, reads)
+    }
+
+    /// Two calls refused with the token that was replaced: the second is told of the new token
+    /// and nothing is read for it.
+    #[test]
+    fn a_token_replaced_already_is_not_read_again() {
+        let (old, new) = ("a".repeat(24), "b".repeat(24));
+        let (client, tell, reads) = told_what_it_reads(&old);
+        let refused = client.token();
+        tell.send(new.clone()).unwrap();
+        assert_eq!(client.refresh_token(&refused, soon()), TokenRefresh::New);
+        assert_eq!(
+            client.refresh_token(&refused, soon()),
+            TokenRefresh::Replaced
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        // The new token refused: that is a read.
+        tell.send(new).unwrap();
+        assert_eq!(
+            client.refresh_token(&client.token(), soon()),
+            TokenRefresh::Same
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+
+    /// A source that hangs costs each call its own time and one thread in all. What it gives
+    /// in the end is used.
+    #[test]
+    fn a_read_that_hangs_is_not_started_twice() {
+        let (old, new) = ("a".repeat(24), "b".repeat(24));
+        let (client, tell, reads) = told_what_it_reads(&old);
+        let refused = client.token();
+        for _ in 0..5 {
+            let by = Instant::now() + Duration::from_millis(5);
+            assert_eq!(
+                client.refresh_token(&refused, by),
+                TokenRefresh::StillReading
+            );
+        }
+        // The token in use is there for the taking meanwhile.
+        assert!(client.token().is(&refused));
+        std::thread::scope(|s| {
+            let calls: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| client.refresh_token(&refused, soon())))
+                .collect();
+            tell.send(new.clone()).unwrap();
+            let told: Vec<_> = calls.into_iter().map(|c| c.join().unwrap()).collect();
+            let new = told.iter().filter(|t| **t == TokenRefresh::New).count();
+            assert!(new <= 1, "a new token is told of once: {told:?}");
+            let replaced = |t: &&TokenRefresh| **t == TokenRefresh::Replaced;
+            assert_eq!(told.iter().filter(replaced).count(), 8 - new, "{told:?}");
+        });
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(client.token().same(&new));
+    }
+
+    /// A read that panics ends too, and the next one is made.
+    #[test]
+    fn a_read_that_panics_strands_nobody() {
+        let mut c = config("https://vault.example", &"a".repeat(24));
+        c.read_again = Some(Box::new(|| panic!("told to")));
+        let client = VaultClient::new(c).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                client.refresh_token(&client.token(), soon()),
+                TokenRefresh::Failed("reading it panicked".into())
+            );
+        }
+    }
+
+    /// What an older read gives never takes the place of what a later one gave: a read starts
+    /// only after the one before it has ended, and the token read last is used.
     #[test]
     fn an_older_read_does_not_put_an_old_token_back() {
-        use std::sync::mpsc::channel;
-        let (old, new) = ("a".repeat(24), "b".repeat(24));
-        let source = Arc::new(Mutex::new(old.clone()));
-        let (began, first_began) = channel();
-        let (stored, second_stored) = channel::<()>();
-        let first = Mutex::new(Some((began, second_stored)));
-        let mut c = config("https://vault.example", &"c".repeat(24));
-        let read_from = Arc::clone(&source);
-        c.read_again = Some(Box::new(move || {
-            let read = read_from.lock().unwrap().clone();
-            let turn = first.lock().unwrap().take();
-            if let Some((began, second_stored)) = turn {
-                began.send(()).unwrap();
-                // The first read is slow: it ends after the second call, if that can end
-                // before it. When the calls take turns it cannot, and this wait runs out.
-                let _ = second_stored.recv_timeout(Duration::from_millis(500));
-            }
-            Ok(Zeroizing::new(read))
-        }));
-        let client = VaultClient::new(c).unwrap();
+        let (first, old, new) = ("c".repeat(24), "a".repeat(24), "b".repeat(24));
+        let (client, tell, reads) = told_what_it_reads(&first);
+        let refused = client.token();
         std::thread::scope(|s| {
-            let slow = s.spawn(|| client.refresh_token());
-            first_began.recv().unwrap();
-            new.clone_into(&mut source.lock().unwrap());
-            assert_eq!(client.refresh_token(), TokenRefresh::New);
-            let _ = stored.send(());
-            assert_eq!(slow.join().unwrap(), TokenRefresh::New);
+            // Both are refused with the first token, and the source holds the old one.
+            let slow = s.spawn(|| client.refresh_token(&refused, soon()));
+            let other = s.spawn(|| client.refresh_token(&refused, soon()));
+            while reads.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            tell.send(old.clone()).unwrap();
+            for call in [slow, other] {
+                let told = call.join().unwrap();
+                assert!(matches!(told, TokenRefresh::New | TokenRefresh::Replaced));
+            }
         });
+        assert!(client.token().same(&old));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        // The old one is refused as well, and the source holds the new one by now.
+        let refused = client.token();
+        tell.send(new.clone()).unwrap();
+        assert_eq!(client.refresh_token(&refused, soon()), TokenRefresh::New);
         assert!(client.token().same(&new), "the token read last is used");
     }
 }

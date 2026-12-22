@@ -48,6 +48,8 @@ mod fake_vault;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -151,12 +153,34 @@ fn settings<'a>(address: &'a str, token_path: &'a Path) -> VaultSettings<'a> {
 impl Fx {
     /// A fake Vault with the key `kek`, and its wrapper.
     fn new() -> Self {
+        Self::with(VaultConnection::open)
+    }
+
+    /// [`Fx::new`], and what is read when Vault refuses the token is what the test sends, one
+    /// text for each read. Also the count of the reads begun.
+    fn told_what_it_reads() -> (Self, Sender<String>, Arc<AtomicUsize>) {
+        let (tell, told) = channel::<String>();
+        let (told, reads) = (Mutex::new(told), Arc::new(AtomicUsize::new(0)));
+        let begun = reads.clone();
+        let read_again = Box::new(move || {
+            begun.fetch_add(1, Ordering::SeqCst);
+            let told = told.lock().unwrap().recv();
+            told.map(Zeroizing::new)
+                .map_err(|_| "the test ended".into())
+        });
+        let fx = Self::with(|s| VaultConnection::open_reading_with(s, read_again));
+        (fx, tell, reads)
+    }
+
+    fn with(
+        open: impl FnOnce(VaultSettings<'_>) -> Result<Arc<VaultConnection>, VaultConfigError>,
+    ) -> Self {
         let vault = FakeVault::start("transit", "issuer");
         vault.make_wrap_key("kek");
         let dir = tempfile::tempdir().unwrap();
         let token_path = dir.path().join("token");
         write_token(&token_path, &vault.token(), 0o600);
-        let connection = VaultConnection::open(settings(&vault.address(), &token_path)).unwrap();
+        let connection = open(settings(&vault.address(), &token_path)).unwrap();
         let kek = VaultWrapper::new(&connection, AT, "kek").unwrap();
         Self {
             vault,
@@ -666,6 +690,73 @@ fn a_refused_token_is_read_again_from_its_file() {
     fx.vault.deny_wrap_key("kek", true);
     let e = fx.kek.unwrap(&wrapped, &mine, soon()).unwrap_err();
     assert_eq!(e.kind(), Kind::KeyDenied, "{e}");
+}
+
+/// Two calls refused with the old token at a rotation: the file is read once, and both are made
+/// again with the new token.
+#[test]
+fn two_calls_refused_at_a_rotation_both_succeed() {
+    let (fx, tell, reads) = Fx::told_what_it_reads();
+    let mine = ctx("acme", "dek-1");
+    let (key, wrapped) = fx.wrapped(&mine);
+    // Both are refused at once, and there is one token to read.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Some(Fault::Held(gate.clone()));
+    let before = fx.vault.calls(Op::Decrypt);
+    fx.vault
+        .set_faults(Op::Decrypt, vec![held.clone(), held, None]);
+    tell.send(fx.vault.rotate_token()).unwrap();
+    std::thread::scope(|s| {
+        let calls = [0, 1].map(|_| s.spawn(|| fx.kek.unwrap(&wrapped, &mine, soon())));
+        wait_until(|| fx.vault.calls(Op::Decrypt) == before + 2);
+        gate.add_permits(2);
+        for call in calls {
+            assert_eq!(*call.join().unwrap().unwrap(), key);
+        }
+    });
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(fx.vault.calls(Op::LookupSelf), 0);
+}
+
+fn wait_until(done: impl Fn() -> bool) {
+    let give_up = Instant::now() + Duration::from_secs(15);
+    while !done() {
+        assert!(Instant::now() < give_up, "it did not come to that");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A token file on a filesystem that hangs: one read is begun however many calls are refused,
+/// each of them still learns within its deadline that it is the key that Vault refuses, calls
+/// for other keys go on, and once the file answers it is read as before.
+#[test]
+fn a_token_file_that_hangs_hides_no_refusal_of_the_key() {
+    let (fx, tell, reads) = Fx::told_what_it_reads();
+    let mine = ctx("acme", "dek-1");
+    let (_, wrapped) = fx.wrapped(&mine);
+    let other = fx.key("kek-2");
+    let others = other.wrap(&random_key(), &mine, soon()).unwrap();
+    fx.vault.deny_wrap_key("kek", true);
+    std::thread::scope(|s| {
+        let calls: Vec<_> = (0..24)
+            .map(|_| s.spawn(|| fx.kek.unwrap(&wrapped, &mine, soon())))
+            .collect();
+        wait_until(|| reads.load(Ordering::SeqCst) == 1);
+        other.unwrap(&others, &mine, soon()).unwrap();
+        for call in calls {
+            let e = call.join().unwrap().unwrap_err();
+            assert_eq!(e.kind(), Kind::KeyDenied, "{e}");
+        }
+    });
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "one read for 24 refusals");
+    // The read ends: its token is used, and the next refusal reads again.
+    let new = fx.vault.rotate_token();
+    tell.send(new.clone()).unwrap();
+    tell.send(new).unwrap();
+    wait_until(|| other.unwrap(&others, &mine, soon()).is_ok());
+    let e = fx.kek.unwrap(&wrapped, &mine, soon()).unwrap_err();
+    assert_eq!(e.kind(), Kind::KeyDenied, "{e}");
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
 }
 
 #[test]

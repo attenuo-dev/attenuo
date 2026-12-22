@@ -35,7 +35,7 @@ use zeroize::Zeroizing;
 
 use super::client::{
     check_key, check_token, Answer, Call, ClientError, ClientErrorKind, Path, TokenInUse,
-    TokenRefresh, VaultClient, VaultClientConfig, VaultConfigError, MAX_TOKEN_BYTES,
+    TokenReader, TokenRefresh, VaultClient, VaultClientConfig, VaultConfigError, MAX_TOKEN_BYTES,
 };
 use crate::blocking::blocking;
 use crate::file::{read_checked, Unread};
@@ -54,6 +54,9 @@ const TRIES: u32 = 2;
 
 /// The time between two tries.
 const RETRY_AFTER: Duration = Duration::from_millis(50);
+
+/// The longest a refused call waits for the token file to be read again ([`reread_wait`]).
+const REREAD_WAIT: Duration = Duration::from_secs(1);
 
 /// The base64 text of 32 bytes, with padding.
 const KEY_TEXT_LEN: usize = 44;
@@ -128,11 +131,29 @@ impl VaultConnection {
     /// missing, breaks a file rule or holds no token, and a thread that cannot be started. It
     /// holds no token.
     pub fn open(s: VaultSettings<'_>) -> Result<Arc<Self>, VaultConfigError> {
+        let path: PathBuf = s.token_path.to_owned();
+        Self::start(s, Box::new(move || read_token_file(&path)))
+    }
+
+    /// [`VaultConnection::open`], with `read_again` in the place of the token file when Vault
+    /// refuses the token. Tests only.
+    ///
+    /// # Errors
+    ///
+    /// As [`VaultConnection::open`].
+    #[cfg(feature = "testing")]
+    pub fn open_reading_with(
+        s: VaultSettings<'_>,
+        read_again: TokenReader,
+    ) -> Result<Arc<Self>, VaultConfigError> {
+        Self::start(s, read_again)
+    }
+
+    fn start(s: VaultSettings<'_>, read_again: TokenReader) -> Result<Arc<Self>, VaultConfigError> {
         let at = s.section;
         let raw = read_token_file(s.token_path)
             .map_err(|why| VaultConfigError::new(format!("{at} {why}")))?;
         let token = check_token(at, &raw)?;
-        let path: PathBuf = s.token_path.to_owned();
         let client = VaultClient::new(VaultClientConfig {
             section: at,
             carries: "every key it wraps",
@@ -142,7 +163,7 @@ impl VaultConnection {
             timeout: s.timeout,
             roots: s.roots,
             token,
-            read_again: Some(Box::new(move || read_token_file(&path))),
+            read_again: Some(read_again),
         })?;
         let no_thread =
             |e: std::io::Error| VaultConfigError::new(format!("{at}: starting its thread: {e}"));
@@ -156,7 +177,7 @@ impl VaultConnection {
             .name("attenuo-vault-kek".into())
             .spawn(move || {
                 let _ = runtime.block_on(stopped);
-                // Not waiting for a file read that hangs.
+                // Not waiting for a name lookup that hangs.
                 runtime.shutdown_background();
             })
             .map_err(no_thread)?;
@@ -677,7 +698,7 @@ impl Key {
             other => return other.map_err(|e| self.place(op, &e)),
         };
         // The token may have been replaced since: by another call already, or in its file.
-        let refused = if self.reread(&token).await {
+        let refused = if self.reread(&token, by).await {
             token = self.client.token();
             match self.try_ask(op, body, &token, by).await {
                 Err(e) if e.kind() == ClientErrorKind::Denied => e,
@@ -741,34 +762,40 @@ impl Key {
         }
     }
 
-    /// Whether requests now use another token than `used`, after reading the token's file
-    /// again if they did not yet.
-    async fn reread(&self, used: &TokenInUse) -> bool {
-        if !self.client.token().is(used) {
-            return true;
-        }
-        let client = Arc::clone(&self.client);
-        // On a thread of its own: the file may be on a filesystem that hangs.
-        let read = tokio::task::spawn_blocking(move || client.refresh_token()).await;
-        match read {
-            Ok(TokenRefresh::New) => {
+    /// Whether requests now use another token than `used`, which was refused, after its file is
+    /// read again if they did not yet. The wait for the file is short ([`REREAD_WAIT`]): the
+    /// file may be on a filesystem that hangs, and Vault can still say whether it is the token
+    /// or the key that it refuses.
+    async fn reread(&self, used: &TokenInUse, by: Instant) -> bool {
+        let now = Instant::now();
+        let wait = reread_wait(by.saturating_duration_since(now));
+        match self.client.refresh_token_in_task(used, now + wait).await {
+            TokenRefresh::New => {
                 tracing::info!(key_ref = %self.key_ref, "read a new Vault token from its file");
             }
-            Ok(TokenRefresh::Failed(why)) => {
+            TokenRefresh::Failed(why) => {
                 tracing::warn!(
                     key_ref = %self.key_ref,
                     error = %why,
                     "the Vault token was refused and its file cannot be read again"
                 );
             }
-            Ok(TokenRefresh::NotAToken) => {
+            TokenRefresh::NotAToken => {
                 tracing::warn!(
                     key_ref = %self.key_ref,
                     "the Vault token was refused and its file, read again, does not hold a \
                      token (one line of printable ASCII with no space); the old one is kept"
                 );
             }
-            _ => {}
+            TokenRefresh::StillReading => {
+                tracing::warn!(
+                    key_ref = %self.key_ref,
+                    waited_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                    "the Vault token was refused and its file has not been read again in time; \
+                     the old one is kept until it is"
+                );
+            }
+            TokenRefresh::Replaced | TokenRefresh::Same | TokenRefresh::NoSource => {}
         }
         !self.client.token().is(used)
     }
@@ -832,6 +859,12 @@ impl Key {
         };
         self.error(kind, format!("{op}: {}", e.detail()))
     }
+}
+
+/// How long a refused call with `left` until its deadline waits for the token file: at most a
+/// quarter of it, so that enough is left to ask Vault about the token.
+fn reread_wait(left: Duration) -> Duration {
+    (left / 4).min(REREAD_WAIT)
 }
 
 /// Whether one of Vault's `errors` holds `words`.
@@ -905,6 +938,14 @@ mod tests {
         );
         assert_eq!(body.secret(), "QUJD");
         assert_eq!(body.json.len(), body.json.capacity(), "one buffer");
+    }
+
+    #[test]
+    fn most_of_a_calls_time_is_left_after_the_token_file() {
+        for (left, wait) in [(0, 0), (400, 100), (4_000, 1_000), (60_000, 1_000)] {
+            let [left, wait] = [left, wait].map(Duration::from_millis);
+            assert_eq!(reread_wait(left), wait);
+        }
     }
 
     #[test]

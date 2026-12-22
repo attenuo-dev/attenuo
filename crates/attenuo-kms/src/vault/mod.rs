@@ -6,7 +6,7 @@ mod wrapper;
 
 pub use client::{
     check_address, check_key, check_mount, check_namespace, check_token, strip_one_newline, Answer,
-    ClientError, ClientErrorKind, TokenReader, TokenRefresh, VaultClient, VaultClientConfig,
-    VaultConfigError, MAX_TOKEN_BYTES,
+    ClientError, ClientErrorKind, TokenInUse, TokenReader, TokenRefresh, VaultClient,
+    VaultClientConfig, VaultConfigError, MAX_TOKEN_BYTES,
 };
 pub use wrapper::{VaultCheckError, VaultConnection, VaultKeyState, VaultSettings, VaultWrapper};
