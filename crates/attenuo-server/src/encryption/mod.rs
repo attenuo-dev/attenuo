@@ -32,3 +32,5 @@ mod ring_tests;
 mod ring_value_tests;
 #[cfg(test)]
 mod sealer_tests;
+#[cfg(test)]
+mod store_tests;
