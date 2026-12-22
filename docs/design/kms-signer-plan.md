@@ -54,12 +54,12 @@ PR 7 (GCP token) ---------------------------+--> PR 8 (GCP KMS) ---------+--> PR
 PR 2b --> PR 10 (PKCS#11)
 PR 11 (approval cache) independent
 PR 12 (docs, runbooks, live runs) last of these
-ADR-0047, PR 6, PR 8, PR 10 --> PR 13 (tokens signed directly with ES256)
+ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or PR 10), 13e
 ```
 
 1. PR 0, PR 1, PR 2a, PR 5, PR 7 and PR 11 can start at once.
 2. PR 3 and PR 4 need PR 2b. PR 6 needs PR 3, PR 4, PR 5 and the gate. PR 8 needs PR 3, PR 4 and PR 7.
-3. PR 9a needs PR 6; PR 9b needs PR 8. PR 10 needs PR 2b. PR 12 is last of these: it does not wait for PR 13. PR 13 needs ADR-0047 accepted, PR 6, PR 8 and PR 10.
+3. PR 9a needs PR 6; PR 9b needs PR 8. PR 10 needs PR 2b. PR 12 is last of these: it does not wait for PR 13. PR 13 (tokens signed directly with ES256) needs ADR-0047 accepted. Its step for AWS, 13c, needs PR 4, PR 6 and PR 11, and waits for neither PR 8 nor PR 10. 13d needs the backend it is for.
 
 ### PR 0. A live probe against real accounts
 
@@ -117,7 +117,7 @@ ADR-0047, PR 6, PR 8, PR 10 --> PR 13 (tokens signed directly with ES256)
 
 ### PR 4. The audit key and the rollback guard. Security review.
 
-- **Scope.** An optional audit key per backend, wired at the `open_storage` seam; its public keys in `/.well-known/attenuo-audit-keys.json`, never in the token JWKS; `CheckpointKeys` and `check_external_audit_kids` over the audit set; a key history in the store (each signing `kid` and its source) and the start and reload refusing, for every key source, when a `kid` that signed as an external key is no longer trusted.
+- **Scope.** An optional audit key per backend, wired at the `open_storage` seam; its public keys in `/.well-known/attenuo-audit-keys.json`, never in the token JWKS; `CheckpointKeys` and `check_external_audit_kids` over the audit set; a key history in the store (each signing `kid` and its source) and the start and reload refusing, for every key source, when a `kid` that signed as an external key is no longer trusted. A setting for public keys that verify the audit chain only, `[issuer] previous_audit_key_paths`, for retired audit keys: they never join the JWKS for tokens.
 - **Tests.** Checkpoints signed by the audit key verify with `audit verify --jwks <audit set>`; a token signed by the audit key is refused; a move from Vault back to a file key that forgets the Vault keys is refused at start, and one that keeps them starts; a file-only history is not refused (today's behaviour).
 - **Mutations.** Standard 9; skip the history check for file keys when the `kid` signed as external.
 - **Must not break.** Deployments without an audit key: the same JWKS and checkpoint keys.
@@ -246,13 +246,13 @@ ADR-0047, PR 6, PR 8, PR 10 --> PR 13 (tokens signed directly with ES256)
 
 ### PR 12. Docs, runbooks and the live runs
 
-- **Scope.** The deploying guide gets one part per backend: key creation, the minimal key policy or IAM binding (with source restrictions), credentials, the `kid` pipeline, and three runbooks: file key to KMS (public key through `previous_key_paths` first, kept while the audit log needs it), back to a file key (what the guard of PR 4 refuses and how to satisfy it), and AWS rotation (new key, pin, reload, swap, public key to `previous_key_paths`, then disable). Capacity: quota, limiter settings, the measured latency and the cost table. The threat model's signer section. Each live script run once; the ADR's section 10 updated.
+- **Scope.** The deploying guide gets one part per backend: key creation, the minimal key policy or IAM binding (with source restrictions), credentials, the `kid` pipeline, and three runbooks: file key to KMS (public key through `previous_key_paths` first, kept while the audit log needs it), back to a file key (what the guard of PR 4 refuses and how to satisfy it), and AWS rotation (new key, pin, reload, swap, public key to the audit-only list of PR 4, then disable). Capacity: quota, limiter settings, the measured latency and the cost table. The threat model's signer section. Each live script run once; the ADR's section 10 updated.
 - **Tests.** `check-links.py`, `check-public-hygiene.py`.
 - **Must not break.** The docs build.
 
 ### PR 13. Tokens signed directly by the key service, with ES256. Security review.
 
-- **Scope.** Opt-in: `token_signing = "direct"` on AWS KMS with an `ECC_NIST_P256` key for tokens, for organisations that allow no token key outside the KMS or an HSM. The same algorithm lets keys in Azure and keys under Google's HSM protection be used. ADR-0047 comes first and is a pull request of its own. It decides: one algorithm for each key, never taken from the token; the JWK types; the form of the signature (the KMS answers DER, JOSE wants the raw form; low-S); the algorithm of `ou_sig`; the self-test and the secret material without a deterministic signature; what the SDKs accept by default; and how this step is split. The audit chain stays Ed25519 on AWS.
-- **Why last.** A second algorithm touches the server, the proxy, both SDKs and `ou_sig`. PR 6, PR 8 and PR 10 can be used without it.
+- **Scope.** Opt-in: `token_signing = "direct"` on AWS KMS with an `ECC_NIST_P256` key for tokens, for organisations that allow no token key outside the KMS or an HSM. The design and the split into steps 13a to 13e are in [ADR-0047](../decisions/0047-tokens-signed-with-es256.md): verifiers first, then the issuer, then AWS, then PKCS#11 and Google Cloud KMS, and last the audit chain, which Azure and Google's HSM keys need. The audit chain stays Ed25519 on AWS.
+- **Why last.** A second algorithm touches the server, the proxy, both SDKs and `ou_sig`. The backends of PR 6, PR 8 and PR 10 can be used without it.
 - **Until then.** AWS CloudHSM through PR 10 is the one route on AWS with no token key outside an HSM, in non-FIPS mode only.
 - **Must not break.** A verifier that knows only Ed25519 refuses an ES256 token and does not guess. A server with an Ed25519 key issues the same bytes as before.
