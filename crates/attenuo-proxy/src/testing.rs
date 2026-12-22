@@ -1019,6 +1019,8 @@ pub struct StaticAuthorizer {
     revoke_after_allow: Arc<Mutex<Option<String>>>,
     /// `recheck_allowed` answers no denial at all for a dead chain.
     no_recheck_denials: Arc<std::sync::atomic::AtomicBool>,
+    /// [`Authorizer::rechecks_after_append`] answers this.
+    rechecks_after_append: bool,
     messages: Arc<Mutex<Vec<RecordedMessage>>>,
     /// Methods whose messages [`Authorizer::record_upstream_message`] fails to record.
     fail_messages: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -1086,6 +1088,14 @@ impl StaticAuthorizer {
     /// Resolve `bearer` to `chain`, in place.
     pub fn insert(&mut self, bearer: impl Into<String>, chain: DelegationChain) {
         self.chains.insert(bearer.into(), chain);
+    }
+
+    /// Answer `true` from [`Authorizer::rechecks_after_append`], as the server's authorizer
+    /// does: the proxy then forwards a lone allowed call without another lease check, unless
+    /// something came after the decision.
+    pub fn with_rechecks_after_append(mut self) -> Self {
+        self.rechecks_after_append = true;
+        self
     }
 
     /// Mark a bearer's lease revoked: `check_active` fails for it from now on, and so does
@@ -1300,6 +1310,10 @@ impl Authorizer for StaticAuthorizer {
         }
     }
 
+    fn rechecks_after_append(&self) -> bool {
+        self.rechecks_after_append
+    }
+
     async fn recheck_allowed(
         &self,
         chain: &DelegationChain,
@@ -1315,10 +1329,11 @@ impl Authorizer for StaticAuthorizer {
         {
             return Err(Vec::new());
         }
-        // A denial per call with its own record, as the server's authorizer answers.
+        // A denial per call with its own record that names the allow, as the server's
+        // authorizer answers.
         let mut stops = Vec::with_capacity(allowed.len());
-        for (call, _) in allowed {
-            let record = DecisionRecord::new(
+        for (call, allow) in allowed {
+            let mut record = DecisionRecord::new(
                 OffsetDateTime::now_utc(),
                 attenuo_core::Decision::Deny,
                 reason,
@@ -1326,6 +1341,7 @@ impl Authorizer for StaticAuthorizer {
                 call,
                 vec![],
             );
+            record.decision_id = Some(*allow);
             stops.push(AuthDecision {
                 decision: attenuo_core::Decision::Deny,
                 reason: reason.into(),

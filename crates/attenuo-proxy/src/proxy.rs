@@ -26,7 +26,6 @@ use crate::auth::{
     DroppedResponsesOn, RequestAuth, META_APPROVAL_KEY, REASON_APPROVAL_REQUIRED,
 };
 use crate::config::ProxyConfig;
-use crate::credential::UpstreamCredential;
 use crate::filter::{list_kinds_by_shape, same_id, ListFilter, ListKind};
 use crate::guard::{disown_stream, disown_stream_end, guard_stream, StreamEndCause, StreamGuard};
 use crate::jsonrpc::{
@@ -50,10 +49,13 @@ use crate::session::{
 };
 use crate::stage::Stage;
 use crate::traceparent::{otel_int, TraceParent, OTEL_TARGET, TRACEPARENT_HEADER};
+use crate::user_credential::UserCredentialError;
+use upstream::{Caller, ConfiguredCredential, Sender, Upstream};
 use upstream_requests::UpstreamRequests;
 
 pub(crate) mod ext_authz;
 mod resource_gate;
+mod upstream;
 pub(crate) mod upstream_requests;
 
 /// Response header carrying the decision record id(s) of every `tools/call` in the request,
@@ -157,6 +159,26 @@ pub const REASON_SESSION_UNKNOWN: &str = "session_unknown";
 /// [`crate::UpstreamConfig::allow_elicitation`]). The request is never relayed to the client.
 pub const REASON_UPSTREAM_REQUEST_REFUSED: &str = "upstream_request_refused";
 
+/// Reason code (HTTP 403, `-32003`, audit `deny`) of a request to an upstream that takes the
+/// user's own credential, from a run whose user its source does not serve
+/// ([`crate::UserCredentialSource::user_key`], ADR-0046).
+pub const REASON_UPSTREAM_USER_NOT_ELIGIBLE: &str = "upstream_user_not_eligible";
+
+/// Reason code (HTTP 502) when the broker does not give the user a credential for the
+/// upstream ([`crate::UserCredentialError::UserRefused`]). Nothing was sent to the upstream.
+pub const REASON_UPSTREAM_USER_REFUSED: &str = "upstream_user_refused";
+
+/// Reason code when the user's credential for the upstream cannot be had: HTTP 502 when an
+/// operator has to act ([`crate::UserCredentialError::BrokerUnusable`]), HTTP 503 with
+/// `Retry-After` when a later request may get one ([`crate::UserCredentialError::Unavailable`]).
+/// Nothing was sent to the upstream.
+pub const REASON_UPSTREAM_CREDENTIAL_UNAVAILABLE: &str = "upstream_credential_unavailable";
+
+/// Reason code (HTTP 503 with `Retry-After`) when the signer that states who the user is gave
+/// no signature ([`crate::UserCredentialError::SignerUnavailable`]). Nothing was sent to the
+/// upstream.
+pub const REASON_SIGNER_UNAVAILABLE: &str = "signer_unavailable";
+
 const HEADER_MCP_SESSION_ID: &str = "mcp-session-id";
 
 /// Reason code of a request to an upstream with a credential from a token that holds no
@@ -166,7 +188,7 @@ const REASON_CAPABILITY_DENIED: &str = "capability_denied";
 
 /// Request headers forwarded to the upstream. `Authorization` is deliberately absent: the
 /// bearer the proxy receives is attenuo's token, not an upstream credential, and an upstream
-/// with a configured credential gets that one instead ([`Upstream::headers`], ADR-0030). So is
+/// with a configured credential gets that one instead ([`Sender::request`], ADR-0030). So is
 /// `Mcp-Session-Id`: the proxy inserts the one value it checked ([`session_id_of`],
 /// [`with_session_header`]), never the client's headers as sent (SR-27). `Mcp-Protocol-Version`
 /// is not on the list either: it goes to the upstream only as the one value
@@ -191,80 +213,6 @@ const FORWARD_RESPONSE_HEADERS: &[&str] = &[
     "cache-control",
 ];
 
-/// One mounted upstream: where it is, the credential added to every request sent there, the
-/// client that sends them, and the requests of its own it may send to the client.
-struct Upstream {
-    url: String,
-    /// [`ProxyConfig::credentials`] for this upstream, when its URL is this one.
-    credential: Option<UpstreamCredential>,
-    /// [`upstream_client`]'s client, or for a credential the client of [`credential_client`].
-    client: reqwest::Client,
-    /// [`crate::UpstreamConfig::allow_sampling`].
-    allow_sampling: bool,
-    /// [`crate::UpstreamConfig::allow_elicitation`].
-    allow_elicitation: bool,
-    /// The refusals being sent to this upstream ([`upstream_requests::MAX_ANSWERS_IN_FLIGHT`]).
-    answers_in_flight: Arc<tokio::sync::Semaphore>,
-}
-
-impl Upstream {
-    /// `headers` as they go to this upstream: with its credential set last, so it replaces
-    /// any header of the same name already there (ADR-0030). The only path by which a
-    /// request to an upstream gets its headers.
-    fn headers(&self, mut headers: HeaderMap) -> HeaderMap {
-        if let Some(c) = &self.credential {
-            headers.insert(c.header().clone(), c.value().clone());
-        }
-        headers
-    }
-
-    /// A `method` request to this upstream with `headers` ([`Upstream::headers`]).
-    fn request(&self, method: Method, headers: HeaderMap) -> reqwest::RequestBuilder {
-        self.client
-            .request(method, &self.url)
-            .headers(self.headers(headers))
-    }
-
-    /// The kind of credential added, for the decision record (`bearer`, `header`).
-    fn credential_kind(&self) -> Option<&'static str> {
-        self.credential.as_ref().map(|c| c.kind().as_str())
-    }
-
-    /// Does the upstream's answer `body` hold this upstream's secret as it was sent (ADR-0030)?
-    /// `false` without a credential. One substring search per call.
-    fn echoes_secret(&self, body: &[u8]) -> bool {
-        self.credential.as_ref().is_some_and(|c| c.appears_in(body))
-    }
-
-    /// [`Upstream::echoes_secret`] for a parsed JSON answer, re-encoded: a copy the upstream
-    /// wrote with JSON escapes (`\/`, `\u0041`) is found here though not in the raw bytes.
-    fn echoes_secret_in_value(&self, value: &Value) -> bool {
-        self.credential.is_some()
-            && serde_json::to_vec(value).is_ok_and(|bytes| self.echoes_secret(&bytes))
-    }
-
-    /// [`Upstream::echoes_secret`] for a body read whole: its raw bytes, and when it is JSON,
-    /// its re-encoding too ([`Upstream::echoes_secret_in_value`]).
-    fn echoes_secret_in_body(&self, body: &[u8]) -> bool {
-        self.credential.is_some()
-            && (self.echoes_secret(body)
-                || serde_json::from_slice::<Value>(body)
-                    .is_ok_and(|v| self.echoes_secret_in_value(&v)))
-    }
-
-    /// Does a response header the proxy forwards ([`FORWARD_RESPONSE_HEADERS`]) hold this
-    /// upstream's secret?
-    fn echoes_secret_in_headers(&self, headers: &HeaderMap) -> bool {
-        self.credential.is_some()
-            && FORWARD_RESPONSE_HEADERS.iter().any(|name| {
-                headers
-                    .get_all(*name)
-                    .iter()
-                    .any(|v| self.echoes_secret(v.as_bytes()))
-            })
-    }
-}
-
 /// The answer that replaces an upstream response holding its own secret
 /// ([`secret_echo_error`], HTTP 502), logged and counted ([`report_secret_echo`]).
 fn secret_echo_response(server: &str, authorizer: &dyn Authorizer) -> Response {
@@ -275,13 +223,13 @@ fn secret_echo_response(server: &str, authorizer: &dyn Authorizer) -> Response {
 /// Read the body of a `DELETE` or of an error answer to a `GET` whole, at most
 /// `max_upstream_body_bytes` by `deadline`: a JSON one (to drop the responses in it,
 /// [`answer_free`]), or any from an upstream with a credential, which is searched for the
-/// secret (ADR-0030, [`Upstream::echoes_secret_in_body`]) and replaced by the `502` of
+/// secret (ADR-0030, [`Sender::echoes_secret_in_whole_body`]) and replaced by the `502` of
 /// [`secret_echo_response`] when it holds it. JSON that does not parse is dropped, the status
 /// kept; an SSE body is relayed as every SSE body is ([`sse_events`]); a body of any other
 /// media type is dropped, the status kept.
 async fn buffer_scanned(
     state: &AppState,
-    upstream: &Upstream,
+    sender: &Sender,
     server: &str,
     resp: reqwest::Response,
     deadline: tokio::time::Instant,
@@ -296,7 +244,7 @@ async fn buffer_scanned(
         }
         Err(UpstreamBodyError::Failed(f)) => return upstream_error(f),
     };
-    if upstream.echoes_secret_in_body(&bytes) {
+    if sender.echoes_secret_in_whole_body(&bytes) {
         return secret_echo_response(server, state.authorizer.as_ref());
     }
     match media_of_headers(&headers) {
@@ -347,12 +295,12 @@ async fn buffer_scanned(
 }
 
 /// Who gets what upstream `server` sends on its own in the body of a request authenticated as
-/// `who`, in session `session_id` with protocol version `version`, and how the requests of
-/// its own that `upstream` may not send are refused ([`UpstreamRequests`]). `names` are the
+/// `who` and sent by `sender`, in session `session_id` with protocol version `version`, and how
+/// the requests of its own that the upstream may not send are refused ([`UpstreamRequests`]). `names` are the
 /// names of `who`'s chain when already worked out.
 fn message_origin(
     state: &AppState,
-    upstream: &Arc<Upstream>,
+    sender: &Sender,
     server: &str,
     names: Option<Arc<ChainNames>>,
     session_id: Option<&str>,
@@ -360,7 +308,7 @@ fn message_origin(
     who: &Authenticated,
 ) -> MessageOrigin {
     let names = names.unwrap_or_else(|| Arc::new(ChainNames::of(&who.chain)));
-    let requests = UpstreamRequests::new(state, upstream, server, who, session_id, version);
+    let requests = UpstreamRequests::new(state, sender, server, who, session_id, version);
     MessageOrigin::new(server, names, session_id, who, Arc::new(requests))
 }
 
@@ -439,11 +387,11 @@ struct AppState {
 }
 
 impl AppState {
-    /// The echo check of an event stream from `upstream` ([`EchoCheck`]), when it has a
-    /// credential.
-    fn echo_check(&self, upstream: &Upstream, server: &str) -> Option<EchoCheck> {
-        upstream.credential.clone().map(|credential| EchoCheck {
-            credential,
+    /// The echo check of an event stream that answers a request of `sender` ([`EchoCheck`]),
+    /// when that carried a credential.
+    fn echo_check(&self, sender: &Sender, server: &str) -> Option<EchoCheck> {
+        sender.upstream().has_credential().then(|| EchoCheck {
+            sender: sender.clone(),
             server: server.to_owned(),
             authorizer: self.authorizer.clone(),
             strike: None,
@@ -522,6 +470,14 @@ pub fn router_with_clock(
         pool.watch(&sessions);
     }
     let credentials = config.credentials;
+    let sources = config.user_credentials;
+    // `user_credentials` is a public field, so a source may name an upstream
+    // `ProxyConfig::with_user_credential_source` would refuse.
+    for name in sources.upstreams() {
+        if !config.upstreams.iter().any(|u| u.name == name) {
+            tracing::error!(server = ?name, "a user credential source names no upstream");
+        }
+    }
     let upstreams = config
         .upstreams
         .into_iter()
@@ -540,22 +496,32 @@ pub fn router_with_clock(
                 );
                 return None;
             }
+            let credential = match (credential, sources.get(&u.name)) {
+                // Fail closed: with both, a call could go out with the wrong one.
+                (_, Some(_)) if credentials.get(&u.name).is_some() || u.credential.is_some() => {
+                    tracing::error!(
+                        server = ?u.name,
+                        "upstream has a shared credential and a user credential source; not mounted"
+                    );
+                    return None;
+                }
+                (_, Some(source)) => ConfiguredCredential::PerUser(source.clone()),
+                (Some(shared), None) => ConfiguredCredential::Shared(Arc::new(shared)),
+                (None, None) => ConfiguredCredential::Nothing,
+            };
             // A credential bound for plain `http://` or a loopback host never goes through a
             // proxy named in the environment (`HTTP_PROXY`, `ALL_PROXY`), which would see it.
             let client = match &credential {
-                Some(_) if goes_direct(&u.url) => direct.clone(),
+                ConfiguredCredential::Shared(_) | ConfiguredCredential::PerUser(_)
+                    if goes_direct(&u.url) =>
+                {
+                    direct.clone()
+                }
                 _ => client.clone(),
             };
-            let upstream = Upstream {
-                url: u.url,
-                credential,
-                client,
-                allow_sampling: u.allow_sampling,
-                allow_elicitation: u.allow_elicitation,
-                answers_in_flight: Arc::new(tokio::sync::Semaphore::new(
-                    upstream_requests::MAX_ANSWERS_IN_FLIGHT,
-                )),
-            };
+            let mut upstream = Upstream::new(u.name.clone(), u.url, credential, client);
+            upstream.allow_sampling = u.allow_sampling;
+            upstream.allow_elicitation = u.allow_elicitation;
             Some((u.name, Arc::new(upstream)))
         })
         .collect();
@@ -1319,24 +1285,33 @@ async fn session_gate(
 /// `GET`, `DELETE`). Refused with `403` and a `capability_denied` `deny` record of tool
 /// `http.<METHOD>`, as a session mismatch is. An upstream without a credential is not gated
 /// here: its requests are as before.
+///
+/// An upstream that takes the user's own credential also needs a user its source serves
+/// (ADR-0046 section 2). A run of any other gets the same answer with the reason
+/// [`REASON_UPSTREAM_USER_NOT_ELIGIBLE`].
+///
+/// A request that passes gets the [`Caller`] all its requests to the upstream are sent
+/// through. Nothing else makes one.
 // The `Err` is a full response, built once per refused request; boxing it buys nothing.
 #[allow(clippy::result_large_err)]
 async fn credential_gate(
     state: &AppState,
-    upstream: &Upstream,
+    upstream: &Arc<Upstream>,
     server: &str,
     method: &Method,
     who: &Authenticated,
     session_id: Option<&str>,
     now: OffsetDateTime,
-) -> Result<(), Response> {
-    if upstream.credential.is_none() {
-        return Ok(());
-    }
+) -> Result<Caller, Response> {
     let chain = &who.chain;
-    if chain_names_server(chain, server) {
-        return Ok(());
-    }
+    let reason = if upstream.has_credential() && !chain_names_server(chain, server) {
+        REASON_CAPABILITY_DENIED
+    } else {
+        match upstream.for_caller(chain) {
+            Some(caller) => return Ok(caller),
+            None => REASON_UPSTREAM_USER_NOT_ELIGIBLE,
+        }
+    };
     let mut call = ToolCall::new(server, format!("http.{method}"), serde_json::json!({}))
         .with_dpop_bound(who.dpop_bound)
         .with_cert_bound(who.cert_bound);
@@ -1345,15 +1320,24 @@ async fn credential_gate(
     }
     let id = state
         .authorizer
-        .record_rejection(chain, &call, REASON_CAPABILITY_DENIED, now)
+        .record_rejection(chain, &call, reason, now)
         .await;
-    tracing::warn!(
-        server = ?server,
-        %method,
-        decision_id = %id,
-        "request refused: the token holds no capability for this upstream, which has a credential"
-    );
-    let body = denied_response(Value::Null, REASON_CAPABILITY_DENIED, id);
+    if reason == REASON_CAPABILITY_DENIED {
+        tracing::warn!(
+            server = ?server,
+            %method,
+            decision_id = %id,
+            "request refused: the token holds no capability for this upstream, which has a credential"
+        );
+    } else {
+        tracing::warn!(
+            server = ?server,
+            %method,
+            decision_id = %id,
+            "request refused: the run's user can have no credential for this upstream"
+        );
+    }
+    let body = denied_response(Value::Null, reason, id);
     let mut resp = json_response(StatusCode::FORBIDDEN, &body);
     add_decision_header(&mut resp, &[id]);
     Err(resp)
@@ -1389,11 +1373,12 @@ fn chain_names_server(chain: &DelegationChain, server: &str) -> bool {
 /// client cannot use a session the proxy would not let it back into, and no other user's live
 /// binding is given up for it. In both refusals the session the upstream just created is
 /// deleted there ([`delete_upstream_session`], with the request's `protocol_version`), so
-/// refused attempts leave nothing open.
+/// refused attempts leave nothing open. `sender` sent the request `response` answers; `None`
+/// when none was sent, and then no session was opened.
 #[allow(clippy::too_many_arguments)]
 async fn adopt_session(
     state: &AppState,
-    upstream: &Upstream,
+    sender: Option<&Sender>,
     server: &str,
     owner: Option<&SessionOwner>,
     requested: Option<&str>,
@@ -1458,7 +1443,7 @@ async fn adopt_session(
             resp.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
             *response = resp;
-            delete_upstream_session(upstream, &sid, protocol_version).await;
+            delete_upstream_session(sender, &sid, protocol_version).await;
         }
         BindOutcome::PrincipalFull => {
             tracing::warn!(
@@ -1476,7 +1461,7 @@ async fn adopt_session(
             resp.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
             *response = resp;
-            delete_upstream_session(upstream, &sid, protocol_version).await;
+            delete_upstream_session(sender, &sid, protocol_version).await;
         }
     }
 }
@@ -1624,12 +1609,17 @@ fn session_unknown() -> Response {
 /// session when it carried a valid one ([`protocol_version_of`]). The proxy keeps no other
 /// record of a session's negotiated version, and a client usually sends none on `initialize`,
 /// so this `DELETE` then goes without the header, as before. Best effort: a failure or a
-/// timeout is logged, and the refusal stands.
+/// timeout is logged, and the refusal stands. `opened_by` sent the request that opened the
+/// session; the `DELETE` carries a credential of the same user, and none is fetched for it
+/// ([`Sender::for_own_request`]).
 async fn delete_upstream_session(
-    upstream: &Upstream,
+    opened_by: Option<&Sender>,
     session_id: &str,
     protocol_version: Option<&HeaderValue>,
 ) {
+    let Some(sender) = opened_by.map(Sender::for_own_request) else {
+        return;
+    };
     let tag = session_tag(session_id);
     let mut headers = with_session_header(HeaderMap::new(), Some(session_id));
     if let Some(v) = protocol_version {
@@ -1638,10 +1628,14 @@ async fn delete_upstream_session(
             v.clone(),
         );
     }
-    let req = upstream
+    let req = sender
         .request(Method::DELETE, headers)
         .timeout(UPSTREAM_DELETE_TIMEOUT);
-    match req.send().await {
+    let sent = req.send().await;
+    if let Ok(resp) = &sent {
+        sender.answered(resp.status());
+    }
+    match sent {
         Ok(resp) if resp.status().is_success() => {
             tracing::info!(session = %tag, "refused session deleted at the upstream");
         }
@@ -1867,7 +1861,7 @@ fn protocol_version_of(headers: &HeaderMap) -> Option<HeaderValue> {
 }
 
 /// The headers of the agent's request as they go to the upstream (before
-/// [`Upstream::headers`] adds its credential): [`FORWARD_REQUEST_HEADERS`], the checked
+/// [`Sender::request`] adds its credential): [`FORWARD_REQUEST_HEADERS`], the checked
 /// session id ([`with_session_header`]) and the checked protocol version
 /// ([`protocol_version_of`] of the same headers).
 fn upstream_request_headers(
@@ -1979,7 +1973,7 @@ async fn passthrough_request(
     if let Some(sid) = session_id.as_deref() {
         otel.record("attenuo.session_tag", session_tag(sid).as_str());
     }
-    if let Err(resp) = credential_gate(
+    let caller = match credential_gate(
         &state,
         &upstream,
         &server,
@@ -1990,8 +1984,9 @@ async fn passthrough_request(
     )
     .await
     {
-        return resp;
-    }
+        Ok(caller) => caller,
+        Err(resp) => return resp,
+    };
     // Nothing decides on the body of a `GET` (the listen stream, `HEAD` too) or a `DELETE`
     // (the session end): one would reach the upstream undecided, so a non-empty one is
     // refused and none is sent.
@@ -2009,9 +2004,15 @@ async fn passthrough_request(
                 Ok(o) => o,
                 Err(resp) => return resp,
             };
-        // The lease check above ran before the client-paced body read and the session gate:
-        // check again just before the send, at the time it happens, so a lease revoked or
-        // expired meanwhile forwards nothing (ADR-0037 section 11).
+        // Before the check below, as it may take seconds (ADR-0046 section 4). Without it
+        // nothing is sent, and a `DELETE` leaves the binding, so the client can try again.
+        let sender = match caller.sender().await {
+            Ok((sender, _)) => sender,
+            Err(e) => return user_credential_failed(&state.logs, &server, e, &[]),
+        };
+        // The lease check above ran before the client-paced body read, the session gate and the
+        // wait for the credential: check again just before the send, at the time it happens, so
+        // a lease revoked or expired meanwhile forwards nothing (ADR-0037 section 11).
         let at = state.clock.now_utc();
         if let Err(e) = state.authorizer.check_active(&chain, at).await {
             let id =
@@ -2025,7 +2026,7 @@ async fn passthrough_request(
         let version = protocol_version_of(&headers);
         let origin = message_origin(
             &state,
-            &upstream,
+            &sender,
             &server,
             None,
             session_id.as_deref(),
@@ -2035,7 +2036,7 @@ async fn passthrough_request(
         let mut req_headers =
             upstream_request_headers(&headers, session_id.as_deref(), version.as_ref());
         let up = upstream_span(&state, &server, &mut req_headers);
-        let req = upstream.request(method, req_headers);
+        let req = sender.request(method, req_headers);
         // Headers only: the listen stream and a relayed body stay open as long as they last.
         let deadline = tokio::time::Instant::now() + state.response_timeout;
         let sent = send_upstream(up, req, deadline).await;
@@ -2048,8 +2049,11 @@ async fn passthrough_request(
         if let (true, Some(sid), Some(o)) = (is_delete, session_id.as_deref(), owner.as_ref()) {
             state.sessions.remove_if_owned(&server, sid, o);
         }
+        if let Ok(resp) = &sent {
+            sender.answered(resp.status());
+        }
         let mut response = match sent {
-            Ok(resp) if upstream.echoes_secret_in_headers(resp.headers()) => {
+            Ok(resp) if sender.echoes_secret_in_headers(resp.headers()) => {
                 return secret_echo_response(&server, state.authorizer.as_ref());
             }
             Ok(resp) if has_two_content_types(resp.headers()) => {
@@ -2065,10 +2069,10 @@ async fn passthrough_request(
             // and a JSON one read for the responses it may not hold.
             Ok(resp)
                 if is_delete
-                    && (upstream.credential.is_some()
+                    && (upstream.has_credential()
                         || media_of_headers(resp.headers()) == Media::Json) =>
             {
-                buffer_scanned(&state, &upstream, &server, resp, deadline, &origin).await
+                buffer_scanned(&state, &sender, &server, resp, deadline, &origin).await
             }
             Ok(resp) if is_delete => stream_response(&state, resp, None, limit, None, &origin),
             // The listen stream lives as long as the client keeps it open: re-check it
@@ -2086,7 +2090,8 @@ async fn passthrough_request(
                     .with_origin(origin.clone());
                 let guard = state
                     .stream_guard(&who, &server, session_id.as_deref())
-                    .listen(state.stream_end_records.clone());
+                    .listen(state.stream_end_records.clone())
+                    .ending_at(sender.stream_end());
                 let filter = listen_list_filter(&state, &chain, &server, answers);
                 let screen = state.screen_lists.then(|| StreamScreen {
                     authorizer: state.authorizer.clone(),
@@ -2101,24 +2106,23 @@ async fn passthrough_request(
                     Some(filter),
                     screen,
                     Some(labeller),
-                    state.echo_check(&upstream, &server),
+                    state.echo_check(&sender, &server),
                 )
             }
             // Any other success answer to a `GET` is a protocol violation, and the one body
             // that would pass the list filter by: refused. `405` and errors are relayed.
             Ok(resp) if resp.status().is_success() => return upstream_not_event_stream(&resp),
             Ok(resp)
-                if upstream.credential.is_some()
-                    || media_of_headers(resp.headers()) == Media::Json =>
+                if upstream.has_credential() || media_of_headers(resp.headers()) == Media::Json =>
             {
-                buffer_scanned(&state, &upstream, &server, resp, deadline, &origin).await
+                buffer_scanned(&state, &sender, &server, resp, deadline, &origin).await
             }
             Ok(resp) => stream_response(
                 &state,
                 resp,
                 Some(state.stream_guard(&who, &server, session_id.as_deref())),
                 limit,
-                state.echo_check(&upstream, &server),
+                state.echo_check(&sender, &server),
                 &origin,
             ),
             Err(f) => return upstream_error(f),
@@ -2139,7 +2143,7 @@ async fn passthrough_request(
         // A `GET` or `DELETE` never opens a session: a new id on its answer is removed.
         adopt_session(
             &state,
-            &upstream,
+            Some(&sender),
             &server,
             owner.as_ref(),
             session_id.as_deref(),
@@ -2325,6 +2329,70 @@ fn upstream_error(failure: UpstreamFailure) -> Response {
     json_response(status, &body)
 }
 
+/// The answer to a request whose user's credential for `server` could not be had (ADR-0046
+/// section 5): nothing was sent to the upstream. `502` `-32005` when trying again does not help,
+/// `503` with `Retry-After` when it may. Never a `401`: the agent's attenuo token is fine.
+/// `decision_ids` are those of the request's calls. The log line is bounded per upstream and
+/// reason; the source logs the cause.
+fn user_credential_failed(
+    logs: &LogWindow,
+    server: &str,
+    error: UserCredentialError,
+    decision_ids: &[Uuid],
+) -> Response {
+    let (reason, retry_after, message) = match error {
+        UserCredentialError::UserRefused => (
+            REASON_UPSTREAM_USER_REFUSED,
+            None,
+            "attenuo: this user can get no credential for the upstream",
+        ),
+        UserCredentialError::BrokerUnusable => (
+            REASON_UPSTREAM_CREDENTIAL_UNAVAILABLE,
+            None,
+            "attenuo: the user's credential for the upstream cannot be had",
+        ),
+        UserCredentialError::Unavailable {
+            retry_after_seconds,
+        } => (
+            REASON_UPSTREAM_CREDENTIAL_UNAVAILABLE,
+            Some(retry_after_seconds),
+            "attenuo: the user's credential for the upstream cannot be had now; retry later",
+        ),
+        UserCredentialError::SignerUnavailable {
+            retry_after_seconds,
+        } => (
+            REASON_SIGNER_UNAVAILABLE,
+            Some(retry_after_seconds),
+            "attenuo: the signer is unavailable; retry later",
+        ),
+    };
+    bounded_warn!(
+        logs.admit(&format!("user_credential\0{server}\0{reason}\0{}", retry_after.is_some())),
+        server = ?server,
+        reason,
+        error = %error,
+        "request not sent: no credential of its user for the upstream"
+    );
+    let (status, number) = match retry_after {
+        None => (StatusCode::BAD_GATEWAY, CODE_UPSTREAM),
+        Some(_) => (StatusCode::SERVICE_UNAVAILABLE, CODE_UNAVAILABLE),
+    };
+    let body = attenuo_error(
+        Value::Null,
+        number,
+        reason,
+        message,
+        Some(serde_json::json!({ "reason": reason })),
+    );
+    let mut resp = json_response(status, &body);
+    if let Some(seconds) = retry_after {
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(seconds.max(1)));
+    }
+    add_decision_header(&mut resp, decision_ids);
+    resp
+}
+
 /// Does an upstream answer with `status` refuse the proxy's request for the credentials of
 /// attenuo's hop to the upstream: `401`, or `407` as an answer (see
 /// [`REASON_UPSTREAM_AUTH_REFUSED`] for where one can come from)? Neither is about the agent's
@@ -2425,7 +2493,9 @@ struct Screened {
     /// ([`recheck_before_forward`]).
     allowed: Vec<AllowedCall>,
     /// A message was screened after an allowed call, so that call's own re-check (in its
-    /// decision) is no longer the last check before the forward.
+    /// decision) is no longer the last check before the forward. Also set when the request
+    /// waited for the user's credential ([`Caller::sender`], ADR-0046 section 4): the last
+    /// check was before the wait.
     recheck: bool,
 }
 
@@ -2441,7 +2511,7 @@ struct AllowedCall {
 }
 
 /// Stage timings of one `POST`, filled in by [`handle_post_inner`] and reported by
-/// [`handle_post`] once the response is ready.
+/// [`handle_post`] once the response is ready, and what else that needs of the request sent.
 #[derive(Default)]
 struct PostTiming {
     /// At least one message got a per-call decision.
@@ -2456,6 +2526,8 @@ struct PostTiming {
     /// The request's response deadline: its headers, and a body the proxy buffers, must be in
     /// by then (`upstream_response_timeout_seconds`, counted from the send).
     deadline: Option<tokio::time::Instant>,
+    /// What sent the request to the upstream, for the `DELETE` of a session its answer opened.
+    sender: Option<Sender>,
 }
 
 async fn handle_post(
@@ -2524,7 +2596,7 @@ async fn post_request(
     if let Some(sid) = session_id.as_deref() {
         otel.record("attenuo.session_tag", session_tag(sid).as_str());
     }
-    if let Err(resp) = credential_gate(
+    let caller = match credential_gate(
         state,
         upstream,
         server,
@@ -2535,8 +2607,9 @@ async fn post_request(
     )
     .await
     {
-        return resp;
-    }
+        Ok(caller) => caller,
+        Err(resp) => return resp,
+    };
     // Read only after authentication, so an anonymous caller cannot make the proxy buffer.
     let body = match read_request_body(headers, body, state.max_request_body).await {
         Ok(b) => b,
@@ -2564,7 +2637,7 @@ async fn post_request(
         let version = protocol_version_of(headers);
         let mut response = handle_post_inner(
             state,
-            upstream,
+            &caller,
             server,
             &who,
             session_id.as_deref(),
@@ -2584,7 +2657,7 @@ async fn post_request(
         );
         adopt_session(
             state,
-            upstream,
+            timing.sender.as_ref(),
             server,
             owner.as_ref(),
             session_id.as_deref(),
@@ -2612,7 +2685,7 @@ async fn post_request(
 #[allow(clippy::too_many_arguments)]
 async fn handle_post_inner(
     state: &AppState,
-    upstream: &Arc<Upstream>,
+    caller: &Caller,
     server: &str,
     who: &Authenticated,
     session_id: Option<&str>,
@@ -2699,7 +2772,7 @@ async fn handle_post_inner(
     // still only those to this `POST`'s own requests, so a notification gets none.
     let carried_request = !malformed.is_empty() || messages.iter().any(asks);
     let mut screened = Screened {
-        upstream_credential: upstream.credential_kind(),
+        upstream_credential: caller.upstream().credential_kind(),
         replies: malformed,
         ..Screened::default()
     };
@@ -2811,6 +2884,23 @@ async fn handle_post_inner(
         screened.recheck |= checked && screened.decision_ids.len() > decided;
     }
     timing.decided = !screened.decision_ids.is_empty();
+    // The credential, once everything is decided and only for a request that has something to
+    // forward (ADR-0046 section 4), so a denied call asks for none. Getting it may take
+    // seconds: the lease check below comes after it. Without it nothing is sent, and dropping
+    // the hold releases the ids awaited, so the client may use them again. The calls stay
+    // allowed in the log, as when the upstream is down.
+    let mut sender = None;
+    if !screened.forward.is_empty() {
+        match caller.sender().await {
+            Ok((ready, waited)) => {
+                sender = Some(ready);
+                screened.recheck |= waited;
+            }
+            Err(e) => {
+                return user_credential_failed(&state.logs, server, e, &screened.decision_ids)
+            }
+        }
+    }
     if needs_recheck(state, &screened) {
         recheck_before_forward(state, who, server, session_id, &mut screened).await;
     }
@@ -2829,7 +2919,7 @@ async fn handle_post_inner(
     }
 
     // Nothing left to forward: answer locally.
-    if screened.forward.is_empty() {
+    let Some(sender) = sender.filter(|_| !screened.forward.is_empty()) else {
         let body = if is_batch {
             Value::Array(screened.replies)
         } else {
@@ -2842,7 +2932,7 @@ async fn handle_post_inner(
         }
         add_decision_header(&mut resp, &screened.decision_ids);
         return resp;
-    }
+    };
 
     // Forward exactly what was screened, re-encoded. The original bytes are never sent: JSON
     // with duplicate member names parses differently across implementations (serde_json keeps
@@ -2915,7 +3005,8 @@ async fn handle_post_inner(
     // cut by it.
     let deadline = tokio::time::Instant::now() + state.response_timeout;
     timing.deadline = Some(deadline);
-    let req = upstream
+    let sender = &*timing.sender.insert(sender);
+    let req = sender
         .request(Method::POST, req_headers)
         .body(upstream_body);
     let resp = match send_upstream(up, req, deadline).await {
@@ -2933,7 +3024,8 @@ async fn handle_post_inner(
             return resp;
         }
     };
-    if upstream.echoes_secret_in_headers(resp.headers()) {
+    sender.answered(resp.status());
+    if sender.echoes_secret_in_headers(resp.headers()) {
         // Withheld. The upstream got the requests and may still answer them on the listen
         // stream, so their entries are left behind, as after any other failure.
         return secret_echo_response(server, state.authorizer.as_ref());
@@ -2944,7 +3036,7 @@ async fn handle_post_inner(
         // send their answers on the listen stream, and there they must be labelled and
         // filtered like any late answer (fail safe).
         return upstream_auth_refused(
-            upstream,
+            sender.upstream(),
             server,
             resp.status(),
             chain,
@@ -2986,7 +3078,7 @@ async fn handle_post_inner(
         let labeller = Some(
             Labeller::new(state.authorizer.clone(), answers.clone()).with_origin(message_origin(
                 state,
-                upstream,
+                sender,
                 server,
                 Some(names),
                 session_id,
@@ -3007,7 +3099,7 @@ async fn handle_post_inner(
         let mut response = if is_json {
             buffer_and_rewrite(
                 state,
-                upstream,
+                sender,
                 resp,
                 chain,
                 server,
@@ -3068,7 +3160,7 @@ async fn handle_post_inner(
                 Some(filter),
                 screen,
                 labeller,
-                state.echo_check(upstream, server),
+                state.echo_check(sender, server),
             )
         } else {
             // Neither JSON nor SSE, whatever the status (a `202` too): the proxy cannot find
@@ -3523,7 +3615,8 @@ async fn screen_message(
 
 /// Whether the request must have its chain checked once more just before the forward
 /// (ADR-0037 section 11): a message was screened after an allowed call or after the cached
-/// lease check of an undecided message ([`Screened::recheck`]), or the request carries an
+/// lease check of an undecided message, or the request waited for the user's credential after
+/// it ([`Screened::recheck`]), or the request carries an
 /// allowed call and the authorizer does not re-check after its own append
 /// ([`Authorizer::rechecks_after_append`]).
 fn needs_recheck(state: &AppState, screened: &Screened) -> bool {
@@ -3762,7 +3855,7 @@ async fn lease_live(
 #[allow(clippy::too_many_arguments)]
 async fn buffer_and_rewrite(
     state: &AppState,
-    upstream: &Upstream,
+    sender: &Sender,
     resp: reqwest::Response,
     chain: &DelegationChain,
     server: &str,
@@ -3789,7 +3882,7 @@ async fn buffer_and_rewrite(
         }
         secret_echo_response(server, state.authorizer.as_ref())
     };
-    if upstream.echoes_secret(&bytes) {
+    if sender.echoes_secret(&bytes) {
         let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
         return withheld(parsed.as_ref());
     }
@@ -3841,7 +3934,7 @@ async fn buffer_and_rewrite(
             return build_response(status, &headers, Body::from(bytes));
         }
     };
-    if upstream.echoes_secret_in_value(&value) {
+    if sender.echoes_secret_in_value(&value) {
         return withheld(Some(&value));
     }
     // Nothing in the body answers a request awaited here, or nothing is left of it, as if it
@@ -4139,10 +4232,11 @@ type Events =
     std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
 
 /// The best-effort echo check of an event stream from an upstream with a credential
-/// (ADR-0030): every chunk of whole events is searched for the secret
-/// ([`UpstreamCredential::appears_in`]).
+/// (ADR-0030): every chunk of whole events is searched for what `sender` says to search for at
+/// that moment ([`Sender::secrets`]).
 struct EchoCheck {
-    credential: UpstreamCredential,
+    /// The sender of the request the stream answers.
+    sender: Sender,
     server: String,
     authorizer: Arc<dyn Authorizer>,
     /// The labeller of the stream: when the stream is cut, the answers the cut chunk took are
@@ -4162,7 +4256,7 @@ fn scan_events(events: Events, echo: Option<EchoCheck>) -> Events {
             return futures_util::future::ready(None);
         }
         let out = match item {
-            Ok(chunk) if echo.credential.appears_in(&chunk) => {
+            Ok(chunk) if echo.sender.echoes_secret(&chunk) => {
                 *cut = true;
                 if let Some(l) = &echo.strike {
                     l.cut();
@@ -4274,7 +4368,6 @@ fn add_decision_header(response: &mut Response, ids: &[Uuid]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::credential::CredentialKind;
 
     /// A relayed event stream with no filter is held to its limit after the look-alike of
     /// the stream end is written again: an event that fits as it came, and is longer once
@@ -4312,56 +4405,6 @@ mod tests {
             exact[0].is_ok(),
             "an event at the limit as written is relayed"
         );
-    }
-
-    /// ADR-0030: the credential is inserted last, replacing every value of its header that
-    /// is already there, whatever its case; the other headers stay.
-    #[test]
-    fn the_credential_is_set_last_and_replaces_its_header() {
-        let upstream = |kind, header: Option<&str>| Upstream {
-            url: "https://u.example/mcp".into(),
-            credential: Some(
-                UpstreamCredential::new(kind, header, "s3cr3t-0123456789", "https://u.example/mcp")
-                    .unwrap(),
-            ),
-            client: reqwest::Client::new(),
-            allow_sampling: false,
-            allow_elicitation: false,
-            answers_in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
-        };
-        let mut before = HeaderMap::new();
-        before.append(
-            header::AUTHORIZATION,
-            HeaderValue::from_static("Bearer agent"),
-        );
-        before.append(header::AUTHORIZATION, HeaderValue::from_static("Basic x"));
-        before.append("X-Api-Key", HeaderValue::from_static("agent-key"));
-        before.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
-
-        let out = upstream(CredentialKind::Bearer, None).headers(before.clone());
-        let auth: Vec<&HeaderValue> = out.get_all(header::AUTHORIZATION).iter().collect();
-        assert_eq!(
-            auth,
-            [&HeaderValue::from_static("Bearer s3cr3t-0123456789")]
-        );
-        assert!(auth[0].is_sensitive());
-        assert_eq!(out["x-api-key"], "agent-key");
-        assert_eq!(out[header::ACCEPT], "application/json");
-
-        let out = upstream(CredentialKind::Header, Some("x-API-key")).headers(before.clone());
-        let keys: Vec<&HeaderValue> = out.get_all("x-api-key").iter().collect();
-        assert_eq!(keys, [&HeaderValue::from_static("s3cr3t-0123456789")]);
-        assert_eq!(out.get_all(header::AUTHORIZATION).iter().count(), 2);
-
-        let none = Upstream {
-            url: "https://u.example/mcp".into(),
-            credential: None,
-            client: reqwest::Client::new(),
-            allow_sampling: false,
-            allow_elicitation: false,
-            answers_in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
-        };
-        assert_eq!(none.headers(before.clone()), before);
     }
 
     /// As SR-107 for key fetches: a resolver that answers `localhost` with an address off this

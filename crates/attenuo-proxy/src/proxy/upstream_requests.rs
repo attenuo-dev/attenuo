@@ -58,7 +58,7 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method};
 use serde_json::Value;
 
 use super::{
-    with_session_header, AppState, Upstream, HEADER_MCP_PROTOCOL_VERSION,
+    with_session_header, AppState, Sender, Upstream, HEADER_MCP_PROTOCOL_VERSION,
     REASON_UPSTREAM_REQUEST_REFUSED,
 };
 use crate::auth::{Authenticated, Authorizer, UpstreamRequestKind};
@@ -170,7 +170,8 @@ fn recorded_name(method: &str) -> &'static str {
 /// what it allows, and the chain, session and protocol version of the request whose body
 /// carries them.
 pub(crate) struct UpstreamRequests {
-    upstream: Arc<Upstream>,
+    /// What sent the request whose body carries them.
+    sender: Sender,
     server: String,
     chain: DelegationChain,
     session_id: Option<String>,
@@ -188,18 +189,19 @@ pub(crate) struct UpstreamRequests {
 }
 
 impl UpstreamRequests {
-    /// The refusals of what `upstream` (mounted as `server`) sends in the body of a request
-    /// authenticated as `who`, in session `session_id`, with protocol version `version`.
+    /// The refusals of what the upstream `server` sends in the body of a request sent by
+    /// `sender`, authenticated as `who`, in session `session_id`, with protocol version
+    /// `version`.
     pub(super) fn new(
         state: &AppState,
-        upstream: &Arc<Upstream>,
+        sender: &Sender,
         server: &str,
         who: &Authenticated,
         session_id: Option<&str>,
         version: Option<&HeaderValue>,
     ) -> Self {
         Self {
-            upstream: upstream.clone(),
+            sender: sender.clone(),
             server: server.to_owned(),
             chain: who.chain.clone(),
             session_id: session_id.map(str::to_owned),
@@ -218,7 +220,7 @@ impl UpstreamRequests {
     /// may not send; `None` for any other message.
     pub(crate) fn refused_kind(&self, msg: &Value) -> Option<UpstreamRequestKind> {
         let kind = UpstreamRequestKind::of_method(method_of(msg)?)?;
-        (!self.upstream.allows(kind)).then_some(kind)
+        (!self.sender.upstream().allows(kind)).then_some(kind)
     }
 
     /// Refuse `msg`, of `kind` ([`UpstreamRequests::refused_kind`]): count it, record it
@@ -248,7 +250,11 @@ impl UpstreamRequests {
     /// Is `msg` an error answer asking for URL elicitation ([`is_url_elicitation_error`]) from
     /// an upstream whose entry does not allow elicitation?
     pub(crate) fn refuses_url_elicitation(&self, msg: &Value) -> bool {
-        !self.upstream.allows(UpstreamRequestKind::Elicitation) && is_url_elicitation_error(msg)
+        !self
+            .sender
+            .upstream()
+            .allows(UpstreamRequestKind::Elicitation)
+            && is_url_elicitation_error(msg)
     }
 
     /// Refuse `msg`, an error answer that asks for URL elicitation
@@ -333,9 +339,17 @@ impl UpstreamRequests {
 
     /// Send the upstream the JSON-RPC error for its request `id`, as a client answers: a
     /// `POST` with the session id and protocol version of the body. In the background, so
-    /// the body the request came in is not held up; the upstream's reply is dropped unread.
+    /// the body the request came in is not held up; the upstream's reply is dropped unread. It
+    /// carries a credential of the same user, and none is fetched for it
+    /// ([`Sender::for_own_request`]).
     fn answer(&self, id: Value, kind: UpstreamRequestKind) {
-        let Ok(permit) = self.upstream.answers_in_flight.clone().try_acquire_owned() else {
+        let Ok(permit) = self
+            .sender
+            .upstream()
+            .answers_in_flight
+            .clone()
+            .try_acquire_owned()
+        else {
             bounded_warn!(
                 self.logs
                     .admit(&format!("upstream_answer_skipped\0{}", self.server)),
@@ -372,8 +386,8 @@ impl UpstreamRequests {
                 v.clone(),
             );
         }
-        let req = self
-            .upstream
+        let sender = self.sender.for_own_request();
+        let req = sender
             .request(Method::POST, headers)
             .timeout(self.timeout)
             .body(body);
@@ -382,7 +396,11 @@ impl UpstreamRequests {
         tokio::spawn(async move {
             let _permit = permit;
             let failed = || logs.admit(&format!("upstream_answer_failed\0{server}"));
-            match req.send().await {
+            let sent = req.send().await;
+            if let Ok(resp) = &sent {
+                sender.answered(resp.status());
+            }
+            match sent {
                 Ok(resp) if resp.status().is_success() => tracing::debug!(
                     server = ?server,
                     status = resp.status().as_u16(),

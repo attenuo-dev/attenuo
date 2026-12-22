@@ -186,6 +186,7 @@ pub mod sse;
 pub mod stage;
 pub mod subject_log;
 pub mod traceparent;
+pub mod user_credential;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -260,10 +261,12 @@ pub use proxy::upstream_requests::CODE_URL_ELICITATION_REQUIRED;
 pub use proxy::{
     router, router_with_clock, serve, DECISION_ID_HEADER, MAX_BATCH_MESSAGES,
     REASON_BATCH_TOO_LARGE, REASON_CHAIN_TOO_LONG, REASON_INVALID_NAME, REASON_REQUEST_TOO_LARGE,
-    REASON_SESSION_MISMATCH, REASON_SESSION_REGISTRY_FULL, REASON_TOOL_NOT_LISTED,
-    REASON_TOO_MANY_AWAITED, REASON_TOO_MANY_SESSIONS, REASON_UPSTREAM_AUTH_REFUSED,
-    REASON_UPSTREAM_BODY_TOO_LARGE, REASON_UPSTREAM_NOT_EVENT_STREAM,
+    REASON_SESSION_MISMATCH, REASON_SESSION_REGISTRY_FULL, REASON_SIGNER_UNAVAILABLE,
+    REASON_TOOL_NOT_LISTED, REASON_TOO_MANY_AWAITED, REASON_TOO_MANY_SESSIONS,
+    REASON_UPSTREAM_AUTH_REFUSED, REASON_UPSTREAM_BODY_TOO_LARGE,
+    REASON_UPSTREAM_CREDENTIAL_UNAVAILABLE, REASON_UPSTREAM_NOT_EVENT_STREAM,
     REASON_UPSTREAM_REQUEST_REFUSED, REASON_UPSTREAM_TIMEOUT, REASON_UPSTREAM_UNREACHABLE,
+    REASON_UPSTREAM_USER_NOT_ELIGIBLE, REASON_UPSTREAM_USER_REFUSED,
 };
 pub use resource::{ResourceBinding, REASON_RESOURCE_MISMATCH, REASON_RESOURCE_REQUIRED};
 pub use screen::ListFilterMode;
@@ -271,3 +274,7 @@ pub use session::{FullAt, SessionOwner, SessionPlace, SessionPool, SessionRegist
 pub use stage::Stage;
 pub use subject_log::{LoggedSubject, SubjectLog};
 pub use traceparent::{otel_int, TraceHook, TraceParent, OTEL_TARGET};
+pub use user_credential::{
+    CredentialKey, CredentialUser, InvalidUserToken, Obtained, SearchList, UserCredential,
+    UserCredentialError, UserCredentialSource, UserCredentialSourceError, UserCredentialSources,
+};

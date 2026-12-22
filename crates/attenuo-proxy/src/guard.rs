@@ -35,6 +35,10 @@
 //!   undecided requests are bounded the same way by their own window ([`crate::records`]);
 //!   tool-call decisions and decided refusals (exchanges, renewals) never are.
 //!
+//! A listen stream opened with a credential of the user (ADR-0046) also ends when that
+//! credential ends ([`StreamGuard::ending_at`]). Nothing is wrong with the agent's token then,
+//! so the body just ends, as when the upstream finishes it.
+//!
 //! Dropping the wrapped stream drops the upstream response, which closes the upstream
 //! connection.
 
@@ -94,11 +98,15 @@ pub enum StreamEndCause {
     /// The upstream stream broke (a transport error, an event over the size limit); not
     /// recorded.
     UpstreamError,
+    /// The user's credential the stream was opened with ended ([`StreamGuard::ending_at`],
+    /// ADR-0046): the proxy finished the stream without an error event, and the client opens
+    /// it again with a new one; not recorded.
+    UpstreamCredentialExpired,
 }
 
 impl StreamEndCause {
     /// Every cause, in label order.
-    pub const ALL: [StreamEndCause; 11] = [
+    pub const ALL: [StreamEndCause; 12] = [
         StreamEndCause::TokenExpired,
         StreamEndCause::LeaseRevoked,
         StreamEndCause::LeaseExpired,
@@ -110,6 +118,7 @@ impl StreamEndCause {
         StreamEndCause::ClientDisconnect,
         StreamEndCause::UpstreamEof,
         StreamEndCause::UpstreamError,
+        StreamEndCause::UpstreamCredentialExpired,
     ];
 
     /// The causes whose end is a `stream.end` record: the `reason` label values of the
@@ -139,6 +148,7 @@ impl StreamEndCause {
             StreamEndCause::ClientDisconnect => "client_disconnect",
             StreamEndCause::UpstreamEof => "upstream_eof",
             StreamEndCause::UpstreamError => "upstream_error",
+            StreamEndCause::UpstreamCredentialExpired => "upstream_credential_expired",
         }
     }
 
@@ -182,6 +192,8 @@ pub struct StreamGuard {
     /// The trace context the guard was made in (the request that opened the stream), when
     /// tracing is on: the exported `attenuo.stream_end` span links to it.
     pub origin: Option<TraceParent>,
+    /// When the stream ends although its chain is still live ([`StreamGuard::ending_at`]).
+    pub ends_at: Option<OffsetDateTime>,
 }
 
 /// Where a guarded stream goes, for the audit record written when the proxy ends it.
@@ -245,7 +257,21 @@ impl StreamGuard {
             listen: None,
             clock: system_clock(),
             origin,
+            ends_at: None,
         }
+    }
+
+    /// End the stream at `at`, when the credential it was opened with at the upstream ends
+    /// (ADR-0046). The chain is fine then, so the body ends as when the upstream finishes it:
+    /// no last event, no `stream.end` record. `None`: the stream has no end of its own.
+    pub fn ending_at(mut self, at: Option<OffsetDateTime>) -> Self {
+        self.ends_at = at;
+        self
+    }
+
+    /// Has [`StreamGuard::ends_at`] come?
+    fn has_ended(&self, now: OffsetDateTime) -> bool {
+        self.ends_at.is_some_and(|at| at <= now)
     }
 
     /// Read the time of each re-check from `clock` (the proxy passes its own, so a test's
@@ -612,6 +638,9 @@ struct State {
     inner: BoxStream,
     guard: StreamGuard,
     ticker: tokio::time::Interval,
+    /// Fires at [`StreamGuard::ends_at`]. The clock decides whether the time has come; should
+    /// it run behind the timer, the re-checks end the stream.
+    ends: Option<Pin<Box<tokio::time::Sleep>>>,
     sse: bool,
     /// The stream ended on its own: the upstream finished or broke it, or the guard cut it.
     done: bool,
@@ -624,6 +653,19 @@ impl State {
         self.guard.record.as_ref().map_or(("", ""), |r| {
             (r.server.as_str(), r.session.as_deref().unwrap_or_default())
         })
+    }
+
+    /// End the stream because the credential it was opened with ended.
+    fn end_with_credential(&mut self) {
+        self.done = true;
+        self.cause = Some(StreamEndCause::UpstreamCredentialExpired);
+        let (server, session) = self.log_fields();
+        tracing::debug!(
+            server = ?server,
+            session = %session,
+            chain_id = ?chain_id_of(&self.guard.chain),
+            "response stream ended: the credential it was opened with at the upstream ended"
+        );
     }
 }
 
@@ -654,6 +696,14 @@ impl Drop for State {
     }
 }
 
+/// Wait for the timer of [`State::ends`]; without one, for ever.
+async fn credential_end(timer: &mut Option<Pin<Box<tokio::time::Sleep>>>) {
+    match timer {
+        Some(timer) => timer.await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Wrap `inner` so that it ends at the first failed [`StreamGuard::check`]. `sse` says the
 /// body is an event stream whose chunks end on event boundaries (see
 /// [`crate::sse::frame_stream`]), so a final event can be appended.
@@ -668,10 +718,15 @@ where
     let mut ticker =
         tokio::time::interval_at(tokio::time::Instant::now() + guard.interval, guard.interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let ends = guard.ends_at.map(|at| {
+        let left = Duration::try_from(at - guard.clock.now_utc()).unwrap_or_default();
+        Box::pin(tokio::time::sleep(left))
+    });
     let state = State {
         inner: Box::pin(inner),
         guard,
         ticker,
+        ends,
         sse,
         done: false,
         cause: None,
@@ -687,6 +742,10 @@ where
                 _ = st.ticker.tick() => {
                     let now = st.guard.clock.now_utc();
                     let Err(failed) = st.guard.check_detail(now).await else {
+                        if st.guard.has_ended(now) {
+                            st.end_with_credential();
+                            return None;
+                        }
                         continue;
                     };
                     let reason = failed.reason;
@@ -719,6 +778,13 @@ where
                         Err(io::Error::other(format!("attenuo: stream ended: {reason}")))
                     };
                     return Some((last, st));
+                }
+                () = credential_end(&mut st.ends) => {
+                    st.ends = None;
+                    if st.guard.has_ended(st.guard.clock.now_utc()) {
+                        st.end_with_credential();
+                        return None;
+                    }
                 }
                 item = st.inner.next() => {
                     let Some(chunk) = item else {
@@ -1184,6 +1250,67 @@ mod tests {
         auth.expire_lease("a");
         final_event(listen_guard(&auth, &chain)).await;
         assert_eq!(take(&auth), vec![StreamEndCause::LeaseExpired]);
+    }
+
+    /// The end of the credential comes on time however rarely the lease is checked, as a clean
+    /// end: nothing after the last event, and no record.
+    #[tokio::test]
+    async fn the_end_of_the_credential_is_a_clean_end_on_time() {
+        let chain = test_chain("user:a", "agent:a", [Capability::new("s", "*")]);
+        let auth = Arc::new(StaticAuthorizer::new().with_chain("a", chain.clone()));
+        let guard = |every: Duration| {
+            StreamGuard::new(auth.clone(), chain.clone(), every)
+                .recording("s", None, false)
+                .listen(Arc::new(RecordWindow::new(
+                    crate::records::DEFAULT_RECORD_WINDOW,
+                )))
+        };
+        let rarely = Duration::from_secs(3600);
+        let at = OffsetDateTime::now_utc() + time::Duration::milliseconds(50);
+        let s = guard_stream(ticking(), guard(rarely).ending_at(Some(at)), true);
+        let items = tokio::time::timeout(Duration::from_secs(10), s.collect::<Vec<_>>())
+            .await
+            .expect("the stream ends");
+        assert!(OffsetDateTime::now_utc() >= at);
+        assert!(!items.is_empty());
+        for item in items {
+            assert!(item.unwrap().starts_with(b"data: "));
+        }
+        // A quiet stream too, and one whose time has come before it opened.
+        for at in [
+            at,
+            OffsetDateTime::now_utc() + time::Duration::milliseconds(20),
+        ] {
+            let quiet = futures_util::stream::pending();
+            let s = guard_stream(quiet, guard(rarely).ending_at(Some(at)), true);
+            let items = tokio::time::timeout(Duration::from_secs(10), s.collect::<Vec<_>>())
+                .await
+                .expect("the stream ends");
+            assert!(items.is_empty());
+        }
+        let ends = auth.stream_ends();
+        assert_eq!(ends, vec![StreamEndCause::UpstreamCredentialExpired; 3]);
+        assert!(auth.decisions().is_empty());
+    }
+
+    /// A lease that ended is said, also when the credential ended at the same time.
+    #[tokio::test]
+    async fn a_lease_that_ended_wins_over_the_end_of_the_credential() {
+        let chain = test_chain("user:a", "agent:a", [Capability::new("s", "*")]);
+        let auth = Arc::new(StaticAuthorizer::new().with_chain("a", chain.clone()));
+        auth.revoke("a");
+        let clock = attenuo_core::ManualClock::new();
+        let mut guard = listen_guard(&auth, &chain);
+        guard.clock = clock.clone();
+        let at = clock.now_utc() + time::Duration::minutes(1);
+        let s = guard_stream(ticking(), guard.ending_at(Some(at)), true);
+        clock.advance(Duration::from_secs(120));
+        let items = tokio::time::timeout(Duration::from_secs(10), s.collect::<Vec<_>>())
+            .await
+            .expect("the stream ends");
+        let last = items.last().unwrap().as_ref().unwrap();
+        assert!(String::from_utf8_lossy(last).contains("lease_revoked"));
+        assert_eq!(auth.stream_ends(), vec![StreamEndCause::LeaseRevoked]);
     }
 
     #[test]

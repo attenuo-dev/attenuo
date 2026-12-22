@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::credential::{CredentialConfig, UpstreamCredentials};
 use crate::resource::ResourceBinding;
 use crate::screen::ListFilterMode;
+use crate::user_credential::{
+    UserCredentialSource, UserCredentialSourceError, UserCredentialSources,
+};
 
 /// One upstream MCP server, mounted at `/mcp/{name}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +185,13 @@ pub struct ProxyConfig {
     /// `url`. Never serialized; its `Debug` never shows a value. Default: none.
     #[serde(skip)]
     pub credentials: UpstreamCredentials,
+    /// The sources of the upstreams that take the user's own credential, by upstream name
+    /// (ADR-0046, [`crate::user_credential`]). Set through
+    /// [`ProxyConfig::with_user_credential_source`]; no configuration key sets one. An upstream
+    /// has a shared credential or a source, never both: one with both is not mounted. Never
+    /// serialized. Default: none.
+    #[serde(skip)]
+    pub user_credentials: UserCredentialSources,
     /// The URL of the OAuth 2.0 Protected Resource Metadata document (RFC 9728) of each
     /// upstream, by server name. A `401` on `/mcp/{server}` names it in a `resource_metadata`
     /// parameter of each `WWW-Authenticate` challenge (RFC 9728 §5.1). Built by the caller
@@ -334,6 +344,7 @@ impl ProxyConfig {
             upstream_response_timeout: DEFAULT_UPSTREAM_RESPONSE_TIMEOUT,
             ext_authz: Vec::new(),
             credentials: UpstreamCredentials::new(),
+            user_credentials: UserCredentialSources::default(),
             resource_metadata: BTreeMap::new(),
             offer_dpop: false,
             resource_binding: ResourceBinding::default(),
@@ -365,6 +376,37 @@ impl ProxyConfig {
     pub fn with_credentials(mut self, credentials: UpstreamCredentials) -> Self {
         self.credentials = credentials;
         self
+    }
+
+    /// Send each user's own credential to the upstream named `upstream`, asked for per request
+    /// from `source` ([`crate::user_credential`]). The URL's scheme is not checked here, as for
+    /// a shared credential: give a source only to an `https` or loopback upstream.
+    ///
+    /// # Errors
+    ///
+    /// [`UserCredentialSourceError::UnknownUpstream`] when no upstream of this config has the
+    /// name, and [`UserCredentialSourceError::HasCredential`] when it has a shared credential
+    /// or a source already.
+    pub fn with_user_credential_source(
+        mut self,
+        upstream: &str,
+        source: std::sync::Arc<dyn UserCredentialSource>,
+    ) -> Result<Self, UserCredentialSourceError> {
+        let Some(entry) = self.upstreams.iter().find(|u| u.name == upstream) else {
+            return Err(UserCredentialSourceError::UnknownUpstream(
+                upstream.to_owned(),
+            ));
+        };
+        if entry.credential.is_some()
+            || self.credentials.get(upstream).is_some()
+            || self.user_credentials.get(upstream).is_some()
+        {
+            return Err(UserCredentialSourceError::HasCredential(
+                upstream.to_owned(),
+            ));
+        }
+        self.user_credentials.insert(upstream.to_owned(), source);
+        Ok(self)
     }
 
     /// Set [`ProxyConfig::resource_metadata`] and [`ProxyConfig::offer_dpop`].
