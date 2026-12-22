@@ -1793,8 +1793,9 @@ fn assert_not_audited(status: StatusCode, v: &Value) {
     assert_eq!(v["code"], "admin_action_not_audited", "{v}");
 }
 
-/// A granted approval's token is signed by Vault and verifies under the version's key; while
-/// Vault is down the approval is shown without one.
+/// A granted approval's token is signed by Vault, once, and verifies under the version's key; a
+/// reload to another version signs it again. While Vault is down an approval whose token was
+/// not signed yet is shown without one, and one whose token was signed still shows it.
 #[tokio::test]
 async fn an_approval_token_is_signed_by_vault() {
     use attenuo_audit::{Approval, ApprovalMethod, ApprovalState, Approver};
@@ -1810,46 +1811,50 @@ async fn an_approval_token_is_signed_by_vault() {
         .verify(&token, now)
         .unwrap();
     let lease = verified.chain.hops[0].lease.clone();
-    let a = Approval {
-        id: uuid::Uuid::new_v4().to_string(),
-        chain_id: lease.clone(),
-        lease,
-        call_hash: "ab".repeat(32),
-        server: "github".into(),
-        tool: "delete_repo".into(),
-        arguments: json!({}),
-        labels: Vec::new(),
-        untrusted_args: Vec::new(),
-        decision_id: uuid::Uuid::new_v4().to_string(),
-        chain: verified.chain.clone(),
-        created_at: now,
-        expires_at: now + time::Duration::minutes(10),
-        state: ApprovalState::Pending,
-        approver: None,
-        decided_at: None,
-        consumed_by: None,
-        jkt: None,
-        x5t_s256: None,
+    let granted = |call_hash: String| {
+        let a = Approval {
+            id: uuid::Uuid::new_v4().to_string(),
+            chain_id: lease.clone(),
+            lease: lease.clone(),
+            call_hash,
+            server: "github".into(),
+            tool: "delete_repo".into(),
+            arguments: json!({}),
+            labels: Vec::new(),
+            untrusted_args: Vec::new(),
+            decision_id: uuid::Uuid::new_v4().to_string(),
+            chain: verified.chain.clone(),
+            created_at: now,
+            expires_at: now + time::Duration::minutes(10),
+            state: ApprovalState::Pending,
+            approver: None,
+            decided_at: None,
+            consumed_by: None,
+            jkt: None,
+            x5t_s256: None,
+        };
+        let (a, _) = h
+            .state
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
+            .create_approval(&a)
+            .unwrap();
+        let approver = Approver {
+            subject: "urn:attenuo:admin".into(),
+            method: ApprovalMethod::AdminToken,
+        };
+        h.state
+            .tenants()
+            .default_tenant()
+            .stores
+            .leases
+            .decide_approval(&a.id, true, &approver, now)
+            .unwrap();
+        a
     };
-    let (a, _) = h
-        .state
-        .tenants()
-        .default_tenant()
-        .stores
-        .leases
-        .create_approval(&a)
-        .unwrap();
-    let approver = Approver {
-        subject: "urn:attenuo:admin".into(),
-        method: ApprovalMethod::AdminToken,
-    };
-    h.state
-        .tenants()
-        .default_tenant()
-        .stores
-        .leases
-        .decide_approval(&a.id, true, &approver, now)
-        .unwrap();
+    let a = granted("ab".repeat(32));
     let (status, v) = h.get_as(&format!("/approvals/{}", a.id), &token).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     let approval_token = v["approval_token"]
@@ -1859,9 +1864,31 @@ async fn an_approval_token_is_signed_by_vault() {
     assert_eq!(header["typ"], attenuo_token::APPROVAL_TOKEN_TYPE);
     assert_eq!(header["kid"], kid(h.vault.public_key(1)));
 
-    h.vault.set_mode(Mode::Down);
-    let (status, v) = h.get_as(&format!("/approvals/{}", a.id), &token).await;
+    // Polling does not ask Vault again: the same token, no request.
+    let (signs, asked) = (h.signs(), h.metric("ok"));
+    let again = h.get_as(&format!("/approvals/{}", a.id), &token).await.1;
+    assert_eq!(again["approval_token"], approval_token);
+    let (_, by_operator) = h.get(&format!("/admin/approvals/{}", a.id)).await;
+    assert_eq!(by_operator["approval_token"], approval_token);
+    assert_eq!((h.signs(), h.metric("ok")), (signs, asked));
+
+    // Version 2 signs after a reload: the token is signed again, once, with its key.
+    h.vault.rotate_key();
+    let (pk1, pk2) = (h.vault.public_key(1), h.vault.public_key(2));
+    h.rewrite("2", vec![kid(pk1), kid(pk2)], "");
+    let (status, v) = h.reload().await;
     assert_eq!(status, StatusCode::OK, "{v}");
+    let v = h.get_as(&format!("/approvals/{}", a.id), &token).await.1;
+    let new = v["approval_token"].as_str().expect("signed again");
+    assert_eq!(verify_jws(new, pk2)["kid"], kid(pk2));
+
+    h.vault.set_mode(Mode::Down);
+    let v = h.get_as(&format!("/approvals/{}", a.id), &token).await.1;
+    assert_eq!(v["approval_token"], new);
+    let b = granted("cd".repeat(32));
+    let (status, v) = h.get_as(&format!("/approvals/{}", b.id), &token).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["state"], "granted", "{v}");
     assert!(v.get("approval_token").is_none(), "{v}");
 }
 

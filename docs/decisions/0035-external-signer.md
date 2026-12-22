@@ -236,7 +236,7 @@ What it does not protect:
 5. A budget refund and its audit record in one transaction, so that a refund whose record cannot be written is not applied either (above).
 6. The weak-key check for IdP, actor and client JWKS and for DPoP proof keys.
 7. ~~Sign checkpoints after the audit transaction commits instead of inside it.~~ Done: see the amendment below.
-8. Cache an approval's token, so polling a granted approval does not ask Vault each time.
+8. ~~Cache an approval's token, so polling a granted approval does not ask Vault each time.~~ Done: see [PR 11 of the KMS signer plan](../design/kms-signer-plan.md#pr-11-cache-approval-tokens).
 9. Measure the latency of a mint and of an append at a checkpoint against a real Vault.
 
 ### Amendment: sign after commit

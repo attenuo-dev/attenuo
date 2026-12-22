@@ -65,6 +65,7 @@ PR 12 (docs, runbooks, live runs) last
 - **Scope.** `scripts/kms-probe.sh` (not in CI): with AWS or GCP credentials present it creates one Ed25519 key, and for each backend found reports: determinism (one message signed 20 times); the AWS 4,096-byte boundary and the GCP `data` limit (bisect up to 64 KiB); latency (p50, p99 of 200 signatures); the throttling error's shape at a small burst within a set cost cap; the KMS JSON headers, the STS answer shape, the container and metadata answer shapes; `GetPublicKey` on a disabled key; the multi-Region key id prefix; whether a `Sign` or `asymmetricSign` appears in CloudTrail or Cloud Audit Logs with default settings (polling with a deadline). It deletes or schedules deletion of what it made and prints a summary that goes into ADR section 10. Skips with exit 0 without credentials.
 - **Tests.** The script's own dry run with no credentials (skips cleanly).
 - **Must not break.** Nothing.
+- **As built.** `scripts/kms-probe.sh` exists, with `scripts/test-kms-probe.sh`, which runs it against stand-ins for `aws`, `gcloud` and `curl` and is not wired into CI. The live run has not happened: the gate stays open and ADR section 10 is unchanged. It signs through `curl` (SigV4 for AWS, a bearer token for GCP) so that status, headers and timings are the service's own, and it makes the AWS key multi-Region to see the key id prefix.
 
 ### PR 1. Measure signing-input sizes (gate)
 
@@ -119,7 +120,7 @@ PR 12 (docs, runbooks, live runs) last
   11. `Retry-After: 1` is new on every `503 signer_unavailable`; there was no such header before.
   12. The log lines keep their text and gain a `class` field.
   13. **The core holds the pins and the bound.** `external_signer/pins.rs` holds `pin` and `Pinned`, whose fields are private to it, and `Signer::new` takes its keys only as a `Pinned`, so a backend cannot sign with a version it did not check. `Link::start` refuses a `timeout_ms` and `max_attempts` that let one signature wait more than 2,500 ms, whatever the backend's own check of its section let through.
-  14. **Known limits.** The slots of a root token's two signatures are taken one by one, so far past the limit most root tokens get one slot and fail on the second. A granted approval signs a new approval token each time it is read, until PR 11 caches it. An identity token or actor token that was already used is found out after the token is signed. The guide says to set `[limits] token_requests_per_minute` with the limit. On Postgres the record of the digests in force is signed inside its transaction, so the limiter's wait happens there too, inside the bound.
+  14. **Known limits.** The slots of a root token's two signatures are taken one by one, so far past the limit most root tokens get one slot and fail on the second. An identity token or actor token that was already used is found out after the token is signed. The guide says to set `[limits] token_requests_per_minute` with the limit. On Postgres the record of the digests in force is signed inside its transaction, so the limiter's wait happens there too, inside the bound.
   15. Each mutation was applied, the tests run, and the change reverted. Tests with no file named are unit tests of `external_signer`:
 
       | Mutation | Tests that fail |
@@ -223,6 +224,26 @@ PR 12 (docs, runbooks, live runs) last
 - **Tests.** Two polls sign once; a key reload signs again; a revoked or expired approval shows no token.
 - **Mutations.** Serve a cached token after a key reload.
 - **Must not break.** The approval token's bytes and lifetime.
+- **As built.** `crates/attenuo-server/src/approval_tokens.rs` (`ApprovalTokens`), asked by `approval_body` in `routes/approvals.rs`, the one place that shows a token (the grant's answer and both `GET`s; the list never carries one). No schema change and no setting.
+  1. The approval is read from the store on every request, and the caller, a hold, the state and the expiry are checked as before. Only then is a kept token looked up. So what is kept decides nothing about who may see a token.
+  2. An entry holds the token, its `exp` and a digest of all it was signed from: the generation of the keys in force, the signing `kid`, `iss`, `aud` and every field of the grant. It is used only when the digest is the same and `exp` has not passed. Every keys reload starts a new generation, so the token is signed again after one, also when the key stays the same.
+  3. Each tenant's state has its own `ApprovalTokens`. A state built again (after a change of the tenant's file or keys) starts with none.
+  4. At most 1,024 tokens are kept for one tenant. Expired ones are dropped when a new one is kept. If that is not enough, the one that expires first goes, and is signed again if it is asked for.
+  5. **Limits.** Tokens are kept in the memory of one process. In a cluster each node may sign a token once, and so does a node after a restart. The lock is not held while signing, so requests that find no token at the same moment may each sign; later ones share the first token. The grant's own answer signs the token, so polls normally find it. The token is the same bytes on every node, since Ed25519 signatures are deterministic.
+  6. While the external signer is down, an approval whose token was signed before still shows it. One whose token was not signed is shown without it, as before. `tests/vault_signer.rs` had to change for this: its test expected no token after Vault went down, for an approval already shown with one.
+  7. Mutations, each applied and reverted:
+
+     | Mutation | Test that fails |
+     | --- | --- |
+     | Serve a kept token after a keys reload (no generation and no `kid` in the digest) | `a_token_signed_before_a_key_reload_is_not_served`, `a_granted_approval_shown_again_is_not_signed_again` |
+     | Leave the generation out of the digest, keep the `kid` | `a_token_signed_before_a_key_reload_is_not_served` |
+     | Skip the state check before a kept token is looked up | `a_kept_token_is_not_shown_once_the_approval_is_not_live` |
+     | Skip the check of a hold | `a_kept_token_is_not_shown_once_the_approval_is_not_live` |
+     | Serve a kept token past its `exp` | `a_kept_token_is_not_served_past_its_exp` |
+     | One map for all tenants, by approval id alone | `a_kept_token_is_never_shown_to_another_tenant` |
+     | Look up by approval id alone, in each tenant's own map | `any_other_input_signs_again` |
+     | Drop nothing when full | `the_kept_tokens_are_bounded` |
+     | Keep nothing | `a_token_is_signed_once_and_is_the_token_the_issuer_makes`, `a_granted_approval_shown_again_is_not_signed_again`, `an_approval_token_is_signed_by_vault` |
 
 ### PR 12. Docs, runbooks and the live runs
 
