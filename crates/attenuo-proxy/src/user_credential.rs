@@ -20,6 +20,11 @@
 //!   from the answer of the source for the caller. There is no way from an upstream with a
 //!   source to a request without a credential.
 //!
+//! The router finds the source of an upstream by the upstream's name, and the fields of
+//! [`crate::ProxyConfig`] are public, so an upstream can get another name after its source was
+//! set. When a source names no upstream, the router mounts no upstream that has no credential
+//! of its own, because any of them may be the one the source was set for.
+//!
 //! When the source is asked, and what happens to its failures, is in `proxy.rs`: for a `POST`
 //! after every message was decided and before the last lease check, for a `GET` or `DELETE`
 //! before the last lease check. A denied call never reaches the source.
@@ -58,8 +63,11 @@ pub trait UserCredentialSource: Send + Sync {
     /// [`crate::REASON_UPSTREAM_USER_NOT_ELIGIBLE`] before its body is read, and
     /// [`credential`](Self::credential) is not called.
     ///
-    /// The answer is a part of `chain`, which its lifetime says: usually the originating user's
-    /// `subject`, or one of the attributes the identity provider vouched for.
+    /// The source must take the answer from `chain`: usually the originating user's `subject`,
+    /// or one of the attributes the identity provider vouched for. The lifetime does not enforce
+    /// this: a `&'static str` fits it too, and would make every user the same one. A value that
+    /// does not come from the chain breaks the rule that a credential belongs to the verified
+    /// user, and the proxy cannot see it.
     fn user_key<'c>(&self, upstream: &str, chain: &'c DelegationChain) -> Option<&'c str>;
 
     /// The credential to send for `key`, from memory or fetched now. Called only for a request

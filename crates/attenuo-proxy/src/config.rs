@@ -188,8 +188,9 @@ pub struct ProxyConfig {
     /// The sources of the upstreams that take the user's own credential, by upstream name
     /// (ADR-0046, [`crate::user_credential`]). Set through
     /// [`ProxyConfig::with_user_credential_source`]; no configuration key sets one. An upstream
-    /// has a shared credential or a source, never both: one with both is not mounted. Never
-    /// serialized. Default: none.
+    /// has a shared credential or a source, never both: one with both is not mounted. When a
+    /// source names no upstream (one was renamed after it was set), no upstream without a
+    /// credential of its own is mounted. Never serialized. Default: none.
     #[serde(skip)]
     pub user_credentials: UserCredentialSources,
     /// The URL of the OAuth 2.0 Protected Resource Metadata document (RFC 9728) of each

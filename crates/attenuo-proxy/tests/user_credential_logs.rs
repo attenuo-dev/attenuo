@@ -1,16 +1,20 @@
 //! ADR-0046: no log line, answer or `Debug` output holds a user's credential, at the most
 //! verbose level of every crate. In its own test binary: a subscriber set for one test does not
 //! see the events of callsites that tests on other threads registered first.
+//!
+//! The same test reads the error lines of a faulty source: one per upstream and minute for a
+//! credential made for another user, and one that says why an upstream was not mounted.
 
 mod user_source;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use attenuo_core::{Capability, DelegationChain};
+use attenuo_core::{Capability, DelegationChain, ManualClock};
 use attenuo_proxy::testing::{spawn_router, test_chain, StaticAuthorizer};
 use attenuo_proxy::{
-    router, CredentialKey, CredentialUser, Obtained, ProxyConfig, SearchList, UpstreamConfig,
-    UserCredential, UserCredentialError, UserCredentialSource,
+    router, router_with_clock, CredentialKey, CredentialUser, Obtained, ProxyConfig, SearchList,
+    UpstreamConfig, UserCredential, UserCredentialError, UserCredentialSource,
 };
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -64,7 +68,7 @@ impl UserCredentialSource for Mixed {
 
 // One thread, so the proxy, the upstream and the client log where the subscriber is set.
 #[tokio::test(flavor = "current_thread")]
-async fn no_log_line_holds_a_users_credential() {
+async fn no_log_line_holds_a_users_credential_and_a_faulty_source_logs_once() {
     let logs = LogBuf::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -146,13 +150,50 @@ async fn no_log_line_holds_a_users_credential() {
     let mixed = config(&[MIXED])
         .with_user_credential_source(MIXED, Arc::new(Mixed(foreign_credential.clone())))
         .unwrap();
-    let mixed = spawn_router(router(mixed, authorizer)).await.unwrap();
+    let clock = ManualClock::new();
+    let mixed = router_with_clock(mixed, authorizer.clone(), clock.clone());
+    let mixed = spawn_router(mixed).await.unwrap();
     let before = upstream.seen().len();
-    let answer = ask(mixed.url(&format!("/mcp/{MIXED}")), call(6, "read_it")).await;
-    assert_eq!(answer, StatusCode::BAD_GATEWAY);
+    // Three times in a minute, and once after it.
+    for (id, later) in [(6, 0), (7, 0), (8, 0), (9, 60)] {
+        clock.advance(Duration::from_secs(later));
+        let answer = ask(mixed.url(&format!("/mcp/{MIXED}")), call(id, "read_it")).await;
+        assert_eq!(answer, StatusCode::BAD_GATEWAY);
+    }
     assert_eq!(upstream.seen().len(), before);
+    // A source whose upstream got another name.
+    let mut renamed = proxy_config(config(&[SERVER]));
+    renamed.upstreams[0].name = "renamed".into();
+    let _ = router(renamed, authorizer);
 
     let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let lines = |level: &str, needle: &str| -> Vec<&str> {
+        let lines = text.lines();
+        lines
+            .filter(|l| l.contains(level) && l.contains(needle))
+            .collect()
+    };
+    let foreign_lines = lines("ERROR", "a credential made for another user");
+    assert_eq!(foreign_lines.len(), 2, "{foreign_lines:?}");
+    assert!(foreign_lines[0].contains("suppressed=0"));
+    assert!(foreign_lines[1].contains("suppressed=2"));
+    assert_eq!(
+        lines("DEBUG", "a credential made for another user").len(),
+        2
+    );
+    let orphan = lines("ERROR", "a user credential source names no upstream; ");
+    assert!(
+        orphan.len() == 1 && orphan[0].contains(SERVER),
+        "{orphan:?}"
+    );
+    let not_mounted = lines(
+        "ERROR",
+        "it may be the one that source was set for; not mounted",
+    );
+    assert!(
+        not_mounted.len() == 1 && not_mounted[0].contains("renamed"),
+        "{not_mounted:?}"
+    );
     assert!(text.contains("request authorized"), "{text}");
     let debug = format!(
         "{foreign_credential:?} {:?} {:?}",

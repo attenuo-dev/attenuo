@@ -471,13 +471,21 @@ pub fn router_with_clock(
     }
     let credentials = config.credentials;
     let sources = config.user_credentials;
-    // `user_credentials` is a public field, so a source may name an upstream
-    // `ProxyConfig::with_user_credential_source` would refuse.
+    // The fields are public, so an upstream may have got another name after its source was set
+    // with `ProxyConfig::with_user_credential_source`. Which one is not known, so then none
+    // without a credential of its own is mounted (below).
+    let mut source_without_upstream = false;
     for name in sources.upstreams() {
         if !config.upstreams.iter().any(|u| u.name == name) {
-            tracing::error!(server = ?name, "a user credential source names no upstream");
+            source_without_upstream = true;
+            tracing::error!(
+                server = ?name,
+                "a user credential source names no upstream; no upstream without a credential \
+                 of its own is mounted"
+            );
         }
     }
+    let logs = Arc::new(LogWindow::new(clock.clone()));
     let upstreams = config
         .upstreams
         .into_iter()
@@ -507,6 +515,16 @@ pub fn router_with_clock(
                 }
                 (_, Some(source)) => ConfiguredCredential::PerUser(source.clone()),
                 (Some(shared), None) => ConfiguredCredential::Shared(Arc::new(shared)),
+                // Fail closed: this may be the upstream the source was set for, and its calls
+                // would go out with no credential.
+                (None, None) if source_without_upstream => {
+                    tracing::error!(
+                        server = ?u.name,
+                        "upstream has no credential, and a user credential source names no \
+                         upstream: it may be the one that source was set for; not mounted"
+                    );
+                    return None;
+                }
                 (None, None) => ConfiguredCredential::Nothing,
             };
             // A credential bound for plain `http://` or a loopback host never goes through a
@@ -519,7 +537,8 @@ pub fn router_with_clock(
                 }
                 _ => client.clone(),
             };
-            let mut upstream = Upstream::new(u.name.clone(), u.url, credential, client);
+            let mut upstream =
+                Upstream::new(u.name.clone(), u.url, credential, client, logs.clone());
             upstream.allow_sampling = u.allow_sampling;
             upstream.allow_elicitation = u.allow_elicitation;
             Some((u.name, Arc::new(upstream)))
@@ -571,7 +590,7 @@ pub fn router_with_clock(
             record_window,
             record_window_max_keys,
         )),
-        logs: Arc::new(LogWindow::new(clock.clone())),
+        logs,
         clock,
         ext_authz,
         resource_metadata,
@@ -2443,8 +2462,9 @@ fn upstream_auth_refused(
             credential,
             chain_id = ?chain_id,
             decision_ids = ?decisions,
-            "the upstream refused the proxy's credential for it (missing, wrong or expired; \
-             see [upstreams.credential]); the agent gets 502 upstream_auth_refused"
+            "the upstream refused the proxy's credential for it (missing, wrong or expired; one \
+             shared by all users is set in [upstreams.credential]); the agent gets 502 \
+             upstream_auth_refused"
         );
     }
     let body = attenuo_error(
@@ -4270,12 +4290,12 @@ fn scan_events(events: Events, echo: Option<EchoCheck>) -> Events {
     }))
 }
 
-/// Log and count an upstream answer withheld because it holds the upstream's own secret.
-/// Names the upstream, never the secret.
+/// Log and count an upstream answer withheld because it holds one of the secrets searched for
+/// ([`Sender::secrets`]). Names the upstream, never the secret.
 fn report_secret_echo(server: &str, authorizer: &dyn Authorizer) {
     tracing::error!(
         server = ?server,
-        "upstream answer withheld: it holds the credential the proxy sent to that upstream"
+        "upstream answer withheld: it holds a credential the proxy has for that upstream"
     );
     authorizer.observe_upstream_credential_echo();
 }

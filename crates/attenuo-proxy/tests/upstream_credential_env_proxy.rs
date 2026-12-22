@@ -1,7 +1,10 @@
-//! ADR-0030: a credential bound for a plain `http://` or loopback upstream does not go through
-//! a forward proxy named in the environment, which would see it. One test in its own binary,
+//! ADR-0030 and ADR-0046: a credential bound for a plain `http://` or loopback upstream, shared
+//! or the user's own, does not go through a forward proxy named in the environment, which would
+//! see it. One test in its own binary,
 //! because it sets `HTTP_PROXY` and `ALL_PROXY` for the whole process before any client is
 //! built.
+
+mod user_source;
 
 use std::sync::Arc;
 
@@ -13,6 +16,7 @@ use attenuo_proxy::{
 };
 use reqwest::StatusCode;
 use serde_json::{json, Value};
+use user_source::{MemorySource, Upstream};
 
 const TOKEN: &str = "agent-token";
 const SECRET: &str = "ghp_ENVPROXY-s3cr3t-0123456789";
@@ -41,6 +45,8 @@ async fn an_environment_proxy_never_sees_a_credential_for_http_or_loopback() {
     let a_url = a.url("/mcp");
     let b_url = format!("http://localhost:{}/mcp", b.addr.port());
     let c_url = c.url("/mcp");
+    let per_user = Upstream::default();
+    let d = per_user.spawn().await;
 
     let mut credentials = UpstreamCredentials::new();
     let source = CredentialConfig::new(CredentialKind::Bearer).with_secret_env("UNUSED");
@@ -53,9 +59,13 @@ async fn an_environment_proxy_never_sees_a_credential_for_http_or_loopback() {
         upstreams.push(UpstreamConfig::new(name, url.as_str()).with_credential(source.clone()));
     }
     upstreams.push(UpstreamConfig::new("plain", &c_url));
-    let config =
-        ProxyConfig::new("127.0.0.1:0".parse().unwrap(), upstreams).with_credentials(credentials);
-    let caps = ["ip", "name", "plain"].map(|s| Capability::new(s, "*"));
+    upstreams.push(UpstreamConfig::new("user", d.url("/mcp")));
+    let user_source = MemorySource::new("https://idp.test");
+    let config = ProxyConfig::new("127.0.0.1:0".parse().unwrap(), upstreams)
+        .with_credentials(credentials)
+        .with_user_credential_source("user", user_source.clone())
+        .unwrap();
+    let caps = ["ip", "name", "plain", "user"].map(|s| Capability::new(s, "*"));
     let auth = Arc::new(
         StaticAuthorizer::new().with_chain(TOKEN, test_chain("user:alice", "agent:a", caps)),
     );
@@ -79,6 +89,11 @@ async fn an_environment_proxy_never_sees_a_credential_for_http_or_loopback() {
         assert!(v["result"].is_object(), "{server}: {v}");
         assert_eq!(fake.recorded_requests().len(), 1, "{server}");
     }
+    let resp = call("user").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "user");
+    let seen = per_user.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].token(), user_source.tokens()[0]);
     // The control: without a credential the environment's proxy is used, and it is dead.
     let resp = call("plain").await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);

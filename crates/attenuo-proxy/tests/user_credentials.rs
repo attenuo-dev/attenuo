@@ -5,21 +5,23 @@
 
 mod user_source;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use attenuo_core::{Capability, Decision, DecisionRecord, DelegationChain, ManualClock};
+use attenuo_core::{Capability, Decision, DecisionRecord, DelegationChain, ManualClock, ToolCall};
 use attenuo_proxy::testing::{spawn_router, test_chain, Spawned, StaticAuthorizer};
 use attenuo_proxy::{
-    router, router_with_clock, CredentialConfig, CredentialKind, ProxyConfig, StreamEndCause,
-    UpstreamConfig, UpstreamCredential, UpstreamCredentials, UserCredentialError,
-    UserCredentialSource, UserCredentialSourceError,
+    router, router_with_clock, ApprovalTicket, AuthDecision, AuthError, Authorizer,
+    CredentialConfig, CredentialKind, ProxyConfig, StreamEndCause, UpstreamConfig,
+    UpstreamCredential, UpstreamCredentials, UserCredentialError, UserCredentialSource,
+    UserCredentialSourceError,
 };
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use futures_util::StreamExt;
 use reqwest::Method;
 use serde_json::{json, Value};
+use time::OffsetDateTime;
 use user_source::{json_answer, results, MemorySource, Upstream, RECORD_VALUE, SESSION};
 
 const ISSUER: &str = "https://idp.test";
@@ -636,6 +638,128 @@ async fn a_source_that_fails_sends_nothing_and_keeps_no_id() {
     assert!(s.denies().is_empty(), "a failure is no denial");
 }
 
+/// People who may make `calls` more calls, and `read_gated` only with one of `approvals`, which
+/// each allowed call of it uses up. Decides and counts as the server does: when the call is
+/// allowed, not when it is answered.
+struct Metered {
+    people: StaticAuthorizer,
+    calls: Mutex<usize>,
+    approvals: Mutex<usize>,
+}
+
+/// Take one, if there is one left.
+fn take(left: &Mutex<usize>) -> bool {
+    let mut left = left.lock().unwrap();
+    let had = *left > 0;
+    *left -= usize::from(had);
+    had
+}
+
+#[async_trait::async_trait]
+impl Authorizer for Metered {
+    async fn authenticate(
+        &self,
+        bearer: &str,
+        now: OffsetDateTime,
+    ) -> Result<DelegationChain, AuthError> {
+        self.people.authenticate(bearer, now).await
+    }
+    async fn check_active(
+        &self,
+        chain: &DelegationChain,
+        now: OffsetDateTime,
+    ) -> Result<(), AuthError> {
+        self.people.check_active(chain, now).await
+    }
+    fn knows_tool(&self, _server: &str, _tool: &str) -> bool {
+        true
+    }
+    async fn authorize(
+        &self,
+        chain: &DelegationChain,
+        call: &ToolCall,
+        now: OffsetDateTime,
+    ) -> AuthDecision {
+        let mut decision = self.people.authorize(chain, call, now).await;
+        assert_eq!(decision.decision, Decision::Allow);
+        if *self.calls.lock().unwrap() == 0 {
+            decision.decision = Decision::Deny;
+            decision.reason = "budget_exhausted".into();
+        } else if call.tool == "read_gated" && !take(&self.approvals) {
+            decision.decision = Decision::Deny;
+            decision.reason = "approval_required".into();
+            decision.approval = Some(ApprovalTicket {
+                approval_id: decision.decision_id,
+                expires_at: now + time::Duration::minutes(2),
+            });
+        } else {
+            assert!(take(&self.calls));
+        }
+        decision
+    }
+}
+
+/// A source that fails after the decision costs what an upstream that is down costs: the call
+/// stays charged once and the approval stays used, whatever the failure.
+#[tokio::test]
+async fn a_source_that_fails_keeps_the_charge_and_the_approval_used() {
+    // A port nothing listens on.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let down = format!("http://{}/mcp", closed.local_addr().unwrap());
+    drop(closed);
+    let upstream = Upstream::default();
+    let task = upstream.spawn().await;
+    let failures = failures().map(|(error, _, _, reason, _)| (Some(error), reason));
+    for (error, reason) in failures.into_iter().chain([(None, "upstream_unreachable")]) {
+        let source = MemorySource::new(ISSUER);
+        source.fail(error);
+        let url = error.map_or_else(|| down.clone(), |_| task.url("/mcp"));
+        let config = ProxyConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            vec![UpstreamConfig::new(JIRA, url)],
+        )
+        .with_user_credential_source(JIRA, source)
+        .unwrap();
+        let authorizer = Arc::new(Metered {
+            people: people(),
+            calls: Mutex::new(3),
+            approvals: Mutex::new(1),
+        });
+        let app = router(config, authorizer.clone());
+        let proxy = spawn_router(app).await.unwrap();
+        let post = |id: u64, tool: &str| {
+            Answer::of(
+                reqwest::Client::new()
+                    .post(proxy.url(&format!("/mcp/{JIRA}")))
+                    .bearer_auth(bearer("alice", "planner"))
+                    .header("accept", "application/json, text/event-stream")
+                    .json(&call(id, tool)),
+            )
+        };
+        let left = || {
+            (
+                *authorizer.calls.lock().unwrap(),
+                *authorizer.approvals.lock().unwrap(),
+            )
+        };
+
+        assert_eq!(post(1, "read_it").await.reason(), reason);
+        assert_eq!(left(), (2, 1), "{reason}: charged once");
+        let answer = post(2, "read_gated").await;
+        assert_eq!(answer.reason(), reason);
+        let allowed = authorizer.people.decisions().pop().unwrap();
+        assert_eq!(answer.decision_ids, Some(allowed.id.to_string()));
+        assert_eq!(left(), (1, 0), "{reason}: charged, and the approval used");
+        // The same call needs a new approval, and one more call uses the budget up.
+        let again = post(3, "read_gated").await;
+        assert_eq!(again.reason(), "approval_required", "{reason}");
+        assert_eq!(left(), (1, 0), "{reason}: a denied call costs nothing");
+        assert_eq!(post(4, "read_it").await.reason(), reason);
+        assert_eq!(post(5, "read_it").await.reason(), "budget_exhausted");
+    }
+    assert!(upstream.seen().is_empty(), "sent without a credential");
+}
+
 /// The upstream's `401` or `407`: the source learns which credential was refused, the request
 /// was sent once, and the next one goes out with a new credential.
 #[tokio::test]
@@ -746,6 +870,56 @@ async fn a_refusal_sent_to_the_upstream_carries_a_credential_of_the_same_user() 
     assert_eq!(refusal.body["id"], "two");
     assert_eq!(refusal.token(), opened, "that of the stream");
     assert_eq!(s.source.fetches(), fetches, "one was fetched");
+    reader.abort();
+}
+
+/// The upstream's `401` to the `DELETE` of a session the proxy refused: the source learns which
+/// credential that `DELETE` carried, and not the one that opened the session.
+#[tokio::test]
+async fn a_credential_refused_on_the_delete_of_a_refused_session_is_reported() {
+    let s = setup_with(people(), |c| c.with_sessions(PATIENCE, 1)).await;
+    s.initialize().await;
+    let source = s.source.clone();
+    s.upstream.script(move |seen| {
+        if seen.method == "DELETE" {
+            return Some(StatusCode::UNAUTHORIZED.into_response());
+        }
+        source.renew(&source.made_for(seen.token()).unwrap());
+        let mut response = results(&seen.body);
+        let session = HeaderValue::from_static("upstream-session-2");
+        response.headers_mut().insert("mcp-session-id", session);
+        Some(response)
+    });
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+    let answer = s.post(None, &body).await;
+    assert_eq!(answer.reason(), "session_registry_full");
+    let delete = s.upstream.seen().pop().unwrap();
+    assert_eq!(delete.method, "DELETE");
+    let refused = tokio::time::timeout(PATIENCE, s.source.wait_refused(1)).await;
+    let refused = refused.expect("the refused credential was reported");
+    assert_eq!(refused, [delete.token()]);
+    assert_eq!(refused[0], s.source.tokens()[1], "the renewed one");
+}
+
+/// The same for the refusal of a request the upstream sent.
+#[tokio::test]
+async fn a_credential_refused_on_a_refusal_sent_to_the_upstream_is_reported() {
+    let s = setup().await;
+    let stream = s.request(Method::GET, None).send().await.unwrap();
+    assert_eq!(stream.status(), StatusCode::OK);
+    let opened = s.upstream.seen()[0].token().to_owned();
+    let renewed = s.source.renew(&s.source.made_for(&opened).unwrap());
+    let reader = tokio::spawn(read_stream(stream, |_| false));
+    s.upstream
+        .script(|_| Some(StatusCode::UNAUTHORIZED.into_response()));
+    s.upstream.event(&json!({"jsonrpc": "2.0", "id": "one",
+                             "method": "sampling/createMessage", "params": {}}));
+    let refused = tokio::time::timeout(PATIENCE, s.source.wait_refused(1)).await;
+    let refused = refused.expect("the refused credential was reported");
+    assert_eq!(refused, [renewed]);
+    let refusal = s.upstream.seen().pop().unwrap();
+    assert_eq!(refusal.body["id"], "one");
+    assert_eq!(refusal.token(), refused[0]);
     reader.abort();
 }
 
@@ -875,14 +1049,16 @@ async fn a_listen_stream_ends_with_its_credential_and_a_running_answer_does_not(
     s.upstream
         .script(move |seen| (seen.method == "POST").then(|| upstream.stream()));
     let running = s.request(Method::POST, None).json(&call(1, "read_it"));
-    let running = running.send().await.unwrap();
+    let mut running = running.send().await.unwrap();
 
     // Open a minute before, and still searched and relayed.
     s.clock.advance(Duration::from_secs(9 * 60));
     s.upstream.event(&note("before"));
-    let first = tokio::time::timeout(PATIENCE, listen.chunk()).await;
-    let first = first.unwrap().unwrap().expect("the stream is open");
-    assert!(String::from_utf8_lossy(&first).contains("before"));
+    for stream in [&mut listen, &mut running] {
+        let first = tokio::time::timeout(PATIENCE, stream.chunk()).await;
+        let first = first.unwrap().unwrap().expect("the stream is open");
+        assert!(String::from_utf8_lossy(&first).contains("before"));
+    }
 
     s.clock.advance(Duration::from_secs(2 * 60));
     let (text, ended) = read_stream(listen, |_| false).await;
@@ -893,6 +1069,15 @@ async fn a_listen_stream_ends_with_its_credential_and_a_running_answer_does_not(
         [StreamEndCause::UpstreamCredentialExpired]
     );
 
+    // The answer is now the only stream that is re-checked. It was, twice, after the end of the
+    // credential, and is still open.
+    tokio::select! {
+        biased;
+        chunk = running.chunk() => panic!("the answer ended or went on by itself: {chunk:?}"),
+        checked = tokio::time::timeout(PATIENCE, s.authorizer.wait_for_active_checks(2)) => {
+            checked.expect("the answer is re-checked");
+        }
+    }
     s.upstream
         .event(&json!({"jsonrpc": "2.0", "id": 1, "result": {"done": true}}));
     let (text, ended) = read_stream(running, |t| t.contains("done")).await;
@@ -956,4 +1141,51 @@ async fn a_source_with_a_shared_credential_or_for_no_upstream_is_an_error() {
         .json(&call(1, "read_it"));
     assert_eq!(Answer::of(request).await.status, StatusCode::NOT_FOUND);
     assert!(upstream.seen().is_empty() && source.asked().is_empty());
+}
+
+/// `ProxyConfig`'s fields are public, so an upstream can get another name after its source was
+/// set. The source then names no upstream, and the renamed one has no credential: it is not
+/// mounted, nor is any other without one. An upstream with a credential of its own is.
+#[tokio::test]
+async fn a_source_whose_upstream_was_renamed_leaves_none_open_without_a_credential() {
+    let upstream = Upstream::default();
+    let task = upstream.spawn().await;
+    let url = task.url("/mcp");
+    let secret = format!("shared-{}", uuid::Uuid::new_v4().simple());
+    let mut shared = UpstreamCredentials::new();
+    let credential = UpstreamCredential::new(CredentialKind::Bearer, None, &secret, &url).unwrap();
+    shared.insert("shared", credential);
+    let source = MemorySource::new(ISSUER);
+    let names = [JIRA, "wiki", "shared", "plain"];
+    let mut config = ProxyConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        names.map(|n| UpstreamConfig::new(n, &url)).into(),
+    )
+    .with_credentials(shared)
+    .with_user_credential_source(JIRA, source.clone())
+    .unwrap()
+    .with_user_credential_source("wiki", source.clone())
+    .unwrap();
+    config.upstreams[0].name = "renamed".into();
+    let proxy = spawn_router(router(config, Arc::new(people())))
+        .await
+        .unwrap();
+    let post = |server: &str| {
+        Answer::of(
+            reqwest::Client::new()
+                .post(proxy.url(&format!("/mcp/{server}")))
+                .bearer_auth(bearer("alice", "planner"))
+                .header("accept", "application/json, text/event-stream")
+                .json(&call(1, "read_it")),
+        )
+    };
+    for server in ["renamed", JIRA, "plain"] {
+        assert_eq!(post(server).await.status, StatusCode::NOT_FOUND, "{server}");
+    }
+    assert!(upstream.seen().is_empty(), "sent without a credential");
+    assert_eq!(post("shared").await.status, StatusCode::OK);
+    assert_eq!(upstream.seen()[0].token(), secret);
+    assert_eq!(post("wiki").await.status, StatusCode::OK);
+    let key = source.made_for(upstream.seen()[1].token()).unwrap();
+    assert_eq!(key.user().upstream(), "wiki");
 }

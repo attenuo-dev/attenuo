@@ -38,6 +38,7 @@ pub struct MemorySource {
     held: watch::Sender<bool>,
     fetching: watch::Sender<usize>,
     queued: watch::Sender<usize>,
+    refusals: watch::Sender<usize>,
 }
 
 #[derive(Default)]
@@ -65,6 +66,7 @@ impl MemorySource {
             held: watch::Sender::new(false),
             fetching: watch::Sender::new(0),
             queued: watch::Sender::new(0),
+            refusals: watch::Sender::new(0),
         })
     }
 
@@ -172,6 +174,13 @@ impl MemorySource {
         state.refused.iter().map(token_of).collect()
     }
 
+    /// Wait until the proxy reported `n` refused tokens, ever, and return them.
+    pub async fn wait_refused(&self, n: usize) -> Vec<String> {
+        let mut refusals = self.refusals.subscribe();
+        refusals.wait_for(|got| *got >= n).await.unwrap();
+        self.refused_tokens()
+    }
+
     fn in_memory(&self, key: &CredentialKey) -> Option<UserCredential> {
         self.state().to_send.get(key).cloned()
     }
@@ -240,6 +249,8 @@ impl UserCredentialSource for MemorySource {
         let mut state = self.state();
         state.refused.push(credential.clone());
         state.to_send.retain(|_, c| c != credential);
+        drop(state);
+        self.refusals.send_modify(|n| *n += 1);
     }
 }
 

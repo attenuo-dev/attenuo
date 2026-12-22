@@ -24,6 +24,7 @@ use time::OffsetDateTime;
 
 use super::FORWARD_RESPONSE_HEADERS;
 use crate::credential::UpstreamCredential;
+use crate::log_window::{bounded_error, LogWindow};
 use crate::user_credential::{
     CredentialKey, SearchList, UserCredential, UserCredentialError, UserCredentialSource,
 };
@@ -43,6 +44,8 @@ pub(super) struct Upstream {
     /// The refusals being sent to this upstream
     /// ([`super::upstream_requests::MAX_ANSWERS_IN_FLIGHT`]).
     pub(super) answers_in_flight: Arc<tokio::sync::Semaphore>,
+    /// The bound on the line of a credential made for another key ([`made_for`]).
+    logs: Arc<LogWindow>,
 }
 
 /// Which credential the requests to an upstream carry. One kind, so there is no falling back
@@ -59,12 +62,13 @@ pub(super) enum ConfiguredCredential {
 
 impl Upstream {
     /// The upstream `name` at `url`, reached with `client`, whose requests carry `credential`.
-    /// It allows no request of its own.
+    /// It allows no request of its own. `logs` are the router's.
     pub(super) fn new(
         name: String,
         url: String,
         credential: ConfiguredCredential,
         client: reqwest::Client,
+        logs: Arc<LogWindow>,
     ) -> Self {
         Self {
             name,
@@ -76,6 +80,7 @@ impl Upstream {
             answers_in_flight: Arc::new(tokio::sync::Semaphore::new(
                 super::upstream_requests::MAX_ANSWERS_IN_FLIGHT,
             )),
+            logs,
         }
     }
 
@@ -182,7 +187,8 @@ async fn noting_wait<F: Future>(future: F) -> (F::Output, bool) {
 }
 
 /// `credential`, when it was made for exactly `key`: this upstream and URL, this user, these
-/// agents. Any other is a fault of the source, logged without naming anyone, and is not sent.
+/// agents. Any other is a fault of the source and is not sent. It is logged without naming
+/// anyone, at the pace of the requests: one error line per upstream and window.
 fn made_for(
     key: &CredentialKey,
     credential: UserCredential,
@@ -191,7 +197,10 @@ fn made_for(
     if credential.key() == key {
         return Some(credential);
     }
-    tracing::error!(
+    bounded_error!(
+        upstream
+            .logs
+            .admit(&format!("credential_for_another_key\0{}", upstream.name)),
         server = ?upstream.name,
         "the credential source answered with a credential made for another user, agent list or \
          upstream URL; it is not sent"
@@ -364,7 +373,9 @@ mod tests {
 
     fn upstream(name: &str, url: &str, credential: ConfiguredCredential) -> Arc<Upstream> {
         let client = reqwest::Client::new();
-        Arc::new(Upstream::new(name.into(), url.into(), credential, client))
+        let logs = Arc::new(LogWindow::new(attenuo_core::clock::system_clock()));
+        let upstream = Upstream::new(name.into(), url.into(), credential, client, logs);
+        Arc::new(upstream)
     }
 
     fn shared(kind: CredentialKind, header: Option<&str>) -> ConfiguredCredential {

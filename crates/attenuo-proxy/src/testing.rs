@@ -1028,6 +1028,8 @@ pub struct StaticAuthorizer {
     refused_requests: Arc<Mutex<Vec<crate::auth::UpstreamRequestKind>>>,
     /// Messages counted through [`Authorizer::observe_malformed_messages`].
     malformed_messages: Arc<std::sync::atomic::AtomicUsize>,
+    /// Calls of [`Authorizer::check_active`].
+    active_checks: tokio::sync::watch::Sender<usize>,
 }
 
 /// A message reported through [`Authorizer::record_upstream_message`] to a
@@ -1197,6 +1199,15 @@ impl StaticAuthorizer {
         self.decisions.lock().expect("decisions mutex").clone()
     }
 
+    /// Wait until [`Authorizer::check_active`] was called `n` more times, by any request or
+    /// stream.
+    pub async fn wait_for_active_checks(&self, n: usize) {
+        let mut checks = self.active_checks.subscribe();
+        let until = *checks.borrow() + n;
+        // The sender is in `self`, so it is not gone.
+        let _ = checks.wait_for(|made| *made >= until).await;
+    }
+
     /// Deny calls to `tool` (any server) that the capabilities permit with reason
     /// `approval_required`, as an `@obligation("approval")` forbid would. The decision carries
     /// an approval ticket whose id is the decision id and which expires 120 s later.
@@ -1303,6 +1314,7 @@ impl Authorizer for StaticAuthorizer {
         chain: &DelegationChain,
         _now: OffsetDateTime,
     ) -> Result<(), AuthError> {
+        self.active_checks.send_modify(|made| *made += 1);
         if let Some(reason) = self.lapsed(chain) {
             Err(AuthError::LeaseInactive(reason.into()))
         } else {
