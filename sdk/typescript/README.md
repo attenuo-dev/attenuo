@@ -758,7 +758,7 @@ Each file is verified with `verifyExport` (`allowUnsignedTail` applies to the la
 
 ### The chain of a tenant, and the platform chain
 
-With tenancy on, each tenant has an audit chain of its own, and so has the platform. Their exports have a header of format `attenuo-audit-export-v3`, with a `chain` member that names the chain and its form. This is not in version 0.5.0 of the package. No released server writes these chains: `[tenancy] enabled = true` is still refused at start.
+With tenancy on, each tenant has an audit chain of its own, and so has the platform. Their exports have a header of format `attenuo-audit-export-v3`, with a `chain` member that names the chain and its form. This is not in version 0.6.0 of the package. No released server writes these chains: `[tenancy] enabled = true` is still refused at start.
 
 Say which chain you expect. Without `tenant` or `platform` the file must be of the default chain, and a file whose header names another chain throws `ExportError`:
 
