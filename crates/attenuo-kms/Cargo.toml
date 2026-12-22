@@ -1,6 +1,6 @@
 [package]
 name = "attenuo-kms"
-description = "Key wrapping for attenuo's customer-held encryption keys: the KeyWrapper interface, the file backend and the per-tenant key cache"
+description = "Key wrapping for attenuo's customer-held encryption keys: the KeyWrapper interface, the file and Vault Transit backends and the per-tenant key cache"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

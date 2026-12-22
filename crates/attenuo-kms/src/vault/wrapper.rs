@@ -6,7 +6,7 @@
 //!   the wrap context as associated data. The read comes first also because an `encrypt` to a
 //!   key that does not exist makes one, if the token's policy lets it.
 //! - **Unwrap**: `POST decrypt/<key>` with the stored text and the same associated data.
-//! - **Rewrap**: an unwrap and a wrap. Vault's own `rewrap` takes no associated data, so it
+//! - **Rewrap**: an unwrap and a wrap. Vault's own `rewrap` uses no associated data, so it
 //!   refuses every key wrapped here; the key is in this process's memory for a moment, in
 //!   buffers that are zeroed.
 //!
