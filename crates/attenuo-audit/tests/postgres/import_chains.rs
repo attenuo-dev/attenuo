@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use attenuo_audit::postgres::{
     import_sqlite, lead_for_tests, ChainKeys, ImportError, ImportOptions, ImportReport, ImportStep,
 };
+use attenuo_audit::tenant_import::{import_record, marker_for_tests, ImportRecord};
 use attenuo_audit::{
     complete_enable, genesis_v2, AuditChainsIn, AuditLog, AuditRetention, AuditSink, AuditTenancy,
     ChainImport, ChainOptions, ChainRef, Checkpoint, CheckpointTrust, EnablePoint, ExportSinkSpec,
@@ -193,19 +194,26 @@ fn enabled_store_marked(dir: &Path, k: &Keys, mark: Option<InForceMark>) -> Path
     assert!(meta.is_imported());
     log.chain_set_signer(&beta, Some(k.beta.detached_signer()))
         .unwrap();
-    for i in 0..3 {
+    // The import's marker, whose record starts the tenant's own section.
+    let marker = marker_for_tests(&log.chain_head(&beta).unwrap().unwrap(), &k.beta_source);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:beta', ?1)",
+            [marker.to_text()],
+        )
+        .unwrap();
+    let first = import_record(&marker, &beta, ImportRecord::Tenant, now());
+    log.chain_append(&beta, first, PLAIN).unwrap();
+    for i in 1..3 {
         log.chain_append(&beta, record(700 + i), PLAIN).unwrap();
     }
     log.chain_checkpoint_signed(&beta, now()).unwrap();
     drop(log);
-    // The import's marker and a tenant's name, as the commands that write them will.
+    // A tenant's name, as the server writes it.
     hack(
         &path,
-        &format!(
-            "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:beta', '{}'); \
-             INSERT INTO tenant_names VALUES ('acme', 'served', '{ACME_NAMED_AT}', NULL)",
-            serde_json::json!({ "source_jwks": jwks_of(&[&k.beta_source]) })
-        ),
+        &format!("INSERT INTO tenant_names VALUES ('acme', 'served', '{ACME_NAMED_AT}', NULL)"),
     );
     path
 }

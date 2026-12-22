@@ -42,7 +42,9 @@ use super::pool::Deadline;
 use super::trust::{self, Trust};
 use super::{big, get, limit, PostgresLeaseStore, Tx};
 use crate::chain::{ChainMeta, ChainRef, CHAIN_GENESIS_VERSION};
-use crate::chain_engine::{self, ChainTx, CheckpointTx, CommitFailure, Committed, Uncertain};
+use crate::chain_engine::{
+    self, ChainTx, CheckpointTx, CommitFailure, Committed, ImportedBy, Uncertain,
+};
 use crate::chains::{
     check_import, signed_floor, stamped, tenant_chain, AuditChainsIn, ChainImport,
 };
@@ -324,6 +326,21 @@ impl ChainTx for PgTenantTx<'_, '_> {
         } else {
             0
         })
+    }
+
+    fn imported_by(&mut self) -> Result<Option<ImportedBy>, AuditError> {
+        let marker = self
+            .tx
+            .query_opt(
+                "SELECT value FROM audit_meta WHERE key = $1",
+                &[&crate::tenant_import::marker_key(self.tenant)],
+            )?
+            .map(|r| get(&r, 0))
+            .transpose()?;
+        Ok(Some(ImportedBy {
+            tenant: self.tenant.clone(),
+            marker,
+        }))
     }
 
     fn insert_entry(&mut self, entry: &AuditEntry, record_json: &str) -> Result<(), AuditError> {
