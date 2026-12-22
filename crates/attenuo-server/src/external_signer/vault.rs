@@ -12,53 +12,41 @@
 //! `expected_kids` are used, the signing version's must be, and a public key that is a point
 //! of small order or not canonically encoded is refused ([`attenuo_token::is_weak_ed25519_key`]).
 //!
-//! The calls run on a thread of their own ([`Runner`]), with its own single-thread runtime, so
-//! signing works from any thread: the blocking threads that mint tokens and append audit
-//! records, and startup. One signature waits at most [`check`]'s bound, [`MAX_WAIT_MS`] in all
-//! (attempts, the pauses between them and a re-read token included). After a failed
-//! signature the signer fails fast for [`FAIL_FAST`], then lets one request through as a
-//! probe, so callers queued behind an outage do not each wait the full bound. Vault being
-//! down, slow or refusing is an error, never an unsigned token.
+//! The thread the calls run on, the bound on one signature with its retries, the fail-fast
+//! window and the check against the pins are the part every key service shares
+//! ([`super::core`]). Vault being down, slow or refusing is an error, never an unsigned token.
 //!
 //! What the module never does: print the token (no message, log line or `Debug` holds it, and
 //! the header is marked sensitive), follow a redirect, or send the token over plain `http://`
 //! off loopback.
 
 use std::ffi::OsString;
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use attenuo_token::{ExternalSigner, SignerError, SignerErrorKind};
+use attenuo_token::{SignerError, SignerErrorKind};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use reqwest::header::HeaderValue;
-use ring::signature::{UnparsedPublicKey, ED25519};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
+use super::core::{
+    self, pin, Backend, Link, Listing, PinRefusal, Pinned, Signer, Wanted, Words, BACKOFF_MAX_MS,
+    LOG_TARGET, MAX_WAIT_MS,
+};
 use crate::config::{url_host_is_loopback, VaultKeyVersion, VaultSignerSection};
 use crate::metrics::Metrics;
 
-/// [`ExternalSigner::backend`] of this signer.
-pub(crate) const BACKEND: &str = "vault";
+/// [`attenuo_token::ExternalSigner::backend`] of this signer.
+const BACKEND: &str = "vault";
 
-/// The longest one signature may wait in all: `timeout_ms` x `max_attempts`, plus
-/// [`BACKOFF_MAX_MS`] between attempts. An audit checkpoint is signed while the audit writer
-/// holds the SQLite write lock, and other writers of the file (a lease revocation, a lease
-/// registration) wait for it up to the 5 s busy timeout; half of that leaves them room.
-pub(crate) const MAX_WAIT_MS: u64 = 2_500;
-/// The longest pause between two attempts (jittered, from a quarter of it).
-const BACKOFF_MAX_MS: u64 = 100;
 /// Most `max_attempts`.
 const MAX_ATTEMPTS: u32 = 5;
 /// Most `expected_kids`.
 const MAX_EXPECTED_KIDS: usize = 64;
-/// After a failed signature, how long every signature fails at once, without asking Vault.
-pub(crate) const FAIL_FAST: Duration = Duration::from_secs(2);
 /// Longest Vault token accepted, in bytes.
 const MAX_TOKEN_BYTES: usize = 4096;
 /// Largest answer read from Vault. A key with many versions is a few KiB.
@@ -190,12 +178,7 @@ pub(crate) fn check(c: &VaultSignerSection) -> anyhow::Result<()> {
 /// The longest one signature of `c` waits: every attempt's `timeout_ms` and the longest pause
 /// between attempts.
 pub(crate) fn max_wait(c: &VaultSignerSection) -> Duration {
-    let attempts = u64::from(c.max_attempts);
-    Duration::from_millis(
-        c.timeout_ms
-            .saturating_mul(attempts)
-            .saturating_add(BACKOFF_MAX_MS.saturating_mul(attempts.saturating_sub(1))),
-    )
+    core::max_wait(c.timeout_ms, c.max_attempts)
 }
 
 /// Where the Vault token comes from (the path only, never the token).
@@ -261,62 +244,8 @@ fn strip_one_newline(text: &str) -> &str {
         .unwrap_or(text)
 }
 
-type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
-
-/// A thread with a single-thread runtime of its own that runs the HTTP calls, so that a
-/// synchronous [`ExternalSigner::sign`] can wait for one from any thread, inside a tokio
-/// runtime or not. It ends when the last [`Runner`] is dropped.
-struct Runner {
-    tx: tokio::sync::mpsc::UnboundedSender<Task>,
-}
-
-impl Runner {
-    fn start() -> anyhow::Result<Self> {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Task>();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("[issuer.vault]: starting the signer's runtime")?;
-        std::thread::Builder::new()
-            .name("attenuo-vault-signer".into())
-            .spawn(move || {
-                runtime.block_on(async move {
-                    while let Some(task) = rx.recv().await {
-                        tokio::spawn(task);
-                    }
-                });
-            })
-            .context("[issuer.vault]: starting the signer's thread")?;
-        Ok(Self { tx })
-    }
-
-    /// Run `fut` on the signer's thread and wait for it, at most `wait`. `None` when it did not
-    /// finish in time or the thread is gone.
-    fn run<T: Send + 'static>(
-        &self,
-        fut: impl Future<Output = T> + Send + 'static,
-        wait: Duration,
-    ) -> Option<T> {
-        let (done, result) = std::sync::mpsc::sync_channel(1);
-        let task: Task = Box::pin(async move {
-            let _ = done.send(fut.await);
-        });
-        self.tx.send(task).ok()?;
-        let wait_for_it = move || result.recv_timeout(wait).ok();
-        // On a worker of a multi-thread runtime, let the runtime move its other tasks away
-        // while this thread waits. Elsewhere (a blocking thread, startup) just wait.
-        match tokio::runtime::Handle::try_current() {
-            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(wait_for_it)
-            }
-            _ => wait_for_it(),
-        }
-    }
-}
-
-/// What the signer and its HTTP calls share.
-struct Inner {
-    runner: Runner,
+/// The connection to Vault: what every request to it needs.
+pub(crate) struct Vault {
     client: reqwest::Client,
     /// `<address>/v1/<mount>/`.
     base: reqwest::Url,
@@ -324,96 +253,78 @@ struct Inner {
     namespace: Option<HeaderValue>,
     token: Mutex<Zeroizing<String>>,
     source: TokenSource,
-    timeout: Duration,
-    max_attempts: u32,
-    /// [`max_wait`]: the deadline of one call.
-    max_wait: Duration,
-    metrics: Option<Arc<Metrics>>,
 }
 
-/// One version of a Transit key: its number and raw Ed25519 public key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct KeyVersion {
-    /// The version number (Vault's `key_version`).
-    pub(crate) version: u64,
-    /// The raw 32-byte public key.
-    pub(crate) public_key: [u8; 32],
-}
+/// One version of a Transit key: its number (Vault's `key_version`) and raw public key.
+type KeyVersion = core::KeyVersion<u64>;
 
-/// An Ed25519 Transit key of Vault as an [`ExternalSigner`]: signs with one version and knows
-/// the public keys of the other versions `expected_kids` lists.
-pub(crate) struct VaultSigner {
-    inner: Arc<Inner>,
-    signing: KeyVersion,
-    others: Vec<KeyVersion>,
-    label: String,
-    fail_fast: Mutex<FailFast>,
-}
+/// The versions of the key Vault lists, and its latest.
+type Versions = Listing<u64>;
 
-/// The fail-fast window: after a failed signature, every signature fails at once until
-/// `open_until`; then one is let through as a probe, and the others still fail while it runs.
-/// Only the probe's own end clears `probing` ([`ProbeGuard`]): a signature that was already
-/// in flight when the window opened, and ends while the probe runs, does not let a second
-/// probe through.
-#[derive(Debug, Default)]
-struct FailFast {
-    open_until: Option<Instant>,
-    probing: bool,
-}
+/// An Ed25519 Transit key of Vault as an [`attenuo_token::ExternalSigner`].
+pub(crate) type VaultSigner = Signer<Vault>;
 
-/// What [`FailFast::admit`] says about a signature that is about to be asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Gate {
-    /// Ask Vault: the window is closed.
-    Ask,
-    /// Ask Vault as the one probe of an open window whose time is up.
-    Probe,
-    /// Fail at once.
-    Refuse,
-}
+impl Backend for Vault {
+    const NAME: &'static str = BACKEND;
+    const WORDS: Words<u64> = Words {
+        thread: "attenuo-vault-signer",
+        no_runtime: "[issuer.vault]: starting the signer's runtime",
+        no_thread: "[issuer.vault]: starting the signer's thread",
+        failing_fast: |window| {
+            format!(
+                "a signature failed less than {} s ago, so this one fails at once without \
+                 asking Vault; one request is let through after that to see whether Vault \
+                 answers again",
+                window.as_secs()
+            )
+        },
+        bad_signature: |label, version| {
+            format!(
+                "Vault answered for {} version {version} with a signature that does \
+                 not verify under that version's public key",
+                label
+            )
+        },
+        window_opened: "[issuer.vault]: a signature failed; failing fast, then one probe",
+        window_closed: "[issuer.vault]: Vault signs again; no longer failing fast",
+    };
+    type Version = u64;
 
-impl FailFast {
-    /// Whether a signature asked for at `now` may ask Vault. The first one after the window's
-    /// time is up is the probe, and sets `probing` until its [`ProbeGuard`] drops.
-    fn admit(&mut self, now: Instant) -> Gate {
-        match self.open_until {
-            None => Gate::Ask,
-            Some(until) if now < until || self.probing => Gate::Refuse,
-            Some(_) => {
-                self.probing = true;
-                Gate::Probe
-            }
-        }
+    /// `GET /v1/<mount>/keys/<key>`: every version Vault lists, whatever is wanted.
+    async fn read_listing(
+        &self,
+        _wanted: &Wanted<u64>,
+        _by: Instant,
+    ) -> Result<Versions, SignerError> {
+        let req = self.request(reqwest::Method::GET, &format!("keys/{}", self.key))?;
+        parse_key(&send_json(req).await?)
     }
 
-    /// Record how a signature asked of Vault at all went: a failure opens the window (again)
-    /// until `now + FAIL_FAST`, a success closes it. Returns whether the window was open
-    /// before. `probing` is left alone: only the probe's guard clears it.
-    fn settle(&mut self, ok: bool, now: Instant) -> bool {
-        let was_open = self.open_until.is_some();
-        self.open_until = if ok { None } else { Some(now + FAIL_FAST) };
-        was_open
+    /// `POST /v1/<mount>/sign/<key>` with `{"input": <base64>, "key_version": n}`. The client's
+    /// timeout ends the request.
+    async fn sign_once(
+        &self,
+        version: &u64,
+        message: &[u8],
+        _by: Instant,
+    ) -> Result<Vec<u8>, SignerError> {
+        let input = STANDARD.encode(message);
+        let req = self
+            .request(reqwest::Method::POST, &format!("sign/{}", self.key))?
+            .json(&serde_json::json!({ "input": input, "key_version": version }));
+        parse_signature(&send_json(req).await?, *version)
     }
-}
 
-/// Held by the probe while it asks Vault: dropping it, at the probe's end or when it
-/// unwinds, lets the next probe through once the window's time is up again.
-struct ProbeGuard<'a>(&'a Mutex<FailFast>);
-
-impl Drop for ProbeGuard<'_> {
-    fn drop(&mut self) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .probing = false;
+    fn refresh_credential(&self) -> bool {
+        self.reread_token()
     }
 }
 
 impl std::fmt::Debug for VaultSigner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VaultSigner")
-            .field("key", &self.label)
-            .field("version", &self.signing.version)
+            .field("key", &self.label())
+            .field("version", &self.signing_version().version)
             .finish_non_exhaustive()
     }
 }
@@ -475,31 +386,29 @@ pub(crate) fn connect(
         ),
         None => None,
     };
-    let inner = Arc::new(Inner {
-        runner: Runner::start()?,
+    let vault = Vault {
         client,
         base,
         key: c.key.clone(),
         namespace,
         token: Mutex::new(token),
         source,
-        timeout,
-        max_attempts: c.max_attempts,
-        max_wait: max_wait(c),
-        metrics,
-    });
+    };
+    let link = Link::start(vault, c.timeout_ms, c.max_attempts, metrics)?;
     let label = format!("{}/{}", c.mount, c.key);
-    let versions = inner
-        .call(|inner| Box::pin(read_key(inner)))
+    let versions = link
+        .read_listing(wanted(c))
         .map_err(|e| anyhow::anyhow!("[issuer.vault] reading the key {label}: {e}"))?;
     let (signing, others) = pinned_versions(c, &label, versions)?;
-    Ok(VaultSigner {
-        inner,
-        signing,
-        others,
-        label,
-        fail_fast: Mutex::new(FailFast::default()),
-    })
+    Ok(Signer::new(link, signing, others, label))
+}
+
+/// The version `key_version` asks for.
+fn wanted(c: &VaultSignerSection) -> Wanted<u64> {
+    match c.key_version {
+        VaultKeyVersion::Number(n) => Wanted::Named(vec![n]),
+        VaultKeyVersion::Latest => Wanted::Latest,
+    }
 }
 
 /// Whether `url`'s host is a loopback IP address written as one (`127.0.0.1`, `[::1]`). A
@@ -520,13 +429,7 @@ fn host_is_loopback_address(url: &reqwest::Url) -> bool {
 fn listing(versions: &[KeyVersion]) -> String {
     versions
         .iter()
-        .map(|v| {
-            format!(
-                "version {} kid `{}`",
-                v.version,
-                attenuo_token::Issuer::public_key_id(v.public_key)
-            )
-        })
+        .map(|v| format!("version {} kid `{}`", v.version, core::kid(v)))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -545,62 +448,47 @@ fn pinned_versions(
     versions: Versions,
 ) -> anyhow::Result<(KeyVersion, Vec<KeyVersion>)> {
     let at = "[issuer.vault]";
-    let kid = |v: &KeyVersion| attenuo_token::Issuer::public_key_id(v.public_key);
     let listed = listing(&versions.versions);
-    if c.expected_kids.is_empty() {
-        anyhow::bail!(
-            "{at} expected_kids is empty. Vault answered for {label} with {listed}. Check \
-             these kids against the key in Vault from a session you trust (the deploying \
-             guide shows how), then list in expected_kids the kids of the versions to trust"
-        );
-    }
     let want = match c.key_version {
         VaultKeyVersion::Number(n) => n,
         VaultKeyVersion::Latest => versions.latest,
     };
-    let Some(signing) = versions
-        .versions
-        .iter()
-        .find(|v| v.version == want)
-        .copied()
-    else {
-        anyhow::bail!(
+    let Pinned {
+        signing,
+        others,
+        ignored,
+        missing,
+    } = pin(&wanted(c), &c.expected_kids, &versions).map_err(|refusal| match refusal {
+        PinRefusal::NoExpectedKids => anyhow::anyhow!(
+            "{at} expected_kids is empty. Vault answered for {label} with {listed}. Check \
+             these kids against the key in Vault from a session you trust (the deploying \
+             guide shows how), then list in expected_kids the kids of the versions to trust"
+        ),
+        PinRefusal::NotListed => anyhow::anyhow!(
             "{at} the key {label} has no version {want} that Vault lists (it lists {listed}). \
              A version can leave the listing when it is trimmed, or when the key's \
              min_decryption_version is raised above it; set key_version to a version Vault \
              lists"
-        );
-    };
-    let signing_kid = kid(&signing);
-    if !c.expected_kids.contains(&signing_kid) {
-        anyhow::bail!(
+        ),
+        PinRefusal::NotExpected(signing_kid) => anyhow::anyhow!(
             "{at} the signing version {want} of {label} has kid `{signing_kid}`, which \
              expected_kids does not list, so it is not trusted to sign. If this version is \
              yours (check it in Vault from a session you trust), add `{signing_kid}` to \
              expected_kids. Vault lists {listed}"
-        );
-    }
-    let (others, ignored): (Vec<KeyVersion>, Vec<KeyVersion>) = versions
-        .versions
-        .iter()
-        .filter(|v| v.version != want)
-        .partition(|v| c.expected_kids.contains(&kid(v)));
+        ),
+    })?;
     if !ignored.is_empty() {
         tracing::warn!(
+            target: LOG_TARGET,
             key = %label,
             ignored = %listing(&ignored),
             "[issuer.vault]: Vault lists versions whose kid expected_kids does not list; \
              they are not trusted and not in the JWKS"
         );
     }
-    let seen: Vec<String> = versions.versions.iter().map(kid).collect();
-    let missing: Vec<&String> = c
-        .expected_kids
-        .iter()
-        .filter(|k| !seen.contains(k))
-        .collect();
     if !missing.is_empty() {
         tracing::warn!(
+            target: LOG_TARGET,
             key = %label,
             missing = ?missing,
             "[issuer.vault]: expected_kids lists kids that no version Vault lists has \
@@ -611,218 +499,11 @@ fn pinned_versions(
     Ok((signing, others))
 }
 
-impl VaultSigner {
-    /// The version that signs.
-    pub(crate) fn signing_version(&self) -> KeyVersion {
-        self.signing
-    }
-
-    /// The key's other versions Vault lists (older ones, and newer ones when `key_version`
-    /// pins an older one): trusted for verification, never used to sign.
-    pub(crate) fn other_versions(&self) -> &[KeyVersion] {
-        &self.others
-    }
-
-    /// `<mount>/<key>`, for logs.
-    pub(crate) fn label(&self) -> &str {
-        &self.label
-    }
-}
-
-impl ExternalSigner for VaultSigner {
-    fn backend(&self) -> &'static str {
-        BACKEND
-    }
-
-    fn public_key(&self) -> [u8; 32] {
-        self.signing.public_key
-    }
-
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
-        self.sign_by(message, Instant::now() + self.inner.max_wait)
-    }
-
-    /// Ends its wait by `deadline` or after `max_wait`, whichever comes first.
-    fn sign_by(&self, message: &[u8], deadline: Instant) -> Result<Vec<u8>, SignerError> {
-        let gate = self
-            .fail_fast
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .admit(Instant::now());
-        // Dropped at the end of this call (also when it unwinds), after `settle`.
-        let _probe = (gate == Gate::Probe).then(|| ProbeGuard(&self.fail_fast));
-        if gate == Gate::Refuse {
-            if let Some(m) = &self.inner.metrics {
-                m.signer_fail_fast();
-            }
-            return Err(error(
-                SignerErrorKind::Unavailable,
-                format!(
-                    "a signature failed less than {} s ago, so this one fails at once without \
-                     asking Vault; one request is let through after that to see whether Vault \
-                     answers again",
-                    FAIL_FAST.as_secs()
-                ),
-            ));
-        }
-        let deadline = deadline.min(Instant::now() + self.inner.max_wait);
-        let result = self.sign_now(message, deadline);
-        self.settle(result.is_ok());
-        result
-    }
-}
-
-impl VaultSigner {
-    /// Record how a signature that was asked of Vault went ([`FailFast::settle`]), and log
-    /// when the window opens or closes.
-    fn settle(&self, ok: bool) {
-        let was_open = self
-            .fail_fast
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .settle(ok, Instant::now());
-        if ok {
-            if was_open {
-                tracing::info!(
-                    key = %self.label,
-                    "[issuer.vault]: Vault signs again; no longer failing fast"
-                );
-            }
-        } else {
-            if !was_open {
-                tracing::warn!(
-                    key = %self.label,
-                    seconds = FAIL_FAST.as_secs(),
-                    "[issuer.vault]: a signature failed; failing fast, then one probe"
-                );
-            }
-        }
-    }
-
-    /// Ask Vault for a signature of `message`, by `deadline`, and check it.
-    fn sign_now(&self, message: &[u8], deadline: Instant) -> Result<Vec<u8>, SignerError> {
-        let started = Instant::now();
-        let input = STANDARD.encode(message);
-        let version = self.signing.version;
-        let result = self
-            .inner
-            .call_by(
-                move |inner| Box::pin(sign_once(inner, input.clone(), version)),
-                deadline,
-            )
-            .and_then(|sig| {
-                let ok = UnparsedPublicKey::new(&ED25519, &self.signing.public_key)
-                    .verify(message, &sig)
-                    .is_ok();
-                if ok {
-                    Ok(sig)
-                } else {
-                    Err(error(
-                        SignerErrorKind::BadSignature,
-                        format!(
-                            "Vault answered for {} version {version} with a signature that does \
-                             not verify under that version's public key",
-                            self.label
-                        ),
-                    ))
-                }
-            });
-        if let Some(m) = &self.inner.metrics {
-            m.signer_request(result.as_ref().err().map(|e| e.kind), started.elapsed());
-        }
-        if let Err(e) = &result {
-            tracing::warn!(
-                key = %self.label,
-                version,
-                kind = e.kind.label(),
-                error = %e.detail,
-                "the external signer gave no usable signature"
-            );
-        }
-        result
-    }
-}
-
 fn error(kind: SignerErrorKind, detail: impl Into<String>) -> SignerError {
     SignerError::new(BACKEND, kind, detail)
 }
 
-type Call<T> = Pin<Box<dyn Future<Output = Result<T, SignerError>> + Send>>;
-
-impl Inner {
-    /// Run `attempt` on the signer's thread up to `max_attempts` times while it fails with
-    /// [`SignerErrorKind::Unavailable`] or [`SignerErrorKind::Timeout`], with a short jittered
-    /// pause between attempts, and once more after re-reading a token file when Vault refuses
-    /// the token. Everything ends by the deadline `max_wait` after the start: an attempt that
-    /// would start after it is not made, and the wait for one is cut at it.
-    fn call<T: Send + 'static>(
-        self: &Arc<Self>,
-        attempt: impl Fn(Arc<Inner>) -> Call<T> + Send + Sync + 'static,
-    ) -> Result<T, SignerError> {
-        self.call_by(attempt, Instant::now() + self.max_wait)
-    }
-
-    /// [`Inner::call`], ending by `deadline` (at most `max_wait` from now is the caller's
-    /// business): the budget of an audit transaction can end it sooner.
-    fn call_by<T: Send + 'static>(
-        self: &Arc<Self>,
-        attempt: impl Fn(Arc<Inner>) -> Call<T> + Send + Sync + 'static,
-        deadline: Instant,
-    ) -> Result<T, SignerError> {
-        let attempt = Arc::new(attempt);
-        let started = Instant::now();
-        let mut reread = matches!(self.source, TokenSource::File(_));
-        let mut tries = 0;
-        loop {
-            tries += 1;
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(error(
-                    SignerErrorKind::Timeout,
-                    format!(
-                        "no answer within {} ms in all (the bound of timeout_ms and \
-                         max_attempts, or what was left of the audit transaction's signing \
-                         budget)",
-                        deadline.saturating_duration_since(started).as_millis()
-                    ),
-                ));
-            }
-            let (inner, attempt_now) = (Arc::clone(self), Arc::clone(&attempt));
-            // The client's own timeout ends each request; this is the backstop.
-            let wait = left.min(self.timeout + Duration::from_millis(50));
-            let result = self
-                .runner
-                .run(async move { attempt_now(inner).await }, wait)
-                .unwrap_or_else(|| {
-                    Err(error(
-                        SignerErrorKind::Timeout,
-                        format!("no answer within {} ms", wait.as_millis()),
-                    ))
-                });
-            match result {
-                Err(e)
-                    if matches!(
-                        e.kind,
-                        SignerErrorKind::Unavailable | SignerErrorKind::Timeout
-                    ) && tries < self.max_attempts =>
-                {
-                    let pause =
-                        backoff(tries).min(deadline.saturating_duration_since(Instant::now()));
-                    std::thread::sleep(pause);
-                    continue;
-                }
-                Err(e) if e.kind == SignerErrorKind::Denied && reread => {
-                    reread = false;
-                    if self.reread_token() {
-                        continue;
-                    }
-                    return Err(e);
-                }
-                other => return other,
-            }
-        }
-    }
-
+impl Vault {
     /// Read the token file again; `true` when it now holds another token.
     fn reread_token(&self) -> bool {
         let TokenSource::File(path) = &self.source else {
@@ -831,7 +512,11 @@ impl Inner {
         let fresh = match read_token_file(path) {
             Ok(raw) => Zeroizing::new(strip_one_newline(&raw).to_owned()),
             Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "[issuer.vault]: re-reading the token");
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    error = %format!("{e:#}"),
+                    "[issuer.vault]: re-reading the token"
+                );
                 return false;
             }
         };
@@ -843,7 +528,7 @@ impl Inner {
             return false;
         }
         *token = fresh;
-        tracing::info!("[issuer.vault]: read a new Vault token from token_path");
+        tracing::info!(target: LOG_TARGET, "[issuer.vault]: read a new Vault token from token_path");
         true
     }
 
@@ -878,22 +563,6 @@ impl Inner {
         }
         Ok(req)
     }
-}
-
-/// The pause after the `tries`-th failed attempt: from a quarter of [`BACKOFF_MAX_MS`] doubling
-/// with each try, at most [`BACKOFF_MAX_MS`], and a random part of it, so replicas that saw the
-/// same failure do not retry in step.
-fn backoff(tries: u32) -> Duration {
-    use ring::rand::SecureRandom as _;
-    let ceiling = (BACKOFF_MAX_MS / 4)
-        .saturating_mul(1u64 << tries.saturating_sub(1).min(4))
-        .min(BACKOFF_MAX_MS);
-    let mut byte = [0u8; 1];
-    let random = ring::rand::SystemRandom::new()
-        .fill(&mut byte)
-        .map_or(255, |()| u64::from(byte[0]));
-    // Half the ceiling, plus up to half again at random.
-    Duration::from_millis(ceiling / 2 + ceiling * random / 255 / 2)
 }
 
 /// Send `req` and read a JSON answer, mapping every failure to a [`SignerError`] that holds
@@ -1036,18 +705,6 @@ fn vault_errors(doc: &Value) -> String {
     cut
 }
 
-/// The versions of the key Vault lists, and its latest.
-struct Versions {
-    latest: u64,
-    versions: Vec<KeyVersion>,
-}
-
-/// `GET /v1/<mount>/keys/<key>`.
-async fn read_key(inner: Arc<Inner>) -> Result<Versions, SignerError> {
-    let req = inner.request(reqwest::Method::GET, &format!("keys/{}", inner.key))?;
-    parse_key(&send_json(req).await?)
-}
-
 fn parse_key(v: &Value) -> Result<Versions, SignerError> {
     let bad = |what: &str| error(SignerErrorKind::BadResponse, what.to_owned());
     let data = v
@@ -1114,15 +771,7 @@ fn parse_key(v: &Value) -> Result<Versions, SignerError> {
     Ok(Versions { latest, versions })
 }
 
-/// `POST /v1/<mount>/sign/<key>` with `{"input": <base64>, "key_version": n}`, and the
-/// signature of `vault:v<n>:<base64>`.
-async fn sign_once(inner: Arc<Inner>, input: String, version: u64) -> Result<Vec<u8>, SignerError> {
-    let req = inner
-        .request(reqwest::Method::POST, &format!("sign/{}", inner.key))?
-        .json(&serde_json::json!({ "input": input, "key_version": version }));
-    parse_signature(&send_json(req).await?, version)
-}
-
+/// The signature of `vault:v<n>:<base64>`.
 fn parse_signature(v: &Value, version: u64) -> Result<Vec<u8>, SignerError> {
     let bad = |what: String| error(SignerErrorKind::BadResponse, what);
     let text = v
@@ -1150,6 +799,7 @@ fn parse_signature(v: &Value, version: u64) -> Result<Vec<u8>, SignerError> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::core::backoff;
     use super::*;
     use serde_json::json;
 
@@ -1218,47 +868,6 @@ mod tests {
         let mut c = section();
         c.namespace = Some("team a".into());
         assert!(check_err(&c).contains("namespace"));
-    }
-
-    /// L-1: one probe at a time. While the probe runs every other signature fails at once,
-    /// even past the window's time and even when a signature that was already in flight ends
-    /// meanwhile (only the probe's guard clears `probing`); the guard clears it also when the
-    /// probe unwinds.
-    #[test]
-    fn only_one_probe_runs_and_only_its_own_end_lets_the_next_through() {
-        let t0 = Instant::now();
-        let ff = Mutex::new(FailFast::default());
-        let admit = |at: Duration| ff.lock().unwrap().admit(t0 + at);
-        let settle = |ok: bool, at: Duration| ff.lock().unwrap().settle(ok, t0 + at);
-        // Closed: everyone asks. A failure opens the window.
-        assert_eq!(admit(Duration::ZERO), Gate::Ask);
-        assert!(!settle(false, Duration::ZERO));
-        assert_eq!(admit(Duration::from_millis(10)), Gate::Refuse);
-        // The time is up: one probe, and nobody else while it runs.
-        let late = FAIL_FAST + Duration::from_millis(1);
-        assert_eq!(admit(late), Gate::Probe);
-        let probe = ProbeGuard(&ff);
-        assert_eq!(admit(late), Gate::Refuse);
-        // A signature asked before the window opened fails now: the window opens again; and
-        // once its time is up too, the probe still runs, so still nobody else.
-        assert!(settle(false, late));
-        let later = late + FAIL_FAST + Duration::from_millis(1);
-        assert_eq!(admit(later), Gate::Refuse);
-        // The probe ends: the next one is let through.
-        assert!(settle(false, later));
-        drop(probe);
-        let last = later + FAIL_FAST + Duration::from_millis(1);
-        assert_eq!(admit(last), Gate::Probe);
-        // A probe that panics still clears `probing`.
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _g = ProbeGuard(&ff);
-            panic!("probe");
-        }));
-        assert!(unwound.is_err());
-        assert!(!ff.lock().unwrap().probing);
-        // A success closes the window for everyone.
-        assert!(settle(true, last));
-        assert_eq!(admit(last), Gate::Ask);
     }
 
     /// L-4: Vault's `errors` reach a log line, an answer and an audit record only cut and
