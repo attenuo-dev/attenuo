@@ -194,6 +194,16 @@ def test_a_base_seq_the_file_does_not_prove_is_not_signed() -> None:
     assert r.chain is not None and r.chain.base_seq == 5 and not signed(r), r
 
 
+def test_an_anchor_past_the_base_seq_does_not_prove_it() -> None:
+    r = imported("imported-own-prune.jsonl", ('"base_seq":0', '"base_seq":5'))
+    assert r.pruned_through == 8 and r.last_signed_seq == 10 and not signed(r), r
+
+
+def test_a_checkpoint_at_the_import_record_signs_the_form() -> None:
+    r = imported("imported.jsonl", ('"to":8', '"to":7'), drop=(9, 14))
+    assert r.last_signed_seq == 7 and signed(r), r
+
+
 def test_an_imported_tail_read_as_a_native_chain_is_not_signed() -> None:
     form = '"base_seq":0,"genesis_version":%d,"tenant":"acme","v2_from_seq":%d'
     r = tenant("imported-tail.jsonl", (form % (1, 7), form % (2, 1)))
@@ -569,9 +579,20 @@ def test_the_files_of_a_tenants_chain_verify_as_one_log() -> None:
     # Without the first file nothing proves where the chain starts.
     r = verify_exports(parts[1:], **options, **source)
     assert r.ok and not signed(r.files[0]), r
-    # Files that do not link prove nothing together.
-    r = verify_exports([parts[1], parts[0]], **options, **source)
-    assert not r.ok and not any(signed(f) for f in r.files), r
+
+
+def test_files_that_do_not_link_prove_no_form_together() -> None:
+    # The first shows where the chain starts and the second has the tenant's own checkpoints, but
+    # rows 7 and 8 are in neither.
+    r = verify_exports(
+        [GOLDEN / "imported-head.jsonl", GOLDEN / "imported-own-prune.jsonl"],
+        checkpoint_public_keys=jwks("tenant"),
+        tenant="acme",
+        source_public_keys=jwks("source"),
+        imported_through=6,
+    )
+    assert not r.ok and r.links, r
+    assert [signed(f) for f in r.files] == [False, False]
 
 
 def test_each_of_several_files_is_of_the_chain_asked_for() -> None:

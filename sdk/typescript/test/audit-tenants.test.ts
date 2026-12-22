@@ -239,6 +239,16 @@ describe("the chains that verify", () => {
     expect([r.chain?.baseSeq, signed(r)]).toEqual([5, false]);
   });
 
+  it("an anchor past the base seq does not prove it", async () => {
+    const r = await imported("imported-own-prune.jsonl", [['"base_seq":0', '"base_seq":5']]);
+    expect([r.prunedThrough, r.lastSignedSeq, signed(r)]).toEqual([8, 10, false]);
+  });
+
+  it("a checkpoint at the import record signs the form", async () => {
+    const r = await imported("imported.jsonl", [['"to":8', '"to":7']], { drop: [9, 14] });
+    expect([r.lastSignedSeq, signed(r)]).toEqual([7, true]);
+  });
+
   it("an imported tail read as a native chain is not signed", async () => {
     const form = (genesis: number, from: number): string =>
       `"base_seq":0,"genesis_version":${genesis},"tenant":"acme","v2_from_seq":${from}`;
@@ -673,9 +683,21 @@ describe("several files, and shipped checkpoints", () => {
     // Without the first file nothing proves where the chain starts.
     r = await verifyExports([lines("imported-tail.jsonl")], opts);
     expect([r.ok, signed(r)]).toEqual([true, [false]]);
-    // Files that do not link prove nothing together.
-    r = await verifyExports([lines("imported-tail.jsonl"), lines("imported-head.jsonl")], opts);
-    expect([r.ok, signed(r)]).toEqual([false, [false, false]]);
+  });
+
+  it("files that do not link prove no form together", async () => {
+    // The first shows where the chain starts and the second has the tenant's own checkpoints, but
+    // rows 7 and 8 are in neither.
+    const r = await verifyExports(
+      [lines("imported-head.jsonl"), lines("imported-own-prune.jsonl")],
+      { ...own(), sourcePublicKeys: jwks("source"), importedThrough: 6 },
+    );
+    expect(r.ok).toBe(false);
+    expect(r.links).not.toEqual([]);
+    expect(r.files.map((f) => [f.ok, f.chain?.formSigned])).toEqual([
+      [true, false],
+      [true, false],
+    ]);
   });
 
   it("each of several files is of the chain asked for", async () => {
