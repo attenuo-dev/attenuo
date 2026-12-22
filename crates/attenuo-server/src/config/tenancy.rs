@@ -913,6 +913,7 @@ impl TenancySection {
                 }
             }
             (None, Some(v)) => {
+                check_signature_limit(true, platform.issuer.vault.as_ref())?;
                 check_key_prefix(&v.key_prefix)?;
                 // The platform's own Vault key is never a tenant's: `<key_prefix><tenant>` must
                 // not name it for any tenant there is or may be.
@@ -1039,6 +1040,27 @@ impl TenancySection {
         }
         Ok(())
     }
+}
+
+/// `[issuer.vault] max_signatures_per_second` with tenants whose keys Vault holds: refused
+/// until every signer of the connection shares one limiter. Each has its own today, so the
+/// number would count for each tenant alone, and Vault would be asked for more than it says.
+///
+/// # Errors
+///
+/// When `tenants_use_vault` and `vault` sets the limit.
+pub(crate) fn check_signature_limit(
+    tenants_use_vault: bool,
+    vault: Option<&super::VaultSignerSection>,
+) -> anyhow::Result<()> {
+    if tenants_use_vault && vault.is_some_and(|v| v.max_signatures_per_second.is_some()) {
+        anyhow::bail!(
+            "[issuer.vault] max_signatures_per_second is not accepted with [tenancy.vault] yet: \
+             the limit is not shared between the tenants' keys, so it would hold for each of \
+             them alone and not for Vault. Remove it"
+        );
+    }
+    Ok(())
 }
 
 /// `path` canonical, when it is an existing directory.
@@ -1228,6 +1250,19 @@ mod tests {
             ..TenancyVaultSection::default()
         });
         s.check_enabled(&with_vault).unwrap();
+        // A limit that would hold for each tenant alone is refused. With the tenants' keys in
+        // files, only the platform's key is asked of Vault, and the limit is the whole one.
+        let limited = with_vault.issuer.vault.as_mut().unwrap();
+        limited.max_signatures_per_second = Some(50);
+        let e = s.check_enabled(&with_vault).unwrap_err().to_string();
+        assert!(
+            e.contains("max_signatures_per_second is not accepted"),
+            "{e}"
+        );
+        let mut files = s.clone();
+        files.vault = None;
+        files.keys_directory = Some(outside.path().to_path_buf());
+        files.check_enabled(&with_vault).unwrap();
         s.vault = Some(TenancyVaultSection {
             key_prefix: "ok_prefix-".into(),
             tenants: [("acme".to_string(), pin(vec!["k".into()]))].into(),

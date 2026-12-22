@@ -41,6 +41,8 @@ pub enum Mode {
     Status(u16),
     /// The next `n` sign requests get this status, then [`Mode::Normal`] again.
     FailSigns(usize, u16),
+    /// Every sign request for a message of this kind gets this status; the others are signed.
+    FailOnly(Asks, u16),
     /// Wait this long before answering.
     Slow(Duration),
     /// Wait this long before answering a sign request, then sign as Vault does; other
@@ -59,6 +61,36 @@ pub enum Mode {
     Standby,
     /// Answer a valid signature padded past 256 KiB.
     Huge,
+}
+
+/// What a sign request is for, read from the message as the server frames it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asks {
+    /// A checkpoint or anchor of the audit log.
+    Audit,
+    /// Anything else: a token, a block of one, or what a start signs.
+    Tokens,
+}
+
+impl Asks {
+    /// The audit log signs the length of a context string in four bytes, the string, and the
+    /// payload. The issuer's own contexts start with `attenuo-ou-` and `attenuo-signer-`, and
+    /// a token is base64url text.
+    fn of(body: &[u8]) -> Self {
+        let input = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|v| STANDARD.decode(v["input"].as_str()?).ok())
+            .unwrap_or_default();
+        let context = input.get(4..).unwrap_or_default();
+        let own = ["attenuo-ou-", "attenuo-signer-"];
+        if context.starts_with(b"attenuo-")
+            && !own.iter().any(|c| context.starts_with(c.as_bytes()))
+        {
+            Self::Audit
+        } else {
+            Self::Tokens
+        }
+    }
 }
 
 struct State {
@@ -443,7 +475,12 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             };
             (status, json!({"errors": ["fake failure"]}))
         }
-        Mode::FailSigns(..) => answer(&state, &method, &path, token.as_deref(), body, Mode::Normal),
+        Mode::FailOnly(asks, status) if is_sign && Asks::of(body) == asks => {
+            (status, json!({"errors": ["fake failure"]}))
+        }
+        Mode::FailOnly(..) | Mode::FailSigns(..) => {
+            answer(&state, &method, &path, token.as_deref(), body, Mode::Normal)
+        }
         other => answer(&state, &method, &path, token.as_deref(), body, other),
     };
     let mut doc = doc;
