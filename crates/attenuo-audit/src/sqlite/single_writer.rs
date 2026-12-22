@@ -43,7 +43,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -112,9 +112,32 @@ pub(super) struct SingleWriter {
     marker_state: MarkerState,
     /// A marker whose thread could not start: the store's drop tries once itself.
     marker_left: Mutex<Option<(PathBuf, SingleWriterMarker)>>,
-    /// Set while acknowledgements found at open are not yet written into the log: no signer
-    /// pass and no prune runs until they are (`latch_marker.rs`, "Acknowledged").
-    ack_pending: AtomicBool,
+    /// The chains an acknowledgement found at open is not yet written into: none of them is
+    /// signed, pruned or appended to until it is (`latch_marker.rs`, "Acknowledged").
+    acks: Mutex<Acks>,
+}
+
+/// Which chains wait for an acknowledgement's record.
+#[derive(Debug, Default)]
+enum Acks {
+    /// None.
+    #[default]
+    None,
+    /// Acknowledgements were found and not tried yet, or the store failed: every chain waits.
+    All,
+    /// These tenants' chains, each with why it could not take its record. The others go on.
+    Held(BTreeMap<TenantId, AuditError>),
+}
+
+/// `e` again, for each write the chain refuses while it is held.
+fn held_error(e: &AuditError) -> AuditError {
+    match e {
+        AuditError::Tenancy { code, detail } => AuditError::Tenancy {
+            code,
+            detail: detail.clone(),
+        },
+        e => crate::chain_engine::copy_error(e),
+    }
 }
 
 /// How long dropping the store waits for the marker's thread to make its last try: that
@@ -226,13 +249,45 @@ impl SingleWriter {
     }
 
     /// Acknowledgements were found at open and are not yet in the log.
-    pub(super) fn set_ack_pending(&self, pending: bool) {
-        self.ack_pending.store(pending, Ordering::Release);
+    pub(super) fn acks_found(&self) {
+        self.set_acks(Acks::All);
     }
 
-    /// Whether acknowledgements found at open are not yet in the log.
-    pub(super) fn ack_pending(&self) -> bool {
-        self.ack_pending.load(Ordering::Acquire)
+    fn set_acks(&self, acks: Acks) {
+        *self.acks.lock().unwrap_or_else(PoisonError::into_inner) = acks;
+    }
+
+    /// Whether a write to `chain` (`None`: the default chain) must first try to write the
+    /// acknowledgements found at open into the log.
+    pub(super) fn ack_pending(&self, chain: Option<&TenantId>) -> bool {
+        match &*self.acks.lock().unwrap_or_else(PoisonError::into_inner) {
+            Acks::None => false,
+            Acks::All => true,
+            Acks::Held(held) => chain.is_some_and(|t| held.contains_key(t)),
+        }
+    }
+
+    /// Refuse a write to `chain` while an acknowledgement for it is not in the log.
+    ///
+    /// # Errors
+    ///
+    /// Why the chain could not take it; [`AuditError::Storage`] when it was not tried yet.
+    pub(super) fn refuse_if_ack_pending(&self, chain: Option<&TenantId>) -> Result<(), AuditError> {
+        let why = match &*self.acks.lock().unwrap_or_else(PoisonError::into_inner) {
+            Acks::None => return Ok(()),
+            Acks::All => None,
+            Acks::Held(held) => match chain.and_then(|t| held.get(t)) {
+                None => return Ok(()),
+                Some(why) => Some(held_error(why)),
+            },
+        };
+        Err(why.unwrap_or_else(|| {
+            AuditError::Storage(
+                "the acknowledgement of a single-writer latch is not written into the audit \
+                 log yet; it is written by the next append"
+                    .into(),
+            )
+        }))
     }
 
     /// Where the latch closed, if it did.
@@ -465,21 +520,16 @@ impl super::log::Inner {
         }
         // Nothing is signed or pruned over an acknowledged foreign range before the record
         // of the acknowledgement is in the log.
-        if self.single.ack_pending() {
-            return Err(AuditError::Storage(
-                "the acknowledgement of a single-writer latch is not written into the audit \
-                 log yet; it is written by the next append"
-                    .into(),
-            ));
-        }
+        self.single.refuse_if_ack_pending(None)?;
         let (seq, hash) = super::log::head_link(conn)?;
         self.single.check((seq, &hash))
     }
 
     /// Write the acknowledgements found at open into the log: one record each, appended past
     /// the run-limit bound (the foreign range may be longer than it), and the row removed, in
-    /// one transaction under the write gate. Clears the pending flag once the row is gone.
-    /// The caller holds the connection's lock.
+    /// one transaction under the write gate. A tenant's chain that cannot take its records is
+    /// left out and stays pending, its acknowledgements kept in the row; the other chains go
+    /// on. The caller holds the connection's lock.
     ///
     /// # Errors
     ///
@@ -490,24 +540,21 @@ impl super::log::Inner {
         conn: &mut rusqlite::Connection,
     ) -> Result<(), AuditError> {
         use crate::chain_engine;
-        if !self.single.ack_pending() {
-            return Ok(());
-        }
         self.single.refuse_if_latched()?;
         let gate = self.gate.hold();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let acks = latch_marker::read_acknowledgements(&tx)?;
         if acks.is_empty() {
             // An earlier try committed though its `COMMIT` failed.
             drop(tx);
             drop(gate);
-            self.single.set_ack_pending(false);
+            self.single.set_acks(Acks::None);
             return Ok(());
         }
         // One record per acknowledgement, in the chain it names: the default chain's first,
         // then each tenant's (ADR-0039 section 6), all in this transaction.
-        let mut groups: Vec<(crate::ChainRef, Vec<attenuo_core::DecisionRecord>)> = Vec::new();
-        for info in &acks {
+        let mut groups: Vec<(crate::ChainRef, Vec<attenuo_core::SingleWriterInfo>)> = Vec::new();
+        for info in acks {
             let chain = match &info.chain {
                 None => crate::ChainRef::default_chain(),
                 Some(t) => crate::ChainRef::of(&attenuo_core::TenantId::parse(t).map_err(|e| {
@@ -517,40 +564,56 @@ impl super::log::Inner {
                     ))
                 })?),
             };
-            let record = chain
-                .stamp(latch_marker::acknowledgement_record(info))
-                .map_err(AuditError::Storage)?;
             match groups.iter_mut().find(|(c, _)| *c == chain) {
-                Some((_, records)) => records.push(record),
-                None => groups.push((chain, vec![record])),
+                Some((_, infos)) => infos.push(info),
+                None => groups.push((chain, vec![info])),
             }
         }
         groups.sort_by_key(|(c, _)| c.tenant().is_some());
         let mut done = Vec::with_capacity(groups.len());
-        for (chain, mut records) in groups {
-            let mut chain_tx = super::tenant_chain::AnyTx::new(&tx, &chain);
-            // An imported chain's own section starts with its `tenant.import` record: put it
-            // first, or the store would refuse the acknowledgement, and with it every append.
-            if chain_engine::awaits_import_record(&mut chain_tx)? {
-                let by = chain_engine::ChainTx::imported_by(&mut chain_tx)?;
-                let now = time::OffsetDateTime::now_utc();
-                let first = crate::tenant_import::first_own_record(by.as_ref(), now)?;
-                records.insert(0, first);
-            }
-            let appended =
-                chain_engine::append_in(&mut chain_tx, records, None, false).map_err(|(e, _)| e)?;
-            match chain.tenant() {
-                None => self.check_single_writer(&appended)?,
-                Some(t) => {
-                    if let Some(first) = appended.entries.first() {
-                        self.single
-                            .check_chain(t, (first.seq - 1, &first.prev_hash))?;
-                    }
+        let mut held = BTreeMap::new();
+        let mut kept = Vec::new();
+        for (chain, infos) in groups {
+            // One tenant's chain that cannot take its records (an import that does not agree
+            // with its marker, a row that does not read) stops no other chain: what it wrote
+            // is undone, its acknowledgements stay in the row, and it alone takes nothing.
+            let sp = tx.savepoint()?;
+            let failed = match (self.acknowledge_in(&sp, &chain, &infos), chain.tenant()) {
+                (Ok(appended), _) => {
+                    sp.commit()?;
+                    done.push((chain, appended));
+                    continue;
                 }
-            }
-            done.push((chain, appended));
+                (Err(e), Some(tenant)) if !chain_engine::is_latched(&e) => (tenant.clone(), e),
+                (Err(e), _) => return Err(e),
+            };
+            // Rolled back here, not by the drop, which hides a failure: SQLite ends the whole
+            // transaction on some faults (a full disk), and then nothing may be committed.
+            let mut sp = sp;
+            sp.rollback()?;
+            drop(sp);
+            let (tenant, e) = failed;
+            tracing::error!(
+                tenant = %tenant,
+                error = %e,
+                "attenuo-audit: the acknowledgement of a single-writer latch cannot be written \
+                 into this tenant's audit chain: the chain takes no record until it can; the \
+                 other chains go on"
+            );
+            held.insert(tenant, held_error(&e));
+            kept.extend(infos);
         }
-        latch_marker::remove_acknowledgements(&tx)?;
+        if done.is_empty() {
+            drop(tx);
+            drop(gate);
+            self.single.set_acks(Acks::Held(held));
+            return Ok(());
+        }
+        if kept.is_empty() {
+            latch_marker::remove_acknowledgements(&tx)?;
+        } else {
+            latch_marker::keep_acknowledgements(&tx, &kept)?;
+        }
         if let Err(e) = tx.commit() {
             drop(gate);
             for (chain, appended) in &done {
@@ -564,7 +627,11 @@ impl super::log::Inner {
             return Err(e.into());
         }
         drop(gate);
-        self.single.set_ack_pending(false);
+        self.single.set_acks(if held.is_empty() {
+            Acks::None
+        } else {
+            Acks::Held(held)
+        });
         let mut records = 0;
         for (chain, appended) in &done {
             records += appended.entries.len();
@@ -579,6 +646,49 @@ impl super::log::Inner {
              checkpoint signs the other writer's rows with this server's key"
         );
         Ok(())
+    }
+}
+
+impl super::log::Inner {
+    /// Append the records of the acknowledgements `infos` to `chain` in `conn`, an open
+    /// transaction, and check the head they chained onto.
+    ///
+    /// # Errors
+    ///
+    /// The chain cannot take them, or a store fault; the latch.
+    fn acknowledge_in(
+        &self,
+        conn: &rusqlite::Connection,
+        chain: &crate::ChainRef,
+        infos: &[attenuo_core::SingleWriterInfo],
+    ) -> Result<crate::chain_engine::Appended, AuditError> {
+        use crate::chain_engine;
+        let mut chain_tx = super::tenant_chain::AnyTx::new(conn, chain);
+        let mut records = Vec::with_capacity(infos.len() + 1);
+        // An imported chain's own section starts with its `tenant.import` record: put it
+        // first, or the store would refuse the acknowledgement.
+        if chain_engine::awaits_import_record(&mut chain_tx)? {
+            let by = chain_engine::ChainTx::imported_by(&mut chain_tx)?;
+            let now = time::OffsetDateTime::now_utc();
+            records.push(crate::tenant_import::first_own_record(by.as_ref(), now)?);
+        }
+        for info in infos {
+            records.push(
+                chain
+                    .stamp(latch_marker::acknowledgement_record(info))
+                    .map_err(AuditError::Storage)?,
+            );
+        }
+        let appended =
+            chain_engine::append_in(&mut chain_tx, records, None, false).map_err(|(e, _)| e)?;
+        match (chain.tenant(), appended.entries.first()) {
+            (None, _) => self.check_single_writer(&appended)?,
+            (Some(t), Some(first)) => self
+                .single
+                .check_chain(t, (first.seq - 1, &first.prev_hash))?,
+            (Some(_), None) => {}
+        }
+        Ok(appended)
     }
 }
 

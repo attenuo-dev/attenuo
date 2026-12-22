@@ -615,8 +615,9 @@ pub enum ImportPoint {
 /// The refusals of [`import_progress`]; [`AuditError::Tenancy`] with
 /// [`TENANT_IMPORT_PENDING`] for an append whose outcome is not known (the next run looks the
 /// record up again); the append's own errors. Two runs for one tenant at the same time are the
-/// caller's to keep apart: the store refuses a second record in the tenant's chain, not in the
-/// platform chain.
+/// caller's to keep apart: neither writes a record twice (the store refuses a second record in
+/// the tenant's chain, and a record id the platform chain holds already), but the one that
+/// comes second fails.
 pub fn complete_import(
     store: &dyn AuditStore,
     tenant: &TenantId,
