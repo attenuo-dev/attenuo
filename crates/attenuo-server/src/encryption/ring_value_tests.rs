@@ -352,7 +352,7 @@ fn a_lookup_fails_when_one_vouched_index_key_cannot_be_used() {
             "another key: {e:?}"
         );
     }
-    for e in lookups_after(|fx, first, second| swap_wrapped(fx, first, second)) {
+    for e in lookups_after(swap_wrapped) {
         assert!(matches!(e, RingError::Withdrawn(_)), "refused: {e:?}");
     }
     for e in lookups_after(|fx, _, _| fx.wrapper.fail_all(Some(WrapErrorKind::Unavailable))) {
