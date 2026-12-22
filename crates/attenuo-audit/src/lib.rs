@@ -94,7 +94,7 @@ pub use enable::{
     complete_enable, AuditTenancy, EnableCommand, EnableCommandError, EnableOutcome, EnablePoint,
     EnableReport, InForceMark, TenancyFacts, TenancyMarker, TenancyProgress, TenancyState,
 };
-pub use error::{AuditError, DatabaseError};
+pub use error::{AuditError, DatabaseError, SealingFault};
 pub use export::{
     chain_of_export, checkpoint_line, entry_line, header_line, link_exports, parse_export,
     to_json_form, verify_export, verify_export_file, verify_export_file_in, verify_export_in,

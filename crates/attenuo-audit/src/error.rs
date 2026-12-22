@@ -2,6 +2,32 @@
 
 use thiserror::Error;
 
+/// Why a sealed value could not be written, read or looked up ([`AuditError::Sealing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SealingFault {
+    /// The keys cannot be had now: the key service cannot be reached or refused attenuo's own
+    /// credential, or the keys were dropped while the operation ran. A later try may succeed.
+    Unavailable,
+    /// The tenant's key was refused, is gone or is disabled: nothing of the tenant opens until
+    /// the customer gives access back.
+    Withdrawn,
+    /// The value, or its key, is not one that may be used: a broken envelope, a value of
+    /// another cell, a tag that does not match, a clear value where only sealed ones may be, a
+    /// sealed value with no key to open it, or a key that does not match its commitment.
+    Refused,
+}
+
+impl std::fmt::Display for SealingFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unavailable => "the keys are not available",
+            Self::Withdrawn => "the key was withdrawn",
+            Self::Refused => "refused",
+        })
+    }
+}
+
 /// Errors from the audit log and lease store.
 #[derive(Debug, Error)]
 pub enum AuditError {
@@ -322,6 +348,17 @@ pub enum AuditError {
         /// The refusal's name.
         code: &'static str,
         /// What was found, for people. It never holds key material.
+        detail: String,
+    },
+    /// A value sealed under a customer-held key (ADR-0040) could not be written, read or
+    /// looked up. The operation changed nothing. No server reaches this yet: `[encryption]`
+    /// is refused at start.
+    #[error("sealed value: {kind}: {detail}")]
+    Sealing {
+        /// Why.
+        kind: SealingFault,
+        /// The table, the column and the key id, for people. Never a value, a tag, an
+        /// envelope or key material: the text goes into logs and diagnostics.
         detail: String,
     },
 }
