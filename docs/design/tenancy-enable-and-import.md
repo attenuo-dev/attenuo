@@ -841,14 +841,16 @@ A tenant that fails (keys, name retired, guard, files) does not refuse the start
 
 - **The chain is the caller's.** `tenant` or `platform` names it; with neither it is the default chain. A header that names another chain is an `ExportError`. As in Rust, a v2 header with no `chain` read as a tenant's is the tenant's native chain.
 - **An imported chain** takes `source_public_keys` and `imported_through` together (`sourcePublicKeys` and `importedThrough` in TypeScript). What the CLI refuses before it verifies is an `ExportError`: source keys on a chain that is not imported, a header that ends the import at another seq, and a key given both as the tenant's and as the source's.
-- **The report** has `chain` (`ExportChain`): the tenant, the form, and `form_signed` with the CLI's rule. It is absent for the default chain.
-- **Stricter than Rust in one point.** `verify_export_in` does not hold `base_seq` against the file. The SDKs refuse an imported chain's file that holds an entry at or below `base_seq`, or whose header anchor is in the imported section but not through `base_seq`. A `base_seq` no row or anchor of the file speaks against is only what the header states.
+- **The report** has `chain` (`ExportChain`): the tenant, the form, and `form_signed` (`formSigned`). It is absent for the default chain.
+- **`form_signed`** is true only when signatures in the file prove the form the header states. The file must verify. A chain started on the server also needs the file to start at the chain's genesis and to hold a checkpoint. The genesis is part of the rule because the tail of an imported chain, with a header that calls it native, verifies as a window of a native chain. An imported chain needs a checkpoint of the tenant's own keys at or past `v2_from_seq`, and proof of `base_seq`: a file from seq 1 on the genesis hash with `base_seq` 0, or a header anchor through `base_seq` under a source key. Files that verify and link prove the form together, when the first one proves where the chain starts. `attenuo audit verify` follows the same rule for a file.
+- **`base_seq` is held against the file**, in `verify_export_in`, `verify_export_file_in` and both SDKs. An imported chain's file is refused when it holds an entry at or below `base_seq`, or when its header anchor is in the imported section but not through `base_seq`. A window with no such row or anchor is read as the header states, and its form is not signed.
+- **Numbers and text.** The SDKs refuse `-0` where Rust reads an unsigned integer. A signed text with a lone surrogate, which Rust cannot read, fails the signature or the envelope's digest.
 - **The cross-check** (`cross_check`, `crossCheck`) takes the default chain only, as in Rust. An export with a v3 header is an `ExportError`.
 - **Records** are untyped in both SDKs, so there is no record type to extend. `TENANT_IMPORT_TOOL` and `TENANCY_ENABLE_TOOL` are new constants, next to `PRUNE_TOOL`.
 
 **Shared files.** `testdata/tenant-chains/` holds exports of a tenant's chain, imported chains, the platform chain and the default chain, and forged ones, all signed with test keys from fixed seeds. `crates/attenuo-audit/tests/tenant_exports.rs` writes them and `verdicts.json`, which has the Rust verifier's report or error for each file and edit. `the_tenant_chain_files_are_current` makes them again and compares every byte, `only_the_honest_files_verify` lists the cases that verify, and each SDK runs every case and compares the whole report, reasons included. For an error the SDKs check only that they refuse too: the texts name each language's own options.
 
-**Mutations.** Each check was removed by hand in each SDK, the test was seen to fail, and the check was put back. The tests are `test_<name>` in `sdk/python/tests/test_audit_tenants.py`, and have the same name in words in `sdk/typescript/test/audit-tenants.test.ts`.
+**Mutations.** Each check was removed by hand in each SDK, the test was seen to fail, and the check was put back. Without `testdata/tenant-chains/` the tests fail; they do not skip. The tests are `test_<name>` in `sdk/python/tests/test_audit_tenants.py`, and have the same name in words in `sdk/typescript/test/audit-tenants.test.ts`.
 
 | Check removed | Test that fails |
 |---|---|
@@ -872,11 +874,23 @@ A tenant that fails (keys, name retired, guard, files) does not refuse the start
 | The first of the tenant's own rows is under a checkpoint of its own keys | `the_end_of_the_import_needs_a_checkpoint_of_the_tenants_own` |
 | The tenant is in the signed payload | `the_platform_chain_verifies` |
 | The genesis is the chain's own | `a_tenants_chain_verifies` |
-| `form_signed` needs a verified file that holds the proof | `the_form_is_signed_only_by_a_file_that_holds_its_proof` |
+| `form_signed` needs a file that verified, and for an imported chain an own checkpoint at or past `v2_from_seq` (two mutations) | `the_form_is_signed_only_by_a_file_that_holds_its_proof` |
+| `form_signed` of a native chain needs a checkpoint | `a_file_with_no_checkpoint_does_not_sign_its_form` |
+| `form_signed` of a native chain needs the genesis | `an_imported_tail_read_as_a_native_chain_is_not_signed` |
+| `form_signed` of an imported chain needs proof of `base_seq`: any proof, and the anchor when it is above 0 (two mutations) | `a_base_seq_the_file_does_not_prove_is_not_signed` |
+| The same, the genesis when `base_seq` is 0; the file holds the boundary only when it starts at or below it (two mutations) | `rows_above_the_boundary_do_not_sign_the_form` |
+| Linked files prove the form together, and files that do not link do not (two mutations) | `the_files_of_a_tenants_chain_verify_as_one_log` |
+| Each of several files is of the chain asked for, with the import ending where the caller says (two mutations) | `each_of_several_files_is_of_the_chain_asked_for` |
+| Only an anchor of the imported section is held to `base_seq` | `an_imported_chain_verifies_after_the_tenants_own_prune` |
+| A filtered v3 export is refused | `a_filtered_v3_export_is_refused` |
+| `-0` is not an unsigned integer (in Python one mutation for exports and one for shipped files) | `a_minus_zero_is_not_an_unsigned_integer` |
+| Python only: text with a lone surrogate in a signature and in an envelope's digest (two mutations) | `a_signed_text_with_a_lone_surrogate_fails` |
 | Files given together name one chain in one form | `files_of_different_forms_do_not_link` |
 | The cross-check refuses a v3 export, and reports an export, a shipped checkpoint and a shipped anchor that name a tenant (four mutations) | `the_cross_check_takes_the_default_chain_only` |
 | `tenant` of a checkpoint or an anchor is text or null | `shipped_checkpoints_and_anchors_keep_their_tenant` |
 | The options: types and names, `tenant` or `platform`, the source's keys with the end of the import, on an imported chain only, no key in both sets (ten mutations) | `options_that_do_not_fit_are_refused` |
+
+The two rules on `base_seq` were removed in Rust too, each one, the limit of the second to the imported section, and the call in each reader (five mutations). `a_file_that_speaks_against_its_base_seq_is_refused_by_both_readers` fails for all but the limit, for which `only_the_honest_files_verify` fails.
 
 ## 5. Schema numbers and order
 
