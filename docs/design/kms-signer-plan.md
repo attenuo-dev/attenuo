@@ -54,12 +54,12 @@ PR 7 (GCP token) ---------------------------+--> PR 8 (GCP KMS) ---------+--> PR
 PR 2b --> PR 10 (PKCS#11)
 PR 11 (approval cache) independent
 PR 12 (docs, runbooks, live runs) last of these
-ADR-0047, PR 6, PR 8, PR 10 --> PR 13 (tokens signed directly with ES256)
+ADR-0047, PR 4, PR 6, PR 8, PR 10, PR 11 --> PR 13 (tokens signed directly with ES256)
 ```
 
 1. PR 0, PR 1, PR 2a, PR 5, PR 7 and PR 11 can start at once.
 2. PR 3 and PR 4 need PR 2b. PR 6 needs PR 3, PR 4, PR 5 and the gate. PR 8 needs PR 3, PR 4 and PR 7.
-3. PR 9a needs PR 6; PR 9b needs PR 8. PR 10 needs PR 2b. PR 12 is last of these: it does not wait for PR 13. PR 13 needs ADR-0047 accepted, PR 6, PR 8 and PR 10.
+3. PR 9a needs PR 6; PR 9b needs PR 8. PR 10 needs PR 2b. PR 12 is last of these: it does not wait for PR 13. PR 13 needs ADR-0047 accepted, PR 4, PR 6, PR 8, PR 10 and PR 11.
 
 ### PR 0. A live probe against real accounts
 
@@ -72,7 +72,7 @@ ADR-0047, PR 6, PR 8, PR 10 --> PR 13 (tokens signed directly with ES256)
 - **Scope.** A test in `attenuo-token` that builds tokens over a grid (depth 1, 2, 3, 5, 8; 1, 5, 10, 20, 50 capabilities; plain and with one `one_of` constraint) and an approval token, and writes the table of JWS signing-input sizes, replacing the estimate in ADR section 2. It asserts checkpoint, anchor, `ou_sig`, certification and self-test messages are under 256 bytes.
 - **Gate.** If realistic tokens (owner's call on what is realistic, recorded in the ADR) fit in 4,096 bytes with a quarter to spare, the ADR is revised to offer direct mode on AWS; otherwise delegated keys stand.
 - **Must not break.** Nothing; it adds a test.
-- **As built.** `crates/attenuo-token/tests/signing_input_sizes.rs`, with the recorded sizes in `tests/fixtures/signing-input-sizes.txt` (its header says how to write them again), and `crates/attenuo-audit/tests/signed_message_sizes.rs` for the audit log's messages, which `attenuo-token` cannot reach. The tables are in ADR section 2. The gate was decided on 2026-12-22: an agent with ten constrained tools that delegates once counts as realistic and needs 4,923 bytes, so delegated keys stand on AWS (ADR section 2, "Tokens on AWS"). Where the build differs from the scope:
+- **As built.** `crates/attenuo-token/tests/signing_input_sizes.rs`, with the recorded sizes in `tests/fixtures/signing-input-sizes.txt` (its header says how to write them again), and `crates/attenuo-audit/tests/signed_message_sizes.rs` for the audit log's messages, which `attenuo-token` cannot reach. The tables are in ADR section 2. The gate was decided on 2026-12-22: the maintainers read an agent with ten constrained tools that delegates once as realistic, and it needs 4,923 bytes, so delegated keys stand on AWS, as the owner accepted that day (ADR section 2, "Tokens on AWS"). Where the build differs from the scope:
   1. Not every message is under 256 bytes. Self-test, secret material and checkpoints are. A prune anchor is up to 397 bytes. `ou_sig` covers the capabilities of hop 0 and grows with them (6,850 bytes at 50 constrained capabilities); delegated keys sign it locally, direct mode asks the key service.
   2. The certification statement does not exist yet: PR 3 measures it.
   3. Also measured: the delivery rows, key ceilings and records of the digests in force that a Postgres store signs with the same key as checkpoints. The last grows with the number of tenants and passes 4,096 bytes at 19 tenants, which PR 6 and PR 9a have to handle on AWS.

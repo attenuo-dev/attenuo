@@ -76,7 +76,7 @@ To verify a token, attenuo:
 2. refuses the token when the header's `alg` is not **that key's** algorithm, before any signature is computed;
 3. checks the signature with that key and that algorithm, and tries no other.
 
-A token without a `kid` is tried under each trusted key, as today, each with its own algorithm and only when the header's `alg` is the same. attenuo always writes a `kid`.
+A token without a `kid` is tried under each trusted key whose algorithm the header's `alg` names. attenuo always writes a `kid`, so this is for tests and old tokens. Today only the Rust verifier tries each key: the two SDKs and `attenuo token inspect` take the first Ed25519 key of the JWKS. From step 13a all of them follow this one rule.
 
 So the header's `alg` can only make a token fail. `none`, the `HS` family and every other value name no key's algorithm and are refused. The list of keys comes from the server's configuration or from the issuer's JWKS, never from the token: a `jwk`, `jku`, `x5c` or `x5u` in the header is not read.
 
@@ -93,10 +93,11 @@ So the header's `alg` can only make a token fail. `none`, the `HS` family and ev
 
 ### 3. The form of the signature
 
-A JWS holds `R` and `S` as 32 bytes each, never shortened ([RFC 7518 section 3.4](https://datatracker.ietf.org/doc/html/rfc7518#section-3.4)). The key services mostly answer DER, so the conversion is part of each backend:
+A JWS holds `R` and `S` as 32 bytes each, never shortened ([RFC 7518 section 3.4](https://datatracker.ietf.org/doc/html/rfc7518#section-3.4)). AWS answers DER, and others may too, so the conversion is part of each backend:
 
-- **A strict reader for DER.** One sequence of two positive integers in their shortest form, each at most 32 bytes, nothing after them. Anything else is a bad signature. It gets a fuzz target.
-- **Low `S`.** For each valid ECDSA signature `(R, S)`, `(R, n - S)` is valid too, so anyone who sees a token can write a second string for it. attenuo always issues the one with the lower `S`, and its own verifiers refuse the other. Then a token has one spelling, as with Ed25519. Nothing depends on this today: leases, replay checks and holder binding use what is in the token, not its bytes. Other JOSE libraries accept both, which does no harm for the same reason.
+- **A strict reader for DER.** One sequence of two positive integers in their shortest form, and nothing after them. Each value is from 1 to `n - 1`, so it fits in 32 bytes; DER may put one zero byte before it as a sign. Anything else is a bad signature. It gets a fuzz target.
+- **Low `S`.** For each valid ECDSA signature `(R, S)`, `(R, n - S)` is valid too, so anyone who sees a token can write a second string for it. attenuo always issues the one with the lower `S`, and its own verifiers refuse the other. Two things read the text of a token today, and both fail safe on another spelling: a DPoP proof holds the hash of the token it goes with (`ath`), so it does not match, and the cache of verified tokens misses. Leases, revocation and single use go by what is in the token. So this rule is a precaution, and other JOSE libraries that accept both do no harm.
+- **Strict base64url.** For a token to have one spelling, the last character of its signature must not carry unused bits either. The SDKs decode more loosely today. From 13a they refuse such a signature, for both algorithms.
 - **The check before use.** As with every external signer, each signature is checked against the pinned public key before it leaves the server, after the conversion.
 
 attenuo sends the key service the SHA-256 digest and never the message, for small messages too. So there is one path, and the content of a token does not reach the key service.
@@ -107,15 +108,16 @@ attenuo sends the key service the SHA-256 digest and never the message, for smal
 
 - Its message does not change, and `ou_sig_v` stays 3: that number describes the message.
 - Its algorithm is that of the key `ou_kid` names, by the rule of section 1. It holds the same 64 bytes, base64url.
-- After a change of the issuer key, a token may have an ES256 signature outside and an Ed25519 `ou_sig` inside, or the reverse. Both are checked, each with its own key.
+- After a change of the issuer key, a token may have an ES256 signature outside and an Ed25519 `ou_sig` inside, or the reverse. attenuo's Rust verifier (server and proxy) checks both, each with its own key. The SDKs do not check `ou_sig` today, and say so; that does not change here.
 - `ou_sig` grows with the user's capabilities (up to 6,850 bytes measured), so on AWS it needs the digest as much as the token does.
 
 ### 5. Without deterministic signatures
 
-A P-256 signature normally differs each time. Two things rely on equal signatures today ([ADR-0041](0041-cloud-kms-and-hsm-signers.md) section 5):
+A P-256 signature normally differs each time. Three things rely on equal signatures today ([ADR-0041](0041-cloud-kms-and-hsm-signers.md) section 5):
 
 - **The self-test at start** checks that both signatures verify, and not that they are equal.
-- **The secret for DPoP nonces and subject digests** cannot be made from a signature. `secret_material_path` *(proposed)* is required: a file with at least 32 random bytes, readable by the server only and the same on every node. This secret stays on the host. It cannot sign or change a token. The guide says so, because a reader of "no key outside the HSM" will ask.
+- **The secret for DPoP nonces and subject digests** cannot be made from a signature. `secret_material_path` *(proposed)* is required: a file with at least 32 random bytes, readable by the server only and the same on every node. This secret stays on the host. It cannot sign or change a token. The guide says so, because a reader of "no key outside the HSM" will ask. The change to this file happens once: DPoP nonces handed out before it are refused and asked for again, and the same subject has another digest in the audit log from then on.
+- **An approval token is the same text in every answer.** The server keeps it in memory after it signed it once (KMS plan PR 11), so polls still show one token and cost one signature. After a restart or a failover it is signed again and its text differs. Both texts are good for the same approval. The [HTTP API](../reference/http-api.md) promises "the same token" and is corrected in 13c.
 
 ### 6. Configuration on AWS
 
@@ -125,15 +127,19 @@ region               = "eu-west-1"
 token_signing        = "direct"                                        # the default is "delegated"
 token_key_arn        = "arn:aws:kms:eu-west-1:<account>:key/<key id>"  # P-256, signs tokens
 audit_key_arn        = "arn:aws:kms:eu-west-1:<account>:key/<key id>"  # Ed25519, signs the audit chain
+verify_key_arns      = []                                              # P-256 keys to publish, not to sign with
 expected_kids        = ["<kid>", "<kid>"]
 secret_material_path = "/etc/attenuo/issuer-secret"
+max_signatures_per_second = 200
+credentials          = "web_identity"                                  # with its keys, as in ADR-0041
 ```
 
 - Two keys, both required. The start check refuses a token key that is not `ECC_NIST_P256` for signing, and an audit key that is not Ed25519.
 - The audit key is published in its own set and never in the JWKS for tokens, as ADR-0041 says for a separate audit key.
 - **No fallback.** When the key service does not answer, tokens fail with `signer_unavailable`. The server never makes a token key in memory instead.
 - The limiter of the token class applies: `max_signatures_per_second` is required, and the audit chain keeps its part.
-- `[issuer] key_path` with a P-256 key is refused. A key in a file is Ed25519.
+- `[issuer] private_key_pem_path` with a P-256 key is refused. A signing key in a file is Ed25519.
+- **Tenants.** Direct signing with ES256 is refused with tenancy on, until a later step gives each tenant its own token key, its own secret file and its part of the rate limit. `[issuer.aws_kms]` itself is refused with tenancy on until its own tenant step (plan PR 9a).
 
 ### 7. What the SDKs accept
 
@@ -145,12 +151,12 @@ An SDK from before this step refuses ES256 tokens with "unsupported alg". So doe
 
 ### 8. Moving to ES256
 
-1. Upgrade every verifier: proxies, SDKs, and other libraries whose list of algorithms must gain `ES256`. Nothing changes yet.
-2. Publish the P-256 key in the JWKS as a verifying key, and wait until every verifier has read it.
+1. Upgrade everything that verifies: every attenuo server and proxy, a standby above all, since it would refuse the tokens in use after a takeover; the CLI; the SDKs; and other libraries whose list of algorithms must gain `ES256`. Nothing changes yet.
+2. Publish the P-256 key without signing with it: its ARN in `verify_key_arns`, its `kid` in `expected_kids`, and a reload on every node. For a deployment that signs with a file or with Vault, `[issuer] previous_key_paths` takes the P-256 public key. It refuses one today; 13b changes that. Wait until every verifier has read the JWKS again.
 3. Switch `token_signing`. New tokens are ES256. Tokens signed with the old key verify, and can be exchanged, until they expire.
-4. Take the old key out of the JWKS once the longest token lifetime has passed. Keep its public key for the audit chain as long as the log holds checkpoints it signed.
+4. Take the old key out of the JWKS once the longest token lifetime has passed. Its public key must stay trusted for the audit chain as long as the log holds a checkpoint it signed. Today both use one list of keys, so this needs the separate set of audit keys of KMS plan PR 4.
 
-Going back is the same in the other direction.
+Going back is the same in the other direction: publish the Ed25519 key, wait, switch, and remove the P-256 key later.
 
 ### 9. Azure, and Google's HSM
 
@@ -167,8 +173,8 @@ These replace the single PR 13 of the [plan](../design/kms-signer-plan.md). Each
 | Step | What | Who sees a change |
 | --- | --- | --- |
 | 13a | The key type with its algorithm in `attenuo-token`, the JWKS reader, `ou_sig`, and both SDKs verify ES256. Shared test files with good and bad tokens. | Verifiers accept ES256. No server issues it. |
-| 13b | External signers for P-256 keys: the trait, the DER reader, low `S`, publication in the JWKS. Tested with an in-memory P-256 signer. | Nobody |
-| 13c | `token_signing = "direct"` on AWS KMS, the guide, the threat model, the live script | Operators on AWS |
+| 13b | External signers for P-256 keys: the trait, the DER reader, low `S`, publication in the JWKS, P-256 public keys in `previous_key_paths`. Tested with an in-memory P-256 signer. | Nobody |
+| 13c | `token_signing = "direct"` on AWS KMS, after PR 4 (the set of audit keys), PR 6 (the AWS backend) and PR 11 (approval tokens signed once). The guide, the threat model, the live script | Operators on AWS |
 | 13d | ES256 keys through PKCS#11 and in Google Cloud KMS | Operators there |
 | 13e | The audit chain with ES256 | Operators of Azure and Google HSM keys, later |
 
@@ -176,10 +182,10 @@ These replace the single PR 13 of the [plan](../design/kms-signer-plan.md). Each
 
 ## Consequences
 
-- Good, because an organisation can have every token signed inside a KMS or HSM, with an entry in the key service's log for each.
+- Good, because an organisation can have every token signed inside a KMS or HSM. AWS logs each signature: two for a root token, one for an exchange, one for an approval. Whether Google logs them by default is not verified (ADR-0041 section 10).
 - Good, because a later algorithm, a post-quantum one above all, needs a new kind of key and no new rule.
 - Good, because the content of a token is not sent to the key service.
-- Bad, because each token waits for the key service: its latency, its quota, its price (about $3,900 a month on AWS at 100 tokens per second), and no new tokens while it is down.
+- Bad, because each token waits for the key service: its latency, its quota, its price (about $3,900 a month on AWS at 100 exchanges per second; a root token costs twice an exchange), and no new tokens while it is down.
 - Bad, because every verifier must be upgraded first, also those that are not attenuo's.
 - Bad, because two algorithms are more code to check than one, in Rust, Python and TypeScript.
 - Bad, because the Rust API changes: public keys are no longer always 32 bytes (`ExternalSigner::public_key`, `Issuer::public_key_id`).
@@ -187,7 +193,7 @@ These replace the single PR 13 of the [plan](../design/kms-signer-plan.md). Each
 
 ### What it does not protect against
 
-- **A server that is taken over can ask the key service to sign** any token while it runs. Direct signing ends that when the attacker is out, or when the role is taken away; with a delegated key, a copied key works for about an hour more.
+- **A server that is taken over.** While the attacker is inside, the key service signs what the server asks, and that can be a token that is valid for years. Cloud credentials copied from the host also sign from elsewhere until they expire, unless the key policy limits where they may be used. attenuo's own proxies refuse such a token, because its lease is not in the store. A verifier that checks only the JWKS accepts it for as long as the P-256 key is in the JWKS, and that key does not change by itself. **So after a takeover the token key has to be replaced and taken out of the JWKS.** In this one respect delegated keys do better: each leaves the JWKS soon after its hour. What direct signing gives is that the key cannot be copied, and on AWS that each signature is in a log the attacker does not control.
 - **A signer with bad randomness.** ECDSA gives its private key away when two messages are signed with the same nonce. That is up to the key service. attenuo makes no ECDSA signature for its tokens itself.
 
 ### Confirmation
@@ -197,8 +203,10 @@ Tests every step has to pass, beside its own:
 - An ES256 token whose header says `EdDSA`, and the reverse, is refused in Rust and both SDKs. So are `none`, `HS256` with the public key as the secret, and `ES384`.
 - A token whose `kid` names a key of the other algorithm is refused.
 - A high-`S` signature, a DER signature inside a token, and signatures of 63 and 65 bytes are refused.
-- A token with an Ed25519 `ou_sig` under an ES256 signature, and the reverse, verifies.
+- A token with an Ed25519 `ou_sig` under an ES256 signature, and the reverse, verifies in Rust.
 - A server with an Ed25519 key issues byte for byte what it issued before, and the existing test files do not change.
+- A signature whose last base64url character carries unused bits is refused by all three.
+- A mixed JWKS, in either order, verifies tokens of both kinds, with and without a `kid`.
 - Each check is taken out once by hand, and a named test fails.
 
 ## Facts not verified

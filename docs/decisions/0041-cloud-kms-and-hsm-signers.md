@@ -92,7 +92,7 @@ The most capabilities per hop that fit, in 4,096 bytes and, with a quarter to sp
 | 5 | 6 | 1 | 2 | 0 |
 | 8 | 1 | 0 | 0 | 0 |
 
-An agent granted ten constrained tools that delegates once is over the limit. The first draft said the limit would bite only deep chains; the review was right that it bites ordinary tokens. These measurements were the gate for the decision below: had realistic tokens fitted in 4,096 bytes with a quarter to spare, option A would have stayed possible on AWS. They do not. The agent with ten constrained tools that delegates once (4,923 bytes) counts as realistic, so the gate is decided ("Tokens on AWS" below).
+An agent granted ten constrained tools that delegates once is over the limit. The first draft said the limit would bite only deep chains; the review was right that it bites ordinary tokens. These measurements were the gate for the decision below: had realistic tokens fitted in 4,096 bytes with a quarter to spare, option A would have stayed possible on AWS. They do not. The maintainers read the agent with ten constrained tools that delegates once (4,923 bytes) as a realistic one, under the owner's accepted answer to question 1. So the gate is decided ("Tokens on AWS" below).
 
 The other messages the keys sign, context framing included (`attenuo-token` and `attenuo-audit` tests):
 
@@ -146,7 +146,7 @@ A separate KMS key for the audit chain gives: a key policy and even an account o
 
 ### Tokens on AWS
 
-Decided on 2026-12-22 by 7Mudit, for this point only; the ADR as a whole stays `proposed`. The vendor facts here were read on 2026-12-22 from AWS's pages, unless another date is given.
+On 2026-12-22 the owner accepted the recommended answers as a whole, question 1 below (delegated keys on AWS) among them. That covers this point only; the ADR stays `proposed`. The vendor facts here were read on 2026-12-22 from AWS's pages, unless another date is given.
 
 **On AWS the KMS key certifies a token key that lives for one hour, and that key signs the tokens.** This is the default for its own sake, not only because of the size limit:
 
@@ -160,7 +160,7 @@ Decided on 2026-12-22 by 7Mudit, for this point only; the ADR as a whole stays `
 
 **Why not sign a digest.** AWS KMS signs a digest with an Ed25519 key only as Ed25519ph (`ED25519_PH_SHA_512`), and hashes the digest once more itself ([Sign](https://docs.aws.amazon.com/kms/latest/APIReference/API_Sign.html)). JOSE has registered only pure `Ed25519` ([RFC 9864](https://www.rfc-editor.org/rfc/rfc9864.html)), so no standard JWT library would verify such a token. Smaller tokens (S) do not solve it either: a token still grows with its depth and its capabilities.
 
-**Direct signing on AWS is a planned step, not a maybe.** ES256 has none of these limits: the KMS signs a 32-byte digest whatever the size of the token, and JOSE libraries know the algorithm. It is plan PR 13, opt-in, after the delegated AWS and Google backends and PKCS#11, with its design in [ADR-0047](0047-tokens-signed-with-es256.md). The audit chain can stay Ed25519 there, as its messages are small. What the step costs is in section 1 (E1). It also keeps the quota, the cost and the per-token latency above, which is why it is not the default.
+**Direct signing on AWS is a planned step.** The recommended answer to question 4 had been to wait until a customer needs ES256. The owner then asked for long-term choices and no short first versions, so it is planned instead. The owner has not confirmed that change separately yet. ES256 has none of these limits: the KMS signs a 32-byte digest whatever the size of the token, and JOSE libraries know the algorithm. It is plan PR 13, opt-in, after the delegated AWS and Google backends and PKCS#11, with its design in [ADR-0047](0047-tokens-signed-with-es256.md). The audit chain can stay Ed25519 there, as its messages are small. What the step costs is in section 1 (E1). It also keeps the quota, the cost and the per-token latency above, which is why it is not the default.
 
 **Until then the strict route on AWS is CloudHSM through PKCS#11** (plan PR 10, `token_signing = "direct"`): pure Ed25519 for messages of up to 16,000 bytes. It has two limits of its own: the mechanism is AWS's own (`CKM_CLOUDHSM_EDDSA`), and it works only on `hsm2m.medium` clusters in **non-FIPS** mode ([mechanisms](https://docs.aws.amazon.com/cloudhsm/latest/userguide/pkcs11-mechanisms.html), the page as of 2026-12-06). It is not tried yet. An organisation that must use FIPS mode has no direct route on AWS before PR 13.
 
@@ -368,8 +368,8 @@ Each plan PR lists its tests and mutation checks ([plan](../design/kms-signer-pl
 
 ## Open questions for the owner
 
-1. **Delegated token keys.** Accept a key in memory for up to an hour (default) in exchange for no size limit, quota or per-token cost? Decided on 2026-12-22: yes on AWS and GCP, with direct mode kept for GCP and PKCS#11, and planned for AWS with ES256 (section 2, "Tokens on AWS").
+1. **Delegated token keys.** Accept a key in memory for up to an hour (default) in exchange for no size limit, quota or per-token cost? Accepted by the owner on 2026-12-22: yes on AWS and GCP, with direct mode kept for GCP and PKCS#11, and planned for AWS with ES256 (section 2, "Tokens on AWS", and question 4).
 2. **Smaller tokens (S).** Take up a token format change on its own merits after PR 1? Recommendation: only if PR 1 shows tokens near the 16 KiB cache limit or HTTP header limits; not for KMS.
 3. **Separate audit key published apart from the JWKS.** Recommend it in the guide as the default setup? Recommendation: yes; it gives the audit chain its own policy, account and log count.
-4. **ES256.** Start now? Decided on 2026-12-22: it is planned and does not wait for a customer to ask. It is plan PR 13, after the other backends, with its design in ADR-0047.
+4. **ES256.** Start now? The recommended answer was "when a customer needs it". Changed on 2026-12-22 to a planned step, after the owner asked for long-term choices; the owner has not confirmed the change separately yet. It is plan PR 13, after the other backends, with its design in ADR-0047.
 5. **PKCS#11.** Ship it if no software token in CI supports Ed25519? Recommendation: ship only with a CI-testable token; otherwise keep the PR open until one is found or a customer provides test hardware.
