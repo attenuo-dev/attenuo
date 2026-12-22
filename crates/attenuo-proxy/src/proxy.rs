@@ -521,11 +521,12 @@ pub fn router_with_clock(
                 (Some(shared), None) => ConfiguredCredential::Shared(Arc::new(shared)),
                 // Fail closed: this may be the upstream the source was set for, and its calls
                 // would go out with no credential.
-                (None, None) if source_without_upstream => {
+                (None, None) if source_without_upstream || sources.get(&u.name).is_some() => {
                     tracing::error!(
                         server = ?u.name,
-                        "upstream has no credential, and a user credential source was set for a \
-                         name and URL that no upstream has: it may be this one; not mounted"
+                        "upstream has no credential, and a user credential source was set for \
+                         its name with another URL, or for a name and URL that no upstream has: \
+                         it may be this one; not mounted"
                     );
                     return None;
                 }

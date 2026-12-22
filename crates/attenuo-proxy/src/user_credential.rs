@@ -21,7 +21,9 @@
 //!   source to a request without a credential.
 //!
 //! The router finds the source of an upstream by the name and URL the upstream had when the
-//! source was set. The fields of [`crate::ProxyConfig`] are public, so both can change later. When no upstream has the name and URL a source was set for, the router mounts no upstream that has no credential
+//! source was set. The fields of [`crate::ProxyConfig`] are public, so both can change later,
+//! and another entry can get the same name. An entry with the name but another URL is not
+//! mounted. When no upstream has the name and URL a source was set for, the router mounts no upstream that has no credential
 //! of its own, because any of them may be the one the source was set for.
 //!
 //! When the source is asked, and what happens to its failures, is in `proxy.rs`: for a `POST`
@@ -375,6 +377,9 @@ pub enum UserCredentialSourceError {
     /// No upstream of the config has this name.
     #[error("no upstream is named {0:?}")]
     UnknownUpstream(String),
+    /// More than one upstream has this name, so which one the source is for is not known.
+    #[error("more than one upstream is named {0:?}")]
+    AmbiguousUpstream(String),
     /// The upstream has a shared credential or another source. It has one or the other, so that
     /// a call never goes out with a shared secret in place of the user's own.
     #[error("the upstream {0:?} already has a credential")]

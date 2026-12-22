@@ -386,18 +386,25 @@ impl ProxyConfig {
     /// # Errors
     ///
     /// [`UserCredentialSourceError::UnknownUpstream`] when no upstream of this config has the
-    /// name, and [`UserCredentialSourceError::HasCredential`] when it has a shared credential
+    /// name, [`UserCredentialSourceError::AmbiguousUpstream`] when more than one has it, and
+    /// [`UserCredentialSourceError::HasCredential`] when it has a shared credential
     /// or a source already.
     pub fn with_user_credential_source(
         mut self,
         upstream: &str,
         source: std::sync::Arc<dyn UserCredentialSource>,
     ) -> Result<Self, UserCredentialSourceError> {
-        let Some(entry) = self.upstreams.iter().find(|u| u.name == upstream) else {
+        let mut named = self.upstreams.iter().filter(|u| u.name == upstream);
+        let Some(entry) = named.next() else {
             return Err(UserCredentialSourceError::UnknownUpstream(
                 upstream.to_owned(),
             ));
         };
+        if named.next().is_some() {
+            return Err(UserCredentialSourceError::AmbiguousUpstream(
+                upstream.to_owned(),
+            ));
+        }
         if entry.credential.is_some()
             || self.credentials.get(upstream).is_some()
             || self.user_credentials.get(upstream).is_some()

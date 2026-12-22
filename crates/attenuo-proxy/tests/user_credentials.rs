@@ -544,7 +544,10 @@ async fn a_user_the_source_does_not_serve_is_refused_before_the_body_is_read() {
     let mut authorizer = people();
     let mut foreign = chain("alice", "planner");
     foreign.originating_user.issuer = "https://other-idp.test".into();
-    authorizer.insert("foreign", foreign);
+    authorizer.insert("foreign", foreign.clone());
+    // One who may not use this upstream either: that is the reason they get.
+    foreign.hops[0].capabilities = [Capability::new("elsewhere", "*")].into_iter().collect();
+    authorizer.insert("foreign-elsewhere", foreign);
     let s = setup_with(authorizer, |c| c.with_max_request_body_bytes(16)).await;
     for method in [Method::POST, Method::GET, Method::DELETE] {
         let mut request = s.request_of("foreign", method.clone(), None);
@@ -562,6 +565,8 @@ async fn a_user_the_source_does_not_serve_is_refused_before_the_body_is_read() {
         assert_eq!(answer.decision_ids, Some(record.id.to_string()));
     }
     assert_eq!(s.denies().len(), 3);
+    let elsewhere = s.request_of("foreign-elsewhere", Method::GET, None);
+    assert_eq!(Answer::of(elsewhere).await.reason(), "capability_denied");
     assert_eq!(s.source.asked(), []);
     assert!(s.upstream.seen().is_empty());
 }
@@ -1191,27 +1196,40 @@ async fn a_source_whose_upstream_was_renamed_leaves_none_open_without_a_credenti
 }
 
 /// A source counts only for the URL its upstream had when it was set. Two upstreams that
-/// swapped names, or one that got another URL: neither the source nor a request without a
-/// credential reaches the wrong one.
+/// swapped names, one that got another URL, and a second entry of the same name: no request
+/// reaches the other upstream, with a user's credential or without one.
 #[tokio::test]
 async fn a_source_does_not_follow_its_upstreams_name_to_another_url() {
-    for swap in [true, false] {
-        let upstream = Upstream::default();
-        let task = upstream.spawn().await;
+    type Change = fn(&mut Vec<UpstreamConfig>);
+    // What is changed after the source was set, and which names are mounted then.
+    let changes: [(&str, Change, &[&str]); 3] = [
+        (
+            "names swapped",
+            |u| {
+                u[0].name = "plain".into();
+                u[1].name = JIRA.into();
+            },
+            &[],
+        ),
+        ("another URL", |u| u[0].url = u[1].url.clone(), &[]),
+        (
+            "a second entry of the name",
+            |u| u[1].name = JIRA.into(),
+            &[JIRA],
+        ),
+    ];
+    for (what, change, mounted) in changes {
+        let (own, other) = (Upstream::default(), Upstream::default());
+        let (own_task, other_task) = (own.spawn().await, other.spawn().await);
         let source = MemorySource::new(ISSUER);
         let entries = vec![
-            UpstreamConfig::new(JIRA, task.url("/mcp")),
-            UpstreamConfig::new("plain", task.url("/other")),
+            UpstreamConfig::new(JIRA, own_task.url("/mcp")),
+            UpstreamConfig::new("plain", other_task.url("/mcp")),
         ];
         let mut config = ProxyConfig::new("127.0.0.1:0".parse().unwrap(), entries)
             .with_user_credential_source(JIRA, source.clone())
             .unwrap();
-        if swap {
-            config.upstreams[0].name = "plain".into();
-            config.upstreams[1].name = JIRA.into();
-        } else {
-            config.upstreams[0].url = task.url("/other");
-        }
+        change(&mut config.upstreams);
         let proxy = spawn_router(router(config, Arc::new(people())))
             .await
             .unwrap();
@@ -1224,9 +1242,30 @@ async fn a_source_does_not_follow_its_upstreams_name_to_another_url() {
                     .json(&call(1, "read_it")),
             )
             .await;
-            assert_eq!(answer.status, StatusCode::NOT_FOUND, "{server}, {swap}");
+            let expected = match mounted.contains(&server) {
+                true => StatusCode::OK,
+                false => StatusCode::NOT_FOUND,
+            };
+            assert_eq!(answer.status, expected, "{what}: {server}");
         }
-        assert!(upstream.seen().is_empty());
-        assert!(source.asked().is_empty());
+        assert!(other.seen().is_empty(), "{what}");
+        let sent = own.seen();
+        assert_eq!(sent.len(), mounted.len(), "{what}");
+        assert!(sent.iter().all(|r| source.made_for(r.token()).is_some()));
     }
+}
+
+/// Which of two upstreams of one name a source is for is not known, so the builder refuses it.
+#[test]
+fn a_source_for_a_name_that_two_upstreams_have_is_refused() {
+    let urls = ["https://a.example/mcp", "https://b.example/mcp"];
+    let config = ProxyConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        urls.map(|url| UpstreamConfig::new(JIRA, url)).into(),
+    );
+    let refused = config.with_user_credential_source(JIRA, MemorySource::new(ISSUER));
+    assert_eq!(
+        refused.unwrap_err(),
+        UserCredentialSourceError::AmbiguousUpstream(JIRA.into())
+    );
 }
