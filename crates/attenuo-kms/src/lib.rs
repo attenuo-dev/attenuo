@@ -51,7 +51,7 @@ pub mod testing;
 pub mod vault;
 mod wrapper;
 
-pub use cache::{CacheConfig, CacheConfigError, KeyCache, KeyHandle, UnwrappedKey};
+pub use cache::{CacheConfig, CacheConfigError, KeyCache, KeyHandle, UnwrappedKey, RETRY_PAUSE};
 pub use clock::{Clock, ClockReading, SystemClock};
 #[cfg(feature = "testing")]
 pub use file::BeforeRead;

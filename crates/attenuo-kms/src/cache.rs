@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
@@ -179,7 +179,16 @@ impl fmt::Debug for KeyHandle {
     }
 }
 
+/// How long the key service is left alone after it could not be used, measured as the other
+/// times of the cache are ([`ClockReading::since`]). It is far below the shortest
+/// `cache_seconds`, so what it adds is only how soon after an outage the next call is made.
+pub const RETRY_PAUSE: Duration = Duration::from_secs(5);
+
 type EntryKey = (String, KeyPurpose);
+
+/// One wrapped key of a tenant: the key it is for and the digest of its row
+/// ([`source_digest`]). Calls are made, joined and paused per row.
+type RowKey = (EntryKey, [u8; 32]);
 
 /// The most wrapped keys one cached key is known by: its row before and after rewraps.
 const MAX_SOURCES: usize = 4;
@@ -214,6 +223,99 @@ impl Entry {
     }
 }
 
+/// What a call under way came to, for the requests that wait for it.
+#[derive(Clone)]
+enum Outcome {
+    Good(KeyHandle),
+    Failed(WrapError),
+    /// The request that made the call panicked: nothing is known.
+    Abandoned,
+}
+
+/// One call under way, which other requests for the same row wait for instead of making their
+/// own.
+struct Flight {
+    /// The deadline of the request that makes the call. A call still under way after it is
+    /// not joined any more.
+    deadline: Instant,
+    outcome: Mutex<Option<Outcome>>,
+    done: Condvar,
+}
+
+impl Flight {
+    fn new(deadline: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            deadline,
+            outcome: Mutex::new(None),
+            done: Condvar::new(),
+        })
+    }
+
+    fn finish(&self, outcome: Outcome) {
+        *self.outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+        self.done.notify_all();
+    }
+
+    /// Wait until the call ends, `None` at `deadline`. Called without the cache's lock.
+    fn wait(&self, deadline: Instant) -> Option<Outcome> {
+        let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if outcome.is_some() {
+                return outcome.clone();
+            }
+            let left = deadline.checked_duration_since(Instant::now())?;
+            if left.is_zero() {
+                return None;
+            }
+            outcome = self
+                .done
+                .wait_timeout(outcome, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    fn overdue(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+}
+
+/// The key service is not called: it failed with `error` at `at`.
+struct Pause {
+    at: ClockReading,
+    error: WrapError,
+    /// The one call let through after [`RETRY_PAUSE`]. Until it ends the pause goes on for
+    /// every other request.
+    probe: Option<Arc<Flight>>,
+}
+
+impl Pause {
+    fn new(at: ClockReading, error: WrapError) -> Self {
+        Self {
+            at,
+            error,
+            probe: None,
+        }
+    }
+
+    fn open(&self, now: &ClockReading) -> bool {
+        now.since(&self.at) < RETRY_PAUSE || self.probe.as_ref().is_some_and(|f| !f.overdue())
+    }
+
+    /// The error of a use that made no call.
+    fn refusal(&self) -> WrapError {
+        WrapError::new(
+            self.error.kind(),
+            format!(
+                "{} (this use made no call: after a failure the key service is asked again at \
+                 most every {} s)",
+                self.error.detail(),
+                RETRY_PAUSE.as_secs()
+            ),
+        )
+    }
+}
+
 struct TenantState {
     keys: HashMap<EntryKey, Entry>,
     /// Changed when the tenant's keys are withdrawn (a key-class error) or forgotten, to a
@@ -222,8 +324,66 @@ struct TenantState {
     generation: u64,
     /// The kind of the last failed call, until a call succeeds or the tenant is forgotten.
     failing: Option<WrapErrorKind>,
-    /// Calls to the backend under way for this tenant.
-    in_flight: usize,
+    /// Requests of this tenant that make a call or wait for one.
+    under_way: usize,
+    /// The calls under way that a request may join: only calls of this generation.
+    flights: HashMap<RowKey, Arc<Flight>>,
+    /// Set by a failure that says nothing about a row (the service cannot be reached, or
+    /// refused attenuo's credential): no row of the tenant is asked for.
+    pause: Option<Pause>,
+    /// Rows the service gave no valid answer for. Only the row is paused, so one broken row
+    /// cannot keep the tenant's other keys from being refreshed.
+    bad_rows: HashMap<RowKey, Pause>,
+}
+
+impl TenantState {
+    /// Why no call may be made for `row` now, if so.
+    fn paused(&self, row: &RowKey, now: &ClockReading) -> Option<WrapError> {
+        self.pause
+            .as_ref()
+            .filter(|p| p.open(now))
+            .or_else(|| self.bad_rows.get(row).filter(|p| p.open(now)))
+            .map(Pause::refusal)
+    }
+
+    /// Pause after `error`, of a call for `row` that ended at `now`.
+    fn pause_after(&mut self, row: &RowKey, now: ClockReading, error: &WrapError, most: usize) {
+        if error.kind() != WrapErrorKind::BadResponse {
+            self.pause = Some(Pause::new(now, error.clone()));
+            return;
+        }
+        // It did answer, so the other rows may ask.
+        self.pause = None;
+        if self.bad_rows.len() >= most && !self.bad_rows.contains_key(row) {
+            let oldest = self
+                .bad_rows
+                .iter()
+                .max_by_key(|(_, p)| now.since(&p.at))
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                self.bad_rows.remove(&k);
+            }
+        }
+        self.bad_rows
+            .insert(row.clone(), Pause::new(now, error.clone()));
+    }
+
+    /// The call `flight` for `row` ended. Whether it was still the one to join.
+    fn landed(&mut self, row: &RowKey, flight: &Arc<Flight>) -> bool {
+        if let Some(p) = &mut self.pause {
+            if p.probe.as_ref().is_some_and(|f| Arc::ptr_eq(f, flight)) {
+                p.probe = None;
+            }
+        }
+        let ours = self
+            .flights
+            .get(row)
+            .is_some_and(|f| Arc::ptr_eq(f, flight));
+        if ours {
+            self.flights.remove(row);
+        }
+        ours
+    }
 }
 
 #[derive(Default)]
@@ -249,16 +409,23 @@ impl Inner {
                 keys: HashMap::new(),
                 generation: next(counter),
                 failing: None,
-                in_flight: 0,
+                under_way: 0,
+                flights: HashMap::new(),
+                pause: None,
+                bad_rows: HashMap::new(),
             })
     }
 
-    /// Drop every key of `tenant` and move it to a new generation.
+    /// Drop every key of `tenant` and move it to a new generation. Calls under way are not
+    /// joined any more, and no pause is left.
     fn drop_tenant(&mut self, tenant: &str) -> usize {
         let g = next(&mut self.counter);
         let st = self.tenant(tenant);
         let n = st.keys.len();
         st.keys.clear();
+        st.flights.clear();
+        st.pause = None;
+        st.bad_rows.clear();
         st.generation = g;
         n
     }
@@ -270,16 +437,16 @@ impl Inner {
         };
         let before = st.keys.len();
         st.keys.retain(|_, e| now.since(&e.good_at) < bound);
+        st.bad_rows.retain(|_, p| p.open(now));
         before - st.keys.len()
     }
 
-    /// Forget a tenant's state when it holds nothing: no key, no failure, no call under way.
+    /// Forget a tenant's state when it holds nothing: no key, no failure, no request under
+    /// way, no paused row. (The tenant's own pause goes with its failure.)
     fn prune(&mut self, tenant: &str) {
-        if self
-            .tenants
-            .get(tenant)
-            .is_some_and(|s| s.keys.is_empty() && s.failing.is_none() && s.in_flight == 0)
-        {
+        if self.tenants.get(tenant).is_some_and(|s| {
+            s.keys.is_empty() && s.failing.is_none() && s.under_way == 0 && s.bad_rows.is_empty()
+        }) {
             self.tenants.remove(tenant);
         }
     }
@@ -298,6 +465,14 @@ fn source_digest(wrapper: &dyn KeyWrapper, wrapped: &Wrapped) -> [u8; 32] {
         .as_ref()
         .try_into()
         .expect("SHA-256 gives 32 bytes")
+}
+
+/// The error of a request whose deadline passed while it waited for another's call.
+fn too_late() -> WrapError {
+    WrapError::new(
+        WrapErrorKind::Timeout,
+        "the deadline passed while another use's call to the key service was under way",
+    )
 }
 
 /// Ids of caches, so that a handle of one cache is never current in another.
@@ -319,6 +494,17 @@ static CACHE_IDS: AtomicU64 = AtomicU64::new(0);
 ///   error returned.
 /// - Both times are measured by [`ClockReading::since`]: on the boot clock, which counts a
 ///   suspend, and on the wall clock, so that a wall clock moved by more than a bound ends it.
+/// - After such an error the key service is left alone for [`RETRY_PAUSE`]: a use in that time
+///   makes no call and gets the kept key, or the error at once when there is none, also for a
+///   key that was never cached. Then one call is let through; the others still make none until
+///   it ends. An error about the service or the credential pauses the tenant, an answer that
+///   is not valid only the row it was for. A good call, a key-class error,
+///   [`KeyCache::service_answered`] and [`KeyCache::forget_tenant`] end the pause.
+/// - One call is made per wrapped key however many requests find it due at once. The others
+///   wait for its answer, without the cache's lock and at most until their own deadline, and
+///   take it: its key, a key-class error as a withdrawal, any other error as their own call's.
+///   If the calling request panics, one of them calls instead. A call still under way after
+///   its own deadline is not joined.
 /// - At most `max_cached_keys` keys are held per tenant; the tenant's least recently used
 ///   goes first, so one tenant's reads never push out another's keys.
 ///
@@ -330,8 +516,7 @@ static CACHE_IDS: AtomicU64 = AtomicU64::new(0);
 /// long as the caller keeps it.
 ///
 /// The backend is called without the cache's lock held, so a slow key service holds up only
-/// the calls that need it. Several requests that find the same key due at once each call
-/// the backend. Keys are zeroed when the last holder drops them.
+/// the requests that need it. Keys are zeroed when the last holder drops them.
 pub struct KeyCache {
     id: u64,
     config: CacheConfig,
@@ -354,23 +539,56 @@ enum Log {
     Kept,
 }
 
-/// Takes back a call's place in `in_flight` if the backend panics.
-struct InFlight<'a> {
+/// A request's place in `under_way`, taken back when it ends, a panic included.
+struct UnderWay<'a> {
     cache: &'a KeyCache,
     tenant: &'a str,
-    armed: bool,
 }
 
-impl Drop for InFlight<'_> {
+impl Drop for UnderWay<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            let mut inner = self.cache.lock();
-            if let Some(st) = inner.tenants.get_mut(self.tenant) {
-                st.in_flight = st.in_flight.saturating_sub(1);
+        let mut inner = self.cache.lock();
+        if let Some(st) = inner.tenants.get_mut(self.tenant) {
+            st.under_way = st.under_way.saturating_sub(1);
+        }
+        inner.prune(self.tenant);
+    }
+}
+
+/// The call a request makes. If the backend panics, the requests that wait for it are told.
+struct Leading<'a> {
+    cache: &'a KeyCache,
+    tenant: &'a str,
+    row: &'a RowKey,
+    flight: Arc<Flight>,
+    ended: bool,
+}
+
+impl Drop for Leading<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            if let Some(st) = self.cache.lock().tenants.get_mut(self.tenant) {
+                st.landed(self.row, &self.flight);
             }
-            inner.prune(self.tenant);
+            self.flight.finish(Outcome::Abandoned);
         }
     }
+}
+
+/// What a request does next.
+enum Step {
+    Done(Result<KeyHandle, WrapError>),
+    /// Make the call.
+    Lead {
+        flight: Arc<Flight>,
+        generation: u64,
+        started: ClockReading,
+    },
+    /// Wait for the call another request makes.
+    Join {
+        flight: Arc<Flight>,
+        generation: u64,
+    },
 }
 
 impl KeyCache {
@@ -404,13 +622,17 @@ impl KeyCache {
         }
     }
 
-    /// The key of `ctx`, from the cache or unwrapped from `wrapped` by `wrapper`.
+    /// The key of `ctx`, from the cache or unwrapped from `wrapped` by `wrapper`. It may wait
+    /// for a call another request makes for the same wrapped key, until `deadline`.
     ///
     /// # Errors
     ///
     /// The backend's [`WrapError`] when the key is not in the cache (or was cached from
     /// another wrapped key), or is past `cache_seconds` and the call failed with a key-class
-    /// error, or with another error and the key is past `max_unavailable_seconds` too.
+    /// error, or with another error and the key is past `max_unavailable_seconds` too. While
+    /// the key service is left alone after a failure ([`RETRY_PAUSE`]), that failure's kind
+    /// with no call made; [`WrapErrorKind::Timeout`] when the call another request makes does
+    /// not end by `deadline`.
     pub fn unwrap(
         &self,
         wrapper: &dyn KeyWrapper,
@@ -419,66 +641,169 @@ impl KeyCache {
         deadline: Instant,
     ) -> Result<KeyHandle, WrapError> {
         let tenant = ctx.tenant();
-        let id: EntryKey = (ctx.key_id().to_owned(), ctx.purpose());
-        let source = source_digest(wrapper, wrapped);
-        let started = self.clock.now();
-        let generation = {
-            let mut guard = self.lock();
-            let inner = &mut *guard;
-            inner.sweep_tenant(tenant, &started, self.config.max_unavailable);
-            let used = next(&mut inner.uses);
-            let st = inner.tenant(tenant);
-            let generation = st.generation;
-            if let Some(e) = st.keys.get_mut(&id) {
-                if e.knows(&source) && started.since(&e.good_at) < self.config.cache_for {
-                    e.used = used;
-                    return Ok(self.handle(tenant, &id, generation, e));
+        let row: RowKey = (
+            (ctx.key_id().to_owned(), ctx.purpose()),
+            source_digest(wrapper, wrapped),
+        );
+        // The generation this request first waited in, if it did.
+        let mut waited_in = None;
+        let mut under_way = None;
+        loop {
+            match self.step(tenant, &row, deadline, waited_in, under_way.is_none()) {
+                Step::Done(out) => return out,
+                Step::Lead {
+                    flight,
+                    generation,
+                    started,
+                } => {
+                    let _under_way = under_way.take().unwrap_or_else(|| UnderWay {
+                        cache: self,
+                        tenant,
+                    });
+                    let mut leading = Leading {
+                        cache: self,
+                        tenant,
+                        row: &row,
+                        flight,
+                        ended: false,
+                    };
+                    let in_time = Instant::now() < deadline;
+                    let result = wrapper.unwrap(wrapped, ctx, deadline);
+                    let out = self.settle(
+                        wrapper, tenant, &row, &leading, generation, started, in_time, result,
+                    );
+                    leading.ended = true;
+                    leading.flight.finish(match &out {
+                        Ok(h) => Outcome::Good(h.clone()),
+                        Err(e) => Outcome::Failed(e.clone()),
+                    });
+                    return out;
+                }
+                Step::Join { flight, generation } => {
+                    under_way.get_or_insert_with(|| UnderWay {
+                        cache: self,
+                        tenant,
+                    });
+                    match flight.wait(deadline) {
+                        Some(Outcome::Good(handle)) => return Ok(handle),
+                        Some(Outcome::Failed(e)) if e.class().withdraws_keys() => return Err(e),
+                        Some(Outcome::Failed(e)) => return self.kept_or(tenant, &row, e),
+                        // The request that made the call panicked: go round again, and make
+                        // the call if no other request does.
+                        Some(Outcome::Abandoned) => waited_in = Some(generation),
+                        None => {
+                            self.waited_in_vain(tenant, &row, &flight);
+                            return self.kept_or(tenant, &row, too_late());
+                        }
+                    }
                 }
             }
-            st.in_flight += 1;
-            generation
-        };
+        }
+    }
 
-        let mut in_flight = InFlight {
-            cache: self,
-            tenant,
-            armed: true,
-        };
-        let result = wrapper.unwrap(wrapped, ctx, deadline);
-        in_flight.armed = false;
+    /// Decide, under one hold of the lock, what a request for `row` does. A request that
+    /// makes a call or waits is counted in `under_way` if it is not yet (`count`).
+    fn step(
+        &self,
+        tenant: &str,
+        row: &RowKey,
+        deadline: Instant,
+        waited_in: Option<u64>,
+        count: bool,
+    ) -> Step {
+        let now = self.clock.now();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.sweep_tenant(tenant, &now, self.config.max_unavailable);
+        let used = next(&mut inner.uses);
+        let st = inner.tenant(tenant);
+        let generation = st.generation;
+        if waited_in.is_some_and(|g| g != generation) {
+            // The tenant's keys were withdrawn or forgotten while it waited: a request from
+            // before does not ask for a key to put back.
+            return Step::Done(Err(WrapError::new(
+                WrapErrorKind::Unavailable,
+                "the tenant's keys were dropped while this use waited for a call that failed",
+            )));
+        }
+        let paused = st.paused(row, &now);
+        if let Some(e) = st.keys.get_mut(&row.0).filter(|e| e.knows(&row.1)) {
+            if now.since(&e.good_at) < self.config.cache_for || paused.is_some() {
+                e.used = used;
+                return Step::Done(Ok(self.handle(tenant, &row.0, generation, e)));
+            }
+        }
+        if let Some(flight) = st.flights.get(row).filter(|f| !f.overdue()).cloned() {
+            st.under_way += usize::from(count);
+            return Step::Join { flight, generation };
+        }
+        if let Some(e) = paused {
+            return Step::Done(Err(e));
+        }
+        if waited_in.is_some() && Instant::now() >= deadline {
+            return Step::Done(Err(too_late()));
+        }
+        let flight = Flight::new(deadline);
+        st.flights.insert(row.clone(), Arc::clone(&flight));
+        if let Some(p) = &mut st.pause {
+            p.probe = Some(Arc::clone(&flight));
+        }
+        st.under_way += usize::from(count);
+        Step::Lead {
+            flight,
+            generation,
+            started: now,
+        }
+    }
 
+    /// Take in the answer of the call `leading` made, and give the caller's own answer.
+    #[allow(clippy::too_many_arguments)]
+    fn settle(
+        &self,
+        wrapper: &dyn KeyWrapper,
+        tenant: &str,
+        row: &RowKey,
+        leading: &Leading<'_>,
+        generation: u64,
+        started: ClockReading,
+        in_time: bool,
+        result: Result<Zeroizing<[u8; KEY_LEN]>, WrapError>,
+    ) -> Result<KeyHandle, WrapError> {
+        let id = &row.0;
         let now = self.clock.now();
         let mut log = None;
         let out = {
             let mut guard = self.lock();
             let inner = &mut *guard;
-            {
-                let st = inner.tenant(tenant);
-                st.in_flight = st.in_flight.saturating_sub(1);
-            }
-            let out = match result {
+            let joinable = inner.tenant(tenant).landed(row, &leading.flight);
+            match result {
                 Ok(bytes) => {
                     let used = next(&mut inner.uses);
                     let serial = next(&mut inner.counter);
                     let st = inner.tenant(tenant);
                     if st.generation == generation {
                         st.failing = None;
+                        st.pause = None;
+                        st.bad_rows.remove(row);
                         let same = st
                             .keys
-                            .get(&id)
+                            .get(id)
                             .is_some_and(|e| bool::from(e.key.expose()[..].ct_eq(&bytes[..])));
                         if same {
                             // The same key: refresh it, and know it by this wrapped key too.
-                            let e = st.keys.get_mut(&id).expect("present");
-                            e.add_source(source);
-                            e.good_at = started;
+                            // A call that ended after a later one does not set the time back.
+                            let e = st.keys.get_mut(id).expect("present");
+                            e.add_source(row.1);
+                            if started.boot >= e.good_at.boot {
+                                e.good_at = started;
+                            }
                             e.used = used;
                         } else {
                             st.keys.insert(
                                 id.clone(),
                                 Entry {
                                     key: Arc::new(UnwrappedKey::from_bytes(&bytes)),
-                                    sources: vec![source],
+                                    sources: vec![row.1],
                                     serial,
                                     good_at: started,
                                     used,
@@ -486,8 +811,8 @@ impl KeyCache {
                             );
                             self.evict(st);
                         }
-                        let e = st.keys.get(&id).expect("just stored");
-                        Ok(self.handle(tenant, &id, generation, e))
+                        let e = st.keys.get(id).expect("just stored");
+                        Ok(self.handle(tenant, id, generation, e))
                     } else {
                         // A call from before a withdrawal or a forget: the caller gets its
                         // key, in a handle that is not current, and the cache keeps nothing.
@@ -508,23 +833,23 @@ impl KeyCache {
                     Err(e)
                 }
                 Err(e) => {
-                    inner.sweep_tenant(tenant, &now, self.config.max_unavailable);
-                    let used = next(&mut inner.uses);
                     let st = inner.tenant(tenant);
-                    st.failing = Some(e.kind());
-                    let generation = st.generation;
-                    match st.keys.get_mut(&id) {
-                        Some(entry) if entry.knows(&source) => {
-                            entry.used = used;
-                            log = Some((Log::Kept, e.kind()));
-                            Ok(self.handle(tenant, &id, generation, entry))
+                    if st.generation == generation {
+                        st.failing = Some(e.kind());
+                        // Not for a call that never had time, nor for one given up already,
+                        // whose failure may be older than another call's good answer.
+                        if in_time && joinable {
+                            st.pause_after(row, now, &e, self.config.max_cached_keys);
                         }
-                        _ => Err(e),
                     }
+                    let kind = e.kind();
+                    let kept = self.kept_in(inner, tenant, row, &now, e);
+                    if kept.is_ok() {
+                        log = Some((Log::Kept, kind));
+                    }
+                    kept
                 }
-            };
-            inner.prune(tenant);
-            out
+            }
         };
         match log {
             Some((Log::Withdrawn { dropped }, kind)) => tracing::warn!(
@@ -546,6 +871,66 @@ impl KeyCache {
             None => {}
         }
         out
+    }
+
+    /// The key of `row` if the cache holds it within `max_unavailable_seconds`, or `error`.
+    fn kept_in(
+        &self,
+        inner: &mut Inner,
+        tenant: &str,
+        row: &RowKey,
+        now: &ClockReading,
+        error: WrapError,
+    ) -> Result<KeyHandle, WrapError> {
+        inner.sweep_tenant(tenant, now, self.config.max_unavailable);
+        let used = next(&mut inner.uses);
+        let st = inner.tenant(tenant);
+        let generation = st.generation;
+        match st.keys.get_mut(&row.0) {
+            Some(e) if e.knows(&row.1) => {
+                e.used = used;
+                Ok(self.handle(tenant, &row.0, generation, e))
+            }
+            _ => Err(error),
+        }
+    }
+
+    /// [`KeyCache::kept_in`], for a request that waited.
+    fn kept_or(
+        &self,
+        tenant: &str,
+        row: &RowKey,
+        error: WrapError,
+    ) -> Result<KeyHandle, WrapError> {
+        let now = self.clock.now();
+        self.kept_in(&mut self.lock(), tenant, row, &now, error)
+    }
+
+    /// A request waited for `flight` until its own deadline. If the call is past its own
+    /// deadline too (a backend that does not come back), that is a timeout of the service.
+    fn waited_in_vain(&self, tenant: &str, row: &RowKey, flight: &Arc<Flight>) {
+        let now = self.clock.now();
+        let mut inner = self.lock();
+        let st = inner.tenant(tenant);
+        let ours = st.flights.get(row).is_some_and(|f| Arc::ptr_eq(f, flight));
+        if ours && flight.overdue() {
+            st.failing = Some(WrapErrorKind::Timeout);
+            st.pause_after(row, now, &too_late(), self.config.max_cached_keys);
+        }
+    }
+
+    /// The key service answered for `tenant` in a call the cache did not make (a wrap): the
+    /// pause after a failure ends, so that the next unwrap makes a call.
+    pub fn service_answered(&self, tenant: &str) {
+        if let Some(st) = self.lock().tenants.get_mut(tenant) {
+            st.pause = None;
+        }
+    }
+
+    /// How many requests of `tenant` make a call or wait for one. Tests only.
+    #[cfg(feature = "testing")]
+    pub fn under_way(&self, tenant: &str) -> usize {
+        self.lock().tenants.get(tenant).map_or(0, |s| s.under_way)
     }
 
     /// After `old` was rewrapped into `new` by `wrapper` for `ctx`: if the cache holds the
@@ -702,7 +1087,7 @@ impl KeyCache {
         self.lock().tenants.get(tenant).map_or(0, |s| s.keys.len())
     }
 
-    /// How many tenants the cache has state for (keys, a failure or a call under way).
+    /// How many tenants the cache has state for (keys, a failure or a request under way).
     pub fn tenants(&self) -> usize {
         self.lock().tenants.len()
     }
