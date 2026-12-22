@@ -59,6 +59,7 @@ pub mod spans;
 pub mod sqlite;
 pub mod store;
 pub mod tenant_import;
+pub mod value_seal;
 pub mod window;
 
 pub use approval::{
