@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-11-25
-decision-makers: []
+status: accepted
+date: 2026-12-22
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -79,3 +79,7 @@ Chosen option: "an admin endpoint", because it is the pattern the server already
 Not done here: reloading on a signal or on a file change; refusing an expired certificate at startup; checking that the new certificate still names the host of `public_url`; TLS on the admin, console and metrics listeners.
 
 Related: [ADR-0018](0018-native-tls-listener.md), the listener; [ADR-0019](0019-self-signed-tls-client-auth.md) and [ADR-0020](0020-pki-tls-client-auth.md), client certificates; [ADR-0022](0022-certificate-bound-tokens.md), certificate-bound tokens.
+
+### Note 2026-12-22: text out of date at acceptance
+
+A reload whose audit record cannot be written answers `500`, as the ADR says, but `503` when the store or the signer is unavailable. The route also reloads `[admin_ui.tls]`.

@@ -1062,6 +1062,10 @@ mod tests {
         // route (`POST /admin/tenants/{tenant}/retire`) for a tenant that is disabled or has
         // no directory, so has no `TenantState`.
         "tenancy/names.rs",
+        // The imports of the store: the last step of a takeover takes the keys of a tenant whose
+        // import does not agree with its marker out of the keyring. No handler calls it for the
+        // tenant of a request.
+        "tenancy/imports.rs",
         // The dispatcher of the tenant routes (plan PR 8): it resolves the tenant a path names
         // in the registry, builds its state (`tenancy/runtime.rs`) and puts it in the request,
         // which the `TenantCtx` extractor then reads. The handlers it calls are in `routes/`.
@@ -1158,6 +1162,13 @@ mod tests {
         // reads it), and what a retired name would take over is counted across a tenant that
         // is not served. Its route is a platform admin's, for a tenant with no `TenantState`.
         "tenancy/names.rs",
+        // The tenants reload (`POST /admin/tenants/reload`), a platform route: it reads the
+        // store's import markers and writes a tenant's import records, before the tenant has
+        // keys or a `TenantState`.
+        "tenancy/admin.rs",
+        // The imports of the store: read and finished by a start, a takeover and the reloads,
+        // for tenants that have no keys yet.
+        "tenancy/imports.rs",
     ];
 
     fn src() -> PathBuf {

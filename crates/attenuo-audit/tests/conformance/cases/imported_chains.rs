@@ -4,11 +4,15 @@
 //! `chain_meta` row of the imported form ([`ChainMeta`]); the chain verifies from its genesis or
 //! its newest imported anchor, and goes on as the tenant's own from one past the imported head.
 
+use attenuo_audit::tenant_import::{
+    import_record, marker_for_tests, ImportRecord, TenantImportMarker, TENANT_IMPORT_MISMATCH,
+    TENANT_IMPORT_PENDING, TENANT_IMPORT_UNRECORDED,
+};
 use attenuo_audit::{
     AuditChainsIn, AuditError, AuditStore, ChainImport, ChainMeta, ChainOptions, Checkpoint,
     CheckpointKeys, CheckpointTrust, GENESIS_HASH, IMPORTED_GENESIS_VERSION, IMPORTED_HEAD_MAX,
 };
-use attenuo_core::TenantId;
+use attenuo_core::{DecisionRecord, TenantId};
 use attenuo_token::Issuer;
 
 use crate::cases::signed_log::{limits, now, signed, DIGEST};
@@ -64,6 +68,36 @@ fn refused(
 /// source's for its imported section only, as the import's marker will give it them.
 fn scoped(own: &Issuer, source: &Issuer) -> CheckpointTrust {
     CheckpointTrust::of_keys(&keys(own)).with_source_keys(&keys(source))
+}
+
+/// Write the import marker of `t`, whose imported chain came from `source`, into `db`, as the
+/// import command does, and answer the marker.
+fn marked(
+    f: &dyn Factory,
+    db: &crate::factory::Db,
+    t: &TenantId,
+    source: &Issuer,
+) -> TenantImportMarker {
+    let head = db.raw_audit().chain_head(t).unwrap().unwrap();
+    let marker = marker_for_tests(&head, source);
+    f.edit(
+        &db.in_default(),
+        crate::factory::Edit::ImportMarker {
+            tenant: t.to_string(),
+            text: marker.to_text(),
+        },
+    );
+    marker
+}
+
+/// [`marked`], and the first record the store takes in the chain's own section.
+fn first_own(
+    f: &dyn Factory,
+    db: &crate::factory::Db,
+    t: &TenantId,
+    source: &Issuer,
+) -> DecisionRecord {
+    import_record(&marked(f, db, t, source), t, ImportRecord::Tenant, now())
 }
 
 /// The refusal of an export or a prune of an imported section the store cannot check.
@@ -188,7 +222,9 @@ pub fn an_imported_chain_goes_on_as_the_tenants(f: &dyn Factory) {
 
     // The tenant's own records go on from seq 12, naming the tenant; the first version 2
     // checkpoint covers it.
-    let twelve = log.chain_append(&a, record(20), PLAIN).unwrap();
+    let twelve = log
+        .chain_append(&a, first_own(f, &db, &a, &source), PLAIN)
+        .unwrap();
     assert_eq!(twelve.seq, 12, "{name}");
     assert_eq!(twelve.prev_hash, head.entry_hash, "{name}");
     assert_eq!(twelve.record.tenant.as_deref(), Some("chain-a"), "{name}");
@@ -284,7 +320,9 @@ pub fn an_unpruned_import_starts_at_the_genesis(f: &dyn Factory) {
         "{name}"
     );
     assert!(log.chain_verify_signed(&b, &both).unwrap().ok, "{name}");
-    let six = log.chain_append(&b, record(9), PLAIN).unwrap();
+    let six = log
+        .chain_append(&b, first_own(f, &db, &b, &source), PLAIN)
+        .unwrap();
     assert_eq!(
         (six.seq, six.record.tenant.as_deref()),
         (6, Some("chain-b")),
@@ -497,7 +535,8 @@ pub fn an_imported_section_the_store_cannot_check_is_never_left_out(f: &dyn Fact
     let a = tenant("chain-f");
     log.chain_import(&a, &import, &keys(&source)).unwrap();
     // The tenant's first record of its own, signed, then four more, the head signed too.
-    log.chain_append(&a, record(20), PLAIN).unwrap();
+    log.chain_append(&a, first_own(f, &db, &a, &source), PLAIN)
+        .unwrap();
     assert_eq!(
         log.chain_checkpoint_signed(&a, now()).unwrap().seq,
         12,
@@ -687,7 +726,8 @@ pub fn an_imported_section_with_no_head_checkpoint_is_never_left_out(f: &dyn Fac
     let a = tenant("chain-j");
     log.chain_import(&a, &import, &keys(&source)).unwrap();
     log.chain_apply_trust(&a, scoped(&issuer, &source)).unwrap();
-    log.chain_append(&a, record(20), PLAIN).unwrap();
+    log.chain_append(&a, first_own(f, &db, &a, &source), PLAIN)
+        .unwrap();
     assert_eq!(
         log.chain_checkpoint_signed(&a, now()).unwrap().seq,
         6,
@@ -760,4 +800,127 @@ pub fn the_form_of_a_chain_is_answered(f: &dyn Factory) {
     let r = log.chain_import(&b, &ChainImport::default(), &keys);
     assert!(not_served(&r), "{name}: {r:?}");
     assert_eq!(log.chain_meta(&b).unwrap(), None, "{name}");
+}
+
+/// The first record of an imported chain's own section is the `tenant.import` record its
+/// import marker names, or nothing: the store checks it in the append's own transaction. With
+/// no marker nothing goes in; with a marker of another head nothing goes in; with the marker,
+/// only its record does, once. After it the chain goes on as any other. A plain record, the
+/// platform's twin, the record under another id, and a batch that starts with another record
+/// are all refused, and leave the chain as the import left it.
+pub fn the_first_own_record_of_an_import_is_its_import_record(f: &dyn Factory) {
+    let name = f.name();
+    let (source, import) = unpruned_source(f);
+    let (_switch, _issuer, db) = signed(f, 3);
+    let log = db.raw_audit();
+    let source_keys = keys(&source);
+    let refused_as = |t: &TenantId, r: DecisionRecord, want: &str| {
+        for opts in [
+            PLAIN,
+            ChainOptions {
+                slack: true,
+                synced: true,
+            },
+        ] {
+            match log.chain_append(t, r.clone(), opts) {
+                Err(AuditError::Tenancy { code, detail }) => {
+                    assert_eq!(code, want, "{name}: {detail}");
+                }
+                other => panic!("{name}: {other:?} (wanted: {want})"),
+            }
+        }
+        assert_eq!(
+            log.chain_head(t).unwrap().unwrap(),
+            *import.entries.last().unwrap(),
+            "{name}: nothing was appended"
+        );
+    };
+
+    // No marker: nothing goes in, not even a record that looks like the import's.
+    let k = tenant("chain-k");
+    log.chain_import(&k, &import, &source_keys).unwrap();
+    let head = log.chain_head(&k).unwrap().unwrap();
+    let unwritten = marker_for_tests(&head, &source);
+    refused_as(&k, record(20), TENANT_IMPORT_UNRECORDED);
+    refused_as(
+        &k,
+        import_record(&unwritten, &k, ImportRecord::Tenant, now()),
+        TENANT_IMPORT_UNRECORDED,
+    );
+
+    // A marker that names another head than the chain's.
+    let l = tenant("chain-l");
+    log.chain_import(&l, &import, &source_keys).unwrap();
+    let mut other = marker_for_tests(&head, &source);
+    other.source_head_hash = "ab".repeat(32);
+    f.edit(
+        &db.in_default(),
+        crate::factory::Edit::ImportMarker {
+            tenant: l.to_string(),
+            text: other.to_text(),
+        },
+    );
+    refused_as(
+        &l,
+        import_record(&other, &l, ImportRecord::Tenant, now()),
+        TENANT_IMPORT_MISMATCH,
+    );
+
+    // The marker: its record, and no other, starts the chain's own section.
+    let m = tenant("chain-m");
+    log.chain_import(&m, &import, &source_keys).unwrap();
+    let marker = marked(f, &db, &m, &source);
+    refused_as(&m, record(20), TENANT_IMPORT_PENDING);
+    let twin = import_record(&marker, &m, ImportRecord::Platform, now());
+    refused_as(&m, twin, TENANT_IMPORT_PENDING);
+    let first = import_record(&marker, &m, ImportRecord::Tenant, now());
+    let mut other_id = first.clone();
+    other_id.id = record(21).id;
+    refused_as(&m, other_id, TENANT_IMPORT_PENDING);
+    let written = log.chain_append(&m, first.clone(), PLAIN).unwrap();
+    assert_eq!(written.seq, head.seq + 1, "{name}");
+    assert_eq!(written.prev_hash, head.entry_hash, "{name}");
+    // A plain read finds it, and no twin until the platform chain holds one.
+    let rows = log
+        .import_rows(&m, head.seq + 1, marker.platform_record_id)
+        .unwrap();
+    assert_eq!(rows.first_own.as_ref(), Some(&written), "{name}");
+    assert_eq!(rows.twin, None, "{name}");
+    let twin = log
+        .chain_append(
+            &TenantId::platform(),
+            import_record(&marker, &m, ImportRecord::Platform, now()),
+            PLAIN,
+        )
+        .unwrap();
+    let rows = log
+        .import_rows(&m, head.seq + 1, marker.platform_record_id)
+        .unwrap();
+    assert_eq!(rows.twin, Some(twin), "{name}");
+    let r = log.import_rows(&k, head.seq + 1, marker.platform_record_id);
+    assert_eq!(r.unwrap().first_own, None, "{name}: nothing of its own");
+    let r = log.import_rows(&TenantId::default_tenant(), 1, marker.platform_record_id);
+    assert!(not_served(&r), "{name}: {r:?}");
+    // Once: a second run that raced the first is refused.
+    match log.chain_append(&m, first, PLAIN) {
+        Err(AuditError::Tenancy { code, .. }) => assert_eq!(code, TENANT_IMPORT_MISMATCH),
+        other => panic!("{name}: {other:?}"),
+    }
+    assert_eq!(
+        log.chain_append(&m, record(22), PLAIN).unwrap().seq,
+        head.seq + 2,
+        "{name}"
+    );
+    // The facts name each imported chain, with or without its marker.
+    let facts = log.tenancy_facts().unwrap();
+    let own = head.seq + 1;
+    assert_eq!(
+        facts.imported_chains,
+        vec![
+            ("chain-k".to_owned(), own),
+            ("chain-l".to_owned(), own),
+            ("chain-m".to_owned(), own)
+        ],
+        "{name}"
+    );
 }

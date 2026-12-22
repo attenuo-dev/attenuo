@@ -122,3 +122,23 @@ updates:
       npm-minor-and-patch:
         update-types: ["minor", "patch"]
     labels: ["dependencies", "typescript"]
+
+  # The launch video project (assets/launch/). Nothing in it ships; no CI job builds it, so
+  # check an update there with `npm ci && npm run lint` before merging. The Remotion packages
+  # are pinned to one version and must move together, which the group does.
+  - package-ecosystem: npm
+    directory: "/assets/launch"
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      npm-minor-and-patch:
+        update-types: ["minor", "patch"]
+    labels: ["dependencies", "typescript"]
+    # TypeScript 7 breaks `npm run lint` here: the parser inside Remotion's ESLint config
+    # (@remotion/eslint-config-flat) does not load with it. Take this out when that config
+    # supports TypeScript 7.
+    ignore:
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]

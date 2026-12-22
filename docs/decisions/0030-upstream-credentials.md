@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-11-29
-decision-makers: []
+status: accepted
+date: 2026-12-22
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -160,3 +160,5 @@ A header or body that holds it is replaced by HTTP 502, `-32005`, `upstream_inva
 ## More Information
 
 Related: [ADR-0001](0001-separate-enforcement-layer.md) (the separate enforcement layer), the redirect rule of the [threat model](../spec/threat-model.md) (SR-02), and the TLS key file rule of [ADR-0018](0018-native-tls-listener.md). The keys are in the [configuration reference](../reference/config.md#upstreamscredential), and the record member in the [audit log](../concepts/audit-log.md#what-a-record-holds).
+
+The follow-up for a token of the user (option D) is proposed in [ADR-0046](0046-per-user-upstream-credentials.md).

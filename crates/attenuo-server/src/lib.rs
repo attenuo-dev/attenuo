@@ -116,6 +116,7 @@ pub(crate) mod failed_auth;
 pub mod encryption;
 // Used by the integration tests.
 pub mod error;
+pub(crate) mod external_signer;
 pub(crate) mod forwarded;
 pub(crate) mod idp;
 /// The cells that hold what a node enforces from memory, written only after the term check.
@@ -153,7 +154,6 @@ pub mod tenancy;
 pub(crate) mod tls;
 // Used by the integration tests.
 pub mod upstream_credentials;
-pub(crate) mod vault_signer;
 
 /// Thin wrappers over crate-private code for the cargo-fuzz targets (`fuzz/`): the
 /// `[idps.id_jag_ceiling]` code for `idjag_ceiling`, the DER reads of the TLS client

@@ -14,6 +14,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ### Changed
 
+- BREAKING (Rust API): `attenuo_audit::AuditTenancy` has a new required method, `import_rows`, which reads the first own row of an imported tenant's chain and its twin in the platform chain; a store implemented outside this repository must implement it (see the conformance case `the_first_own_record_of_an_import_is_its_import_record`). `attenuo_audit::TenancyFacts` has a new public field, `imported_chains: Vec<(String, u64)>`; code that builds it with a struct literal must set it. The second field of `attenuo_server::tenancy::keys::KeyLoadError::Import` is now an `Unjudged`, not a `String`; it displays the same text.
 - The token of a granted approval (`approval_token`) is signed once and kept in the server's memory until it expires, instead of being signed at each answer that shows it (`GET /approvals/{id}`, `GET /admin/approvals/{id}` and the grant itself). With `[issuer.vault]`, polling an approval no longer asks Vault each time, so `signer_requests_total` counts fewer requests. A keys reload signs it again with the new key.
 
 ### Fixed
@@ -21,6 +22,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 - Python and TypeScript SDKs: on an export of the default chain, `verify_export` / `verifyExport` now fail a record, a checkpoint or an anchor that names a tenant, and `cross_check` / `crossCheck` report one, as `attenuo audit verify` does. No server writes such a member in the default chain.
 - Python and TypeScript SDKs: the audit verifiers refuse `-0` where an unsigned integer is expected, as `attenuo audit verify` does. The Python verifiers now report a signed text with a lone surrogate as a signature that does not verify; before, `rfc8785.CanonicalizationError` was raised.
 - `attenuo audit verify --file`, `attenuo_audit::verify_export_in` and `verify_export_file_in` refuse an export of an imported chain whose header gives a `base_seq` the file contradicts: an entry at or below it, or a header anchor in the imported section at another seq.
+- `attenuo audit verify --file`: `form_signed` (and the text `not signed`) now says a chain's form is proved only when a verified checkpoint in the file proves it, and never when a shipped item disagrees with the file. A file with no checkpoint, read with `--allow-unsigned-tail`, no longer says so ([CLI reference](docs/reference/cli.md)). Whether a file verifies, and the exit code, do not change.
 
 ## [0.6.0] - 2026-12-22
 

@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-11-24
-decision-makers: []
+status: accepted
+date: 2026-12-22
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -124,3 +124,7 @@ The decision above stands. The option "a certificate forwarded in a header" is n
 ### Update 2026-11-29: certificates in a client's JWK Set
 
 The decision above stands. `x5c` in JWK Sets is now done, as an opt-in per entry: with `tls_client_cert_from_jwks = true` the first certificate of a key's `x5c` in the entry's `jwks` or `jwks_url` authenticates the client, by the checks decided here and with the same one answer ([ADR-0026](0026-x5c-in-client-jwks.md)). Without that setting `x5c` is not read. CRL and OCSP for pinned certificates are still not done.
+
+### Note 2026-12-22: text out of date at acceptance
+
+The ADR says no authorization server metadata is published. ADR-0031 added it.

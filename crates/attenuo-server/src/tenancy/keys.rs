@@ -161,11 +161,14 @@ pub enum KeyLoadError {
     /// The tenant was brought in by `attenuo tenant import`, and is held: its keys hold a key
     /// of the store it was imported from (`tenant_key_imported`), or its import records are
     /// not written or do not agree with its import marker (`tenant_import_pending`,
-    /// `tenant_import_mismatch`, `tenant_import_unrecorded`). The code, then the text.
-    Import(&'static str, String),
+    /// `tenant_import_mismatch`, `tenant_import_unrecorded`). The code, then why with the
+    /// digest of the keys read (none for `tenant_key_imported`, whose keys are refused as
+    /// another's).
+    Import(&'static str, Unjudged),
 }
 
-/// Why a tenant's keys are held ([`KeyLoadError::Unjudged`]): the text shown, and the
+/// Why a tenant's keys are held ([`KeyLoadError::Unjudged`], [`KeyLoadError::Import`]): the
+/// text shown, and the
 /// cluster digest of the keys read and held (the one their files give,
 /// `crate::cluster_status::keys_digest`), when keys were read. A held tenant signs and verifies
 /// nothing, but its files hold those keys: the cluster's digests compare it by them, so a node
@@ -202,7 +205,9 @@ impl Unjudged {
     pub(crate) fn holding(before: Result<Arc<IssuerKeys>, &KeyLoadError>, shown: String) -> Self {
         match before {
             Ok(keys) => Self::of(shown, Some(&keys)),
-            Err(KeyLoadError::Unjudged(held)) => held.with_shown(shown),
+            Err(KeyLoadError::Unjudged(held) | KeyLoadError::Import(_, held)) => {
+                held.with_shown(shown)
+            }
             Err(_) => shown.into(),
         }
     }
@@ -247,9 +252,8 @@ impl std::fmt::Display for KeyLoadError {
             Self::File(_, shown)
             | Self::Signer(shown)
             | Self::Shared(shown)
-            | Self::NotInForce(shown)
-            | Self::Import(_, shown) => f.write_str(shown),
-            Self::Unjudged(held) => f.write_str(&held.shown),
+            | Self::NotInForce(shown) => f.write_str(shown),
+            Self::Unjudged(held) | Self::Import(_, held) => f.write_str(&held.shown),
         }
     }
 }
