@@ -549,9 +549,12 @@ impl From<attenuo_audit::AuditError> for ApiError {
     }
 }
 
-/// The `detail` of the `503` sent while the keys of sealed values cannot be had: fixed.
+/// The `detail` of the `503` sent while the keys of sealed values cannot be had: fixed. It does
+/// not say that nothing was changed: a token request has spent its single-use credential by
+/// then, and a revocation by user can have revoked some of the user's leases.
 pub const SEALING_UNAVAILABLE_DETAIL: &str = "the keys of the stored values this request needs \
-     cannot be used right now; nothing was changed; retry later";
+     cannot be used right now, so it was not completed; a single-use credential it sent may be \
+     used up, and a lease it revoked stays revoked; retry later";
 
 /// The `detail` of `500 audit_signer_latched`: fixed, with no seq or row content (SR-43).
 pub const AUDIT_SIGNER_LATCHED_DETAIL: &str = "the audit checkpoint signer found an audit row \
@@ -1172,6 +1175,8 @@ mod tests {
         assert_eq!(out.code, "temporarily_unavailable");
         assert_eq!(out.stable_code(), crate::limits::OVERLOADED);
         assert_eq!(out.detail, SEALING_UNAVAILABLE_DETAIL);
+        // A revocation by user can have changed something before it fails.
+        assert!(!out.detail.contains("nothing was changed"));
         let resp = out.into_response();
         assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "1");
         for kind in [F::Withdrawn, F::Refused] {

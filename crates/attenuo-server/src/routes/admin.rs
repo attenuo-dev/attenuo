@@ -721,7 +721,11 @@ fn selector_response(
 ///
 /// 400 `invalid_request` when the body is not the expected JSON, names none or more than one of
 /// `user`, `chain_id` and `session`, or gives an empty one, and 500 `server_error` when the lease
-/// store fails (nothing is revoked then). Matching nothing and a failed audit append are not
+/// store fails (nothing is revoked then). Where the users of leases are sealed (ADR-0040), a
+/// revocation by `user` whose keys cannot be had is a 503 `temporarily_unavailable`, or a 500
+/// for a key that was withdrawn: nothing is revoked when that is found first, but when it is
+/// found at the read of the keys that follows a revocation, what was revoked stays revoked, and
+/// the server's log names the leases. Matching nothing and a failed audit append are not
 /// errors.
 pub async fn revoke_by_selector(
     State(state): State<Arc<AppState>>,

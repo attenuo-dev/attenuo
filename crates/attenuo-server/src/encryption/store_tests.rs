@@ -305,15 +305,19 @@ impl Server {
         (status, resp.json().await.unwrap_or(Value::Null))
     }
 
-    /// A new run of `subject`: its token and its lease.
-    async fn root(&self, subject: &str) -> (String, String) {
+    async fn mint(&self, subject: &str) -> (StatusCode, Value) {
         let body = json!({
             "subject": subject,
             "issuer": "https://idp.example",
             "agent": "planner",
             "capabilities": ["github:*"],
         });
-        let (status, v) = self.admin("/admin/root-token", Some(body)).await;
+        self.admin("/admin/root-token", Some(body)).await
+    }
+
+    /// A new run of `subject`: its token and its lease.
+    async fn root(&self, subject: &str) -> (String, String) {
+        let (status, v) = self.mint(subject).await;
         assert_eq!(status, StatusCode::OK, "{v}");
         let text = |k: &str| v[k].as_str().unwrap().to_owned();
         (text("access_token"), text("lease"))
@@ -506,16 +510,41 @@ async fn both_notifiers_deliver_sealed_notices_across_a_restart() {
     s.stop().await;
 }
 
-/// With the key service gone and its keys out of the cache, calls with no approval are decided
-/// and a lease is revoked. What needs a key is refused, for now.
+/// With the key service gone, or its key disabled, and the keys out of the cache, calls with no
+/// approval are decided and a lease is revoked. What needs a key is refused and stores nothing:
+/// for now while the service is gone, and as a fault of the server for a withdrawn key.
 #[tokio::test]
 async fn an_outage_of_the_key_service_stops_only_what_needs_a_key() {
+    for (fault, refused) in [
+        (
+            WrapErrorKind::Unavailable,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::error::SEALING_UNAVAILABLE_DETAIL,
+            ),
+        ),
+        (
+            WrapErrorKind::KeyDisabled,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::error::INTERNAL_DETAIL,
+            ),
+        ),
+    ] {
+        what_an_outage_stops(fault, refused).await;
+    }
+}
+
+async fn what_an_outage_stops(fault: WrapErrorKind, refused: (StatusCode, &str)) {
     let d = Deployment::default();
     let s = Server::start(&d, tempfile::tempdir().unwrap(), None).await;
     let (token, lease) = s.root("alice").await;
     let id = s.gated(&token, "alice/site").await;
-    d.kek.fail_all(Some(WrapErrorKind::Unavailable));
+    d.kek.fail_all(Some(fault));
     d.clock.advance(Duration::from_secs(7 * 24 * 3600));
+    let is_refused = |(status, v): (StatusCode, Value)| {
+        assert_eq!((status, v["detail"].as_str().unwrap()), refused, "{v}");
+    };
 
     let read = json!({"name": "read_web", "arguments": {"repo": "x"}});
     let v = s.call(&token, read).await;
@@ -523,15 +552,19 @@ async fn an_outage_of_the_key_service_stops_only_what_needs_a_key() {
     let v = s.delete(&token, "alice/other").await;
     assert!(v.get("result").is_none(), "{v}");
     assert!(v["error"]["data"].get("approval_id").is_none(), "{v}");
+    let records = "SELECT CAST(count(*) AS TEXT) FROM audit";
+    let before = s.stored(records);
     let path = format!("/admin/approvals/{id}");
-    let (status, v) = s.admin(&path, Some(json!({"decision": "grant"}))).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    is_refused(s.admin(&path, Some(json!({"decision": "grant"}))).await);
     assert_eq!(s.stored("SELECT state FROM approvals"), "pending");
+    is_refused(s.mint("bob").await);
+    let leases = s.stored("SELECT CAST(count(*) AS TEXT) FROM leases");
+    assert_eq!(leases, "1", "a lease of a refused token is stored");
     let user = json!({"user": "alice"});
-    let (status, v) = s.admin("/admin/leases/revoke", Some(user)).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    is_refused(s.admin("/admin/leases/revoke", Some(user)).await);
     let (_, v) = s.admin(&format!("/admin/leases/{lease}"), None).await;
     assert_eq!(v["active"], true, "{v}");
+    assert_eq!(s.stored(records), before, "a refused change has a record");
     let path = format!("/admin/leases/{lease}/revoke");
     let (status, v) = s.admin(&path, Some(json!({"reason": "left"}))).await;
     assert_eq!(status, StatusCode::OK, "{v}");
