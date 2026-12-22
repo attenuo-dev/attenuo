@@ -88,6 +88,7 @@
 # Decisions
 
 - [Architecture decision records](decisions/README.md)
+  - [Implementation status of the proposed ADRs](decisions/implementation-status.md)
   - [ADR template](decisions/0000-adr-template.md)
   - [ADR-0001: Separate enforcement layer](decisions/0001-separate-enforcement-layer.md)
   - [ADR-0002: Cedar for policy](decisions/0002-cedar-for-policy.md)
