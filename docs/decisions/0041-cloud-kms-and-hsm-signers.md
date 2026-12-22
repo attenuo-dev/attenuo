@@ -67,18 +67,49 @@ E1 costs: a second `alg` and JWK type with the algorithm bound to the key; an al
 
 ### How large is a token's signing input
 
-The JWS signing input is `base64url(header) "." base64url(claims)`. An estimate from the claim shapes, not a measurement (nothing was built for this ADR): a header of about 55 bytes; about 650 bytes of claims that do not depend on the chain (issuer, audience, subject, `jti`, times, `ou_sig`, `ou_kid`, the user block, `cnf`); about 160 bytes per hop (agent, two RFC 3339 times, lease id, the nested `act`); and per capability about 45 bytes plain (`{"server":"github","tool":"create_issue"}`) or about 105 bytes with one `one_of` constraint. Base64url adds a third. Signing input in bytes:
+The JWS signing input is `base64url(header) "." base64url(claims)`. The sizes below were measured on 2026-12-22 on tokens made by the issuer in `crates/attenuo-token` (plan PR 1; `tests/signing_input_sizes.rs`, which fails when they change). The inputs are fixed: issuer `https://attenuo.internal.example.com`, audience `attenuo`, a 20-character subject, an IdP URL, the user attributes `email`, `mfa` and two `roles`, agent names of 12 to 21 characters, a DPoP binding (`cnf.jkt`) on every token, times with a nine-digit fraction of a second, and the same capabilities on every hop. A constrained capability has one `one_of` constraint with two short values. No `may_act`, resource or run limit is set; each would add bytes. Signing input in bytes:
 
 | Depth | 1 cap | 5 caps | 10 caps | 20 caps | 50 caps |
 | --- | --- | --- | --- | --- | --- |
-| 1, plain | 1,218 | 1,463 | 1,770 | 2,383 | 4,223 |
-| 1, constrained | 1,298 | 1,863 | 2,570 | 3,983 | 8,223 |
-| 2, constrained | 1,652 | 2,783 | **4,196** | 7,023 | 15,503 |
-| 3, constrained | 2,007 | 3,703 | 5,823 | 10,063 | 22,783 |
-| 8, plain | 3,140 | 5,103 | 7,556 | 12,463 | 27,183 |
-| 8, constrained | 3,780 | 8,303 | 13,956 | 25,263 | 59,183 |
+| 1, plain | 1,328 | 1,539 | 1,844 | 2,420 | **4,280** |
+| 1, constrained | 1,464 | 2,115 | 2,953 | **4,639** | **9,827** |
+| 2, plain | 1,672 | 2,093 | 2,704 | 3,856 | **7,576** |
+| 2, constrained | 1,944 | 3,245 | **4,923** | **8,293** | **18,669** |
+| 3, plain | 2,016 | 2,648 | 3,564 | **5,292** | **10,872** |
+| 3, constrained | 2,424 | **4,376** | **6,892** | **11,948** | **27,512** |
+| 5, plain | 2,701 | 3,755 | **5,281** | **8,161** | **17,461** |
+| 5, constrained | 3,381 | **6,635** | **10,828** | **19,255** | **45,195** |
+| 8, plain | 3,747 | **5,432** | **7,875** | **12,483** | **27,363** |
+| 8, constrained | **4,835** | **10,040** | **16,749** | **30,232** | **71,736** |
 
-Under AWS's 4,096-byte limit the estimate allows at depth 2 only 9 constrained capabilities, at depth 3 only 5, at depth 8 only 1. An agent granted ten constrained tools that delegates once is over the limit. The first draft said the limit would bite only deep chains; the review was right that it bites ordinary tokens. **Plan PR 1 replaces this table with a measured one, and that table gates the decision below**: if measured realistic tokens fit in 4,096 bytes with margin, option A stays possible on AWS.
+Bold is over AWS's limit of 4,096 bytes. An approval token is 649 bytes. The largest of these are also over 16 KiB, the longest token `attenuo connect` accepts (`crates/attenuo-cli/src/connect.rs`).
+
+The most capabilities per hop that fit, in 4,096 bytes and, with a quarter to spare, in 3,072:
+
+| Depth | Plain, 4,096 | Constrained, 4,096 | Plain, 3,072 | Constrained, 3,072 |
+| --- | --- | --- | --- | --- |
+| 1 | 47 | 16 | 30 | 10 |
+| 2 | 22 | 7 | 13 | 4 |
+| 3 | 13 | 4 | 7 | 2 |
+| 5 | 6 | 1 | 2 | 0 |
+| 8 | 1 | 0 | 0 | 0 |
+
+An agent granted ten constrained tools that delegates once is over the limit. The first draft said the limit would bite only deep chains; the review was right that it bites ordinary tokens. These measurements gate the decision below: if realistic tokens fit in 4,096 bytes with a quarter to spare, option A stays possible on AWS. Which tokens count as realistic is the owner's call and is not recorded yet.
+
+The other messages the keys sign, context framing included (`attenuo-token` and `attenuo-audit` tests):
+
+| Message | Bytes |
+| --- | --- |
+| Self-test; secret material | 53; 28 |
+| Checkpoint: of the default chain; largest | 149; 225 |
+| Prune anchor: of the default chain; largest | 230; 397 |
+| Checkpoint delivery row, largest (Postgres) | 287 |
+| Key ceiling row, largest (Postgres) | 210 |
+| Record of the digests in force (Postgres): no tenant; one tenant | 535; 876 |
+| `ou_sig`, depth does not matter: 1, 10, 50 plain capabilities | 476; 863; 2,690 |
+| `ou_sig`: 1, 10, 50 constrained capabilities | 578; 1,695; 6,850 |
+
+The record of the digests in force grows with the number of tenants and passes 4,096 bytes at 19 tenants with 12-character names. `ou_sig` covers the user and every capability of hop 0, so it grows with them; it is always smaller than the token that carries it. The certification statement of a delegated key does not exist yet and is measured when it is built.
 
 ### Options
 
@@ -111,7 +142,7 @@ A separate KMS key for the audit chain gives: a key policy and even an account o
 
 ### Decision
 
-- **The audit chain is signed directly by a KMS key (A) on every backend.** Checkpoints and anchors are small (under 256 bytes) and about one a second at full load. A separate audit key (K) is recommended and optional; without it the issuer's KMS key signs the chain.
+- **The audit chain is signed directly by a KMS key (A) on every backend.** Checkpoints (at most 225 bytes) and anchors (at most 397) are small, and about one a second at full load. A separate audit key (K) is recommended and optional; without it the issuer's KMS key signs the chain.
 - **Tokens use delegated keys (B) on AWS KMS and GCP KMS**, subject to the PR 1 gate on AWS. On AWS, A for tokens is refused: whether a token can be signed would depend on its size. On GCP and PKCS#11, A for tokens stays available as `token_signing = "direct"` for deployments that want every token in the KMS log and have a low token rate; the default is `"delegated"`.
 - **Vault keeps A** as it is. Delegated keys may be offered for Vault later with no new design.
 
@@ -154,7 +185,7 @@ Every signature has a class: **audit** (checkpoints and anchors, on which every 
 - **Per-tenant rate shares**, not only concurrency: each tenant's token class gets `max_signatures_per_second / tenants` at least, with unused share lent out, as the in-flight shares work ([config](../reference/config.md)). One tenant cannot throttle the others or the audit class.
 - **The fail-fast window is per class.** A failure in the token class opens the token window only; checkpoints keep being asked. The audit class has its own window and probe.
 - **`throttled` opens the window of its class.** The first draft said it should not; the review was right that this brings back the pile-up the window exists to stop (every queued caller waiting the full bound). With the client-side limiter, a throttle from the KMS means the account's quota is shared or the limiter is set too high; failing that class fast for 2 s and probing is the safer answer, and the audit class is not affected by a token-class throttle.
-- **A message over the backend's limit** (`signer_message_too_large`; on AWS only certifications and checkpoints reach the KMS, both far below 4,096 bytes, so it should never fire) is refused before the call, is not a backend failure, and never opens a window.
+- **A message over the backend's limit** (`signer_message_too_large`; on AWS tokens are signed locally, and certifications, checkpoints, anchors, delivery rows and key ceilings are far below 4,096 bytes; the record of the digests in force is not bounded, see section 2) is refused before the call, is not a backend failure, and never opens a window.
 - Vault's `429` becomes `throttled` in PR 2b, a behaviour change listed in the CHANGELOG.
 
 ### Health and `/readyz`
@@ -292,7 +323,7 @@ What the KMS logs add: one entry per KMS signature, so with a separate audit key
 
 | Fact | Threatens |
 | --- | --- |
-| Measured token signing-input sizes (PR 1) | B for tokens on AWS: if realistic tokens fit with margin, A becomes possible |
+| Which tokens are realistic (sizes measured in section 2) | B for tokens on AWS: if realistic tokens fit with margin, A becomes possible |
 | Determinism of AWS `ED25519_SHA_512`, GCP `EC_SIGN_ED25519`, each HSM's `CKM_EDDSA` | The self-test and `secret_material` as designed; the fallback is ready |
 | GCP `asymmetricSign` size limit | `token_signing = "direct"` on GCP |
 | Whether GCP logs `asymmetricSign` by default or needs data access audit logs | The claim that every KMS signature is logged on GCP; the guide's setup steps |

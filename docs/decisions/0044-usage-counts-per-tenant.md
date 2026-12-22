@@ -1,7 +1,7 @@
 ---
 status: proposed
 date: 2026-12-22
-decision-makers: []
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -14,7 +14,7 @@ Someone who runs attenuo for several tenants may need to know how much each tena
 
 This ADR decides what is counted, where the count comes from, how it stays right after a restart, a failover or a prune, and how it is read. attenuo makes no invoices, holds no prices and takes no payments. [ADR-0039](0039-multi-tenancy-and-console-sso.md) section 11 lists metering for invoices as out of scope, and that stays so: this ADR gives numbers, and another system turns them into money.
 
-Nothing here is built. The PR split is in the [usage counts plan](../design/usage-counts-plan.md). Every name marked "proposed" does not exist today.
+Nothing here is built, and nothing will be until section 1 says so. It stays `proposed` until it is built. The owner's answers are at the end. The PR split is in the [usage counts plan](../design/usage-counts-plan.md). Every name marked "proposed" does not exist today.
 
 ### What the code does today
 
@@ -67,7 +67,7 @@ Until then, `attenuo audit export` with `--tenant` and `--kind` can answer a one
 
 A fixed list of six counts (proposed names). The first five depend only on a record's `kind` and `decision`. The sixth also needs the ids of the usage records. All of these stay clear under ADR-0040 section 1, so no key is needed.
 
-| Count | Records counted | Meaning | Recommended use |
+| Count | Records counted | Meaning | Use |
 |---|---|---|---|
 | `calls_allowed` | `decision` with `allow` | Calls attenuo decided and allowed | **The unit to charge** |
 | `denials_recorded` | `decision` with `deny` | Refusals written to the log | Shown, not charged |
@@ -120,7 +120,7 @@ When a day ends, the job closes it in one transaction: it appends one record to 
 
 **How a tenant checks a number.** Export the chain, verify it, take the records from `from_seq` to `through_seq`, count them by `kind` and `decision`, and compare. No key is needed for the count, even when content is sealed. A proposed command, `attenuo usage verify --file <export>`, does this offline.
 
-**After a prune,** the records of that day are gone from the server. The number can then be proven only with the archive file made before the prune. Without an archive, the saved row is only the operator's word. Section "Owner decisions", number 5, asks if that is enough.
+**After a prune,** the records of that day are gone from the server. The number can then be proven only with the archive file made before the prune. Without an archive, the saved row is only the operator's word. The owner decided that this is enough (owner decision 5).
 
 What this does **not** prove: that the server wrote a record for everything it did, or that it did not write too many. Whoever runs the server controls what it writes, and also holds the tenant's signing key (ADR-0039 section 2). The proof is that the number matches the log. A tenant that wants proof against the operator too must keep its own copies of the exports or checkpoints.
 
@@ -132,7 +132,7 @@ What this does **not** prove: that the server wrote a record for everything it d
 - If no new record arrives, the job closes the day five minutes after midnight UTC (proposed).
 - The server never opens a closed day again. Only a lost commit or a restore can undo a closing (section 3). A record that arrives later counts in the open day.
 - After a takeover the new leader's clock decides. On Postgres a node does not take over when its clock is more than `max_clock_skew_ms` from the database's (configuration page), so a boundary can move by about that much.
-- **Known limit.** If the clock jumps far ahead, the open day gets a future date, and later records stay in it. No count is lost, but the date is wrong. The job logs an error and shows it in the answer. Repairing the date is not designed here.
+- **Known limit.** If the clock jumps far ahead, the open day gets a future date, and later records stay in it. No count is lost, but the date is wrong. The job logs an error and shows it in the answer. How the date is repaired has no design yet. It must have one before the first pull request of the build, since a wrong date puts calls on the wrong bill.
 
 ### 6. Reading the counts
 
@@ -162,7 +162,11 @@ A metric for that lag, per tenant, is the only new series. `tenant_decisions_tot
 - The table holds numbers, dates, positions and hashes. No user, agent, server, tool or argument. A reader of a sealed chain can already count the same things, since `kind`, `decision` and time are clear there.
 - The table is a tenant table like the others: every statement names the tenant, and Postgres row-level security applies (ADR-0039 section 7).
 - A tenant's credential on another tenant's route gets `404 tenant_unknown`, the same as for a tenant that does not exist. It gets no platform route (`reaches` in `crates/attenuo-server/src/operators.rs`). `seq` numbers are per tenant, so they say nothing about others.
-- **One change to ADR-0039.** Its section 1 says platform roles do not read a tenant's state without a recorded access. The platform route shows counts without one. It is a narrow exception and must be written into ADR-0039 when this is built. Owner decision 4 covers it.
+- **One change to ADR-0039.** Its section 1 says platform roles do not read a tenant's state without a recorded access. The platform route shows counts without one. That is an exception to an isolation rule, and it is **open**. There are two ways:
+  - *No record.* The route shows only numbers, and the exception is written into ADR-0039 when this is built.
+  - *One record in the platform chain for each read of all counts.* Then ADR-0039 needs no silent exception, and it shows who looked. The platform chain is never pruned, so a dashboard that asks every minute would add about 43,000 records a month for good. A tenant cannot read that chain, so it would not see the read either.
+
+  Owner decision 4 names the role. It did not cover this point.
 - The metrics listener has no login and shows every served tenant's volume to whoever reaches it. It is on loopback by default (`allow_public`, configuration page). Tenants must not reach it. This is true today, with or without this ADR.
 
 ### 8. Cost
@@ -249,14 +253,16 @@ The switch is `[usage] enabled` (proposed), `false` by default, in the platform'
 
 ## Owner decisions
 
-1. **Build this now, or wait?** Recommended: **wait** for a hosted version or a request, and for tenancy to be on. Example: today a team with one tenant would turn this on and see one row a day, all named `default`. That helps nobody.
-2. **Do denied calls count for charging?** Recommended: **no, charge `calls_allowed` only,** and show denials next to it. Example: tenant acme has 12,400 decisions in March, and 300 of them are denials. It is charged for 12,100. If one of its calls needs approval, the log has a denial first and an allow after the approval. Charging both would bill one action twice.
-3. **Does a call count if it was allowed and then stopped before it was forwarded?** Recommended: **yes.** It is rare, attenuo did the work, and finding such calls needs a field that sealing hides. Example: acme's admin revokes an agent's lease in the same instant as a call. The log has an allow, then a deny that names it. The allow counts as one of the 12,100.
-4. **Who may read every tenant's counts?** Recommended: **a platform operator with role `viewer`,** with no recorded access per tenant, since it sees only numbers. Example: a finance script reads all counts on the first of the month. With `viewer` its token can read but change nothing. If the route needed `admin`, a stolen script token could reload tenants.
-5. **For how long must a number be provable?** Recommended: **as long as the operator keeps the archive files.** Example: acme disputes March in the following December, and March was pruned in September. With the archive, both sides count the file and agree. Without it, there is only the saved row. The other choice is a separately signed statement per day, kept forever, which is a new signed format.
-6. **Is UTC right for every tenant?** Recommended: **yes, UTC only.** Example: a call at 02:00 on 1 April in Mumbai is 20:30 on 31 March in UTC, so it is on March's bill. One rule for all is easier to check than one per tenant.
-7. **May counting hold back a prune?** Recommended: **yes.** Example: the job has been failing since 3 March and the operator prunes through 10 March. The prune is refused with a clear code. If it were allowed, seven days of counts could never be made again.
-8. **When it is turned on, are older days counted?** Recommended: **yes, as far back as the store has records.** Example: a team turns this on in June and has records since March. With "yes": March, April and May appear too, and the first run reads three months of log once. With "no": the counts start in June, and the first run is short.
+On 2026-12-22 the owner accepted the recommended answers as a whole, from a shorter list than this one. **Decided** gives the answer in that list. A note marked *Not in the question* is a detail of this design that the answer did not cover. It is settled before the first pull request of the build.
+
+1. **Build this now, or wait?** Decided: **wait** for a hosted version or a real request. Example: today a team with one tenant would turn this on and see one row a day, all named `default`. That helps nobody. *Not in the question:* it also waits for tenancy to be on (section 1).
+2. **Do denied calls count for charging?** Decided: **no, charge `calls_allowed` only,** and show denials next to it. Example: tenant acme has 12,400 decisions in March, and 300 of them are denials. It is charged for 12,100. If one of its calls needs approval, the log has a denial first and an allow after the approval. Charging both would bill one action twice.
+3. **Does a call count if it was allowed and then stopped before it was forwarded?** Decided: **yes.** It is rare, attenuo did the work, and finding such calls needs a field that sealing hides. Example: acme's admin revokes an agent's lease in the same instant as a call. The log has an allow, then a deny that names it. The allow counts as one of the 12,100.
+4. **Who may read every tenant's counts?** Decided: **a platform operator with role `viewer`.** Example: a finance script reads all counts on the first of the month. With `viewer` its token can read but change nothing. If the route needed `admin`, a stolen script token could reload tenants. *Not in the question, and open:* whether such a read leaves a record (section 7).
+5. **For how long must a number be provable?** Decided: **as long as the operator keeps the archive files.** Example: acme disputes March in the following December, and March was pruned in September. With the archive, both sides count the file and agree. Without it, there is only the saved row. The other choice was a separately signed statement per day, kept forever, which is a new signed format.
+6. **Is UTC right for every tenant?** Decided: **yes, UTC only.** Example: a call at 02:00 on 1 April in Mumbai is 20:30 on 31 March in UTC, so it is on March's bill. One rule for all is easier to check than one per tenant.
+7. **May counting hold back a prune?** Decided: **yes.** Example: the job has been failing since 3 March and the operator prunes through 10 March. The prune is refused with a clear code. If it were allowed, seven days of counts could never be made again.
+8. **When it is turned on, are older days counted?** Decided: **yes, as far back as the store has records.** Example: a team turns this on in June and has records since March. March, April and May appear too, and the first run reads three months of log once.
 
 ## Facts not verified
 

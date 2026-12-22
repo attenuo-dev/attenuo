@@ -1917,7 +1917,7 @@ pub(super) fn insert_entry(
         r.tool,
         r.arguments_digest,
         r.session_id,
-        serde_json::to_string(&r.policy_ids)?,
+        entry.policy_ids_column()?,
         record_json,
         r.kind.as_str(),
         r.chain_id,
@@ -1967,6 +1967,37 @@ impl CheckpointTx for SqliteTx<'_> {
     fn newest_anchor(&mut self) -> Result<Option<super::retention::StoredAnchor>, AuditError> {
         super::retention::newest_anchor(self.conn)
     }
+
+    fn first_sealed_row(&mut self, after: u64, through: u64) -> Result<Option<u64>, AuditError> {
+        first_sealed_row(self.conn, None, after, through)
+    }
+}
+
+/// The first row in `(after, through]` whose record has a member `sealed`, in the default
+/// chain or in `tenant`'s. A row that is not JSON is the verify's to report.
+pub(super) fn first_sealed_row(
+    conn: &Connection,
+    tenant: Option<&str>,
+    after: u64,
+    through: u64,
+) -> Result<Option<u64>, AuditError> {
+    const SEALED: &str = "CASE WHEN json_valid(record_json) \
+                          THEN json_type(record_json, '$.sealed') END IS NOT NULL";
+    let (after, through) = (seq_to_i64(after)?, seq_to_i64(through)?);
+    let min: Option<i64> = match tenant {
+        None => conn
+            .prepare_cached(&format!(
+                "SELECT min(seq) FROM audit WHERE seq > ?1 AND seq <= ?2 AND {SEALED}"
+            ))?
+            .query_row([after, through], |r| r.get(0))?,
+        Some(t) => conn
+            .prepare_cached(&format!(
+                "SELECT min(seq) FROM tenant_audit \
+                 WHERE seq > ?1 AND seq <= ?2 AND tenant = ?3 AND {SEALED}"
+            ))?
+            .query_row(params![after, through, t], |r| r.get(0))?,
+    };
+    Ok(min.and_then(|s| u64::try_from(s).ok()))
 }
 
 impl SqliteAudit {

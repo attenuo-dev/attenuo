@@ -1,0 +1,1408 @@
+{
+  "cases": [
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "a log sealed after a clear start",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 11,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": 11,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "sealed_entries": 4,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant-sealed.jsonl",
+      "name": "a tenant's sealed chain",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 1,
+        "entries": 5,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 5,
+        "last_signed_seq": 5,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "sealed_entries": 2,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed-archive.jsonl",
+      "name": "an archive that ends sealed",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 5,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 5,
+        "last_signed_seq": 5,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "sealed_entries": 1,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed-pruned.jsonl",
+      "name": "a sealed log after a prune",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 1,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 6,
+        "first_bad_seq": null,
+        "first_seq": 6,
+        "from_anchor": true,
+        "from_genesis": false,
+        "last_seq": 11,
+        "last_signed_seq": 11,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": 5,
+        "sealed_entries": 3,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [
+        2,
+        3,
+        4,
+        5,
+        13
+      ],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "a window that starts sealed",
+      "or_break": false,
+      "replace": [
+        [
+          "\"from\":1",
+          "\"from\":5"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 7,
+        "first_bad_seq": null,
+        "first_seq": 5,
+        "from_anchor": false,
+        "from_genesis": false,
+        "last_seq": 11,
+        "last_signed_seq": 11,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "sealed_entries": 4,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": true,
+      "chain": null,
+      "drop_lines": [
+        13,
+        14,
+        15
+      ],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "a sealed log with no checkpoint",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 0,
+        "entries": 11,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": null,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "sealed_entries": 4,
+        "truncated": false,
+        "unsigned_tail": 11,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "clear-after-sealed.jsonl",
+      "name": "a clear record after a sealed one",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 12,
+        "first_bad_seq": 12,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 12,
+        "last_signed_seq": 6,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "sealed_entries": 4,
+        "truncated": false,
+        "unsigned_tail": 5,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [
+        7
+      ],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "a sealed entry missing",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 6,
+        "first_bad_seq": 7,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": 2,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "sealed_entries": 1,
+        "truncated": false,
+        "unsigned_tail": 3,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [
+        15
+      ],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "a sealed entry not signed",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 11,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": 6,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "sealed_entries": 4,
+        "truncated": false,
+        "unsigned_tail": 5,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed-pruned-by-a-decision.jsonl",
+      "name": "a sealed decision as the prune record",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 1,
+        "bad_anchors": [
+          {
+            "reason": "the sealed entry at prune_seq is not an allowed admin record",
+            "through_seq": 5
+          }
+        ],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 5,
+        "first_bad_seq": null,
+        "first_seq": 6,
+        "from_anchor": false,
+        "from_genesis": false,
+        "last_seq": 10,
+        "last_signed_seq": 10,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "sealed_entries": 2,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed-of-a-tenant.jsonl",
+      "name": "a tenant's envelope in the default chain",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 1,
+        "entries": 1,
+        "first_bad_seq": 1,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 1,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: the export is of the chain `acme`, not of the default chain (verify it as that chain's: `--tenant acme`)",
+      "file": "tenant-sealed.jsonl",
+      "name": "a tenant's sealed chain read as the default chain",
+      "or_break": false,
+      "replace": [],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant-sealed.jsonl",
+      "name": "an envelope of another tenant",
+      "or_break": false,
+      "replace": [
+        [
+          "\"tenant\":\"acme\",\"tool\":\"t1:",
+          "\"tenant\":\"beta\",\"tool\":\"t1:"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 1,
+        "entries": 3,
+        "first_bad_seq": 3,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 5,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 2,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant-sealed.jsonl",
+      "name": "an envelope without its tenant",
+      "or_break": false,
+      "replace": [
+        [
+          "\"tenant\":\"acme\",\"tool\":\"t1:",
+          "\"tool\":\"t1:"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 1,
+        "entries": 3,
+        "first_bad_seq": 3,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 5,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 2,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "a data key's record altered",
+      "or_break": false,
+      "replace": [
+        [
+          "\"kek_version\":1",
+          "\"kek_version\":2"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 3,
+        "first_bad_seq": 3,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": 2,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "the reason altered",
+      "or_break": false,
+      "replace": [
+        [
+          "\"reason\":\"policy_deny\",\"sealed\"",
+          "\"reason\":\"policy_allow\",\"sealed\""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 5,
+        "first_bad_seq": 5,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": 2,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 2,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "the decision altered",
+      "or_break": false,
+      "replace": [
+        [
+          "\"decision\":\"deny\",\"dek\"",
+          "\"decision\":\"allow\",\"dek\""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 5,
+        "first_bad_seq": 5,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": 2,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 2,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "the kind altered",
+      "or_break": false,
+      "replace": [
+        [
+          "\"kind\":\"decision\",\"leases\":[\"l1\",\"l2\"],\"nonce\"",
+          "\"kind\":\"exchange\",\"leases\":[\"l1\",\"l2\"],\"nonce\""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 5,
+        "first_bad_seq": 5,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": 2,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 2,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "the time altered",
+      "or_break": false,
+      "replace": [
+        [
+          "\"at\":\"2026-12-10T09:00:05Z\",\"chain_id\":",
+          "\"at\":\"2026-12-10T09:00:06Z\",\"chain_id\":"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 5,
+        "first_bad_seq": 5,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": 2,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 2,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "the id altered",
+      "or_break": false,
+      "replace": [
+        [
+          "\"id\":\"00000000-0000-4000-8000-000000000005\",\"ix\"",
+          "\"id\":\"00000000-0000-4000-8000-000000000099\",\"ix\""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 5,
+        "first_bad_seq": 5,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": 2,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 2,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "the data key altered",
+      "or_break": false,
+      "replace": [
+        [
+          "\"dek\":\"default-d1\"",
+          "\"dek\":\"default-d2\""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 5,
+        "first_bad_seq": 5,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": 2,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 2,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "the index key altered",
+      "or_break": false,
+      "replace": [
+        [
+          "\"ix\":\"default-i1\"",
+          "\"ix\":\"default-i2\""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 5,
+        "first_bad_seq": 5,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": 2,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 2,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "the leases altered",
+      "or_break": false,
+      "replace": [
+        [
+          "\"leases\":[\"l1\",\"l2\"],\"nonce\"",
+          "\"leases\":[\"l1\",\"l9\"],\"nonce\""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 5,
+        "first_bad_seq": 5,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": 2,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 2,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "a tag altered",
+      "or_break": false,
+      "replace": [
+        [
+          "\"server\":\"t1:9",
+          "\"server\":\"t1:8"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 5,
+        "first_bad_seq": 5,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": 2,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 2,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "the nonce altered",
+      "or_break": false,
+      "replace": [
+        [
+          "\"nonce\":\"ljc7",
+          "\"nonce\":\"ljc8"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 5,
+        "first_bad_seq": 5,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": 2,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 2,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "the ciphertext altered",
+      "or_break": false,
+      "replace": [
+        [
+          "\"ct\":\"3I6j",
+          "\"ct\":\"3I6k"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 5,
+        "first_bad_seq": 5,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": 2,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 2,
+        "unsigned_tail_rejected": true
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "a clear record with a member added",
+      "or_break": false,
+      "replace": [
+        [
+          "\"record\":{",
+          "\"record\":{\"added\":1,"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 1,
+        "first_bad_seq": 1,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "a clear record's time in another spelling",
+      "or_break": false,
+      "replace": [
+        [
+          "\"at\":\"2026-12-10T09:00:01Z\"",
+          "\"at\":\"2026-12-10T09:00:01+00:00\""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 1,
+        "first_bad_seq": 1,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: unknown sealed format",
+      "file": "sealed.jsonl",
+      "name": "an unknown sealed form",
+      "or_break": false,
+      "replace": [
+        [
+          "attenuo-sealed-record-v1",
+          "attenuo-sealed-record-v2"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: unknown sealed format",
+      "file": "sealed.jsonl",
+      "name": "sealed is null",
+      "or_break": false,
+      "replace": [
+        [
+          "\"sealed\":\"attenuo-sealed-record-v1\"",
+          "\"sealed\":null"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: members",
+      "file": "sealed.jsonl",
+      "name": "an unknown member of the envelope",
+      "or_break": false,
+      "replace": [
+        [
+          "\"dek\":\"default-d1\"",
+          "\"dek\":\"default-d1\",\"extra\":1"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: members",
+      "file": "sealed.jsonl",
+      "name": "an envelope with its session in the clear",
+      "or_break": false,
+      "replace": [
+        [
+          "\"sealed\":\"attenuo-sealed-record-v1\"",
+          "\"sealed\":\"attenuo-sealed-record-v1\",\"session_id\":\"s\""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: members",
+      "file": "sealed.jsonl",
+      "name": "an envelope without its data key",
+      "or_break": false,
+      "replace": [
+        [
+          "\"dek\":\"default-d1\",",
+          ""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: members",
+      "file": "sealed.jsonl",
+      "name": "an envelope without its reason",
+      "or_break": false,
+      "replace": [
+        [
+          "\"reason\":\"policy_deny\",\"sealed\"",
+          "\"sealed\""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: tag",
+      "file": "sealed.jsonl",
+      "name": "a tag in capitals",
+      "or_break": false,
+      "replace": [
+        [
+          "\"subject\":\"t1:",
+          "\"subject\":\"T1:"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: tag",
+      "file": "sealed.jsonl",
+      "name": "a subject in the clear",
+      "or_break": false,
+      "replace": [
+        [
+          "\"subject\":\"t1:",
+          "\"subject\":\"alice t1:"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: key id",
+      "file": "sealed.jsonl",
+      "name": "a data key id with a space",
+      "or_break": false,
+      "replace": [
+        [
+          "\"dek\":\"default-d1\"",
+          "\"dek\":\"default d1\""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: nonce",
+      "file": "sealed.jsonl",
+      "name": "a nonce with padding",
+      "or_break": false,
+      "replace": [
+        [
+          "\",\"reason\":\"policy_deny\",\"sealed\"",
+          "=\",\"reason\":\"policy_deny\",\"sealed\""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: nonce",
+      "file": "sealed.jsonl",
+      "name": "a short nonce",
+      "or_break": false,
+      "replace": [
+        [
+          "\"nonce\":\"ljc7EkRbDf_vRpKE\"",
+          "\"nonce\":\"ljc7EkRbDf_v\""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: tenant",
+      "file": "sealed.jsonl",
+      "name": "a tenant that is default",
+      "or_break": false,
+      "replace": [
+        [
+          "\"tool\":\"t1:",
+          "\"tenant\":\"default\",\"tool\":\"t1:"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: the sealed envelope is not in canonical form",
+      "file": "sealed.jsonl",
+      "name": "a tenant that is null",
+      "or_break": false,
+      "replace": [
+        [
+          "\"tool\":\"t1:",
+          "\"tenant\":null,\"tool\":\"t1:"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: at",
+      "file": "sealed.jsonl",
+      "name": "a time in another spelling",
+      "or_break": false,
+      "replace": [
+        [
+          "\"at\":\"2026-12-10T09:00:05Z\",\"chain_id\":",
+          "\"at\":\"2026-12-10T09:00:05+00:00\",\"chain_id\":"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: at",
+      "file": "sealed.jsonl",
+      "name": "a time with a zero at the end of its fraction",
+      "or_break": false,
+      "replace": [
+        [
+          "\"at\":\"2026-12-10T09:00:05Z\",\"chain_id\":",
+          "\"at\":\"2026-12-10T09:00:05.10Z\",\"chain_id\":"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: at",
+      "file": "sealed.jsonl",
+      "name": "a time on no day",
+      "or_break": false,
+      "replace": [
+        [
+          "\"at\":\"2026-12-10T09:00:05Z\",\"chain_id\":",
+          "\"at\":\"2026-02-29T09:00:05Z\",\"chain_id\":"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: at",
+      "file": "sealed.jsonl",
+      "name": "a time that is none",
+      "or_break": false,
+      "replace": [
+        [
+          "\"at\":\"2026-12-10T09:00:05Z\",\"chain_id\":",
+          "\"at\":\"yesterday\",\"chain_id\":"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: id",
+      "file": "sealed.jsonl",
+      "name": "an id in capitals",
+      "or_break": false,
+      "replace": [
+        [
+          "\"id\":\"00000000-0000-4000-8000-000000000005\",\"ix\"",
+          "\"id\":\"ABCDEF00-0000-4000-8000-000000000005\",\"ix\""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: id",
+      "file": "sealed.jsonl",
+      "name": "an id that is none",
+      "or_break": false,
+      "replace": [
+        [
+          "\"id\":\"00000000-0000-4000-8000-000000000005\",\"ix\"",
+          "\"id\":\"5\",\"ix\""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: kind",
+      "file": "sealed.jsonl",
+      "name": "an unknown kind",
+      "or_break": false,
+      "replace": [
+        [
+          "\"kind\":\"decision\",\"leases\":[\"l1\",\"l2\"],\"nonce\"",
+          "\"kind\":\"other\",\"leases\":[\"l1\",\"l2\"],\"nonce\""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: not a sealed envelope: decision",
+      "file": "sealed.jsonl",
+      "name": "an unknown decision",
+      "or_break": false,
+      "replace": [
+        [
+          "\"decision\":\"deny\",\"dek\"",
+          "\"decision\":\"maybe\",\"dek\""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: duplicate member \"decision\" at line 1 column 1056",
+      "file": "sealed.jsonl",
+      "name": "a member of the envelope twice",
+      "or_break": false,
+      "replace": [
+        [
+          "\"decision\":\"deny\",\"dek\"",
+          "\"decision\":\"allow\",\"decision\":\"deny\",\"dek\""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 10: invalid type: floating point `1.0`, expected u32",
+      "file": "sealed.jsonl",
+      "name": "a key record's version with a fraction",
+      "or_break": true,
+      "replace": [
+        [
+          "\"kek_version\":1,\"key_id\":\"default-d2\"",
+          "\"kek_version\":1.0,\"key_id\":\"default-d2\""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 10: invalid type: floating point `1.0`, expected u64",
+      "file": "sealed.jsonl",
+      "name": "a key record's epoch with an exponent",
+      "or_break": true,
+      "replace": [
+        [
+          "ff7e94e218dcdafd3f46e435604faa8\",\"epoch\":1",
+          "ff7e94e218dcdafd3f46e435604faa8\",\"epoch\":1e0"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 8: invalid type: floating point `0.0`, expected usize",
+      "file": "sealed.jsonl",
+      "name": "a denial's depth with a fraction",
+      "or_break": true,
+      "replace": [
+        [
+          "\"at\":\"2026-12-10T09:00:07Z\",\"chain_depth\":0",
+          "\"at\":\"2026-12-10T09:00:07Z\",\"chain_depth\":0.0"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 8: invalid type: floating point `-0.0`, expected usize",
+      "file": "sealed.jsonl",
+      "name": "a denial's depth below zero",
+      "or_break": true,
+      "replace": [
+        [
+          "\"at\":\"2026-12-10T09:00:07Z\",\"chain_depth\":0",
+          "\"at\":\"2026-12-10T09:00:07Z\",\"chain_depth\":-0"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 8: duplicate member \"chain_depth\" at line 1 column 263",
+      "file": "sealed.jsonl",
+      "name": "a clear record's member twice",
+      "or_break": false,
+      "replace": [
+        [
+          "\"at\":\"2026-12-10T09:00:07Z\",\"chain_depth\":0",
+          "\"at\":\"2026-12-10T09:00:07Z\",\"chain_depth\":0,\"chain_depth\":0"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 8: reserved member \"$serde_json::private::RawValue\" at line 1 column 202",
+      "file": "sealed.jsonl",
+      "name": "a clear record as a text in a reserved member",
+      "or_break": true,
+      "replace": [
+        [
+          "\"record\":{\"agents\":[],\"arguments_digest\":\"\",\"at\":\"2026-12-10T09:00:07Z\"",
+          "\"record\":{\"$serde_json::private::RawValue\":\"{}\"},\"was\":{\"agents\":[],\"arguments_digest\":\"\",\"at\":\"2026-12-10T09:00:07Z\""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 8: reserved member \"$serde_json::private::RawValue\" at line 1 column 409",
+      "file": "sealed.jsonl",
+      "name": "a list as a text in a reserved member",
+      "or_break": true,
+      "replace": [
+        [
+          "\"leases\":[\"lease-1\",\"lease-2\"]",
+          "\"leases\":{\"$serde_json::private::RawValue\":\"[\\\"lease-1\\\",\\\"lease-2\\\"]\"}"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 8: unexpected end of hex escape at line 1 column 285",
+      "file": "sealed.jsonl",
+      "name": "a denial's chain id that is no text",
+      "or_break": true,
+      "replace": [
+        [
+          "\"chain_id\":\"lease-1\",\"decision\":\"deny\",\"id\":\"00000000-0000-4000-8000-000000000007\"",
+          "\"chain_id\":\"\\ud800\",\"decision\":\"deny\",\"id\":\"00000000-0000-4000-8000-000000000007\""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: line 6: unexpected end of hex escape at line 1 column 1202",
+      "file": "sealed.jsonl",
+      "name": "an envelope's reason that is no text",
+      "or_break": true,
+      "replace": [
+        [
+          "\"reason\":\"policy_deny\",\"sealed\"",
+          "\"reason\":\"\\ud800\",\"sealed\""
+        ]
+      ],
+      "report": null
+    }
+  ]
+}

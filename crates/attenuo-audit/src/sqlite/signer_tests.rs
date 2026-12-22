@@ -1907,11 +1907,8 @@ fn the_unsigned_tail_is_updated_by_the_checkpoint_store() {
 #[test]
 fn a_record_that_loses_the_freed_slot_tries_again_until_the_budget() {
     use std::cell::Cell;
-    let entry = |r: attenuo_core::DecisionRecord| AuditEntry {
-        seq: 1,
-        prev_hash: crate::log::GENESIS_HASH.into(),
-        entry_hash: String::new(),
-        record: r,
+    let entry = |r: attenuo_core::DecisionRecord| {
+        AuditEntry::clear(1, crate::log::GENESIS_HASH.into(), r, String::new())
     };
     // Refused ten times, then taken.
     let refusals = Cell::new(10);

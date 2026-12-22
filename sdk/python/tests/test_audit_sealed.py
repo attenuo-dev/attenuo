@@ -1,0 +1,144 @@
+"""Offline verification of sealed entries, without any key.
+
+The files are in ``testdata/sealed-logs``. The Rust test ``sealed_logs`` of ``attenuo-audit``
+writes them, with ``verdicts.json`` (what the Rust verifier answers for each file and edit) and
+``clear-after-sealed.json`` (which clear records may follow a sealed entry).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import pytest
+import rfc8785
+
+from attenuo.audit import (
+    ENTRY_HASH_SEALED_VERSION,
+    ENTRY_HASH_VERSION,
+    ExportError,
+    ExportReport,
+    entry_hash,
+    verify_export,
+    verify_exports,
+)
+
+GOLDEN = Path(__file__).resolve().parents[3] / "testdata" / "sealed-logs"
+# Without the shared files this module fails to load: a skip would hide that nothing was checked.
+CASES: list[dict[str, Any]] = json.loads((GOLDEN / "verdicts.json").read_text())["cases"]
+RULE: dict[str, Any] = json.loads((GOLDEN / "clear-after-sealed.json").read_text())
+JWKS: dict[str, Any] = json.loads((GOLDEN / "jwks.json").read_text())
+
+
+def lines(file: str, *replace: tuple[str, str], drop: tuple[int, ...] = ()) -> list[str]:
+    """The lines of a file after each replacement (of the first occurrence), without the lines
+    ``drop`` names, from 1."""
+    text = (GOLDEN / file).read_text()
+    for old, new in replace:
+        assert old in text, f"{old} is not in {file}"
+        text = text.replace(old, new, 1)
+    return [line for n, line in enumerate(text.splitlines(), start=1) if n not in drop]
+
+
+def test_the_shared_files_hold_every_case() -> None:
+    assert len(CASES) > 40
+    assert len(RULE["cases"]) > 60
+
+
+@pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
+def test_each_shared_verdict_is_the_one_of_the_rust_verifier(case: dict[str, Any]) -> None:
+    text = lines(case["file"], *map(tuple, case["replace"]), drop=tuple(case["drop_lines"]))
+
+    def run() -> ExportReport:
+        return verify_export(
+            text,
+            checkpoint_public_keys=JWKS,
+            allow_unsigned_tail=case["allow_unsigned_tail"],
+            tenant=case["chain"],
+        )
+
+    if case["or_break"]:
+        with contextlib.suppress(ExportError):
+            assert not run().ok
+        return
+    if case["error"] is not None:
+        with pytest.raises(ExportError) as e:
+            run()
+        # A `null` member is refused by its type here, and by its spelling in Rust.
+        for why in ("not a sealed envelope: ", "unknown sealed format"):
+            if why in case["error"]:
+                assert str(e.value).endswith(case["error"].removeprefix("invalid audit export: "))
+        return
+    got = json.loads(json.dumps(asdict(run())))
+    chain = got.pop("chain")
+    want = {"sealed_entries": 0, **case["report"]}
+    assert got == want
+    assert (chain and chain["tenant"]) == case["chain"]
+
+
+def follows_a_sealed_entry(record: dict[str, Any]) -> bool:
+    """Whether a log with ``record`` right after its last sealed entry holds together. A record
+    with a number that cannot be hashed here does not."""
+    head = RULE["entries"]
+    seq, prev = head[-1]["seq"] + 1, head[-1]["entry_hash"]
+    try:
+        digest = entry_hash(seq, prev, record)
+    except rfc8785.IntegerDomainError:
+        digest = "0" * 64
+    entry = {"seq": seq, "prev_hash": prev, "record": record, "entry_hash": digest}
+    header = json.loads(lines("sealed.jsonl")[0]) | {"to": seq}
+    text = [json.dumps(header)]
+    text += [json.dumps({"type": "entry", **e}) for e in [*head, entry]]
+    report = verify_export(text, checkpoint_public_keys=JWKS, allow_unsigned_tail=True)
+    assert report.first_bad_seq in (None, seq), report
+    assert report.sealed_entries > 0
+    return report.first_bad_seq is None
+
+
+@pytest.mark.parametrize("case", RULE["cases"], ids=[c["name"] for c in RULE["cases"]])
+def test_each_clear_record_after_a_sealed_one_is_judged_as_in_rust(case: dict[str, Any]) -> None:
+    assert follows_a_sealed_entry(case["record"]) is case["may_follow"]
+
+
+def test_the_entry_hash_of_a_sealed_record_is_of_version_3() -> None:
+    entries = [json.loads(line) for line in lines("sealed.jsonl")[1:]]
+    entries = [e for e in entries if e["type"] == "entry"]
+    versions = set()
+    for e in entries:
+        version = ENTRY_HASH_SEALED_VERSION if "sealed" in e["record"] else ENTRY_HASH_VERSION
+        versions.add(version)
+        data = rfc8785.dumps([version, e["seq"], e["prev_hash"], e["record"]])
+        assert hashlib.sha256(data).hexdigest() == e["entry_hash"]
+        assert entry_hash(e["seq"], e["prev_hash"], e["record"]) == e["entry_hash"]
+    assert versions == {"attenuo-audit-entry-v2", "attenuo-audit-entry-v3"}
+
+
+def test_no_clear_entry_follows_a_sealed_one_of_an_earlier_file() -> None:
+    archive = lines("sealed-archive.jsonl")
+    whole = verify_exports([archive, lines("sealed-pruned.jsonl")], checkpoint_public_keys=JWKS)
+    assert whole.ok, whole
+    assert [f.sealed_entries for f in whole.files] == [1, 3]
+    # A clear entry in a file of its own holds together there, and not after the archive.
+    record = json.loads(lines("clear-after-sealed.jsonl")[12])["record"]
+    assert "sealed" not in record
+    last = json.loads(archive[5])
+    seq, prev = last["seq"] + 1, last["entry_hash"]
+    entry = {
+        "type": "entry",
+        "seq": seq,
+        "prev_hash": prev,
+        "record": record,
+        "entry_hash": entry_hash(seq, prev, record),
+    }
+    header = json.loads(archive[0]) | {"from": seq, "to": seq}
+    later = [json.dumps(header), json.dumps(entry)]
+    report = verify_exports([archive, later], checkpoint_public_keys=JWKS, allow_unsigned_tail=True)
+    assert all(f.ok for f in report.files) and not report.ok
+    assert [p.reason for p in report.links] == [
+        f"an earlier file holds a sealed entry, and the later file's entry at seq {seq} is in "
+        "the clear"
+    ]

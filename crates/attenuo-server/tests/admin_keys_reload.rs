@@ -385,6 +385,7 @@ fn record(i: usize, at: time::OffsetDateTime) -> DecisionRecord {
         tenant: None,
         tenancy: None,
         access: None,
+        encryption: None,
     }
 }
 
