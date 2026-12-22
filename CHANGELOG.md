@@ -19,6 +19,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ### Fixed
 
+- The proxy now closes an event stream as soon as it withholds an event that holds the upstream's credential ([ADR-0030](docs/decisions/0030-upstream-credentials.md)), on the listen stream and on a streamed `POST` answer. Before, the client got the `upstream_invalid_response` event at once, but the connection closed only when the upstream sent its next event.
 - Python and TypeScript SDKs: on an export of the default chain, `verify_export` / `verifyExport` now fail a record, a checkpoint or an anchor that names a tenant, and `cross_check` / `crossCheck` report one, as `attenuo audit verify` does. No server writes such a member in the default chain.
 - Python and TypeScript SDKs: the audit verifiers refuse `-0` where an unsigned integer is expected, as `attenuo audit verify` does. The Python verifiers now report a signed text with a lone surrogate as a signature that does not verify; before, `rfc8785.CanonicalizationError` was raised.
 - `attenuo audit verify --file`, `attenuo_audit::verify_export_in` and `verify_export_file_in` refuse an export of an imported chain whose header gives a `base_seq` the file contradicts: an entry at or below it, or a header anchor in the imported section at another seq.

@@ -4270,29 +4270,28 @@ struct EchoCheck {
 }
 
 /// `events` with [`EchoCheck`] applied: the first chunk that holds the secret is replaced by
-/// one JSON-RPC error event ([`secret_echo_error`]), and the stream ends there. Without a
-/// check, `events` as they are.
+/// one JSON-RPC error event ([`secret_echo_error`]), and the stream ends there: the upstream's
+/// body is dropped with the cut, whether or not it would send more. Without a check, `events`
+/// as they are.
 fn scan_events(events: Events, echo: Option<EchoCheck>) -> Events {
     let Some(echo) = echo else {
         return events;
     };
-    Box::pin(events.scan(false, move |cut, item| {
-        if *cut {
-            return futures_util::future::ready(None);
-        }
-        let out = match item {
+    let scanned = futures_util::stream::unfold(Some((events, echo)), |state| async move {
+        let (mut events, echo) = state?;
+        match events.next().await? {
             Ok(chunk) if echo.sender.echoes_secret(&chunk) => {
-                *cut = true;
                 if let Some(l) = &echo.strike {
                     l.cut();
                 }
                 report_secret_echo(&echo.server, echo.authorizer.as_ref());
-                Ok(Bytes::from(crate::sse::message_event(&secret_echo_error())))
+                let error = crate::sse::message_event(&secret_echo_error());
+                Some((Ok(Bytes::from(error)), None))
             }
-            other => other,
-        };
-        futures_util::future::ready(Some(out))
-    }))
+            item => Some((item, Some((events, echo)))),
+        }
+    });
+    Box::pin(scanned.fuse())
 }
 
 /// Log and count an upstream answer withheld because it holds one of the secrets searched for
