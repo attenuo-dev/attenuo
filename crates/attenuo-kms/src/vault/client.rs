@@ -224,10 +224,11 @@ pub enum ClientErrorKind {
 
 /// A failed request to Vault. Nothing of the request is written into its text. What the text
 /// quotes of the answer is the strings of its `errors` list, cut and cleaned, and of a redirect
-/// the scheme, host and port it names. Whoever answered wrote those, Vault or a proxy: an
-/// answer that repeats the request is quoted like any other by [`VaultClient::get`] and
-/// [`VaultClient::post`]. The key wrapper leaves the quote out when it repeats the start of the
-/// token or of the key it sent.
+/// the scheme, host and port it names. Whoever answered wrote those, Vault or a proxy. The quote
+/// is left out when it repeats the start of the token, or all of a token shorter than 16
+/// characters; the key wrapper also leaves it out when it repeats the start of the key it sent.
+/// Anything else of the request that an answer repeats is quoted: the body given to
+/// [`VaultClient::post`] is not looked for.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{detail}")]
 pub struct ClientError {
@@ -269,19 +270,25 @@ impl ClientError {
         &self.detail
     }
 
-    /// This error without what it quotes of the answer, if that repeats the start of one of
-    /// `secrets` (what the request held).
+    /// This error without what it quotes of the answer, if that repeats the first 16 characters
+    /// of one of `secrets` (what the request held), or all of a shorter one. An error with no
+    /// status quotes nothing.
     pub(crate) fn without(mut self, secrets: &[&str]) -> Self {
+        let Some(status) = self.status else {
+            return self;
+        };
+        let quoted = || {
+            let errors = self.errors.iter().flatten().map(String::as_str);
+            errors.chain([self.detail.as_str()])
+        };
         let repeats = secrets
             .iter()
-            .filter_map(|s| s.get(..16))
-            .any(|start| self.detail.contains(start));
+            .filter(|s| !s.is_empty())
+            .map(|s| s.get(..16).unwrap_or(s))
+            .any(|start| quoted().any(|text| text.contains(start)));
         if repeats {
             self.errors = self.errors.map(|_| vec!["(left out)".into()]);
-            self.detail = match self.status {
-                Some(status) => format!("HTTP {status}: (left out: it repeats the request)"),
-                None => "(left out: it repeats the request)".into(),
-            };
+            self.detail = format!("HTTP {status}: (left out: it repeats the request)");
         }
         self
     }
@@ -488,8 +495,9 @@ impl VaultClient {
     ///
     /// A [`ClientError`] for every answer that is not a `200`, and for none.
     pub async fn get(&self, path: &str) -> Result<Answer, ClientError> {
-        let req = self.request(reqwest::Method::GET, &self.base, path, &self.token())?;
-        send(req).await
+        let token = self.token();
+        let req = self.request(reqwest::Method::GET, &self.base, path, &token)?;
+        send(req, &token).await
     }
 
     /// `POST /v1/<mount>/<path>` with `body`, which is JSON text. The buffer is zeroed when the
@@ -499,8 +507,9 @@ impl VaultClient {
     ///
     /// As [`VaultClient::get`].
     pub async fn post(&self, path: &str, body: Zeroizing<Vec<u8>>) -> Result<Answer, ClientError> {
-        let req = self.request(reqwest::Method::POST, &self.base, path, &self.token())?;
-        send(with_body(req, body)).await
+        let token = self.token();
+        let req = self.request(reqwest::Method::POST, &self.base, path, &token)?;
+        send(with_body(req, body), &token).await
     }
 
     /// Make `call`, ending it at its deadline.
@@ -519,9 +528,7 @@ impl VaultClient {
         if let Some(body) = call.body {
             req = with_body(req, body);
         }
-        send(req)
-            .await
-            .map_err(|e| e.without(&[call.token.0.as_str()]))
+        send(req, call.token).await
     }
 
     fn request(
@@ -560,8 +567,13 @@ fn with_body(req: reqwest::RequestBuilder, body: Zeroizing<Vec<u8>>) -> reqwest:
         .body(bytes::Bytes::from_owner(body))
 }
 
+/// Send `req`, which holds `token`, and read the answer. No error repeats the token.
+async fn send(req: reqwest::RequestBuilder, token: &TokenInUse) -> Result<Answer, ClientError> {
+    answer(req).await.map_err(|e| e.without(&[&token.0]))
+}
+
 /// Send `req` and read the answer, mapping every failure to a [`ClientError`].
-async fn send(req: reqwest::RequestBuilder) -> Result<Answer, ClientError> {
+async fn answer(req: reqwest::RequestBuilder) -> Result<Answer, ClientError> {
     use ClientErrorKind as Kind;
     let mut resp = req.send().await.map_err(|e| {
         let kind = if e.is_timeout() {
@@ -757,6 +769,13 @@ mod tests {
         assert!(e.detail().starts_with("HTTP 400"));
         let plain = error("encryption key not found");
         assert_eq!(plain.clone().without(&[&secret, "", "short"]), plain);
+        // A short one is looked for whole: `encryption` is, and `encryption keys` is not.
+        let e = plain.clone().without(&["encryption"]);
+        assert!(!format!("{e:?} {e}").contains("encryption"), "{e:?}");
+        assert_eq!(plain.clone().without(&["encryption keys"]), plain);
+        // An error with no status quotes no answer.
+        let unanswered = ClientError::new(ClientErrorKind::Unavailable, "request failed: reset");
+        assert_eq!(unanswered.clone().without(&["reset"]), unanswered);
     }
 
     fn config<'a>(address: &'a str, token: &str) -> VaultClientConfig<'a> {

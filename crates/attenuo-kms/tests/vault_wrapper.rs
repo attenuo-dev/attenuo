@@ -53,7 +53,8 @@ use std::time::{Duration, Instant};
 
 use attenuo_kms::testing::ManualClock;
 use attenuo_kms::vault::{
-    VaultCheckError, VaultConfigError, VaultConnection, VaultSettings, VaultWrapper,
+    VaultCheckError, VaultClient, VaultClientConfig, VaultConfigError, VaultConnection,
+    VaultSettings, VaultWrapper,
 };
 use attenuo_kms::{
     CacheConfig, ErrorClass, KeyCache, KeyHandle, KeyPurpose, KeyWrapper, WrapContext, WrapError,
@@ -65,6 +66,7 @@ use fake_vault::wrap::{Fault, Ignores, Op};
 use fake_vault::{random_token, FakeVault, Mode};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::json;
+use zeroize::Zeroizing;
 
 const AT: &str = "[encryption.vault]";
 const CACHE: Duration = Duration::from_secs(300);
@@ -896,6 +898,48 @@ fn https_with_a_private_ca_and_a_namespace() {
             Err(VaultCheckError::Failed(e)) => assert_eq!(e.kind(), Kind::Unavailable, "{e}"),
             other => panic!("{other:?}"),
         }
+    }
+}
+
+/// An answer that repeats the token is not quoted by the requests the external signer makes
+/// either; Vault's own words are.
+#[test]
+fn no_error_of_the_client_repeats_the_token() {
+    let vault = FakeVault::start("transit", "issuer");
+    let client = VaultClient::new(VaultClientConfig {
+        section: AT,
+        carries: "every test",
+        address: &vault.address(),
+        mount: "transit",
+        namespace: None,
+        timeout: soon() - Instant::now(),
+        roots: None,
+        token: Zeroizing::new(vault.token()),
+        read_again: None,
+    })
+    .unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let errors = || {
+        runtime.block_on(async {
+            let body = Zeroizing::new(b"{}".to_vec());
+            [
+                client.get("keys/kek").await.unwrap_err(),
+                client.post("encrypt/kek", body).await.unwrap_err(),
+            ]
+        })
+    };
+    for op in [Op::ReadKey, Op::Encrypt] {
+        vault.set_fault(op, Some(Fault::Echo(403)));
+    }
+    for e in errors() {
+        assert!(!format!("{e} {e:?}").contains(&vault.token()[..16]), "{e}");
+        assert_eq!(e.status(), Some(403));
+    }
+    for op in [Op::ReadKey, Op::Encrypt] {
+        vault.set_fault(op, Some(vault_says(403, "permission denied")));
+    }
+    for e in errors() {
+        assert_eq!(e.detail(), "HTTP 403: permission denied");
     }
 }
 
