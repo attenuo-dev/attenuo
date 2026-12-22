@@ -268,6 +268,18 @@ fn vault_says(status: u16, text: &str) -> Fault {
     Fault::Errors(status, vec![text.to_owned()])
 }
 
+/// `errors` lists that are not Vault's: something in them is not a string.
+fn lists_of_others(words: &str) -> Vec<serde_json::Value> {
+    vec![
+        json!([{"status": "404"}]),
+        json!([5]),
+        json!([{}]),
+        json!([null]),
+        json!([words, {"status": "404"}]),
+        json!([5, words]),
+    ]
+}
+
 fn plaintext(text: &str) -> Fault {
     Fault::Raw(200, json!({"data": {"plaintext": text}}).to_string())
 }
@@ -352,6 +364,17 @@ fn every_failure_has_its_class() {
         (plaintext(&format!("*{}", &b64[1..])), Kind::BadResponse),
         (plaintext(&format!("{b64}\n")), Kind::BadResponse),
     ];
+    // Words of Vault's in a list that is not Vault's.
+    for (status, words) in [
+        (400, "encryption key not found"),
+        (403, "permission denied"),
+        (404, "encryption key not found"),
+    ] {
+        for errors in lists_of_others(words) {
+            let body = json!({ "errors": errors }).to_string();
+            cases.push((Fault::Raw(status, body), Kind::BadResponse));
+        }
+    }
     // Too many requests, a server that fails, sealed, a standby, not up to date.
     for status in [412, 429, 472, 473, 500, 501, 502, 503, 504] {
         cases.push((vault_says(status, "Vault is sealed"), Kind::Unavailable));
@@ -401,6 +424,12 @@ fn what_vault_answers_to_a_wrap_is_checked() {
     }
     fx.vault.set_fault(Op::Encrypt, None);
     // The key read before it.
+    for errors in lists_of_others("no such key") {
+        let body = json!({ "errors": errors }).to_string();
+        fx.vault.set_fault(Op::ReadKey, Some(Fault::Raw(404, body)));
+        let e = fx.kek.wrap(&random_key(), &mine, soon()).unwrap_err();
+        assert_eq!(e.kind(), Kind::BadResponse, "{errors}: {e}");
+    }
     for (fault, kind) in [
         (Fault::Errors(404, vec![]), Kind::KeyNotFound),
         (

@@ -222,8 +222,12 @@ pub enum ClientErrorKind {
     BadResponse,
 }
 
-/// A failed request to Vault. Its text holds no token and nothing of the request; what it
-/// quotes of the answer is only Vault's own `errors`, cut and cleaned.
+/// A failed request to Vault. Nothing of the request is written into its text. What the text
+/// quotes of the answer is the strings of its `errors` list, cut and cleaned, and of a redirect
+/// the scheme, host and port it names. Whoever answered wrote those, Vault or a proxy: an
+/// answer that repeats the request is quoted like any other by [`VaultClient::get`] and
+/// [`VaultClient::post`]. The key wrapper leaves the quote out when it repeats the start of the
+/// token or of the key it sent.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{detail}")]
 pub struct ClientError {
@@ -254,7 +258,8 @@ impl ClientError {
     }
 
     /// Vault's `errors` strings, each cut and cleaned; `None` when the answer was not of
-    /// Vault's form (a proxy's page, no body), so an empty list means that Vault gave none.
+    /// Vault's form (a proxy's page, no body, a list that holds anything but strings), so an
+    /// empty list means that Vault gave none.
     pub fn vault_errors(&self) -> Option<&[String]> {
         self.errors.as_deref()
     }
@@ -358,6 +363,9 @@ pub struct VaultClient {
     base: reqwest::Url,
     namespace: Option<HeaderValue>,
     token: Mutex<TokenInUse>,
+    /// Held while the token is read again and stored. `token` is not held meanwhile, so a
+    /// source that hangs holds up no request that does not read it too.
+    refreshing: Mutex<()>,
     read_again: Option<TokenReader>,
 }
 
@@ -434,6 +442,7 @@ impl VaultClient {
             base: url(&mount)?,
             namespace,
             token: Mutex::new(TokenInUse(Arc::new(token))),
+            refreshing: Mutex::new(()),
             read_again: c.read_again,
         })
     }
@@ -447,11 +456,16 @@ impl VaultClient {
     }
 
     /// Read the token again from its source, and use what was read from now on if it is a
-    /// token.
+    /// token. Calls made at once read one after the other, so that what is used is what the
+    /// last of them read.
     pub fn refresh_token(&self) -> TokenRefresh {
         let Some(read) = &self.read_again else {
             return TokenRefresh::NoSource;
         };
+        let _one_at_a_time = self
+            .refreshing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let raw = match read() {
             Ok(raw) => raw,
             Err(why) => return TokenRefresh::Failed(why),
@@ -628,22 +642,32 @@ async fn send(req: reqwest::RequestBuilder) -> Result<Answer, ClientError> {
     // Vault's `errors` are fixed words of its own ("permission denied"); they hold no token.
     // Still text from the network: cut and cleaned before it reaches a log line, an answer or
     // an audit record ([`error_list`], [`join_errors`]).
-    let errors = serde_json::from_slice::<Value>(&body)
+    let list = serde_json::from_slice::<Value>(&body)
         .ok()
-        .and_then(|v| error_list(&v));
-    let shown = join_errors(errors.as_deref().unwrap_or_default());
+        .and_then(|v| error_list(&v))
+        .unwrap_or_default();
     Err(ClientError {
         kind,
         status: Some(status.as_u16()),
-        errors,
-        detail: format!("HTTP {}: {shown}", status.as_u16()),
+        detail: format!("HTTP {}: {}", status.as_u16(), join_errors(&list.strings)),
+        errors: list.vaults_form.then_some(list.strings),
     })
 }
 
-/// The `errors` strings of a Vault answer: control characters (a newline, an escape sequence)
+/// The `errors` list of an answer.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ErrorList {
+    /// Its strings, for the text of an error.
+    strings: Vec<String>,
+    /// Whether it holds nothing but strings, as Vault's own always does. Only then does it say
+    /// anything of the key: a proxy's `[{"status":"404"}]` is not Vault's empty list.
+    vaults_form: bool,
+}
+
+/// The `errors` of a Vault answer: control characters (a newline, an escape sequence)
 /// each become a space, and each string is cut at [`MAX_ERROR_CHARS`], with `...` where it was
 /// cut. `None` when the answer has no `errors` list.
-fn error_list(doc: &Value) -> Option<Vec<String>> {
+fn error_list(doc: &Value) -> Option<ErrorList> {
     let clean = |s: &str| -> String {
         let mut out: String = s
             .chars()
@@ -656,7 +680,10 @@ fn error_list(doc: &Value) -> Option<Vec<String>> {
         out
     };
     let list = doc.get("errors")?.as_array()?;
-    Some(list.iter().filter_map(Value::as_str).map(clean).collect())
+    Some(ErrorList {
+        strings: list.iter().filter_map(Value::as_str).map(clean).collect(),
+        vaults_form: list.iter().all(Value::is_string),
+    })
 }
 
 /// `errors` joined with `; ` and cut at [`MAX_ERRORS_CHARS`], with `...` if it was cut.
@@ -676,7 +703,7 @@ mod tests {
     use serde_json::json;
 
     fn vault_errors(doc: &Value) -> String {
-        join_errors(&error_list(doc).unwrap_or_default())
+        join_errors(&error_list(doc).unwrap_or_default().strings)
     }
 
     /// Vault's `errors` reach a log line, an answer and an audit record only cut and without
@@ -695,8 +722,25 @@ mod tests {
         assert!(!all.chars().any(char::is_control));
         assert_eq!(vault_errors(&json!({"errors": "not a list"})), "");
         assert_eq!(vault_errors(&json!({})), "");
-        assert_eq!(error_list(&json!({"errors": []})), Some(Vec::new()));
         assert_eq!(error_list(&json!({})), None);
+    }
+
+    /// The text shows the strings of any list; only a list of nothing but strings is Vault's.
+    #[test]
+    fn a_list_with_anything_but_strings_is_not_vaults() {
+        for (errors, shown, vaults) in [
+            (json!([]), "", true),
+            (json!(["a", "b"]), "a; b", true),
+            (json!([{"status": "404"}]), "", false),
+            (json!([5]), "", false),
+            (json!([{}]), "", false),
+            (json!([null]), "", false),
+            (json!(["a", {"status": "404"}, "b"]), "a; b", false),
+        ] {
+            let list = error_list(&json!({ "errors": errors })).unwrap();
+            assert_eq!(list.vaults_form, vaults, "{errors}");
+            assert_eq!(join_errors(&list.strings), shown, "{errors}");
+        }
     }
 
     #[test]
@@ -793,5 +837,40 @@ mod tests {
 
         let fixed = VaultClient::new(config("https://vault.example", &one)).unwrap();
         assert_eq!(fixed.refresh_token(), TokenRefresh::NoSource);
+    }
+
+    /// A read that began before the token was replaced does not put the old one back after a
+    /// later read stored the new one.
+    #[test]
+    fn an_older_read_does_not_put_an_old_token_back() {
+        use std::sync::mpsc::channel;
+        let (old, new) = ("a".repeat(24), "b".repeat(24));
+        let source = Arc::new(Mutex::new(old.clone()));
+        let (began, first_began) = channel();
+        let (stored, second_stored) = channel::<()>();
+        let first = Mutex::new(Some((began, second_stored)));
+        let mut c = config("https://vault.example", &"c".repeat(24));
+        let read_from = Arc::clone(&source);
+        c.read_again = Some(Box::new(move || {
+            let read = read_from.lock().unwrap().clone();
+            let turn = first.lock().unwrap().take();
+            if let Some((began, second_stored)) = turn {
+                began.send(()).unwrap();
+                // The first read is slow: it ends after the second call, if that can end
+                // before it. When the calls take turns it cannot, and this wait runs out.
+                let _ = second_stored.recv_timeout(Duration::from_millis(500));
+            }
+            Ok(Zeroizing::new(read))
+        }));
+        let client = VaultClient::new(c).unwrap();
+        std::thread::scope(|s| {
+            let slow = s.spawn(|| client.refresh_token());
+            first_began.recv().unwrap();
+            new.clone_into(&mut source.lock().unwrap());
+            assert_eq!(client.refresh_token(), TokenRefresh::New);
+            let _ = stored.send(());
+            assert_eq!(slow.join().unwrap(), TokenRefresh::New);
+        });
+        assert!(client.token().same(&new), "the token read last is used");
     }
 }
