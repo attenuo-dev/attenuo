@@ -190,6 +190,28 @@ pub fn valid_node_id(node: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Whether `backend` names a KEK backend: 1 to 32 of `a-z 0-9 -`.
+pub(crate) fn valid_kek_backend(backend: &str) -> bool {
+    !backend.is_empty()
+        && backend.len() <= MAX_BACKEND
+        && backend
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Whether `reference` is a KEK reference: 1 to 512 characters, none of them NUL.
+pub(crate) fn valid_kek_ref(reference: &str) -> bool {
+    (1..=MAX_KEK_REF).contains(&reference.chars().count()) && !reference.contains('\0')
+}
+
+/// Whether `commitment` is 64 lowercase hex digits.
+pub(crate) fn valid_commitment(commitment: &str) -> bool {
+    commitment.len() == 64
+        && commitment
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn invalid(what: &str) -> AuditError {
     AuditError::Storage(format!("a key row's {what} is not of the stored form"))
 }
@@ -207,17 +229,10 @@ impl KeyRow {
         if !valid_key_id(&self.id) {
             return Err(invalid("id"));
         }
-        let backend_ok = !self.kek_backend.is_empty()
-            && self.kek_backend.len() <= MAX_BACKEND
-            && self
-                .kek_backend
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        if !backend_ok {
+        if !valid_kek_backend(&self.kek_backend) {
             return Err(invalid("KEK backend"));
         }
-        let refs = self.kek_ref.chars().count();
-        if refs == 0 || refs > MAX_KEK_REF || self.kek_ref.contains('\0') {
+        if !valid_kek_ref(&self.kek_ref) {
             return Err(invalid("KEK reference"));
         }
         if self.kek_version == 0 {
@@ -226,12 +241,7 @@ impl KeyRow {
         if self.wrapped.is_empty() || self.wrapped.len() > MAX_WRAPPED {
             return Err(invalid("wrapped key"));
         }
-        let commitment_ok = self.commitment.len() == 64
-            && self
-                .commitment
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if !commitment_ok {
+        if !valid_commitment(&self.commitment) {
             return Err(invalid("commitment"));
         }
         if let Some(node) = &self.claimed_by {

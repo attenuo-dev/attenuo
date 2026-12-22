@@ -60,20 +60,25 @@ header, so give the source store's keys apart and say where the import ended::
         imported_through=6120,
     )
 
+An entry may be sealed: its ``record`` is an envelope that holds what the record says as
+ciphertext. Its hash, its link, its clear header and the checkpoints over it are checked without
+the key, and ``sealed_entries`` counts such entries. What is sealed in them is not checked. After
+a sealed entry only the few clear records that say nothing of a call may follow; any other clear
+entry there fails the chain walk.
+
 A file that fails verification gives a report with ``ok == False``; a file that cannot be read
 as an export at all (no header, the wrong format, a filtered export, a line that is not JSON)
 raises :class:`ExportError`. The Ed25519 check needs the ``cryptography`` package
 (``pip install 'attenuo[verify]'``).
 
-Differences from the Rust check. The record is hashed as it appears in the file (Rust decodes it
-into its record type first, which drops members it does not know), and its members are not
-checked for their types. Duplicate object keys, ``NaN`` and ``Infinity`` are refused.
+Differences from the Rust check. The record is hashed as it appears in the file, and the members
+of a record in the clear are not checked for their names and types (Rust reports a member it does
+not know as a break). Duplicate object keys, ``NaN`` and ``Infinity`` are refused, as there.
 """
 
 from __future__ import annotations
 
 import base64
-import binascii
 import hashlib
 import json
 import os
@@ -85,9 +90,17 @@ from typing import Any
 
 import rfc8785
 
+from ._sealed import (
+    ENTRY_HASH_SEALED_VERSION,
+    b64url_decode,
+    envelope_problem,
+    is_sealed,
+    may_follow_sealed,
+)
 from .errors import AttenuoError
 
 __all__ = [
+    "ENTRY_HASH_SEALED_VERSION",
     "ENTRY_HASH_VERSION",
     "EXPORT_FORMAT",
     "EXPORT_FORMAT_V3",
@@ -168,7 +181,6 @@ _ANCHOR_FIELDS = (
     "signature",
 )
 _U64_MAX = 2**64 - 1
-_B64URL = re.compile(r"[A-Za-z0-9_-]*")
 _TENANT_NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
 
 
@@ -253,6 +265,9 @@ class ExportReport:
     bad_anchors: tuple[BadAnchor, ...] = field(default_factory=tuple)
     #: The chain the file was verified as; ``None`` for the default chain.
     chain: ExportChain | None = None
+    #: Of the entries that hold together, how many are sealed. What is sealed in them was not
+    #: checked: that needs the key.
+    sealed_entries: int = 0
 
 
 @dataclass(frozen=True)
@@ -380,11 +395,13 @@ class CrossCheckReport:
 
 def entry_hash(seq: int, prev_hash: str, record: Mapping[str, Any]) -> str:
     """SHA-256 (hex) of the RFC 8785 canonical JSON of
-    ``["attenuo-audit-entry-v2", seq, prev_hash, record]``."""
+    ``["attenuo-audit-entry-v2", seq, prev_hash, record]``, or of
+    ``["attenuo-audit-entry-v3", seq, prev_hash, record]`` when ``record`` is sealed (it has a
+    member ``sealed``)."""
     # `seq` is written by hand: `rfc8785` refuses integers beyond 2**53, the Rust side keeps
     # their digits (a u64 seq).
     data = b"[%s,%d,%s,%s]" % (
-        rfc8785.dumps(ENTRY_HASH_VERSION),
+        rfc8785.dumps(ENTRY_HASH_SEALED_VERSION if is_sealed(record) else ENTRY_HASH_VERSION),
         seq,
         rfc8785.dumps(prev_hash),
         rfc8785.dumps(dict(record)),
@@ -454,8 +471,10 @@ def verify_exports(
     link: both hold entries, the seqs are contiguous, the later file's first ``prev_hash`` is
     the earlier file's last entry hash, the earlier file has a checkpoint at its last seq naming
     that hash, and an anchor in the later file's header, if present, names the earlier file's
-    end. ``from_genesis`` and ``from_anchor`` say where the set starts: neither is set when the
-    first file starts at a later seq without an anchor, so entries before it are not covered.
+    end, and no entry is in the clear after a sealed entry of an earlier file, but the few
+    records that may be. ``from_genesis`` and ``from_anchor`` say where the set starts: neither
+    is set when the first file starts at a later seq without an anchor, so entries before it are
+    not covered.
 
     ``tenant``, ``platform``, ``source_public_keys`` and ``imported_through`` are those of
     :func:`verify_export` and apply to every file. The files must name one chain in one form.
@@ -514,6 +533,7 @@ def _link(
     parsed: list[tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]],
 ) -> list[LinkProblem]:
     out: list[LinkProblem] = []
+    sealed = False
     for i in range(len(parsed) - 1):
         (a_header, a_entries, a_cps), (b_header, b_entries, _) = parsed[i], parsed[i + 1]
 
@@ -525,6 +545,13 @@ def _link(
             fail(
                 f"the files are of different chains or forms: the earlier names {a_name}, the "
                 f"later {b_name}"
+            )
+        sealed = sealed or any(is_sealed(e["record"]) for e in a_entries)
+        clear = next((e for e in b_entries if not _may_follow(e)), None) if sealed else None
+        if clear is not None:
+            fail(
+                "an earlier file holds a sealed entry, and the later file's entry at seq "
+                f"{clear['seq']} is in the clear"
             )
         if not a_entries or not b_entries:
             fail(
@@ -618,6 +645,7 @@ def _verify_parsed(
     ok_count = 0
     last_ok: int | None = None
     first_bad: int | None = None
+    sealed = 0
     expected_seq, expected_prev = 1, genesis_hash
     if start_anchor is not None:
         expected_seq = start_anchor["through_seq"] + 1
@@ -632,12 +660,14 @@ def _verify_parsed(
             and e["prev_hash"] == expected_prev
             and _names_its_chain(chain, e)
             and _hash_matches(e)
+            and (sealed == 0 or _may_follow(e))
         )
         if not good:
             first_bad = e["seq"]
             break
         last_ok = e["seq"]
         ok_count += 1
+        sealed += is_sealed(e["record"])
         if e["seq"] in wanted:
             ok_hashes[e["seq"]] = e["entry_hash"]
         expected_seq, expected_prev = e["seq"] + 1, e["entry_hash"]
@@ -729,6 +759,7 @@ def _verify_parsed(
         pruned_through=start_anchor["through_seq"] if start_anchor is not None else None,
         anchors=0 if anchor is None else 1,
         bad_anchors=tuple(bad_anchors),
+        sealed_entries=sealed,
     )
     return replace(report, chain=chain.report(_form_signed(chain, (report,))))
 
@@ -1417,6 +1448,12 @@ def _imported_by_own_key(chain: _Chain, keys: _Keys, seq: int, kid: str) -> str 
 # ---- parsing ------------------------------------------------------------------------------
 
 
+def _may_follow(e: dict[str, Any]) -> bool:
+    """Whether ``e`` may stand after a sealed entry: it is sealed too, or one of the clear
+    records that may."""
+    return is_sealed(e["record"]) or may_follow_sealed(e["record"])
+
+
 def _hash_matches(e: dict[str, Any]) -> bool:
     try:
         return bool(entry_hash(e["seq"], e["prev_hash"], e["record"]) == e["entry_hash"])
@@ -1634,6 +1671,12 @@ def _entry(e: Any, where: str) -> dict[str, Any]:
     _need(e, where, seq="uint", prev_hash="str", entry_hash="str")
     if not isinstance(e.get("record"), dict):
         raise ExportError(f"{where}: `record` must be an object")
+    if is_sealed(e["record"]):
+        problem = envelope_problem(
+            e["record"], lambda name: name == _PLATFORM or _name_problem(name) is None
+        )
+        if problem is not None:
+            raise ExportError(f"{where}: {problem}")
     return e
 
 
@@ -1646,19 +1689,6 @@ def _checkpoint(c: Any, where: str) -> dict[str, Any]:
 
 
 # ---- checkpoints --------------------------------------------------------------------------
-
-
-def _b64url_decode(text: str) -> bytes | None:
-    """Strict unpadded base64url: no padding, no stray characters, no non-zero trailing bits."""
-    if not _B64URL.fullmatch(text) or len(text) % 4 == 1:
-        return None
-    try:
-        raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
-    except (binascii.Error, ValueError):
-        return None
-    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode() != text:
-        return None
-    return raw
 
 
 @dataclass(frozen=True)
@@ -1725,7 +1755,7 @@ def _load_keys(src: Mapping[str, Any]) -> dict[str, bytes]:
 
 
 def _raw_key(kid: str, v: Any) -> bytes:
-    raw = _b64url_decode(v) if isinstance(v, str) else bytes(v) if isinstance(v, bytes) else None
+    raw = b64url_decode(v) if isinstance(v, str) else bytes(v) if isinstance(v, bytes) else None
     if raw is None or len(raw) != 32:
         raise ExportError(f"key `{kid}`: an Ed25519 public key is 32 bytes (raw, or base64url)")
     # Under a key of small order some signatures verify for every message.
@@ -1808,10 +1838,15 @@ def _check_prune_record(a: Mapping[str, Any], e: Mapping[str, Any]) -> str | Non
     """``None`` when ``e`` is the anchor's prune record: at ``prune_seq``, hashing to
     ``prune_entry_hash`` (the file's hash, which the chain walk checks), an allowed admin record
     of :data:`PRUNE_TOOL` by the server, whose ``arguments_digest`` is that of the anchor's
-    values."""
+    values. Of a sealed entry, only that it is an allowed admin record is checked besides the
+    hash, which the anchor's signature covers."""
     r = e["record"]
     if e["seq"] != a["prune_seq"] or e["entry_hash"] != a["prune_entry_hash"]:
         return "the entry at prune_seq does not hash to prune_entry_hash"
+    if is_sealed(r):
+        if r["kind"] == "admin" and r["decision"] == "allow":
+            return None
+        return "the sealed entry at prune_seq is not an allowed admin record"
     if (
         r.get("kind") != "admin"
         or r.get("tool") != PRUNE_TOOL
@@ -1868,7 +1903,7 @@ def _verify_signed(
     except rfc8785.CanonicalizationError:
         # Text with a lone surrogate has no canonical JSON, so nothing can have signed it.
         return "signature does not verify"
-    sig = _b64url_decode(signed["signature"])
+    sig = b64url_decode(signed["signature"])
     ctx = context.encode()
     try:
         Ed25519PublicKey.from_public_bytes(key).verify(

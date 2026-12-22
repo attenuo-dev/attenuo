@@ -106,6 +106,14 @@ impl CheckpointTx for MemoryChain {
     fn newest_anchor(&mut self) -> Result<Option<StoredAnchor>, AuditError> {
         Ok(self.anchors.last_key_value().map(|(_, a)| a.clone()))
     }
+
+    fn first_sealed_row(&mut self, after: u64, through: u64) -> Result<Option<u64>, AuditError> {
+        Ok(self
+            .entries
+            .range(after + 1..=through)
+            .find(|(_, (e, _))| e.is_sealed())
+            .map(|(seq, _)| *seq))
+    }
 }
 
 impl PruneTx for MemoryChain {

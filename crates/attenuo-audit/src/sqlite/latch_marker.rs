@@ -196,6 +196,7 @@ pub(super) fn acknowledgement_record(info: &SingleWriterInfo) -> DecisionRecord 
         tenant: None,
         tenancy: None,
         access: None,
+        encryption: None,
     }
 }
 
