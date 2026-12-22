@@ -403,7 +403,9 @@ impl Anchor {
 
     /// Check an entry that claims to be this anchor's prune record: at `prune_seq`, hashing
     /// to `prune_entry_hash`, an `admin` record of [`PRUNE_TOOL`] by the server, allowed, whose
-    /// `arguments_digest` is that of the anchor's values.
+    /// `arguments_digest` is that of the anchor's values. Of a sealed entry, only that it is
+    /// an allowed admin record is checked besides the hash: its tool and its digest are sealed.
+    /// The anchor's signature covers `prune_entry_hash`, so the entry is the one signed for.
     ///
     /// # Errors
     ///
@@ -412,6 +414,13 @@ impl Anchor {
         let r = &e.record;
         if e.seq != self.prune_seq || e.entry_hash != self.prune_entry_hash {
             return Err("the entry at prune_seq does not hash to prune_entry_hash".into());
+        }
+        if e.is_sealed() {
+            return if r.kind == attenuo_core::RecordKind::Admin && r.decision.is_allow() {
+                Ok(())
+            } else {
+                Err("the sealed entry at prune_seq is not an allowed admin record".into())
+            };
         }
         if r.kind != attenuo_core::RecordKind::Admin
             || r.tool != PRUNE_TOOL
@@ -981,6 +990,15 @@ pub struct SignedVerifyReport {
     /// window does not, and neither does the unsigned tail. Facts only: it never changes `ok`.
     #[serde(default)]
     pub widest_checkpoint_gap: Option<CheckpointGap>,
+    /// Of the entries that hold together, how many are sealed (ADR-0040). Their hashes, links,
+    /// clear headers and checkpoints were checked, not what is sealed in them: that needs the
+    /// key. Left out of the JSON when there is none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sealed_entries: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// A stretch of entries with no verified checkpoint inside it: the entries after `after_seq`
@@ -1125,9 +1143,11 @@ where
     let mut hashes: HashMap<u64, String> = HashMap::new();
     let mut last_seq = None;
     let mut ok_count = 0u64;
+    let mut sealed_entries = 0u64;
     let walked = walk_entries(chain, entries, start.expected_first(chain), |e| {
         last_seq = Some(e.seq);
         ok_count += 1;
+        sealed_entries += u64::from(e.is_sealed());
         if wanted.contains_key(&e.seq) {
             hashes.insert(e.seq, e.entry_hash.clone());
         }
@@ -1196,6 +1216,7 @@ where
         bad_anchors: Vec::new(),
         // A start with no verified checkpoint after it closes no stretch.
         widest_checkpoint_gap: widest_gap(points),
+        sealed_entries,
     })
 }
 

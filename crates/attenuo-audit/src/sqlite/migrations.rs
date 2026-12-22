@@ -1164,8 +1164,7 @@ ALTER TABLE tenant_export_cursors_v21 RENAME TO tenant_export_cursors;
 /// - The export cursor tables made again ([`WRAPPED_BLIND_KEY_SCHEMA`]), a few rows each.
 ///
 /// SQLite has no hash function, so no trigger checks the v3 hash of a sealed entry, as none
-/// checks v2. No verify computes v3 yet either: that comes with the code that writes sealed
-/// entries.
+/// checks v2. Every verify computes v3 for a sealed row; nothing writes one yet.
 fn v21_customer_keys(conn: &Connection) -> Result<(), AuditError> {
     let twice: Option<(Option<String>, String)> = conn
         .query_row(
