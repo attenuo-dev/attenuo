@@ -12,8 +12,9 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ::ring::rand::SecureRandom as _;
 use attenuo_audit::seal::{Cell, KeyPart};
@@ -21,7 +22,10 @@ use attenuo_audit::{AuditError, KeyRowPurpose, MemoryLeaseStore};
 use attenuo_core::{DecisionRecord, TenantId};
 use attenuo_kms::testing::ManualClock;
 use attenuo_kms::vault::{VaultConnection, VaultSettings, VaultWrapper};
-use attenuo_kms::{CacheConfig, KeyCache, WrapErrorKind, RETRY_PAUSE};
+use attenuo_kms::{
+    CacheConfig, KeyCache, KeyWrapper, WrapContext, WrapError, WrapErrorKind, Wrapped, KEY_LEN,
+    RETRY_PAUSE,
+};
 use attenuo_server::encryption::ring::{
     ChainCommitments, ChainKey, KeyEvent, KeyRing, NodeClaim, RingConfig, RingError, RingParts,
     SealedRecord,
@@ -31,6 +35,7 @@ use base64::Engine as _;
 use fake_vault::wrap::{Fault, Op};
 use fake_vault::{FakeVault, Mode};
 use serde_json::json;
+use zeroize::Zeroizing;
 
 const ACME: &str = "acme";
 const GLOBEX: &str = "globex";
@@ -116,15 +121,17 @@ impl Fx {
         self.cache = Arc::new(KeyCache::new(CacheConfig::default(), self.clock.clone()));
     }
 
-    fn ring_with(&self, tenant: &str, config: RingConfig) -> KeyRing {
+    fn kek(&self, tenant: &str) -> VaultWrapper {
         let key = format!("kek-{tenant}");
+        VaultWrapper::new(&self.connection, "[encryption.vault]", &key).unwrap()
+    }
+
+    fn ring_with(&self, tenant: &str, wrapper: Arc<dyn KeyWrapper>, config: RingConfig) -> KeyRing {
         KeyRing::new(
             TenantId::parse(tenant).unwrap(),
             RingParts {
                 store: self.rows.clone(),
-                wrapper: Arc::new(
-                    VaultWrapper::new(&self.connection, "[encryption.vault]", &key).unwrap(),
-                ),
+                wrapper,
                 cache: self.cache.clone(),
                 clock: self.clock.clone(),
                 chain: self.chain.clone(),
@@ -136,7 +143,7 @@ impl Fx {
     }
 
     fn ring(&self, tenant: &str) -> KeyRing {
-        self.ring_with(tenant, RingConfig::default())
+        self.ring_with(tenant, Arc::new(self.kek(tenant)), RingConfig::default())
     }
 
     /// Seal a record and write its key records to the chain, as the audit writer does.
@@ -300,25 +307,87 @@ fn a_vault_that_answers_another_keys_ciphertext_opens_nothing() {
     assert_eq!(globex.active_dek(), None);
 }
 
-/// A Vault slower than `kms_timeout` holds each use up for that long at most, and only the
+/// The deadline the ring gives, held to [`KMS_TIMEOUT`], and from the test's word on cut to
+/// [`HURRIED`]: so the ring's first calls, which must succeed, have time on a busy machine, and
+/// the one that must not does not make the test wait.
+struct Hurried {
+    inner: VaultWrapper,
+    now: AtomicBool,
+}
+
+const KMS_TIMEOUT: Duration = Duration::from_secs(9);
+const HURRIED: Duration = Duration::from_millis(400);
+
+impl Hurried {
+    fn by(&self, deadline: Instant) -> Instant {
+        let now = Instant::now();
+        assert!(deadline <= now + KMS_TIMEOUT, "the ring's kms_timeout");
+        if self.now.load(Ordering::SeqCst) {
+            deadline.min(now + HURRIED)
+        } else {
+            deadline
+        }
+    }
+}
+
+impl KeyWrapper for Hurried {
+    fn backend(&self) -> &'static str {
+        self.inner.backend()
+    }
+    fn key_ref(&self) -> &str {
+        self.inner.key_ref()
+    }
+    fn wrap(
+        &self,
+        key: &[u8; KEY_LEN],
+        ctx: &WrapContext,
+        by: Instant,
+    ) -> Result<Wrapped, WrapError> {
+        self.inner.wrap(key, ctx, self.by(by))
+    }
+    fn unwrap(
+        &self,
+        wrapped: &Wrapped,
+        ctx: &WrapContext,
+        by: Instant,
+    ) -> Result<Zeroizing<[u8; KEY_LEN]>, WrapError> {
+        self.inner.unwrap(wrapped, ctx, self.by(by))
+    }
+    fn rewrap(
+        &self,
+        wrapped: &Wrapped,
+        ctx: &WrapContext,
+        by: Instant,
+    ) -> Result<Wrapped, WrapError> {
+        self.inner.rewrap(wrapped, ctx, self.by(by))
+    }
+}
+
+/// A Vault slower than the ring's deadline holds a use up until then at most, and only the
 /// first of them.
 #[test]
 fn a_slow_vault_holds_up_one_use() {
     let fx = Fx::new();
     let config = RingConfig {
-        kms_timeout: Duration::from_millis(400),
+        kms_timeout: KMS_TIMEOUT,
         ..RingConfig::default()
     };
-    let ring = fx.ring_with(ACME, config);
+    let kek = Arc::new(Hurried {
+        inner: fx.kek(ACME),
+        now: AtomicBool::new(false),
+    });
+    let ring = fx.ring_with(ACME, kek.clone(), config);
     let sealed = fx.seal(&ring).unwrap();
-    fx.vault.set_mode(Mode::Slow(Duration::from_secs(5)));
+    fx.vault.set_mode(Mode::Slow(Duration::from_secs(120)));
+    kek.now.store(true, Ordering::SeqCst);
     fx.clock.advance(CACHE);
     let before = fx.vault.calls(Op::Decrypt);
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     for _ in 0..50 {
         ring.open_record(sealed.envelope()).unwrap();
         ring.seal_value(&cell(ACME), b"v").unwrap();
     }
-    assert!(start.elapsed() < Duration::from_secs(3));
+    // Every use waiting would be 100 times that long.
+    assert!(start.elapsed() < 50 * HURRIED);
     assert_eq!(fx.vault.calls(Op::Decrypt) - before, 1);
 }

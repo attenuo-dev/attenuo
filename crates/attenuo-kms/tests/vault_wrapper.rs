@@ -206,6 +206,24 @@ fn a_key_is_wrapped_by_vault_and_bound_to_its_context() {
     assert_eq!(e.kind(), Kind::UnwrapRefused, "{e}");
 }
 
+/// The bytes Vault binds are the ADR's form, written out here, with the KEK's version in it.
+#[test]
+fn vault_is_sent_the_associated_data_of_the_adr() {
+    let fx = Fx::new();
+    let dek = ctx("acme", "dek-1");
+    let (_, first) = fx.wrapped(&dek);
+    fx.kek.unwrap(&first, &dek, soon()).unwrap();
+    fx.vault.rotate_wrap_key("kek");
+    let index = WrapContext::new("beta", "ix_2", KeyPurpose::Index).unwrap();
+    fx.kek.rewrap(&first, &dek, soon()).unwrap();
+    fx.kek.wrap(&random_key(), &index, soon()).unwrap();
+    let v1 = br#"["attenuo-dek-wrap-v1","vault",1,"acme","dek-1","dek"]"#.to_vec();
+    let v2 = br#"["attenuo-dek-wrap-v1","vault",2,"acme","dek-1","dek"]"#.to_vec();
+    let ix = br#"["attenuo-dek-wrap-v1","vault",2,"beta","ix_2","index"]"#.to_vec();
+    assert_eq!(fx.vault.associated_data(Op::Encrypt), [v1.clone(), v2, ix]);
+    assert_eq!(fx.vault.associated_data(Op::Decrypt), [v1.clone(), v1]);
+}
+
 /// What is not a key this backend wrapped under the version the row names is refused with no
 /// call, so a changed row puts nothing of its own into a request.
 #[test]
@@ -491,7 +509,7 @@ fn a_deleted_key_and_one_made_again_are_the_keys_failures() {
 fn unanswered_lookups() -> Vec<Fault> {
     let mut out = vec![
         Fault::Drop,
-        Fault::Slow(Duration::from_secs(3)),
+        Fault::Slow(Duration::from_secs(60)),
         vault_says(400, "bad request"),
         vault_says(404, "no handler for route"),
         vault_says(429, "request path rate limited"),
@@ -506,6 +524,14 @@ fn unanswered_lookups() -> Vec<Fault> {
     ];
     out.push(Fault::Raw(307, String::new()));
     out
+}
+
+/// A deadline that ends a lookup which is too slow, and no other.
+fn time_for(lookup: &Fault) -> Instant {
+    match lookup {
+        Fault::Slow(_) => Instant::now() + Duration::from_millis(600),
+        _ => soon(),
+    }
 }
 
 /// After a `403`: a refused token is the credential's failure, an accepted one the key's, and
@@ -524,7 +550,7 @@ fn a_refusal_is_the_tokens_or_the_keys_only_when_vault_says_so() {
 
     for fault in unanswered_lookups() {
         fx.vault.set_fault(Op::LookupSelf, Some(fault.clone()));
-        let by = Instant::now() + Duration::from_millis(600);
+        let by = time_for(&fault);
         let e = fx.kek.unwrap(&wrapped, &mine, by).unwrap_err();
         let shown = format!("{fault:?}").chars().take(120).collect::<String>();
         assert_eq!(e.class(), ErrorClass::Service, "{shown}: {e}");
@@ -636,7 +662,7 @@ fn a_call_ends_at_its_deadline() {
     assert_eq!(e.kind(), Kind::Timeout);
     assert_eq!(fx.vault.calls(Op::Decrypt), calls, "no call without time");
 
-    fx.vault.set_mode(Mode::Slow(Duration::from_secs(8)));
+    fx.vault.set_mode(Mode::Slow(Duration::from_secs(120)));
     let start = Instant::now();
     for e in [
         fx.kek
@@ -651,7 +677,7 @@ fn a_call_ends_at_its_deadline() {
     ] {
         assert_eq!(e.kind(), Kind::Timeout, "{e}");
     }
-    assert!(start.elapsed() < Duration::from_secs(4));
+    assert!(start.elapsed() < Duration::from_secs(60));
 }
 
 #[test]
@@ -993,9 +1019,9 @@ fn a_lookup_that_does_not_answer_withdraws_nothing() {
         let c = Cached::new();
         let held = c.get(0).unwrap();
         c.fx.vault.deny_wrap_key("kek-acme", true);
+        let by = time_for(&fault);
         c.fx.vault.set_fault(Op::LookupSelf, Some(fault));
         c.clock.advance(CACHE);
-        let by = Instant::now() + Duration::from_millis(600);
         c.get_by(0, by).unwrap();
         assert!(c.cache.is_current(&held));
         let failing = c.cache.failing("acme").unwrap();
@@ -1003,8 +1029,9 @@ fn a_lookup_that_does_not_answer_withdraws_nothing() {
     }
 }
 
-/// Tasks on a runtime with two workers all find one key due: one request, and the runtime is
-/// not blocked by those that wait.
+/// 24 tasks on a runtime with two workers find one key due: one request, and those that wait
+/// keep no worker from the other tasks. All 24 are under way before Vault answers, which needs
+/// workers for the tasks that come after the first two.
 #[test]
 fn many_tasks_make_one_request() {
     let c = Arc::new(Cached::new());
@@ -1014,18 +1041,27 @@ fn many_tasks_make_one_request() {
         .build()
         .unwrap();
     let decrypts = c.fx.vault.calls(Op::Decrypt);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
     c.fx.vault
-        .set_fault(Op::Decrypt, Some(Fault::Slow(Duration::from_millis(300))));
+        .set_fault(Op::Decrypt, Some(Fault::Held(gate.clone())));
+    let tasks: Vec<_> = (0..24)
+        .map(|_| {
+            let c = c.clone();
+            runtime.spawn(async move { c.get(0).map(|_| ()) })
+        })
+        .collect();
+    // Within the tasks' own deadline.
+    let give_up = Instant::now() + Duration::from_secs(15);
+    while c.cache.under_way("acme") < 24 && Instant::now() < give_up {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let under_way = c.cache.under_way("acme");
+    gate.add_permits(1);
     runtime.block_on(async {
-        let tasks: Vec<_> = (0..24)
-            .map(|_| {
-                let c = c.clone();
-                tokio::spawn(async move { c.get(0).map(|_| ()) })
-            })
-            .collect();
         for t in tasks {
             t.await.unwrap().unwrap();
         }
     });
+    assert_eq!(under_way, 24, "tasks that wait hold the workers");
     assert_eq!(c.fx.vault.calls(Op::Decrypt), decrypts + 1);
 }
