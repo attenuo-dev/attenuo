@@ -16,8 +16,8 @@
 //! key. After a `403`, which Vault gives for a dead token and for a refused key alike, the
 //! token file is read again, then `auth/token/lookup-self` is asked with the token that was
 //! refused: refused too, it is the credential; answered, the request is made once more, and a
-//! second `403` means the key. Anything else, an unanswered `lookup-self` included, says that
-//! Vault could not be used.
+//! second `403` means the key, unless one of the two said that the token is not valid.
+//! Anything else, an unanswered `lookup-self` included, says that Vault could not be used.
 
 use std::fmt;
 use std::future::Future;
@@ -679,15 +679,19 @@ impl Key {
         match self.try_ask(op, body, &token, by).await {
             Ok(answer) => Ok(answer),
             Err(e) if e.kind() == ClientErrorKind::Denied => {
-                let kind = if says(&refused, "permission denied") && says(&e, "permission denied") {
-                    WrapErrorKind::KeyDenied
+                let (kind, note) = if [&refused, &e].into_iter().any(denies_the_token) {
+                    // One node of Vault knows the token and another does not (it was revoked
+                    // or made a moment ago). That is about the credential, whoever asks next.
+                    (
+                        WrapErrorKind::CredentialRefused,
+                        "Vault called the token invalid, and knew it when asked about it",
+                    )
+                } else if denies(&refused) && denies(&e) {
+                    (WrapErrorKind::KeyDenied, "the token itself is accepted")
                 } else {
-                    WrapErrorKind::BadResponse
+                    (WrapErrorKind::BadResponse, "the token itself is accepted")
                 };
-                Err(self.error(
-                    kind,
-                    format!("{op}: {} (the token itself is accepted)", e.detail()),
-                ))
+                Err(self.error(kind, format!("{op}: {} ({note})", e.detail())))
             }
             Err(e) => Err(self.place(op, &e)),
         }
@@ -816,12 +820,29 @@ fn says(e: &ClientError, words: &str) -> bool {
         .is_some_and(|l| l.iter().any(|s| s.contains(words)))
 }
 
+/// Whether `e` is Vault's refusal by policy. It is always a `403`; a `401` is not Vault's.
+fn denies(e: &ClientError) -> bool {
+    e.status() == Some(403) && says(e, "permission denied")
+}
+
+/// Whether `e` says that Vault does not know the token. From Vault 1.17 on the refusal of a
+/// token that is dead or unknown holds both "permission denied" and "invalid token"; an older
+/// Vault says "permission denied" alone, or "bad token" where it looks the token up.
+fn denies_the_token(e: &ClientError) -> bool {
+    says(e, "invalid token") || says(e, "bad token")
+}
+
 /// What a `400` says. Only the words Vault has for a key that is gone, a version that is
 /// disabled and a wrapped key that does not open are taken as such. Any other `400` is about
 /// a request Vault did not understand (another version of Vault, a proxy): it says nothing
 /// about the key, so it withdraws nothing, and the cached keys end at their bound.
 fn refusal(e: &ClientError) -> WrapErrorKind {
-    if says(e, "encryption key not found") || says(e, "no such key version") {
+    if says(e, "version is too new") {
+        // "invalid ciphertext: version is too new" comes from a node that has not seen a
+        // rotation yet, or from a Vault restored from before it. The key is as good as it was.
+        // Only this row is meant, so it is the kind that pauses one row.
+        WrapErrorKind::BadResponse
+    } else if says(e, "encryption key not found") || says(e, "no such key version") {
         WrapErrorKind::KeyNotFound
     } else if says(e, "version is disallowed by policy (too old)") {
         WrapErrorKind::KeyDisabled

@@ -312,8 +312,13 @@ fn every_failure_has_its_class() {
             Kind::UnwrapRefused,
         ),
         (
-            vault_says(400, "invalid ciphertext: version is too new"),
+            vault_says(400, "invalid ciphertext: could not decode base64"),
             Kind::UnwrapRefused,
+        ),
+        // A node that has not seen a rotation yet, or a Vault restored from before it.
+        (
+            vault_says(400, "invalid ciphertext: version is too new"),
+            Kind::BadResponse,
         ),
         // Any other `400`.
         (
@@ -339,6 +344,8 @@ fn every_failure_has_its_class() {
             Kind::BadResponse,
         ),
         (vault_says(401, "who are you"), Kind::BadResponse),
+        // Vault refuses with a `403`, never with a `401`.
+        (vault_says(401, "permission denied"), Kind::BadResponse),
         // Not an answer.
         (Fault::Raw(200, String::new()), Kind::BadResponse),
         (Fault::Raw(200, "{}".into()), Kind::BadResponse),
@@ -538,6 +545,50 @@ fn a_refusal_is_the_tokens_or_the_keys_only_when_vault_says_so() {
     assert_eq!(e.kind(), Kind::CredentialRefused, "{e}");
     let e = fx.kek.wrap(&key, &mine, soon()).unwrap_err();
     assert_eq!(e.kind(), Kind::CredentialRefused, "{e}");
+}
+
+/// A dead token that one node of Vault still knows: `lookup-self` answers, and the key's own
+/// request is refused in the words for a token. That is the credential's failure, whichever of
+/// the two refusals says so and in the words of either age of Vault.
+#[test]
+fn a_token_that_one_node_calls_invalid_withdraws_nothing() {
+    let policy = || vault_says(403, "1 error occurred:\n\t* permission denied\n\n");
+    let bad = || vault_says(403, "bad token");
+    for (first, second) in [
+        (Fault::DeadToken, Fault::DeadToken),
+        (Fault::DeadToken, policy()),
+        (policy(), Fault::DeadToken),
+        (bad(), policy()),
+        (policy(), bad()),
+    ] {
+        let c = Cached::new();
+        let held = c.get(0).unwrap();
+        let shown = format!("{first:?}, {second:?}");
+        let vault = &c.fx.vault;
+        vault.set_faults(Op::Decrypt, vec![Some(first.clone()), Some(second.clone())]);
+        let (kek, ctx, _, wrapped) = &c.keys[0];
+        let e = kek.unwrap(wrapped, ctx, soon()).unwrap_err();
+        assert_eq!(e.kind(), Kind::CredentialRefused, "{shown}: {e}");
+        assert_eq!(vault.calls(Op::LookupSelf), 1);
+        // The tenant keeps its keys, within the bound.
+        vault.set_faults(Op::Decrypt, vec![Some(first), Some(second)]);
+        c.clock.advance(CACHE);
+        c.get(0).unwrap();
+        assert!(c.cache.is_current(&held), "{shown}");
+        assert_eq!(c.cache.failing("acme"), Some(Kind::CredentialRefused));
+        // Asked again by then, the other node knows the token too.
+        vault.set_faults(Op::Decrypt, vec![Some(Fault::DeadToken), None]);
+        c.clock.advance(RETRY_PAUSE);
+        c.get(0).unwrap();
+        assert_eq!(c.cache.failing("acme"), None);
+    }
+    // Two refusals by policy are the key's.
+    let c = Cached::new();
+    c.get(0).unwrap();
+    let faults = vec![Some(policy()), Some(policy())];
+    c.fx.vault.set_faults(Op::Decrypt, faults);
+    c.clock.advance(CACHE);
+    assert_eq!(c.get(0).unwrap_err().kind(), Kind::KeyDenied);
 }
 
 /// A token whose policy does not cover `lookup-self` cannot tell the two apart, and is taken
@@ -879,7 +930,16 @@ impl Cached {
 
 #[test]
 fn an_expired_shared_token_keeps_every_tenants_keys_within_the_bound() {
-    let c = Cached::new();
+    for old_words in [false, true] {
+        let c = Cached::new();
+        if old_words {
+            c.fx.vault.use_old_words();
+        }
+        expired_shared_token(&c);
+    }
+}
+
+fn expired_shared_token(c: &Cached) {
     let held = [c.get(0).unwrap(), c.get(1).unwrap()];
     c.fx.expire_token();
     c.clock.advance(CACHE);
