@@ -101,6 +101,16 @@
           "field": "tool",
           "tag": "t1:3f02506f1a6abaa7740823967dfdac5c",
           "value": ""
+        },
+        {
+          "field": "call_hash",
+          "tag": "t1:ec812727f4480e8633d0a848d0210a8a",
+          "value": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        },
+        {
+          "field": "call_hash",
+          "tag": "t1:6b0ce3e9c347676a4f24c7224d88dde8",
+          "value": ""
         }
       ],
       "tenant": "default"
@@ -138,6 +148,16 @@
         {
           "field": "tool",
           "tag": "t1:4d599e6033185b1d3428c8de833a4022",
+          "value": ""
+        },
+        {
+          "field": "call_hash",
+          "tag": "t1:4a05044eedfa7fa3987c828abd07f006",
+          "value": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        },
+        {
+          "field": "call_hash",
+          "tag": "t1:c433e2866122d9602d59f2f18299903e",
           "value": ""
         }
       ],
@@ -177,6 +197,16 @@
           "field": "tool",
           "tag": "t1:c66d17636935052b86ef70d6ebda45a7",
           "value": ""
+        },
+        {
+          "field": "call_hash",
+          "tag": "t1:d328cdc34b0f05147dc1aae948d1cae9",
+          "value": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        },
+        {
+          "field": "call_hash",
+          "tag": "t1:d468640653bcb867eff4712b571d4c04",
+          "value": ""
         }
       ],
       "tenant": "acme"
@@ -215,6 +245,16 @@
           "field": "tool",
           "tag": "t1:70a971fd5ec0dbc0594d8201122a16d5",
           "value": ""
+        },
+        {
+          "field": "call_hash",
+          "tag": "t1:a88a13f638c794bb9b4346d24c38151c",
+          "value": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        },
+        {
+          "field": "call_hash",
+          "tag": "t1:f4c2e8939b7aa5b9176d3eeb3a2044a3",
+          "value": ""
         }
       ],
       "tenant": "beta"
@@ -252,6 +292,16 @@
         {
           "field": "tool",
           "tag": "t1:5152b0575a1789bfc777f74f6fc5d810",
+          "value": ""
+        },
+        {
+          "field": "call_hash",
+          "tag": "t1:e35aaffb5e223e86e7f500652f62e3f1",
+          "value": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        },
+        {
+          "field": "call_hash",
+          "tag": "t1:30056df51ceb8719338f27c8acd3a808",
           "value": ""
         }
       ],
