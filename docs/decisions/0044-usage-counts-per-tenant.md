@@ -132,7 +132,7 @@ What this does **not** prove: that the server wrote a record for everything it d
 - If no new record arrives, the job closes the day five minutes after midnight UTC (proposed).
 - The server never opens a closed day again. Only a lost commit or a restore can undo a closing (section 3). A record that arrives later counts in the open day.
 - After a takeover the new leader's clock decides. On Postgres a node does not take over when its clock is more than `max_clock_skew_ms` from the database's (configuration page), so a boundary can move by about that much.
-- **Known limit.** If the clock jumps far ahead, the open day gets a future date, and later records stay in it. No count is lost, but the date is wrong. The job logs an error and shows it in the answer. How the date is repaired must be designed before this is built.
+- **Known limit.** If the clock jumps far ahead, the open day gets a future date, and later records stay in it. No count is lost, but the date is wrong. The job logs an error and shows it in the answer. How the date is repaired has no design yet. It must have one before the first pull request of the build, since a wrong date puts calls on the wrong bill.
 
 ### 6. Reading the counts
 

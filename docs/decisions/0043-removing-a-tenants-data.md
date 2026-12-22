@@ -83,7 +83,10 @@ Rules for every stage:
 
 - A tenant that is enabled, or whose files did not load at the last reload, is refused. The retire route has the same rule today (`tenant_not_disabled`).
 - `default` and `platform` can never be removed.
-- Enabling the tenant again in `waiting` or `closing` cancels the removal. The wait never goes on from where it stopped.
+- Enabling the tenant again in `waiting` or `closing` cancels the removal, unless its keys were shredded. The wait never goes on from where it stopped. After a shred, a reload that finds the tenant enabled does not serve it and does not cancel the removal: it stays disabled, with an error in the tenant list.
+- With the switch of section 10 set to `"off"`, a removal in `closing` stops where it is and goes on when the switch is back on.
+- The first day on which rows can go is fixed at the request. A later change of the setting can only move it back.
+- `--archive` or `--no-archive` is given at the request, so the confirming admin sees it.
 - After a shred there is no way back, also when the shred ran on its own (owner decision 7). The removal's row notes it, and a cancel is then refused.
 - A removal in `waiting` can be **asked for again** on the same row, also after a shred. That starts a new full wait, with a new asker and the confirmation rule in force now, and is recorded like the first request. It is the way out when the first request can no longer be confirmed (section 10).
 - From the closing record on, only the removal may append to this chain. That covers waiting records, a retire and any background job. The move to `deleting` checks, in its own transaction, that the chain's head is the one in the statement.
@@ -132,6 +135,7 @@ It holds: the removal's id; the tenant's name; the last position and hash of the
 - In the normal case the **tenant's key signs it too**, while it is loaded for closing. The customer already has the public half of that key, so it can check the statement with nothing new from the platform. In the early case there is no such second signature, and the statement says so.
 - The record `tenant.removal.started` *(proposed)* in the platform chain binds the digest of the statement. The next platform checkpoint covers that record and is shipped as usual. No new kind of item is sent to the sink.
 - The statement is stored **before** the first row is deleted, and the delete step checks its signature before every batch. A prune works this way too.
+- The public half of every platform key that signed a statement is kept for good, also after the platform key was changed. Without it nobody can check the statement, and the readers of section 6 would call the chain broken.
 - When the last row is gone, `tenant.removal.done` *(proposed)* binds the number of rows deleted from each table.
 - The command writes the statement and the platform's public key to a file. The operator gives it to the customer and keeps a copy away from the server. A file cannot vouch for its own key, and a tenant's credential cannot read the platform's keys (`GET /admin/platform/audit/keys` is a platform route). So the operator gives the customer the platform's public key when the removal is asked for, well before the statement. The record that binds the statement can be checked only by someone the platform lets read its chain.
 
@@ -189,10 +193,10 @@ So the tenant's **name**, the **length** of its chain and the **times** of its c
 `[admin] token` can run it only while the rule in force is `"any_admin"`. `--again` is refused when:
 
 - the platform key of this store did not sign it, or it names another tenant;
-- the tenant's chain has a record after the statement's last position. The tenant was used again after the restore, so it gets a full wait;
+- the tenant's chain has a record after the statement's last position, **or any record with a time later than the statement's**, other than the records of this removal. The tenant was used again after the restore, so it gets a full wait. The time matters because a restored chain usually ends before the statement's last position. Records that wait in `audit_pending` for this tenant are moved into the chain before this check, and the check is made again just before the closing record;
 - the chain and the statement have a different hash at the same position.
 
-The restored chain usually ends earlier than the old statement says. So `--again` closes the chain again where it now ends, and signs a **new** statement for that head. The new one holds the digest of the old one.
+The restored chain usually ends earlier than the old statement says. So `--again` closes the chain again where it now ends, and signs a **new** statement for that head. The new one holds the digest of the old one. It also keeps the old statement's two admins and its rule, and names the admin who ran `--again` in a field of its own. When `--again` needed a second admin, it names the new pair and the rule `"another_admin"` in their place.
 
 A copy of a store has the same platform key and the same tenants. A removal tried on a test copy would make a statement the real store accepts, without its wait and without its second admin. So a test copy gets a platform key of its own.
 
@@ -229,11 +233,11 @@ A name that is only retired keeps today's rule. It can come back for the same pa
 - **Platform admins only.** The routes are platform routes (`ScopeKind::Platform`), under `/admin/tenants/{tenant}/removal` *(proposed)*. A tenant's own credentials get `401` there and an operator of the default tenant gets `404 tenant_unknown`, as on every platform route today. A time-boxed access to the tenant is neither needed nor enough.
 - **Off by default.** `[tenancy] removal = "off" | "manual"` *(proposed)*, with `"off"` as the default. Changing it needs a config edit and a restart. So a stolen admin token alone cannot remove a tenant. `[audit.retention] prune` protects the prune in the same way. Setting it back to `"off"` refuses new requests and confirmations. A removal that is already in `deleting` goes on, on whichever node leads.
 - **Step-up** for console sessions, as for the retire route. Step-up does not apply to static tokens, which is why the switch above is needed as well.
-- **Typed confirmation, twice.** To ask, type the tenant's name. To confirm after the wait, type the name again and a code that the server shows. The code is a digest of the removal's id, the chain's head and the number of entries, so an old code does not work.
+- **Typed confirmation, twice.** To ask, type the tenant's name. To confirm after the wait, type the name again and a code that the server shows. The code is a digest of the id of the `tenant.removal.asked` record, the removal's id, the archive choice, the chain's head and the number of entries. So an old code does not work, also after the removal was asked for again.
 - **A waiting period** between the two (owner decision 1).
 - **Two people.** The admin who confirms must be another one than the admin who asked. The rules are below.
 
-**What counts as another admin.** `[tenancy] removal_confirm = "another_admin" | "any_admin"` *(proposed)*, with `"another_admin"` as the default. Both people must be platform admins at the moment they act. The server compares what each one signed in with, and it refuses every pair it cannot tell apart:
+**What counts as another admin.** `[tenancy] destroy_confirm = "another_admin" | "any_admin"` *(proposed)*, with `"another_admin"` as the default. Both people must be platform admins at the moment they act. The server compares what each one signed in with, and it refuses every pair it cannot tell apart:
 
 | Who asked | Who may confirm |
 |---|---|
@@ -242,21 +246,22 @@ A name that is only retired keeps today's rule. It can come back for the same pa
 | One of each kind | Refused. One person often has both a console account and an operator token, and nothing links the two |
 | `[admin] token` | Refused on either side. It is a shared credential and names nobody |
 
+- The `client_id` is the one the session was made with. Today's session row does not hold it, so the build adds it as a column, written at the sign-in. A session with no `client_id`, or with another issuer or `client_id` than the config in force, can neither ask nor confirm: the person signs in again.
 - For this check the removal's row keeps, for a console sign-in, the issuer, `client_id`, `sub` and shown name; for a named operator, the name and the SHA-256 of the token, which the config file holds as well. The audit subject alone is not enough: for a console sign-in it is a digest, which tells the confirming admin nothing.
 - If the console's issuer or `client_id` changes during the wait, the same person may have another `sub`. So the confirmation is refused, and the removal is asked for again (section 2).
 - The one who asked does not have to be an admin any more when the other one confirms. People leave within 30 days. The confirming admin is shown who asked (the shown name and `sub`, or the operator's name), when, and with which kind of credential.
-- **Cancelling needs one person.** Any platform admin can do it, with `[admin] token` too, and also while `removal` is `"off"`. It deletes nothing. A stolen admin credential could use it to delay a removal, so the guide says to watch for `tenant.removal.cancelled`.
+- **Cancelling needs one person.** Until a shred (section 2), any platform admin can do it, with `[admin] token` too, and also while `removal` is `"off"`. It deletes nothing. A stolen admin credential could delay a removal by cancelling it, or by asking again, which starts the wait again. So the guide says to watch for `tenant.removal.cancelled` and for a second `tenant.removal.asked`.
 - When nobody can ever confirm, the request is refused at once and not after 30 days: a request with `[admin] token`, or one by a named operator when no other named operator is a platform admin whose entry has not expired. For a console sign-in the server cannot know who else has an account, so the answer says that another person must confirm.
 
 **A team with one admin** sets `"any_admin"`. Then the same person may confirm, with any platform admin credential. It is a config edit and a restart, as for the switch. The rule in force when the removal was asked for is kept in its row, and **the stricter of that one and the one in force at the confirmation applies**. So nobody can ask first and relax the rule later. A team that needs `"any_admin"` changes the setting and asks again, with a full wait.
 
-**Both ways of signing in can do it.** The session cookie of a console sign-in works on the console listener only, and the platform's tenant routes are not mounted there today. So asking, confirming, cancelling and the list are on the console listener too, with a page of their own. As every change from the console, they need `[admin_ui] allow_write`.
+**Both ways of signing in can do it.** The session cookie of a console sign-in works on the console listener only. Of the platform's tenant routes, only the list, the reads of the platform chain and the platform access are mounted there today (with tenancy on); the retire route is not. So asking, confirming, cancelling and the list are on the console listener too, with a page of their own. As every change from the console, asking, confirming and cancelling need `[admin_ui] allow_write`; the list does not.
 
 **What the records say.** `tenant.removal.asked`, `tenant.removal.confirmed` and `tenant.removal.cancelled` *(all proposed)* go to the platform chain, each with the admin who acted as its actor. A confirmation that is refused because it is the same admin, or a pair the server cannot tell apart, is recorded as a deny. The statement names both admins, by their audit subject, and the rule. So a removal by one person can be told from a removal by two, also years later.
 
 **What this does not prove.** It proves two credentials, not two human beings. One person with two accounts at the provider, or with two entries in the config file, passes. Whoever can edit the config file or the database can get round it, as they can get round every rule here. Give each person one account.
 
-**The shred must not be a way round.** With encryption on, a shred alone makes a tenant's content unreadable, and it can run before the wait ends (owner decision 7). ADR-0040 lets one platform admin run it. If that stays, one admin can do the part that cannot be undone. So plan PR 7 needs the shred to follow `removal_confirm` too: one admin asks, another confirms, with no wait. That is a change to ADR-0040 section 7 and to its plan PR 12, and it is open until it is written there. A customer in a hurry does not depend on it: it can destroy its own key at any time.
+**The shred follows the same rule.** With encryption on, a shred alone makes a tenant's content unreadable for good, and it can run before the wait ends (owner decision 7). So one admin asks for it and another confirms, under the same `destroy_confirm`, with the same table, the same refusals and no wait ([ADR-0040](0040-customer-held-encryption-keys.md) section 7). The shred that runs inside a removal needs no request of its own: the two admins of the removal have agreed to it, and the confirmation says that it will run. A customer in a hurry does not depend on either: it can destroy its own key at any time.
 
 **The removal is a command that talks to the running leader, not an offline tool.** An offline command looks simpler, but the code speaks against it in three ways. An offline command cannot sign, since the key may be in Vault. It cannot append on Postgres, where appends are fenced to the leader. And it would stop every other tenant while one tenant is removed. `attenuo audit prune` is already built the online way, and the [retention design](../design/audit-retention.md) (section 5) says why: an offline tool would have to take the server's lock and copy its writer.
 
@@ -265,7 +270,7 @@ A name that is only retired keeps today's rule. It can come back for the same pa
 The operator tells the customer, because attenuo does not know whom to write to. attenuo makes sure that the operator's own systems can know, and that there is something to send:
 
 - **The record.** `tenant.removal.asked` is in the platform chain at once. `GET /admin/platform/audit/export` gives it out today.
-- **A push to a SIEM: not today.** `[[audit.export]]` streams the default chain and each tenant's own chain. The platform chain has no sink yet ([configuration](../reference/config.md)). The [tenancy design](../design/tenancy-enable-and-import.md) describes one (`chain = "platform"`). Once it is built, a rule on the tool name can raise an alert on the day of the request. The record holds only a digest of its arguments, so it says that a removal was asked for and by whom, but not for which tenant.
+- **A push to a SIEM: not today.** `[[audit.export]]` streams the default chain and each tenant's own chain. The platform chain has no sink yet ([configuration](../reference/config.md)). The [tenancy design](../design/tenancy-enable-and-import.md) describes one (`chain = "platform"`). Once it is built, a rule on the tool name can raise an alert on the day of the request. The record holds only a digest of its arguments, so it says that a removal was asked for and by whom, but not for which tenant. This is a limit of the design. It is worth changing when an operator needs the alert itself to name the tenant. The name would then go into the record in clear, as the reason of a platform access does, and stay there for ever. Until then the alert sends a person or a script to the list below.
 - **The list.** `GET /admin/tenants/removals` *(proposed)* lists the open removals: the tenant, the stage, who asked, and the first day on which rows can go. A script can read it each day.
 - **The letter.** When a removal is asked for, the command writes a small file to hand over *(proposed)*: the tenant's name, the removal's id, the first day on which rows can go, and the platform's public key. The customer needs that key later to check the statement (section 5).
 
@@ -273,7 +278,7 @@ The operator tells the customer, because attenuo does not know whom to write to.
 
 - Good, because one tenant can leave a shared deployment, and no other tenant's chain or service changes.
 - Good, because the proof does not depend on the removed tenant's key.
-- Good, because under the default rule one admin, or one stolen admin credential, cannot delete a tenant's rows alone. For a tenant with encryption this holds for its content only once the shred follows the same rule (section 10).
+- Good, because under the default rule one admin, or one stolen admin credential, cannot delete a tenant's rows alone.
 - Good, because it can be stopped until the last moment, and it goes on by itself after a crash.
 - Good, because a removed name can never inherit old rows, which closes the name reuse risk of ADR-0039 for removed tenants.
 - Bad, because with encryption off, every old backup keeps the data in clear until it is deleted. attenuo can only say so.
@@ -289,7 +294,7 @@ The operator tells the customer, because attenuo does not know whom to write to.
 - After a removal, the other tenants' chains and the platform chain verify, and a digest of the other tenants' rows is the same as before, on SQLite and Postgres.
 - A test reads the schema and lists each table with a `tenant` or `chain` column. Each must be in the "deleted" or the "kept" list of section 6. A new table fails the test until someone decides.
 - After `done`, a search of every table for known values of the tenant (subjects, tools, arguments) finds nothing outside the reason text of platform accesses.
-- `--again` is refused in each case section 7 lists. After a good one, the store starts, takes over and verifies.
+- `--again` is refused in each case section 7 lists, also for a backup that ends before the statement and was used after the restore. After a good one, the store starts, takes over and verifies.
 - Nothing but the removal can append after the closing record: a pending record, a retire and a background job are each tried.
 - The server is stopped after each step in turn. The next start, or a takeover on Postgres, finishes the removal with one statement and no duplicate record.
 - An archive verifies against the statement. An archive that lacks its last record does not.
@@ -342,7 +347,7 @@ On 2026-12-22 the owner accepted the recommended answers as a whole, from a shor
 4. **Does it run online or offline?** Decided: **online, through the leading server, and switched off by default in the config**. *Example:* ten tenants share a server and Acme leaves. The other nine notice nothing. Offline, all ten would be down while the command runs, and a server would have to start afterwards to sign the proof.
 5. **May a few rows stay for ever?** Decided: **yes**: the name, the last checkpoint, chain positions and hashes, and the statement. *Example:* two years later Acme asks what happened to its log. The operator shows a statement saying it ended at record 41,230 and was removed on 31 March. With nothing kept there is no answer, and nothing stops the name from being used again. *Not in the question:* the platform chain's own records stay too, with the reason an admin typed for each platform access. The platform chain is never pruned.
 6. **Must a second platform admin confirm?** The answer given was "not in the first version". **Changed after that: yes, from the start.** The confirmation comes from another platform admin than the one who asked, and a team with one admin can turn that off in the config (section 10). *Example:* Dana asks for Acme's removal on 1 March. On 31 March Dana cannot confirm it. Sam can.
-7. **With encryption on, may the shred run before the wait has ended?** Decided: **yes, as its own command (plan PR 12), and the rows still wait**. *Example:* Acme demands on 1 March that its data be unreadable today. The shred runs on 1 March and the rows go on 31 March. The last few records of the chain may stay unsigned. *Not in the question:* that the shred needs two admins as well (section 10).
+7. **With encryption on, may the shred run before the wait has ended?** Decided: **yes, as its own command (plan PR 12), and the rows still wait**. *Example:* Acme demands on 1 March that its data be unreadable today. The shred runs on 1 March and the rows go on 31 March. The last few records of the chain may stay unsigned. *Not in the question:* the shred needs two admins as well (section 10).
 8. **Is the customer told when a removal is asked for?** Decided: **yes, by the operator**, and the guide says so. *Example:* Dana asks for Acme's removal on 1 March by mistake. Acme is told that day and objects within the 30 days. If nobody is told, Acme finds out when the rows are gone. This is a lasting choice and not a shortcut: attenuo holds no address of the customer, and a disabled tenant has no working notices. What attenuo gives the operator is in section 11.
 
 ## More Information
