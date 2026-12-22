@@ -12,6 +12,10 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 - Python and TypeScript SDKs: `verify_export` / `verifyExport` and `verify_exports` / `verifyExports` read the chain of a tenant and the platform chain's export (format `attenuo-audit-export-v3`), with the rules of `attenuo audit verify --file`: version 2 checkpoints and prune anchors, chains imported from another store (a version 1 section, then the tenant's own rows), and the header's `chain` member. New options: `tenant`, `platform`, `source_public_keys` / `sourcePublicKeys` and `imported_through` / `importedThrough`. The report has a new member `chain` (`ExportChain`), whose `form_signed` / `formSigned` is true only when signatures in the file prove the form the header states. New exports: `ExportChain`, `EXPORT_FORMAT_V3`, `TENANT_IMPORT_TOOL` and `TENANCY_ENABLE_TOOL`. A file is read as the default chain unless you name another, and a file of another chain is refused. The export of the default chain verifies as before. The server still refuses `[tenancy] enabled = true`, so no shipped server writes such an export yet ([Python](sdk/python/README.md#the-chain-of-a-tenant-and-the-platform-chain), [TypeScript](sdk/typescript/README.md#the-chain-of-a-tenant-and-the-platform-chain)).
 
+### Changed
+
+- The token of a granted approval (`approval_token`) is signed once and kept in the server's memory until it expires, instead of being signed at each answer that shows it (`GET /approvals/{id}`, `GET /admin/approvals/{id}` and the grant itself). With `[issuer.vault]`, polling an approval no longer asks Vault each time, so `signer_requests_total` counts fewer requests. A keys reload signs it again with the new key.
+
 ### Fixed
 
 - Python and TypeScript SDKs: on an export of the default chain, `verify_export` / `verifyExport` now fail a record, a checkpoint or an anchor that names a tenant, and `cross_check` / `crossCheck` report one, as `attenuo audit verify` does. No server writes such a member in the default chain.

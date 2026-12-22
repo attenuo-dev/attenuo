@@ -235,6 +235,9 @@ pub struct TenantState {
     /// (`crate::tenancy::proxy`), before any request can reach the state. Empty for the
     /// default tenant, whose proxy is part of the main router.
     proxy: std::sync::OnceLock<axum::Router>,
+    /// The approval tokens signed for this tenant's granted approvals, kept so that showing an
+    /// approval again does not sign again ([`crate::approval_tokens`]).
+    pub(crate) approval_tokens: crate::approval_tokens::ApprovalTokens,
 }
 
 /// The parts of a [`TenantState`], for [`TenantState::new`]: the one place that builds one.
@@ -273,6 +276,7 @@ impl TenantState {
         Self {
             route_prefix,
             proxy: std::sync::OnceLock::new(),
+            approval_tokens: crate::approval_tokens::ApprovalTokens::default(),
             id,
             stores: p.stores,
             keys: p.keys,
