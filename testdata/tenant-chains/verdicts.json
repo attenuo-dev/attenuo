@@ -301,6 +301,201 @@
       "allow_unsigned_tail": false,
       "chain": "acme",
       "drop_lines": [],
+      "error": null,
+      "file": "imported-own-prune.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "an imported chain after the tenant's own prune",
+      "replace": [],
+      "report": {
+        "anchors": 1,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 2,
+        "first_bad_seq": null,
+        "first_seq": 9,
+        "from_anchor": true,
+        "from_genesis": false,
+        "last_seq": 10,
+        "last_signed_seq": 10,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": 8,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": true,
+      "chain": "acme",
+      "drop_lines": [
+        2,
+        4,
+        5
+      ],
+      "error": null,
+      "file": "imported-tail.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "rows above the import alone, not signed",
+      "replace": [
+        [
+          "\"from\":7",
+          "\"from\":8"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 0,
+        "entries": 1,
+        "first_bad_seq": null,
+        "first_seq": 8,
+        "from_anchor": false,
+        "from_genesis": false,
+        "last_seq": 8,
+        "last_signed_seq": null,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 1,
+        "unsigned_tail_rejected": false
+      },
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [
+        2,
+        3,
+        10
+      ],
+      "error": null,
+      "file": "imported.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a window of an imported chain with a base_seq it does not contradict",
+      "replace": [
+        [
+          "\"base_seq\":0",
+          "\"base_seq\":2"
+        ],
+        [
+          "\"from\":1",
+          "\"from\":3"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 4,
+        "entries": 6,
+        "first_bad_seq": null,
+        "first_seq": 3,
+        "from_anchor": false,
+        "from_genesis": false,
+        "last_seq": 8,
+        "last_signed_seq": 8,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "imported-tail.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "the tenant's own rows with a base_seq they do not contradict",
+      "replace": [
+        [
+          "\"base_seq\":0",
+          "\"base_seq\":5"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 2,
+        "first_bad_seq": null,
+        "first_seq": 7,
+        "from_anchor": false,
+        "from_genesis": false,
+        "last_seq": 8,
+        "last_signed_seq": 8,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": true,
+      "chain": "acme",
+      "drop_lines": [
+        8,
+        9
+      ],
+      "error": null,
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a tenant's chain with no checkpoint",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 0,
+        "entries": 6,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 6,
+        "last_signed_seq": null,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 6,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
       "error": "invalid audit export: the export is of the chain `beta`, not of the chain `acme` it was to be verified as (verify it as that chain's: `--tenant beta`)",
       "file": "tenant.jsonl",
       "imported_through": null,
@@ -1017,6 +1212,106 @@
       ],
       "report": null,
       "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: the export holds an entry at seq 1, and its header says the rows of the chain of tenant `acme` start after seq 2: the header gives a form that is not the chain's",
+      "file": "imported.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "imported base_seq 2",
+      "replace": [
+        [
+          "\"base_seq\":0",
+          "\"base_seq\":2"
+        ]
+      ],
+      "report": null,
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: the export holds an entry at seq 5, and its header says the rows of the chain of tenant `acme` start after seq 5: the header gives a form that is not the chain's",
+      "file": "imported-pruned.jsonl",
+      "imported_through": 7,
+      "keys": [
+        "tenant"
+      ],
+      "name": "imported base_seq at the first row of a pruned source",
+      "replace": [
+        [
+          "\"base_seq\":4",
+          "\"base_seq\":5"
+        ]
+      ],
+      "report": null,
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: the header's anchor is through seq 4, in the imported section of the chain of tenant `acme`, and the header says its rows start after seq 3: the header gives a form that is not the chain's",
+      "file": "imported-pruned.jsonl",
+      "imported_through": 7,
+      "keys": [
+        "tenant"
+      ],
+      "name": "imported base_seq below the anchor",
+      "replace": [
+        [
+          "\"base_seq\":4",
+          "\"base_seq\":3"
+        ]
+      ],
+      "report": null,
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: the header's anchor is through seq 4, in the imported section of the chain of tenant `acme`, and the header says its rows start after seq 0: the header gives a form that is not the chain's",
+      "file": "imported-pruned.jsonl",
+      "imported_through": 7,
+      "keys": [
+        "tenant"
+      ],
+      "name": "imported base_seq 0 with an anchor of the section",
+      "replace": [
+        [
+          "\"base_seq\":4",
+          "\"base_seq\":0"
+        ]
+      ],
+      "report": null,
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: the export is filtered (its header has a `filter`), so its hash chain has gaps and nothing proves it is complete; verify an export taken without --kind, --chain-id, --tool or --decision, then filter that",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a filtered export",
+      "replace": [
+        [
+          "\"from\":1",
+          "\"filter\":{\"tool\":\"x\"},\"from\":1"
+        ]
+      ],
+      "report": null,
+      "source": null
     },
     {
       "allow_unsigned_tail": false,

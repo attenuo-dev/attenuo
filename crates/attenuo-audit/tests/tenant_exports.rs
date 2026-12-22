@@ -15,8 +15,8 @@ use attenuo_audit::enable::{enable_record, marker_digest};
 use attenuo_audit::tenant_import::{import_record, ImportRecord, TenantImportMarker};
 use attenuo_audit::{
     chain_of_export, checkpoint_line, entry_line, genesis_v2, header_line, parse_export,
-    verify_export_in, Anchor, AuditEntry, ChainMeta, ChainRef, Checkpoint, CheckpointKeys,
-    CheckpointTrust, ExportHeader, TenancyMarker, VerifyOptions, PRUNE_TOOL,
+    verify_export_file_in, verify_export_in, Anchor, AuditEntry, ChainMeta, ChainRef, Checkpoint,
+    CheckpointKeys, CheckpointTrust, ExportHeader, TenancyMarker, VerifyOptions, PRUNE_TOOL,
 };
 use attenuo_core::{AccessInfo, DecisionRecord, TenancyInfo, TenancyStep, TenantId};
 use attenuo_token::{Issuer, IssuerConfig};
@@ -275,6 +275,29 @@ fn files() -> BTreeMap<&'static str, String> {
         log.export(1, 8, None, &cps),
     );
 
+    // The tenant's own prune, through 8: `imported.jsonl` is its archive.
+    let through = log.hash(8).to_owned();
+    let digest = sha(&out["imported.jsonl"]);
+    log.push(prune_record(9, 8, &through, None, Some(&digest)));
+    log.push(plain(10));
+    let anchor = Anchor::sign_in(
+        &key("tenant").detached_signer(),
+        &native,
+        8,
+        &through,
+        9,
+        log.hash(9),
+        None,
+        Some(digest),
+        at(200),
+    )
+    .unwrap();
+    let cps = [9, 10].map(|s| log.cp("tenant", &native, s));
+    out.insert(
+        "imported-own-prune.jsonl",
+        log.export(9, 10, Some(anchor), &cps),
+    );
+
     // The same from a source pruned through 4: its prune record at 7 is the imported head.
     let mut log = Log::new(form(4, 8));
     for i in 1..=6 {
@@ -454,6 +477,11 @@ const CASES: &[Case] = &[
     Case { name: "a tenant's pruned chain", file: "tenant-pruned.jsonl", ..TENANT },
     Case { name: "the imported section alone", file: "imported-head.jsonl", ..IMPORTED },
     Case { name: "the tenant's own rows alone", file: "imported-tail.jsonl", ..IMPORTED },
+    Case { name: "an imported chain after the tenant's own prune", file: "imported-own-prune.jsonl", ..IMPORTED },
+    Case { name: "rows above the import alone, not signed", file: "imported-tail.jsonl", replace: &[(r#""from":7"#, r#""from":8"#)], drop: &[2, 4, 5], allow_unsigned_tail: true, ..IMPORTED },
+    Case { name: "a window of an imported chain with a base_seq it does not contradict", replace: &[(r#""base_seq":0"#, r#""base_seq":2"#), (r#""from":1"#, r#""from":3"#)], drop: &[2, 3, 10], ..IMPORTED },
+    Case { name: "the tenant's own rows with a base_seq they do not contradict", file: "imported-tail.jsonl", replace: &[(r#""base_seq":0"#, r#""base_seq":5"#)], source: None, ..IMPORTED },
+    Case { name: "a tenant's chain with no checkpoint", drop: &[8, 9], allow_unsigned_tail: true, ..TENANT },
     // The header.
     Case { name: "tenant renamed", replace: &[(r#""tenant":"acme""#, r#""tenant":"beta""#)], ..TENANT },
     Case { name: "tenant renamed and read as that tenant", chain: Some("beta"), replace: &[(r#""tenant":"acme""#, r#""tenant":"beta""#)], ..TENANT },
@@ -486,6 +514,11 @@ const CASES: &[Case] = &[
     Case { name: "a v3 header and a chain on the default chain", replace: &[(V2, V3), (r#""exported_at""#, r#""chain":{"base_seq":0,"genesis_version":2,"tenant":"acme","v2_from_seq":1},"exported_at""#)], chain: Some("acme"), ..DEFAULT },
     Case { name: "the default chain read as a tenant's", chain: Some("acme"), ..DEFAULT },
     Case { name: "imported genesis_version 2", replace: &[(r#""genesis_version":1"#, r#""genesis_version":2"#)], ..IMPORTED },
+    Case { name: "imported base_seq 2", replace: &[(r#""base_seq":0"#, r#""base_seq":2"#)], ..IMPORTED },
+    Case { name: "imported base_seq at the first row of a pruned source", replace: &[(r#""base_seq":4"#, r#""base_seq":5"#)], ..PRUNED },
+    Case { name: "imported base_seq below the anchor", replace: &[(r#""base_seq":4"#, r#""base_seq":3"#)], ..PRUNED },
+    Case { name: "imported base_seq 0 with an anchor of the section", replace: &[(r#""base_seq":4"#, r#""base_seq":0"#)], ..PRUNED },
+    Case { name: "a filtered export", replace: &[(r#""from":1"#, r#""filter":{"tool":"x"},"from":1"#)], ..TENANT },
     Case { name: "imported base_seq past the section", replace: &[(r#""base_seq":0"#, r#""base_seq":6"#)], ..IMPORTED },
     Case { name: "imported v2_from_seq too early", replace: &[(r#""v2_from_seq":7"#, r#""v2_from_seq":6"#)], source: Some(("source", 5)), ..IMPORTED },
     Case { name: "imported v2_from_seq too late", replace: &[(r#""v2_from_seq":7"#, r#""v2_from_seq":8"#)], source: Some(("source", 7)), ..IMPORTED },
@@ -533,8 +566,8 @@ fn edited(c: &Case, files: &BTreeMap<&str, String>) -> String {
         .collect()
 }
 
-/// What this crate answers for a case: its report, or the error's text.
-fn verdict(c: &Case, files: &BTreeMap<&str, String>) -> Result<Value, String> {
+/// The keys a case is read with, the source store's marked as such.
+fn trust(c: &Case) -> CheckpointKeys {
     let keys_of = |names: &[&str]| {
         let all: Vec<Value> = names
             .iter()
@@ -542,17 +575,23 @@ fn verdict(c: &Case, files: &BTreeMap<&str, String>) -> Result<Value, String> {
             .collect();
         CheckpointKeys::from_jwks(&json!({ "keys": all })).unwrap()
     };
+    let own = keys_of(c.keys);
+    match c.source {
+        None => own,
+        Some((name, through)) => CheckpointTrust::of_keys(&own)
+            .with_source_keys(&keys_of(&[name]))
+            .uncapped_keys()
+            .with_imported_through(through),
+    }
+}
+
+/// What this crate answers for a case: its report, or the error's text.
+fn verdict(c: &Case, files: &BTreeMap<&str, String>) -> Result<Value, String> {
     let expected = c.chain.map(|n| match n {
         "platform" => TenantId::platform(),
         n => TenantId::parse(n).unwrap(),
     });
-    let mut keys = keys_of(c.keys);
-    if let Some((name, through)) = c.source {
-        keys = CheckpointTrust::of_keys(&keys)
-            .with_source_keys(&keys_of(&[name]))
-            .uncapped_keys()
-            .with_imported_through(through);
-    }
+    let keys = trust(c);
     let run = || {
         let export = parse_export(&edited(c, files))?;
         let chain = chain_of_export(&export, expected.as_ref())?;
@@ -628,9 +667,8 @@ fn the_tenant_chain_files_are_current() {
 /// the reader names, in the form a store starts it: its records and signatures name the
 /// tenant all the same.
 ///
-/// An imported header whose `base_seq` is above the file's first row is not in the table: this
-/// crate does not hold the two against each other. The other suites refuse it, in tests of
-/// their own.
+/// Two windows of an imported chain verify with another `base_seq` than the chain's: they hold
+/// no row and no anchor that speaks against it, so it is only what the header states.
 #[test]
 fn only_the_honest_files_verify() {
     let files = files();
@@ -651,7 +689,46 @@ fn only_the_honest_files_verify() {
             "a tenant's pruned chain",
             "the imported section alone",
             "the tenant's own rows alone",
+            "an imported chain after the tenant's own prune",
+            "rows above the import alone, not signed",
+            "a window of an imported chain with a base_seq it does not contradict",
+            "the tenant's own rows with a base_seq they do not contradict",
+            "a tenant's chain with no checkpoint",
             "a v2 header read as the tenant's",
         ]
     );
+}
+
+/// The reader that streams a file answers as the one that holds it, for the rules on `base_seq`
+/// too.
+#[test]
+fn a_file_that_speaks_against_its_base_seq_is_refused_by_both_readers() {
+    let files = files();
+    let dir = tempfile::tempdir().unwrap();
+    for (name, why) in [
+        ("imported base_seq 2", "holds an entry at seq 1"),
+        (
+            "imported base_seq at the first row of a pruned source",
+            "holds an entry at seq 5",
+        ),
+        (
+            "imported base_seq below the anchor",
+            "anchor is through seq 4",
+        ),
+        (
+            "imported base_seq 0 with an anchor of the section",
+            "anchor is through seq 4",
+        ),
+    ] {
+        let c = CASES.iter().find(|c| c.name == name).unwrap();
+        let error = verdict(c, &files).unwrap_err();
+        assert!(error.contains(why), "{name}: {error}");
+        let text = edited(c, &files);
+        let path = dir.path().join("export.jsonl");
+        std::fs::write(&path, &text).unwrap();
+        let chain = chain_of_export(&parse_export(&text).unwrap(), Some(&acme())).unwrap();
+        let streamed =
+            verify_export_file_in(&chain, &path, &trust(c), VerifyOptions::default()).unwrap_err();
+        assert_eq!(streamed.to_string(), error, "{name}");
+    }
 }

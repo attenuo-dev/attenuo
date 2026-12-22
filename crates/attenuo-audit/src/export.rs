@@ -556,7 +556,8 @@ pub fn verify_export_with(
 ///
 /// As [`verify_export_with`], and [`AuditError::Export`] when the header names another chain
 /// or another form than `chain`, or the entry at an imported chain's `v2_from_seq` is not its
-/// `tenant.import` record.
+/// `tenant.import` record, or the file holds an entry at or below an imported chain's
+/// `base_seq`, or its header's anchor is in the imported section but not through `base_seq`.
 pub fn verify_export_in(
     chain: &crate::chain::ChainRef,
     export: &Export,
@@ -571,6 +572,7 @@ pub fn verify_export_in(
         facts.observe(header, e);
     }
     check_boundary(chain, &facts)?;
+    check_base(chain, header, &facts)?;
     verify_parts(
         chain,
         header,
@@ -611,6 +613,10 @@ struct EntryFacts {
     boundary: Option<u64>,
     /// The first entry at `boundary`, if any.
     boundary_entry: Option<AuditEntry>,
+    /// The `base_seq` of an imported chain.
+    base: Option<u64>,
+    /// The seq of the first entry at or below `base`, if any.
+    below_base: Option<u64>,
 }
 
 impl EntryFacts {
@@ -618,6 +624,7 @@ impl EntryFacts {
         let meta = chain.meta();
         Self {
             boundary: meta.is_imported().then(|| meta.v2_from_seq()),
+            base: meta.is_imported().then(|| meta.base_seq()),
             ..Self::default()
         }
     }
@@ -625,6 +632,9 @@ impl EntryFacts {
     fn observe(&mut self, header: &ExportHeader, e: &AuditEntry) {
         if self.boundary_entry.is_none() && self.boundary == Some(e.seq) {
             self.boundary_entry = Some(e.clone());
+        }
+        if self.below_base.is_none() && self.base.is_some_and(|b| e.seq <= b) {
+            self.below_base = Some(e.seq);
         }
         if self.first.is_none() {
             self.first = Some((e.seq, e.prev_hash.clone()));
@@ -852,6 +862,38 @@ fn check_boundary(chain: &ChainRef, facts: &EntryFacts) -> Result<(), AuditError
     )))
 }
 
+/// `Ok` unless `chain` is imported and the file speaks against its `base_seq`: the rows of an
+/// imported chain start right after it, so no entry is at or below it, and an anchor in the
+/// imported section is the one through it, since a store never prunes inside that section. A
+/// file that holds neither says nothing of `base_seq`.
+fn check_base(
+    chain: &ChainRef,
+    header: &ExportHeader,
+    facts: &EntryFacts,
+) -> Result<(), AuditError> {
+    let meta = chain.meta();
+    if !meta.is_imported() {
+        return Ok(());
+    }
+    let base = meta.base_seq();
+    if let Some(seq) = facts.below_base {
+        return Err(bad(format!(
+            "the export holds an entry at seq {seq}, and its header says the rows of {} start \
+             after seq {base}: the header gives a form that is not the chain's",
+            chain.describe()
+        )));
+    }
+    match header.anchor.as_ref().map(|a| a.through_seq) {
+        Some(through) if through < meta.v2_from_seq() && through != base => Err(bad(format!(
+            "the header's anchor is through seq {through}, in the imported section of {}, and \
+             the header says its rows start after seq {base}: the header gives a form that is \
+             not the chain's",
+            chain.describe()
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Why a checkpoint or anchor at `seq` signed by `kid` does not count: it is in the imported
 /// section of `chain` (below its `v2_from_seq`) and `keys` holds `kid` as an ordinary key, not
 /// as a source store's key. `None` for every other chain and seq, and for a `kid` `keys` does
@@ -914,7 +956,7 @@ pub fn verify_export_file(
 /// # Errors
 ///
 /// As [`verify_export_file`], and [`AuditError::Export`] when the header names another chain
-/// or form than `chain`.
+/// or form than `chain`, or the file speaks against that form ([`verify_export_in`]).
 pub fn verify_export_file_in(
     chain: &ChainRef,
     path: &std::path::Path,
@@ -978,6 +1020,7 @@ pub fn verify_export_file_in(
     refuse_filtered(&header)?;
     header_names(&header, chain)?;
     check_boundary(chain, &facts)?;
+    check_base(chain, &header, &facts)?;
     let sha256 = hex::encode(hasher.finalize());
     let last_entry_hash = facts.last.as_ref().map(|(_, h)| h.clone());
     let entries = facts.count;
