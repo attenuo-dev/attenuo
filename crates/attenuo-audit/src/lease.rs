@@ -544,6 +544,17 @@ impl SelectorRevocation {
         let revoked = matched.iter().cloned().chain(rest).collect();
         Self { matched, revoked }
     }
+
+    /// This revocation and `next`, a later one of the same selector, as one.
+    #[must_use]
+    pub fn joined(mut self, next: Self) -> Self {
+        if next.revoked.is_empty() {
+            return self;
+        }
+        self.matched.extend(next.matched);
+        self.revoked.extend(next.revoked);
+        Self::from_parts(self.matched, self.revoked)
+    }
 }
 
 /// A lease as the issuer registers it, with everything recorded with it: what

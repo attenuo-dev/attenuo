@@ -179,7 +179,7 @@ use attenuo_core::TenantId;
 use crate::budget::ValueKey;
 use crate::chain_share::BackgroundJob;
 use crate::error::AuditError;
-use crate::sealed_rows::{with_ready, Ready, StoreSealing, TenantValues};
+use crate::sealed_rows::{with_ready, Ready, StoreSealing, TenantValues, Wanted};
 use crate::spans::SpanKey;
 use crate::value_seal::ValueWriter;
 use crate::window::UserKey;
@@ -1155,6 +1155,17 @@ pub(crate) trait Writer {
     /// The quotas the writes are held to ([`crate::quota`]).
     fn quotas(&self) -> &crate::TenantQuotas;
 
+    /// Whether a write is committed when it returns, so that what follows it may use the key
+    /// service. In a unit it is not.
+    fn commits(&self) -> bool;
+
+    /// A unit that revoked by user reads the tenant's index keys again once it has committed,
+    /// and fails when that finds a lease `wanted` did not name.
+    fn reread_at_commit(&self, wanted: &Wanted<'_>);
+
+    /// How `tenant`'s values are read and looked up; refused while a transaction is open.
+    fn values(&self, tenant: &TenantId) -> Result<TenantValues, AuditError>;
+
     /// The keys a write of `tenant` seals with, got ready with no transaction open: `again`
     /// when those of the last call were dropped. A unit keeps them to its end, for the writes
     /// it makes once its transaction is open.
@@ -1194,6 +1205,16 @@ impl Writer for PostgresLeaseStore {
 
     fn quotas(&self) -> &crate::TenantQuotas {
         &self.quotas
+    }
+
+    fn commits(&self) -> bool {
+        true
+    }
+
+    fn reread_at_commit(&self, _: &Wanted<'_>) {}
+
+    fn values(&self, tenant: &TenantId) -> Result<TenantValues, AuditError> {
+        Self::values(self, tenant)
     }
 
     fn ready(&self, tenant: &TenantId, _again: bool) -> Result<Ready, AuditError> {

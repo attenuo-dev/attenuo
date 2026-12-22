@@ -102,10 +102,9 @@ fn outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxNotice> {
 
 /// The tenant a stored row names.
 fn stored_tenant(name: &str) -> Result<TenantId, AuditError> {
-    for reserved in [TenantId::default_tenant(), TenantId::platform()] {
-        if reserved.as_str() == name {
-            return Ok(reserved);
-        }
+    let default = TenantId::default_tenant();
+    if default.as_str() == name {
+        return Ok(default);
     }
     TenantId::parse(name)
         .map_err(|e| AuditError::Storage(format!("a notice names the tenant `{name}`: {e}")))

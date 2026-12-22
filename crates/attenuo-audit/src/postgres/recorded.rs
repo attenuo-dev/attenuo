@@ -56,7 +56,7 @@ use crate::error::{AuditError, SealingFault};
 use crate::lease::{IssuedLease, LeaseSelector, RunLabel, SelectorRevocation};
 use crate::log::AuditEntry;
 use crate::pending::{ChainOptions, ChangeFailed, ChangeUnit, PendingRecordsIn, RecordedChangesIn};
-use crate::sealed_rows::Ready;
+use crate::sealed_rows::{OwedReread, Ready, TenantValues, Wanted};
 
 impl RecordedChangesIn for PostgresAudit {
     fn begin_change(&self, tenant: &TenantId) -> Box<dyn ChangeUnit + '_> {
@@ -102,6 +102,8 @@ struct UnitState<'a> {
     gate: Option<RwLockReadGuard<'a, ()>>,
     /// The keys its writes seal with, got ready before the transaction was open.
     ready: Option<Ready>,
+    /// The revocations by user it made, for the read of the tenant's keys after the commit.
+    owed: Vec<OwedReread>,
     /// Committed or given up.
     done: bool,
 }
@@ -620,6 +622,15 @@ fn unusable(why: &str) -> AuditError {
     ))
 }
 
+/// The error of a unit that needs a key of its tenant once its transaction is open: getting
+/// one can append to the chain whose turn the unit holds.
+fn no_key_while_open() -> AuditError {
+    AuditError::Sealing {
+        kind: SealingFault::Unavailable,
+        detail: "a key is needed while the change is open, when none can be got".into(),
+    }
+}
+
 impl Writer for PgUnit<'_> {
     fn run_with<R>(
         &self,
@@ -655,6 +666,25 @@ impl Writer for PgUnit<'_> {
         &self.store().quotas
     }
 
+    fn commits(&self) -> bool {
+        false
+    }
+
+    fn reread_at_commit(&self, wanted: &Wanted<'_>) {
+        if let Some(owed) = OwedReread::of(wanted) {
+            self.st.borrow_mut().owed.push(owed);
+        }
+    }
+
+    fn values(&self, tenant: &TenantId) -> Result<TenantValues, AuditError> {
+        self.same_tenant(tenant)?;
+        let store = self.store();
+        if store.sealing.tenant(tenant).is_some() && self.st.borrow().conn.is_some() {
+            return Err(no_key_while_open());
+        }
+        store.values(tenant)
+    }
+
     /// The keys are got ready before the unit's transaction begins, so before it takes the
     /// chain's turn: a key record is an append to that chain. Once it is open only the keys
     /// it has are used.
@@ -666,10 +696,7 @@ impl Writer for PgUnit<'_> {
         }
         let sealer = self.store().sealing.tenant(tenant);
         if sealer.is_some() && st.conn.is_some() {
-            return Err(AuditError::Sealing {
-                kind: SealingFault::Unavailable,
-                detail: "no key is ready, and none can be got while the change is open".into(),
-            });
+            return Err(no_key_while_open());
         }
         let ready = Ready::prepare(tenant, sealer)?;
         st.ready = Some(ready.clone());
@@ -936,10 +963,17 @@ impl ChangeUnit for PgUnit<'_> {
         let error = match sent {
             Ok(Ok(())) => {
                 drop(conn);
+                drop(slot);
                 if let Some(c) = &chained {
                     self.after_commit(c);
                 }
-                return Ok(());
+                // The change stands whatever this finds.
+                return self
+                    .settle_owed(std::mem::take(&mut st.owed))
+                    .map_err(|error| ChangeFailed {
+                        error,
+                        applied: true,
+                    });
             }
             Ok(Err(e)) => e,
             Err(e) => (false, e),
@@ -1007,6 +1041,25 @@ impl ChangeUnit for PgUnit<'_> {
 }
 
 impl PgUnit<'_> {
+    /// Read the tenant's index keys again after the commit, for the revocations by user the
+    /// unit made ([`OwedReread::settle`]).
+    fn settle_owed(&self, owed: Vec<OwedReread>) -> Result<(), AuditError> {
+        if owed.is_empty() {
+            return Ok(());
+        }
+        let tenant = self.t()?;
+        let store = self.store();
+        let values = store.values(tenant)?;
+        for owed in owed {
+            owed.settle(&values, |wanted| {
+                store.tenant_fenced_snapshot(tenant, |tx| {
+                    super::leases::selected(tx, tenant.as_str(), wanted)
+                })
+            })?;
+        }
+        Ok(())
+    }
+
     /// After the commit: the records' head handed to the signer of their chain.
     fn after_commit(&self, c: &Chained) {
         match &c.tenant {

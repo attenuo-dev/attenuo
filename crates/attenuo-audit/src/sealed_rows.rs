@@ -9,16 +9,19 @@
 //! then opens them; a write gets its keys ready first ([`TenantSealer::prepare`]) and seals
 //! inside its transaction from memory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
 use attenuo_core::{LeaseId, TenantId};
 
 use crate::error::{AuditError, SealingFault};
-use crate::lease::{LeaseRow, LeaseSubtree};
+use crate::lease::{LeaseRow, LeaseSelector, LeaseSubtree, SelectorRevocation};
+use crate::seal::TagField;
 use crate::sqlite::OutboxNotice;
-use crate::value_seal::{ReadySealer, TenantSealer, ValueReader, ValueSealing, ValueWriter};
+use crate::value_seal::{
+    LeaseUser, LeaseUserCells, ReadySealer, TenantSealer, ValueReader, ValueSealing, ValueWriter,
+};
 
 /// The sealing a store was given, or none: every value is then clear, as without customer
 /// keys.
@@ -80,6 +83,365 @@ impl TenantValues {
             self.values_sealed,
         )
     }
+
+    /// What `lease_subjects.subject` can hold in the rows of `subject`: see [`Subjects`].
+    fn subjects(&self, subject: &str, fresh: bool) -> Result<Subjects, AuditError> {
+        let values = self.reader()?.lookup(TagField::Subject, subject, fresh)?;
+        let locks = values
+            .iter()
+            .filter(|v| self.sealer.is_none() || *v != subject)
+            .cloned()
+            .collect();
+        Ok(Subjects {
+            values,
+            locks,
+            sealed: self.sealer.is_some(),
+        })
+    }
+
+    /// [`subjects`](Self::subjects), read again from the tenant's audit chain, less `covered`.
+    fn subjects_beyond(
+        &self,
+        subject: &str,
+        covered: &BTreeSet<String>,
+    ) -> Result<Subjects, AuditError> {
+        let mut found = self.subjects(subject, true)?;
+        found.values.retain(|v| !covered.contains(v));
+        found.locks.retain(|v| !covered.contains(v));
+        Ok(found)
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// Revocations by user.
+// ------------------------------------------------------------------------------------------
+
+/// The stored forms of one user's subject.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Subjects {
+    /// What the column can hold: the subject itself, or its tag under each index key of the
+    /// tenant (and the subject itself while clear rows are still read).
+    values: Vec<String>,
+    /// What the Postgres subject lock is taken on: `values` without the clear subject of an
+    /// encrypted tenant, whose digest `pg_locks` would show. No new row holds it.
+    pub(crate) locks: Vec<String>,
+    /// Whether the tenant is encrypted.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    sealed: bool,
+}
+
+/// A selector as a transaction looks it up: with the stored forms of its user, when it names
+/// one.
+pub(crate) struct Wanted<'a> {
+    pub(crate) selector: &'a LeaseSelector,
+    pub(crate) subjects: Subjects,
+}
+
+impl Wanted<'_> {
+    /// The values of `lease_subjects.subject` a selector by user matches.
+    pub(crate) fn subject_values(&self) -> &[String] {
+        &self.subjects.values
+    }
+}
+
+/// `selector` as it is looked up now, for a read of its own.
+pub(crate) fn wanted(
+    selector: &LeaseSelector,
+    values: impl FnOnce() -> Result<TenantValues, AuditError>,
+) -> Result<Wanted<'_>, AuditError> {
+    let subjects = match selector {
+        LeaseSelector::Subject(subject) => values()?.subjects(subject, true)?,
+        LeaseSelector::Chain(_) | LeaseSelector::Session(_) => Subjects::default(),
+    };
+    Ok(Wanted { selector, subjects })
+}
+
+/// How many times a revocation by user reads the tenant's index keys. Each new key takes a
+/// rotation, so more than a few in one call means something is wrong.
+const READS_OF_THE_KEYS: usize = 8;
+
+/// Run a revocation by `selector` until it covers every form its user is stored in. `pass`
+/// revokes what one [`Wanted`] names and commits it.
+///
+/// A lease issued while a pass runs can be tagged under an index key made since the pass read
+/// the tenant's keys. So after a pass has committed the keys are read again from the audit
+/// chain, and a pass for the new ones follows, until there is none: a lease tagged under a
+/// later key was then issued after the revocation. An index key is recorded in the chain
+/// before anything is tagged under it, so none is missed.
+///
+/// # Errors
+///
+/// Of the first read, with nothing changed; of anything after it, though earlier passes stand.
+pub(crate) fn revoke_until_stable(
+    selector: &LeaseSelector,
+    values: impl FnOnce() -> Result<TenantValues, AuditError>,
+    mut pass: impl FnMut(&Wanted<'_>) -> Result<SelectorRevocation, AuditError>,
+) -> Result<SelectorRevocation, AuditError> {
+    let LeaseSelector::Subject(subject) = selector else {
+        return pass(&Wanted {
+            selector,
+            subjects: Subjects::default(),
+        });
+    };
+    let values = values()?;
+    let mut subjects = values.subjects(subject, true)?;
+    let mut covered = BTreeSet::new();
+    let mut out = SelectorRevocation::default();
+    for _ in 1..READS_OF_THE_KEYS {
+        covered.extend(subjects.values.iter().cloned());
+        out = out.joined(pass(&Wanted { selector, subjects })?);
+        if values.sealer.is_none() {
+            return Ok(out);
+        }
+        subjects = values.subjects_beyond(subject, &covered)?;
+        if subjects.values.is_empty() {
+            return Ok(out);
+        }
+    }
+    Err(keys_kept_changing())
+}
+
+/// A revocation by user a change unit made and did not commit yet: the keys are read again
+/// once it has ([`revoke_until_stable`]).
+#[cfg(feature = "postgres")]
+pub(crate) struct OwedReread {
+    selector: LeaseSelector,
+    covered: BTreeSet<String>,
+}
+
+#[cfg(feature = "postgres")]
+impl OwedReread {
+    /// What the revocation of `wanted` owes: nothing unless it names a user of an encrypted
+    /// tenant.
+    pub(crate) fn of(wanted: &Wanted<'_>) -> Option<Self> {
+        wanted.subjects.sealed.then(|| Self {
+            selector: wanted.selector.clone(),
+            covered: wanted.subjects.values.iter().cloned().collect(),
+        })
+    }
+
+    /// Read the keys again: an error unless every lease of the user that `preview` finds under
+    /// a new one is revoked already.
+    pub(crate) fn settle(
+        mut self,
+        values: &TenantValues,
+        mut preview: impl FnMut(&Wanted<'_>) -> Result<SelectorRevocation, AuditError>,
+    ) -> Result<(), AuditError> {
+        let LeaseSelector::Subject(subject) = &self.selector else {
+            return Ok(());
+        };
+        for _ in 1..READS_OF_THE_KEYS {
+            let subjects = values.subjects_beyond(subject, &self.covered)?;
+            if subjects.values.is_empty() {
+                return Ok(());
+            }
+            self.covered.extend(subjects.values.iter().cloned());
+            let found = preview(&Wanted {
+                selector: &self.selector,
+                subjects,
+            })?;
+            if !found.matched.is_empty() {
+                return Err(AuditError::Sealing {
+                    kind: SealingFault::Unavailable,
+                    detail: "leases of the user were issued under a new index key while they \
+                             were revoked: revoke again"
+                        .into(),
+                });
+            }
+        }
+        Err(keys_kept_changing())
+    }
+}
+
+fn keys_kept_changing() -> AuditError {
+    AuditError::Sealing {
+        kind: SealingFault::Unavailable,
+        detail: "the tenant's index keys kept changing during a revocation by user".into(),
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// The reason of a revocation.
+// ------------------------------------------------------------------------------------------
+
+/// The text of one revocation. A revocation is never refused for it: a text that cannot be
+/// stored as the tenant's rows hold one is left out (`NULL`) and a warning logged. The audit
+/// record of the revocation has it.
+pub(crate) struct Reason<'a, P> {
+    text: &'a str,
+    prepare: P,
+    /// The keys to seal it with, or `None` once it is left out.
+    ready: Option<Ready>,
+}
+
+impl<'a, P: FnMut(bool) -> Result<Ready, AuditError>> Reason<'a, P> {
+    /// `prepare` gets the tenant's keys ready ([`Ready::prepare`]), again when it is given
+    /// `true`. It is called here, so with no lock held and no transaction open.
+    pub(crate) fn new(text: &'a str, mut prepare: P) -> Self {
+        let ready = or_left_out(prepare(false));
+        Self {
+            text,
+            prepare,
+            ready,
+        }
+    }
+
+    /// Run `op`, one whole transaction that stores the reason. When a key it seals with was
+    /// dropped it has rolled back and runs again, once with keys got ready again, then without
+    /// the reason.
+    pub(crate) fn run<R>(
+        &mut self,
+        mut op: impl FnMut(&StoredReason<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        for last in [false, true] {
+            let Some(ready) = &self.ready else { break };
+            match op(&StoredReason(Some((ready.writer(), self.text)))) {
+                Err(e @ AuditError::Sealing { .. }) => {
+                    self.ready = if key_unavailable(&e) && !last {
+                        or_left_out((self.prepare)(true))
+                    } else {
+                        or_left_out(Err(e))
+                    };
+                }
+                done => return done,
+            }
+        }
+        op(&StoredReason(None))
+    }
+}
+
+fn or_left_out(ready: Result<Ready, AuditError>) -> Option<Ready> {
+    ready
+        .inspect_err(|e| {
+            tracing::warn!(
+                error = %e,
+                "the reason of a revocation cannot be stored beside the leases: they are revoked \
+                 without it"
+            );
+        })
+        .ok()
+}
+
+/// What `leases.revoke_reason` is set to by one transaction.
+pub(crate) struct StoredReason<'a>(Option<(ValueWriter<'a>, &'a str)>);
+
+impl StoredReason<'_> {
+    /// Whether each lease needs a cell of its own ([`of`](Self::of)): its envelope names it.
+    pub(crate) fn per_lease(&self) -> bool {
+        self.0.as_ref().is_some_and(|(w, _)| w.seals())
+    }
+
+    /// The cell of `lease`: the same for every lease unless [`per_lease`](Self::per_lease).
+    pub(crate) fn of(&self, lease: &LeaseId) -> Result<Option<String>, AuditError> {
+        self.0
+            .as_ref()
+            .map(|(w, text)| w.revoke_reason(&lease.0, text))
+            .transpose()
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// The user of a lease.
+// ------------------------------------------------------------------------------------------
+
+/// The originating user a write records for a lease, or compares with the one recorded.
+#[derive(Clone, Copy)]
+pub(crate) struct UserWrite<'a> {
+    /// `None`: only the subject is given, and a recorded issuer is not compared.
+    pub(crate) issuer: Option<&'a str>,
+    pub(crate) subject: &'a str,
+    /// The recorded user must be this one in every part (an issue repeated). Otherwise a row
+    /// with no issuer, of a lease from before issuers were kept, agrees with the same subject
+    /// and is left as it is.
+    pub(crate) exact: bool,
+}
+
+impl UserWrite<'_> {
+    /// The same user under the write-once rule: not `exact`.
+    pub(crate) fn write_once(self) -> Self {
+        Self {
+            exact: false,
+            ..self
+        }
+    }
+
+    fn agrees(&self, have: &LeaseUser) -> bool {
+        let issuer = have.issuer.as_deref();
+        let issuer_agrees =
+            issuer == self.issuer || (!self.exact && (self.issuer.is_none() || issuer.is_none()));
+        have.subject == self.subject && issuer_agrees
+    }
+
+    /// Compare with the row `have` of `lease`, inside a transaction. A clear row is compared
+    /// here. A sealed one agrees when it is `accepted`, the row the caller opened and compared
+    /// before; any other is given back, for the caller to end its transaction and open
+    /// ([`with_user`]).
+    pub(crate) fn compare(
+        &self,
+        writer: &ValueWriter<'_>,
+        lease: &LeaseId,
+        have: LeaseUserCells,
+        accepted: Option<&LeaseUserCells>,
+    ) -> Result<Option<LeaseUserCells>, AuditError> {
+        if writer.seals() {
+            return Ok((accepted != Some(&have)).then_some(have));
+        }
+        // No sealer, so this reads nothing but the cells.
+        let clear = ValueReader::new(writer.tenant(), None, false)?;
+        self.agree(lease, &clear.lease_user(&lease.0, &have)?)?;
+        Ok(None)
+    }
+
+    fn agree(&self, lease: &LeaseId, have: &LeaseUser) -> Result<(), AuditError> {
+        if self.agrees(have) {
+            Ok(())
+        } else {
+            Err(AuditError::BindingConflict(lease.0.clone()))
+        }
+    }
+}
+
+/// The subjects of the recorded users `stored`.
+pub(crate) fn open_subjects(
+    stored: BTreeMap<LeaseId, LeaseUserCells>,
+    values: impl FnOnce() -> Result<TenantValues, AuditError>,
+) -> Result<BTreeMap<LeaseId, String>, AuditError> {
+    if stored.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let values = values()?;
+    let reader = values.reader()?;
+    stored
+        .into_iter()
+        .map(|(lease, cells)| {
+            let user = reader.lease_user(&lease.0, &cells)?;
+            Ok((lease, user.subject))
+        })
+        .collect()
+}
+
+/// Run `op`, a whole transaction that records or compares `user`. When it answers a sealed row
+/// it has rolled back: the row is opened and compared here, with no transaction open, and `op`
+/// runs again with that row as the accepted one.
+pub(crate) fn with_user(
+    user: &UserWrite<'_>,
+    lease: &LeaseId,
+    values: impl Fn() -> Result<TenantValues, AuditError>,
+    mut op: impl FnMut(Option<&LeaseUserCells>) -> Result<Option<LeaseUserCells>, AuditError>,
+) -> Result<(), AuditError> {
+    let mut accepted = None;
+    // A user is written once, so a second row follows only a prune and a new issue.
+    for _ in 0..4 {
+        let Some(cells) = op(accepted.as_ref())? else {
+            return Ok(());
+        };
+        user.agree(lease, &values()?.reader()?.lease_user(&lease.0, &cells)?)?;
+        accepted = Some(cells);
+    }
+    Err(AuditError::Storage(format!(
+        "the user of lease `{}` kept changing while it was compared",
+        lease.0
+    )))
 }
 
 /// The keys one write seals with, in memory ([`ReadySealer`]), or none for a tenant that is not

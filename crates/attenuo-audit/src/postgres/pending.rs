@@ -42,6 +42,7 @@ use crate::error::AuditError;
 use crate::lease::{LeaseSelector, SelectorRevocation};
 use crate::log::AuditEntry;
 use crate::pending::{PendingRecordsIn, Recorded};
+use crate::sealed_rows::revoke_until_stable;
 use crate::{ordinary_tail_limit, slack_eligible, slack_tail_limit};
 
 /// The pending rows an append drained.
@@ -386,15 +387,17 @@ impl PendingRecordsIn for PostgresAudit {
         record: &dyn Fn(u64) -> DecisionRecord,
     ) -> Result<Recorded<u64>, AuditError> {
         let t = tenant.as_str();
-        self.recorded(
-            tenant,
-            |tx| {
-                let n = super::leases::revoke_in(tx, t, lease, reason, now)?;
-                Ok((n, record(n), n > 0))
-            },
-            false,
-            now,
-        )
+        super::leases::reason_on(&self.inner.store, tenant, reason).run(|reason| {
+            self.recorded(
+                tenant,
+                |tx| {
+                    let n = super::leases::revoke_in(tx, t, lease, reason, now)?;
+                    Ok((n, record(n), n > 0))
+                },
+                false,
+                now,
+            )
+        })
     }
 
     fn revoke_selected_recorded(
@@ -406,17 +409,43 @@ impl PendingRecordsIn for PostgresAudit {
         record: &dyn Fn(&SelectorRevocation) -> DecisionRecord,
     ) -> Result<Recorded<SelectorRevocation>, AuditError> {
         let t = tenant.as_str();
-        self.recorded(
-            tenant,
-            |tx| {
-                let r = super::leases::revoke_selected_in(tx, t, selector, reason, now)?;
-                let rec = record(&r);
-                let revoked = !r.revoked.is_empty();
-                Ok((r, rec, revoked))
+        let store = &self.inner.store;
+        let mut reason = super::leases::reason_on(store, tenant, reason);
+        // A pass for index keys made meanwhile writes, with a record of its own, only when it
+        // finds a lease: the answer names the first record.
+        let mut record_id = None;
+        let value = revoke_until_stable(
+            selector,
+            || store.values(tenant),
+            |wanted| {
+                if record_id.is_some() {
+                    let found = store.tenant_fenced_snapshot(tenant, |tx| {
+                        super::leases::selected(tx, t, wanted)
+                    })?;
+                    if found.matched.is_empty() {
+                        return Ok(found);
+                    }
+                }
+                let done = reason.run(|reason| {
+                    self.recorded(
+                        tenant,
+                        |tx| {
+                            let r = super::leases::revoke_selected_in(tx, t, wanted, reason, now)?;
+                            let rec = record(&r);
+                            let revoked = !r.revoked.is_empty();
+                            Ok((r, rec, revoked))
+                        },
+                        false,
+                        now,
+                    )
+                })?;
+                record_id.get_or_insert(done.record_id);
+                Ok(done.value)
             },
-            false,
-            now,
-        )
+        )?;
+        let record_id = record_id
+            .ok_or_else(|| AuditError::Storage("a revocation wrote no pending record".into()))?;
+        Ok(Recorded { value, record_id })
     }
 
     fn refund_recorded(

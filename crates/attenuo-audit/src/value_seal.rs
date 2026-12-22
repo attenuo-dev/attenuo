@@ -582,6 +582,11 @@ impl<'a> ValueWriter<'a> {
         Self { tenant, ready }
     }
 
+    /// The tenant whose rows it writes.
+    pub(crate) fn tenant(&self) -> &'a str {
+        self.tenant
+    }
+
     /// Whether it seals.
     pub fn seals(&self) -> bool {
         self.ready.is_some()

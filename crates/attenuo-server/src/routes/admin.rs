@@ -482,6 +482,7 @@ pub async fn revoke_lease(
                 revoked,
                 &shown,
                 &|pending, record| pending.revoke_recorded(&lease, &reason, now, &|n| record(&n)),
+                |first, _| first,
                 &|| tenant.stores.leases.revoke(&lease, &reason, now),
                 now,
             )?;
@@ -778,6 +779,7 @@ pub async fn revoke_by_selector(
                 &|pending, record| {
                     pending.revoke_selected_recorded(&selector, &reason, now, record)
                 },
+                attenuo_audit::SelectorRevocation::joined,
                 &|| {
                     tenant
                         .stores

@@ -657,7 +657,9 @@ pub(crate) type RevokeAgain<'a, T> =
 /// - on Postgres a unit that did not commit wrote nothing (or, when its outcome is unknown,
 ///   maybe all of it), so the revocation is made again with its record pending (`again`,
 ///   [`attenuo_audit::PendingRecords`]): never refused at the log's bound, it is chained
-///   once the log takes it, and the answer names it. Should that fail too, the revocation
+///   once the log takes it, and the answer names it. So it is after a unit that committed a
+///   revocation by user and then found a lease of that user under a newer index key
+///   (ADR-0040 section 6): `joined` puts the two answers together. Should that fail too, the revocation
 ///   is made alone (`plain`) and its record logged as unaudited, as before units; a failure
 ///   of that is the route's error.
 ///
@@ -678,6 +680,7 @@ pub(crate) fn record_revocation<T>(
     value: T,
     shown: RevocationShown<'_, T>,
     again: RevokeAgain<'_, T>,
+    joined: fn(T, T) -> T,
     plain: &dyn Fn() -> Result<T, attenuo_audit::AuditError>,
     now: OffsetDateTime,
 ) -> Result<(T, Option<uuid::Uuid>, bool), attenuo_audit::AuditError> {
@@ -732,9 +735,14 @@ pub(crate) fn record_revocation<T>(
                      chain (audit_pending); it is chained once the log takes it"
                 );
             }
-            // A unit whose outcome is unknown may have revoked them already: what it saw
-            // is the answer then.
-            Ok((if failed.applied { value } else { r.value }, id, !chained))
+            // A unit whose outcome is unknown, or that must be followed by another
+            // revocation, may have revoked them already: what it saw is in the answer then.
+            let value = if failed.applied {
+                joined(value, r.value)
+            } else {
+                r.value
+            };
+            Ok((value, id, !chained))
         }
         Err(e) => {
             tracing::error!(error = %e, "the revocation with a pending record failed too");
