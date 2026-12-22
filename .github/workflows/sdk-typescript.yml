@@ -8,6 +8,9 @@ on:
       # test/readme.test.ts: the README's SDK section, run against the example config.
       - "README.md"
       - "config/example.toml"
+      # The chains of tenants: files and verdicts the SDK tests share with the Rust verifier.
+      - "testdata/tenant-chains/**"
+      - "crates/attenuo-audit/tests/tenant_exports.rs"
       - ".github/workflows/sdk-typescript.yml"
   pull_request:
     paths:
@@ -16,6 +19,9 @@ on:
       # test/readme.test.ts: the README's SDK section, run against the example config.
       - "README.md"
       - "config/example.toml"
+      # The chains of tenants: files and verdicts the SDK tests share with the Rust verifier.
+      - "testdata/tenant-chains/**"
+      - "crates/attenuo-audit/tests/tenant_exports.rs"
       - ".github/workflows/sdk-typescript.yml"
 
 permissions:
