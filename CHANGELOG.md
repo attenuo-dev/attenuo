@@ -15,6 +15,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 ### Changed
 
 - BREAKING (Rust API): `attenuo_audit::AuditTenancy` has a new required method, `import_rows`, which reads the first own row of an imported tenant's chain and its twin in the platform chain; a store implemented outside this repository must implement it (see the conformance case `the_first_own_record_of_an_import_is_its_import_record`). `attenuo_audit::TenancyFacts` has a new public field, `imported_chains: Vec<(String, u64)>`; code that builds it with a struct literal must set it. The second field of `attenuo_server::tenancy::keys::KeyLoadError::Import` is now an `Unjudged`, not a `String`; it displays the same text.
+- BREAKING (Rust API): `attenuo_audit::AuditError` has a new variant, `Sealing { kind, detail }` (with the new type `attenuo_audit::SealingFault`), for a value sealed under a customer-held key that cannot be written, read or looked up; an exhaustive `match` must handle it. `attenuo_audit::KeyRowsIn` has a new required method, `values_sealed_at`, and `attenuo_server::encryption::ring::ChainCommitments` one, `index_keys`; an implementation outside this repository must add them. `attenuo_audit::seal::TagField` has a new variant, `CallHash`. No running server reaches any of this: a config with an `[encryption]` section is still refused at start.
 
 ### Fixed
 

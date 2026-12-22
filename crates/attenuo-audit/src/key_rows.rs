@@ -356,8 +356,8 @@ pub trait KeyRowsIn: Send + Sync {
     /// (`encryption_state.values_sealed_at`), or `None` while clear values may remain. Once
     /// set it never changes, so a store may answer a set time from memory; an unset one is
     /// read again on every call. It decides whether a clear value of an encrypted tenant may
-    /// still be read ([`crate::value_seal`]). Nothing sets it yet: the import of the clear
-    /// rows does (plan PR 8).
+    /// still be read ([`crate::value_seal`]). Nothing sets it yet: `attenuo store
+    /// seal-existing` will, once it has sealed the last clear value (plan PR 13).
     ///
     /// # Errors
     ///
