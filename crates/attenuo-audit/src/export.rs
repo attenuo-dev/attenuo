@@ -57,6 +57,8 @@ use crate::checkpoint::{
 };
 use crate::error::AuditError;
 use crate::log::AuditEntry;
+use crate::sealed_log::AfterSealed;
+use crate::strict_json::strict_json;
 use attenuo_core::{Decision, RecordKind, TenantId};
 
 /// Value of the header's `format` field for an export of the default chain.
@@ -266,8 +268,9 @@ fn bad(detail: impl Into<String>) -> AuditError {
 ///
 /// # Errors
 ///
-/// [`AuditError::Export`] when a line (or the single JSON object) is not valid JSON or not a
-/// header, entry or checkpoint, when a JSONL file has a second header or a line of unknown `type`,
+/// [`AuditError::Export`] when a line (or the single JSON object) is not valid JSON, has an object
+/// with a member twice or a reserved member name, or is not a header, entry or checkpoint, when
+/// a JSONL file has a second header or a line of unknown `type`,
 /// when the JSON form's `entries` or `checkpoints` is not an array, when there is no header, or
 /// when the header's `format` is not [`EXPORT_FORMAT`] (including the earlier
 /// `attenuo-audit-export-v1`).
@@ -276,10 +279,11 @@ pub fn parse_export(text: &str) -> Result<Export, AuditError> {
     if trimmed.starts_with('{') {
         // A single object without a `type` tag is the JSON form; a JSONL file is a sequence
         // of tagged objects, which does not parse as one value unless it has a single line.
-        if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(text) {
-            if v.get("type").is_none() {
-                return parse_json_form(v);
-            }
+        match strict_json(text) {
+            Ok(v @ Value::Object(_)) if v.get("type").is_none() => return parse_json_form(v),
+            // One value with a member that no export has: one twice, or a reserved name.
+            Err(e) if e.is_data() => return Err(bad(e.to_string())),
+            _ => {}
         }
     }
     let mut export = Export {
@@ -292,7 +296,7 @@ pub fn parse_export(text: &str) -> Result<Export, AuditError> {
             continue;
         }
         let at = |e: serde_json::Error| bad(format!("line {}: {e}", n + 1));
-        let v: Value = serde_json::from_str(line).map_err(at)?;
+        let v = strict_json(line).map_err(at)?;
         match v.get("type").and_then(Value::as_str) {
             Some("header") if export.header.is_none() => {
                 export.header = Some(serde_json::from_value(v).map_err(at)?)
@@ -991,7 +995,7 @@ pub fn verify_export_file_in(
             continue;
         }
         let at = |e: serde_json::Error| bad(format!("line {n}: {e}"));
-        let v: Value = serde_json::from_str(&line).map_err(at)?;
+        let v = strict_json(&line).map_err(at)?;
         match (v.get("type").and_then(Value::as_str), &header) {
             (Some("header"), None) => header = Some(serde_json::from_value(v).map_err(at)?),
             (Some("header"), Some(_)) => return Err(bad(format!("line {n}: second header"))),
@@ -1042,7 +1046,7 @@ pub fn verify_export_file_in(
             continue;
         }
         // Pass 1 parsed every line; the header and the checkpoints are passed over.
-        let v: Value = match serde_json::from_str(&line) {
+        let v = match strict_json(&line) {
             Ok(v) => v,
             Err(e) => return Some(Err(bad(format!("line {n}: {e}")))),
         };
@@ -1093,14 +1097,20 @@ pub struct LinkProblem {
 ///   at the checkpoint its prune was made at);
 /// - an anchor in the later file's header names the earlier file's end (`through_seq` and
 ///   `through_hash`);
-/// - both headers name the same chain in the same form (or neither names one).
+/// - both headers name the same chain in the same form (or neither names one);
+/// - no entry of the later file is in the clear after a sealed entry of an earlier one, but
+///   the records that may be ([`clear_after_sealed`](crate::sealed_log::clear_after_sealed)).
 ///
 /// It checks only how the files join. Verify each one with [`verify_export_with`] as well: a
 /// file whose own chain or checkpoints fail is reported there, at its seq.
 pub fn link_exports(exports: &[&Export]) -> Vec<LinkProblem> {
     let mut out = Vec::new();
+    let mut after_sealed = AfterSealed::default();
     for (i, pair) in exports.windows(2).enumerate() {
         let (a, b) = (pair[0], pair[1]);
+        for e in &a.entries {
+            after_sealed.passed(e);
+        }
         let mut fail = |reason: String| {
             out.push(LinkProblem {
                 earlier: i,
@@ -1119,6 +1129,13 @@ pub fn link_exports(exports: &[&Export]) -> Vec<LinkProblem> {
                 "the files are of different chains or forms: the earlier names {}, the later {}",
                 name(chain_of(a)),
                 name(chain_of(b))
+            ));
+        }
+        if let Some(e) = b.entries.iter().find(|e| !after_sealed.allows(e)) {
+            fail(format!(
+                "an earlier file holds a sealed entry, and the later file's entry at seq {} is \
+                 in the clear",
+                e.seq
             ));
         }
         let (Some(last), Some(first)) = (a.entries.last(), b.entries.first()) else {

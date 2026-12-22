@@ -53,15 +53,19 @@
 //! - An envelope needs a sealer. With none it is an error, never content.
 //! - A broken envelope is an error, with a sealer or without, and never read as content: a
 //!   JSON object whose own `sealed` member names a sealed form, or a text that is not JSON and
-//!   carries the mark of a value envelope. Valid JSON that holds the mark, or an envelope,
+//!   starts as a value envelope does or carries its mark. Valid JSON that holds the mark, or an envelope,
 //!   anywhere else is clear.
 //! - Any other text is clear. With a sealer it is accepted only while the tenant's values are
 //!   not all sealed yet.
 //! - A tag column is clear only when its carrier is. A tag is checked against the value the
 //!   carrier opens to, made again under the index key the carrier names.
 //!
-//! [`ValueWriter`] refuses to store a clear value that these rules would refuse to read, so a
-//! value chosen to look like an envelope fails its own write and never a later read.
+//! With no sealer, `approvals.arguments` is told apart by its row's `call_hash`: the server
+//! computes that column, so a hash beside it means the arguments are clear, whatever they look
+//! like. They are the one cell whose whole text a caller chooses.
+//!
+//! [`ValueWriter`] refuses to store any other clear value that these rules would refuse to
+//! read, so a value that looks like an envelope fails its own write and not a later read.
 //!
 //! # Limits
 //!
@@ -318,14 +322,19 @@ enum Shape {
 /// The start of every `sealed` member of ADR-0040, of this version or a later one.
 const SEALED_PREFIX: &str = "attenuo-sealed-";
 
+/// How every envelope starts as it is stored: canonical JSON has the ciphertext first.
+const ENVELOPE_START: &[u8] = b"{\"ct\":\"";
+
 fn holds(text: &[u8], part: &[u8]) -> bool {
     text.windows(part.len()).any(|w| w == part)
 }
 
 fn shape_of(text: &[u8]) -> Shape {
     // Nearly every clear text ends here, with no JSON parsed. An envelope has a `sealed`
-    // member, in these letters or with escapes.
-    if !holds(text, b"sealed") && !holds(text, b"\\u") {
+    // member, in these letters or with escapes; one cut short may have lost it, but still
+    // starts as this code writes it.
+    let starts = text.starts_with(ENVELOPE_START);
+    if !starts && !holds(text, b"sealed") && !holds(text, b"\\u") {
         return Shape::Clear;
     }
     let utf8 = std::str::from_utf8(text).ok();
@@ -339,8 +348,8 @@ fn shape_of(text: &[u8]) -> Shape {
         // Valid JSON is judged by its own `sealed` member only. A caller's arguments may hold
         // the mark, or a whole envelope, anywhere below it.
         Some(v) => names_a_sealed_form(&v),
-        // Not JSON (cut short, or bytes changed): an envelope still carries its mark.
-        None => holds(text, format!("\"{SEALED_VALUE_V1}\"").as_bytes()),
+        // Not JSON (cut short, or bytes changed): an envelope keeps its start or its mark.
+        None => starts || holds(text, format!("\"{SEALED_VALUE_V1}\"").as_bytes()),
     };
     if broken {
         Shape::Broken(e)
@@ -658,8 +667,9 @@ impl<'a> ValueWriter<'a> {
                 };
                 (self.put_json(&ARGUMENTS, id, &carried)?, tag.tag)
             }
+            // The clear hash says that the arguments are clear, whatever they look like.
             None => (
-                self.put_json(&ARGUMENTS, id, &approval.arguments)?,
+                serde_json::to_string(&approval.arguments)?,
                 self.clear_tagged(&CALL_HASH, &approval.call_hash)?,
             ),
         };
@@ -924,7 +934,15 @@ impl<'a> ValueReader<'a> {
     /// hash's tag does not match; [`AuditError::Serde`] for a clear cell that does not decode;
     /// a store or chain fault.
     pub fn approval(&self, id: &str, cells: &ApprovalCells) -> Result<ApprovalContent, AuditError> {
-        let (arguments, call_hash) = match self.open(&ARGUMENTS, id, cells.arguments.as_bytes())? {
+        let stored = cells.arguments.as_bytes();
+        let opened = if self.sealer.is_none() {
+            // The row's hash says what the arguments are; a tag there means they are sealed.
+            clear_beside_clear(&CALL_HASH, &cells.call_hash)?;
+            Opened::Clear(stored)
+        } else {
+            self.open(&ARGUMENTS, id, stored)?
+        };
+        let (arguments, call_hash) = match opened {
             Opened::Sealed(b) => {
                 let c: ArgumentsCarrier<Value> = sealed_json(&ARGUMENTS, &b)?;
                 self.check_tag(
@@ -1102,7 +1120,9 @@ impl<'a> ValueReader<'a> {
             return Ok(vec![value.to_owned()]);
         };
         let mut out = sealer.lookup_tags(field, value, fresh)?;
-        if !self.values_sealed {
+        // No clear row holds a text of the form of a tag, and one would match another value's
+        // sealed rows.
+        if !self.values_sealed && !is_tag(value) {
             out.push(value.to_owned());
         }
         Ok(out)

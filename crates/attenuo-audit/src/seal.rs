@@ -1,9 +1,9 @@
 //! Sealing primitives for stored content under customer-held keys (ADR-0040,
 //! `docs/decisions/0040-customer-held-encryption-keys.md`).
 //!
-//! Nothing in attenuo calls this module yet. It holds the formats and the cryptography that
-//! the store will use to seal audit records and column values, so that the formats can be
-//! fixed, tested and published as vectors before any stored byte depends on them.
+//! It holds the formats and the cryptography that the store will use to seal audit records
+//! and column values. Nothing in attenuo seals anything yet. What reads a sealed entry
+//! without its key (the log, an export and their verifiers) parses its envelope here.
 //!
 //! # Keys
 //!
@@ -1133,6 +1133,17 @@ pub struct RecordEnvelope {
     ct: Vec<u8>,
 }
 
+impl Serialize for RecordEnvelope {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        RecordEnvelopeOut {
+            header: self.header.out(),
+            nonce: URL_SAFE_NO_PAD.encode(self.nonce),
+            ct: URL_SAFE_NO_PAD.encode(&self.ct),
+        }
+        .serialize(serializer)
+    }
+}
+
 impl RecordEnvelope {
     /// The clear header.
     pub fn header(&self) -> &RecordHeader {
@@ -1141,12 +1152,7 @@ impl RecordEnvelope {
 
     /// The canonical JSON text, as it is stored and hashed.
     pub fn to_json(&self) -> String {
-        jcs::to_string(&RecordEnvelopeOut {
-            header: self.header.out(),
-            nonce: URL_SAFE_NO_PAD.encode(self.nonce),
-            ct: URL_SAFE_NO_PAD.encode(&self.ct),
-        })
-        .expect("an envelope has a canonical JSON form")
+        jcs::to_string(self).expect("an envelope has a canonical JSON form")
     }
 
     /// Parse a stored envelope, strictly, without any key.

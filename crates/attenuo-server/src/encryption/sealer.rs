@@ -16,8 +16,10 @@
 //!
 //! Every [`RingError`] becomes an [`AuditError`]: a store fault stays what it is, the others
 //! become [`AuditError::Sealing`]. Its kind is `Unavailable` for a key service out of reach,
-//! and also for keys that were dropped while they were in use and for a data key that makes
-//! no more encryptions: for all three the operation is to be run again. The text names the
+//! and also for keys that were dropped, or left the cache, while they were in use and for a
+//! data key that makes no more encryptions: for all of them the operation is to be run again.
+//! A use of ready keys never answers `Withdrawn`: the next [`RingSealer::prepare`] asks the
+//! key service, and says so if that is what happened. The text names the
 //! column, the key's id and the kind of failure, never a value, a tag, an envelope or the
 //! key service's own words, which can name a file or an address; those go to the log at
 //! `debug`.
@@ -112,7 +114,9 @@ fn fault(tenant: &TenantId, what: impl fmt::Display, e: RingError) -> AuditError
                 format!("the key service cannot be used ({})", e.kind()),
             )
         }
-        e @ (RingError::Dropped | RingError::Seal(SealError::UseLimitReached)) => {
+        e @ (RingError::Dropped
+        | RingError::NotKept
+        | RingError::Seal(SealError::UseLimitReached)) => {
             (SealingFault::Unavailable, e.to_string())
         }
         e @ RingError::Withdrawn(_) => (SealingFault::Withdrawn, e.to_string()),
@@ -234,6 +238,7 @@ mod tests {
                 unavailable,
             ),
             (RingError::Dropped, unavailable),
+            (RingError::NotKept, unavailable),
             (RingError::Seal(SealError::UseLimitReached), unavailable),
             (
                 RingError::Withdrawn(WrapErrorKind::KeyDisabled),

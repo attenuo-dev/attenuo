@@ -31,6 +31,7 @@ export {
 } from "./approval.js";
 export type { ApprovalClaims, ApprovalVerifyOptions } from "./approval.js";
 export {
+  ENTRY_HASH_SEALED_VERSION,
   ENTRY_HASH_VERSION,
   EXPORT_FORMAT,
   EXPORT_FORMAT_V3,

@@ -55,11 +55,13 @@ pub mod replay;
 pub mod scoped;
 pub mod seal;
 mod sealed_approvals;
+pub mod sealed_log;
 mod sealed_rows;
 pub mod shipped;
 pub mod spans;
 pub mod sqlite;
 pub mod store;
+mod strict_json;
 pub mod tenant_import;
 pub mod value_seal;
 pub mod window;
@@ -124,7 +126,10 @@ pub use log::{
 };
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
-pub use log::{read_as_tenancy_build_for_tests, TENANCY_READER_VERSION};
+pub use log::{
+    read_as_sealed_build_for_tests, read_as_tenancy_build_for_tests, SEALED_READER_VERSION,
+    TENANCY_READER_VERSION,
+};
 pub use memory::MemoryAudit;
 pub use names::{
     ConfirmBinding, NameCounts, NameState, TenantName, TENANT_NAMES_MAX, TOOL_TENANT_NAME_REUSED,

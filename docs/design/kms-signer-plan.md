@@ -1,6 +1,6 @@
 # Cloud KMS and HSM signers: plan
 
-- Status: proposed, with [ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md). Built: PR 2a. Revised 2026-12-09 after an architecture review.
+- Status: proposed, with [ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md). Built: PR 1, PR 2a. Revised 2026-12-09 after an architecture review.
 - Date: 2026-12-09. Base: `main` at a5861082.
 - Shape: the KMS key signs the audit chain directly and certifies short-lived token keys made in memory; AWS KMS, Google Cloud KMS and PKCS#11 behind a backend-neutral core with priority classes and a rate limiter; hand-written HTTP clients; credentials from workload identity through one shared provider per connection.
 - Builds on: [ADR-0035](../decisions/0035-external-signer.md) and its Vault backend, [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) for tenant keys.
@@ -65,12 +65,18 @@ PR 12 (docs, runbooks, live runs) last
 - **Scope.** `scripts/kms-probe.sh` (not in CI): with AWS or GCP credentials present it creates one Ed25519 key, and for each backend found reports: determinism (one message signed 20 times); the AWS 4,096-byte boundary and the GCP `data` limit (bisect up to 64 KiB); latency (p50, p99 of 200 signatures); the throttling error's shape at a small burst within a set cost cap; the KMS JSON headers, the STS answer shape, the container and metadata answer shapes; `GetPublicKey` on a disabled key; the multi-Region key id prefix; whether a `Sign` or `asymmetricSign` appears in CloudTrail or Cloud Audit Logs with default settings (polling with a deadline). It deletes or schedules deletion of what it made and prints a summary that goes into ADR section 10. Skips with exit 0 without credentials.
 - **Tests.** The script's own dry run with no credentials (skips cleanly).
 - **Must not break.** Nothing.
+- **As built.** `scripts/kms-probe.sh` exists, with `scripts/test-kms-probe.sh`, which runs it against stand-ins for `aws`, `gcloud` and `curl` and is not wired into CI. The live run has not happened: the gate stays open and ADR section 10 is unchanged. It signs through `curl` (SigV4 for AWS, a bearer token for GCP) so that status, headers and timings are the service's own, and it makes the AWS key multi-Region to see the key id prefix.
 
 ### PR 1. Measure signing-input sizes (gate)
 
 - **Scope.** A test in `attenuo-token` that builds tokens over a grid (depth 1, 2, 3, 5, 8; 1, 5, 10, 20, 50 capabilities; plain and with one `one_of` constraint) and an approval token, and writes the table of JWS signing-input sizes, replacing the estimate in ADR section 2. It asserts checkpoint, anchor, `ou_sig`, certification and self-test messages are under 256 bytes.
 - **Gate.** If realistic tokens (owner's call on what is realistic, recorded in the ADR) fit in 4,096 bytes with a quarter to spare, the ADR is revised to offer direct mode on AWS; otherwise delegated keys stand.
 - **Must not break.** Nothing; it adds a test.
+- **As built.** `crates/attenuo-token/tests/signing_input_sizes.rs`, with the recorded sizes in `tests/fixtures/signing-input-sizes.txt` (its header says how to write them again), and `crates/attenuo-audit/tests/signed_message_sizes.rs` for the audit log's messages, which `attenuo-token` cannot reach. The tables are in ADR section 2. The gate is not decided: what counts as a realistic token is the owner's call. Where the build differs from the scope:
+  1. Not every message is under 256 bytes. Self-test, secret material and checkpoints are. A prune anchor is up to 397 bytes. `ou_sig` covers the capabilities of hop 0 and grows with them (6,850 bytes at 50 constrained capabilities); delegated keys sign it locally, direct mode asks the key service.
+  2. The certification statement does not exist yet: PR 3 measures it.
+  3. Also measured: the delivery rows, key ceilings and records of the digests in force that a Postgres store signs with the same key as checkpoints. The last grows with the number of tenants and passes 4,096 bytes at 19 tenants, which PR 6 and PR 9a have to handle on AWS.
+  4. The grid also gives the largest capability count that fits in 4,096 and in 3,072 bytes at each depth.
 
 ### PR 2a. Move the core out of the Vault backend (refactor)
 
@@ -169,6 +175,26 @@ PR 12 (docs, runbooks, live runs) last
 - **Tests.** Two polls sign once; a key reload signs again; a revoked or expired approval shows no token.
 - **Mutations.** Serve a cached token after a key reload.
 - **Must not break.** The approval token's bytes and lifetime.
+- **As built.** `crates/attenuo-server/src/approval_tokens.rs` (`ApprovalTokens`), asked by `approval_body` in `routes/approvals.rs`, the one place that shows a token (the grant's answer and both `GET`s; the list never carries one). No schema change and no setting.
+  1. The approval is read from the store on every request, and the caller, a hold, the state and the expiry are checked as before. Only then is a kept token looked up. So what is kept decides nothing about who may see a token.
+  2. An entry holds the token, its `exp` and a digest of all it was signed from: the generation of the keys in force, the signing `kid`, `iss`, `aud` and every field of the grant. It is used only when the digest is the same and `exp` has not passed. Every keys reload starts a new generation, so the token is signed again after one, also when the key stays the same.
+  3. Each tenant's state has its own `ApprovalTokens`. A state built again (after a change of the tenant's file or keys) starts with none.
+  4. At most 1,024 tokens are kept for one tenant. Expired ones are dropped when a new one is kept. If that is not enough, the one that expires first goes, and is signed again if it is asked for.
+  5. **Limits.** Tokens are kept in the memory of one process. In a cluster each node may sign a token once, and so does a node after a restart. The lock is not held while signing, so requests that find no token at the same moment may each sign; later ones share the first token. The grant's own answer signs the token, so polls normally find it. The token is the same bytes on every node, since Ed25519 signatures are deterministic.
+  6. While the external signer is down, an approval whose token was signed before still shows it. One whose token was not signed is shown without it, as before. `tests/vault_signer.rs` had to change for this: its test expected no token after Vault went down, for an approval already shown with one.
+  7. Mutations, each applied and reverted:
+
+     | Mutation | Test that fails |
+     | --- | --- |
+     | Serve a kept token after a keys reload (no generation and no `kid` in the digest) | `a_token_signed_before_a_key_reload_is_not_served`, `a_granted_approval_shown_again_is_not_signed_again` |
+     | Leave the generation out of the digest, keep the `kid` | `a_token_signed_before_a_key_reload_is_not_served` |
+     | Skip the state check before a kept token is looked up | `a_kept_token_is_not_shown_once_the_approval_is_not_live` |
+     | Skip the check of a hold | `a_kept_token_is_not_shown_once_the_approval_is_not_live` |
+     | Serve a kept token past its `exp` | `a_kept_token_is_not_served_past_its_exp` |
+     | One map for all tenants, by approval id alone | `a_kept_token_is_never_shown_to_another_tenant` |
+     | Look up by approval id alone, in each tenant's own map | `any_other_input_signs_again` |
+     | Drop nothing when full | `the_kept_tokens_are_bounded` |
+     | Keep nothing | `a_token_is_signed_once_and_is_the_token_the_issuer_makes`, `a_granted_approval_shown_again_is_not_signed_again`, `an_approval_token_is_signed_by_vault` |
 
 ### PR 12. Docs, runbooks and the live runs
 

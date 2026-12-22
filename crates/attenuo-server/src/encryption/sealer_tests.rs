@@ -150,19 +150,16 @@ fn a_recorder_that_fails_confirms_nothing() {
 #[test]
 fn two_operations_at_once_record_each_key_once() {
     let fx = Fx::new();
-    let (_, recorder, sealer) = sealer(&fx, ACME);
+    let (ring, recorder, sealer) = sealer(&fx, ACME);
     let (second, wait) = mpsc::channel();
     let other = sealer.clone();
     recorder.once(move |_| {
-        // The records are pending: the other operation finds them now. It has all the time
-        // it needs to do wrong before this one is done.
-        let (started, running) = mpsc::channel();
-        std::thread::spawn(move || {
-            started.send(()).unwrap();
-            second.send(other.prepare().map(drop)).unwrap();
-        });
+        // The records are pending: the other operation has its keys, and so has found them,
+        // before this one is done.
+        let (found, running) = mpsc::channel();
+        *ring.hooks.before_use.lock().unwrap() = Some(Box::new(move || found.send(()).unwrap()));
+        std::thread::spawn(move || second.send(other.prepare().map(drop)).unwrap());
         running.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(200));
     });
     sealer.prepare().unwrap();
     wait.recv_timeout(Duration::from_secs(20)).unwrap().unwrap();
@@ -213,23 +210,17 @@ fn a_recorder_may_use_the_ring() {
     again.unwrap();
 }
 
-/// What a store is told when its ready keys may not be used any more: prepare again
-/// (`Unavailable`), except when the customer withdrew the key.
+/// What a store is told when its ready keys may not be used any more: always to prepare again
+/// (`Unavailable`). A withdrawal is for `prepare` to find, which asks the KEK.
 #[test]
 fn the_kind_of_a_failed_ready_use() {
     type Harm = fn(&Fx, &KeyRing);
-    let cases: [(&str, Harm, SealingFault, bool); 4] = [
-        (
-            "a forget",
-            |_, ring| ring.forget(),
-            SealingFault::Unavailable,
-            true,
-        ),
+    let cases: [(&str, Harm, Option<SealingFault>); 4] = [
+        ("a forget", |_, ring| ring.forget(), None),
         (
             "the limit of encryptions",
             |_, ring| ring.set_active_seals_used_for_tests(MAX_SEALS_PER_DEK),
-            SealingFault::Unavailable,
-            true,
+            None,
         ),
         (
             "an outage past the bound",
@@ -238,8 +229,7 @@ fn the_kind_of_a_failed_ready_use() {
                 fx.clock.advance(Duration::from_secs(3_600));
                 ring.seal_record(&record(ACME)).unwrap_err();
             },
-            SealingFault::Unavailable,
-            false,
+            Some(SealingFault::Unavailable),
         ),
         (
             "a withdrawal",
@@ -249,26 +239,24 @@ fn the_kind_of_a_failed_ready_use() {
                 past_cache(fx);
                 ring.seal_record(&record(ACME)).unwrap_err();
             },
-            SealingFault::Withdrawn,
-            false,
+            Some(SealingFault::Withdrawn),
         ),
     ];
-    for (name, harm, want, cleared) in cases {
+    for (name, harm, prepared) in cases {
         let fx = Fx::new();
         let (ring, _, sealer) = sealer(&fx, ACME);
         let ready = sealer.prepare().unwrap();
         harm(&fx, &ring);
         let e = ready.seal(&cell(ACME), b"value").unwrap_err();
         assert!(e.to_string().contains("leases.subject"), "{name}: {e}");
-        assert_eq!(kind(e), want, "{name}");
+        assert_eq!(kind(e), SealingFault::Unavailable, "{name}");
         match sealer.prepare() {
             Ok(again) => {
-                assert!(cleared, "{name}");
+                assert_eq!(prepared, None, "{name}");
                 again.seal(&cell(ACME), b"value").unwrap();
             }
             Err(e) => {
-                assert!(!cleared, "{name}");
-                assert_eq!(kind(e), want, "{name}");
+                assert_eq!(Some(kind(e)), prepared, "{name}");
             }
         }
     }

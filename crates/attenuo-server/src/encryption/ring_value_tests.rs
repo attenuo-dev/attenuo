@@ -143,7 +143,7 @@ fn ready_keys_are_not_used_once_they_were_dropped_or_withdrawn() {
             Box::new(|fx, _| {
                 fx.cache.forget_tenant(ACME);
             }),
-            |e| matches!(e, RingError::Dropped),
+            |e| matches!(e, RingError::NotKept),
         ),
         (
             "a withdrawal",
@@ -153,7 +153,8 @@ fn ready_keys_are_not_used_once_they_were_dropped_or_withdrawn() {
                 past_cache(fx);
                 ring.seal_record(&record(ACME)).unwrap_err();
             }),
-            |e| matches!(e, RingError::Withdrawn(WrapErrorKind::KeyDisabled)),
+            // The next call that asks the KEK finds the withdrawal.
+            |e| matches!(e, RingError::Dropped | RingError::NotKept),
         ),
         (
             "an outage past the cache's bound",
@@ -465,4 +466,32 @@ fn a_forget_stops_a_lookup_and_a_tag() {
         assert!(matches!(e, RingError::Dropped), "{name}: {e:?}");
         used(&ring, &ix).unwrap();
     }
+}
+
+/// One damaged index row makes the KEK refuse a key, and the cache then drops every key of
+/// the tenant. That is no withdrawal: the ring asks for its own keys again at once, and the
+/// keys another operation got ready still work.
+#[test]
+fn a_lookup_that_meets_a_damaged_row_withdraws_no_ready_key() {
+    let mut fx = Fx::new();
+    let first = fx.ring(ACME);
+    let keys = ready(&fx, &first);
+    let old = keys.index_key_id().to_owned();
+    drop((keys, first));
+    fx.clock
+        .advance(RingConfig::default().index_key_max_age + Duration::from_secs(1));
+    fx.restart();
+    let ring = fx.ring(ACME);
+    let keys = ready(&fx, &ring);
+    assert_ne!(keys.index_key_id(), old);
+    swap_wrapped(&fx, &old, keys.index_key_id());
+
+    ring.lookup_tags(TagField::Subject, "alice", true)
+        .unwrap_err();
+    ring.seal_value_ready(&keys, &cell(ACME), b"value").unwrap();
+    ring.tag_ready(&keys, TagField::Subject, "alice").unwrap();
+    let again = ready(&fx, &ring);
+    assert_eq!(again.dek_id(), keys.dek_id());
+    ring.seal_value_ready(&again, &cell(ACME), b"value")
+        .unwrap();
 }

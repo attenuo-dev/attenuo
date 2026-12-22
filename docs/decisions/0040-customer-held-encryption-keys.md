@@ -285,9 +285,22 @@ S2 (decrypt and scan) stays the fallback for fields with no tag; it does not sca
 
 1. the customer destroys the KEK in the KMS (Vault: allow deletion and delete, or trim every version; a cloud KMS: schedule deletion, final after its waiting period);
 2. the customer withdraws attenuo's access to the key or disables it (recoverable, section 4);
-3. the platform runs `attenuo tenant shred <tenant>` or `POST /admin/tenants/{tenant}/shred` (platform admin, step-up): forget the tenant's keys on every node, delete its `encryption_keys` rows, and disable the tenant. This also defeats a KEK later restored from a KMS backup, for this database but not for older database backups.
+3. the platform runs `attenuo tenant shred <tenant>` or `POST /admin/tenants/{tenant}/shred` (platform admin, step-up): forget the tenant's keys on every node, delete its `encryption_keys` rows, and disable the tenant. This also defeats a KEK later restored from a KMS backup, for this database but not for older database backups. It cannot be undone, so it takes two platform admins (below).
 
 attenuo learns of 1 and 2 at its next KMS call, at most `cache_seconds` later, or `max_unavailable_seconds` while the KMS is unreachable. `POST /admin/tenants/{tenant}/encryption/forget` drops keys at once: on the node that answers, and on every other node at its next cache check through a marker row.
+
+**Who can shred.** Way 3 follows the rule for removing a tenant ([ADR-0043](0043-removing-a-tenants-data.md) section 10), which is not built either. One platform admin asks and **another** confirms:
+
+- The same setting decides, `[tenancy] destroy_confirm` (proposed), `"another_admin"` by default. A team with one admin sets `"any_admin"`, for removals and shreds together. The stricter of the rule at the request and the rule at the confirmation applies.
+- The same pairs are accepted and the same ones refused: two console sign-ins of the same issuer and `client_id` with another `sub`, or two named operators with another name and another token. A session counts only with the `client_id` it was made with. One of each kind is refused, and so is `[admin] token` on either side. A request that nobody could confirm is refused at once.
+- Both type the tenant's name, and a console sign-in needs a step-up for each. There is no waiting period. The request ends after 24 hours if nobody confirms it, and any platform admin can cancel it. The confirmation names the id of the request that the second admin was shown, so it cannot land on a later one. Nothing is destroyed before the confirmation.
+- The switch `[tenancy] removal` does not apply to a shred on its own. What guards it is the second admin.
+- The request, the confirmation, a refused confirmation and a cancel are recorded in the platform chain, each with its actor.
+- **In an emergency one admin is enough to stop access:** disable the tenant (its file, then a tenants reload), then `forget`. `forget` alone only clears the keys in memory: while the KMS answers, the next use gets them again. Both can be undone. Only destroying the key rows waits for the second person.
+- **The offline command cannot tell who runs it.** So `attenuo tenant shred` talks to the running leader, and there is no offline form. Whoever holds the database can delete the key rows without attenuo; this rule does not claim to stop that.
+- A shred that is a step of a removal needs no request of its own. The two admins of the removal have agreed to it.
+
+Ways 1 and 2 stay with the customer. They need nobody at the platform.
 
 **Complete shredding needs the KMS side.** A KMS keeps backups and snapshots (Vault storage snapshots hold Transit keys). Destroying a key is final only when those are gone; that is the customer's or KMS operator's job.
 

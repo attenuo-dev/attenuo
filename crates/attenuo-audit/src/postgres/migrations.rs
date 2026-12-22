@@ -1208,9 +1208,8 @@ pub fn undo_key_ceilings_per_chain_sql(schema: &str) -> String {
 ///   (or locks) no key row of `default`, so its sealed row is refused. `audit_pending_check`
 ///   refuses a pending envelope of another form, before the format is raised, or under a key
 ///   the store does not hold, the same way; the delete guard
-///   of the pending records is unchanged (the same text moves into the chain). Nothing in
-///   attenuo computes v3 yet: the verify of a chain that holds a sealed row comes with the
-///   code that writes them.
+///   of the pending records is unchanged (the same text moves into the chain). Every
+///   verify computes v3 for a sealed row; nothing in attenuo writes one yet.
 /// - **`entry_hash_sealed`.** `audit_meta` gets `entry_hash_sealed` =
 ///   `attenuo-audit-entry-v3`, the construction of sealed entries the schema accepts.
 ///   `audit_meta_guard` is made again so that it is inserted only by the schema's owner and,
