@@ -24,3 +24,5 @@ pub mod ring;
 
 #[cfg(test)]
 mod ring_tests;
+#[cfg(test)]
+mod ring_value_tests;
