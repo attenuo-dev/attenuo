@@ -37,6 +37,7 @@ pub use store::{
     StoreBackend, StoreReplication, StoreRollbackReference, StoreSection, StoreTls,
     MAX_LEADER_TTL_SECONDS, MAX_POOL_SIZE, MAX_TIMEOUT_MS, START_SKEW_FACTOR,
 };
+pub(crate) use tenancy::check_signature_limit;
 pub use tenancy::{
     default_shares_fit, share_part, tenants_total, DefaultSplit, ExplicitShares, ReuseName,
     TenancySection, TenancyVaultSection, TenantCaps, TenantOverride, TenantTotals, TenantVaultKey,
@@ -1052,9 +1053,14 @@ pub struct VaultSignerSection {
     #[serde(default = "default_vault_timeout_ms")]
     pub timeout_ms: u64,
     /// How many times one signature is asked for when Vault cannot be reached, times out or
-    /// answers `429` or `5xx` (default 2: one retry).
+    /// answers `5xx` (default 2: one retry).
     #[serde(default = "default_vault_max_attempts")]
     pub max_attempts: u32,
+    /// How many signatures this server asks Vault for each second, retries included (at least
+    /// 5). A fifth of it, at least 2, is kept for the audit log. Unset (the default): no limit.
+    /// Not with `[tenancy.vault]`, whose tenants would each get this rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_signatures_per_second: Option<u32>,
 }
 
 impl std::fmt::Debug for VaultSignerSection {
@@ -1071,6 +1077,7 @@ impl std::fmt::Debug for VaultSignerSection {
             .field("ca_pem_path", &self.ca_pem_path)
             .field("timeout_ms", &self.timeout_ms)
             .field("max_attempts", &self.max_attempts)
+            .field("max_signatures_per_second", &self.max_signatures_per_second)
             .finish()
     }
 }
@@ -1091,6 +1098,7 @@ impl VaultSignerSection {
             ca_pem_path: None,
             timeout_ms: default_vault_timeout_ms(),
             max_attempts: default_vault_max_attempts(),
+            max_signatures_per_second: None,
         }
     }
 }

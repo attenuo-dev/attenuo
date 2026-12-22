@@ -135,7 +135,9 @@ pub async fn reload_keys(
                 return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
             }
         };
-    if let Err(e) = crate::state::check_key_source(&file.issuer) {
+    let tenants_use_vault = state.tenancy().is_some_and(|t| t.key_source().is_vault());
+    let limit = crate::config::check_signature_limit(tenants_use_vault, file.issuer.vault.as_ref());
+    if let Err(e) = crate::state::check_key_source(&file.issuer).and(limit) {
         let refusal = ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "keys_config_invalid",
@@ -144,7 +146,7 @@ pub async fn reload_keys(
         return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
     }
     let source = match (&file.issuer.vault, &file.issuer.private_key_pem_path) {
-        (Some(vault), _) => Source::Vault(vault.clone()),
+        (Some(vault), _) => Source::Vault(Box::new(vault.clone())),
         (None, Some(path)) => Source::File(path.clone()),
         (None, None) => {
             let refusal = ApiError::new(
@@ -601,7 +603,7 @@ pub(crate) fn platform_tenant_only(tenant: &attenuo_core::TenantId) -> Result<()
 /// Where a reload takes the signing key from.
 enum Source {
     /// `[issuer.vault]`.
-    Vault(crate::config::VaultSignerSection),
+    Vault(Box<crate::config::VaultSignerSection>),
     /// `[issuer] private_key_pem_path`.
     File(std::path::PathBuf),
 }
@@ -620,4 +622,66 @@ fn backquoted(kids: &[String]) -> String {
         .map(|k| format!("`{k}`"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, TenancySection, TenancyVaultSection};
+    use crate::state::AppState;
+    use tower::ServiceExt as _;
+
+    /// With tenants whose keys Vault holds, a reload that would put `max_signatures_per_second`
+    /// in force is refused before Vault is asked: each key would get the whole limit.
+    #[tokio::test]
+    async fn a_limit_the_tenants_do_not_share_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tenants = tmp.path().join("tenants");
+        std::fs::create_dir(&tenants).unwrap();
+        let admin = uuid::Uuid::new_v4().simple().to_string();
+        let base = format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
+             [admin]\ntoken = \"{admin}\"\n"
+        );
+        let path = tmp.path().join("attenuo.toml");
+        std::fs::write(&path, &base).unwrap();
+        let mut config = Config::load(&path).unwrap();
+        config.tenancy = Some(TenancySection {
+            enabled: true,
+            directory: Some(tenants),
+            egress_allow: vec!["10.0.0.0/8".into()],
+            vault: Some(TenancyVaultSection {
+                key_prefix: "tenant-".into(),
+                ..TenancyVaultSection::default()
+            }),
+            ..TenancySection::default()
+        });
+        let state = Arc::new(AppState::from_config_with_tenancy_for_tests(&config).unwrap());
+        let app = crate::router(state, config.upstreams.clone(), &config);
+        // Nothing listens there, and the token file is missing: neither is read.
+        let vault = "[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\n\
+                     key_version = 1\nexpected_kids = []\ntoken_path = \"missing\"\n";
+        for (limit, want) in [
+            (
+                "max_signatures_per_second = 50\n",
+                "max_signatures_per_second is not accepted with [tenancy.vault]",
+            ),
+            ("", "token_path"),
+        ] {
+            std::fs::write(&path, format!("{base}{vault}{limit}")).unwrap();
+            let request = axum::http::Request::post("/admin/keys/reload")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{\"allow_mismatch\": true}"))
+                .unwrap();
+            let resp = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert!(body.contains(want), "{body}");
+            assert_eq!(body.contains("keys_config_invalid"), !limit.is_empty());
+        }
+    }
 }

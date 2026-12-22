@@ -492,6 +492,9 @@ pub struct Metrics {
     signer_duration: Histogram,
     /// Signatures refused at once in the external signer's fail-fast window, without asking it.
     signer_fail_fast: AtomicU64,
+    /// Signatures held back by `max_signatures_per_second`, by
+    /// [`attenuo_token::SignatureClass::ALL`].
+    signer_rate_limited: [AtomicU64; 2],
     /// Operator actions that took effect without their audit record, by tool
     /// ([`attenuo_audit::SLACK_TOOLS`]).
     admin_actions_unaudited: [AtomicU64; UNAUDITED_TOOLS.len()],
@@ -504,9 +507,9 @@ pub struct Metrics {
     /// Console sign-ins refused because sessions whose roles all come from tenant files had
     /// their share of the session cap (tenancy on).
     console_tenant_share_refusals: AtomicU64,
-    /// How the last signature asked of the external signer went: 0 none yet, 1 it verified,
-    /// 2 it failed (for `/readyz`).
-    signer_last: std::sync::atomic::AtomicU8,
+    /// How the last signature of each class asked of the external signer went: 0 none yet,
+    /// 1 it verified, 2 it failed (for `/readyz`), by [`attenuo_token::SignatureClass::ALL`].
+    signer_last: [std::sync::atomic::AtomicU8; 2],
     /// What `/readyz` last showed for the signer (0 nothing, 1 ok, 2 failing), so that it
     /// logs a change and not every probe.
     signer_shown: std::sync::atomic::AtomicU8,
@@ -627,11 +630,12 @@ impl Default for Metrics {
             signer_requests: Default::default(),
             signer_duration: Histogram::new(&BUCKETS),
             signer_fail_fast: AtomicU64::new(0),
+            signer_rate_limited: Default::default(),
             admin_actions_unaudited: Default::default(),
             console_sso: std::sync::atomic::AtomicBool::new(false),
             console_token_logins: AtomicU64::new(0),
             console_tenant_share_refusals: AtomicU64::new(0),
-            signer_last: std::sync::atomic::AtomicU8::new(0),
+            signer_last: Default::default(),
             signer_shown: std::sync::atomic::AtomicU8::new(0),
         }
     }
@@ -1126,9 +1130,14 @@ impl Metrics {
             .store(unix, Ordering::Relaxed);
     }
 
-    /// Count one signature asked of the external signer, and its time: `None` when it gave a
-    /// signature that verified, else why not.
-    pub fn signer_request(&self, failed: Option<attenuo_token::SignerErrorKind>, d: Duration) {
+    /// Count one signature of `class` asked of the external signer, and its time: `None` when
+    /// it gave a signature that verified, else why not.
+    pub fn signer_request(
+        &self,
+        class: attenuo_token::SignatureClass,
+        failed: Option<attenuo_token::SignerErrorKind>,
+        d: Duration,
+    ) {
         let i = failed.map_or(0, |k| {
             1 + attenuo_token::SignerErrorKind::ALL
                 .iter()
@@ -1137,7 +1146,7 @@ impl Metrics {
         });
         self.signer_requests[i].fetch_add(1, Ordering::Relaxed);
         self.signer_duration.observe(d);
-        self.signer_last
+        self.signer_last[class_index(class)]
             .store(if failed.is_some() { 2 } else { 1 }, Ordering::Relaxed);
     }
 
@@ -1172,10 +1181,15 @@ impl Metrics {
         self.signer_fail_fast.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Whether the last signature asked of the external signer failed: `None` before any was
-    /// asked (always, with a key file).
-    pub fn signer_failing(&self) -> Option<bool> {
-        match self.signer_last.load(Ordering::Relaxed) {
+    /// Count one signature of `class` held back by `max_signatures_per_second`.
+    pub fn signer_rate_limited(&self, class: attenuo_token::SignatureClass) {
+        self.signer_rate_limited[class_index(class)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether the last signature of `class` asked of the external signer failed: `None`
+    /// before any was asked (always, with a key file).
+    pub fn signer_failing(&self, class: attenuo_token::SignatureClass) -> Option<bool> {
+        match self.signer_last[class_index(class)].load(Ordering::Relaxed) {
             0 => None,
             1 => Some(false),
             _ => Some(true),
@@ -2153,8 +2167,8 @@ impl Metrics {
             &mut out,
             "signer_requests_total",
             "Signatures asked of the external signer that holds the issuer key ([issuer.vault]), \
-             by result: ok, unavailable, timeout, denied, bad_response, bad_signature. Always \
-             zero with a key file.",
+             by result: ok, unavailable, timeout, denied, throttled, bad_response, \
+             bad_signature. Always zero with a key file.",
             "counter",
         );
         let results = std::iter::once("ok").chain(
@@ -2163,6 +2177,10 @@ impl Metrics {
                 .map(|k| k.label()),
         );
         for (result, c) in results.zip(&self.signer_requests) {
+            // Refused before the signer is asked, so it is never a result.
+            if result == attenuo_token::SignerErrorKind::MessageTooLarge.label() {
+                continue;
+            }
             let _ = writeln!(
                 out,
                 "{PREFIX}_signer_requests_total{{result=\"{result}\"}} {}",
@@ -2182,6 +2200,22 @@ impl Metrics {
              file.",
             &self.signer_fail_fast,
         );
+        header_lines(
+            &mut out,
+            "signer_rate_limited_total",
+            "Signatures the external signer's limit ([issuer.vault] max_signatures_per_second) \
+             held back, by class: token (refused at once) and audit (no slot came before the \
+             signature's deadline, or too late for the answer). Always zero without the limit.",
+            "counter",
+        );
+        for class in attenuo_token::SignatureClass::ALL {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_signer_rate_limited_total{{class=\"{}\"}} {}",
+                class.label(),
+                self.signer_rate_limited[class_index(class)].load(Ordering::Relaxed)
+            );
+        }
         header_lines(
             &mut out,
             "proxy_stage_seconds",
@@ -3355,9 +3389,46 @@ impl Metrics {
     }
 }
 
+/// Where `class` is in the arrays of one value per [`attenuo_token::SignatureClass`].
+fn class_index(class: attenuo_token::SignatureClass) -> usize {
+    match class {
+        attenuo_token::SignatureClass::Audit => 0,
+        attenuo_token::SignatureClass::Token => 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each class of signature has its own last result and its own count of signatures held
+    /// back; every kind the signer can answer with is a `result`, and the one it is never
+    /// asked for is not.
+    #[test]
+    fn signer_metrics_are_kept_by_class() {
+        use attenuo_token::{SignatureClass as C, SignerErrorKind as K};
+        let m = Metrics::new();
+        for (i, class) in C::ALL.into_iter().enumerate() {
+            assert_eq!(class_index(class), i);
+            assert_eq!(m.signer_failing(class), None);
+        }
+        m.signer_request(C::Audit, None, Duration::from_millis(1));
+        m.signer_request(C::Token, Some(K::Throttled), Duration::from_millis(1));
+        assert_eq!(m.signer_failing(C::Audit), Some(false));
+        assert_eq!(m.signer_failing(C::Token), Some(true));
+        m.signer_rate_limited(C::Token);
+        let out = m.render();
+        for line in [
+            "attenuo_signer_requests_total{result=\"ok\"} 1",
+            "attenuo_signer_requests_total{result=\"throttled\"} 1",
+            "attenuo_signer_requests_total{result=\"bad_signature\"} 0",
+            "attenuo_signer_rate_limited_total{class=\"audit\"} 0",
+            "attenuo_signer_rate_limited_total{class=\"token\"} 1",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line}");
+        }
+        assert!(!out.contains("message_too_large"));
+    }
 
     /// L-7: `/readyz` logs the signer's state when it changes, not on every probe.
     #[test]

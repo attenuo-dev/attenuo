@@ -37,6 +37,7 @@ use super::core::{
     self, pin, Backend, Link, Listing, PinRefusal, Pinned, Signer, Wanted, Words, BACKOFF_MAX_MS,
     LOG_TARGET, MAX_WAIT_MS,
 };
+use super::limiter::{Limiter, SystemTime, MIN_RATE};
 use crate::config::{url_host_is_loopback, VaultKeyVersion, VaultSignerSection};
 use crate::metrics::Metrics;
 
@@ -62,8 +63,9 @@ const MAX_BODY_BYTES: usize = 256 * 1024;
 /// `..` segment; `key_version` 0; an `expected_kids` entry that is not a `kid` (22 characters
 /// of base64url), a repeated one, or more than 64; an empty or ill-formed `namespace`; neither
 /// or both of `token_env` and `token_path`, or a `token_env` that is not a variable's name
-/// (not quoted); `timeout_ms` 0; `max_attempts` outside 1 to 5; and a longest wait
-/// ([`max_wait`]) above [`MAX_WAIT_MS`].
+/// (not quoted); `timeout_ms` 0; `max_attempts` outside 1 to 5; a longest wait
+/// ([`max_wait`]) above [`MAX_WAIT_MS`]; and a `max_signatures_per_second` below
+/// [`MIN_RATE`].
 pub(crate) fn check(c: &VaultSignerSection) -> anyhow::Result<()> {
     let at = "[issuer.vault]";
     let url = reqwest::Url::parse(&c.address)
@@ -170,6 +172,13 @@ pub(crate) fn check(c: &VaultSignerSection) -> anyhow::Result<()> {
             wait.as_millis(),
             c.timeout_ms,
             c.max_attempts
+        );
+    }
+    if let Some(rate) = c.max_signatures_per_second.filter(|r| *r < MIN_RATE) {
+        anyhow::bail!(
+            "{at} max_signatures_per_second is {rate}; it must be at least {MIN_RATE}, or be \
+             left out for no limit. Two a second are kept for the audit log, and a start alone \
+             signs three messages at once"
         );
     }
     Ok(())
@@ -288,6 +297,8 @@ impl Backend for Vault {
         window_opened: "[issuer.vault]: a signature failed; failing fast, then one probe",
         window_closed: "[issuer.vault]: Vault signs again; no longer failing fast",
     };
+    /// As RFC 8032 says; the self-test holds Vault to it at every start and keys reload.
+    const DETERMINISTIC: bool = true;
     type Version = u64;
 
     /// `GET /v1/<mount>/keys/<key>`: every version Vault lists, whatever is wanted.
@@ -317,6 +328,11 @@ impl Backend for Vault {
 
     fn refresh_credential(&self) -> bool {
         self.reread_token()
+    }
+
+    /// None that Transit is known to have, and tokens of any size are signed with it today.
+    fn max_message(&self) -> Option<usize> {
+        None
     }
 }
 
@@ -400,7 +416,13 @@ pub(crate) fn connect(
         .read_listing(wanted(c))
         .map_err(|e| anyhow::anyhow!("[issuer.vault] reading the key {label}: {e}"))?;
     let (signing, others) = pinned_versions(c, &label, versions)?;
-    Ok(Signer::new(link, signing, others, label))
+    // A limiter of this connection alone. Two keys of one Vault do not share it, which is why
+    // the config refuses the limit where a server signs with more than one Vault key
+    // ([`crate::config::check_signature_limit`]).
+    let share = c
+        .max_signatures_per_second
+        .map(|rate| Limiter::new(rate, Arc::new(SystemTime)).share(&label));
+    Ok(Signer::new(link, signing, others, label, share))
 }
 
 /// The version `key_version` asks for.
@@ -647,7 +669,11 @@ async fn send_json(req: reqwest::RequestBuilder) -> Result<Value, SignerError> {
             " (Vault refused the request; a key_version below the key's \
              min_encryption_version is one cause)",
         ),
-        429 | 500..=599 => (Some(SignerErrorKind::Unavailable), ""),
+        429 => (
+            Some(SignerErrorKind::Throttled),
+            " (Vault limits the rate of requests: see its rate limit quotas)",
+        ),
+        500..=599 => (Some(SignerErrorKind::Unavailable), ""),
         _ => (Some(SignerErrorKind::BadResponse), ""),
     };
     if let Some(kind) = kind {
@@ -868,6 +894,14 @@ mod tests {
         let mut c = section();
         c.namespace = Some("team a".into());
         assert!(check_err(&c).contains("namespace"));
+        // The limit leaves tokens something beside the audit log's part.
+        for rate in [0, 1, MIN_RATE - 1] {
+            c = section();
+            c.max_signatures_per_second = Some(rate);
+            assert!(check_err(&c).contains("at least 5"), "{}", check_err(&c));
+        }
+        c.max_signatures_per_second = Some(MIN_RATE);
+        check(&c).unwrap();
     }
 
     /// L-4: Vault's `errors` reach a log line, an answer and an audit record only cut and

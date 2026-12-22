@@ -29,7 +29,7 @@ use base64::Engine as _;
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 
-use fake_vault::{FakeVault, Mode};
+use fake_vault::{Asks, FakeVault, Mode};
 
 const MOUNT: &str = "transit";
 const KEY: &str = "attenuo-issuer";
@@ -189,17 +189,20 @@ impl Harness {
 
     /// `POST /admin/root-token`: the status and the body.
     async fn mint(&self) -> (StatusCode, Value) {
-        let resp = self
-            .client
+        let resp = self.mint_response().await;
+        let status = resp.status();
+        (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn mint_response(&self) -> reqwest::Response {
+        self.client
             .post(self.url("/admin/root-token"))
             .bearer_auth(&self.admin)
             .json(&json!({"subject": "alice", "issuer": "https://idp.test",
                           "agent": "planner", "capabilities": ["github:*"]}))
             .send()
             .await
-            .unwrap();
-        let status = resp.status();
-        (status, resp.json().await.unwrap_or(Value::Null))
+            .unwrap()
     }
 
     async fn token(&self) -> String {
@@ -280,6 +283,13 @@ impl Harness {
 
     fn fail_fast(&self) -> u64 {
         self.metric_line("attenuo_signer_fail_fast_total ")
+    }
+
+    /// Signatures of `class` that `max_signatures_per_second` held back.
+    fn held_back(&self, class: &str) -> u64 {
+        self.metric_line(&format!(
+            "attenuo_signer_rate_limited_total{{class=\"{class}\"}} "
+        ))
     }
 
     fn signs(&self) -> usize {
@@ -388,21 +398,27 @@ async fn vault_down_mints_nothing_fails_fast_and_the_server_recovers() {
     assert_eq!(h.metric("unavailable"), 1);
     let (_, ready) = h.get("/readyz").await;
     assert_eq!(ready["checks"]["signer"], "failing", "{ready}");
+    assert_eq!(ready["checks"]["signer_token"], "failing", "{ready}");
 
     // Within the window: refused at once, without asking Vault.
     let (signs, fast) = (h.signs(), h.fail_fast());
     let started = Instant::now();
     let (status, v) = h.mint().await;
     assert_signer_unavailable(status, &v);
-    // A checkpoint cannot be signed either: the audit path refuses too.
-    let (status, v) = h.get("/admin/audit/checkpoint").await;
-    assert_signer_unavailable(status, &v);
+    assert_eq!(h.signs(), signs);
+    assert_eq!(h.fail_fast(), fast + 1);
+    // A checkpoint cannot be signed either: the audit path refuses too. It has a window of its
+    // own, so the first one asks Vault (two attempts), and the next one does not.
+    for _ in 0..2 {
+        let (status, v) = h.get("/admin/audit/checkpoint").await;
+        assert_signer_unavailable(status, &v);
+    }
     assert!(
         started.elapsed() < Duration::from_millis(250),
         "{:?}",
         started.elapsed()
     );
-    assert_eq!(h.signs(), signs);
+    assert_eq!(h.signs(), signs + 2);
     assert_eq!(h.fail_fast(), fast + 2);
 
     // After the window, one probe asks Vault, still failing; the window opens again.
@@ -410,10 +426,10 @@ async fn vault_down_mints_nothing_fails_fast_and_the_server_recovers() {
     h.vault.set_mode(Mode::Status(503));
     let (status, v) = h.mint().await;
     assert_signer_unavailable(status, &v);
-    assert_eq!(h.signs(), signs + 2, "one probe, two attempts");
+    assert_eq!(h.signs(), signs + 4, "one probe, two attempts");
     let (status, _) = h.mint().await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(h.signs(), signs + 2);
+    assert_eq!(h.signs(), signs + 4);
 
     // Vault answers again: the next probe succeeds and the window closes.
     h.vault.set_mode(Mode::Normal);
@@ -422,7 +438,132 @@ async fn vault_down_mints_nothing_fails_fast_and_the_server_recovers() {
     verify_jws(&token, h.vault.public_key(1));
     h.token().await;
     let (_, ready) = h.get("/readyz").await;
+    assert_eq!(ready["checks"]["signer_token"], "ok", "{ready}");
+    let (status, v) = h.get("/admin/audit/checkpoint").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (_, ready) = h.get("/readyz").await;
     assert_eq!(ready["checks"]["signer"], "ok", "{ready}");
+}
+
+/// The three `/readyz` checks of the signer: `signer`, `signer_audit`, `signer_token`.
+async fn signer_checks(h: &Harness) -> [String; 3] {
+    let (status, v) = h.get("/readyz").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a failing signer is not unready: {v}"
+    );
+    ["signer", "signer_audit", "signer_token"]
+        .map(|c| v["checks"][c].as_str().unwrap_or("none").to_owned())
+}
+
+/// While Vault refuses to sign tokens the audit log goes on being signed, on demand and by its
+/// own thread, and while it refuses to sign the audit log tokens go on being signed.
+#[tokio::test]
+async fn an_outage_of_one_class_leaves_the_other_signing() {
+    let vault = FakeVault::start(MOUNT, KEY);
+    let opts = Opts {
+        checkpoint_every: 8,
+        ..Opts::of(&vault)
+    };
+    let h = Harness::start_opts(vault, &opts).await;
+    let audit = h.state.unscoped_audit().clone();
+    h.vault.set_mode(Mode::FailOnly(Asks::Tokens, 503));
+    let (status, v) = h.mint().await;
+    assert_signer_unavailable(status, &v);
+    // Tokens fail fast now, and every boundary of the log (every 8 records) is still signed.
+    for i in 0..10 {
+        let (status, _) = h.mint().await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        attenuo_audit::AuditSink::append(audit.as_ref(), old_record(i, 1)).unwrap();
+        audit.settle_checkpoints().unwrap();
+    }
+    assert!(!checkpoint_seqs(&h).await.is_empty());
+    let (status, v) = h.get("/admin/audit/checkpoint").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(signer_checks(&h).await, ["failing", "ok", "failing"]);
+
+    // The reverse, for as long as the log is below its bound of unsigned records. The next
+    // token is the probe of the token window.
+    h.vault.set_mode(Mode::FailOnly(Asks::Audit, 503));
+    std::thread::sleep(PAST_FAIL_FAST);
+    h.token().await;
+    let (status, v) = h.get("/admin/audit/checkpoint").await;
+    assert_signer_unavailable(status, &v);
+    let fast = h.fail_fast();
+    let (status, v) = h.get("/admin/audit/checkpoint").await;
+    assert_signer_unavailable(status, &v);
+    assert!(h.fail_fast() > fast, "the audit window is open");
+    for _ in 0..3 {
+        verify_jws(&h.token().await, h.vault.public_key(1));
+    }
+    assert_eq!(signer_checks(&h).await, ["failing", "failing", "ok"]);
+
+    h.vault.set_mode(Mode::Normal);
+    std::thread::sleep(PAST_FAIL_FAST);
+    let (status, v) = h.get("/admin/audit/checkpoint").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(signer_checks(&h).await, ["ok", "ok", "ok"]);
+}
+
+/// Vault's `429` (a quota) is `throttled`: asked once, not again until the probe, only for the
+/// class that met it, and answered as `503` with `Retry-After`.
+#[tokio::test]
+async fn a_vault_that_is_asked_too_often_is_not_asked_again() {
+    let h = Harness::start().await;
+    h.state.unscoped_audit().settle_checkpoints().unwrap();
+    h.vault.set_mode(Mode::FailOnly(Asks::Tokens, 429));
+    let signs = h.signs();
+    let resp = h.mint_response().await;
+    assert_eq!(resp.headers()["retry-after"], "1");
+    let status = resp.status();
+    assert_signer_unavailable(status, &resp.json().await.unwrap());
+    assert_eq!(h.signs(), signs + 1, "a 429 was tried again");
+    assert_eq!((h.metric("throttled"), h.metric("unavailable")), (1, 0));
+    let (status, v) = h.mint().await;
+    assert_signer_unavailable(status, &v);
+    assert_eq!(h.signs(), signs + 1);
+    let (status, v) = h.get("/admin/audit/checkpoint").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    // The probe closes the window.
+    h.vault.set_mode(Mode::Normal);
+    std::thread::sleep(PAST_FAIL_FAST);
+    h.token().await;
+    h.token().await;
+    assert_eq!(h.held_back("token"), 0, "no limit is set");
+}
+
+/// With `max_signatures_per_second`, more mints than it allows are refused at once with
+/// `Retry-After`, no window opens, and the audit log is still signed.
+#[tokio::test]
+async fn the_limit_holds_tokens_back_and_leaves_the_audit_log_its_part() {
+    let vault = FakeVault::start(MOUNT, KEY);
+    let started = Instant::now();
+    let h = Harness::start_with(vault, "max_signatures_per_second = 5\n", "").await;
+    let mut refused = 0;
+    for _ in 0..40 {
+        let resp = h.mint_response().await;
+        if resp.status() == StatusCode::OK {
+            continue;
+        }
+        refused += 1;
+        assert_eq!(resp.headers()["retry-after"], "1");
+        let status = resp.status();
+        assert_signer_unavailable(status, &resp.json().await.unwrap());
+    }
+    assert!(refused > 0);
+    assert_eq!(h.held_back("token"), refused);
+    let (status, v) = h.get("/admin/audit/checkpoint").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    // At most a full bucket and what came in since, whoever asked.
+    let most = 5.0 * (1.0 + started.elapsed().as_secs_f64());
+    assert!((h.signs() as f64) <= most, "{} > {most}", h.signs());
+    // Vault failed nothing, so no window is open and the signer is not failing.
+    assert_eq!(h.fail_fast(), 0);
+    assert_eq!((h.metric("throttled"), h.metric("unavailable")), (0, 0));
+    assert_eq!(signer_checks(&h).await, ["ok", "ok", "ok"]);
+    std::thread::sleep(Duration::from_millis(1_100));
+    h.token().await;
 }
 
 #[tokio::test]
