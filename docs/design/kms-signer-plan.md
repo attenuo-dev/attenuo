@@ -149,6 +149,7 @@ PR 12 (docs, runbooks, live runs) last
   | Use the environment's proxy for plain `http://` (standard 7) | `requests_in_plain_http_or_to_loopback_do_not_use_the_environments_proxy` |
   | Use the environment's proxy for `https://` to a loopback address (standard 7) | `requests_in_plain_http_or_to_loopback_do_not_use_the_environments_proxy` |
   | Show the secret key in `Debug` (standard 8) | `no_secret_reaches_a_log_line_or_debug_output` |
+  | Show the path of the container's URL in the `Debug` of the settings | `no_secret_reaches_a_log_line_or_debug_output` |
   | Log the web identity token (standard 8) | `no_secret_reaches_a_log_line_or_debug_output` |
   | Pass on the JSON parser's message, which can quote the answer (standard 8) | `an_answer_that_is_not_credentials_is_refused_and_not_quoted` |
   | Log the path of the container's URL (standard 8) | `no_secret_reaches_a_log_line_or_debug_output` |
@@ -194,7 +195,7 @@ PR 12 (docs, runbooks, live runs) last
   5. **What the status shows then.** `expiring` starts at 5 minutes left, about when the server first gives a new token, so it shows for up to about 200 s before each new token (167 s for a token of an hour), on a healthy host. `failing` does not show: a refresh always comes before the expiry. So `expiring` alone must not make `/readyz` fail or page anyone; an alert should wait for more than 5 minutes of it, or for `failing`.
   6. The same token is kept as the same value, so `refresh` answers a caller whose token was refused with that very `Arc`, and the caller knows that asking Cloud KMS again is no use. AWS credentials are not compared: each refresh gives a new value, as before.
   7. The expiry is held on the wall clock, as for AWS. A clock set back while refreshes fail can leave a token in use past its expiry; Cloud KMS refuses it.
-  8. The start makes three tries within about half a second, as PR 5. The metadata server of GKE may need a few seconds in a new pod; the start then fails and Kubernetes starts the container again.
+  8. The start makes three tries, within about half a second when each is refused at once, as PR 5. The metadata server of GKE may need a few seconds in a new pod; the start then fails and Kubernetes starts the container again.
 
   Mutations, each applied, seen to fail the test named, and reverted:
 
