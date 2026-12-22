@@ -184,7 +184,7 @@ ADR-0047, PR 6, PR 8, PR 10 --> PR 13 (tokens signed directly with ES256)
 
 ### PR 13. Tokens signed directly by the key service, with ES256. Security review.
 
-- **Scope.** Opt-in: `token_signing = "direct"` on AWS KMS with an `ECC_NIST_P256` key for tokens, for organisations that allow no token key outside the KMS or an HSM. The same algorithm lets keys in Azure and keys under Google's HSM protection be used. ADR-0047 comes first and is a pull request of its own. It decides: one algorithm for each key, never taken from the token; the JWK types; the form of the signature (the KMS answers DER, JOSE wants the raw form; low-S); the algorithm of `ou_sig`; the self-test and the secret material without a deterministic signature; what the SDKs accept by default; and how this step is split. The audit chain stays Ed25519 on AWS.
+- **Scope.** Opt-in: `token_signing = "direct"` on AWS KMS with an `ECC_NIST_P256` key for tokens, for organisations that allow no token key outside the KMS or an HSM. The design and the split into steps 13a to 13e are in [ADR-0047](../decisions/0047-tokens-signed-with-es256.md): verifiers first, then the issuer, then AWS, then PKCS#11 and Google Cloud KMS, and last the audit chain, which Azure and Google's HSM keys need. The audit chain stays Ed25519 on AWS.
 - **Why last.** A second algorithm touches the server, the proxy, both SDKs and `ou_sig`. PR 6, PR 8 and PR 10 can be used without it.
 - **Until then.** AWS CloudHSM through PR 10 is the one route on AWS with no token key outside an HSM, in non-FIPS mode only.
 - **Must not break.** A verifier that knows only Ed25519 refuses an ES256 token and does not guess. A server with an Ed25519 key issues the same bytes as before.
