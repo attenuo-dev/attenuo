@@ -30,7 +30,7 @@ How does the proxy get an upstream token for exactly the user of the run, withou
 
 ## What providers accept (checked 2026-12-22)
 
-The choice depends on facts outside this repository. They were read in the vendors' documents on that date; nothing was run against a live service.
+The choice depends on facts outside this repository. They were read in the vendors' documents on that date. Keycloak was also run locally (see [Facts](#facts-not-verified)).
 
 | Service | What it accepts | What that means here |
 | --- | --- | --- |
@@ -129,7 +129,7 @@ The setting exists because of `sub` at Entra ID. There, `sub` is different for e
 - No email, role, capability or lease goes in. The broker decides what the user may do.
 - The broker checks it with the keys attenuo already publishes at `/.well-known/jwks.json`.
 
-**It cannot be taken for another token, nor another for it.** attenuo's own tokens and this one share a key and an issuer. Three things keep them apart. Every verifier in attenuo requires its own `typ` and refuses this one. The `aud` differs: the server does not start when `assertion_audience` is the `[issuer] audience`, the `[issuer] issuer`, the `public_url` or an MCP endpoint under it. And the broker requires client authentication. An agent holds attenuo tokens signed by the same key, and may be a client of the same broker with a secret of its own, so part of this is up to the broker. The guide tells the operator to allow this grant with attenuo's issuer to attenuo's client only, to check `aud` strictly, to leave off any option that accepts a client id as `aud`, and to check `typ` where the broker can. As a second guard the server refuses a `client_id` equal to `[issuer] audience`.
+**It cannot be taken for another token, nor another for it.** attenuo's own tokens and this one share a key and an issuer. Three things keep them apart. Every verifier in attenuo requires its own `typ` and refuses this one. The `aud` differs: the server does not start when `assertion_audience` is the `[issuer] audience`, the `[issuer] issuer`, the `public_url` or an MCP endpoint under it. And the broker requires client authentication. An agent holds attenuo tokens signed by the same key, and may be a client of the same broker with a secret of its own, so part of this is up to the broker. The guide tells the operator to allow this grant with attenuo's issuer to attenuo's client only, to check `aud` strictly, to leave off any option that accepts a client id as `aud`, and to check `typ` where the broker can. Keycloak does not look at `typ`, so there `aud` and the client carry this alone. As a second guard the server refuses a `client_id` equal to `[issuer] audience`.
 
 **The request.** One `POST` to `token_url`, form encoded, with attenuo's client authentication.
 
@@ -180,7 +180,7 @@ An allowed call whose token cannot be had was still decided and recorded as allo
 | The run's user is not of this provider, or has no user key | `403`, `-32003`, `upstream_user_not_eligible` | With a `deny` record. |
 | The broker refuses the statement: `invalid_grant`, `access_denied`, and `invalid_request` for a token exchange (RFC 8693 section 2.2.2) | `502`, `-32005`, `upstream_user_refused` | The user is unknown there, not linked, or blocked. The same codes come when the broker does not trust attenuo's key, audience or clock, and then for every user. So a warning names the broker and the code, at most one a minute per broker, and the guide says what it means when all users are refused. |
 | The broker gives no answer, or answers `5xx` or `429`; or no place is free | `503` with `Retry-After`, `upstream_credential_unavailable` | |
-| The broker refuses attenuo itself (`invalid_client`, `invalid_scope`, `invalid_target`, ...), answers with a redirect, or gives an answer that section 3 refuses | `502`, `-32005`, `upstream_credential_unavailable` | An operator has to act. An error log names the broker and the OAuth error code or the rule, at most once a minute per broker. |
+| The broker refuses attenuo itself (`invalid_client`, `unauthorized_client`, `invalid_scope`, `invalid_target`, ...), answers with a redirect, or gives an answer that section 3 refuses | `502`, `-32005`, `upstream_credential_unavailable` | An operator has to act. An error log names the broker and the OAuth error code or the rule, at most once a minute per broker. |
 | The signer is not available | `503` with `Retry-After`, `signer_unavailable` | As for a token ([ADR-0035](0035-external-signer.md)). The code has no JSON-RPC form yet and gets one. |
 | The upstream answers `401` | `502`, `upstream_auth_refused`, as today | The token is also dropped from memory, so a later call fetches a new one, within the limits of section 4. Only the token that request carried is dropped, not a newer one. The call is **not** sent again: a tool call may have had an effect before the `401`. |
 
@@ -231,7 +231,7 @@ This part is decided in outline. The plan holds its open points, and it gets an 
 - Tokens bound to a key (DPoP, mTLS) towards the upstream. Only bearer tokens are sent.
 - What the token allows. attenuo does not read it. A broker that ignores `scope`, `resource` and `audience` can hand out a broad one.
 - An upstream that keeps a token and uses it until it expires. The lifetime is the broker's choice.
-- A clock that is wrong. Brokers may allow no difference (Keycloak's default is 0 seconds), so the guide says to allow a few seconds there.
+- A clock that is wrong. Brokers may allow no difference (Keycloak's default is 0 seconds), so the guide says to allow a few seconds there. With 0, an assertion from a clock 5 seconds ahead is refused, for every user.
 - `private_key_jwt` as attenuo's client authentication at a broker. It can be added with a key of its own.
 - MCP revision 2026-07-28, where an upstream asks for a URL in another way. The proxy does not speak it yet.
 
@@ -285,7 +285,8 @@ Each has a recommended answer. They are about the second step. The first step al
 
 ### Facts not verified
 
-- Whether Keycloak accepts the header `typ` `attenuo-user+jwt` and Ed25519 signatures in this grant. The plan checks both with a local Keycloak before anything is built on them.
 - That `sub` at Entra ID is different per application and `oid` is not, and that `oid` comes only with the `profile` scope: from its token claims reference, not tested.
 - The Auth0 plans that include custom token exchange.
-- The entries of the table above come from documents, not from calls.
+- The entries of the table above come from documents, not from calls, except Keycloak's.
+
+**Verified on 2026-12-22** with Keycloak 26.8.2 in dev mode, by `scripts/live-keycloak-exchange-probe.sh`: it accepts Ed25519 and the header `typ` `attenuo-user+jwt`, ignores `sub_id` and `act`, returns no refresh token, and gives each linked user their own token. It answers `invalid_grant` for a used `jti`, a missing `jti`, a user who is not linked or is disabled, another key, a wrong or second `aud`, and an expired assertion.

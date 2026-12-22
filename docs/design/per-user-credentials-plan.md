@@ -1,6 +1,6 @@
 # Per-user upstream credentials: plan
 
-- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). Nothing is built.
+- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0 is done; no server code is built.
 - Date: 2026-12-22. Base: `main` at c3649a6, schema 21.
 - Shape: the proxy asks a credential source for each request instead of reading one secret per upstream. The first source exchanges a statement signed by attenuo at the company's broker and stores nothing. The second uses a refresh token that the user gave by signing in once, stored sealed.
 - Builds on: [ADR-0030](../decisions/0030-upstream-credentials.md) (upstream credentials), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) section 11 (the lease check before a send), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) (tenants, egress, the OIDC code), [ADR-0040](../decisions/0040-customer-held-encryption-keys.md) (sealed values, step 2 only).
@@ -66,7 +66,7 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
 ### PR 0. Two questions to a local Keycloak
 
 - **Scope.** A script under `scripts/` that starts a Keycloak container, sets up the JWT authorization grant with a key made at run time, and sends assertions built by the script. It answers: is Ed25519 accepted; is the header `typ` `attenuo-user+jwt` accepted; does a JWT with attenuo's own `typ` or `aud` get refused; what does the default clock skew of 0 do. No server code.
-- **If an answer is no.** The ADR is changed before PR 2a. For the `typ`, the fallback is a setting per broker with a documented loss. For Ed25519, it is a separate signing key for assertions.
+- **Result (2026-12-22, Keycloak 26.8.2).** `scripts/live-keycloak-exchange-probe.sh`. Ed25519 and the `typ` are accepted, so no fallback is needed. An assertion with `aud` `attenuo` is refused. The `typ` is not checked: with the right `aud`, `attenuo+jwt` passes too. With a skew of 0, an `iat` 5 seconds ahead is refused. A wrong client secret is `401` with `unauthorized_client`, not `invalid_client`. These are in the ADR.
 
 ### PR 1. A credential source in the proxy. Security-marked.
 
@@ -100,7 +100,7 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
 ### PR 2b. The exchange and the memory. Security-marked.
 
 - **Scope.** Both grants, the answer rules, the two lists, the limits, the errors, the counter and the new record value of ADR sections 3 to 7. The settings are accepted, as experimental. A guide with the setup for Keycloak and for an RFC 8693 broker, the checks the operator should turn on at the broker, the clock, what to do about runs from before (ADR section 2), and the limits: Okta, Entra ID, GitHub and Slack do not work with this step. The threat model gets the new asset (user tokens in memory) and the new power of the issuer key.
-- **Tests.** Against a fake token endpoint that checks signature, `typ`, `aud`, `exp` and `jti`, and gives each token a name for the user, agents and target it was asked for:
+- **Tests.** Against a fake token endpoint that checks signature, `aud`, `exp`, `iat` and `jti` and answers with the codes that PR 0 saw, and gives each token a name for the user, agents and target it was asked for:
   - the mixed run of PR 1 with the real source: each call carries the token of exactly its user, its agent list and its upstream;
   - the memory key, as a unit test, with each part changed;
   - a denied call and a run the gate refuses: the broker is not asked;
