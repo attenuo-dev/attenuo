@@ -122,3 +122,17 @@ updates:
       npm-minor-and-patch:
         update-types: ["minor", "patch"]
     labels: ["dependencies", "typescript"]
+
+  # The launch video project (assets/launch/). Nothing in it ships; no CI job builds it, so
+  # check an update there with `npm ci && npm run lint` before merging. The Remotion packages
+  # are pinned to one version and must move together, which the group does.
+  - package-ecosystem: npm
+    directory: "/assets/launch"
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      npm-minor-and-patch:
+        update-types: ["minor", "patch"]
+    labels: ["dependencies", "typescript"]
