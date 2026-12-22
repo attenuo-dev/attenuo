@@ -39,7 +39,7 @@ use time::OffsetDateTime;
 use super::log::{entry_from_row, query_entries, SqliteAudit, SqliteTx, ENTRY_COLUMNS};
 use super::{fmt_time, seq_to_i64, usize_to_i64};
 use crate::chain::{ChainMeta, ChainRef, CHAIN_GENESIS_VERSION};
-use crate::chain_engine::{self, ChainTx, CheckpointTx};
+use crate::chain_engine::{self, ChainTx, CheckpointTx, ImportedBy};
 use crate::chains::{
     check_import, issuance_of, own_entries, refuse_imported_head, signed_floor, stamped,
     tenant_chain, AuditChainsIn, ChainImport,
@@ -637,6 +637,20 @@ impl ChainTx for TenantTx<'_> {
         })
     }
 
+    fn imported_by(&mut self) -> Result<Option<ImportedBy>, AuditError> {
+        let marker = self
+            .conn
+            .prepare_cached("SELECT value FROM audit_meta WHERE key = ?1")?
+            .query_row([crate::tenant_import::marker_key(self.tenant)], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(Some(ImportedBy {
+            tenant: self.tenant.clone(),
+            marker,
+        }))
+    }
+
     fn insert_entry(&mut self, entry: &AuditEntry, record_json: &str) -> Result<(), AuditError> {
         if entry.seq == 1 {
             self.ensure_meta()?;
@@ -786,6 +800,13 @@ impl ChainTx for AnyTx<'_> {
         match self {
             Self::Default(t) => t.first_signed_seq(),
             Self::Tenant(t) => t.first_signed_seq(),
+        }
+    }
+
+    fn imported_by(&mut self) -> Result<Option<ImportedBy>, AuditError> {
+        match self {
+            Self::Default(t) => t.imported_by(),
+            Self::Tenant(t) => t.imported_by(),
         }
     }
 

@@ -110,7 +110,9 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
         attenuo_audit::READER_VERSION
     );
     // The reader of format 2 is for tests only: defined in `log.rs`, exported from `lib.rs`
-    // (both under the `testing` feature), and named by no other shipped code.
+    // (both under the `testing` feature), and named by no other shipped code. The server's
+    // `platform_tests.rs` is compiled for tests only; the scan reads it because its module is
+    // declared with a `#[path]`.
     let mut found: Vec<String> = named_in_code("TENANCY_READER_VERSION")
         .into_iter()
         .map(|(f, _)| f)
@@ -118,7 +120,11 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
     found.dedup();
     assert_eq!(
         found,
-        ["attenuo-audit/src/lib.rs", "attenuo-audit/src/log.rs"],
+        [
+            "attenuo-audit/src/lib.rs",
+            "attenuo-audit/src/log.rs",
+            "attenuo-server/src/tenancy/platform_tests.rs",
+        ],
         "TENANCY_READER_VERSION is named in shipped code"
     );
 }

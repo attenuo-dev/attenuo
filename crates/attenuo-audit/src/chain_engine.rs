@@ -25,7 +25,7 @@
 
 use std::time::{Duration, Instant};
 
-use attenuo_core::DecisionRecord;
+use attenuo_core::{DecisionRecord, TenantId};
 use serde_json::Value;
 use time::OffsetDateTime;
 
@@ -174,6 +174,17 @@ pub(crate) trait ChainTx {
         Ok(0)
     }
 
+    /// The tenant of an imported chain and the stored text of its import marker, read in this
+    /// transaction. [`append_in`] asks for it only while an imported chain holds no record of
+    /// its own section. `None` (the default) refuses the append.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    fn imported_by(&mut self) -> Result<Option<ImportedBy>, AuditError> {
+        Ok(None)
+    }
+
     /// Insert `entry`, whose record serializes to `record_json`.
     ///
     /// # Errors
@@ -208,6 +219,50 @@ pub(crate) trait ChainTx {
     ///
     /// A store fault, or [`AuditError::Storage`] for a value that is missing or not a version.
     fn min_reader_version(&mut self) -> Result<u32, AuditError>;
+}
+
+/// Whose import an imported chain is ([`ChainTx::imported_by`]).
+pub(crate) struct ImportedBy {
+    /// The chain's tenant.
+    pub(crate) tenant: TenantId,
+    /// The stored text of the import marker, `None` without one.
+    pub(crate) marker: Option<String>,
+}
+
+/// Whether the chain of `tx` is an imported one that holds no record of its own section yet.
+///
+/// # Errors
+///
+/// A store fault.
+pub(crate) fn awaits_import_record<T: ChainTx + ?Sized>(tx: &mut T) -> Result<bool, AuditError> {
+    let first = tx.first_signed_seq()?;
+    Ok(first > 0 && tx.head_link()?.0 < first)
+}
+
+/// The rule of an imported chain's first own record, checked in the transaction that would
+/// write `records` onto `head`: it is the `tenant.import` record its import marker names, and
+/// no other `tenant.import` record follows it in the chain. A chain that was not imported is
+/// not looked at further.
+///
+/// # Errors
+///
+/// The refusals of [`crate::tenant_import::check_first_own_record`]; a store fault.
+fn import_gate<T: ChainTx + ?Sized>(
+    tx: &mut T,
+    records: &[DecisionRecord],
+    head: (u64, &str),
+) -> Result<(), AuditError> {
+    let first_own = tx.first_signed_seq()?;
+    if first_own == 0 || records.is_empty() {
+        return Ok(());
+    }
+    let mut later = records;
+    if head.0 < first_own {
+        let by = tx.imported_by()?;
+        crate::tenant_import::check_first_own_record(by.as_ref(), &records[0], head, first_own)?;
+        later = &records[1..];
+    }
+    crate::tenant_import::refuse_another_import_record(later)
 }
 
 /// What the signer needs beyond [`ChainTx`]: the entries it signs and the newest anchor.
@@ -407,7 +462,8 @@ pub(crate) type AppendFailure = (AuditError, Vec<DecisionRecord>);
 /// read or written for it. So no store holds a record that a build it still lets open cannot
 /// read.
 ///
-/// Then, in order: the head link is read, then the newest checkpoint seq (only with `every`);
+/// Then, in order: the head link is read, and an imported chain's first own record is held to
+/// its import marker ([`import_gate`]); then the newest checkpoint seq (only with `every`);
 /// each record taken is serialized once, canonically (the same text is hashed and stored),
 /// chained and inserted. The first error ends the batch.
 pub(crate) fn append_in<T: ChainTx + ?Sized>(
@@ -423,6 +479,9 @@ pub(crate) fn append_in<T: ChainTx + ?Sized>(
         Ok(h) => h,
         Err(e) => return Err((e, records)),
     };
+    if let Err(e) = import_gate(tx, &records, (seq, &prev_hash)) {
+        return Err((e, records));
+    }
     // Read whenever checkpoints are kept (`every = 0` too): `head - last` is the unsigned
     // tail the store reports, which a head checkpoint of the timer shortens as well.
     let last = match every.map(|_| tx.newest_checkpoint_seq()).transpose() {
