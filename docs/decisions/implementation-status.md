@@ -10,7 +10,7 @@ State of `main` on 2026-12-22, just after 0.6.0. The answers come from reading t
 | [Built, with a condition the ADR sets for itself](#built-with-a-condition-the-adr-sets-for-itself) | 0034, 0035, 0036 | 3 |
 | [Built as an experimental feature](#built-as-an-experimental-feature) | 0042 | 1 |
 | [Partly built](#partly-built) | 0037, 0039, 0040 | 3 |
-| [Not built](#not-built) | 0041 | 1 |
+| [Not built](#not-built) | 0041, 0043 to 0045 | 4 |
 
 ## Built
 
@@ -68,6 +68,9 @@ The code is complete, but each of these ADRs says that facts written from memory
 | ADR | Subject | State |
 | --- | --- | --- |
 | [0041](0041-cloud-kms-and-hsm-signers.md) | Cloud KMS and HSM signers | An operator cannot use a cloud KMS or an HSM: there is no `[issuer.aws_kms]` or `[issuer.gcp_kms]` section. The [plan](../design/kms-signer-plan.md) says which steps are merged. The ADR asks for a probe and a measurement before it is accepted. |
+| [0043](0043-removing-a-tenants-data.md) | Removing a tenant's data | Design only. It waits for the owner decisions in the ADR. The [plan](../design/tenant-removal-plan.md) has the steps. |
+| [0044](0044-usage-counts-per-tenant.md) | Usage counts per tenant | Design only. The ADR recommends building nothing until tenancy is on and someone needs the counts. The [plan](../design/usage-counts-plan.md) has the steps. |
+| [0045](0045-saml-and-scim-for-console-operators.md) | SAML and SCIM for console operators | Design only. It waits for the owner decisions in the ADR. The [plan](../design/saml-scim-plan.md) has the steps. |
 
 ## Keeping this page
 
