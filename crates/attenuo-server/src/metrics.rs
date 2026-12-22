@@ -3346,8 +3346,9 @@ impl Metrics {
             "proxy_streams_ended_total",
             "GET listen streams the proxy relayed that ended, by cause: the re-check cut them \
              (token_expired, lease_*, recheck_*), the client went away (client_disconnect), \
-             or the upstream finished or broke them (upstream_eof, upstream_error). Each \
-             stream is counted once.",
+             the upstream finished or broke them (upstream_eof, upstream_error), or the \
+             user's own credential they were opened with ended (upstream_credential_expired). \
+             Each stream is counted once.",
             "counter",
         );
         for cause in StreamEndCause::ALL {

@@ -36,14 +36,14 @@ use super::pins::{KeyVersion, Listing, Pinned, Wanted};
 use crate::metrics::Metrics;
 
 /// The longest one signature may wait in all: `timeout_ms` x `max_attempts`, plus
-/// [`BACKOFF_MAX_MS`] between attempts. An audit checkpoint is signed while the audit writer
-/// holds the SQLite write lock, and other writers of the file (a lease revocation, a lease
-/// registration) wait for it up to the 5 s busy timeout; half of that leaves them room.
+/// [`BACKOFF_MAX_MS`] between attempts. While a checkpoint is signed, an append at the bound of
+/// unsigned entries waits for it, and so does everything while a prune signs, up to the 5 s
+/// busy timeout; half of that leaves room.
 pub(super) const MAX_WAIT_MS: u64 = 2_500;
 /// The longest pause between two attempts (jittered, from a quarter of it).
 pub(super) const BACKOFF_MAX_MS: u64 = 100;
-/// After a failed signature, how long every signature fails at once, without asking the
-/// backend.
+/// After a failed signature, how long every signature of its class fails at once, without
+/// asking the backend.
 const FAIL_FAST: Duration = Duration::from_secs(2);
 /// The target of the signer's log lines. It is the path of the module this code was first in,
 /// kept because the target is part of every line and operators filter on it with `RUST_LOG`.
@@ -351,7 +351,7 @@ pub(super) fn backoff(tries: u32) -> Duration {
     Duration::from_millis(ceiling / 2 + ceiling * random / 255 / 2)
 }
 
-/// The fail-fast window: after a failed signature, every signature fails at once until
+/// The fail-fast window of one class: after a failed signature, every one fails at once until
 /// `open_until`; then one is let through as a probe, and the others still fail while it runs.
 /// Only the probe's own end clears `probing` ([`ProbeGuard`]): a signature that was already
 /// in flight when the window opened, and ends while the probe runs, does not let a second
@@ -1199,10 +1199,12 @@ mod tests {
         let signed = |f: &Fixture| (0..20).filter(|_| f.sign(Token).0.is_ok()).count();
         assert_eq!((signed(&a), signed(&b)), (4, 4));
         // The reserve is one for both. The next slot is 100 ms away.
+        // The slots are asked for directly: a request to the backend within so short a time
+        // would hang on how fast this machine is.
         const SOON: Duration = Duration::from_millis(90);
         let audits = |f: &Fixture| {
             (0..5)
-                .filter(|_| f.sign_until(Audit, Some(SOON)).0.is_ok())
+                .filter(|_| f.signer.slot(Audit, time.now() + SOON).is_some())
                 .count()
         };
         assert_eq!((audits(&a), audits(&b)), (2, 0));

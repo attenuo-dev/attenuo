@@ -183,6 +183,9 @@ impl Limiter {
             if left < self.reserve() + kept {
                 return false;
             }
+            // What it had saved goes with the slot it borrows. Kept, it would soon make a whole
+            // slot more than the bucket holds for the credits, at another tenant's cost.
+            own.credit = 0;
         }
         bucket.level = left;
         true
@@ -373,6 +376,44 @@ mod tests {
             }
         }
         assert_eq!(got, 40, "10 s at 4 a second");
+    }
+
+    /// Whatever the tenants asked for before, one with credit for `k` slots gets `k` at once
+    /// while the audit log leaves its reserve alone. A borrower that kept the part of a slot it
+    /// had saved would soon take one that the credit of another counts on.
+    #[test]
+    fn a_tenant_with_credit_gets_all_of_it() {
+        for (rate, tenants) in [(10, 2), (10, 3), (20, 5), (50, 7)] {
+            let (l, time) = limiter(rate);
+            let all: Vec<Share> = (0..tenants).map(|i| l.share(&format!("t{i}"))).collect();
+            // A fixed run of numbers that look random (xorshift), so a failure repeats.
+            let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+            let mut next = |below: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % below
+            };
+            for step in 0..20_000 {
+                time.advance(Duration::from_millis(next(120)));
+                let who = usize::try_from(next(tenants)).unwrap();
+                if next(8) > 0 {
+                    all[who].take(Token, time.now());
+                    continue;
+                }
+                let credit = {
+                    let mut bucket = l.lock();
+                    l.fill(&mut bucket);
+                    bucket.tenants[&format!("t{who}")].credit / SLOT
+                };
+                for slot in 0..credit {
+                    assert!(
+                        all[who].take(Token, time.now()).is_some(),
+                        "rate {rate}, {tenants} tenants, step {step}: slot {slot} of {credit}"
+                    );
+                }
+            }
+        }
     }
 
     /// What an idle tenant does not use is lent out: a single busy tenant of two gets the whole

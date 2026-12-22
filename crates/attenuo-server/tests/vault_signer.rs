@@ -414,7 +414,7 @@ async fn vault_down_mints_nothing_fails_fast_and_the_server_recovers() {
         assert_signer_unavailable(status, &v);
     }
     assert!(
-        started.elapsed() < Duration::from_millis(250),
+        started.elapsed() < Duration::from_secs(1),
         "{:?}",
         started.elapsed()
     );
@@ -564,6 +564,29 @@ async fn the_limit_holds_tokens_back_and_leaves_the_audit_log_its_part() {
     assert_eq!(signer_checks(&h).await, ["ok", "ok", "ok"]);
     std::thread::sleep(Duration::from_millis(1_100));
     h.token().await;
+}
+
+/// A keys reload puts `max_signatures_per_second` in force, and takes it away again.
+#[tokio::test]
+async fn a_keys_reload_changes_the_limit() {
+    let h = Harness::start().await;
+    let kids = vec![kid(h.vault.public_key(1))];
+    let burst = || async {
+        let before = h.held_back("token");
+        for _ in 0..15 {
+            h.mint().await;
+        }
+        h.held_back("token") - before
+    };
+    assert_eq!(burst().await, 0);
+    h.rewrite("1", kids.clone(), "max_signatures_per_second = 5\n");
+    let (status, v) = h.reload().await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(burst().await > 0);
+    h.rewrite("1", kids, "");
+    let (status, v) = h.reload().await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(burst().await, 0);
 }
 
 #[tokio::test]

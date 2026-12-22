@@ -276,29 +276,35 @@ impl UpstreamCredential {
         url: impl Into<String>,
     ) -> Result<Self, CredentialError> {
         check_secret(kind, secret)?;
-        let header = match kind {
-            CredentialKind::Bearer => axum::http::header::AUTHORIZATION,
-            CredentialKind::Header => credential_header(header.unwrap_or_default())?,
-        };
-        let mut value = match kind {
-            CredentialKind::Bearer => {
-                // A copy of the secret, zeroed when it is dropped here.
-                let mut text = zeroize::Zeroizing::new(String::with_capacity(
-                    BEARER_PREFIX.len() + secret.len(),
-                ));
-                text.push_str(BEARER_PREFIX);
-                text.push_str(secret);
-                HeaderValue::from_str(&text)
-            }
-            CredentialKind::Header => HeaderValue::from_str(secret),
+        if kind == CredentialKind::Bearer {
+            return Self::bearer(secret, url.into());
         }
-        .map_err(|_| CredentialError::InvalidByte)?;
+        let header = credential_header(header.unwrap_or_default())?;
+        let mut value = HeaderValue::from_str(secret).map_err(|_| CredentialError::InvalidByte)?;
         value.set_sensitive(true);
         Ok(Self {
             kind,
             header,
             value,
             url: url.into(),
+        })
+    }
+
+    /// `Authorization: Bearer <secret>` for the upstream at `url`, with a sensitive value. The
+    /// caller has checked `secret`.
+    pub(crate) fn bearer(secret: &str, url: String) -> Result<Self, CredentialError> {
+        // A copy of the secret, zeroed when it is dropped here.
+        let mut text =
+            zeroize::Zeroizing::new(String::with_capacity(BEARER_PREFIX.len() + secret.len()));
+        text.push_str(BEARER_PREFIX);
+        text.push_str(secret);
+        let mut value = HeaderValue::from_str(&text).map_err(|_| CredentialError::InvalidByte)?;
+        value.set_sensitive(true);
+        Ok(Self {
+            kind: CredentialKind::Bearer,
+            header: axum::http::header::AUTHORIZATION,
+            value,
+            url,
         })
     }
 

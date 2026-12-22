@@ -583,12 +583,23 @@ fn token_too_large_to_sign() -> ApiError {
 /// message too long for the signer is a server fault that no retry mends: `500
 /// server_error`, `code` [`SIGNER_MESSAGE_TOO_LARGE`].
 pub fn signer_unavailable(e: &attenuo_token::SignerError) -> ApiError {
-    tracing::error!(
-        backend = e.backend,
-        kind = e.kind.label(),
-        error = %e.detail,
-        "refused: the external signer gave no usable signature"
-    );
+    if e.kind == attenuo_token::SignerErrorKind::Throttled {
+        // A limit doing its work, ours or the key service's, and not a fault: under load there
+        // is one for each request it turns away.
+        tracing::warn!(
+            backend = e.backend,
+            kind = e.kind.label(),
+            error = %e.detail,
+            "refused: too many signatures are asked for"
+        );
+    } else {
+        tracing::error!(
+            backend = e.backend,
+            kind = e.kind.label(),
+            error = %e.detail,
+            "refused: the external signer gave no usable signature"
+        );
+    }
     if e.kind == attenuo_token::SignerErrorKind::MessageTooLarge {
         return ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
