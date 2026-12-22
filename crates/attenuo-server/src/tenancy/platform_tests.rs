@@ -1100,6 +1100,7 @@ fn keys_holding_a_source_key_give_an_imported_chain_no_signer() {
 
 /// A stopped single-tenant server's SQLite file at `path`, signed by `source`: four records,
 /// the head signed.
+#[cfg(feature = "postgres")]
 pub(crate) fn single_tenant_store(path: &std::path::Path, source: &attenuo_token::Issuer) {
     use attenuo_audit::AuditLog as _;
     let single = SqliteAudit::open(path)
@@ -1118,7 +1119,9 @@ pub(crate) fn single_tenant_store(path: &std::path::Path, source: &attenuo_token
 }
 
 /// The import of a new single-tenant store of `source`'s, made in `dir`, as the tenant
-/// `gamma` into `target`, as the command's library makes it: the marker it left.
+/// `gamma` into `target`, as the command's library makes it: the marker it left. The library's
+/// command is built with the Postgres store only, for a SQLite target too.
+#[cfg(feature = "postgres")]
 pub(crate) fn import_gamma(
     target: attenuo_audit::tenant_import::TenantImportTarget<'_>,
     dir: &std::path::Path,
@@ -1207,6 +1210,7 @@ pub(crate) fn served_with_its_records(
 /// the tenant's directory and key and reload the tenants. The start writes nothing for the
 /// import, which is no fault; the reload ends with the tenant served with its two records,
 /// and later reloads and starts write no other.
+#[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_import_then_a_tenants_reload_serves_the_tenant_with_its_records() {
     let (f, _) = Fixture::new().pending();
