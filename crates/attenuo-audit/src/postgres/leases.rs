@@ -58,6 +58,7 @@ use crate::lease::{
     IssuedLease, LeasePrune, LeasePruneState, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree,
     PruneOps, RunLabel, RunSweep, SelectorRevocation, SessionBinding, SessionPrune,
 };
+use crate::sealed_rows::{StoredLease, StoredReasons};
 use crate::spans::{
     distinct_hashes, evictions, message_room, SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN,
 };
@@ -84,34 +85,53 @@ const SUBTREE: &str = "WITH RECURSIVE sub (id) AS ( \
          SELECT l.id FROM leases l JOIN sub ON l.parent = sub.id AND l.tenant = $2 \
      ) SELECT id FROM sub";
 
-/// A lease row: `id, parent, expires_at, revoked_at, revoke_reason` from column `at`.
+/// A lease row: `id, parent, expires_at, revoked_at, revoke_reason` from column `at`, with no
+/// reason of its revocation ([`StoredLease`]).
 fn lease_row(r: &Row, at: usize) -> Result<(LeaseId, LeaseRow), AuditError> {
+    stored_lease(r, at).map(|(id, s)| (id, s.row))
+}
+
+/// A lease row as stored, of the columns [`lease_row`] reads.
+fn stored_lease(r: &Row, at: usize) -> Result<(LeaseId, StoredLease), AuditError> {
     let id: String = get(r, at)?;
     let parent: Option<String> = get(r, at + 1)?;
     let expires_at: String = get(r, at + 2)?;
     let revoked_at: Option<String> = get(r, at + 3)?;
     Ok((
         LeaseId(id),
-        LeaseRow {
-            parent: parent.map(LeaseId),
-            expires_at: parse_time(&expires_at)?,
-            revoked_at: revoked_at.as_deref().map(parse_time).transpose()?,
-            revoke_reason: get(r, at + 4)?,
+        StoredLease {
+            row: LeaseRow {
+                parent: parent.map(LeaseId),
+                expires_at: parse_time(&expires_at)?,
+                revoked_at: revoked_at.as_deref().map(parse_time).transpose()?,
+                revoke_reason: None,
+            },
+            reason: get(r, at + 4)?,
         },
     ))
 }
 
+/// The row of `lease` for a check of it: with no reason of its revocation.
 pub(super) fn get_row(
     tx: &mut Tx<'_>,
     t: &str,
     lease: &LeaseId,
 ) -> Result<Option<LeaseRow>, AuditError> {
+    Ok(stored_row(tx, t, lease)?.map(|s| s.row))
+}
+
+/// The row of `lease` as stored.
+fn stored_row(
+    tx: &mut Tx<'_>,
+    t: &str,
+    lease: &LeaseId,
+) -> Result<Option<StoredLease>, AuditError> {
     tx.query_opt(
         "SELECT id, parent, expires_at, revoked_at, revoke_reason FROM leases \
          WHERE id = $1 AND tenant = $2",
         &[&lease.0, &t],
     )?
-    .map(|r| lease_row(&r, 0).map(|(_, row)| row))
+    .map(|r| stored_lease(&r, 0).map(|(_, stored)| stored))
     .transpose()
 }
 
@@ -1390,7 +1410,9 @@ pub(super) fn revoke_selected_in(
 impl LeaseTreeIn for PostgresLeaseStore {
     fn get(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
         let t = tenant.as_str();
-        self.tenant_fenced_snapshot(tenant, |tx| get_row(tx, t, lease))
+        self.tenant_fenced_snapshot(tenant, |tx| stored_row(tx, t, lease))?
+            .map(|s| s.open(lease, || self.values(tenant)))
+            .transpose()
     }
 
     fn parents(
@@ -1424,7 +1446,9 @@ impl LeaseTreeIn for PostgresLeaseStore {
         max_nodes: usize,
     ) -> Result<Option<LeaseSubtree>, AuditError> {
         let t = tenant.as_str();
-        self.tenant_fenced_snapshot(tenant, |tx| {
+        let read = self.tenant_fenced_snapshot(tenant, |tx| {
+            // The reasons of the revoked leases, as stored: opened after the snapshot.
+            let mut reasons = StoredReasons::default();
             let Some(row) = get_row(tx, t, lease)? else {
                 return Ok(None);
             };
@@ -1444,19 +1468,31 @@ impl LeaseTreeIn for PostgresLeaseStore {
                     &[&lease.0, &fetch, &t],
                 )?
                 .iter()
-                .map(|r| lease_row(r, 0))
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|r| {
+                    let (id, stored) = stored_lease(r, 0)?;
+                    let row = reasons.keep(&id, stored);
+                    Ok((id, row))
+                })
+                .collect::<Result<Vec<_>, AuditError>>()?;
             let truncated = found.len() > max_nodes;
             let mut nodes = breadth_first(lease, found);
             nodes.truncate(max_nodes);
-            let ancestors = ancestors_of(lease, &row, |id| get_row(tx, t, id))?;
-            Ok(Some(LeaseSubtree {
+            let ancestors = ancestors_of(lease, &row, |id| {
+                Ok(stored_row(tx, t, id)?.map(|s| reasons.keep(id, s)))
+            })?;
+            let tree = LeaseSubtree {
                 nodes,
                 ancestors,
                 would_revoke,
                 truncated,
-            }))
-        })
+            };
+            Ok(Some((tree, reasons)))
+        })?;
+        let Some((mut tree, reasons)) = read else {
+            return Ok(None);
+        };
+        reasons.open_into(&mut tree, || self.values(tenant))?;
+        Ok(Some(tree))
     }
 }
 

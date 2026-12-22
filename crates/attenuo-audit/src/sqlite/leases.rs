@@ -35,6 +35,7 @@ use crate::lease::{
     IssuedLease, LeasePrune, LeasePruneState, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree,
     PruneOps, RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
 };
+use crate::sealed_rows::{StoreSealing, StoredLease, StoredReasons, TenantValues};
 use crate::spans::{
     distinct_hashes, evictions, message_room, SpanHit, SpanKey, MAX_SEQS_PER_PROBE,
     MAX_SPANS_PER_RUN,
@@ -85,6 +86,8 @@ pub struct SqliteLeaseStore {
     /// The tenants whose values are all sealed ([`crate::KeyRowsIn::values_sealed_at`]). Its
     /// lock is never held with `conn`.
     pub(super) sealed_since: crate::key_rows::SealedSince,
+    /// What seals the values of the encrypted tenants ([`crate::value_seal`]).
+    pub(super) sealing: StoreSealing,
     /// The file's schema version and what this open did to it.
     schema: SchemaState,
     /// Tests: every charge commit and the `synchronous` level it ran at.
@@ -265,6 +268,7 @@ impl SqliteLeaseStore {
             lease_prune: Mutex::default(),
             run_state_cursor: Mutex::default(),
             sealed_since: crate::key_rows::SealedSince::default(),
+            sealing: StoreSealing::default(),
             schema,
             #[cfg(test)]
             probe: None,
@@ -339,10 +343,25 @@ impl SqliteLeaseStore {
     }
 }
 
+impl SqliteLeaseStore {
+    /// How an operation reads the values of `tenant`. It can read the store: call it with no
+    /// lock of the store held.
+    pub(super) fn values(&self, tenant: &TenantId) -> Result<TenantValues, AuditError> {
+        TenantValues::new(tenant, self.sealing.tenant(tenant), || {
+            Ok(crate::KeyRowsIn::values_sealed_at(self, tenant)?.is_some())
+        })
+    }
+}
+
 impl LeaseTreeIn for SqliteLeaseStore {
     fn get(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
-        let conn = self.conn.lock()?;
-        get_in(&conn, tenant.as_str(), lease)
+        let stored = {
+            let conn = self.conn.lock()?;
+            stored_in(&conn, tenant.as_str(), lease)?
+        };
+        stored
+            .map(|s| s.open(lease, || self.values(tenant)))
+            .transpose()
     }
 
     fn parents(
@@ -378,8 +397,15 @@ impl LeaseTreeIn for SqliteLeaseStore {
         lease: &LeaseId,
         max_nodes: usize,
     ) -> Result<Option<LeaseSubtree>, AuditError> {
-        let mut conn = self.conn.lock()?;
-        subtree_in(&mut conn, tenant.as_str(), lease, max_nodes)
+        let read = {
+            let mut conn = self.conn.lock()?;
+            subtree_in(&mut conn, tenant.as_str(), lease, max_nodes)?
+        };
+        let Some((mut tree, reasons)) = read else {
+            return Ok(None);
+        };
+        reasons.open_into(&mut tree, || self.values(tenant))?;
+        Ok(Some(tree))
     }
 }
 
@@ -818,14 +844,16 @@ fn revoke_subtree(
 }
 
 /// [`SqliteLeaseStore::subtree`] inside one read transaction, so the nodes, the count and the
-/// ancestors describe the same moment.
+/// ancestors describe the same moment. The reasons of the revoked leases come beside it, as
+/// stored.
 fn subtree_in(
     conn: &mut Connection,
     t: &str,
     lease: &LeaseId,
     max_nodes: usize,
-) -> Result<Option<LeaseSubtree>, AuditError> {
+) -> Result<Option<(LeaseSubtree, StoredReasons)>, AuditError> {
     let tx = conn.transaction()?;
+    let mut reasons = StoredReasons::default();
     let Some(row) = get_in(&tx, t, lease)? else {
         return Ok(None);
     };
@@ -850,21 +878,26 @@ fn subtree_in(
         ))?;
         let mut rows = stmt.query(params![lease.0, t, fetch])?;
         while let Some(r) = rows.next()? {
-            let (id, row) = lease_row_from(r)?;
-            found.push((LeaseId(id), row));
+            let (id, stored) = lease_row_from(r)?;
+            let id = LeaseId(id);
+            let row = reasons.keep(&id, stored);
+            found.push((id, row));
         }
     }
     let truncated = found.len() > max_nodes;
     let mut nodes = breadth_first(lease, found);
     nodes.truncate(max_nodes);
-    let ancestors = ancestors_of(lease, &row, |id| get_in(&tx, t, id))?;
+    let ancestors = ancestors_of(lease, &row, |id| {
+        Ok(stored_in(&tx, t, id)?.map(|s| reasons.keep(id, s)))
+    })?;
     tx.commit()?;
-    Ok(Some(LeaseSubtree {
+    let tree = LeaseSubtree {
         nodes,
         ancestors,
         would_revoke: u64::try_from(would_revoke).unwrap_or(0),
         truncated,
-    }))
+    };
+    Ok(Some((tree, reasons)))
 }
 
 /// What [`LeaseSelector::Chain`] matches: the unrevoked leases of the subtree of `root`, or
@@ -1230,28 +1263,42 @@ fn rows_in(
             std::iter::once(t).chain(chunk.iter().map(|l| l.0.as_str())),
         ))?;
         while let Some(row) = rows.next()? {
-            out.push(lease_row_from(row)?);
+            let (id, stored) = lease_row_from(row)?;
+            out.push((id, stored.row));
         }
     }
     Ok(out)
 }
 
 /// Decode `id, parent, expires_at, revoked_at, revoke_reason` (in that order).
-fn lease_row_from(row: &Row<'_>) -> Result<(String, LeaseRow), AuditError> {
+fn lease_row_from(row: &Row<'_>) -> Result<(String, StoredLease), AuditError> {
     let expires_at: String = row.get(2)?;
     let revoked_at: Option<String> = row.get(3)?;
     Ok((
         row.get::<_, String>(0)?,
-        LeaseRow {
-            parent: row.get::<_, Option<String>>(1)?.map(LeaseId),
-            expires_at: parse_time(&expires_at)?,
-            revoked_at: revoked_at.as_deref().map(parse_time).transpose()?,
-            revoke_reason: row.get(4)?,
+        StoredLease {
+            row: LeaseRow {
+                parent: row.get::<_, Option<String>>(1)?.map(LeaseId),
+                expires_at: parse_time(&expires_at)?,
+                revoked_at: revoked_at.as_deref().map(parse_time).transpose()?,
+                revoke_reason: None,
+            },
+            reason: row.get(4)?,
         },
     ))
 }
 
+/// The row of `lease` for a check of it: with no reason of its revocation ([`StoredLease`]).
 fn get_in(conn: &Connection, t: &str, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
+    Ok(stored_in(conn, t, lease)?.map(|s| s.row))
+}
+
+/// The row of `lease` as stored.
+fn stored_in(
+    conn: &Connection,
+    t: &str,
+    lease: &LeaseId,
+) -> Result<Option<StoredLease>, AuditError> {
     let mut stmt = conn.prepare_cached(
         "SELECT parent, expires_at, revoked_at, revoke_reason FROM leases \
          WHERE id = ?1 AND tenant = ?2",
@@ -1268,11 +1315,14 @@ fn get_in(conn: &Connection, t: &str, lease: &LeaseId) -> Result<Option<LeaseRow
         .optional()?;
     match row {
         None => Ok(None),
-        Some((parent, expires_at, revoked_at, revoke_reason)) => Ok(Some(LeaseRow {
-            parent: parent.map(LeaseId),
-            expires_at: parse_time(&expires_at)?,
-            revoked_at: revoked_at.as_deref().map(parse_time).transpose()?,
-            revoke_reason,
+        Some((parent, expires_at, revoked_at, reason)) => Ok(Some(StoredLease {
+            row: LeaseRow {
+                parent: parent.map(LeaseId),
+                expires_at: parse_time(&expires_at)?,
+                revoked_at: revoked_at.as_deref().map(parse_time).transpose()?,
+                revoke_reason: None,
+            },
+            reason,
         })),
     }
 }

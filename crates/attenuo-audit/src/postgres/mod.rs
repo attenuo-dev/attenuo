@@ -179,6 +179,7 @@ use attenuo_core::TenantId;
 use crate::budget::ValueKey;
 use crate::chain_share::BackgroundJob;
 use crate::error::AuditError;
+use crate::sealed_rows::{StoreSealing, TenantValues};
 use crate::spans::SpanKey;
 use crate::window::UserKey;
 #[cfg(any(test, feature = "testing"))]
@@ -1402,6 +1403,8 @@ pub struct PostgresLeaseStore {
     run_state_cursor: Mutex<HashMap<String, (u8, i64)>>,
     /// The tenants whose values are all sealed ([`crate::KeyRowsIn::values_sealed_at`]).
     sealed_since: crate::key_rows::SealedSince,
+    /// What seals the values of the encrypted tenants ([`crate::value_seal`]).
+    sealing: StoreSealing,
     /// The node's leader fence: the epoch every write and fenced read is checked with.
     fence: Fence,
     /// The budget keys read from `budget_meta` at open, as [`budget_keys_text`] writes them
@@ -1727,6 +1730,7 @@ impl PostgresLeaseStore {
             session_cursor: Mutex::default(),
             run_state_cursor: Mutex::default(),
             sealed_since: crate::key_rows::SealedSince::default(),
+            sealing: StoreSealing::default(),
             fence: fence.clone(),
             budget_keys: None,
             quotas: crate::TenantQuotas::new(),
@@ -1735,6 +1739,14 @@ impl PostgresLeaseStore {
         };
         store.check_session()?;
         Ok(store)
+    }
+
+    /// How an operation reads the values of `tenant`. It can read the store on a connection
+    /// of its own: call it with no transaction open.
+    pub(crate) fn values(&self, tenant: &TenantId) -> Result<TenantValues, AuditError> {
+        TenantValues::new(tenant, self.sealing.tenant(tenant), || {
+            Ok(crate::KeyRowsIn::values_sealed_at(self, tenant)?.is_some())
+        })
     }
 
     fn io_timeout(&self) -> Duration {
