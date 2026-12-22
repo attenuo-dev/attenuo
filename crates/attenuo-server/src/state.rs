@@ -1679,13 +1679,13 @@ pub(crate) fn check_key_source(issuer: &crate::config::IssuerSection) -> anyhow:
 ///
 /// # Errors
 ///
-/// As [`crate::vault_signer::connect`], and when the self-test fails.
+/// As [`crate::external_signer::vault::connect`], and when the self-test fails.
 pub(crate) fn external_issuer(
     ic: IssuerConfig,
     vault: &crate::config::VaultSignerSection,
     metrics: &Arc<Metrics>,
 ) -> anyhow::Result<Issuer> {
-    let signer = Arc::new(crate::vault_signer::connect(
+    let signer = Arc::new(crate::external_signer::vault::connect(
         vault,
         &|var| std::env::var_os(var),
         Some(Arc::clone(metrics)),
