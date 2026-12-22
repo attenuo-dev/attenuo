@@ -60,15 +60,15 @@ The code is complete, but each of these ADRs says that facts written from memory
 | ADR | Subject | What works | What is left |
 | --- | --- | --- | --- |
 | [0037](0037-postgres-and-high-availability.md) | Postgres and high availability | `[store] backend = "postgres"` with one leader and hot standbys, since 0.3.0, marked experimental. | The fork acknowledgement (`audit.fork_ack`, step 4 of the rollback recovery) and part of the fault suite ([plan](../design/postgres-ha-plan.md)). The error code `store_conflict` does not exist: the retry it follows does. It has not run on a managed Postgres. |
-| [0039](0039-multi-tenancy-and-console-sso.md) | Multi-tenancy and console SSO | Console sign-in through OIDC, since 0.3.0, marked experimental. | Tenancy cannot be turned on: the server refuses `[tenancy] enabled = true`. Most of the code behind it is merged and tested. Left are the checks owed before that, the step that accepts the setting, and its docs and threat model ([plan](../design/multi-tenancy-plan.md), [enable and import](../design/tenancy-enable-and-import.md)). For console sign-in, `client_key_path` is refused as not supported yet. |
-| [0040](0040-customer-held-encryption-keys.md) | Customer-held encryption keys | Nothing an operator can use. | Steps 1 to 4 of the [plan](../design/byok-plan.md)'s 15 are merged: the sealed format, the key wrapper, the schema and the key ring. No stored data is sealed, and the server refuses `[encryption]`. |
+| [0039](0039-multi-tenancy-and-console-sso.md) | Multi-tenancy and console SSO | Console sign-in through OIDC, since 0.3.0, marked experimental. | Tenancy cannot be turned on: the server refuses `[tenancy] enabled = true`. So no running server can have tenants, and `attenuo tenant import` is refused too. The [plan](../design/multi-tenancy-plan.md) and its [part on enabling and importing](../design/tenancy-enable-and-import.md) say which steps are merged. For console sign-in, `client_key_path` is refused as not supported yet. |
+| [0040](0040-customer-held-encryption-keys.md) | Customer-held encryption keys | Nothing an operator can use. | The server refuses a config with an `[encryption]` section, so it seals no stored data. Groundwork is merged; the [plan](../design/byok-plan.md) says which steps. |
 
 ## Not built
 
 | ADR | Subject | State |
 | --- | --- | --- |
-| [0041](0041-cloud-kms-and-hsm-signers.md) | Cloud KMS and HSM signers | A design with a [plan](../design/kms-signer-plan.md). None of it is in the code. The ADR also asks for a probe and a measurement before it is accepted. |
+| [0041](0041-cloud-kms-and-hsm-signers.md) | Cloud KMS and HSM signers | An operator cannot use a cloud KMS or an HSM: there is no `[issuer.aws_kms]` or `[issuer.gcp_kms]` section. The [plan](../design/kms-signer-plan.md) says which steps are merged. The ADR asks for a probe and a measurement before it is accepted. |
 
 ## Keeping this page
 
-When a proposed ADR is accepted, delete its row and lower the count. When a step of a partly built ADR merges, change its row in the same pull request.
+When a proposed ADR is accepted, delete its row and lower the count. A pull request changes a row when it changes what an operator can use: a setting the server now accepts, or a feature it no longer refuses. Steps that change neither are recorded in the plan only.
