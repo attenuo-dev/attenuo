@@ -1,0 +1,51 @@
+# Implementation status of the proposed ADRs
+
+Some ADRs are built, in full or in part, while their status still says `proposed`. This page says, for each ADR that is `proposed`, how much of it the code does. It changes no status: the maintainer accepts an ADR by editing its front matter ([process](README.md#process)).
+
+State of `main` on 2026-12-22, just after 0.6.0. The answers come from reading the code, the tests and the [changelog](https://github.com/attenuo-dev/attenuo/blob/main/CHANGELOG.md) against each ADR's decision and its amendments. No test was run for this page. "Since" is the first version whose changelog section lists the work.
+
+| Group | ADRs | Count |
+| --- | --- | --- |
+| [Built, with a condition the ADR sets for itself](#built-with-a-condition-the-adr-sets-for-itself) | 0034, 0035, 0036 | 3 |
+| [Built as an experimental feature](#built-as-an-experimental-feature) | 0042 | 1 |
+| [Partly built](#partly-built) | 0037, 0039, 0040 | 3 |
+| [Not built](#not-built) | 0041, 0043 to 0045 | 4 |
+
+The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed.
+
+## Built, with a condition the ADR sets for itself
+
+The code is complete, but each of these ADRs says that facts written from memory should be checked before it is accepted. There is no record in this repository that the checks were done.
+
+| ADR | Subject | Since | What the ADR asks for first |
+| --- | --- | --- | --- |
+| [0034](0034-https-spiffe-bundle-endpoint.md) | The `https_spiffe` bundle endpoint | 0.3.0 | Check its SPIFFE and SPIRE facts against the published specifications. It has not run against a live SPIRE server. |
+| [0035](0035-external-signer.md) | External signer, Vault Transit | 0.3.0 | Check its Vault API facts against the Vault documentation, or run `scripts/live-vault-smoke.sh` against a real Vault. The tests use a fake Vault. The amendment (sign after commit) is accepted already and is built. |
+| [0036](0036-audit-export-to-siem.md) | Audit records to a SIEM | 0.3.0; blinded hashes 0.4.0 | Check its Splunk, Sentinel and Elastic facts against the vendors' documents. The tests use a fake collector. |
+
+## Built as an experimental feature
+
+| ADR | Subject | Since | What is left |
+| --- | --- | --- | --- |
+| [0042](0042-workload-authorization-grant-intake.md) | Workload Authorization Grant intake | 0.5.0 | The first version is complete for a server with one tenant. It is pinned to one draft revision and warns at start that it may change. `[[wag_issuers]]` per tenant waits for ADR-0039. It has not run against a real workload identity platform. |
+
+## Partly built
+
+| ADR | Subject | What works | What is left |
+| --- | --- | --- | --- |
+| [0037](0037-postgres-and-high-availability.md) | Postgres and high availability | `[store] backend = "postgres"` with one leader and hot standbys, since 0.3.0, marked experimental. | The fork acknowledgement (`audit.fork_ack`, step 4 of the rollback recovery) and part of the fault suite ([plan](../design/postgres-ha-plan.md)). The error code `store_conflict` does not exist: the retry it follows does. It has not run on a managed Postgres. |
+| [0039](0039-multi-tenancy-and-console-sso.md) | Multi-tenancy and console SSO | Console sign-in through OIDC, since 0.3.0, marked experimental. | Tenancy cannot be turned on: the server refuses `[tenancy] enabled = true`. So no running server can have tenants, and `attenuo tenant import` is refused too. The [plan](../design/multi-tenancy-plan.md) and its [part on enabling and importing](../design/tenancy-enable-and-import.md) say which steps are merged. For console sign-in, `client_key_path` is refused as not supported yet. |
+| [0040](0040-customer-held-encryption-keys.md) | Customer-held encryption keys | Nothing an operator can use. | The server refuses a config with an `[encryption]` section, so it seals no stored data. Groundwork is merged; the [plan](../design/byok-plan.md) says which steps. |
+
+## Not built
+
+| ADR | Subject | State |
+| --- | --- | --- |
+| [0041](0041-cloud-kms-and-hsm-signers.md) | Cloud KMS and HSM signers | An operator cannot use a cloud KMS or an HSM: there is no `[issuer.aws_kms]` or `[issuer.gcp_kms]` section. The [plan](../design/kms-signer-plan.md) says which steps are merged. The ADR asks for a probe and a measurement before it is accepted. |
+| [0043](0043-removing-a-tenants-data.md) | Removing a tenant's data | Design only. It waits for the owner decisions in the ADR. The [plan](../design/tenant-removal-plan.md) has the steps. |
+| [0044](0044-usage-counts-per-tenant.md) | Usage counts per tenant | Design only. The ADR recommends building nothing until tenancy is on and someone needs the counts. The [plan](../design/usage-counts-plan.md) has the steps. |
+| [0045](0045-saml-and-scim-for-console-operators.md) | SAML and SCIM for console operators | The [bridge guide](../guides/console-saml-bridge.md) is written, with a test script. No code. The SCIM endpoint waits for the owner decisions in the ADR. The [plan](../design/saml-scim-plan.md) has the steps. |
+
+## Keeping this page
+
+When a proposed ADR is accepted, delete its row and lower the count. If its text is out of date by then, say so in its More Information. A pull request changes a row when it changes what an operator can use: a setting the server now accepts, or a feature it no longer refuses. Steps that change neither are recorded in the plan only.

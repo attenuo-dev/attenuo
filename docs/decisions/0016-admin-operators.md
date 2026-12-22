@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-11-13
-decision-makers: []
+status: accepted
+date: 2026-12-22
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -116,3 +116,7 @@ Options considered for the reload, and rejected: a `SIGHUP` handler (no actor to
 What this still does not do: no login, no second factor, no per-operator rate limit; no expiry or reload of `[admin] token`; a leaked token works until someone withdraws it or until its `expires_at`; expiry follows the server's clock.
 
 Confirmation: `crates/attenuo-server/src/operators.rs` tests (authentication before, at and after `expires_at` with explicit times, parsing of `expires_at`, the reload's read of the operators alone, `with_operators` and its change lists, the live-admin rule, a snapshot outliving a swap); `crates/attenuo-server/tests/admin_operators.rs` (expiry on a stepped clock, an entry expired at startup warning and refused, a malformed timestamp refused, a reload that adds, removes and changes role, digest and expiry, an invalid or missing file leaving the set in force, the lock-out refusal, role refusals, the audit records, `[admin] token` untouched, reloads racing requests); the refusal-code guard in `crates/attenuo-server/tests/e2e.rs`; `crates/attenuo-cli/tests/admin_operator.rs` (`new --expires-in`, then `reload` against a running server).
+
+### Note 2026-12-22: text out of date at acceptance
+
+"No OIDC login for operators" is out of date: ADR-0039 added console sign-in.

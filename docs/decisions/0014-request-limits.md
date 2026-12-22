@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-11-12
-decision-makers: []
+status: accepted
+date: 2026-12-22
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -89,3 +89,7 @@ The open question above is decided: each answered action search now writes one a
 A wrong client secret, assertion or certificate at `POST /token` or at the AuthZEN routes, and a wrong admin bearer, used to leave no log line and no counter, and with the defaults nothing limited them. Now each is counted (`client_auth_failures_total{kind, reason}`, `admin_auth_failures_total{reason}`, labels from fixed sets) and logged at warn level at most once a minute per peer address, or per client for an id an entry has, with the number left out; an unknown id is cut to 32 characters and escaped, and no credential is logged. The logging reuses the bounded per-key log limit of the tenancy code. Failures still write no audit record, so an anonymous caller cannot write to the log.
 
 Two limits on failures are now on by default, both per TCP peer address in the rate table type above, with its full-table rule: `token_unauthenticated_requests_per_minute` at 1200, and a new `admin_failed_auth_per_minute` at 60. The figure for the token limit follows from what a peer is: attenuo reads the TCP peer, never `X-Forwarded-For`, so behind a reverse proxy, a load balancer or a NAT the whole cluster is one peer. Only failures count, so such a cluster uses none of the limit while its agents sign in, and twenty failures a second is far above a few agents with a stale secret; a flood is held to it. The admin limit counts a bearer that is no credential or an expired operator's, not a request with no bearer, and never one that signs in. Past it every admin request from the peer is refused up front, a right token's too, so a guess past the limit is not told apart from a wrong one; on a full table a new peer is checked and refused only if it fails. Loopback is not exempt: a reverse proxy on the same host makes every caller loopback, and an exemption would leave the admin routes unlimited there. The cost, a noisy local process holding off a local operator for the rest of a minute, is visible in the warning and can be turned off with `0`. Confirmation: in `tests/limits.rs` `failed_client_sign_ins_are_counted_and_logged_once_a_window`, `failed_pep_sign_ins_are_counted`, `failed_admin_sign_ins_are_limited_per_address` and `the_defaults_limit_failed_sign_ins`, and the unit tests of `limits`, `failed_auth` and `clientauth` with an injected clock.
+
+### Note 2026-12-22: text out of date at acceptance
+
+The two limits on failed sign-ins are on by default, as the ADR's last update says. The title still says rate limits are off by default.

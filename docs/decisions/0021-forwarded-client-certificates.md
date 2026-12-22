@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-11-24
-decision-makers: []
+status: accepted
+date: 2026-12-22
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -95,3 +95,7 @@ Chosen option: "a listener of its own, listed peers only, refused elsewhere", be
 Not done here: Envoy's `x-forwarded-client-cert`; the proxy authenticated by its own certificate; reloading `listen` or `trusted_peers`; certificate-bound tokens (`cnf.x5t#S256`).
 
 Related: ADR-0013, the admin listener, the model for a listener of its own; ADR-0018, the native TLS listener; ADR-0019 and ADR-0020, whose checks this reuses.
+
+### Note 2026-12-22: text out of date at acceptance
+
+The forwarding listener serves more routes than the ADR lists: OAuth metadata, `/leaderz` and the tenant routes.
