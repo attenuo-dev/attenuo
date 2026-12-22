@@ -276,6 +276,7 @@ pub fn import_record(
         tenant: None,
         tenancy: None,
         access: None,
+        encryption: None,
     }
 }
 

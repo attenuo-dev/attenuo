@@ -1,0 +1,1907 @@
+{
+  "cases": [
+    {
+      "may_follow": true,
+      "name": "a data key's record",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": true,
+      "name": "an index key's record",
+      "record": {
+        "agents": [],
+        "arguments_digest": "31af440fd0c84f46ea1d1184bde8ca16fe7af8a92e45e4ccd35b98c889973c01",
+        "at": "2026-12-10T09:00:02Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "72cc31198d60d3c6a07b1ec2a9219cfb300b3c0541a290f9bb286dceb8bbdcfe",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-i1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000002",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.index_key_created"
+      }
+    },
+    {
+      "may_follow": true,
+      "name": "a denial with no key",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:03Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "chain_id": "lease-1",
+        "decision": "deny",
+        "id": "00000000-0000-4000-8000-000000000003",
+        "kind": "decision",
+        "leases": [
+          "lease-1",
+          "lease-2"
+        ],
+        "originating_subject": "",
+        "reason": "encryption_key_unavailable",
+        "server": "",
+        "tool": ""
+      }
+    },
+    {
+      "may_follow": true,
+      "name": "a revocation with no key",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:04Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000004",
+        "kind": "lease_revoke",
+        "leases": [
+          "lease-1"
+        ],
+        "originating_subject": "urn:attenuo:admin:alice",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "admin.lease.revoke"
+      }
+    },
+    {
+      "may_follow": true,
+      "name": "a data key's record by the admin token",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": true,
+      "name": "a data key's record of another time",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:00.123456789+05:30",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": true,
+      "name": "a key record of another version and epoch",
+      "record": {
+        "agents": [],
+        "arguments_digest": "4c9b76abb6261db92fea884946ed735179b4ef767c628c74275e6bab06657308",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 9007199254740991,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 4294967295,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": true,
+      "name": "a key record with a long reference",
+      "record": {
+        "agents": [],
+        "arguments_digest": "d6b15c2cceec820f8ffe3b0480aaa3d7f5aab1348c2c62774226790229d6b04c",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": true,
+      "name": "a denied exchange with no key",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:03Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "chain_id": "lease-1",
+        "decision": "deny",
+        "id": "00000000-0000-4000-8000-000000000003",
+        "kind": "exchange",
+        "leases": [
+          "lease-1",
+          "lease-2"
+        ],
+        "originating_subject": "",
+        "reason": "encryption_key_unavailable",
+        "server": "",
+        "tool": ""
+      }
+    },
+    {
+      "may_follow": true,
+      "name": "a denial with no lease and no chain",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:03Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "decision": "deny",
+        "id": "00000000-0000-4000-8000-000000000003",
+        "kind": "decision",
+        "leases": [],
+        "originating_subject": "",
+        "reason": "encryption_key_unavailable",
+        "server": "",
+        "tool": ""
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "an ordinary record",
+      "record": {
+        "agents": [
+          "agent:planner",
+          "agent:coder"
+        ],
+        "arguments_digest": "89424f66adddf62eafb62a32b8cd94f9148fa7f219cf6d4eeb5d76b9c49c73b6",
+        "at": "2026-12-10T09:00:09Z",
+        "chain_depth": 2,
+        "chain_digest": "80c1e423f63711b9dd1ded018faa240a43265d27bed9cb99b744d6c5370dcbdc",
+        "chain_id": "l1",
+        "decision": "deny",
+        "id": "00000000-0000-4000-8000-000000000009",
+        "kind": "decision",
+        "leases": [
+          "l1",
+          "l2"
+        ],
+        "originating_subject": "user:mudit",
+        "policy_ids": [
+          "policy-1"
+        ],
+        "reason": "policy_deny",
+        "server": "github",
+        "session_id": "sess-0",
+        "tool": "create_issue"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record without its key",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "another admin record",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "admin.policies.reload"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record of another tool",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.other"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record of a tool whose form is not fixed yet",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.rewrap"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record of another server",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "github",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record denied",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "deny",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record of another reason",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "policy_allow",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record of another kind",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "decision",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record of a user",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "alice",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record of a subject that only starts as the admin's",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:administrator",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record of an admin with no name",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record of an admin with a text for a name",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:a b",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with an agent",
+      "record": {
+        "agents": [
+          "planner"
+        ],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a depth",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 1,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a chain digest",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a chain id",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "chain_id": "lease-1",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a lease",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [
+          "lease-1"
+        ],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a session",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "session_id": "s",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a policy",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "policy_ids": [
+          "p"
+        ],
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with an access",
+      "record": {
+        "access": {
+          "expires_at": "2026-12-10T09:00:00Z",
+          "platform_record_id": "00000000-0000-4000-8000-000000000002",
+          "reason": "a text",
+          "tenant": "acme",
+          "tenant_record_id": "00000000-0000-4000-8000-000000000001"
+        },
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a member no record has",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "note": "a text",
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with another digest",
+      "record": {
+        "agents": [],
+        "arguments_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a member more",
+      "record": {
+        "agents": [],
+        "arguments_digest": "39d74512310a58f9e0f067be6fb256535eed83f1b69abd247df551aa8c4e289a",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001",
+          "note": "a text"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with no node",
+      "record": {
+        "agents": [],
+        "arguments_digest": "c3ea98919a8202d52bd0b85e3246d2ff083c31d5797d05695b9dd4a7b1430cf5",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a node of another form",
+      "record": {
+        "agents": [],
+        "arguments_digest": "9276c0a384d7b8d9267f3b3877719905a171b2b66b41190173c5837268157f2d",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a text as its key id",
+      "record": {
+        "agents": [],
+        "arguments_digest": "1bc3d324100d16a3d47deca38a8ba44fcd57e78c95dceec1551993981b7a1ed4",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "a text",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with no key id",
+      "record": {
+        "agents": [],
+        "arguments_digest": "44837a309905784a2481418c078576f73e48c1aaf87e511887a33e47882bebe7",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a long key id",
+      "record": {
+        "agents": [],
+        "arguments_digest": "f39af6b243d977ca0cc76e2399677ddd957d8b691880debd2d0c9283e4fb24ab",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a commitment in capitals",
+      "record": {
+        "agents": [],
+        "arguments_digest": "f819d1647f46c996fc88fdfcdf99474ba6833b3a67cc3170867ca13eb0dd4c46",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a short commitment",
+      "record": {
+        "agents": [],
+        "arguments_digest": "6350fb1c4e62faec6ec105cb5a136f9c8c68142ef07c44e0ed5e390b673afb74",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "ababababababababababababababababababababababababababababababab",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a backend in capitals",
+      "record": {
+        "agents": [],
+        "arguments_digest": "c645017da9fcdea184f1691639c53efd2a12c2749beb1277a4281e847f86ee1a",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "File",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with an empty reference",
+      "record": {
+        "agents": [],
+        "arguments_digest": "95e5d12d097983f76214c2ee19ceecda7fdffa84d955ccdec60a2c881ca049fb",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with too long a reference",
+      "record": {
+        "agents": [],
+        "arguments_digest": "9e4659a32197a9c38db981c0c267f0daa8aef8523e34486028d4afe17ca74b65",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a reference with a NUL",
+      "record": {
+        "agents": [],
+        "arguments_digest": "23be0828b0f3479de01892e29fee6a1a889eddcb21ef4b6880e58f3f09e07849",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "a\u0000b",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with version 0",
+      "record": {
+        "agents": [],
+        "arguments_digest": "95a84ea695ce167793a99621ba9eaaacfdceb1226f824e7781022b78afca2bc7",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 0,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with an epoch past what every reader holds",
+      "record": {
+        "agents": [],
+        "arguments_digest": "db05b6db7e396e1f093eba8ab1abeef6481fe3d25ff9d350a87f36aa68ea6579",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 9007199254740992,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a denial with no key of another reason",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:03Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "chain_id": "lease-1",
+        "decision": "deny",
+        "id": "00000000-0000-4000-8000-000000000003",
+        "kind": "decision",
+        "leases": [
+          "lease-1",
+          "lease-2"
+        ],
+        "originating_subject": "",
+        "reason": "policy_deny",
+        "server": "",
+        "tool": ""
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a denial with no key that allows",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:03Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "chain_id": "lease-1",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000003",
+        "kind": "decision",
+        "leases": [
+          "lease-1",
+          "lease-2"
+        ],
+        "originating_subject": "",
+        "reason": "encryption_key_unavailable",
+        "server": "",
+        "tool": ""
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a denial with no key with a subject",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:03Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "chain_id": "lease-1",
+        "decision": "deny",
+        "id": "00000000-0000-4000-8000-000000000003",
+        "kind": "decision",
+        "leases": [
+          "lease-1",
+          "lease-2"
+        ],
+        "originating_subject": "alice",
+        "reason": "encryption_key_unavailable",
+        "server": "",
+        "tool": ""
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a denial with no key with an agent",
+      "record": {
+        "agents": [
+          "planner"
+        ],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:03Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "chain_id": "lease-1",
+        "decision": "deny",
+        "id": "00000000-0000-4000-8000-000000000003",
+        "kind": "decision",
+        "leases": [
+          "lease-1",
+          "lease-2"
+        ],
+        "originating_subject": "",
+        "reason": "encryption_key_unavailable",
+        "server": "",
+        "tool": ""
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a denial with no key with a depth",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:03Z",
+        "chain_depth": 2,
+        "chain_digest": "",
+        "chain_id": "lease-1",
+        "decision": "deny",
+        "id": "00000000-0000-4000-8000-000000000003",
+        "kind": "decision",
+        "leases": [
+          "lease-1",
+          "lease-2"
+        ],
+        "originating_subject": "",
+        "reason": "encryption_key_unavailable",
+        "server": "",
+        "tool": ""
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a denial with no key with a chain digest",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:03Z",
+        "chain_depth": 0,
+        "chain_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "chain_id": "lease-1",
+        "decision": "deny",
+        "id": "00000000-0000-4000-8000-000000000003",
+        "kind": "decision",
+        "leases": [
+          "lease-1",
+          "lease-2"
+        ],
+        "originating_subject": "",
+        "reason": "encryption_key_unavailable",
+        "server": "",
+        "tool": ""
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a denial with no key with a server",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:03Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "chain_id": "lease-1",
+        "decision": "deny",
+        "id": "00000000-0000-4000-8000-000000000003",
+        "kind": "decision",
+        "leases": [
+          "lease-1",
+          "lease-2"
+        ],
+        "originating_subject": "",
+        "reason": "encryption_key_unavailable",
+        "server": "github",
+        "tool": ""
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a denial with no key with a tool",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:03Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "chain_id": "lease-1",
+        "decision": "deny",
+        "id": "00000000-0000-4000-8000-000000000003",
+        "kind": "decision",
+        "leases": [
+          "lease-1",
+          "lease-2"
+        ],
+        "originating_subject": "",
+        "reason": "encryption_key_unavailable",
+        "server": "",
+        "tool": "create_issue"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a denial with no key with a digest of its arguments",
+      "record": {
+        "agents": [],
+        "arguments_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "at": "2026-12-10T09:00:03Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "chain_id": "lease-1",
+        "decision": "deny",
+        "id": "00000000-0000-4000-8000-000000000003",
+        "kind": "decision",
+        "leases": [
+          "lease-1",
+          "lease-2"
+        ],
+        "originating_subject": "",
+        "reason": "encryption_key_unavailable",
+        "server": "",
+        "tool": ""
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a denial with no key with a session",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:03Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "chain_id": "lease-1",
+        "decision": "deny",
+        "id": "00000000-0000-4000-8000-000000000003",
+        "kind": "decision",
+        "leases": [
+          "lease-1",
+          "lease-2"
+        ],
+        "originating_subject": "",
+        "reason": "encryption_key_unavailable",
+        "server": "",
+        "session_id": "s",
+        "tool": ""
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a denial with no key with a policy",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:03Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "chain_id": "lease-1",
+        "decision": "deny",
+        "id": "00000000-0000-4000-8000-000000000003",
+        "kind": "decision",
+        "leases": [
+          "lease-1",
+          "lease-2"
+        ],
+        "originating_subject": "",
+        "policy_ids": [
+          "p"
+        ],
+        "reason": "encryption_key_unavailable",
+        "server": "",
+        "tool": ""
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a denial with no key with the record it is about",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:03Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "chain_id": "lease-1",
+        "decision": "deny",
+        "decision_id": "00000000-0000-4000-8000-000000000001",
+        "id": "00000000-0000-4000-8000-000000000003",
+        "kind": "decision",
+        "leases": [
+          "lease-1",
+          "lease-2"
+        ],
+        "originating_subject": "",
+        "reason": "encryption_key_unavailable",
+        "server": "",
+        "tool": ""
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a denial with no key with a member no record has",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:03Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "chain_id": "lease-1",
+        "decision": "deny",
+        "id": "00000000-0000-4000-8000-000000000003",
+        "kind": "decision",
+        "leases": [
+          "lease-1",
+          "lease-2"
+        ],
+        "note": "a text",
+        "originating_subject": "",
+        "reason": "encryption_key_unavailable",
+        "server": "",
+        "tool": ""
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a revocation with no key of another tool",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:04Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000004",
+        "kind": "lease_revoke",
+        "leases": [
+          "lease-1"
+        ],
+        "originating_subject": "urn:attenuo:admin:alice",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "admin.keys.reload"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a revocation with no key of another server",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:04Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000004",
+        "kind": "lease_revoke",
+        "leases": [
+          "lease-1"
+        ],
+        "originating_subject": "urn:attenuo:admin:alice",
+        "reason": "admin_action",
+        "server": "github",
+        "tool": "admin.lease.revoke"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a revocation with no key of another reason",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:04Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000004",
+        "kind": "lease_revoke",
+        "leases": [
+          "lease-1"
+        ],
+        "originating_subject": "urn:attenuo:admin:alice",
+        "reason": "a text",
+        "server": "attenuo",
+        "tool": "admin.lease.revoke"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a revocation with no key of another kind",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:04Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000004",
+        "kind": "admin",
+        "leases": [
+          "lease-1"
+        ],
+        "originating_subject": "urn:attenuo:admin:alice",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "admin.lease.revoke"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a revocation with no key by a user",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:04Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000004",
+        "kind": "lease_revoke",
+        "leases": [
+          "lease-1"
+        ],
+        "originating_subject": "alice",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "admin.lease.revoke"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a revocation with no key by no one",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:04Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000004",
+        "kind": "lease_revoke",
+        "leases": [
+          "lease-1"
+        ],
+        "originating_subject": "",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "admin.lease.revoke"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a revocation with no key with an agent",
+      "record": {
+        "agents": [
+          "planner"
+        ],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:04Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000004",
+        "kind": "lease_revoke",
+        "leases": [
+          "lease-1"
+        ],
+        "originating_subject": "urn:attenuo:admin:alice",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "admin.lease.revoke"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a revocation with no key with a digest of its arguments",
+      "record": {
+        "agents": [],
+        "arguments_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "at": "2026-12-10T09:00:04Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000004",
+        "kind": "lease_revoke",
+        "leases": [
+          "lease-1"
+        ],
+        "originating_subject": "urn:attenuo:admin:alice",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "admin.lease.revoke"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a revocation with no key with a chain id",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:04Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "chain_id": "lease-1",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000004",
+        "kind": "lease_revoke",
+        "leases": [
+          "lease-1"
+        ],
+        "originating_subject": "urn:attenuo:admin:alice",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "admin.lease.revoke"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a revocation with no key with a policy",
+      "record": {
+        "agents": [],
+        "arguments_digest": "",
+        "at": "2026-12-10T09:00:04Z",
+        "chain_depth": 0,
+        "chain_digest": "",
+        "decision": "allow",
+        "id": "00000000-0000-4000-8000-000000000004",
+        "kind": "lease_revoke",
+        "leases": [
+          "lease-1"
+        ],
+        "originating_subject": "urn:attenuo:admin:alice",
+        "policy_ids": [
+          "p"
+        ],
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "admin.lease.revoke"
+      }
+    }
+  ],
+  "entries": [
+    {
+      "entry_hash": "4a5f841ede17f04e6000f7e50a76984b04df9d095008a9f78f804f156f0acd78",
+      "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "record": {
+        "agents": [],
+        "arguments_digest": "31af440fd0c84f46ea1d1184bde8ca16fe7af8a92e45e4ccd35b98c889973c01",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "72cc31198d60d3c6a07b1ec2a9219cfb300b3c0541a290f9bb286dceb8bbdcfe",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-i1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.index_key_created"
+      },
+      "seq": 1
+    },
+    {
+      "entry_hash": "7a7d4dbe4dca6768e40410dc8804d58bd9839209c0f1def992353541c809e990",
+      "prev_hash": "4a5f841ede17f04e6000f7e50a76984b04df9d095008a9f78f804f156f0acd78",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:02Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000002",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      },
+      "seq": 2
+    },
+    {
+      "entry_hash": "350117a5a048dd8e4ea3dca2a80c4308ba2be60a75aea61cf0b3eae59861c342",
+      "prev_hash": "7a7d4dbe4dca6768e40410dc8804d58bd9839209c0f1def992353541c809e990",
+      "record": {
+        "agents": [
+          "t1:9e6ebedb13f9fe08ba5f9ff375fb25f1",
+          "t1:ac55e44516e268905c34aa1c557079ee"
+        ],
+        "at": "2026-12-10T09:00:03Z",
+        "chain_id": "l1",
+        "ct": "3I6jWGERfZuBtaceST1j3iCoqn9JxfpXq2og4YYCvwOFmMIJKKh5OY2NXuOBV3BZaqBJva22EJQjzimwvzGo2kbTzOZ-xaEl7rhp39z4d-YAkHvEAR5R1JHQD9HIqSN6JZx0dXj_hiSfZNOOfp5EuQPWPG8vea1Jc8HkU54aoiaXXyJ8uzRzOrF28CczT_nknySU2s952gxcmamzpzuHZMirmZ_1pomIB_5qvsV1e73xbSrL_yALpJWEqUfKXsrkdEFI1V4UZfkLu_8ftYZKveLvujFVb3h93oVz9giy9VvYZDPFHpjt0NFPULggx5ELh8ll3U5VvlWWQemJ4bueXq5mH-5ftzRd5MEAz6RchdeSplMWbFgj4eyZOuHXu_RANHQSJkdl2nJfKxMtXWLonXlLBH9v2VozQqhkfDnFuMLebcKDBor79D7NzUkT7OV0_Go7lFYGKUE74wwd2NTrejK246fWevdWdvGoDK_s4U23fa3iVK6IqqmzyecAseJtP2HZpKLvrctKzd24q8s1mNCTdeoLfRrJ1idmiElca5ZCaXGFZGSHEzbk-dpgFggz4YleLxDQ3DZpgEwF08YNTw1PfxJhDT_-LP-hkm9zlCVsmwhUHZQTM2ZrPc_QmnqqHDigEDzLo01EAhSUFbTOOhYmQzXYE9sF_NQN4Nre-dT4kFajGDjbfpobbFq_u5BMZjCRWHM",
+        "decision": "deny",
+        "dek": "default-d1",
+        "id": "00000000-0000-4000-8000-000000000003",
+        "ix": "default-i1",
+        "kind": "decision",
+        "leases": [
+          "l1",
+          "l2"
+        ],
+        "nonce": "ljc7EkRbDf_vRpKE",
+        "reason": "policy_deny",
+        "sealed": "attenuo-sealed-record-v1",
+        "server": "t1:93f26d51f38a423b71c7c871d8cc7351",
+        "subject": "t1:963144549431b0ed908fd431dd1cd105",
+        "tool": "t1:beedac1a6ae3fc1696cb55ebc3a08976"
+      },
+      "seq": 3
+    }
+  ]
+}

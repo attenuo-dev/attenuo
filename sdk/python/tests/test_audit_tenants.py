@@ -112,6 +112,8 @@ def test_each_shared_verdict_is_the_one_of_the_rust_verifier(case: dict[str, Any
         return
     got = json.loads(json.dumps(asdict(run())))
     chain = got.pop("chain")
+    # No entry of these files is sealed, and Rust leaves the count out then.
+    assert got.pop("sealed_entries") == 0
     assert got == case["report"]
     assert (chain and chain["tenant"]) == case["chain"]
 

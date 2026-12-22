@@ -306,12 +306,12 @@ fn run_sqlite(every: u64, file: bool, ops: &[Op]) -> (Vec<String>, Rows) {
                 .map(|r| {
                     let (seq, prev_hash, entry_hash, json) = r?;
                     Ok((
-                        AuditEntry {
-                            seq: u64::try_from(seq).unwrap(),
+                        AuditEntry::clear(
+                            u64::try_from(seq).unwrap(),
                             prev_hash,
+                            serde_json::from_str(&json).unwrap(),
                             entry_hash,
-                            record: serde_json::from_str(&json).unwrap(),
-                        },
+                        ),
                         json,
                     ))
                 })

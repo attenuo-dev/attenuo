@@ -195,6 +195,41 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
 
   One change fails no test: a refresh that keeps a key under its new handle without the check of the generation. Every use checks the generation again before a call to the KEK and inside the cache's lock, so the result is the same; the check stays as a second guard.
 
+  The second part reads and verifies sealed entries with no key. Nothing writes one yet, and `READER_VERSION` stays 1, so no shipped build opens a store that holds one:
+  1. `AuditEntry` holds a clear record or an envelope. For a sealed entry its `record` is what the clear header says (`sealed_log::header_record`): the keyed tags in place of the subject, the agents, the server and the tool, and every member the header does not have empty. The indexed columns of a sealed row are the same: `''` for a text the header does not have, NULL for `session_id`, 0 for `chain_depth`. A store checks them on each read, as for a clear row. An entry is built by its constructors only, so its record and its envelope cannot differ.
+  2. `walk_entries`, and through it every verify, picks the hash by the entry's form. An envelope is parsed strictly, its id, time, kind and decision included. A clear record that is not spelled as the store writes it, or holds a member this build does not know, does not match its hash.
+  3. The clear records that may follow a sealed one are built by `sealed_log` and compared whole, so a member more, less or other makes them a break: `key_record` (the tools `encryption.dek_created` and `encryption.index_key_created`), `header_only_denial` (any kind, the reason `encryption_key_unavailable`, the chain id and the leases) and `header_only_revocation` (the leases and the operator). The new member `encryption` of a record says which key: its id, commitment, KEK, node and epoch. It needs record format 3. The tools of later steps (retire, rewrap, withdraw, shred) are a break until each step defines the form of its record.
+  4. The rule holds over a whole walk, over the pages of the walk that turns tenancy on, and over the files of `audit verify --file a --file b`. A single file that starts after the first sealed entry of its chain cannot show that an entry was sealed before it.
+  5. A prune record that is sealed: its tool and its arguments are not readable, so the check of an anchor asks for an allowed admin record with the hash the anchor names. The anchor's signature covers that hash.
+  6. The signer refuses to sign over a sealed entry, on both stores and in both kinds of chain: at a sealed entry, and at a clear one above a sealed entry that no checkpoint covers yet. Section 4 of the ADR says that key records and header-only records "do not need opening and are signed"; that holds only once each sealed entry under them, down to the newest checkpoint, was opened, because the checkpoint covers those too. The third part opens them. A chain that holds a sealed entry is not pruned either, because the record of the prune would stand in the clear after it, until the third part seals that record. On SQLite the position of the newest checkpoint is the largest `seq` in the table, whatever its signature: the third part has to go by a checkpoint that verifies, as Postgres does, or by a mark of its own of what was opened.
+  7. `tenant.import`, the first own record of an imported chain, stays in the clear. A source log with sealed entries, followed by that record, is a break. PR 8 settles what an import of a sealed log looks like.
+  8. The reports say how many entries are sealed, `sealed_entries`, and leave the member out when there is none, so every report on a clear log is as before.
+  9. The shared files are in `testdata/sealed-logs/`: seven exports, the verdict of the Rust verifier on 59 readings and edits of them, and 70 clear records that may or may not follow a sealed one. The Python and TypeScript verifiers answer the same for each, but for eight edits that Rust refuses as a file (a number with a fraction where a whole one belongs, half of a surrogate pair, a member name the JSON library keeps for itself): there an SDK refuses the file or reports a break. The Rust verifier refuses an object with a member twice in every line of an export, as the SDKs did. The files are made from fixed keys, nonces, ids and times, and a test makes them again and compares.
+  10. The audit stream sends a sealed entry as its envelope, `omit_arguments` or not. What else a receiver needs is PR 8's.
+  11. The ids in an envelope and in a header-only record (chain and leases) are free text to a verifier: the server makes random ids, and a check of their form would break a log whose ids came from elsewhere.
+
+  Mutations of the second part, each made by hand, seen to fail and taken back:
+
+  | Change | Test that fails |
+  |---|---|
+  | The rule on clear entries after a sealed one is not applied | `only_the_honest_files_verify`, `a_clear_record_after_a_sealed_one_is_of_a_fixed_form` and four more |
+  | Any allowed `admin` record may follow a sealed entry; the members of a record that may follow are not compared; the tool, the subject or the form of the key of a key record, or the operator of a revocation, is not checked (six changes) | `a_clear_record_after_a_sealed_one_is_of_a_fixed_form` |
+  | The rule is not kept across files | `a_clear_start_after_a_sealed_file_does_not_link` |
+  | A sealed entry is hashed as a clear one, or its hash is not checked (two changes) | `only_the_honest_files_verify`, `a_hash_of_the_other_construction_never_matches` and others |
+  | A clear entry that is not spelled as the store writes it matches its hash | `only_the_honest_files_verify` |
+  | The id or the time of an envelope is not checked for its spelling (two changes) | `an_edited_envelope_breaks_the_chain_or_is_refused` |
+  | The columns of a sealed row are not checked | `a_column_of_a_sealed_row_that_is_not_its_header_is_corrupt` |
+  | Sealed entries are not counted | `only_the_honest_files_verify`, `sealed_rows_read_and_verify_without_a_key` |
+  | A sealed prune record of any kind is taken | `only_the_honest_files_verify` |
+  | The signer signs over a sealed entry in the default chain or a tenant's, or looks only at the entry it signs (three changes) | `the_signer_signs_over_no_sealed_entry` |
+  | It, or a prune, does not look at the entry it signs when the store's `min_reader_version` is below 3 (two changes) | `no_sealed_head_is_signed_or_pruned_whatever_the_reader_version_says` |
+  | It refuses a clear entry above sealed ones that a checkpoint covers | `the_signer_goes_on_above_covered_sealed_entries` |
+  | A chain that holds a sealed entry is pruned | `a_chain_with_a_sealed_entry_is_not_pruned` |
+  | A member twice is taken in a line of an export | `a_member_twice_is_refused_at_any_depth`, `only_the_honest_files_verify` |
+  | A member name the JSON library keeps for itself is taken | `a_reserved_member_is_refused_at_any_depth`, `a_member_reserved_by_the_json_library_is_refused` |
+  | The audit stream sends the record of the clear header | `a_sealed_entry_goes_out_as_its_envelope` |
+  | Python and TypeScript: the rule is not applied, or not across files; one hash for both forms; no check of the envelope's form, of a key record's key, or of the members of a clear record; a sealed prune record of any kind; no count (eight changes each) | the shared cases of `test_audit_sealed.py` and `audit-sealed.test.ts` |
+
 ### PR 6. Sealed values in the lease store and console tables. Security review.
 
 - **Scope.** The values of ADR-0040 section 1's second table sealed on write and opened on read through the scoped store handle; tags for `approvals.call_hash`, `lease_subjects.subject`, `console_sessions.subject` (PR 1's tag code, PR 4's key ring); clear values refused once `values_sealed_at` is set.

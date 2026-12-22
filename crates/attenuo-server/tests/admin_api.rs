@@ -145,6 +145,7 @@ impl Row {
             tenant: None,
             tenancy: None,
             access: None,
+            encryption: None,
         }
     }
 }

@@ -1522,3 +1522,218 @@ fn a_shred_and_a_sealed_insert_of_its_key_wait_for_each_other() {
     });
     assert_eq!(count("audit_pending"), "0");
 }
+
+/// Append `e` to `chain` as the runtime role, each column as the store writes it, and move the
+/// head over it.
+fn append_entry(schema: &Schema, chain: Option<&str>, e: &attenuo_audit::AuditEntry) {
+    let r = &e.record;
+    let json = e.stored_json();
+    let (table, tenant_col, tenant_val) = match chain {
+        None => ("audit", "", String::new()),
+        Some(t) => ("tenant_audit", "tenant, ", format!("{}, ", lit(t))),
+    };
+    let list = |v: Result<String, serde_json::Error>| lit(&v.unwrap());
+    let opt = |v: &Option<String>| v.as_deref().map_or("NULL".to_string(), lit);
+    let policy_ids = if e.is_sealed() {
+        "''".to_string()
+    } else {
+        list(serde_json::to_string(&r.policy_ids))
+    };
+    let values = [
+        e.seq.to_string(),
+        lit(&e.prev_hash),
+        lit(&e.entry_hash),
+        lit(&r.id.to_string()),
+        format!("{}::json ->> 'at'", lit(&json)),
+        lit(r.decision.as_str()),
+        lit(&r.reason),
+        lit(&r.originating_subject),
+        list(serde_json::to_string(&r.agents)),
+        r.chain_depth.to_string(),
+        lit(&r.chain_digest),
+        list(serde_json::to_string(&r.leases)),
+        lit(&r.server),
+        lit(&r.tool),
+        lit(&r.arguments_digest),
+        opt(&r.session_id),
+        policy_ids,
+        lit(&json),
+        lit(r.kind.as_str()),
+        opt(&r.chain_id),
+        EPOCH.to_string(),
+    ];
+    let insert = format!(
+        "INSERT INTO {table} ({tenant_col}seq, prev_hash, entry_hash, record_id, at, decision, \
+         reason, originating_subject, agents, chain_depth, chain_digest, leases, server, tool, \
+         arguments_digest, session_id, policy_ids, record_json, kind, chain_id, epoch) \
+         VALUES ({tenant_val}{})",
+        values.join(", ")
+    );
+    runtime(
+        schema,
+        chain,
+        &format!("{insert}; {}", head_to(chain, e.seq)),
+    )
+    .unwrap_or_else(|err| panic!("{chain:?} seq {}: {err}", e.seq));
+}
+
+/// The two golden sealed logs, put in `schema` as its default chain and as `acme`'s: each up to
+/// its last sealed entry, or with `clear_above` up to its first clear entry above a sealed one,
+/// so that a checkpoint is owed there. The gate is raised.
+fn golden_sealed_logs(
+    schema: &Schema,
+    clear_above: bool,
+) -> [(Option<&'static str>, Vec<attenuo_audit::AuditEntry>); 2] {
+    let golden = |name: &str| {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let path = dir.join("../../testdata/sealed-logs").join(name);
+        attenuo_audit::parse_export(&std::fs::read_to_string(path).unwrap())
+            .unwrap()
+            .entries
+    };
+    let logs = [
+        (None, "sealed.jsonl"),
+        (Some("acme"), "tenant-sealed.jsonl"),
+    ]
+    .map(|(c, f)| {
+        let mut entries = golden(f);
+        let last = if clear_above {
+            let sealed = entries.iter().position(|e| e.is_sealed()).unwrap();
+            let clear = entries[sealed..].iter().position(|e| !e.is_sealed());
+            sealed + clear.unwrap()
+        } else {
+            entries.iter().rposition(|e| e.is_sealed()).unwrap()
+        };
+        entries.truncate(last + 1);
+        (c, entries)
+    });
+    raise_gate(schema);
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    let genesis = attenuo_audit::ChainRef::of(&acme).genesis_hash();
+    sql(schema, &head_at(None, 0, attenuo_audit::GENESIS_HASH)).unwrap();
+    sql(schema, &head_at(Some("acme"), 0, &genesis)).unwrap();
+    for (chain, entries) in &logs {
+        let deks: std::collections::BTreeSet<&str> = entries
+            .iter()
+            .filter_map(|e| e.envelope())
+            .map(|e| e.header().dek.as_str())
+            .collect();
+        for dek in deks {
+            let row = key_row(chain.unwrap_or("default"), dek, "retired");
+            runtime(schema, *chain, &row).unwrap();
+        }
+        for e in entries {
+            append_entry(schema, *chain, e);
+        }
+    }
+    logs
+}
+
+/// Sealed rows of both chains, those of the golden sealed logs, read and verify without a key
+/// as the entries of the files. A column that is not its envelope's header is a corrupt entry,
+/// and no checkpoint is signed at a sealed entry, which nothing opens yet. The shipped reader
+/// opens no such schema.
+#[test]
+fn sealed_rows_read_and_verify_without_a_key() {
+    use attenuo_audit::{AuditChainsIn, AuditError, AuditLog, PostgresAudit};
+    let Some(schema) = ready("sealed_rows_read_and_verify_without_a_key") else {
+        return;
+    };
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    let logs = golden_sealed_logs(&schema, false);
+    let Err(shipped) = PostgresAudit::open(&schema.config, &schema.fence) else {
+        panic!("the shipped reader opened a schema of sealed records");
+    };
+    assert!(shipped.to_string().contains("min_reader_version"));
+    attenuo_audit::read_as_sealed_build_for_tests(&schema.config.schema);
+    let log = crate::audit::signed(&schema, &crate::audit::issuer(), 1000);
+    for (chain, entries) in &logs {
+        let read = || match chain {
+            None => log.range(1, 100),
+            Some(_) => log.chain_range(&acme, 1, 100),
+        };
+        let verify = || match chain {
+            None => log.verify_chain().unwrap(),
+            Some(_) => log.chain_verify(&acme).unwrap(),
+        };
+        assert_eq!(&read().unwrap(), entries, "{chain:?}");
+        let report = verify();
+        assert!(report.ok, "{chain:?}: {report:?}");
+        assert_eq!(report.entries, entries.len() as u64);
+        let signed = match chain {
+            None => log.checkpoint_signed(crate::t0()),
+            Some(_) => log.chain_checkpoint_signed(&acme, crate::t0()),
+        };
+        let err = signed.unwrap_err().to_string();
+        assert!(err.contains("sealed"), "{chain:?}: {err}");
+        // The tag columns are the header's; past the triggers, as the owner of the database
+        // can, one is put in the clear.
+        let seq = entries.iter().find(|e| e.is_sealed()).unwrap().seq;
+        let table = chain.map_or("audit", |_| "tenant_audit");
+        for (column, value) in [("tool", "'get_issue'"), ("policy_ids", "'[]'")] {
+            let set = |value: &str| {
+                sql(
+                    &schema,
+                    &format!(
+                        "SET LOCAL session_replication_role = replica; \
+                         UPDATE {table} SET {column} = {value} WHERE seq = {seq}; \
+                         SET LOCAL session_replication_role = origin;"
+                    ),
+                )
+                .unwrap();
+            };
+            set(value);
+            let err = read().expect_err(column);
+            assert!(
+                matches!(&err, AuditError::Corrupt { seq: s, detail }
+                    if *s == seq && detail.contains(&format!("column `{column}`"))),
+                "{chain:?} {column}: {err}"
+            );
+            assert_eq!(verify().first_bad_seq, Some(seq), "{chain:?} {column}");
+            let e = &entries[seq as usize - 1];
+            set(&if column == "tool" {
+                lit(&e.record.tool)
+            } else {
+                "''".into()
+            });
+        }
+        assert_eq!(&read().unwrap(), entries, "{chain:?}");
+    }
+}
+
+/// No checkpoint is signed at a clear entry above a sealed one that no checkpoint covers, and a
+/// chain that holds a sealed entry is not pruned, its last entry sealed or not.
+#[test]
+fn a_chain_with_sealed_rows_is_not_signed_above_them_or_pruned() {
+    use attenuo_audit::{AuditChainsIn, AuditLog, AuditRetention, PruneLimits};
+    for clear_above in [true, false] {
+        let Some(schema) = ready("a_chain_with_sealed_rows_is_not_signed_above_them_or_pruned")
+        else {
+            return;
+        };
+        let acme = attenuo_core::TenantId::parse("acme").unwrap();
+        golden_sealed_logs(&schema, clear_above);
+        attenuo_audit::read_as_sealed_build_for_tests(&schema.config.schema);
+        let log = crate::audit::signed(&schema, &crate::audit::issuer(), 1000);
+        let limits = PruneLimits {
+            min_age: time::Duration::ZERO,
+            sink: None,
+            now: crate::t0() + time::Duration::days(3650),
+        };
+        let tenant = log.chain_retention(&acme).unwrap();
+        let chains: [&dyn AuditRetention; 2] = [&log, &*tenant];
+        for chain in chains {
+            let none = Default::default();
+            let pruned =
+                chain.prune_through_expecting(1, None, &none, &limits, &|_| unreachable!());
+            let err = pruned.unwrap_err().to_string();
+            assert!(err.contains("holds a sealed record"), "{err}");
+        }
+        for err in [
+            log.checkpoint_signed(crate::t0()).unwrap_err(),
+            log.chain_checkpoint_signed(&acme, crate::t0()).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("is sealed"), "{err}");
+        }
+    }
+}

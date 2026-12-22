@@ -127,6 +127,17 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
         ],
         "TENANCY_READER_VERSION is named in shipped code"
     );
+    // The same for the reader of format 3, sealed records.
+    let mut found: Vec<String> = named_in_code("SEALED_READER_VERSION")
+        .into_iter()
+        .map(|(f, _)| f)
+        .collect();
+    found.dedup();
+    assert_eq!(
+        found,
+        ["attenuo-audit/src/lib.rs", "attenuo-audit/src/log.rs"],
+        "SEALED_READER_VERSION is named in shipped code"
+    );
 }
 
 /// The platform tenant is made only by its constructor in `tenant.rs`, and named only by the

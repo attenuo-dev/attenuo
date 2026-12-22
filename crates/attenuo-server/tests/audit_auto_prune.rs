@@ -101,6 +101,7 @@ fn record(i: usize, at: OffsetDateTime) -> DecisionRecord {
         tenant: None,
         tenancy: None,
         access: None,
+        encryption: None,
     }
 }
 
