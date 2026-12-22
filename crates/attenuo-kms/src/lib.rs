@@ -23,21 +23,23 @@
 //!   ([`Clock`]). The bounds hold only for keys the cache gives out: a caller that keeps a
 //!   [`KeyHandle`], or anything derived from its key, across requests uses the key through
 //!   [`KeyCache::with_key`], or checks [`KeyCache::is_current`] before each use.
-//!   Requests that find the same key due share one call, and after a failure that is not about
-//!   the key the service is left alone for [`RETRY_PAUSE`].
+//!   Requests that find the same key due share one call. After the service could not be used,
+//!   or refused attenuo's credential, it is left alone for [`RETRY_PAUSE`] for that tenant; an
+//!   answer that is not valid pauses only the wrapped key it was for.
 //! - [`vault::VaultWrapper`]: the `vault` backend. The KEK is a Transit key in HashiCorp Vault
 //!   (1.13 or later) and never leaves it. [`vault::VaultClient`] is the HTTP client under it.
 //! - [`process::mark_not_dumpable`]: on Linux, keeps the process's memory out of core dumps
 //!   and away from debuggers of the same account. The program calls it once at start.
 //!
-//! No key is printed: `Debug` shows `[redacted]`, and no error message holds key bytes or the
-//! contents of a key file, a token or a wrapped key. The heap buffers this crate keeps keys in
-//! (the file backend's KEK, the cache's keys, the Vault client's token, request body and
-//! answer) are zeroed when dropped. Other copies are not: the buffers of the HTTP and TLS
-//! libraries and the pieces an answer arrives in are not zeroed, a key returned by value
-//! (the `Zeroizing` array `unwrap` returns) is zeroed where it ends up but may leave copies
-//! where it was moved from, `ring`'s key objects and its HKDF intermediate key are not
-//! zeroed, and the base64 decoding of the key file does not run in constant time.
+//! No key is printed: `Debug` shows `[redacted]`, and attenuo writes no key bytes, contents of
+//! a key file, token or wrapped key into an error message. Vault's own words are quoted in one,
+//! but not when they repeat the start of the token, or of the key a wrapper sent. The heap
+//! buffers this crate keeps keys in (the file backend's KEK, the cache's keys, the Vault
+//! client's token, request body and answer) are zeroed when dropped. Other copies are not: the
+//! buffers of the HTTP and TLS libraries and the pieces an answer arrives in are not zeroed, a
+//! key returned by value (the `Zeroizing` array `unwrap` returns) is zeroed where it ends up
+//! but may leave copies where it was moved from, `ring`'s key objects and its HKDF intermediate
+//! key are not zeroed, and the base64 decoding of the key file does not run in constant time.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

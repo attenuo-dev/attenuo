@@ -16,8 +16,10 @@
 //! key. After a `403`, which Vault gives for a dead token and for a refused key alike, the
 //! token file is read again, then `auth/token/lookup-self` is asked with the token that was
 //! refused: refused too, it is the credential; answered, the request is made once more, and a
-//! second `403` means the key, unless one of the two said that the token is not valid.
-//! Anything else, an unanswered `lookup-self` included, says that Vault could not be used.
+//! second `403` means the key, unless one of the two said that the token is not valid. Vault
+//! says so from 1.17 on; before, in a cluster whose nodes disagree about a token for a moment, a
+//! dead token can be taken for a refused key. Anything else, an unanswered `lookup-self`
+//! included, says that Vault could not be used.
 
 use std::fmt;
 use std::future::Future;
