@@ -5,7 +5,7 @@
 - Shape: the KMS key signs the audit chain directly and certifies short-lived token keys made in memory; AWS KMS, Google Cloud KMS and PKCS#11 behind a backend-neutral core with priority classes and a rate limiter; hand-written HTTP clients; credentials from workload identity through one shared provider per connection.
 - Builds on: [ADR-0035](../decisions/0035-external-signer.md) and its Vault backend, [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) for tenant keys.
 
-Section 1 lists what the work touches, read from the code. Section 2 lists the rules every PR keeps. Section 3 is the plan. The reasons are in the ADR. **PR 0 and PR 1 gate the rest**: their results can change the token-signing decision on AWS (ADR section 2) and the determinism design (ADR section 5).
+Section 1 lists what the work touches, read from the code. Section 2 lists the rules every PR keeps. Section 3 is the plan. The reasons are in the ADR. **PR 0 and PR 1 gate the rest**: their results can change the token-signing decision on AWS (ADR section 2; decided on 2026-12-22, after PR 1) and the determinism design (ADR section 5).
 
 ## 1. Inventory
 
@@ -53,12 +53,13 @@ PR 5 (AWS creds) ---------------------------+--> PR 6 (AWS KMS) ---------+--> PR
 PR 7 (GCP token) ---------------------------+--> PR 8 (GCP KMS) ---------+--> PR 9b (GCP tenants)
 PR 2b --> PR 10 (PKCS#11)
 PR 11 (approval cache) independent
-PR 12 (docs, runbooks, live runs) last
+PR 12 (docs, runbooks, live runs) last of these
+ADR-0047, PR 6, PR 8, PR 10 --> PR 13 (tokens signed directly with ES256)
 ```
 
 1. PR 0, PR 1, PR 2a, PR 5, PR 7 and PR 11 can start at once.
 2. PR 3 and PR 4 need PR 2b. PR 6 needs PR 3, PR 4, PR 5 and the gate. PR 8 needs PR 3, PR 4 and PR 7.
-3. PR 9a needs PR 6; PR 9b needs PR 8. PR 10 needs PR 2b. PR 12 is last.
+3. PR 9a needs PR 6; PR 9b needs PR 8. PR 10 needs PR 2b. PR 12 is last of these: it does not wait for PR 13. PR 13 needs ADR-0047 accepted, PR 6, PR 8 and PR 10.
 
 ### PR 0. A live probe against real accounts
 
@@ -72,7 +73,7 @@ PR 12 (docs, runbooks, live runs) last
 - **Scope.** A test in `attenuo-token` that builds tokens over a grid (depth 1, 2, 3, 5, 8; 1, 5, 10, 20, 50 capabilities; plain and with one `one_of` constraint) and an approval token, and writes the table of JWS signing-input sizes, replacing the estimate in ADR section 2. It asserts checkpoint, anchor, `ou_sig`, certification and self-test messages are under 256 bytes.
 - **Gate.** If realistic tokens (owner's call on what is realistic, recorded in the ADR) fit in 4,096 bytes with a quarter to spare, the ADR is revised to offer direct mode on AWS; otherwise delegated keys stand.
 - **Must not break.** Nothing; it adds a test.
-- **As built.** `crates/attenuo-token/tests/signing_input_sizes.rs`, with the recorded sizes in `tests/fixtures/signing-input-sizes.txt` (its header says how to write them again), and `crates/attenuo-audit/tests/signed_message_sizes.rs` for the audit log's messages, which `attenuo-token` cannot reach. The tables are in ADR section 2. The gate is not decided: what counts as a realistic token is the owner's call. Where the build differs from the scope:
+- **As built.** `crates/attenuo-token/tests/signing_input_sizes.rs`, with the recorded sizes in `tests/fixtures/signing-input-sizes.txt` (its header says how to write them again), and `crates/attenuo-audit/tests/signed_message_sizes.rs` for the audit log's messages, which `attenuo-token` cannot reach. The tables are in ADR section 2. The gate was decided on 2026-12-22: the maintainers read an agent with ten constrained tools that delegates once as realistic, and it needs 4,923 bytes, so delegated keys stand on AWS, as the owner accepted that day (ADR section 2, "Tokens on AWS"). Where the build differs from the scope:
   1. Not every message is under 256 bytes. Self-test, secret material and checkpoints are. A prune anchor is up to 397 bytes. `ou_sig` covers the capabilities of hop 0 and grows with them (6,850 bytes at 50 constrained capabilities); delegated keys sign it locally, direct mode asks the key service.
   2. The certification statement does not exist yet: PR 3 measures it.
   3. Also measured: the delivery rows, key ceilings and records of the digests in force that a Postgres store signs with the same key as checkpoints. The last grows with the number of tenants and passes 4,096 bytes at 19 tenants, which PR 6 and PR 9a have to handle on AWS.
@@ -211,7 +212,7 @@ PR 12 (docs, runbooks, live runs) last
 
 ### PR 10. `[issuer.pkcs11]` behind the `pkcs11` feature (Linux). Security review.
 
-- **Scope.** `cryptoki`; open, check, hash and load one descriptor; key attribute checks; `CKM_EDDSA`; session pool; PIN file; delegated and direct modes; `[tenancy.pkcs11]`. `deny.toml` checked. A CI job with a software token if one supports Ed25519 (PR 0 or this PR finds out); otherwise this PR waits (ADR open question 5). `scripts/live-pkcs11-smoke.sh`.
+- **Scope.** `cryptoki`; open, check, hash and load one descriptor; key attribute checks; `CKM_EDDSA`, and AWS CloudHSM's own `CKM_CLOUDHSM_EDDSA`, chosen by a config key and never guessed; the module's limit on a message (16,000 bytes on CloudHSM) as `max_message`; session pool; PIN file; delegated and direct modes; `[tenancy.pkcs11]`. `deny.toml` checked. A CI job with a software token if one supports Ed25519 (PR 0 or this PR finds out); otherwise this PR waits (ADR open question 5). `scripts/live-pkcs11-smoke.sh`.
 - **Tests.** Signing and verification; a module replaced between open and load still loads the hashed file (the test swaps the path after open); a wrong digest refused before loading; an extractable key refused; a stuck call abandoned at the bound.
 - **Mutations.** Load by path after hashing; accept an extractable key; standard 1 to 3 and 6.
 - **Must not break.** The default build has no `cryptoki`, `libloading` or new `unsafe` (`cargo tree` check in CI).
@@ -248,3 +249,10 @@ PR 12 (docs, runbooks, live runs) last
 - **Scope.** The deploying guide gets one part per backend: key creation, the minimal key policy or IAM binding (with source restrictions), credentials, the `kid` pipeline, and three runbooks: file key to KMS (public key through `previous_key_paths` first, kept while the audit log needs it), back to a file key (what the guard of PR 4 refuses and how to satisfy it), and AWS rotation (new key, pin, reload, swap, public key to `previous_key_paths`, then disable). Capacity: quota, limiter settings, the measured latency and the cost table. The threat model's signer section. Each live script run once; the ADR's section 10 updated.
 - **Tests.** `check-links.py`, `check-public-hygiene.py`.
 - **Must not break.** The docs build.
+
+### PR 13. Tokens signed directly by the key service, with ES256. Security review.
+
+- **Scope.** Opt-in: `token_signing = "direct"` on AWS KMS with an `ECC_NIST_P256` key for tokens, for organisations that allow no token key outside the KMS or an HSM. The same algorithm lets keys in Azure and keys under Google's HSM protection be used. ADR-0047 comes first and is a pull request of its own. It decides: one algorithm for each key, never taken from the token; the JWK types; the form of the signature (the KMS answers DER, JOSE wants the raw form; low-S); the algorithm of `ou_sig`; the self-test and the secret material without a deterministic signature; what the SDKs accept by default; and how this step is split. The audit chain stays Ed25519 on AWS.
+- **Why last.** A second algorithm touches the server, the proxy, both SDKs and `ou_sig`. PR 6, PR 8 and PR 10 can be used without it.
+- **Until then.** AWS CloudHSM through PR 10 is the one route on AWS with no token key outside an HSM, in non-FIPS mode only.
+- **Must not break.** A verifier that knows only Ed25519 refuses an ES256 token and does not guess. A server with an Ed25519 key issues the same bytes as before.
