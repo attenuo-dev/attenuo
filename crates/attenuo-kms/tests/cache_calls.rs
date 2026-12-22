@@ -520,12 +520,15 @@ fn after_the_pause_one_call_is_let_through() {
         let go = f.kms.hold();
         let probe = s.spawn(|| f.ok(&keys[0]));
         f.kms.wait_for_calls(usize::try_from(calls).unwrap() + 1);
-        // While it is under way: kept keys, its own included, are served at once, and a key
+        // While it is under way no other key makes a call: kept keys are served, and a key
         // with nothing kept is refused.
-        for k in &keys {
+        for k in &keys[1..] {
             f.ok(k);
         }
         assert!(f.get(&never_cached).is_err());
+        assert_eq!(f.kms.calls(), calls + 1);
+        // Its own key is served too, and does not wait for it.
+        f.ok(&keys[0]);
         assert_eq!(f.kms.calls(), calls + 1);
         f.kms.inner.fail_all(None);
         go.send(Then::Answer).unwrap();
