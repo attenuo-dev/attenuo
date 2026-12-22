@@ -569,10 +569,19 @@ mod tests {
         (s, port)
     }
 
-    /// A port where a connect is refused at once, on Linux and macOS alike: the local port
-    /// of the client end of a connection this process holds open. Nothing listens on it, so
-    /// a SYN to it is answered with a reset, and while the connection lasts the system does
-    /// not hand the port out to another socket that binds port 0, as `free_port` does.
+    /// A port where a connect is refused at once, for as long as the first value is held. On
+    /// Linux that is a [`taken_port`]. The same rule as `attenuo_proxy::testing::refused_addr`,
+    /// which says why; this crate does not depend on that one.
+    #[cfg(target_os = "linux")]
+    fn refusing_port() -> (tokio::net::TcpSocket, u16) {
+        taken_port()
+    }
+
+    /// Elsewhere: the local port of the client end of a connection this process holds open.
+    /// Nothing listens on it, so a SYN to it is answered with a reset, and while the
+    /// connection lasts the system does not hand the port out to another socket that binds
+    /// port 0, as `free_port` does.
+    #[cfg(not(target_os = "linux"))]
     fn refusing_port() -> ((std::net::TcpStream, std::net::TcpStream), u16) {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();

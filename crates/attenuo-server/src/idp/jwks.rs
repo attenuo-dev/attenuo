@@ -1319,11 +1319,8 @@ mod tests {
     /// A transport failure is reported with its cause, not as a bare "error sending request".
     #[tokio::test]
     async fn a_failed_fetch_names_the_transport_cause() {
-        // A port that refuses connections: bind, note the port, close.
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let closed = attenuo_proxy::testing::refused_addr();
+        let port = closed.addr.port();
         let Err(JwksError::Unavailable(msg)) = cache(
             "i",
             Some(format!("http://keys:s3cret@127.0.0.1:{port}/jwks")),
