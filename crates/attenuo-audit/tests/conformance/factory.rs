@@ -466,6 +466,8 @@ pub enum Edit {
     CheckpointHeadHash { seq: u64, hash: String },
     /// Delete the stored checkpoint at `seq`.
     DeleteCheckpoint(u64),
+    /// Write the import marker `text` of `tenant`, as the import command does.
+    ImportMarker { tenant: String, text: String },
 }
 
 /// A backend under test.
@@ -801,6 +803,10 @@ fn sqlite_edit(db: &Db, edit: Edit) {
                 mine.replace("?9", "?2")
             ),
             &[&seq(s), &tenant],
+        ),
+        Edit::ImportMarker { tenant, text } => sql(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:' || ?1, ?2)",
+            &[&tenant, &text],
         ),
     }
 }
@@ -1172,6 +1178,11 @@ mod pg {
                 )],
                 Edit::DeleteCheckpoint(seq) => vec![format!(
                     "DELETE FROM {checkpoints} WHERE seq = {seq} AND {mine}"
+                )],
+                Edit::ImportMarker { tenant, text } => vec![format!(
+                    "INSERT INTO audit_meta (key, value) VALUES ({}, {})",
+                    lit(&format!("tenant_import:{tenant}")),
+                    lit(&text)
                 )],
             };
             // Each statement must change a row, or the edit is not what the case asked for.

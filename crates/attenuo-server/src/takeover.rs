@@ -333,7 +333,12 @@ impl InForce {
         // The tenants' chain keys first, as they were: the store refuses the platform's old
         // key while a tenant's chain the failed takeover re-read holds it.
         let taken = state.tenants().keyring();
-        crate::state::install_chain_keys(state, &self.keyring, &taken);
+        // One refused its keys here is refused them again below, and held.
+        drop(crate::state::install_chain_keys(
+            state,
+            &self.keyring,
+            &taken,
+        ));
         // Blocking (it waits for a checkpoint transaction that holds the key): made before
         // the leadership's lock, and committed under it. The undo runs on the blocking pool.
         let signer =
@@ -386,10 +391,11 @@ impl InForce {
         });
         // Each tenant's chain signs and trusts with the keys put back; when nothing was put
         // back, with the keys still in force.
-        match replaced {
+        let refused = match replaced {
             Some(replaced) => crate::state::install_chain_keys(state, &self.keyring, &replaced),
             None => crate::state::install_chain_keys(state, &taken, &self.keyring),
-        }
+        };
+        crate::tenancy::hold_refused(state, refused);
         crate::tenancy::forget_unserved(state);
         if put_back.is_some() {
             tracing::warn!(

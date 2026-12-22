@@ -142,7 +142,7 @@ trait Backend: Send + Sync + 'static {
 }
 ```
 
-`Wanted` is `Latest` or a list of named versions; `Listing` holds every version the backend reported and the latest, so Vault's messages ("Vault lists version 1 kid ..., version 2 kid ...") and `"latest"` keep working. The first draft's `read_versions(wanted)` could not express either.
+`Wanted` is `Latest` or a list of named versions; `Listing` holds every version the backend reported and the latest, so Vault's messages ("Vault lists version 1 kid ..., version 2 kid ...") and `"latest"` keep working. The first draft's `read_versions(wanted)` could not express either. The trait as built differs in a few places, listed in the [plan](../design/kms-signer-plan.md) under PR 2a.
 
 ### Rate limiting and priority classes
 

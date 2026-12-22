@@ -12,11 +12,16 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 - Python and TypeScript SDKs: `verify_export` / `verifyExport` and `verify_exports` / `verifyExports` read the chain of a tenant and the platform chain's export (format `attenuo-audit-export-v3`), with the rules of `attenuo audit verify --file`: version 2 checkpoints and prune anchors, chains imported from another store (a version 1 section, then the tenant's own rows), and the header's `chain` member. New options: `tenant`, `platform`, `source_public_keys` / `sourcePublicKeys` and `imported_through` / `importedThrough`. The report has a new member `chain` (`ExportChain`), whose `form_signed` / `formSigned` is true only when signatures in the file prove the form the header states. New exports: `ExportChain`, `EXPORT_FORMAT_V3`, `TENANT_IMPORT_TOOL` and `TENANCY_ENABLE_TOOL`. A file is read as the default chain unless you name another, and a file of another chain is refused. The export of the default chain verifies as before. The server still refuses `[tenancy] enabled = true`, so no shipped server writes such an export yet ([Python](sdk/python/README.md#the-chain-of-a-tenant-and-the-platform-chain), [TypeScript](sdk/typescript/README.md#the-chain-of-a-tenant-and-the-platform-chain)).
 
+### Changed
+
+- BREAKING (Rust API): `attenuo_audit::AuditTenancy` has a new required method, `import_rows`, which reads the first own row of an imported tenant's chain and its twin in the platform chain; a store implemented outside this repository must implement it (see the conformance case `the_first_own_record_of_an_import_is_its_import_record`). `attenuo_audit::TenancyFacts` has a new public field, `imported_chains: Vec<(String, u64)>`; code that builds it with a struct literal must set it. The second field of `attenuo_server::tenancy::keys::KeyLoadError::Import` is now an `Unjudged`, not a `String`; it displays the same text.
+
 ### Fixed
 
 - Python and TypeScript SDKs: on an export of the default chain, `verify_export` / `verifyExport` now fail a record, a checkpoint or an anchor that names a tenant, and `cross_check` / `crossCheck` report one, as `attenuo audit verify` does. No server writes such a member in the default chain.
 - Python and TypeScript SDKs: the audit verifiers refuse `-0` where an unsigned integer is expected, as `attenuo audit verify` does. The Python verifiers now report a signed text with a lone surrogate as a signature that does not verify; before, `rfc8785.CanonicalizationError` was raised.
 - `attenuo audit verify --file`, `attenuo_audit::verify_export_in` and `verify_export_file_in` refuse an export of an imported chain whose header gives a `base_seq` the file contradicts: an entry at or below it, or a header anchor in the imported section at another seq.
+- `attenuo audit verify --file`: `form_signed` (and the text `not signed`) now says a chain's form is proved only when a verified checkpoint in the file proves it, and never when a shipped item disagrees with the file. A file with no checkpoint, read with `--allow-unsigned-tail`, no longer says so ([CLI reference](docs/reference/cli.md)). Whether a file verifies, and the exit code, do not change.
 
 ## [0.6.0] - 2026-12-22
 

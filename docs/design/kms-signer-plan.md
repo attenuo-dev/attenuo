@@ -1,6 +1,6 @@
 # Cloud KMS and HSM signers: plan
 
-- Status: proposed, with [ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md). Nothing here is built. Revised 2026-12-09 after an architecture review.
+- Status: proposed, with [ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md). Built: PR 2a. Revised 2026-12-09 after an architecture review.
 - Date: 2026-12-09. Base: `main` at a5861082.
 - Shape: the KMS key signs the audit chain directly and certifies short-lived token keys made in memory; AWS KMS, Google Cloud KMS and PKCS#11 behind a backend-neutral core with priority classes and a rate limiter; hand-written HTTP clients; credentials from workload identity through one shared provider per connection.
 - Builds on: [ADR-0035](../decisions/0035-external-signer.md) and its Vault backend, [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) for tenant keys.
@@ -78,6 +78,21 @@ PR 12 (docs, runbooks, live runs) last
 - **Tests.** `tests/vault_signer.rs` and the moved unit tests, unchanged and green.
 - **Mutations.** Standard 1 and 2 on the moved pin code.
 - **Must not break.** Every Vault message, metric and refusal, byte for byte.
+- **As built.** `crates/attenuo-server/src/external_signer/`: `core.rs` (the thread, the retries and the bound, the fail-fast window, the pins, the signature check, the metrics) and `vault.rs` (the section's checks, the token, the HTTP calls, the parsing of the answers, the words of the messages). `state.rs` calls `external_signer::vault::connect`; there is no re-export under the old name. Choices, and where the build differs from the ADR's sketch:
+  1. `Backend::read_listing` and `sign_once` are `async`. The calls of one signer share a single-thread runtime, so a call that blocks would make every other signature wait for it. PKCS#11 (PR 10) has only blocking calls and needs threads of its own.
+  2. `Backend::refresh_credential` is new: the core allows one more attempt after a `denied`, and only the backend knows how to read its credential again (for Vault, the token file).
+  3. `Backend::WORDS` is new: the messages the core gives name the config section and the service (`[issuer.vault]`, "Vault signs again"), so the backend holds them as whole sentences. `pin` returns why it refused, and the backend words that too.
+  4. `max_message` is left to PR 2b, which adds the refusal that reads it.
+  5. `Listing` always has a `latest`, as Vault does. A backend without one (AWS, GCP, PKCS#11) needs it optional: PR 6 or PR 8 makes that change.
+  6. `Wanted::Named` holds a list, of which the first version signs. Vault gives one version and lists them all whatever is wanted.
+  7. The log lines keep the target `attenuo_server::vault_signer`, the module they came from, since it is part of each line and operators filter on it with `RUST_LOG`. PR 6 decides on a target for more than one backend and lists the change in the CHANGELOG.
+  8. Each mutation was applied, the tests run, and the change reverted:
+
+     | Mutation | Tests that fail |
+     |---|---|
+     | Standard 1: the core takes a signature that does not verify under the pinned key | `a_signature_that_does_not_verify_is_never_used` (`tests/vault_signer.rs`). The issuer's own check still refuses the signature; the test fails because it is no longer counted as `bad_signature` |
+     | Standard 2: a signing version whose `kid` is not in `expected_kids` is accepted | `latest_signs_with_a_new_version_only_once_it_is_pinned`, `startup_refuses_what_it_cannot_serve` (`tests/vault_signer.rs`), `only_pinned_versions_are_trusted_and_the_signing_one_must_be` (unit) |
+     | Standard 2: another listed version whose `kid` is not in `expected_kids` is trusted | `a_rotation_in_vault_goes_in_force_by_pinning_and_reloading` (`tests/vault_signer.rs`), `only_pinned_versions_are_trusted_and_the_signing_one_must_be` (unit) |
 
 ### PR 2b. Classes, rate limiter, throttling, determinism fallback. Security review.
 

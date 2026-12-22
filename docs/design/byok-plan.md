@@ -24,7 +24,7 @@ Section 1 lists what each PR touches, read from the code. Section 2 lists the ru
 | HMAC keys | `budget_meta` (`sqlite/schema.rs` lines 171, 188, 216), runtime role `SELECT` only (`migrations.rs` around line 1561) | wrapped by the platform KEK at enable (as the schema owner); per-tenant keys for new encrypted tenants | 7, 11 |
 | Sink blind keys | `blind_key BYTEA CHECK (length = 32)`, immutable by trigger (`migrations.rs` lines 352 to 374, 590 to 613) | optional, with `blind_key_wrapped` for sinks made after enabling | 3, 13 |
 | Backup | page-copy backup API (`crates/attenuo-audit/src/sqlite/backup.rs` around line 312) | `VACUUM INTO` when encryption is on | 13 |
-| Vault client | `crates/attenuo-server/src/vault_signer.rs` | moved to `attenuo-kms` | 9 |
+| Vault client | `crates/attenuo-server/src/external_signer/vault.rs` | moved to `attenuo-kms` | 9 |
 | Tenant key placement | `crates/attenuo-server/src/tenancy/keys.rs` lines 13 to 22 | `[tenancy.encryption]` alongside | 11 |
 | SIEM lines, exports, archives | `crates/attenuo-server/src/audit_export/wire.rs`; `crates/attenuo-audit/src/export.rs` line 51; `crates/attenuo-server/src/auto_prune.rs` lines 30 to 45 | envelopes as stored (reproducible); `content` per sink; key bundle apart | 8 |
 

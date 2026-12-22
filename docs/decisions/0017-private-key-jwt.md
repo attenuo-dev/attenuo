@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-11-13
-decision-makers: []
+status: accepted
+date: 2026-12-22
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---
@@ -129,3 +129,7 @@ Not done: discovery of the URL (RFC 8414 client metadata or OpenID Federation); 
 ### Update 2026-11-24: self-signed TLS client certificates
 
 The decision above stands. The option "mTLS" is now added next to secrets and `private_key_jwt`, for self-signed certificates only: [ADR-0019](0019-self-signed-tls-client-auth.md) pins a certificate by its SHA-256 on the entry, over attenuo's own TLS listener (ADR-0018), with no trust in a forwarded certificate. The consequence "No mTLS client authentication (RFC 8705)" no longer holds for `self_signed_tls_client_auth`. There is still no binding of the issued token to the client's key or certificate.
+
+### Note 2026-12-22: text out of date at acceptance
+
+The first text has no `jwks_uri` and needs a restart to change keys. The ADR's own updates replace both.

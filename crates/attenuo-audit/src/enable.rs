@@ -256,6 +256,18 @@ pub struct TenancyFacts {
     /// The import markers (`tenant_import:<tenant>`), key and value as stored, in key order
     /// ([`crate::tenant_import`]).
     pub import_markers: Vec<(String, String)>,
+    /// The chains of the imported form (`chain_meta` version 1): each tenant's name as stored
+    /// and the first seq of its own section, in name order.
+    pub imported_chains: Vec<(String, u64)>,
+}
+
+/// The rows of one import ([`AuditTenancy::import_rows`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportRows {
+    /// The oldest row kept of the tenant's own section, `None` while it is empty.
+    pub first_own: Option<AuditEntry>,
+    /// The platform chain's row with the twin's record id.
+    pub twin: Option<AuditEntry>,
 }
 
 /// Where a store is on the way to tenancy ([`AuditTenancy::tenancy_state`]).
@@ -521,6 +533,22 @@ pub trait AuditTenancy: Send + Sync {
     ///
     /// A store fault.
     fn tenancy_facts(&self) -> Result<TenancyFacts, AuditError>;
+
+    /// The rows of an import into `tenant`, read in one snapshot: the oldest row the chain
+    /// keeps at or above `first_own`, the first seq of its own section, and the platform
+    /// chain's row whose record has the id `twin`. A plain read, made by any node (on Postgres
+    /// in the platform scope, with no fence, so a node that does not lead judges an import as
+    /// the leader does).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::ChainNotServed`] for `default` or `platform`; a store fault.
+    fn import_rows(
+        &self,
+        tenant: &TenantId,
+        first_own: u64,
+        twin: uuid::Uuid,
+    ) -> Result<ImportRows, AuditError>;
 
     /// The store's state ([`judge`] of [`tenancy_facts`](Self::tenancy_facts)).
     ///

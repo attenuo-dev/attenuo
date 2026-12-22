@@ -119,7 +119,20 @@ pub(crate) fn facts_of(conn: &Connection) -> Result<TenancyFacts, AuditError> {
         default_at_head,
         default_pruned_after_head,
         import_markers: import_markers_of(conn)?,
+        imported_chains: imported_chains_of(conn)?,
     })
+}
+
+/// The chains of the imported form and where each one's own section starts, in name order.
+fn imported_chains_of(conn: &Connection) -> Result<Vec<(String, u64)>, AuditError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT tenant, v2_from_seq FROM chain_meta WHERE genesis_version = 1 \
+         ORDER BY tenant COLLATE BINARY",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get(0)?, u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0)))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// The import markers (`tenant_import:<tenant>`), key and value, in key order, each compared
@@ -215,6 +228,37 @@ impl AuditTenancy for SqliteAudit {
     fn tenancy_facts(&self) -> Result<TenancyFacts, AuditError> {
         let mut conn = self.read_conn()?;
         facts_in(&mut conn)
+    }
+
+    fn import_rows(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        first_own: u64,
+        twin: uuid::Uuid,
+    ) -> Result<crate::ImportRows, AuditError> {
+        crate::chains::tenant_chain(tenant)?;
+        let from = i64::try_from(first_own).unwrap_or(i64::MAX);
+        let mut conn = self.read_conn()?;
+        // One read transaction: both rows as of one moment.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        Ok(crate::ImportRows {
+            first_own: query_entries(
+                &tx,
+                &format!(
+                    "SELECT {ENTRY_COLUMNS} FROM tenant_audit WHERE tenant = ?1 AND seq >= ?2 \
+                     ORDER BY seq LIMIT 1"
+                ),
+                &[&tenant.as_str(), &from],
+            )?
+            .pop(),
+            twin: by_id(
+                &tx,
+                "SELECT {} FROM tenant_audit WHERE tenant = 'platform' AND \
+                 CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.id') END \
+                 = ?1 ORDER BY seq",
+                &twin.to_string(),
+            )?,
+        })
     }
 
     fn enable_mark(&self, marker: &TenancyMarker) -> Result<TenancyMarker, AuditError> {

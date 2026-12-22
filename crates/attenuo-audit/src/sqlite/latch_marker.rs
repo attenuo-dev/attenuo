@@ -146,6 +146,19 @@ pub(super) fn remove_acknowledgements(conn: &Connection) -> Result<(), AuditErro
     Ok(())
 }
 
+/// Keep only `acks` in the acknowledgements row (in the transaction that appends the records
+/// of the others).
+pub(super) fn keep_acknowledgements(
+    conn: &Connection,
+    acks: &[SingleWriterInfo],
+) -> Result<(), AuditError> {
+    conn.execute(
+        "UPDATE audit_meta SET value = ?2 WHERE key = ?1",
+        rusqlite::params![SINGLE_WRITER_ACK_KEY, serde_json::to_string(acks)?],
+    )?;
+    Ok(())
+}
+
 /// The record that writes `info` into the log.
 pub(super) fn acknowledgement_record(info: &SingleWriterInfo) -> DecisionRecord {
     let arguments = serde_json::to_value(info).unwrap_or(serde_json::Value::Null);

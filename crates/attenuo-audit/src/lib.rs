@@ -93,7 +93,8 @@ pub use console::{
 };
 pub use enable::{
     complete_enable, AuditTenancy, EnableCommand, EnableCommandError, EnableOutcome, EnablePoint,
-    EnableReport, InForceMark, TenancyFacts, TenancyMarker, TenancyProgress, TenancyState,
+    EnableReport, ImportRows, InForceMark, TenancyFacts, TenancyMarker, TenancyProgress,
+    TenancyState,
 };
 pub use error::{AuditError, DatabaseError, SealingFault};
 pub use export::{

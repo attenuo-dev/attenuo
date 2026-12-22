@@ -74,6 +74,12 @@ pub struct Tenancy {
     /// Held by `POST /admin/tenants/reload` from reading the directory to the swap, so two
     /// reloads cannot cross. Taken owned, as the other reloads' locks.
     pub(crate) reload: Arc<tokio::sync::Mutex<()>>,
+    /// Held while the `tenant.import` records of one import are read and written
+    /// ([`imports`]). Taken on the blocking pool with no keyring lock held.
+    pub(crate) import_writes: std::sync::Mutex<()>,
+    /// The imports in the store that no served tenant stands for and that do not agree with
+    /// their marker, as the last pass over them found ([`imports::Imports::note_others`]).
+    pub(crate) import_faults: std::sync::Mutex<BTreeMap<String, String>>,
     /// Tests: run by a tenant's keys reload with the tenant's name once it has read and
     /// checked the key, right before it takes the keyring lock, so a test can make another
     /// reload run in between.
@@ -212,6 +218,8 @@ impl Tenancy {
             totals: crate::config::TenantTotals::of(config),
             platform: Arc::new(config.clone()),
             reload: Arc::new(tokio::sync::Mutex::new(())),
+            import_writes: std::sync::Mutex::default(),
+            import_faults: std::sync::Mutex::default(),
             #[cfg(test)]
             before_keyring_lock: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -607,6 +615,24 @@ pub(crate) fn hold_tenants(state: &crate::state::AppState, held: BTreeMap<Tenant
     if !taken.is_empty() {
         forget_unserved(state);
     }
+}
+
+/// Hold each tenant of `refused`, whose chain refused its keys as they were put on it
+/// ([`crate::state::install_chain_keys`]): its import stopped agreeing after it was checked,
+/// or could not be read. With its keys left in the keyring it would be served with a chain
+/// nothing signs. Takes keys away only, so whatever the term. The caller holds the keyring
+/// lock, and brings the workers in line after ([`forget_unserved`]).
+pub(crate) fn hold_refused(
+    s: &crate::state::AppState,
+    refused: BTreeMap<String, imports::Refused>,
+) {
+    if refused.is_empty() {
+        return;
+    }
+    let mut next = (*s.tenants().keyring()).clone();
+    imports::hold_in(&mut next, refused);
+    s.leadership
+        .hold_memory(|c| s.tenants().replace_keyring(c, Arc::new(next)));
 }
 
 /// Drop the rate tables and DPoP replay parts of each tenant other than the default that the

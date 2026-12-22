@@ -733,6 +733,51 @@ async fn reuse_names_needs_the_current_confirmation() {
     assert!(s.serves("acme"));
 }
 
+/// While a takeover holds its records back, a confirmed reuse waits: the name is refused, no
+/// record is written and the row stays retired. The next tenants reload serves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmed_reuse_waits_while_a_takeover_holds() {
+    let mut f = Fixture::new();
+    f.tenant("acme", true);
+    let s = f.start();
+    s.activity("acme", 4);
+    s.signed("acme");
+    f.tenant("acme", false);
+    s.reload().await;
+    assert_eq!(s.retire("acme").await.0, StatusCode::OK);
+    drop(s);
+    f.tenant("acme", true);
+    let confirm = confirm_in(&f.start().last_error("acme").unwrap());
+    f.reuse(&[("acme", &confirm)]);
+    let s = f.start();
+    let tenancy = Arc::clone(s.state.tenancy().unwrap());
+    let scan = tenancy
+        .scan(s.state.now(), s.state.tenants().guard())
+        .unwrap();
+    let takeover = crate::cluster::Scope::Takeover {
+        term: 1,
+        epoch: 1,
+        attempt: 1,
+    };
+    let verdict = crate::cluster::Scope::run(Some(takeover), || {
+        crate::cluster_status::begin_holding(&s.state);
+        let who = crate::takeover::who();
+        let verdict =
+            crate::tenancy::names::at_reload(&s.state, &tenancy, &who, &scan, s.state.now());
+        crate::cluster_status::end_holding(&s.state);
+        verdict.unwrap()
+    });
+    assert!(verdict.reused.is_empty());
+    let why = &verdict.refused["acme"];
+    assert!(why.contains(crate::tenancy::names::NAME_RETIRED), "{why}");
+    let acme = tenant_id("acme");
+    assert!(s.records_in(&acme, TOOL_TENANT_NAME_REUSED).is_empty());
+    assert_eq!(s.row("acme"), Some(NameState::Retired));
+    s.reload().await;
+    assert_eq!(s.records_in(&acme, TOOL_TENANT_NAME_REUSED).len(), 1);
+    assert!(s.serves("acme"));
+}
+
 /// The current confirmation is not enough: the tenant's keys must verify the old chain's
 /// newest checkpoint. A new key (another party's) is refused (`tenant_name_reuse_keys`) and
 /// the name stays retired; the old key takes the rows back.

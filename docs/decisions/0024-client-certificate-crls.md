@@ -1,7 +1,7 @@
 ---
-status: proposed (amended 2026-11-29, see [More Information](#more-information))
-date: 2026-11-25
-decision-makers: []
+status: accepted (amended 2026-11-29, see [More Information](#more-information))
+date: 2026-12-22
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---

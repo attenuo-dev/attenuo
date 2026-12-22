@@ -4934,3 +4934,458 @@ async fn a_store_fault_in_the_platform_trust_step_puts_the_verifying_keys_back()
         assert!(now.contains(kid), "{kid} not in {now:?}");
     }
 }
+
+/// How many `tenant.import` records gamma's own section and the platform chain hold.
+fn import_records_on(db: &Db) -> (i64, i64) {
+    let of = |chain: &str| {
+        db.count(&format!(
+            "SELECT count(*) FROM tenant_audit WHERE {chain} AND tool = '{}'",
+            attenuo_audit::tenant_import::IMPORT_TOOL
+        ))
+    };
+    (
+        of("tenant = 'gamma' AND seq > 4"),
+        of("tenant = 'platform'"),
+    )
+}
+
+impl Db {
+    /// `attenuo tenant import` of a new single-tenant store as `gamma`, with no node running.
+    async fn import_gamma(&self) -> attenuo_audit::tenant_import::TenantImportMarker {
+        self.import_gamma_from(new_key()).await
+    }
+
+    /// [`import_gamma`](Self::import_gamma) of a store that `source` signed.
+    async fn import_gamma_from(
+        &self,
+        source: attenuo_token::Issuer,
+    ) -> attenuo_audit::tenant_import::TenantImportMarker {
+        self.run_out();
+        let (config, dir) = (self.config.clone(), self.dir.path().to_owned());
+        tokio::task::spawn_blocking(move || {
+            crate::tenancy::platform::platform_tests::import_gamma(
+                attenuo_audit::tenant_import::TenantImportTarget::Postgres(&config),
+                &dir,
+                &source,
+            )
+        })
+        .await
+        .unwrap()
+    }
+
+    /// The import marker of gamma names another head than its chain's, as a writer of the
+    /// store with its triggers off leaves it.
+    fn spoil_import_marker(&self, marker: &attenuo_audit::tenant_import::TenantImportMarker) {
+        let mut other = marker.clone();
+        other.source_head_seq += 1;
+        self.admin
+            .execute_batch(&format!(
+                "BEGIN; SET LOCAL session_replication_role = replica; \
+                 UPDATE audit_meta SET value = '{}' WHERE key = 'tenant_import:gamma'; COMMIT",
+                other.to_text()
+            ))
+            .unwrap();
+    }
+
+    /// A store enabled for tenancy whose platform records a first node wrote, that node gone.
+    async fn finished(&self, url: &str) {
+        let first = self
+            .start_with("first", url, false)
+            .await
+            .expect("a first node");
+        assert!(matches!(first.tick().await, Role::Leader { .. }));
+        assert!(first.eventually_serving().await.is_some());
+        drop(first);
+        self.run_out();
+    }
+}
+
+/// `gamma` is served on the leader `node` with its import's two records, read in its term.
+async fn served_on(node: &Node, marker: &attenuo_audit::tenant_import::TenantImportMarker) {
+    let (state, marker) = (Arc::clone(node.state()), marker.clone());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    let check = async move {
+        state
+            .blocking(move |s| {
+                crate::tenancy::platform::platform_tests::served_with_its_records(s, &marker);
+            })
+            .await;
+    };
+    crate::cluster::scoped(Some(crate::cluster::Scope::Term { term, epoch }), check).await;
+}
+
+/// The takeover of `node`, whose files are not those the last leader enforced, is refused for
+/// its digests; the operator accepts exactly these files, and it serves.
+async fn accept_the_new_files(node: &Node) {
+    assert_eq!(node.ready().await, None, "another set of files served");
+    let leadership = &node.state().leadership;
+    let refused = leadership.refused_override().expect("a digest refusal");
+    leadership.accept_cluster_digests(&refused.value()).unwrap();
+    assert!(node.eventually_serving().await.is_some());
+}
+
+fn held_on(node: &Node) -> Option<(&'static str, String)> {
+    crate::tenancy::platform::platform_tests::held(node.state())
+}
+
+/// The operator's flow on Postgres: import with no node running, start one, and only then add
+/// the tenant's directory and key and reload the tenants on the leader. The tenant is served
+/// with its two records; a second node with the same files starts with the tenant in force,
+/// and takes over with nothing written again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_then_a_tenants_reload_on_the_leader_serves_the_tenant() {
+    let Some(db) = Db::new("an_import_then_a_tenants_reload_on_the_leader_serves_the_tenant").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.finished(&url).await;
+    let marker = db.import_gamma().await;
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert!(matches!(a.tick().await, Role::Leader { .. }));
+    assert!(a.eventually_serving().await.is_some());
+    assert_eq!(import_records_on(&db), (0, 0));
+    db.write_tenant("gamma", "display_name = \"Gamma\"\n");
+    db.write_key("gamma", &new_key());
+    reload_tenants_on(&a).await.expect("the tenants reload");
+    served_on(&a, &marker).await;
+    // A keys reload writes nothing again.
+    reload_in_term(&a, "gamma", Default::default())
+        .await
+        .expect("the keys reload");
+    served_on(&a, &marker).await;
+
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    assert_eq!(held_on(&b), None, "its records are written");
+    assert_eq!(b.tick().await, Role::Standby);
+    drop(a);
+    db.run_out();
+    assert!(matches!(b.tick().await, Role::Leader { .. }));
+    assert!(b.eventually_serving().await.is_some());
+    served_on(&b, &marker).await;
+}
+
+/// The records of an import are written by the node that leads only. A node that starts on
+/// Postgres does not lead: it holds the tenant and writes nothing, and the store refuses it
+/// the records. Its takeover writes both before it serves, and serves the tenant. A node that
+/// held the tenant since before that takeover reports the keys digest the leader has in force
+/// (it read the same key files), with no drift, and takes over from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_writes_an_imports_records_and_a_start_does_not() {
+    let Some(db) = Db::new("a_takeover_writes_an_imports_records_and_a_start_does_not").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.finished(&url).await;
+    let marker = db.import_gamma().await;
+    db.write_tenant("gamma", "display_name = \"Gamma\"\n");
+    let key = new_key();
+    db.write_key("gamma", &key);
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    for node in [&a, &b] {
+        let (code, why) = held_on(node).expect("held at a start");
+        assert_eq!(code, "tenant_import_pending");
+        assert!(why.contains("the node that leads writes them"), "{why}");
+        assert_eq!(chain_signer(node, "gamma"), None);
+    }
+    let state = Arc::clone(b.state());
+    let refused = tokio::task::spawn_blocking(move || {
+        attenuo_audit::tenant_import::complete_import(
+            &**state.unscoped_audit(),
+            &attenuo_core::TenantId::parse("gamma").unwrap(),
+            time::OffsetDateTime::now_utc(),
+            &mut |_| Ok(()),
+        )
+    })
+    .await
+    .unwrap();
+    assert!(refused.is_err(), "a node that does not lead wrote records");
+    assert_eq!(import_records_on(&db), (0, 0));
+
+    assert!(matches!(a.tick().await, Role::Leader { .. }));
+    assert_eq!(b.tick().await, Role::Standby);
+    // A refused takeover gives the lease up: b must not take it meanwhile.
+    b.state().leadership.pause_ticks(true);
+    accept_the_new_files(&a).await;
+    served_on(&a, &marker).await;
+    let in_force = in_force_on(&db).await;
+    assert_eq!(
+        in_force["tenant-keys:gamma"],
+        json!(keys_digest_on(&a, "gamma"))
+    );
+
+    assert!(held_on(&b).is_some(), "b holds it still");
+    let report = db.report_of(&b).await;
+    for set in ["files", "in_memory"] {
+        assert_eq!(
+            report[set]["digests"]["tenant-keys:gamma"], in_force["tenant-keys:gamma"],
+            "{set}: {report}"
+        );
+    }
+    assert_eq!(report["drift"], json!([]), "{report}");
+    drop(a);
+    db.run_out();
+    assert!(matches!(b.tick().await, Role::Leader { .. }));
+    assert!(b.eventually_serving().await.is_some(), "no digest differs");
+    assert_eq!(counter(&b, "mismatches", "tenant_keys"), 0);
+    served_on(&b, &marker).await;
+}
+
+/// A takeover refused because a file set differs from the digests in force writes no record of
+/// an import: its last step runs only once the digests passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_refused_for_its_digests_writes_no_import_record() {
+    let Some(db) = Db::new("a_takeover_refused_for_its_digests_writes_no_import_record").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.write_tenant("acme", "");
+    db.write_key("acme", &new_key());
+    db.finished(&url).await;
+    let marker = db.import_gamma().await;
+    db.write_tenant("gamma", "display_name = \"Gamma\"\n");
+    db.write_key("gamma", &new_key());
+    db.write_key("acme", &new_key());
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert!(matches!(a.tick().await, Role::Leader { .. }));
+    assert_eq!(a.ready().await, None, "another set of files served");
+    assert_eq!(import_records_on(&db), (0, 0));
+    accept_the_new_files(&a).await;
+    served_on(&a, &marker).await;
+}
+
+/// An import that does not agree with its marker is never served on Postgres: not after a
+/// takeover, a tenants reload or a keys reload (refused with the hold's code), and nothing is
+/// written in its chain. The other tenants are served. The digest of its keys is still that
+/// of its key files, on the leader and on a standby, so the standby takes over. A takeover
+/// also checks the import of a tenant with no keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_that_does_not_agree_is_held_across_takeovers_and_reloads() {
+    let Some(db) =
+        Db::new("an_import_that_does_not_agree_is_held_across_takeovers_and_reloads").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.finished(&url).await;
+    let marker = db.import_gamma().await;
+    db.spoil_import_marker(&marker);
+    db.write_tenant("acme", "");
+    db.write_key("acme", &new_key());
+    db.write_tenant("gamma", "display_name = \"Gamma\"\n");
+    let key = new_key();
+    db.write_key("gamma", &key);
+    let digest =
+        crate::cluster_status::keys_digest(&crate::issuer_keys::IssuerKeys::new(key).unwrap());
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    let still_held = |node: &Node, after: &str| {
+        let code = held_on(node).map(|h| h.0);
+        assert_eq!(code, Some("tenant_import_mismatch"), "{after}");
+        assert_eq!(chain_signer(node, "gamma"), None, "{after}");
+        assert_eq!(import_records_on(&db), (0, 0), "{after}");
+        let own = db.count("SELECT count(*) FROM tenant_audit WHERE tenant = 'gamma' AND seq > 4");
+        assert_eq!(own, 0, "{after}");
+    };
+    still_held(&a, "a start");
+    assert!(matches!(a.tick().await, Role::Leader { .. }));
+    assert_eq!(b.tick().await, Role::Standby);
+    // A refused takeover gives the lease up: b must not take it meanwhile.
+    b.state().leadership.pause_ticks(true);
+    accept_the_new_files(&a).await;
+    still_held(&a, "a takeover");
+    assert!(chain_signer(&a, "acme").is_some(), "acme is served");
+    reload_tenants_on(&a).await.expect("the tenants reload");
+    still_held(&a, "a tenants reload");
+    let refused = reload_in_term(&a, "gamma", Default::default())
+        .await
+        .expect_err("held");
+    assert_eq!(refused.code, "tenant_import_mismatch", "{refused:?}");
+    still_held(&a, "a keys reload");
+    assert_eq!(in_force_on(&db).await["tenant-keys:gamma"], json!(digest));
+    let report = db.report_of(&b).await;
+    assert_eq!(report["drift"], json!([]), "{report}");
+    drop(a);
+    // The next takeover finds gamma disabled: its import is checked all the same.
+    db.run_out();
+    assert!(matches!(b.tick().await, Role::Leader { .. }));
+    assert!(b.eventually_serving().await.is_some());
+    still_held(&b, "another node's takeover");
+    db.write_tenant("gamma", "enabled = false\n");
+    reload_tenants_on(&b).await.expect("the tenants reload");
+    let faults = |node: &Node| {
+        let tenancy = Arc::clone(node.state().tenancy().unwrap());
+        let mut kept = tenancy.import_faults.lock().unwrap();
+        std::mem::take(&mut *kept)
+    };
+    assert!(faults(&b)["gamma"].contains("tenant_import_mismatch"));
+    let c = db.start_with("c", &url, false).await.expect("c starts");
+    assert!(faults(&c)["gamma"].contains("tenant_import_mismatch"));
+    drop(b);
+    db.run_out();
+    assert!(matches!(c.tick().await, Role::Leader { .. }));
+    assert!(c.eventually_serving().await.is_some());
+    assert!(
+        faults(&c)["gamma"].contains("tenant_import_mismatch"),
+        "the takeover checks it again"
+    );
+}
+
+/// The platform key a node reads for a chain without one is checked and installed under the
+/// lock every change of a tenant's keys takes: it waits for a change that runs, and is held
+/// against the keys that change put in force. A tenant given that very key meanwhile keeps
+/// it, and the platform chain gets none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_key_read_late_waits_for_a_change_of_a_tenants_keys() {
+    let Some(db) = Db::new("a_platform_key_read_late_waits_for_a_change_of_a_tenants_keys").await
+    else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    db.write_key("acme", &new_key());
+    let (_reference, _sink, url) = Reference::start().await;
+    let a = db.start("a", &url).await.expect("a starts");
+    let b = db.start("b", &url).await.expect("b starts");
+    b.state().leadership.pause_ticks(true);
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let platform = attenuo_core::TenantId::platform();
+    let pem = std::fs::read_to_string(db.platform_key()).unwrap();
+    let signer = |node: &Node| node.state().unscoped_audit().chain_signer_kid(&platform);
+    assert_eq!(signer(&b), None);
+    let load = tokio::task::block_in_place(|| {
+        let state = b.state();
+        let changing = state.tenants().lock_keyring();
+        let of = Arc::clone(state);
+        let load =
+            tokio::task::spawn_blocking(move || crate::tenancy::platform::load_missing_key(&of));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!load.is_finished(), "it did not wait for the change");
+        assert_eq!(signer(&b), None);
+        let mut next = (*state.tenants().keyring()).clone();
+        let config = crate::state::issuer_config(state.tenancy().unwrap().platform()).unwrap();
+        let same = attenuo_token::Issuer::from_pem(config, &pem).unwrap();
+        let taken = next["acme"].with_keys(crate::issuer_keys::IssuerKeys::new(same).unwrap());
+        next.insert("acme".into(), Arc::new(taken));
+        state
+            .leadership
+            .hold_memory(|c| state.tenants().replace_keyring(c, Arc::new(next)));
+        drop(changing);
+        load
+    });
+    let e = load.await.unwrap().unwrap_err();
+    assert!(e.contains(super::platform::PLATFORM_KEY_SHARED), "{e}");
+    assert_eq!(signer(&b), None, "a key a tenant holds was installed");
+}
+
+/// A platform key a takeover reads from disk is the platform's before it is installed: a
+/// tenant whose key files hold it too is held with no keys (`tenant_key_shared`), and the
+/// takeover goes on. The other tenants are served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_holds_a_tenant_whose_key_is_the_platform_key_it_reads() {
+    let Some(db) =
+        Db::new("a_takeover_holds_a_tenant_whose_key_is_the_platform_key_it_reads").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    for t in ["acme", "beta"] {
+        db.write_tenant(t, "");
+        db.write_key(t, &new_key());
+    }
+    db.finished(&url).await;
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    // After b's start: the platform key moves on, the old one retired, and acme's files name
+    // the same new key.
+    let next = new_key();
+    let previous = db.platform_key().with_file_name("previous");
+    std::fs::create_dir(&previous).unwrap();
+    std::fs::rename(db.platform_key(), previous.join("old.pem")).unwrap();
+    std::fs::write(db.platform_key(), next.private_key_pem()).unwrap();
+    db.write_key("acme", &next);
+    assert!(matches!(b.tick().await, Role::Leader { .. }));
+    accept_the_new_files(&b).await;
+    let platform = attenuo_core::TenantId::platform();
+    let audit = b.state().unscoped_audit();
+    assert_eq!(audit.chain_signer_kid(&platform), Some(next.key_id()));
+    let keyring = b.state().tenants().keyring();
+    let code = keyring["acme"].keys().err().map(|e| e.code());
+    assert_eq!(code, Some("tenant_key_shared"));
+    assert_eq!(chain_signer(&b, "acme"), None);
+    assert!(chain_signer(&b, "beta").is_some(), "beta is served");
+}
+
+/// A takeover records no keys for a tenant whose key files hold a key of an import, its own or
+/// another tenant's: the digests in force say so (`nokey`), as every node with those files
+/// finds, and not the digest of keys the takeover's last step takes away again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_puts_no_keys_in_force_for_a_tenant_with_a_key_of_an_import() {
+    let Some(db) =
+        Db::new("a_takeover_puts_no_keys_in_force_for_a_tenant_with_a_key_of_an_import").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.finished(&url).await;
+    let source = new_key();
+    let copy = |k: &attenuo_token::Issuer| {
+        let pem = zeroize::Zeroizing::new(k.private_key_pem());
+        attenuo_token::Issuer::from_pem(k.config().clone(), &pem).unwrap()
+    };
+    db.import_gamma_from(copy(&source)).await;
+    for t in ["acme", "gamma"] {
+        db.write_tenant(t, "");
+        db.write_key(t, &new_key());
+    }
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    // After the start: the takeover reads other keys than the start did.
+    for t in ["acme", "gamma"] {
+        db.write_key(t, &source);
+    }
+    assert!(matches!(a.tick().await, Role::Leader { .. }));
+    accept_the_new_files(&a).await;
+    let keyring = a.state().tenants().keyring();
+    let in_force = in_force_on(&db).await;
+    for (t, code) in [
+        ("gamma", "tenant_key_imported"),
+        ("acme", "tenant_key_shared"),
+    ] {
+        assert_eq!(keyring[t].keys().err().map(|e| e.code()), Some(code));
+        let digest = &in_force[format!("tenant-keys:{t}")];
+        assert_eq!(*digest, json!(crate::cluster_status::NOKEY), "{t}");
+    }
+}
+
+/// On Postgres too, a tenants reload holds a served tenant whose import stops agreeing, and
+/// the keys digest in force stays that of its key files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenants_reload_on_the_leader_holds_a_served_tenant_whose_import_stops_agreeing() {
+    let Some(db) =
+        Db::new("a_tenants_reload_on_the_leader_holds_a_served_tenant_whose_import_stops_agreeing")
+            .await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.finished(&url).await;
+    let marker = db.import_gamma().await;
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert!(matches!(a.tick().await, Role::Leader { .. }));
+    assert!(a.eventually_serving().await.is_some());
+    db.write_tenant("gamma", "display_name = \"Gamma\"\n");
+    db.write_key("gamma", &new_key());
+    reload_tenants_on(&a).await.expect("the tenants reload");
+    served_on(&a, &marker).await;
+    let digest = in_force_on(&db).await["tenant-keys:gamma"].clone();
+    db.spoil_import_marker(&marker);
+    reload_tenants_on(&a).await.expect("the tenants reload");
+    let code = held_on(&a).map(|h| h.0);
+    assert_eq!(code, Some("tenant_import_mismatch"));
+    assert_eq!(chain_signer(&a, "gamma"), None);
+    let gamma = attenuo_core::TenantId::parse("gamma").unwrap();
+    assert!(a.state().tenants().routable(&gamma).is_none());
+    assert_eq!(in_force_on(&db).await["tenant-keys:gamma"], digest);
+}
