@@ -451,8 +451,8 @@ impl Tokens {
     }
 
     /// The read that a caller whose token `refused` was refused waits for: the one under way,
-    /// or one started now on a thread of its own when there is none or it is given up. An error is the answer when there is nothing
-    /// to wait for.
+    /// or one started now on a thread of its own when there is none or it is given up. An error
+    /// is the answer when there is nothing to wait for.
     fn read_after(self: &Arc<Self>, refused: &TokenInUse) -> Result<Arc<Reading>, TokenRefresh> {
         if self.source.is_none() {
             return Err(TokenRefresh::NoSource);
@@ -649,7 +649,7 @@ impl VaultClient {
     /// costs each call its time until `by`, and holds up no request that does not come here. A
     /// read that has not ended after 30 seconds is given up: the next call starts another, so a
     /// source that works again is read again. The time is twice as long for each given up before
-    /// that still hangs, up to 32 minutes, which bounds the threads.
+    /// that still hangs, up to 32 minutes, so few threads are held (some fifty for a day).
     pub fn refresh_token(&self, refused: &TokenInUse, by: Instant) -> TokenRefresh {
         loop {
             let told = match self.tokens.read_after(refused) {
@@ -1218,8 +1218,10 @@ mod tests {
         let mut c = config("https://vault.example", &"a".repeat(24));
         let (count, fail) = (Arc::clone(&begun), Arc::clone(&fails));
         c.read_again = Some(Box::new(move || {
+            // Looked at before the read is counted: the test changes it once it is.
+            let hangs = !fail.load(Ordering::SeqCst);
             count.fetch_add(1, Ordering::SeqCst);
-            if !fail.load(Ordering::SeqCst) {
+            if hangs {
                 let _ = told.lock().unwrap().recv();
             }
             Err("no file".into())
@@ -1339,7 +1341,7 @@ mod tests {
     }
 
     /// What an older read gives never takes the place of what a later one gave: a read starts
-    /// only after the one before it has ended, and the token read last is used.
+    /// only after the one before it has ended or was given up, and the token read last is used.
     #[test]
     fn an_older_read_does_not_put_an_old_token_back() {
         let (first, old, new) = ("c".repeat(24), "a".repeat(24), "b".repeat(24));
