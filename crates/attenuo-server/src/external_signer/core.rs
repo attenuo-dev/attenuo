@@ -132,21 +132,48 @@ struct Runner {
 
 impl Runner {
     fn start<V>(words: &Words<V>) -> anyhow::Result<Self> {
+        Self::start_on(words, |job| {
+            std::thread::Builder::new()
+                .name(words.thread.into())
+                .spawn(job)
+                .map(drop)
+        })
+    }
+
+    /// [`start`](Self::start), with the thread started by `spawn`.
+    fn start_on<V>(
+        words: &Words<V>,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    ) -> anyhow::Result<Self> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Task>();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
+        let (built_tx, built) = std::sync::mpsc::sync_channel(1);
+        spawn(Box::new(move || {
+            // Built on this thread: one built by the caller would be dropped there when the
+            // thread cannot start, and a runtime dropped inside another one panics.
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(e) => {
+                    let _ = built_tx.send(Err(e));
+                    return;
+                }
+            };
+            if built_tx.send(Ok(())).is_err() {
+                return;
+            }
+            runtime.block_on(async move {
+                while let Some(task) = rx.recv().await {
+                    tokio::spawn(task);
+                }
+            });
+        }))
+        .context(words.no_thread)?;
+        built
+            .recv()
+            .context(words.no_thread)?
             .context(words.no_runtime)?;
-        std::thread::Builder::new()
-            .name(words.thread.into())
-            .spawn(move || {
-                runtime.block_on(async move {
-                    while let Some(task) = rx.recv().await {
-                        tokio::spawn(task);
-                    }
-                });
-            })
-            .context(words.no_thread)?;
         Ok(Self { tx })
     }
 
@@ -715,6 +742,19 @@ mod tests {
         // A success closes the window for everyone.
         assert!(settle(true, last));
         assert_eq!(admit(last), Gate::Ask);
+    }
+
+    /// A thread that cannot be started is an error of the start, also inside a runtime (a keys
+    /// reload connects there), and not a panic.
+    #[tokio::test]
+    async fn a_thread_that_cannot_start_is_an_error() {
+        let e = Runner::start_on(&Memory::WORDS, |job| {
+            drop(job);
+            Err(std::io::Error::other("no more threads"))
+        })
+        .err()
+        .expect("no thread, no runner");
+        assert_eq!(format!("{e:#}"), "no thread: no more threads");
     }
 
     /// The bound on one signature is the core's: no backend can start with a longer one, even

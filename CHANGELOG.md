@@ -41,6 +41,9 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 - Python and TypeScript SDKs: the audit verifiers refuse `-0` where an unsigned integer is expected, as `attenuo audit verify` does. The Python verifiers now report a signed text with a lone surrogate as a signature that does not verify; before, `rfc8785.CanonicalizationError` was raised.
 - `attenuo audit verify --file`, `attenuo_audit::verify_export_in` and `verify_export_file_in` refuse an export of an imported chain whose header gives a `base_seq` the file contradicts: an entry at or below it, or a header anchor in the imported section at another seq.
 - `attenuo audit verify --file`: `form_signed` (and the text `not signed`) now says a chain's form is proved only when a verified checkpoint in the file proves it, and never when a shipped item disagrees with the file. A file with no checkpoint, read with `--allow-unsigned-tail`, no longer says so ([CLI reference](docs/reference/cli.md)). Whether a file verifies, and the exit code, do not change.
+- The keys, policy, operators and agents reloads wait at most 10 s for the config file, the policy file or the key files; a keys reload waits at most 20 s for `[issuer.vault]` (its files, the key's versions and the self-test), and an agents reload at most 20 s for the CA and CRL files its lists name. A wait that is over ends the reload with an error (`config_unreadable`, `key_file_unreadable`, `keys_signer_failed`, `agents_invalid`; `server_error` for the policy file). What is in force stays, and the next reload can run at once. At most 8 reads of the same files are under way at a time.
+- A signer's thread that cannot be started refuses the start or the keys reload with an error.
+- The error for a CA file (`ca_pem_path`) over 1 MiB says to keep only the CA certificates the setting needs, whether the setting also trusts the built-in roots or not.
 
 ## [0.6.0] - 2026-12-22
 
