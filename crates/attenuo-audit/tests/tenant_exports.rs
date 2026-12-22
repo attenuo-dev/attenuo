@@ -389,7 +389,7 @@ fn files() -> BTreeMap<&'static str, String> {
         ("platform", "jwks-platform.json"),
         ("default", "jwks-default.json"),
     ] {
-        let text = serde_json::to_string_pretty(&jwks(name)).unwrap() + "\n";
+        let text = pretty(&jwks(name));
         out.insert(file, text);
     }
     out
@@ -633,7 +633,31 @@ fn verdicts(files: &BTreeMap<&str, String>) -> String {
             })
         })
         .collect();
-    serde_json::to_string_pretty(&json!({ "cases": cases })).unwrap() + "\n"
+    pretty(&json!({ "cases": cases }))
+}
+
+/// The text of a JSON value with the members of every object in the order of their names.
+/// `serde_json` keeps that order by itself in a build of this crate alone, and the order of
+/// insertion in a build of the workspace, where another crate turns `preserve_order` on. The
+/// committed files must be the same bytes in both.
+fn pretty(value: &Value) -> String {
+    fn sorted(value: &Value) -> Value {
+        match value {
+            Value::Object(members) => {
+                let mut names: Vec<&String> = members.keys().collect();
+                names.sort();
+                Value::Object(
+                    names
+                        .into_iter()
+                        .map(|n| (n.clone(), sorted(&members[n])))
+                        .collect(),
+                )
+            }
+            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+            other => other.clone(),
+        }
+    }
+    serde_json::to_string_pretty(&sorted(value)).unwrap() + "\n"
 }
 
 /// Writes `testdata/tenant-chains/`. Run it with `cargo test -p attenuo-audit --test
