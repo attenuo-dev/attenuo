@@ -44,9 +44,11 @@
 mod cache;
 mod clock;
 mod file;
+pub mod net;
 pub mod process;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod vault;
 mod wrapper;
 
 pub use cache::{CacheConfig, CacheConfigError, KeyCache, KeyHandle, UnwrappedKey};

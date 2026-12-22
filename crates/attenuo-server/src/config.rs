@@ -915,29 +915,15 @@ pub fn is_loopback_host(host: &str) -> bool {
     port_ok && (name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "[::1]")
 }
 
-/// Does the absolute URL `url` name a loopback host: `localhost`, an address in `127.0.0.0/8`
-/// or `[::1]`? `false` for anything that does not parse as a URL with a host.
+/// Does an absolute URL name a loopback host: `localhost`, an address in `127.0.0.0/8` or
+/// `[::1]`?
 ///
 /// Used where plain `http://` is accepted only on the machine itself: `[server] public_url`
 /// (S-9) and the JWKS and SPIFFE bundle fetches (S-8). `localhost` passes on its name; the
 /// key-fetch client connects it to `127.0.0.1` or `[::1]` itself rather than ask the system
 /// resolver, which could send it to DNS (`idp::jwks::fetch_client`, SR-107). Nothing is
 /// fetched from `public_url`.
-pub fn url_host_is_loopback(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    // The parser lowercases domain names and prints IPv6 addresses in brackets.
-    host == "localhost"
-        || host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
+pub use attenuo_kms::net::url_host_is_loopback;
 
 impl Default for ServerSection {
     fn default() -> Self {

@@ -404,28 +404,12 @@ pub(crate) fn check_fetch_url(url: &str) -> Result<(), String> {
     }
 }
 
-/// `err` and its causes, outermost first, joined by `: ` (for a failed fetch: `error sending
-/// request: client error (Connect): invalid peer certificate: UnknownIssuer`). A cause whose
-/// text the previous one already contains is left out, as some errors repeat their source.
+/// An error and its causes, outermost first, on one line.
 ///
 /// For the server log only: the HTTP answer to a failed fetch is the stable
 /// `jwks_unavailable` and never this text (SR-17). A key fetch sends no credential, so the
 /// causes of its failure carry none.
-pub(crate) fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
-    let mut out = err.to_string();
-    let mut last = out.clone();
-    let mut next = err.source();
-    while let Some(cause) = next {
-        let text = cause.to_string();
-        if !text.is_empty() && !last.contains(&text) {
-            out.push_str(": ");
-            out.push_str(&text);
-        }
-        last = text;
-        next = cause.source();
-    }
-    out
-}
+pub(crate) use attenuo_kms::net::error_chain;
 
 /// `url` as the fetch error names it: a password in its user info is replaced by `***`, so
 /// a `https://user:secret@host/jwks` cannot put the secret in the log.

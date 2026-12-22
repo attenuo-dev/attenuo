@@ -16,20 +16,23 @@
 //! window and the check against the pins are the part every key service shares
 //! ([`super::core`]). Vault being down, slow or refusing is an error, never an unsigned token.
 //!
-//! What the module never does: print the token (no message, log line or `Debug` holds it, and
-//! the header is marked sensitive), follow a redirect, or send the token over plain `http://`
-//! off loopback.
+//! The HTTP client is the one the Vault key wrapper uses too
+//! ([`attenuo_kms::vault::VaultClient`]): it never prints the token (no message, log line or
+//! `Debug` holds it, and the header is marked sensitive), follows a redirect, or sends the
+//! token over plain `http://` off loopback.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Context as _;
+use attenuo_kms::vault::{
+    check_address, check_key, check_mount, check_namespace, check_token, ClientError,
+    ClientErrorKind, TokenReader, TokenRefresh, VaultClient, VaultClientConfig, MAX_TOKEN_BYTES,
+};
 use attenuo_token::{SignerError, SignerErrorKind};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use reqwest::header::HeaderValue;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -37,7 +40,7 @@ use super::core::{
     self, pin, Backend, Link, Listing, PinRefusal, Pinned, Signer, Wanted, Words, BACKOFF_MAX_MS,
     LOG_TARGET, MAX_WAIT_MS,
 };
-use crate::config::{url_host_is_loopback, VaultKeyVersion, VaultSignerSection};
+use crate::config::{VaultKeyVersion, VaultSignerSection};
 use crate::metrics::Metrics;
 
 /// [`attenuo_token::ExternalSigner::backend`] of this signer.
@@ -47,10 +50,10 @@ const BACKEND: &str = "vault";
 const MAX_ATTEMPTS: u32 = 5;
 /// Most `expected_kids`.
 const MAX_EXPECTED_KIDS: usize = 64;
-/// Longest Vault token accepted, in bytes.
-const MAX_TOKEN_BYTES: usize = 4096;
-/// Largest answer read from Vault. A key with many versions is a few KiB.
-const MAX_BODY_BYTES: usize = 256 * 1024;
+/// The config section, for messages.
+const SECTION: &str = "[issuer.vault]";
+/// What crosses the connection to Vault beside the token, for messages.
+const CARRIES: &str = "every signature";
 
 /// Check `[issuer.vault]` as the file states it (nothing is read or sent).
 ///
@@ -65,45 +68,10 @@ const MAX_BODY_BYTES: usize = 256 * 1024;
 /// (not quoted); `timeout_ms` 0; `max_attempts` outside 1 to 5; and a longest wait
 /// ([`max_wait`]) above [`MAX_WAIT_MS`].
 pub(crate) fn check(c: &VaultSignerSection) -> anyhow::Result<()> {
-    let at = "[issuer.vault]";
-    let url = reqwest::Url::parse(&c.address)
-        .map_err(|e| anyhow::anyhow!("{at} address is not a URL: {e}"))?;
-    if !matches!(url.scheme(), "https" | "http") || url.host_str().is_none_or(str::is_empty) {
-        anyhow::bail!("{at} address must be an https:// URL with a host");
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        anyhow::bail!("{at} address carries user info; remove it from the URL");
-    }
-    if url.query().is_some() || url.fragment().is_some() || !matches!(url.path(), "" | "/") {
-        anyhow::bail!(
-            "{at} address is the Vault server only (scheme, host, port), with no path or query"
-        );
-    }
-    if url.scheme() == "http" && !host_is_loopback_address(&url) {
-        anyhow::bail!(
-            "{at} address is plain http:// on a host that is not a loopback address \
-             (127.0.0.0/8 or [::1], written as an address: a name such as localhost is not \
-             taken, as it can resolve elsewhere), so the Vault token and every signature \
-             could cross the network in cleartext; use https://"
-        );
-    }
-    let segment_ok = |s: &str| {
-        !s.is_empty()
-            && s != "."
-            && s != ".."
-            && s.len() <= 128
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    };
-    if !c.mount.split('/').all(segment_ok) {
-        anyhow::bail!(
-            "{at} mount must be a Transit mount path: letters, digits, `_`, `-` and `.`, with \
-             `/` between segments, no `.` or `..` segment"
-        );
-    }
-    if !segment_ok(&c.key) {
-        anyhow::bail!("{at} key must be a Transit key name: letters, digits, `_`, `-` and `.`");
-    }
+    let at = SECTION;
+    check_address(at, CARRIES, &c.address)?;
+    check_mount(at, &c.mount)?;
+    check_key(at, &c.key)?;
     if c.key_version == VaultKeyVersion::Number(0) {
         anyhow::bail!("{at} key_version starts at 1; write \"latest\" to sign with the latest");
     }
@@ -126,14 +94,7 @@ pub(crate) fn check(c: &VaultSignerSection) -> anyhow::Result<()> {
         }
     }
     if let Some(ns) = &c.namespace {
-        if !ns.split('/').filter(|s| !s.is_empty()).all(segment_ok)
-            || ns.trim_matches('/').is_empty()
-        {
-            anyhow::bail!(
-                "{at} namespace must be a Vault namespace path (letters, digits, `_`, `-`, `.`, \
-                 `/`)"
-            );
-        }
+        check_namespace(at, ns)?;
     }
     match (&c.token_env, &c.token_path) {
         (None, None) => anyhow::bail!(
@@ -195,7 +156,7 @@ fn read_token(
     c: &VaultSignerSection,
     env: &dyn Fn(&str) -> Option<OsString>,
 ) -> anyhow::Result<(TokenSource, Zeroizing<String>)> {
-    let at = "[issuer.vault]";
+    let at = SECTION;
     let (source, raw) = match (&c.token_env, &c.token_path) {
         (Some(var), _) => {
             // The name is never printed: it may be the token itself.
@@ -209,17 +170,7 @@ fn read_token(
         (None, Some(path)) => (TokenSource::File(path.clone()), read_token_file(path)?),
         (None, None) => anyhow::bail!("{at}: no token_env or token_path"),
     };
-    let token = strip_one_newline(&raw);
-    if token.is_empty()
-        || token.len() > MAX_TOKEN_BYTES
-        || !token.bytes().all(|b| b.is_ascii_graphic())
-    {
-        anyhow::bail!(
-            "{at}: the Vault token must be 1 to {MAX_TOKEN_BYTES} bytes of printable ASCII \
-             with no space (one trailing newline is dropped)"
-        );
-    }
-    Ok((source, Zeroizing::new(token.to_owned())))
+    Ok((source, check_token(at, &raw)?))
 }
 
 /// The token file's text: a regular file that is not open to others, as the TLS private key.
@@ -238,21 +189,10 @@ fn read_token_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
     Ok(Zeroizing::new(text.to_owned()))
 }
 
-fn strip_one_newline(text: &str) -> &str {
-    text.strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(text)
-}
-
-/// The connection to Vault: what every request to it needs.
+/// The issuer's key at Vault: the connection and the key's name.
 pub(crate) struct Vault {
-    client: reqwest::Client,
-    /// `<address>/v1/<mount>/`.
-    base: reqwest::Url,
+    client: VaultClient,
     key: String,
-    namespace: Option<HeaderValue>,
-    token: Mutex<Zeroizing<String>>,
-    source: TokenSource,
 }
 
 /// One version of a Transit key: its number (Vault's `key_version`) and raw public key.
@@ -296,8 +236,8 @@ impl Backend for Vault {
         _wanted: &Wanted<u64>,
         _by: Instant,
     ) -> Result<Versions, SignerError> {
-        let req = self.request(reqwest::Method::GET, &format!("keys/{}", self.key))?;
-        parse_key(&send_json(req).await?)
+        let answer = self.client.get(&format!("keys/{}", self.key)).await;
+        parse_key(&answer.and_then(|a| a.json()).map_err(signer_error)?)
     }
 
     /// `POST /v1/<mount>/sign/<key>` with `{"input": <base64>, "key_version": n}`. The client's
@@ -309,10 +249,18 @@ impl Backend for Vault {
         _by: Instant,
     ) -> Result<Vec<u8>, SignerError> {
         let input = STANDARD.encode(message);
-        let req = self
-            .request(reqwest::Method::POST, &format!("sign/{}", self.key))?
-            .json(&serde_json::json!({ "input": input, "key_version": version }));
-        parse_signature(&send_json(req).await?, *version)
+        let body = serde_json::json!({ "input": input, "key_version": version }).to_string();
+        let answer = self
+            .client
+            .post(
+                &format!("sign/{}", self.key),
+                Zeroizing::new(body.into_bytes()),
+            )
+            .await;
+        parse_signature(
+            &answer.and_then(|a| a.json()).map_err(signer_error)?,
+            *version,
+        )
     }
 
     fn refresh_credential(&self) -> bool {
@@ -346,53 +294,35 @@ pub(crate) fn connect(
 ) -> anyhow::Result<VaultSigner> {
     check(c)?;
     let (source, token) = read_token(c, env)?;
-    let timeout = Duration::from_millis(c.timeout_ms);
-    let mut builder = reqwest::Client::builder()
-        .timeout(timeout)
-        .connect_timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none());
-    if url_host_is_loopback(&c.address) {
-        // A loopback Vault (an agent on this host) is never reached through a forward proxy.
-        builder = builder.no_proxy();
-    }
-    if let Some(path) = &c.ca_pem_path {
-        let roots = crate::idp::jwks::read_ca_pem(path)
-            .map_err(|e| anyhow::anyhow!("[issuer.vault] ca_pem_path {}: {e}", path.display()))?;
-        builder = roots
-            .into_iter()
-            .fold(builder.tls_built_in_root_certs(false), |b, c| {
-                b.add_root_certificate(c)
-            });
-    }
-    let client = builder.build().map_err(|e| {
-        anyhow::anyhow!(
-            "[issuer.vault]: the HTTP client cannot be built ({})",
-            crate::idp::jwks::error_chain(&e)
-        )
-    })?;
-    let mut base = reqwest::Url::parse(&c.address).context("[issuer.vault] address")?;
-    {
-        let mut segments = base
-            .path_segments_mut()
-            .map_err(|()| anyhow::anyhow!("[issuer.vault] address cannot hold a path"))?;
-        segments.pop_if_empty().push("v1");
-        segments.extend(c.mount.split('/'));
-        // A trailing empty segment, so `join` keeps the mount.
-        segments.push("");
-    }
-    let namespace = match &c.namespace {
-        Some(ns) => Some(
-            HeaderValue::from_str(ns).context("[issuer.vault] namespace is not a header value")?,
+    let roots = match &c.ca_pem_path {
+        Some(path) => Some(
+            crate::idp::jwks::read_ca_pem(path)
+                .map_err(|e| anyhow::anyhow!("{SECTION} ca_pem_path {}: {e}", path.display()))?,
         ),
         None => None,
     };
+    let client = VaultClient::new(VaultClientConfig {
+        section: SECTION,
+        carries: CARRIES,
+        address: &c.address,
+        mount: &c.mount,
+        namespace: c.namespace.as_deref(),
+        timeout: Duration::from_millis(c.timeout_ms),
+        roots,
+        token,
+        read_again: match source {
+            TokenSource::Env => None,
+            TokenSource::File(path) => {
+                Some(
+                    Box::new(move || read_token_file(&path).map_err(|e| format!("{e:#}")))
+                        as TokenReader,
+                )
+            }
+        },
+    })?;
     let vault = Vault {
         client,
-        base,
         key: c.key.clone(),
-        namespace,
-        token: Mutex::new(token),
-        source,
     };
     let link = Link::start(vault, c.timeout_ms, c.max_attempts, metrics)?;
     let label = format!("{}/{}", c.mount, c.key);
@@ -409,20 +339,6 @@ fn wanted(c: &VaultSignerSection) -> Wanted<u64> {
         VaultKeyVersion::Number(n) => Wanted::Named(vec![n]),
         VaultKeyVersion::Latest => Wanted::Latest,
     }
-}
-
-/// Whether `url`'s host is a loopback IP address written as one (`127.0.0.1`, `[::1]`). A
-/// name, `localhost` included, is not: what it resolves to is up to the host's resolver, so
-/// plain `http://` to it is not known to stay on the host.
-fn host_is_loopback_address(url: &reqwest::Url) -> bool {
-    // The parser writes an IP host in its canonical form, an IPv6 one in brackets; a name
-    // never parses as an address.
-    url.host_str().is_some_and(|h| {
-        h.trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-    })
 }
 
 /// `version 1 kid `...`, version 2 kid `...``, for messages.
@@ -506,203 +422,51 @@ fn error(kind: SignerErrorKind, detail: impl Into<String>) -> SignerError {
 impl Vault {
     /// Read the token file again; `true` when it now holds another token.
     fn reread_token(&self) -> bool {
-        let TokenSource::File(path) = &self.source else {
-            return false;
-        };
-        let fresh = match read_token_file(path) {
-            Ok(raw) => Zeroizing::new(strip_one_newline(&raw).to_owned()),
-            Err(e) => {
+        match self.client.refresh_token() {
+            TokenRefresh::New => {
+                tracing::info!(
+                    target: LOG_TARGET,
+                    "[issuer.vault]: read a new Vault token from token_path"
+                );
+                true
+            }
+            TokenRefresh::Failed(error) => {
                 tracing::warn!(
                     target: LOG_TARGET,
-                    error = %format!("{e:#}"),
+                    error = %error,
                     "[issuer.vault]: re-reading the token"
                 );
-                return false;
+                false
             }
-        };
-        if fresh.is_empty() || !fresh.bytes().all(|b| b.is_ascii_graphic()) {
-            return false;
+            _ => false,
         }
-        let mut token = self.token.lock().unwrap_or_else(PoisonError::into_inner);
-        if *token == fresh {
-            return false;
-        }
-        *token = fresh;
-        tracing::info!(target: LOG_TARGET, "[issuer.vault]: read a new Vault token from token_path");
-        true
-    }
-
-    fn request(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-    ) -> Result<reqwest::RequestBuilder, SignerError> {
-        let url = self
-            .base
-            .join(path)
-            .map_err(|e| error(SignerErrorKind::BadResponse, format!("request URL: {e}")))?;
-        let mut token = {
-            let t = self.token.lock().unwrap_or_else(PoisonError::into_inner);
-            HeaderValue::from_str(&t).map_err(|_| {
-                error(
-                    SignerErrorKind::Denied,
-                    "the Vault token is not a header value",
-                )
-            })?
-        };
-        token.set_sensitive(true);
-        // `X-Vault-Request` is what a Vault Agent or Proxy listener with
-        // `require_request_header` asks for; Vault itself ignores it.
-        let mut req = self
-            .client
-            .request(method, url)
-            .header("X-Vault-Token", token)
-            .header("X-Vault-Request", "true");
-        if let Some(ns) = &self.namespace {
-            req = req.header("X-Vault-Namespace", ns.clone());
-        }
-        Ok(req)
     }
 }
 
-/// Send `req` and read a JSON answer, mapping every failure to a [`SignerError`] that holds
-/// no token.
-async fn send_json(req: reqwest::RequestBuilder) -> Result<Value, SignerError> {
-    let mut resp = req.send().await.map_err(|e| {
-        let kind = if e.is_timeout() {
-            SignerErrorKind::Timeout
-        } else {
-            SignerErrorKind::Unavailable
-        };
-        error(
-            kind,
-            format!(
-                "request failed: {}",
-                crate::idp::jwks::error_chain(&e.without_url())
-            ),
-        )
-    })?;
-    let status = resp.status();
-    if status.is_redirection() {
-        // A standby node answers so, naming the active one. Redirects are not followed: the
-        // token would go wherever `Location` says.
-        let target = resp
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|l| reqwest::Url::parse(l).ok())
-            .map(|u| {
-                let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
-                format!(" to {}://{}{port}", u.scheme(), u.host_str().unwrap_or("?"))
-            })
-            .unwrap_or_default();
-        return Err(error(
-            SignerErrorKind::Unavailable,
-            format!(
-                "HTTP {}: Vault redirected{target}, as a standby node does; redirects are not \
-                 followed, so set address to the active node or to a load balancer that sends \
-                 requests to it",
-                status.as_u16()
-            ),
-        ));
-    }
-    let mut body = Vec::new();
-    loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                if body.len() + chunk.len() > MAX_BODY_BYTES {
-                    return Err(error(
-                        SignerErrorKind::BadResponse,
-                        "the answer is larger than 256 KiB",
-                    ));
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            Err(e) => {
-                let kind = if e.is_timeout() {
-                    SignerErrorKind::Timeout
-                } else {
-                    SignerErrorKind::Unavailable
-                };
-                return Err(error(kind, "the answer was cut off"));
-            }
-        }
-    }
-    let (kind, hint) = match status.as_u16() {
-        200 => (None, ""),
+/// The signer's error for a failed request, with what to check for the statuses that have one
+/// usual cause.
+fn signer_error(e: ClientError) -> SignerError {
+    let kind = match e.kind() {
+        ClientErrorKind::Timeout => SignerErrorKind::Timeout,
+        ClientErrorKind::Unavailable | ClientErrorKind::RateLimited => SignerErrorKind::Unavailable,
+        ClientErrorKind::Denied => SignerErrorKind::Denied,
+        _ => SignerErrorKind::BadResponse,
+    };
+    let hint = match e.status() {
         // Vault answers 403 also for a path the token's policy does not cover, which includes
         // a mount or key that does not exist.
-        401 | 403 => (
-            Some(SignerErrorKind::Denied),
+        Some(401 | 403) => {
             " (check the token, its policy, the mount and the key name: Vault answers 403 for \
-             any path the policy does not cover)",
-        ),
-        404 => (
-            Some(SignerErrorKind::BadResponse),
-            " (no such mount or key: check mount and key)",
-        ),
-        400 => (
-            Some(SignerErrorKind::BadResponse),
-            " (Vault refused the request; a key_version below the key's \
-             min_encryption_version is one cause)",
-        ),
-        429 | 500..=599 => (Some(SignerErrorKind::Unavailable), ""),
-        _ => (Some(SignerErrorKind::BadResponse), ""),
-    };
-    if let Some(kind) = kind {
-        // Vault's `errors` are fixed words of its own ("permission denied"); they hold no token.
-        // Still text from the network: cut and cleaned before it reaches a log line, an answer
-        // or an audit record ([`vault_errors`]).
-        let errors = serde_json::from_slice::<Value>(&body)
-            .ok()
-            .map(|v| vault_errors(&v))
-            .unwrap_or_default();
-        return Err(error(
-            kind,
-            format!("HTTP {}: {errors}{hint}", status.as_u16()),
-        ));
-    }
-    serde_json::from_slice(&body)
-        .map_err(|_| error(SignerErrorKind::BadResponse, "the answer is not JSON"))
-}
-
-/// Most characters of one of Vault's `errors` strings that a message keeps.
-const MAX_ERROR_CHARS: usize = 200;
-
-/// Most characters of all of Vault's `errors` strings together that a message keeps.
-const MAX_ERRORS_CHARS: usize = 512;
-
-/// The `errors` strings of a Vault answer, joined with `; `: control characters (a newline,
-/// an escape sequence) each become a space, each string is cut at [`MAX_ERROR_CHARS`] and
-/// the whole at [`MAX_ERRORS_CHARS`], with `...` where something was cut.
-fn vault_errors(doc: &Value) -> String {
-    let Some(list) = doc.get("errors").and_then(Value::as_array) else {
-        return String::new();
-    };
-    let clean = |s: &str| -> String {
-        let mut out: String = s
-            .chars()
-            .take(MAX_ERROR_CHARS)
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        if s.chars().count() > MAX_ERROR_CHARS {
-            out.push_str("...");
+             any path the policy does not cover)"
         }
-        out
+        Some(404) => " (no such mount or key: check mount and key)",
+        Some(400) => {
+            " (Vault refused the request; a key_version below the key's \
+             min_encryption_version is one cause)"
+        }
+        _ => "",
     };
-    let joined = list
-        .iter()
-        .filter_map(Value::as_str)
-        .map(clean)
-        .collect::<Vec<_>>()
-        .join("; ");
-    if joined.chars().count() <= MAX_ERRORS_CHARS {
-        return joined;
-    }
-    let mut cut: String = joined.chars().take(MAX_ERRORS_CHARS).collect();
-    cut.push_str("...");
-    cut
+    error(kind, format!("{}{hint}", e.detail()))
 }
 
 fn parse_key(v: &Value) -> Result<Versions, SignerError> {
@@ -870,45 +634,10 @@ mod tests {
         assert!(check_err(&c).contains("namespace"));
     }
 
-    /// L-4: Vault's `errors` reach a log line, an answer and an audit record only cut and
-    /// without control characters.
-    #[test]
-    fn vault_errors_are_cut_and_cleaned() {
-        let doc = json!({"errors": ["permission denied", "line\nbreak\u{1b}[31m"]});
-        assert_eq!(vault_errors(&doc), "permission denied; line break [31m");
-        let long = "x".repeat(300);
-        let one = vault_errors(&json!({"errors": [long]}));
-        assert_eq!(one, format!("{}...", "x".repeat(MAX_ERROR_CHARS)));
-        let many: Vec<String> = (0..10).map(|_| "y".repeat(150)).collect();
-        let all = vault_errors(&json!({ "errors": many }));
-        assert_eq!(all.chars().count(), MAX_ERRORS_CHARS + 3, "{all}");
-        assert!(all.ends_with("..."));
-        assert!(!all.chars().any(char::is_control));
-        assert_eq!(vault_errors(&json!({"errors": "not a list"})), "");
-        assert_eq!(vault_errors(&json!({})), "");
-    }
-
     /// L-6: plain `http://` only to a loopback address written as one; a name, `localhost`
     /// included, is refused.
     #[test]
     fn cleartext_is_taken_only_to_a_literal_loopback_address() {
-        for yes in [
-            "http://127.0.0.1:8200",
-            "http://127.9.9.9",
-            "http://[::1]:8200",
-        ] {
-            assert!(host_is_loopback_address(&yes.parse().unwrap()), "{yes}");
-        }
-        for no in [
-            "http://localhost:8200",
-            "http://LOCALHOST",
-            "http://localhost.",
-            "http://127.0.0.1.example",
-            "http://10.0.0.1",
-            "http://[::2]",
-        ] {
-            assert!(!host_is_loopback_address(&no.parse().unwrap()), "{no}");
-        }
         let mut c = section();
         c.address = "http://localhost:8200".into();
         let err = format!("{:#}", check(&c).unwrap_err());
