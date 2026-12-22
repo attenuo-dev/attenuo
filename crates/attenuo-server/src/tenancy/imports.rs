@@ -418,9 +418,10 @@ pub(crate) fn finish_takeover(s: &AppState) -> Result<(), String> {
 
 /// Before the server appends a record of its own to the chain of `tenant` for a change that
 /// needs no keys of it (a retire, a reused name): write the records of an import that waits
-/// for them, which the store takes first. Nothing for any other tenant. A failure is logged,
-/// and the append that follows is refused by the store. While a takeover holds its records
-/// back it writes nothing: that takeover may still be refused.
+/// for them, which the store takes first. Nothing for any other tenant. A failure is logged;
+/// the store refuses the append that follows while the chain has no record of its own, and
+/// takes it once it has one (a known limit, tenancy design 4.2). While a takeover holds its
+/// records back it writes nothing: that takeover may still be refused.
 pub(crate) fn finish_before_record(s: &AppState, tenant: &TenantId, now: OffsetDateTime) {
     let Some(tenancy) = s.tenancy() else { return };
     if crate::cluster_status::holding(s) {
