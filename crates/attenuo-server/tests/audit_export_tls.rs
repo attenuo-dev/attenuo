@@ -176,6 +176,7 @@ fn record(i: usize) -> DecisionRecord {
         tenant: None,
         tenancy: None,
         access: None,
+        encryption: None,
     }
 }
 

@@ -81,6 +81,7 @@ from .approval import (
     verify_approval_token,
 )
 from .audit import (
+    ENTRY_HASH_SEALED_VERSION,
     ENTRY_HASH_VERSION,
     EXPORT_FORMAT,
     EXPORT_FORMAT_V3,
@@ -173,6 +174,7 @@ except PackageNotFoundError:  # pragma: no cover - running from a source tree
 __all__ = [
     "APPROVAL_TOKEN_TYPE",
     "DEFAULT_MAX_EVENT_BYTES",
+    "ENTRY_HASH_SEALED_VERSION",
     "ENTRY_HASH_VERSION",
     "EXPORT_FORMAT",
     "EXPORT_FORMAT_V3",
