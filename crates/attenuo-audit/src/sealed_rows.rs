@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
+use attenuo_core::tenant::PLATFORM;
 use attenuo_core::{LeaseId, TenantId};
 
 use crate::error::{AuditError, SealingFault};
@@ -53,11 +54,17 @@ impl StoreSealing {
     pub(crate) fn tenant(&self, tenant: &TenantId) -> Option<Arc<dyn TenantSealer>> {
         self.0.as_ref()?.tenant(tenant)
     }
+
+    /// The sealer of the platform's own tables, or `None` when the platform is not encrypted.
+    pub(crate) fn platform(&self) -> Option<Arc<dyn TenantSealer>> {
+        self.0.as_ref()?.platform()
+    }
 }
 
 /// How one operation reads and looks up the values of one tenant.
 pub(crate) struct TenantValues {
-    tenant: TenantId,
+    /// The tenant's name, as its cells name it.
+    tenant: String,
     sealer: Option<Arc<dyn TenantSealer>>,
     /// Whether every value of the tenant is sealed (`values_sealed_at`).
     values_sealed: bool,
@@ -71,9 +78,25 @@ impl TenantValues {
         sealer: Option<Arc<dyn TenantSealer>>,
         values_sealed: impl FnOnce() -> Result<bool, AuditError>,
     ) -> Result<Self, AuditError> {
+        Self::named(tenant.as_str(), sealer, values_sealed)
+    }
+
+    /// [`new`](Self::new) for the platform's own rows, whose sealer is `sealer`.
+    pub(crate) fn platform(
+        sealer: Option<Arc<dyn TenantSealer>>,
+        values_sealed: impl FnOnce() -> Result<bool, AuditError>,
+    ) -> Result<Self, AuditError> {
+        Self::named(PLATFORM, sealer, values_sealed)
+    }
+
+    fn named(
+        tenant: &str,
+        sealer: Option<Arc<dyn TenantSealer>>,
+        values_sealed: impl FnOnce() -> Result<bool, AuditError>,
+    ) -> Result<Self, AuditError> {
         let values_sealed = sealer.is_some() && values_sealed()?;
         Ok(Self {
-            tenant: tenant.clone(),
+            tenant: tenant.to_owned(),
             sealer,
             values_sealed,
         })
@@ -82,11 +105,7 @@ impl TenantValues {
     /// The reader of the tenant's rows. With a sealer it can call the key service: no lock of
     /// the store may be held and no transaction open.
     pub(crate) fn reader(&self) -> Result<ValueReader<'_>, AuditError> {
-        ValueReader::new(
-            self.tenant.as_str(),
-            self.sealer.as_deref(),
-            self.values_sealed,
-        )
+        ValueReader::new(&self.tenant, self.sealer.as_deref(), self.values_sealed)
     }
 
     /// Whether the tenant is encrypted.
@@ -179,7 +198,7 @@ pub(crate) fn wanted(
 
 /// How many times a revocation by user reads the tenant's index keys. Each new key takes a
 /// rotation, so more than a few in one call means something is wrong.
-const READS_OF_THE_KEYS: usize = 8;
+pub(crate) const READS_OF_THE_KEYS: usize = 8;
 
 /// How many leases the log line of an unfinished revocation names.
 const LOGGED_LEASES: usize = 100;
@@ -492,7 +511,7 @@ pub(crate) fn with_user(
 /// encrypted. Safe to use inside a transaction.
 #[derive(Clone)]
 pub(crate) struct Ready {
-    tenant: TenantId,
+    tenant: String,
     sealer: Option<Arc<dyn ReadySealer>>,
 }
 
@@ -503,14 +522,23 @@ impl Ready {
         tenant: &TenantId,
         sealer: Option<Arc<dyn TenantSealer>>,
     ) -> Result<Self, AuditError> {
+        Self::named(tenant.as_str(), sealer)
+    }
+
+    /// [`prepare`](Self::prepare) for the platform's own rows.
+    pub(crate) fn platform(sealer: Option<Arc<dyn TenantSealer>>) -> Result<Self, AuditError> {
+        Self::named(PLATFORM, sealer)
+    }
+
+    fn named(tenant: &str, sealer: Option<Arc<dyn TenantSealer>>) -> Result<Self, AuditError> {
         Ok(Self {
-            tenant: tenant.clone(),
+            tenant: tenant.to_owned(),
             sealer: sealer.map(|s| s.prepare()).transpose()?,
         })
     }
 
     pub(crate) fn writer(&self) -> ValueWriter<'_> {
-        ValueWriter::new(self.tenant.as_str(), self.sealer.as_deref())
+        ValueWriter::new(&self.tenant, self.sealer.as_deref())
     }
 }
 

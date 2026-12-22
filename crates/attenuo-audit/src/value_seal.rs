@@ -4,7 +4,8 @@
 //!
 //! **Not reachable yet.** No operator can turn this on: `[encryption]` is refused at start
 //! until plan PR 7, and only the tests give a store its sealing. The lease store and the
-//! outbox use this module (see `sealed_rows`); the console's sessions use it next.
+//! outbox use this module (see `sealed_rows`), and so do the console's sessions (see
+//! `sealed_console`).
 //!
 //! # Interfaces
 //!
