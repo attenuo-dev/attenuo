@@ -34,7 +34,9 @@ use crate::checkpoint::{
 };
 use crate::error::AuditError;
 use crate::export::RecordFilter;
-use crate::log::{verify_entries, AuditEntry, AuditSink, VerifyReport, GENESIS_HASH};
+use crate::log::{
+    verify_entries, AuditEntry, AuditSink, VerifyReport, GENESIS_HASH, SEALED_MEMBER,
+};
 use crate::query::{like_contains, EntryFilter, Order};
 
 /// Columns read back for an entry, in the order `entry_from_row` expects.
@@ -1973,29 +1975,28 @@ impl CheckpointTx for SqliteTx<'_> {
     }
 }
 
-/// The first row in `(after, through]` whose record has a member `sealed`, in the default
-/// chain or in `tenant`'s. A row that is not JSON is the verify's to report.
+/// The first row in `(after, through]` that is read as a sealed one ([`SEALED_MEMBER`]), in the
+/// default chain or in `tenant`'s.
 pub(super) fn first_sealed_row(
     conn: &Connection,
     tenant: Option<&str>,
     after: u64,
     through: u64,
 ) -> Result<Option<u64>, AuditError> {
-    const SEALED: &str = "CASE WHEN json_valid(record_json) \
-                          THEN json_type(record_json, '$.sealed') END IS NOT NULL";
     let (after, through) = (seq_to_i64(after)?, seq_to_i64(through)?);
     let min: Option<i64> = match tenant {
         None => conn
-            .prepare_cached(&format!(
-                "SELECT min(seq) FROM audit WHERE seq > ?1 AND seq <= ?2 AND {SEALED}"
-            ))?
-            .query_row([after, through], |r| r.get(0))?,
+            .prepare_cached(
+                "SELECT min(seq) FROM audit \
+                 WHERE seq > ?1 AND seq <= ?2 AND instr(record_json, ?3) > 0",
+            )?
+            .query_row(params![after, through, SEALED_MEMBER], |r| r.get(0))?,
         Some(t) => conn
-            .prepare_cached(&format!(
+            .prepare_cached(
                 "SELECT min(seq) FROM tenant_audit \
-                 WHERE seq > ?1 AND seq <= ?2 AND tenant = ?3 AND {SEALED}"
-            ))?
-            .query_row(params![after, through, t], |r| r.get(0))?,
+                 WHERE seq > ?1 AND seq <= ?2 AND instr(record_json, ?3) > 0 AND tenant = ?4",
+            )?
+            .query_row(params![after, through, SEALED_MEMBER, t], |r| r.get(0))?,
     };
     Ok(min.and_then(|s| u64::try_from(s).ok()))
 }
