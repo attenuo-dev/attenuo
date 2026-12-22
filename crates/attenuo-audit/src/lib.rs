@@ -79,8 +79,9 @@ pub use chain::{
     IMPORTED_HEAD_MAX,
 };
 pub use chain_share::{
-    is_tenant_share, BackgroundJob, ChainShare, ChainShares, JobConnections, ShareHold, CHAIN_BUSY,
-    CONNECTIONS_FULL, QUOTA_BUSY, SHARE_FULL,
+    is_load, is_tenant_share, key_step, platform_work, BackgroundJob, ChainShare, ChainShares,
+    JobConnections, ShareHold, CHAIN_BUSY, CONNECTIONS_FULL, KEY_STEP_TRIES, QUOTA_BUSY,
+    SHARE_FULL,
 };
 pub use chains::{tenant_chain, AuditChainsIn, ChainImport};
 pub use checkpoint::{

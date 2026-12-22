@@ -813,6 +813,15 @@ impl dyn AuditStore {
             .fail_next_chain_trusts(n);
     }
 
+    /// Tests: the Postgres audit store behind the trait object, for its own hooks. Panics
+    /// when the store is another.
+    #[cfg(feature = "postgres")]
+    pub fn postgres(&self) -> &crate::PostgresAudit {
+        self.as_any()
+            .downcast_ref::<crate::PostgresAudit>()
+            .expect("the hooks are the Postgres audit store's")
+    }
+
     /// Tests: [`SqliteAudit::fail_prune_at_step`].
     pub fn fail_prune_at_step(&self, step: u8) {
         self.sqlite().fail_prune_at_step(step);

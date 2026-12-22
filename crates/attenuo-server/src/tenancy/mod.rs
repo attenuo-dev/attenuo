@@ -78,13 +78,19 @@ pub struct Tenancy {
     /// ([`imports`]). Taken on the blocking pool with no keyring lock held.
     pub(crate) import_writes: std::sync::Mutex<()>,
     /// The imports in the store that no served tenant stands for and that do not agree with
-    /// their marker, as the last pass over them found ([`imports::Imports::note_others`]).
-    pub(crate) import_faults: std::sync::Mutex<BTreeMap<String, String>>,
+    /// their marker or were not judged, as the last pass over them found ([`imports::Imports::note_others`]).
+    pub(crate) import_faults: std::sync::Mutex<BTreeMap<String, imports::Fault>>,
     /// Tests: run by a tenant's keys reload with the tenant's name once it has read and
     /// checked the key, right before it takes the keyring lock, so a test can make another
     /// reload run in between.
     #[cfg(test)]
     pub(crate) before_keyring_lock: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: run by a tenant's keys reload each time it asks whether the tenant's import takes
+    /// the new keys, with [`imports::ASKS_NEW`] before that question and
+    /// [`imports::ASKS_IN_FORCE`] before the one about the keys in force that may follow, so a
+    /// test can change the store in between.
+    #[cfg(test)]
+    pub(crate) before_import_read: std::sync::Mutex<Option<TestHook>>,
     /// Tests: run with the tenant's name on the blocking thread that reads a tenant's key at a
     /// takeover or a tenants reload ([`key_reload::read_keys`]), before it reads, so a test
     /// can hold a read past its deadline.
@@ -222,6 +228,8 @@ impl Tenancy {
             import_faults: std::sync::Mutex::default(),
             #[cfg(test)]
             before_keyring_lock: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_import_read: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_key_read: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -597,7 +605,7 @@ pub(crate) fn hold_tenants(state: &crate::state::AppState, held: BTreeMap<Tenant
         // still holds a signer or a trust its tenant's keys no longer back is cleared too, so
         // the check's next run finds it with no keys.
         for tenant in held.keys() {
-            crate::state::install_chain_key(state, tenant.as_str(), None);
+            crate::state::close_chain(state, tenant.as_str());
         }
         taken
     };
@@ -617,22 +625,129 @@ pub(crate) fn hold_tenants(state: &crate::state::AppState, held: BTreeMap<Tenant
     }
 }
 
-/// Hold each tenant of `refused`, whose chain refused its keys as they were put on it
-/// ([`crate::state::install_chain_keys`]): its import stopped agreeing after it was checked,
-/// or could not be read. With its keys left in the keyring it would be served with a chain
-/// nothing signs. Takes keys away only, so whatever the term. The caller holds the keyring
-/// lock, and brings the workers in line after ([`forget_unserved`]).
+/// Hold each tenant of `refused` that still has the keys refused, then close its chain: its
+/// import does not agree or could not be read, or its chain did not take its keys
+/// ([`crate::state::install_chain_keys`]). With its keys left in the keyring it would be served
+/// with a chain nothing signs. Takes keys away only, so whatever the term. The caller holds the
+/// keyring lock, and brings the workers in line after ([`forget_unserved`]). The tenants held.
 pub(crate) fn hold_refused(
     s: &crate::state::AppState,
     refused: BTreeMap<String, imports::Refused>,
-) {
+) -> Vec<String> {
     if refused.is_empty() {
-        return;
+        return Vec::new();
     }
     let mut next = (*s.tenants().keyring()).clone();
-    imports::hold_in(&mut next, refused);
+    let held = imports::hold_in(&mut next, refused);
+    if !held.is_empty() {
+        s.leadership
+            .hold_memory(|c| s.tenants().replace_keyring(c, Arc::new(next)));
+    }
+    for name in &held {
+        crate::state::close_chain(s, name);
+    }
+    held
+}
+
+/// Hold the tenant `name` for `why`, whatever keys it has, then close its chain, as
+/// [`hold_refused`]. Nothing for a tenant with no entry.
+pub(crate) fn hold_one(s: &crate::state::AppState, name: &str, why: keys::KeyLoadError) {
+    let mut next = (*s.tenants().keyring()).clone();
+    let Some(entry) = next.get(name) else { return };
+    let held = entry.replaced(entry.issuer_url().to_owned(), Err(why));
+    next.insert(name.to_owned(), Arc::new(held));
     s.leadership
         .hold_memory(|c| s.tenants().replace_keyring(c, Arc::new(next)));
+    crate::state::close_chain(s, name);
+}
+
+/// Put the keyring `next` in force after `before`, with what `with` changes in the same step,
+/// and each tenant's keys on its chain, so that no tenant is routable with a chain that does
+/// not hold its keys:
+///
+/// 1. `next` goes in force with every tenant that gets keys held
+///    ([`keys::KeyLoadError::being_given`]); a tenant that keeps its entry stays served, and
+///    its chain keeps its signer;
+/// 2. the chains get their keys ([`crate::state::install_chain_keys`]);
+/// 3. a tenant that keeps its entry and whose chain refused its keys is held, then its chain
+///    closed;
+/// 4. the tenants whose chains took their keys get them in force, and the others stay held,
+///    now with the cause.
+///
+/// The caller holds the keyring lock, and brings the workers in line after
+/// ([`forget_unserved`]).
+///
+/// # Errors
+///
+/// As [`crate::cluster::Leadership::change_memory`]: refused at step 1, nothing changes;
+/// refused at step 4 (the term ended meanwhile), the tenants that were to get keys stay held
+/// and their chains are closed.
+pub(crate) fn put_keyring_in_force(
+    s: &crate::state::AppState,
+    before: &keys::Keyring,
+    mut next: keys::Keyring,
+    with: impl FnOnce(&crate::in_force::Changing<'_>),
+) -> Result<(), crate::error::ApiError> {
+    let mut shown = next.clone();
+    let mut fresh = Vec::new();
+    for (name, entry) in &next {
+        let Ok(k) = entry.keys() else { continue };
+        if before.get(name).is_some_and(|b| Arc::ptr_eq(b, entry)) {
+            continue;
+        }
+        let held = entry.replaced(
+            entry.issuer_url().to_owned(),
+            Err(keys::KeyLoadError::being_given(&k)),
+        );
+        shown.insert(name.clone(), Arc::new(held));
+        fresh.push(name.clone());
+    }
+    s.leadership.change_memory(|c| {
+        with(c);
+        s.tenants().replace_keyring(c, Arc::new(shown));
+    })?;
+    #[cfg(test)]
+    run_before_keys_in_force(s);
+    let refused = crate::state::install_chain_keys(s, &next, before);
+    hold_refused(s, refused.clone());
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    imports::hold_in(&mut next, refused);
+    s.leadership
+        .change_memory(|c| s.tenants().replace_keyring(c, Arc::new(next)))
+        .inspect_err(|_| {
+            for name in &fresh {
+                crate::state::close_chain(s, name);
+            }
+        })
+        .map(drop)
+}
+
+#[cfg(test)]
+type StateHook = Box<dyn FnOnce(&crate::state::AppState)>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_KEYS_IN_FORCE: std::cell::RefCell<Option<StateHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run the hook of [`before_keys_in_force`], once.
+#[cfg(test)]
+pub(crate) fn run_before_keys_in_force(s: &crate::state::AppState) {
+    if let Some(hook) = BEFORE_KEYS_IN_FORCE.with(|h| h.borrow_mut().take()) {
+        hook(s);
+    }
+}
+
+/// Run `hook` once, on this thread, while the next keys of a tenant with none are being given:
+/// before the keyring that makes it routable is in force. In [`put_keyring_in_force`] that is
+/// after its first step, before any chain gets its keys; in a tenant's keys reload, after its
+/// chain got them.
+#[cfg(test)]
+pub(crate) fn before_keys_in_force(hook: StateHook) {
+    BEFORE_KEYS_IN_FORCE.with(|h| *h.borrow_mut() = Some(hook));
 }
 
 /// Drop the rate tables and DPoP replay parts of each tenant other than the default that the

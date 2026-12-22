@@ -28,6 +28,7 @@ use tokio_postgres::Row;
 use super::log::entry_of;
 use super::migrations::POSTGRES_SCHEMA_VERSION;
 use super::pool::Deadline;
+use super::tenant_chain::Ceilings;
 use super::{get, lock_id, Connector, PostgresConfig, Scope, Tx};
 use crate::enable::{
     already, AuditTenancy, EnableCommand, EnableCommandError, EnableReport, InForceMark,
@@ -311,11 +312,13 @@ impl AuditTenancy for PostgresAudit {
         tenant: &attenuo_core::TenantId,
         first_own: u64,
         twin: uuid::Uuid,
+        trust: Option<&crate::CheckpointTrust>,
     ) -> Result<crate::ImportRows, AuditError> {
         crate::chains::tenant_chain(tenant)?;
+        let section = first_own;
         let from = i64::try_from(first_own).unwrap_or(i64::MAX);
         let (t, twin) = (tenant.as_str(), twin.to_string());
-        self.inner.store.platform_snapshot(|tx| {
+        let mut rows = self.inner.store.platform_snapshot(|tx| {
             let first_own = tx
                 .query_opt(
                     concat!(
@@ -341,6 +344,34 @@ impl AuditTenancy for PostgresAudit {
             Ok(crate::ImportRows {
                 first_own,
                 twin: first_with_id(&rows, &twin)?,
+                pruned_through: None,
+            })
+        })?;
+        let gone = rows.first_own.as_ref().is_some_and(|e| e.seq > section);
+        if let (true, Some(trust)) = (gone, trust) {
+            rows.pruned_through = self.pruned_through_under(tenant, trust)?;
+        }
+        Ok(rows)
+    }
+
+    /// The store adds the keys under a ceiling stored for the chain (`with_stored_ceilings`).
+    /// This only asks: nothing is put in force, so no key is reported as no longer trusted.
+    fn pruned_through_under(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        trust: &crate::CheckpointTrust,
+    ) -> Result<Option<u64>, AuditError> {
+        crate::chains::tenant_chain(tenant)?;
+        let imported = self.imported_kids(tenant)?;
+        let plan = trust.clone().for_chain(tenant);
+        let (plan, _) = self.with_stored_ceilings(tenant, plan, &imported, Ceilings::Asked)?;
+        let trust = super::trust::Trust::default();
+        trust.apply(plan, None);
+        crate::chain_share::key_step(|| {
+            self.inner.store.tenant_snapshot(tenant, |tx| {
+                let chain = super::tenant_chain::stored_in(tx, tenant)?;
+                Ok(super::trust::tenant_newest_signed(tx, &trust, &chain)?
+                    .map(|a| a.anchor.through_seq))
             })
         })
     }

@@ -296,6 +296,10 @@ fn pool_exhaustion_fails_within_the_checkout_timeout() {
     };
     let full = db.downcast_ref::<PoolExhausted>().expect("PoolExhausted");
     assert_eq!(full.size, 1);
+    assert!(
+        attenuo_audit::is_load(&err),
+        "a busy store, not a broken one"
+    );
     assert!(waited >= timeout, "{waited:?}");
     assert!(waited < timeout + Duration::from_secs(10), "{waited:?}");
     assert!(store
