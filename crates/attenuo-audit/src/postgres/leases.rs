@@ -1270,17 +1270,19 @@ pub(super) fn register_issued_on(
     let cap = w.quotas().cap(tenant, crate::QuotaKind::LiveLeases);
     // Run again with the subject lock when the parent's tree went away (a prune) between
     // the first read and the locks: the lease is then a run's root after all.
-    for subject_lock in [false, true] {
-        if let Some(()) = w.run_with(tenant, |tx| {
-            issue_in(tx, t, issued, &expires, subject_lock, cap)
-        })? {
-            return Ok(());
+    w.sealing_write(tenant, |_values| {
+        for subject_lock in [false, true] {
+            if let Some(()) = w.run_with(tenant, |tx| {
+                issue_in(tx, t, issued, &expires, subject_lock, cap)
+            })? {
+                return Ok(());
+            }
         }
-    }
-    Err(AuditError::Storage(format!(
-        "the tree of lease `{}` kept changing while it was issued",
-        issued.lease.0
-    )))
+        Err(AuditError::Storage(format!(
+            "the tree of lease `{}` kept changing while it was issued",
+            issued.lease.0
+        )))
+    })
 }
 
 /// [`LeaseRegistry::revoke`] through `w`.

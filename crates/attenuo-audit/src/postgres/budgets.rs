@@ -372,17 +372,18 @@ pub(super) fn hop_limits_on(
     limits: &[HopLimit],
 ) -> Result<(), AuditError> {
     let t = tenant.as_str();
-    let json = serde_json::to_string(limits)
-        .map_err(|e| AuditError::Storage(format!("hop limits do not serialize: {e}")))?;
     // Keyed by the lease id, unique in the whole store: another tenant's row is not updated
     // (`Tx::upsert`).
-    let done = w.run(tenant, |tx| {
-        tx.upsert(
-            "INSERT INTO hop_limits (lease, limits, tenant) VALUES ($1, $2, $3) \
-             ON CONFLICT (lease) DO NOTHING",
-            "UPDATE hop_limits SET limits = $2 WHERE lease = $1 AND tenant = $3",
-            &[&lease.0, &json, &t],
-        )
+    let done = w.sealing_write(tenant, |values| {
+        let text = values.hop_limits(&lease.0, limits)?;
+        w.run(tenant, |tx| {
+            tx.upsert(
+                "INSERT INTO hop_limits (lease, limits, tenant) VALUES ($1, $2, $3) \
+                 ON CONFLICT (lease) DO NOTHING",
+                "UPDATE hop_limits SET limits = $2 WHERE lease = $1 AND tenant = $3",
+                &[&lease.0, &text, &t],
+            )
+        })
     })?;
     if done == super::Upsert::NotMine {
         return Err(AuditError::HeldByOtherTenant(lease.0.clone()));
@@ -692,7 +693,7 @@ impl RunLimitsIn for PostgresLeaseStore {
         lease: &LeaseId,
     ) -> Result<Option<Vec<HopLimit>>, AuditError> {
         let t = tenant.as_str();
-        let json: Option<String> = self.tenant_fenced_snapshot(tenant, |tx| {
+        let stored: Option<String> = self.tenant_fenced_snapshot(tenant, |tx| {
             tx.query_opt(
                 "SELECT limits FROM hop_limits WHERE lease = $1 AND tenant = $2",
                 &[&lease.0, &t],
@@ -700,11 +701,9 @@ impl RunLimitsIn for PostgresLeaseStore {
             .map(|r| get(&r, 0))
             .transpose()
         })?;
-        json.map(|j| {
-            serde_json::from_str(&j)
-                .map_err(|e| AuditError::Storage(format!("hop limits of `{}`: {e}", lease.0)))
-        })
-        .transpose()
+        stored
+            .map(|s| self.values(tenant)?.reader()?.hop_limits(&lease.0, &s))
+            .transpose()
     }
 
     fn budget_summary(

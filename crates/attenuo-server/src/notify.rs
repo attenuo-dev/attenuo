@@ -65,7 +65,7 @@ use std::time::{Duration, Instant, SystemTime};
 use async_trait::async_trait;
 use attenuo_audit::{
     Approval, ApprovalState, ApprovalStore, AuditError, NewNotice, NoticeOutbox, OutboxNotice,
-    TenantServerStore,
+    SealingFault, TenantServerStore,
 };
 use attenuo_core::{Clock, LeaseId, TenantId};
 use serde_json::{json, Value};
@@ -419,13 +419,19 @@ pub(crate) const OUTBOX_SWEEP_EVERY: Duration = Duration::from_secs(30);
 pub(crate) const TENANT_OUTBOX_OPEN_MAX: u64 = 10_000;
 
 /// A store error that may pass if tried again soon: the pool, a job's connection or a share
-/// was busy (`Overloaded`), or the database could not be reached or answered with an error
-/// (`Storage`, `Database`). On Postgres the notifiers of every tenant share one connection
+/// was busy (`Overloaded`), the database could not be reached or answered with an error
+/// (`Storage`, `Database`), or the tenant's keys cannot be had now (`Sealing`, `Unavailable`). On Postgres the notifiers of every tenant share one connection
 /// per kind of work, so a busy connection is an everyday event, not a fault.
 fn transient(e: &AuditError) -> bool {
     matches!(
         e,
-        AuditError::Overloaded(_) | AuditError::Storage(_) | AuditError::Database(_)
+        AuditError::Overloaded(_)
+            | AuditError::Storage(_)
+            | AuditError::Database(_)
+            | AuditError::Sealing {
+                kind: SealingFault::Unavailable,
+                ..
+            }
     )
 }
 
@@ -3081,6 +3087,49 @@ mod tests {
         assert_eq!(busy.fail_reads.load(Ordering::Acquire), 0);
         assert_eq!(*recorder.got.lock().unwrap(), events);
         assert_eq!(store.outbox_open_count().unwrap(), 0);
+    }
+
+    /// So is a read of sealed notices while the tenant's keys cannot be had. A notice that
+    /// does not open at all is no passing fault: it ends the drain.
+    #[test]
+    fn a_backlog_read_without_the_tenants_keys_is_read_again() {
+        use attenuo_audit::value_seal::testing::{unavailable, TestSealing};
+        let sealing = Arc::new(TestSealing::default());
+        let store = Arc::new(
+            SqliteLeaseStore::open_in_memory()
+                .unwrap()
+                .with_value_sealing(sealing.clone()),
+        );
+        let body = br#"{"event":"approval.pending"}"#;
+        store
+            .outbox_insert(
+                NewNotice {
+                    event_id: "e1",
+                    kind: "approval.pending",
+                    approval_id: "a1",
+                    body,
+                },
+                OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        let (settle, _busy) = busy_settle(&store, 0, 0);
+        sealing.on_call(|_, _| Err(unavailable("the key service does not answer")));
+        assert!(settle.next_backlog(4).is_empty());
+        assert!(settle.backlog.is_draining());
+        sealing.no_hook();
+        let found = settle.next_backlog(4);
+        assert_eq!(found.len(), 1);
+        assert_eq!(&found[0].body[..], body);
+
+        let (settle, _busy) = busy_settle(&store, 0, 0);
+        store
+            .with_connection(|c| {
+                c.execute("UPDATE notice_outbox SET event_id = 'e2'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(settle.next_backlog(4).is_empty());
+        assert!(!settle.backlog.is_draining());
     }
 
     /// A read refused for now keeps the drain; past the cap of tries in a row, it ends it.

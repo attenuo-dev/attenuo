@@ -35,7 +35,9 @@ use crate::lease::{
     IssuedLease, LeasePrune, LeasePruneState, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree,
     PruneOps, RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
 };
-use crate::sealed_rows::{StoreSealing, StoredLease, StoredReasons, TenantValues};
+use crate::sealed_rows::{
+    with_ready, Ready, StoreSealing, StoredLease, StoredReasons, TenantValues,
+};
 use crate::spans::{
     distinct_hashes, evictions, message_room, SpanHit, SpanKey, MAX_SEQS_PER_PROBE,
     MAX_SPANS_PER_RUN,
@@ -43,6 +45,7 @@ use crate::spans::{
 use crate::store::{
     ApprovalStoreIn, LeaseRegistryIn, LeaseTreeIn, RunLimitsIn, RunStateIn, StoreRetention,
 };
+use crate::value_seal::ValueWriter;
 use crate::window::{UserKey, WindowPrune};
 
 /// Lease registry in SQLite.
@@ -344,12 +347,31 @@ impl SqliteLeaseStore {
 }
 
 impl SqliteLeaseStore {
+    /// Seal the values of the tenants `sealing` has a sealer for. Test only until a server can
+    /// be configured with customer keys (plan PR 7).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn with_value_sealing(mut self, sealing: Arc<dyn crate::value_seal::ValueSealing>) -> Self {
+        self.sealing = StoreSealing::new(sealing);
+        self
+    }
+
     /// How an operation reads the values of `tenant`. It can read the store: call it with no
     /// lock of the store held.
     pub(super) fn values(&self, tenant: &TenantId) -> Result<TenantValues, AuditError> {
         TenantValues::new(tenant, self.sealing.tenant(tenant), || {
             Ok(crate::KeyRowsIn::values_sealed_at(self, tenant)?.is_some())
         })
+    }
+
+    /// Run `op`, one write of `tenant`'s rows that takes the store's locks itself, with the
+    /// tenant's keys ready ([`with_ready`]).
+    pub(super) fn sealing_write<R>(
+        &self,
+        tenant: &TenantId,
+        op: impl FnMut(&ValueWriter<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        with_ready(|| Ready::prepare(tenant, self.sealing.tenant(tenant)), op)
     }
 }
 
@@ -2458,22 +2480,23 @@ impl RunLimitsIn for SqliteLeaseStore {
         limits: &[HopLimit],
     ) -> Result<(), AuditError> {
         let t = tenant.as_str();
-        let json = serde_json::to_string(limits)
-            .map_err(|e| AuditError::Storage(format!("hop limits do not serialize: {e}")))?;
-        let _gate = self.gate.hold();
-        let conn = self.conn.lock()?;
-        let changed = conn
-            .prepare_cached(
-                "INSERT INTO hop_limits (lease, limits, tenant) VALUES (?1, ?2, ?3) \
-                 ON CONFLICT (lease) DO UPDATE SET limits = excluded.limits \
-                 WHERE hop_limits.tenant = excluded.tenant",
-            )?
-            .execute(params![lease.0, json, t])?;
-        if changed == 0 {
-            // Another tenant holds a row under this lease id.
-            return Err(AuditError::HeldByOtherTenant(lease.0.clone()));
-        }
-        Ok(())
+        self.sealing_write(tenant, |w| {
+            let text = w.hop_limits(&lease.0, limits)?;
+            let _gate = self.gate.hold();
+            let conn = self.conn.lock()?;
+            let changed = conn
+                .prepare_cached(
+                    "INSERT INTO hop_limits (lease, limits, tenant) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT (lease) DO UPDATE SET limits = excluded.limits \
+                     WHERE hop_limits.tenant = excluded.tenant",
+                )?
+                .execute(params![lease.0, text, t])?;
+            if changed == 0 {
+                // Another tenant holds a row under this lease id.
+                return Err(AuditError::HeldByOtherTenant(lease.0.clone()));
+            }
+            Ok(())
+        })
     }
 
     fn hop_limits(
@@ -2482,16 +2505,16 @@ impl RunLimitsIn for SqliteLeaseStore {
         lease: &LeaseId,
     ) -> Result<Option<Vec<HopLimit>>, AuditError> {
         let t = tenant.as_str();
-        let conn = self.conn.lock()?;
-        let json: Option<String> = conn
-            .prepare_cached("SELECT limits FROM hop_limits WHERE lease = ?1 AND tenant = ?2")?
-            .query_row(params![lease.0, t], |r| r.get(0))
-            .optional()?;
-        json.map(|j| {
-            serde_json::from_str(&j)
-                .map_err(|e| AuditError::Storage(format!("hop limits of `{}`: {e}", lease.0)))
-        })
-        .transpose()
+        let stored: Option<String> = {
+            let conn = self.conn.lock()?;
+            let mut stmt = conn
+                .prepare_cached("SELECT limits FROM hop_limits WHERE lease = ?1 AND tenant = ?2")?;
+            stmt.query_row(params![lease.0, t], |r| r.get(0))
+                .optional()?
+        };
+        stored
+            .map(|s| self.values(tenant)?.reader()?.hop_limits(&lease.0, &s))
+            .transpose()
     }
 
     fn budget_summary(

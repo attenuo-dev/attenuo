@@ -52,10 +52,11 @@ use super::{retryable, Connector, End, PostgresLeaseStore, Tx, Writer, MAX_RETRI
 use crate::approval::{Approval, ApprovalTake, Approver, Holder};
 use crate::budget::{ChargeOutcome, HopLimit};
 use crate::chain_engine::{self, ChainTx};
-use crate::error::AuditError;
+use crate::error::{AuditError, SealingFault};
 use crate::lease::{IssuedLease, LeaseSelector, RunLabel, SelectorRevocation};
 use crate::log::AuditEntry;
 use crate::pending::{ChainOptions, ChangeFailed, ChangeUnit, PendingRecordsIn, RecordedChangesIn};
+use crate::sealed_rows::Ready;
 
 impl RecordedChangesIn for PostgresAudit {
     fn begin_change(&self, tenant: &TenantId) -> Box<dyn ChangeUnit + '_> {
@@ -99,6 +100,8 @@ struct UnitState<'a> {
     chained: Option<Chained>,
     /// The prune gate, held from the head's lock to the commit.
     gate: Option<RwLockReadGuard<'a, ()>>,
+    /// The keys its writes seal with, got ready before the transaction was open.
+    ready: Option<Ready>,
     /// Committed or given up.
     done: bool,
 }
@@ -650,6 +653,27 @@ impl Writer for PgUnit<'_> {
 
     fn quotas(&self) -> &crate::TenantQuotas {
         &self.store().quotas
+    }
+
+    /// The keys are got ready before the unit's transaction begins, so before it takes the
+    /// chain's turn: a key record is an append to that chain. Once it is open only the keys
+    /// it has are used.
+    fn ready(&self, tenant: &TenantId, again: bool) -> Result<Ready, AuditError> {
+        self.same_tenant(tenant)?;
+        let mut st = self.st.borrow_mut();
+        if let Some(ready) = st.ready.as_ref().filter(|_| !again) {
+            return Ok(ready.clone());
+        }
+        let sealer = self.store().sealing.tenant(tenant);
+        if sealer.is_some() && st.conn.is_some() {
+            return Err(AuditError::Sealing {
+                kind: SealingFault::Unavailable,
+                detail: "no key is ready, and none can be got while the change is open".into(),
+            });
+        }
+        let ready = Ready::prepare(tenant, sealer)?;
+        st.ready = Some(ready.clone());
+        Ok(ready)
     }
 }
 

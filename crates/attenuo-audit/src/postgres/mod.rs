@@ -179,8 +179,9 @@ use attenuo_core::TenantId;
 use crate::budget::ValueKey;
 use crate::chain_share::BackgroundJob;
 use crate::error::AuditError;
-use crate::sealed_rows::{StoreSealing, TenantValues};
+use crate::sealed_rows::{with_ready, Ready, StoreSealing, TenantValues};
 use crate::spans::SpanKey;
+use crate::value_seal::ValueWriter;
 use crate::window::UserKey;
 #[cfg(any(test, feature = "testing"))]
 pub use cluster::lead_for_tests;
@@ -1153,6 +1154,25 @@ pub(crate) trait Writer {
 
     /// The quotas the writes are held to ([`crate::quota`]).
     fn quotas(&self) -> &crate::TenantQuotas;
+
+    /// The keys a write of `tenant` seals with, got ready with no transaction open: `again`
+    /// when those of the last call were dropped. A unit keeps them to its end, for the writes
+    /// it makes once its transaction is open.
+    fn ready(&self, tenant: &TenantId, again: bool) -> Result<Ready, AuditError>;
+
+    /// Run `op`, one or more [`run`](Self::run) of `tenant`'s rows, with the tenant's keys
+    /// ready ([`with_ready`]).
+    fn sealing_write<R>(
+        &self,
+        tenant: &TenantId,
+        op: impl FnMut(&ValueWriter<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        let mut again = false;
+        with_ready(
+            || self.ready(tenant, std::mem::replace(&mut again, true)),
+            op,
+        )
+    }
 }
 
 impl Writer for PostgresLeaseStore {
@@ -1174,6 +1194,10 @@ impl Writer for PostgresLeaseStore {
 
     fn quotas(&self) -> &crate::TenantQuotas {
         &self.quotas
+    }
+
+    fn ready(&self, tenant: &TenantId, _again: bool) -> Result<Ready, AuditError> {
+        Ready::prepare(tenant, self.sealing.tenant(tenant))
     }
 }
 
@@ -1739,6 +1763,15 @@ impl PostgresLeaseStore {
         };
         store.check_session()?;
         Ok(store)
+    }
+
+    /// Seal the values of the tenants `sealing` has a sealer for. Test only until a server can
+    /// be configured with customer keys (plan PR 7).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn with_value_sealing(mut self, sealing: Arc<dyn crate::value_seal::ValueSealing>) -> Self {
+        self.sealing = StoreSealing::new(sealing);
+        self
     }
 
     /// How an operation reads the values of `tenant`. It can read the store on a connection

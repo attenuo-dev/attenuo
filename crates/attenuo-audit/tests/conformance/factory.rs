@@ -14,6 +14,7 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use attenuo_audit::value_seal::testing::TestSealing;
 use attenuo_audit::{
     AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, AuditTenancy, ConsoleSessionStore,
     KeyRowsIn, LeasePrune, LeaseStore, LeaseTree, LeaseTreeIn, MemoryAudit, MemoryLeaseStore,
@@ -221,6 +222,8 @@ pub const OTHER_TENANT: &str = "tenant-b";
 pub struct Options {
     /// Sign a checkpoint every `.1` entries with `.0` ([`Cap::SignedLog`] only).
     pub checkpoints: Option<(DetachedSigner, u64)>,
+    /// Seal every tenant's values with these keys ([`Sealed`]).
+    pub sealing: Option<Arc<TestSealing>>,
 }
 
 /// One handle on a database, for one tenant.
@@ -582,6 +585,41 @@ impl<F: Factory> Factory for OtherTenant<F> {
     }
 }
 
+/// The backend `F` with the values of every tenant sealed ([`TestSealing`]) and an index key
+/// that changes at every third use, so the rows of a case are tagged under several keys.
+pub struct Sealed<F>(pub F);
+
+impl<F: Factory> Factory for Sealed<F> {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn caps(&self) -> &'static [Cap] {
+        self.0.caps()
+    }
+
+    fn open_with(&self, mut opts: Options) -> Db {
+        opts.sealing = Some(Arc::new(TestSealing::rotating(3)));
+        self.0.open_with(opts)
+    }
+
+    fn open_second(&self, db: &Db) -> Db {
+        self.0.open_second(db)
+    }
+
+    fn edit(&self, db: &Db, edit: Edit) {
+        self.0.edit(db, edit);
+    }
+
+    fn plant_bad_key_row(&self, db: &Db, id: &str) {
+        self.0.plant_bad_key_row(db, id);
+    }
+
+    fn tenant_run(&self) -> bool {
+        self.0.tenant_run()
+    }
+}
+
 /// Rows in the default tenant under the names the cases use (the subjects, the originating
 /// user, the session digests, a server), on leases of their own: some live, one long expired
 /// (so a retention pass that reached them would take it). Lease ids are unique across a SQL
@@ -680,13 +718,16 @@ pub struct Sqlite;
 
 /// The stores of a SQLite database, `log` signing checkpoints as `opts` says.
 fn sqlite_db(
-    leases: SqliteLeaseStore,
+    mut leases: SqliteLeaseStore,
     mut log: SqliteAudit,
     opts: &Options,
     file: Option<(Arc<tempfile::TempDir>, PathBuf, Options)>,
 ) -> Db {
     if let Some((signer, every)) = &opts.checkpoints {
         log = log.with_checkpointing(signer.clone(), *every);
+    }
+    if let Some(sealing) = &opts.sealing {
+        leases = leases.with_value_sealing(sealing.clone());
     }
     let log = Arc::new(log);
     let leases = Arc::new(leases);
@@ -1080,10 +1121,12 @@ mod pg {
         }
 
         fn handle(schema: Arc<Schema>) -> Db {
-            let leases = Arc::new(
-                PostgresLeaseStore::open(&schema.runtime, &schema.fence)
-                    .expect("open the Postgres store"),
-            );
+            let mut leases = PostgresLeaseStore::open(&schema.runtime, &schema.fence)
+                .expect("open the Postgres store");
+            if let Some(sealing) = &schema.opts.sealing {
+                leases = leases.with_value_sealing(sealing.clone());
+            }
+            let leases = Arc::new(leases);
             // The log's units write with the lease store's quotas, as the server opens them.
             let mut log = PostgresAudit::open(&schema.runtime, &schema.fence)
                 .expect("open the Postgres audit log")
@@ -1092,6 +1135,9 @@ mod pg {
                 );
             if let Some((signer, every)) = &schema.opts.checkpoints {
                 log = log.with_checkpointing(signer.clone(), *every);
+            }
+            if let Some(sealing) = &schema.opts.sealing {
+                log = log.with_value_sealing(sealing.clone());
             }
             let log = Arc::new(log);
             Parts {

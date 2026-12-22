@@ -15,9 +15,10 @@ use std::sync::Arc;
 
 use attenuo_core::{LeaseId, TenantId};
 
-use crate::error::AuditError;
+use crate::error::{AuditError, SealingFault};
 use crate::lease::{LeaseRow, LeaseSubtree};
-use crate::value_seal::{TenantSealer, ValueReader, ValueSealing};
+use crate::sqlite::OutboxNotice;
+use crate::value_seal::{ReadySealer, TenantSealer, ValueReader, ValueSealing, ValueWriter};
 
 /// The sealing a store was given, or none: every value is then clear, as without customer
 /// keys.
@@ -35,6 +36,11 @@ impl fmt::Debug for StoreSealing {
 }
 
 impl StoreSealing {
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn new(sealing: Arc<dyn ValueSealing>) -> Self {
+        Self(Some(sealing))
+    }
+
     /// The sealer of `tenant`, or `None` when it is not encrypted.
     pub(crate) fn tenant(&self, tenant: &TenantId) -> Option<Arc<dyn TenantSealer>> {
         self.0.as_ref()?.tenant(tenant)
@@ -74,6 +80,74 @@ impl TenantValues {
             self.values_sealed,
         )
     }
+}
+
+/// The keys one write seals with, in memory ([`ReadySealer`]), or none for a tenant that is not
+/// encrypted. Safe to use inside a transaction.
+#[derive(Clone)]
+pub(crate) struct Ready {
+    tenant: TenantId,
+    sealer: Option<Arc<dyn ReadySealer>>,
+}
+
+impl Ready {
+    /// Get the keys of `tenant` ready. It can call the key service and write a key record: no
+    /// lock of the store may be held and no transaction open.
+    pub(crate) fn prepare(
+        tenant: &TenantId,
+        sealer: Option<Arc<dyn TenantSealer>>,
+    ) -> Result<Self, AuditError> {
+        Ok(Self {
+            tenant: tenant.clone(),
+            sealer: sealer.map(|s| s.prepare()).transpose()?,
+        })
+    }
+
+    pub(crate) fn writer(&self) -> ValueWriter<'_> {
+        ValueWriter::new(self.tenant.as_str(), self.sealer.as_deref())
+    }
+}
+
+/// Whether `e` says that a key cannot be had now, and the call may work later.
+pub(crate) fn key_unavailable(e: &AuditError) -> bool {
+    matches!(
+        e,
+        AuditError::Sealing {
+            kind: SealingFault::Unavailable,
+            ..
+        }
+    )
+}
+
+/// Run `op`, a whole transaction, with the keys `prepare` gets ready. When a key it seals with
+/// was dropped since, or is at its limit of encryptions, `op` has rolled back: the keys are
+/// got ready again and it runs once more, once. `op` must not open or look up anything itself,
+/// so that an outage found there is not taken for a dropped key.
+pub(crate) fn with_ready<R>(
+    mut prepare: impl FnMut() -> Result<Ready, AuditError>,
+    mut op: impl FnMut(&ValueWriter<'_>) -> Result<R, AuditError>,
+) -> Result<R, AuditError> {
+    let ready = prepare()?;
+    match op(&ready.writer()) {
+        Err(e) if ready.sealer.is_some() && key_unavailable(&e) => op(&prepare()?.writer()),
+        done => done,
+    }
+}
+
+/// Open the bodies of `rows`, notices of one tenant.
+pub(crate) fn open_notices(
+    mut rows: Vec<OutboxNotice>,
+    values: impl FnOnce() -> Result<TenantValues, AuditError>,
+) -> Result<Vec<OutboxNotice>, AuditError> {
+    if rows.is_empty() {
+        return Ok(rows);
+    }
+    let values = values()?;
+    let reader = values.reader()?;
+    for n in &mut rows {
+        n.body = reader.notice_body(&n.event_id, &n.body)?;
+    }
+    Ok(rows)
 }
 
 /// A row of `leases` as stored. `row` never holds the reason of a revocation: every check on a

@@ -449,6 +449,15 @@ impl PostgresAudit {
         self
     }
 
+    /// Seal the values this log's change units write, as the lease store the server holds does
+    /// ([`PostgresLeaseStore::with_value_sealing`](super::PostgresLeaseStore)). Test only.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn with_value_sealing(mut self, sealing: Arc<dyn crate::value_seal::ValueSealing>) -> Self {
+        self.inner_mut().store.sealing = crate::sealed_rows::StoreSealing::new(sealing);
+        self
+    }
+
     /// Trust the checkpoints and anchors signed by `keys` too (the server's JWKS, with the
     /// keys a rotation retired), besides those this handle signs with. A checkpoint or an
     /// anchor whose key the handle does not trust counts as unsigned (`trust.rs`).
