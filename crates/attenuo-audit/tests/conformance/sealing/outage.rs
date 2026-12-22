@@ -12,7 +12,7 @@ use attenuo_audit::{
 use attenuo_core::{LeaseId, TenantId};
 use time::Duration;
 
-use super::{elsewhere, is_refused, is_unavailable, Bed, Mark};
+use super::{console, elsewhere, is_refused, is_unavailable, Bed, Mark};
 use crate::common::{record, t0};
 use crate::factory::{Db, Factory, Options};
 use crate::support::revocation;
@@ -30,7 +30,7 @@ fn in_unit<R>(db: &Db, i: usize, f: impl FnOnce(&dyn ChangeUnit) -> Result<R, Au
 }
 
 /// [`Mark::write_all`] through the changes recorded with their records: change units, and
-/// pending records where the store has them.
+/// pending records where the store has them. And the console's writes.
 pub fn write_all_recorded(db: &Db, m: Mark) {
     in_unit(db, 1, |u| u.register_issued(&m.issued()));
     let mut hop = m.issued();
@@ -76,10 +76,11 @@ pub fn write_all_recorded(db: &Db, m: Mark) {
         None => in_unit(db, 8, |u| u.revoke(&m.root(), &reason, t0())),
     };
     assert_eq!(n, 2);
+    console::write_all(db, m);
 }
 
 /// No call of the keys is answered.
-fn go_down(bed: &Bed<'_>) {
+pub fn go_down(bed: &Bed<'_>) {
     bed.keys.on_call(|_, _| Err(unavailable("no answer")));
 }
 
@@ -423,15 +424,17 @@ fn nothing_is_held_while_a_key_is_asked_for(f: &dyn Factory) {
         assert_eq!(open.unwrap().len(), 2);
         let tree = db.tree().subtree(&one.root(), 10).unwrap();
         assert!(tree.is_some());
+        console::use_and_end(&db, one);
         // The callback ran in each kind of call, and for each table.
         let seen = seen.lock().unwrap();
         assert!(seen.contains(&Call::Prepare));
+        assert!(seen.contains(&Call::Tag));
         assert!(seen.contains(&Call::Lookup { fresh: true }));
         for table in SEALED_COLUMNS.iter().map(|c| c.table) {
             let opened = seen
                 .iter()
                 .any(|c| matches!(c, Call::Open(t, _) if t == table));
-            assert_eq!(opened, table != "console_sessions", "{table}");
+            assert!(opened, "{table}");
         }
     }
 }
@@ -570,7 +573,7 @@ fn the_sealer_of_the_row_s_own_tenant_is_used(f: &dyn Factory) {
         });
     }
     let other = TenantId::parse(crate::factory::OTHER_TENANT).unwrap();
-    A.write_all(&bed.db.in_tenant(other.as_str()));
+    A.write_run(&bed.db.in_tenant(other.as_str()));
     let used: Vec<String> = seen.lock().unwrap().drain(..).collect();
     assert!(!used.is_empty() && used.iter().all(|t| t == other.as_str()));
     // The other tenant's keys, not the default one's, open what was written.

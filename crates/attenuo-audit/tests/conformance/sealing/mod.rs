@@ -7,17 +7,19 @@
 //!   content in clear anywhere in the database;
 //! - `keys.rs`: lookups across index keys, and revocations by user while a key is made;
 //! - `outage.rs`: what a store does when the key service does not answer, and that it holds
-//!   no lock while it asks.
+//!   no lock while it asks;
+//! - `console.rs`: the console's sessions, which are the platform's rows, in all of these.
 
 use std::sync::Arc;
 
 use attenuo_audit::value_seal::testing::TestSealing;
 use attenuo_audit::{
     Approval, ApprovalLabel, ApprovalMethod, ApprovalState, ApprovalTake, Approver, AuditError,
-    Holder, HopLimit, IssuedLease, NewNotice, SealingFault,
+    ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore, Holder, HopLimit,
+    IssuedLease, NewNotice, SealingFault, SessionPut,
 };
 use attenuo_core::{LeaseId, Limits, TenantId, UntrustedArg, UntrustedKind};
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use time::macros::datetime;
 use time::Duration;
 
@@ -46,8 +48,44 @@ macro_rules! on_both {
 }
 
 mod cells;
+mod console;
 mod keys;
 mod outage;
+
+/// The time of the console's calls, in Unix seconds.
+const NOW: i64 = 1_800_000_000;
+
+const LIMITS: ConsoleLimits = ConsoleLimits {
+    idle_seconds: 900,
+    touch_every_seconds: 60,
+    clock_step_seconds: 60,
+    max_sessions: 50,
+    max_sessions_per_subject: 3,
+    max_pending_logins: 50,
+    max_pending_logins_per_client: 50,
+};
+
+/// The console's sessions of `db`, the platform's rows whichever tenant it is for.
+fn sessions(db: &Db) -> &dyn ConsoleSessionStore {
+    &*db.raw
+}
+
+/// A sign-in in progress that its callback took: its `state`.
+fn taken_sign_in(s: &dyn ConsoleSessionStore, n: u8) -> [u8; 32] {
+    let login = ConsoleLogin {
+        state_sha256: [n; 32],
+        binding_sha256: [0xb1; 32],
+        client: "192.0.2.1".into(),
+        created_at: NOW,
+        expires_at: NOW + 600,
+    };
+    s.console_put_login(&login, &LIMITS, NOW).unwrap();
+    assert!(s
+        .console_take_login(&login.state_sha256, &LIMITS, NOW)
+        .unwrap()
+        .is_some());
+    login.state_sha256
+}
 
 /// The user, issuer, call hash and texts of a [`Mark`] all hold its name, so that each value
 /// can be told from every other one in the rows.
@@ -126,6 +164,37 @@ impl Mark {
         }]
     }
 
+    fn claims(self) -> Map<String, Value> {
+        Map::from_iter([("groups".to_owned(), json!([self.of("claims")]))])
+    }
+
+    /// The mark's console session. Its issuer stays clear, and names its row here.
+    fn session(self) -> ConsoleSession {
+        let id = self.0.as_bytes()[0];
+        ConsoleSession {
+            id_sha256: [id; 32],
+            issuer: self.of("console-issuer"),
+            subject: self.of("console-subject"),
+            display: self.of("display"),
+            claims: self.claims(),
+            role: "admin".into(),
+            csrf_sha256: [0xc5; 32],
+            auth_time: Some(NOW - 5),
+            acr: Some("urn:test:mfa".into()),
+            created_at: NOW,
+            last_seen: NOW,
+            expires_at: NOW + 8 * 3600,
+        }
+    }
+
+    /// Sign the mark in to the console, by its callback.
+    fn sign_in(self, db: &Db) {
+        let s = sessions(db);
+        let state = taken_sign_in(s, self.0.as_bytes()[0]);
+        let put = s.console_finish_sign_in(&state, &self.session(), &LIMITS, NOW);
+        assert_eq!(put.unwrap(), SessionPut::Created { ended: 0 });
+    }
+
     fn event(self) -> String {
         format!("event-{}", self.0)
     }
@@ -165,9 +234,16 @@ impl Mark {
             .unwrap();
     }
 
-    /// One value in every sealed column: a run of two leases, its granted approval, its hop
-    /// limits, a notice, and the run revoked.
+    /// One value in every sealed column: the tenant's ([`write_run`](Self::write_run)), and a
+    /// console session.
     fn write_all(self, db: &Db) {
+        self.write_run(db);
+        self.sign_in(db);
+    }
+
+    /// One value in every sealed column of a tenant's rows: a run of two leases, its granted
+    /// approval, its hop limits, a notice, and the run revoked.
+    fn write_run(self, db: &Db) {
         self.issue(db);
         self.write_approval_granted(db);
         db.leases
@@ -192,7 +268,7 @@ impl Mark {
     }
 }
 
-/// A database whose tenants are all encrypted, and their keys.
+/// A database whose tenants, and platform, are all encrypted, and their keys.
 struct Bed<'a> {
     f: &'a dyn Factory,
     keys: Arc<TestSealing>,
@@ -213,10 +289,10 @@ impl<'a> Bed<'a> {
         Self { f, keys, db }
     }
 
-    /// Every value of every tenant is sealed from now on.
+    /// Every value of every tenant and of the platform is sealed from now on.
     fn all_sealed(&self) {
         let other = TenantId::parse(OTHER_TENANT).unwrap();
-        for t in [TenantId::default_tenant(), other] {
+        for t in [TenantId::default_tenant(), TenantId::platform(), other] {
             self.db
                 .raw
                 .set_values_sealed_at_for_tests(&t, Some(datetime!(2026-12-01 00:00 UTC)))
