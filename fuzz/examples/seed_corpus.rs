@@ -20,6 +20,22 @@ fn main() {
     let chain = serde_json::to_vec_pretty(&f.claims["chain"]).unwrap();
     write("chain_validate", "valid_chain", &chain);
 
+    let fields: String = [
+        "AccessKeyId",
+        "SecretAccessKey",
+        "SessionToken",
+        "Expiration",
+    ]
+    .iter()
+    .map(|n| format!("<{n}>value</{n}>"))
+    .collect();
+    let answer = format!(
+        "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials>\
+         {fields}</Credentials></AssumeRoleWithWebIdentityResult>\
+         </AssumeRoleWithWebIdentityResponse>"
+    );
+    write("sts_credentials_xml", "answer.xml", answer.as_bytes());
+
     let a = attenuo_fuzz::audit_fixture();
     write(
         "audit_export_bytes",
