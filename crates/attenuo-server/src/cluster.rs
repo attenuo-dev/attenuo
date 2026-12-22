@@ -634,11 +634,11 @@ impl Leadership {
 
     /// Run `hold`, a change that only takes keys away (a tenant held because the full
     /// rollback check could not judge its chain under its keys at a reconnect,
-    /// `crate::tenancy::hold_tenants`), whatever the term: a hold never adds a key or a
+    /// `crate::tenancy::hold_tenants`; or because its import refused its chain the keys,
+    /// `crate::tenancy::hold_refused`), whatever the term: a hold never adds a key or a
     /// tenant, so a request of another term cannot loosen what the node enforces through it,
     /// and the node must hold the tenant whether it leads or not. One change at a time, as
     /// [`change_memory`](Self::change_memory).
-    #[cfg(feature = "postgres")]
     pub(crate) fn hold_memory<R>(&self, hold: impl FnOnce(&Changing<'_>) -> R) -> R {
         let _one = self
             .changing
@@ -3303,7 +3303,7 @@ mod tests {
             ("sink.rs", 1, "the delivery thread: with a gate (Workers), each delivery and its settling under Scope::Term of the item's term, nothing while the node does not serve"),
             ("audit_export/mod.rs", 1, "the export thread: with a gate (Workers), each step under Scope::Term of the term it began in, its cursors registered again at each new term"),
             ("dpop.rs", 1, "the DPoP liveness beat: on SQLite a write to its file; with a gate (Workers), each write under Scope::Term, none while the node does not serve"),
-            ("vault_signer.rs", 2, "the Vault client thread: no store"),
+            ("external_signer/core.rs", 2, "the external signer's thread: no store"),
             ("cloud/aws/creds.rs", 1, "the thread that refreshes a cloud signer's credentials over HTTP: no store"),
             ("client_spiffe_endpoint.rs", 1, "fetches a SPIFFE bundle: no store"),
             ("client_spiffe.rs", 2, "fetches and writes a SPIFFE bundle file: no store"),
@@ -3489,6 +3489,7 @@ mod tests {
             ("tenancy/admin.rs", ".replace_keyring(", 1, GUARDED),
             ("tenancy/key_reload.rs", ".swap(", 1, GUARDED),
             ("tenancy/key_reload.rs", ".replace_keyring(", 5, GUARDED),
+            ("tenancy/imports.rs", ".replace_keyring(", 1, GUARDED),
             ("takeover.rs", ".replace_keyring(", 1, PUT_BACK),
             ("takeover.rs", ".replace_guard(", 1, PUT_BACK),
             ("tenancy/guard.rs", ".swap(", 1, GUARDED),
@@ -3499,17 +3500,19 @@ mod tests {
             (
                 "tenancy/mod.rs",
                 "hold_memory(",
-                1,
+                2,
                 "hold_tenants: a reconnect's hold of tenants whose chain the full rollback check \
-                 could not judge, which only takes keys away, so a request of another term \
-                 cannot loosen what the node enforces through it",
+                 could not judge; hold_refused: the hold of tenants whose chain was refused \
+                 their keys for their import as a change put them there. Both only take keys \
+                 away, so a request of another term cannot loosen what the node enforces \
+                 through them",
             ),
             (
                 "tenancy/mod.rs",
                 ".replace_keyring(",
-                1,
-                "inside Leadership::hold_memory (hold_tenants above): the held tenants' entries \
-                 lose their keys, nothing else changes",
+                2,
+                "inside Leadership::hold_memory (hold_tenants and hold_refused above): the held \
+                 tenants' entries lose their keys, nothing else changes",
             ),
             (
                 "tenancy/platform.rs",
@@ -3628,12 +3631,14 @@ mod tests {
             ("telemetry.rs", 6, "the tracing exporter's state"),
             ("tenancy/egress.rs", 5, "the origins a set of tenant clients is bound to (the key fetches learn more, up to a bound; a learnt origin only lets a client send where the egress rule already allows), the counts of refusals of the server's own listeners, and the snapshot of this host's interface addresses; none is read by a decision of policy, only by the egress check, whose answer for a new address is refused until read"),
             ("tenancy/keys.rs", 1, "a tenant's keys reload lock"),
-            ("tenancy/mod.rs", 21, "the tenants reload lock; the reads of a tenant's chain head for readiness in flight now, so a request meanwhile shares one and a stalled read is not started again; the tenants whose key files a cluster report reads now, so a late read is not started again; and test hooks and test overrides (cfg(test))"),
-            ("tenancy/platform.rs", 8, "the platform chain's key as this node installed it, with its JWK Set and the count of installs (what the platform chain's audit reads verify with and the platform keys route shows), the platform keys reload's lock (held around a reload, changes nothing), whether the store is enabled for tenancy, and the record of the digests in force the store's marker names as the last made before the enable (PlatformChain): set at a start, by the takeover's step, by the full rollback check's loader and by the platform keys reload, each where it installs the platform key on the chain itself, the last once, from the marker; they choose the chain the platform's records go to and the key the digests in force are signed and checked with, never what a request is allowed; and test hooks the platform chain's verify runs after it took the keys and before it waits for a reload to end (cfg(test))"),
+            ("tenancy/imports.rs", 1, "a reference to the lock of tenancy/mod.rs that one completion of an import holds; it holds no state of its own"),
+            ("tenancy/mod.rs", 23, "the tenants reload lock; the lock one completion of a tenant's import holds while it reads and writes the import's records; the imports of the store that the last pass over them found not to agree with their marker, kept so each is logged once and read by no decision; the reads of a tenant's chain head for readiness in flight now, so a request meanwhile shares one and a stalled read is not started again; the tenants whose key files a cluster report reads now, so a late read is not started again; and test hooks and test overrides (cfg(test))"),
+            ("tenancy/platform.rs", 9, "the ids of a platform key a takeover read and has not installed yet, which only keep tenants from claiming it; the platform chain's key as this node installed it, with its JWK Set and the count of installs (what the platform chain's audit reads verify with and the platform keys route shows), the platform keys reload's lock (held around a reload, changes nothing), whether the store is enabled for tenancy, and the record of the digests in force the store's marker names as the last made before the enable (PlatformChain): set at a start, by the takeover's step, by the full rollback check's loader and by the platform keys reload, each where it installs the platform key on the chain itself, the last once, from the marker; they choose the chain the platform's records go to and the key the digests in force are signed and checked with, never what a request is allowed; and test hooks the platform chain's verify runs after it took the keys and before it waits for a reload to end (cfg(test))"),
             ("tenancy/spec.rs", 1, "when a tenant route last logged why the egress rule refused a URL, so a flood is written once a window; read by no decision"),
             ("tenant.rs", 21, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), the platform guard (changed through change_memory by the guard reload, and put back by a failed takeover), the keyring lock (held around those changes, changes nothing), and the states built for the other tenants with the locks held while one is built (plan PR 8: a cache of what a tenant's spec and keys give, keyed by those very allocations, so it follows each change of them and changes nothing itself); each tenant's holds, one per name for the process's lifetime (they only refuse a lease or an approval, never allow one); the count of reloads, which only lets a failed build be tried again sooner; the MCP proxy router of a tenant's state, set once when the state is built and before it is kept (its tables are the proxy's, listed under proxy/), never changed; the notifiers and export sinks running for each tenant (plan PR 12: started and stopped by crate::tenancy::workers::reconcile under the lock of forget_unserved, after each change of the tenants in force; they decide nothing, and a state built with others is built again); whether the shutdown took them, after which no reconcile puts workers in place (set and read with their map locked); and the build hook and build count of the tests (cfg(test))"),
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
-            ("vault_signer.rs", 2, "the Vault client's token and its fail-fast state"),
+            ("external_signer/core.rs", 1, "an external signer's fail-fast state"),
+            ("external_signer/vault.rs", 1, "the Vault client's token"),
             ("cloud/aws/creds.rs", 2, "a cloud signer's temporary credentials and how their last refresh went (the field, and the function that locks it): what the server signs in with at the key service, never what the node enforces"),
             ("proxy/label.rs", 6, "requests forwarded (calls allowed, list requests and the rest) whose answers may still arrive, the counter that names the POST holding them, and those one body has answered, claimed, or taken and not relayed yet: they pass on the answer of a call decided in its own term, and decide nothing new"),
             ("proxy/listed.rs", 1, "the tool names each upstream listed: they only narrow what is allowed"),

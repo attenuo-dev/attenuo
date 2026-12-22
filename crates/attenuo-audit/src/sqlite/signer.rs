@@ -1247,13 +1247,7 @@ impl Inner {
         if !self.single.watching() {
             return Ok(());
         }
-        if self.single.ack_pending() {
-            return Err(AuditError::Storage(
-                "the acknowledgement of a single-writer latch is not written into the audit \
-                 log yet; it is written by the next append"
-                    .into(),
-            ));
-        }
+        self.single.refuse_if_ack_pending(Some(tenant))?;
         let chain = ChainRef::of(tenant);
         let (seq, hash) = TenantTx::new(conn, &chain)
             .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?

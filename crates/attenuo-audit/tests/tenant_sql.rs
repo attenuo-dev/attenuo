@@ -462,9 +462,12 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
     (
         "attenuo-audit/src/postgres/enable.rs",
         "platform_snapshot",
-        1,
-        "the store's tenancy state: the marker, whether any tenant chain exists, and the \
-         platform chain's first record and anchor, read in one snapshot",
+        2,
+        "the store's tenancy state: the marker, whether any tenant chain exists, the imported \
+         chains, and the platform chain's first record and anchor, read in one snapshot. And \
+         the two records of one import (the named tenant's first own row and the platform \
+         chain's twin), read in one snapshot with no fence because a node that does not lead \
+         judges an import too",
     ),
     (
         "attenuo-audit/src/postgres/enable.rs",
