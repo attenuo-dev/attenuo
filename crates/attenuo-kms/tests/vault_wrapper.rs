@@ -771,6 +771,9 @@ fn the_start_check() {
     failed(&fx, Kind::CredentialRefused);
 }
 
+/// The warning of a Vault that does not know `associated_data`.
+const IGNORED: &str = "Endpoint ignored these unrecognized parameters: [associated_data]";
+
 /// An older Vault that takes the place of the one the start check saw, and says that it did not
 /// look at the associated data: the unbound key is not given back to be stored.
 #[test]
@@ -779,16 +782,54 @@ fn a_key_vault_did_not_bind_is_refused() {
     let mine = ctx("acme", "dek-1");
     fx.kek.check(soon()).unwrap();
     let (_, wrapped) = fx.wrapped(&mine);
-    fx.vault.ignore_associated_data(Ignores::WithWarning);
-    let e = fx.kek.wrap(&random_key(), &mine, soon()).unwrap_err();
-    assert_eq!(e.kind(), Kind::BadResponse, "{e}");
-    assert!(e.detail().contains("ignored `associated_data`"), "{e}");
-    assert!(fx.kek.rewrap(&wrapped, &mine, soon()).is_err());
+    // The ciphertext is a good one, so nothing but the warning speaks against it.
+    let encrypts = |warning: &str| {
+        let text = format!("vault:v1:{}", STANDARD.encode([7u8; 60]));
+        let body = json!({"data": {"ciphertext": text}, "warnings": [warning]});
+        fx.vault
+            .set_fault(Op::Encrypt, Some(Fault::Raw(200, body.to_string())));
+    };
+    encrypts(IGNORED);
+    for result in [
+        fx.kek.wrap(&random_key(), &mine, soon()),
+        // The key comes back as it should; the new text is what is not bound.
+        fx.kek.rewrap(&wrapped, &mine, soon()),
+    ] {
+        let e = result.unwrap_err();
+        assert_eq!(e.kind(), Kind::BadResponse, "{e}");
+        assert!(e.detail().contains("the wrapped key is not bound"), "{e}");
+    }
     // Another warning is no reason to refuse.
-    let text = format!("vault:v1:{}", STANDARD.encode([7u8; 60]));
-    let body = json!({"data": {"ciphertext": text}, "warnings": ["something else"]}).to_string();
-    fx.vault.set_fault(Op::Encrypt, Some(Fault::Raw(200, body)));
+    encrypts("something else");
     fx.kek.wrap(&random_key(), &mine, soon()).unwrap();
+    fx.kek.rewrap(&wrapped, &mine, soon()).unwrap();
+}
+
+/// The same for a key that comes back: a Vault that did not look at the associated data did not
+/// check whose key it is.
+#[test]
+fn a_key_vault_did_not_check_is_refused() {
+    let fx = Fx::new();
+    let mine = ctx("acme", "dek-1");
+    let (key, wrapped) = fx.wrapped(&mine);
+    let decrypts = |warning: &str| {
+        let body = json!({
+            "data": {"plaintext": STANDARD.encode(key)},
+            "warnings": [warning],
+        });
+        fx.vault
+            .set_fault(Op::Decrypt, Some(Fault::Raw(200, body.to_string())));
+    };
+    decrypts(IGNORED);
+    for e in [
+        fx.kek.unwrap(&wrapped, &mine, soon()).unwrap_err(),
+        fx.kek.rewrap(&wrapped, &mine, soon()).unwrap_err(),
+    ] {
+        assert_eq!(e.kind(), Kind::BadResponse, "{e}");
+        assert!(e.detail().contains("the key is not used"), "{e}");
+    }
+    decrypts("something else");
+    assert_eq!(*fx.kek.unwrap(&wrapped, &mine, soon()).unwrap(), key);
 }
 
 #[test]

@@ -447,6 +447,18 @@ impl Sealed {
 const NOT_BOUND: &str = "Vault answered that it ignored `associated_data`, which Transit takes \
      from Vault 1.13 on, so the wrapped key is not bound to its tenant and id; it is not used";
 
+/// Why a key that Vault gave back without a look at its binding is not used.
+const NOT_CHECKED: &str = "Vault answered that it ignored `associated_data`, which Transit takes \
+     from Vault 1.13 on, so it did not check which tenant and id the key was wrapped for; the \
+     key is not used";
+
+/// Whether the `warnings` of an answer say that `associated_data` was not looked at. Vault names
+/// a parameter it does not know in a warning and goes on without it. The start check refuses
+/// such a Vault; one that says so later took its place since.
+fn ignored_the_binding(warnings: &serde_json::Value) -> bool {
+    warnings.to_string().contains("associated_data")
+}
+
 /// A request body: its JSON and where the one value in it that must not be repeated is.
 struct Body {
     json: Zeroizing<Vec<u8>>,
@@ -591,9 +603,7 @@ impl Key {
         let answer = self.ask("encrypt", Some(&body), by).await?;
         let Data { data, warnings }: Data<Encrypted> = serde_json::from_slice(answer.bytes())
             .map_err(|_| self.bad("the answer has no `data.ciphertext`"))?;
-        // Vault names a parameter it does not know in a warning and goes on without it. The
-        // start check refuses such a Vault; this one took its place since.
-        if warnings.to_string().contains("associated_data") {
+        if ignored_the_binding(&warnings) {
             return Ok(Sealed::Unbound);
         }
         if wrapped_text(&data.ciphertext, version).is_none() {
@@ -638,8 +648,11 @@ impl Key {
         );
         let answer = self.ask("decrypt", Some(&body), by).await?;
         let not_a_key = || self.bad("what it answered is not a key of 32 bytes in base64");
-        let Data { data, .. }: Data<Decrypted<'_>> =
+        let Data { data, warnings }: Data<Decrypted<'_>> =
             serde_json::from_slice(answer.bytes()).map_err(|_| not_a_key())?;
+        if ignored_the_binding(&warnings) {
+            return Err(self.bad(NOT_CHECKED));
+        }
         if data.plaintext.len() != KEY_TEXT_LEN {
             return Err(not_a_key());
         }
