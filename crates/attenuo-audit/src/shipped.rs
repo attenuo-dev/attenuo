@@ -44,6 +44,7 @@ use sha2::{Digest, Sha256};
 use crate::checkpoint::{Anchor, Checkpoint, CheckpointKeys};
 use crate::error::AuditError;
 use crate::export::Export;
+use crate::strict_json::strict_json_values;
 
 /// Value of a shipped checkpoint's `format` field.
 pub const SHIPPED_FORMAT: &str = "attenuo-shipped-checkpoint-v1";
@@ -121,20 +122,21 @@ impl ShippedAnchor {
 ///
 /// # Errors
 ///
-/// [`AuditError::Export`] naming the line when a line with an `anchor` member is not JSON or
-/// not a shipped anchor.
+/// [`AuditError::Export`] naming the line when a non-blank line cannot be read, since it may
+/// hold an anchor (it is not JSON, or [`strict_json`](crate::strict_json) refuses it), or when a
+/// value with an `anchor` member is not a shipped anchor.
 pub fn parse_shipped_anchors(text: &str) -> Result<Vec<(usize, ShippedAnchor)>, AuditError> {
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(values) = line_values(line) else {
-            continue;
+        let at = |e: serde_json::Error| {
+            AuditError::Export(format!("shipped anchors, line {}: {e}", n + 1))
         };
+        let values = strict_json_values(line).map_err(at)?;
         for v in values.into_iter().filter(|v| v.get("anchor").is_some()) {
-            let a: ShippedAnchor = serde_json::from_value(v)
-                .map_err(|e| AuditError::Export(format!("shipped anchors, line {}: {e}", n + 1)))?;
+            let a: ShippedAnchor = serde_json::from_value(v).map_err(at)?;
             out.push((n + 1, a));
         }
     }
@@ -204,8 +206,9 @@ pub struct ShippedLine {
 ///
 /// # Errors
 ///
-/// [`AuditError::Export`] naming the line when a non-blank line is not JSON, or is neither an
-/// envelope nor a checkpoint.
+/// [`AuditError::Export`] naming the line when a non-blank line cannot be read (it is not JSON,
+/// or [`strict_json`](crate::strict_json) refuses it), or is neither an envelope nor a
+/// checkpoint.
 pub fn parse_shipped(text: &str) -> Result<Vec<ShippedLine>, AuditError> {
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
@@ -214,7 +217,9 @@ pub fn parse_shipped(text: &str) -> Result<Vec<ShippedLine>, AuditError> {
         }
         let at =
             |e: String| AuditError::Export(format!("shipped checkpoints, line {}: {e}", n + 1));
-        for mut v in line_values(line).map_err(|e| at(e.to_string()))? {
+        // Usually one value, or several objects written back to back (S3 objects joined with
+        // `cat`, which adds no newline between them).
+        for mut v in strict_json_values(line).map_err(|e| at(e.to_string()))? {
             if v.get("anchor").is_some()
                 && v.get("format").and_then(Value::as_str) == Some(SHIPPED_ANCHOR_FORMAT)
             {
@@ -246,14 +251,6 @@ pub fn parse_shipped(text: &str) -> Result<Vec<ShippedLine>, AuditError> {
         }
     }
     Ok(out)
-}
-
-/// The JSON values of one line: usually one, or several objects written back to back (S3
-/// objects joined with `cat`, which adds no newline between them).
-fn line_values(line: &str) -> Result<Vec<Value>, serde_json::Error> {
-    serde_json::Deserializer::from_str(line)
-        .into_iter::<Value>()
-        .collect()
 }
 
 /// Why [`cross_check`] and [`cross_check_anchors`] refuse a checkpoint or anchor that names a
@@ -509,6 +506,61 @@ mod tests {
         assert_eq!(parse_shipped(bare).unwrap()[0].checkpoint, cp(1));
         assert!(parse_shipped("{\"type\":\"entry\",\"seq\":1}").is_err());
         assert!(parse_shipped("not json").is_err());
+    }
+
+    /// `line` with a member of its first object before the others.
+    fn with_member(line: &str, member: &str) -> String {
+        format!("{{{member},{}", &line[1..])
+    }
+
+    #[test]
+    fn a_shipped_line_reads_one_way_only() {
+        let cp_line = ShippedCheckpoint::new(&cp(7), None).to_line();
+        let anchor = Anchor {
+            through_seq: 3,
+            through_hash: "h3".into(),
+            prune_seq: 5,
+            prune_entry_hash: "h5".into(),
+            previous_through_seq: None,
+            archive_sha256: None,
+            at: "2026-10-23T00:00:00Z".into(),
+            kid: "k1".into(),
+            signature: "sig".into(),
+            tenant: None,
+        };
+        let anchor_line = ShippedAnchor::new(&anchor, None).to_line();
+        let good = format!("{cp_line}{anchor_line}");
+        assert_eq!(parse_shipped(&good).unwrap().len(), 1);
+        assert_eq!(parse_shipped_anchors(&good).unwrap().len(), 1);
+
+        let twice = r#""kid":"k1""#;
+        let reserved = r#""$serde_json::private::RawValue":"{}""#;
+        for (member, why) in [(twice, "duplicate member"), (reserved, "reserved member")] {
+            let cp_bad = with_member(&cp_line, member);
+            let anchor_bad = with_member(&anchor_line, member);
+            for bad in [
+                format!("{cp_line}{cp_bad}"),
+                // Back to back with another object.
+                format!("\n{}{cp_bad}", cp_line.trim_end()),
+                format!("{cp_line}{anchor_bad}"),
+            ] {
+                let err = parse_shipped(&bad).unwrap_err().to_string();
+                assert!(err.contains(", line 2: "), "{err}");
+                assert!(err.contains(why), "{err}");
+            }
+            let err = parse_shipped_anchors(&format!("{cp_line}{anchor_bad}")).unwrap_err();
+            assert!(err.to_string().contains("shipped anchors, line 2"), "{err}");
+            assert!(err.to_string().contains(why), "{err}");
+        }
+        // Nor is a line skipped that cannot be read.
+        let deep = format!("{}{}", "[".repeat(127), "]".repeat(127));
+        for bad in [
+            "not json".to_owned(),
+            with_member(&anchor_line, &format!("\"note\":{deep}")),
+        ] {
+            let err = parse_shipped_anchors(&format!("{cp_line}{bad}")).unwrap_err();
+            assert!(err.to_string().contains("shipped anchors, line 2"), "{err}");
+        }
     }
 }
 

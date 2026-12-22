@@ -46,11 +46,11 @@ Checked against vendor documentation on 2026-12-09 unless marked otherwise.
 
 | Service | Ed25519 | Variant and limits | Where | Source |
 | --- | --- | --- | --- | --- |
-| AWS KMS | Yes. Key spec `ECC_NIST_EDWARDS25519` | `ED25519_SHA_512` with `MessageType` `RAW`: EdDSA per FIPS 186-5 section 7.6 (pure). `ED25519_PH_SHA_512` with `DIGEST`: HashEdDSA, which attenuo's verifiers do not accept. `Message` 1 to 4,096 bytes | All Regions, GovCloud (US) and China (announced 2025-11-07) | [Sign](https://docs.aws.amazon.com/kms/latest/APIReference/API_Sign.html), [key specs](https://docs.aws.amazon.com/us_en/kms/latest/developerguide/symm-asymm-choose-key-spec.html), [announcement](https://aws.amazon.com/about-aws/whats-new/2025/11/aws-kms-edwards-curve-digital-signature-algorithm) |
+| AWS KMS | Yes. Key spec `ECC_NIST_EDWARDS25519` | `ED25519_SHA_512` with `MessageType` `RAW`: EdDSA per FIPS 186-5 section 7.6 (pure). `ED25519_PH_SHA_512` with `DIGEST`: HashEdDSA, which attenuo's verifiers do not accept. `Message` 1 to 4,096 bytes. Read again on 2026-12-22: neither has changed (section 2) | All Regions, GovCloud (US) and China (announced 2025-11-07) | [Sign](https://docs.aws.amazon.com/kms/latest/APIReference/API_Sign.html), [key specs](https://docs.aws.amazon.com/us_en/kms/latest/developerguide/symm-asymm-choose-key-spec.html), [announcement](https://aws.amazon.com/about-aws/whats-new/2025/11/aws-kms-edwards-curve-digital-signature-algorithm) |
 | Google Cloud KMS | Yes. `EC_SIGN_ED25519` | "PureEdDSA mode, which takes raw data as input" (RFC 8032 section 4). Size limit of `data`: not documented that we found | SOFTWARE protection only; not HSM, HSM single-tenant or EXTERNAL | [Algorithms](https://docs.cloud.google.com/kms/docs/algorithms), [asymmetricSign](https://docs.cloud.google.com/kms/docs/reference/rest/v1/projects.locations.keyRings.cryptoKeys.cryptoKeyVersions/asymmetricSign) |
 | Azure Key Vault and Managed HSM | No. RSA, EC P-256, P-256K, P-384, P-521, AES; EC signing ES256, ES256K, ES384, ES512. Neither page names Ed25519, EdDSA or OKP | n/a | n/a | [About keys](https://learn.microsoft.com/azure/key-vault/keys/about-keys), [Managed HSM keys](https://learn.microsoft.com/en-us/azure/key-vault/managed-hsm/about-keys-details) |
 | PKCS#11 3.0 | The standard defines `CKK_EC_EDWARDS` and `CKM_EDDSA` (section titles seen; parameter text not retrieved) | Thales Luna: `CKM_EDDSA` without parameters is pure Ed25519 per RFC 8032 | Depends on the HSM | [PKCS#11 3.0](https://docs.oasis-open.org/pkcs11/pkcs11-curr/v3.0/pkcs11-curr-v3.0.html), [Luna](https://thalesdocs.com/gphsm/luna/7.7.0/docs/network/Content/sdk/mechanisms/CKM_EDDSA.htm) |
-| AWS CloudHSM (Client SDK 5) | Through a vendor mechanism `CKM_CLOUDHSM_EDDSA`, not `CKM_EDDSA` | PureEdDSA with NULL parameters, single-part, at most 16,000 bytes; only `hsm2m.medium` in non-FIPS mode | n/a | [CloudHSM mechanisms](https://docs.aws.amazon.com/cloudhsm/latest/userguide/pkcs11-mechanisms.html) |
+| AWS CloudHSM (Client SDK 5) | Through a vendor mechanism `CKM_CLOUDHSM_EDDSA`, not `CKM_EDDSA` | PureEdDSA with NULL parameters, single-part, at most 16,000 bytes; only `hsm2m.medium` in non-FIPS mode (the page as of 2026-12-06) | n/a | [CloudHSM mechanisms](https://docs.aws.amazon.com/cloudhsm/latest/userguide/pkcs11-mechanisms.html) |
 
 ### Options for services without Ed25519
 
@@ -59,7 +59,7 @@ Checked against vendor documentation on 2026-12-09 unless marked otherwise.
 
 E1 costs: a second `alg` and JWK type with the algorithm bound to the key; an algorithm field or `kid` rule for `ou_sig`, checkpoints and anchors, which is a checkpoint format change behind `min_reader_version` ([ADR-0037](0037-postgres-and-high-availability.md)); DER-to-JOSE conversion of KMS ECDSA signatures (AWS documents DER for `ECDSA_SHA_256`); a new design for the self-test and the secret material, since KMS ECDSA is not known to be deterministic (unverified); P-256 token and checkpoint verification in both SDKs and `audit verify`. The Lean proof is not affected: it models the covering rule, not signatures ([Lean proof](../design/lean-proof.md)). E2 costs Azure and HSM-protected GCP keys.
 
-**Decision: E2.** ES256 is a separate ADR, started when a customer needs Azure or HSM-protected GCP keys. The delegated design below makes it smaller than it was: with token keys made in memory, only the certification and the audit signatures would need ES256 from the KMS, and tokens could stay Ed25519.
+**Decision: E2 for the steps up to plan PR 12, then ES256.** ES256 is a numbered step of the [plan](../design/kms-signer-plan.md) (PR 13), opt-in, with an ADR of its own, ADR-0047, which is not written yet. It serves two needs: tokens signed directly by an AWS KMS key (section 2), and keys in Azure or under Google's HSM protection, which cannot sign Ed25519 at all. It comes last because a second algorithm touches the server, the proxy, both SDKs and `ou_sig`, and because the steps before it can be used without it. For the second need the delegated design makes it smaller: only the certification and the audit signatures would come from the KMS as ES256, and tokens could stay Ed25519.
 
 ## 2. What the key service signs
 
@@ -92,7 +92,7 @@ The most capabilities per hop that fit, in 4,096 bytes and, with a quarter to sp
 | 5 | 6 | 1 | 2 | 0 |
 | 8 | 1 | 0 | 0 | 0 |
 
-An agent granted ten constrained tools that delegates once is over the limit. The first draft said the limit would bite only deep chains; the review was right that it bites ordinary tokens. These measurements gate the decision below: if realistic tokens fit in 4,096 bytes with a quarter to spare, option A stays possible on AWS. Which tokens count as realistic is the owner's call and is not recorded yet.
+An agent granted ten constrained tools that delegates once is over the limit. The first draft said the limit would bite only deep chains; the review was right that it bites ordinary tokens. These measurements were the gate for the decision below: had realistic tokens fitted in 4,096 bytes with a quarter to spare, option A would have stayed possible on AWS. They do not. The maintainers read the agent with ten constrained tools that delegates once (4,923 bytes) as a realistic one, under the owner's accepted answer to question 1. So the gate is decided ("Tokens on AWS" below).
 
 The other messages the keys sign, context framing included (`attenuo-token` and `attenuo-audit` tests):
 
@@ -141,8 +141,28 @@ A separate KMS key for the audit chain gives: a key policy and even an account o
 ### Decision
 
 - **The audit chain is signed directly by a KMS key (A) on every backend.** Checkpoints (at most 225 bytes) and anchors (at most 397) are small, and about one a second at full load. A separate audit key (K) is recommended and optional; without it the issuer's KMS key signs the chain.
-- **Tokens use delegated keys (B) on AWS KMS and GCP KMS**, subject to the PR 1 gate on AWS. On AWS, A for tokens is refused: whether a token can be signed would depend on its size. On GCP and PKCS#11, A for tokens stays available as `token_signing = "direct"` for deployments that want every token in the KMS log and have a low token rate; the default is `"delegated"`.
+- **Tokens use delegated keys (B) on AWS KMS and GCP KMS.** On AWS, A for tokens with Ed25519 is refused: whether a token can be signed would depend on its size. A with ES256 is a planned step ("Tokens on AWS" below). On GCP and PKCS#11, A for tokens stays available as `token_signing = "direct"` for deployments that want every token in the KMS log and have a low token rate; the default is `"delegated"`.
 - **Vault keeps A** as it is. Delegated keys may be offered for Vault later with no new design.
+
+### Tokens on AWS
+
+On 2026-12-22 the owner accepted the recommended answers as a whole, question 1 below (delegated keys on AWS) among them. That covers this point only; the ADR stays `proposed`. The vendor facts here were read on 2026-12-22 from AWS's pages, unless another date is given.
+
+**On AWS the KMS key certifies a token key that lives for one hour, and that key signs the tokens.** This is the default for its own sake, not only because of the size limit:
+
+- **The quota is shared.** `Sign` with elliptic-curve keys has a default quota of 1,000 requests per second for each account and Region, over all such keys and everyone who uses them ([request quotas](https://docs.aws.amazon.com/kms/latest/developerguide/requests-per-second.html)). With direct signing, another team's use can stop minting, and attenuo's tokens can stop theirs.
+- **The audit chain comes first.** Its checkpoints use the same quota, and every tool call depends on them. With delegated keys no token load is in front of them.
+- **The cost.** $0.15 for 10,000 signatures ([pricing](https://aws.amazon.com/kms/pricing/)) is about $3,900 a month at a steady 100 tokens per second.
+
+**What an organisation that wants no signing key outside the HSM gets:** the certifying key never leaves the KMS; every audit checkpoint is signed by a KMS key; the certification of each token key is one entry in the KMS log and one record in the audit log; and taking the role away stops new token keys.
+
+**What it does not get:** single tokens are not in the KMS log, and a token key is in the server's memory. Whoever copies that memory can sign tokens offline, with no log entry. Those tokens verify for as long as the key is trusted: until its `not_after`, plus the longest token lifetime for which it stays in the JWKS, plus the time a verifier caches the JWKS. attenuo's own proxies refuse such a token, since its lease is not in the store. A verifier that checks only the JWKS accepts it. A shorter `delegated_key_lifetime_seconds` makes the window shorter; it does not close it.
+
+**Why not sign a digest.** AWS KMS signs a digest with an Ed25519 key only as Ed25519ph (`ED25519_PH_SHA_512`), and hashes the digest once more itself ([Sign](https://docs.aws.amazon.com/kms/latest/APIReference/API_Sign.html)). JOSE has registered only pure `Ed25519` ([RFC 9864](https://www.rfc-editor.org/rfc/rfc9864.html)), so no standard JWT library would verify such a token. Smaller tokens (S) do not solve it either: a token still grows with its depth and its capabilities.
+
+**Direct signing on AWS is a planned step.** The recommended answer to question 4 had been to wait until a customer needs ES256. The owner then asked for long-term choices and no short first versions, so it is planned instead. The owner has not confirmed that change separately yet. ES256 has none of these limits: the KMS signs a 32-byte digest whatever the size of the token, and JOSE libraries know the algorithm. It is plan PR 13, opt-in, after the delegated AWS and Google backends and PKCS#11, with its design in ADR-0047. The audit chain can stay Ed25519 there, as its messages are small. What the step costs is in section 1 (E1). It also keeps the quota, the cost and the per-token latency above, which is why it is not the default.
+
+**Until then the strict route on AWS is CloudHSM through PKCS#11** (plan PR 10, `token_signing = "direct"`): pure Ed25519 for messages of up to 16,000 bytes. It has two limits of its own: the mechanism is AWS's own (`CKM_CLOUDHSM_EDDSA`), and it works only on `hsm2m.medium` clusters in **non-FIPS** mode ([mechanisms](https://docs.aws.amazon.com/cloudhsm/latest/userguide/pkcs11-mechanisms.html), the page as of 2026-12-06). It is not tried yet. An organisation that must use FIPS mode has no direct route on AWS before PR 13.
 
 ### The delegated key
 
@@ -210,7 +230,7 @@ No health probes (a probe `Sign` costs quota and fills the KMS log). `/readyz` k
 **PKCS#11** (`[issuer.pkcs11]`, cargo feature `pkcs11`, off by default, Linux only):
 
 - The vendor library is code loaded into the process. attenuo opens `module_path` once, checks the open file (regular, owned by root or the server's user, not writable by others), hashes it **from that descriptor** against `module_sha256`, and loads **that descriptor** (`/proc/self/fd/<n>`), so the file checked is the file loaded. A check by path followed by a load by path is refused as a design. Other platforms have no portable way to do this, hence Linux only.
-- The key: `CKK_EC_EDWARDS`, `CKA_SIGN` true, `CKA_SENSITIVE` true, `CKA_EXTRACTABLE` false; public key from `CKA_EC_POINT` (32 raw bytes or a DER OCTET STRING of 32) and `CKA_EC_PARAMS` (edwards25519 OID or name; encodings unverified). `CKM_EDDSA` without parameters. PIN from `pin_path`. A session pool; a call stuck in the library is abandoned at the bound and counted. Adds `cryptoki` (and `libloading`) only with the feature.
+- The key: `CKK_EC_EDWARDS`, `CKA_SIGN` true, `CKA_SENSITIVE` true, `CKA_EXTRACTABLE` false; public key from `CKA_EC_POINT` (32 raw bytes or a DER OCTET STRING of 32) and `CKA_EC_PARAMS` (edwards25519 OID or name; encodings unverified). `CKM_EDDSA` without parameters, or on AWS CloudHSM its own `CKM_CLOUDHSM_EDDSA` with NULL parameters. PIN from `pin_path`. A session pool; a call stuck in the library is abandoned at the bound and counted. Adds `cryptoki` (and `libloading`) only with the feature.
 
 ### Pins, rotation, signature checks
 
@@ -240,7 +260,7 @@ Credentials come from a source named in the config, with every path, role and UR
 
 ### Egress now carries weight
 
-The credential endpoints are link-local addresses, and the credentials they hand out can sign with the organisation's KMS key. A tenant's URLs (webhooks, JWKS URLs, upstreams) are held by `tenancy/egress.rs`, whose `is_public` treats `169.254.0.0/16` as non-public, so a tenant cannot reach them unless the operator lists that range in `egress_allow`. With a cloud signer configured, the server refuses to start when `egress_allow` covers `169.254.169.254`, `169.254.170.2` or `169.254.170.23`. The platform's own URLs are not held by egress (the default tenant's config is the operator's), which the guide states.
+The credential endpoints are link-local addresses, and the credentials they hand out can sign with the organisation's KMS key. A tenant's URLs (webhooks, JWKS URLs, upstreams) are held by `tenancy/egress.rs`, whose `is_public` treats `169.254.0.0/16` as non-public, so a tenant cannot reach them unless the operator lists that range in `egress_allow`. With a cloud signer configured, the server refuses to start when `egress_allow` covers `169.254.169.254`, `169.254.170.2` or `169.254.170.23`, or one of the IPv6 addresses `fd00:ec2::254`, `fd00:ec2::23` (AWS) and `fd20:ce::254` (Google Cloud). The platform's own URLs are not held by egress (the default tenant's config is the operator's), which the guide states.
 
 ## 5. Determinism, checked first
 
@@ -255,7 +275,7 @@ key_arn         = "arn:aws:kms:eu-west-1:<account>:key/<key id>"   # certifies t
 audit_key_arn   = "arn:aws:kms:eu-west-1:<account>:key/<key id>"   # optional; else key_arn
 verify_key_arns = []                         # retired KMS keys still trusted
 expected_kids   = ["<kid>", "<kid>"]         # every KMS key above, required
-token_signing   = "delegated"                # the only value on AWS
+token_signing   = "delegated"                # the only value on AWS until ES256 (plan PR 13)
 delegated_key_lifetime_seconds = 3600
 max_signatures_per_second      = 50
 credentials     = "web_identity"
@@ -321,11 +341,11 @@ What the KMS logs add: one entry per KMS signature, so with a separate audit key
 
 | Fact | Threatens |
 | --- | --- |
-| Which tokens are realistic (sizes measured in section 2) | B for tokens on AWS: if realistic tokens fit with margin, A becomes possible |
 | Determinism of AWS `ED25519_SHA_512`, GCP `EC_SIGN_ED25519`, each HSM's `CKM_EDDSA` | The self-test and `secret_material` as designed; the fallback is ready |
 | GCP `asymmetricSign` size limit | `token_signing = "direct"` on GCP |
 | Whether GCP logs `asymmetricSign` by default or needs data access audit logs | The claim that every KMS signature is logged on GCP; the guide's setup steps |
-| AWS Ed25519 `Sign` counted under the ECC quota of 1,000 per second (our reading of [request quotas](https://docs.aws.amazon.com/kms/latest/developerguide/requests-per-second.html)), and its latency | The limiter defaults; whether direct mode is ever worth offering on AWS |
+| AWS Ed25519 `Sign` counted under the ECC quota of 1,000 per second (our reading of [request quotas](https://docs.aws.amazon.com/kms/latest/developerguide/requests-per-second.html)), and its latency | The limiter defaults; what direct mode with ES256 can carry on AWS |
+| That `CKM_CLOUDHSM_EDDSA` signs attenuo's messages as its page says (not tried; the page was read as of 2026-12-06) | CloudHSM as the strict route on AWS until ES256 |
 | GCP quotas: since 2026-02-16 (in force now) software usage is 6,000,000 tokens per minute per project and Region, 100 tokens per software `asymmetricSign` ([quotas](https://docs.cloud.google.com/kms/quotas)): verified; the per-Region scope for our projects is not | The limiter defaults on GCP |
 | `GetPublicKey` on a disabled AWS key | The rotation runbook's order (kept safe by moving the public key first) |
 | SoftHSM2 or `kryoptic` Ed25519 support | Whether the PKCS#11 PR is testable in CI |
@@ -338,7 +358,7 @@ What the KMS logs add: one entry per KMS signature, so with a separate audit key
 - Good, because the pin, fail-fast and wait rules are moved once into a core, with priority classes and a rate limiter every backend inherits.
 - Bad, because a delegated token key lives in memory for about an hour, and tokens are no longer individually in the KMS log on AWS (and on GCP by default).
 - Bad, because a checkpoint that cannot be signed still stops every tool call within about a thousand calls: the audit class is protected from token load and throttling, not from a KMS outage or a disabled key.
-- Bad, because Azure and HSM-protected GCP keys wait for ES256.
+- Bad, because Azure and HSM-protected GCP keys, and tokens signed directly by AWS KMS, wait for ES256 (plan PR 13).
 - Bad, because delegated keys add a store table, a JWKS built from it, and a certification record.
 - Neutral, because `SignerErrorKind` gains `throttled` and Vault's `429` maps to it (unreleased).
 
@@ -348,8 +368,8 @@ Each plan PR lists its tests and mutation checks ([plan](../design/kms-signer-pl
 
 ## Open questions for the owner
 
-1. **Delegated token keys.** Accept a key in memory for up to an hour (default) in exchange for no size limit, quota or per-token cost? Recommendation: yes on AWS and GCP, with direct mode kept for GCP and PKCS#11.
+1. **Delegated token keys.** Accept a key in memory for up to an hour (default) in exchange for no size limit, quota or per-token cost? Accepted by the owner on 2026-12-22: yes on AWS and GCP, with direct mode kept for GCP and PKCS#11, and planned for AWS with ES256 (section 2, "Tokens on AWS", and question 4).
 2. **Smaller tokens (S).** Take up a token format change on its own merits after PR 1? Recommendation: only if PR 1 shows tokens near the 16 KiB cache limit or HTTP header limits; not for KMS.
 3. **Separate audit key published apart from the JWKS.** Recommend it in the guide as the default setup? Recommendation: yes; it gives the audit chain its own policy, account and log count.
-4. **ES256.** Start now? Recommendation: no; when a customer needs Azure or HSM-protected GCP keys. Delegated keys make it smaller.
+4. **ES256.** Start now? The recommended answer was "when a customer needs it". Changed on 2026-12-22 to a planned step, after the owner asked for long-term choices; the owner has not confirmed the change separately yet. It is plan PR 13, after the other backends, with its design in ADR-0047.
 5. **PKCS#11.** Ship it if no software token in CI supports Ed25519? Recommendation: ship only with a CI-testable token; otherwise keep the PR open until one is found or a customer provides test hardware.
