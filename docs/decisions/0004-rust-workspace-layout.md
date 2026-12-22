@@ -134,7 +134,7 @@ The Consequences hold with "seven crates" read as eight. Source: debt item 2 of 
 
 ### Amendment 2026-12-09: `attenuo-kms`
 
-The decision still stands. A ninth crate, `attenuo-kms`, holds the key wrapping of customer-held encryption keys ([ADR-0040](0040-customer-held-encryption-keys.md), owner decision 5): the `KeyWrapper` interface and its three error classes, the `file` backend and the per-tenant key cache. Later it gets the Vault Transit client, moved from `attenuo-server/src/vault_signer.rs`, and the cloud KMS clients of ADR-0041.
+The decision still stands. A ninth crate, `attenuo-kms`, holds the key wrapping of customer-held encryption keys ([ADR-0040](0040-customer-held-encryption-keys.md), owner decision 5): the `KeyWrapper` interface and its three error classes, the `file` backend and the per-tenant key cache. Later it gets the Vault Transit client, moved from `attenuo-server/src/external_signer/vault.rs`, and the cloud KMS clients of ADR-0041.
 
 - **Why a crate of its own.** The server and the CLI both need it: the CLI opens sealed data offline (`attenuo audit verify --open`), without the server. The KMS clients are I/O and change with the services they talk to, so they stay out of `attenuo-audit`, which keeps the formats and the cryptography of sealing.
 - **Where it sits.** It depends on `attenuo-core` only (canonical JSON for the wrap context, tenant names). Nothing depends on it yet. `attenuo-audit` does not depend on it: the sealing module takes and returns key bytes, and the two meet through plain `[u8; 32]` buffers, so neither crate needs the other. The server and the CLI will depend on both.
