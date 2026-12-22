@@ -381,7 +381,7 @@ fn import_refusal(tenant: &str, why: &KeyLoadError, after: &str) -> ApiError {
 /// takeover; 422 `keys_reload_drops_current` and
 /// `keys_reload_drops_audit_key` without their overrides; 422 `tenant_key_imported`,
 /// `tenant_import_mismatch` or `tenant_import_unrecorded` and 503 `temporarily_unavailable`
-/// (`tenant_import_pending`) for a tenant held for its import ([`crate::tenancy::imports`]).
+/// (`tenant_import_pending`) for a tenant held for its import (`crate::tenancy::imports`).
 /// The 422s are audited as a `deny` in the tenant's chain, or in the platform chain while the
 /// tenant's chain takes no record because its import is not finished.
 /// `admin_action_not_audited`, and nothing changes, when the record cannot be written for a
