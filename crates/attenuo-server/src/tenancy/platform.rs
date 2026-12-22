@@ -851,9 +851,10 @@ pub(crate) fn load_missing_key(s: &crate::state::AppState) -> Result<(), String>
             .tenancy()
             .context("tenancy is on, but the server holds no tenancy")?;
         let read = read_key(tenancy.key_source(), tenancy.platform(), &s.metrics);
-        // From the check to the install, under the lock every change of a tenant's or the
-        // platform's keys takes: none of them can put this key in force elsewhere meanwhile.
-        // Taken after the read, which may wait on Vault.
+        // From the check to the install, under the keyring lock, which every reload of a
+        // tenant's or the platform's keys takes: none of them can put this key in force
+        // elsewhere meanwhile. (The takeover's own install, `finish_step`, takes none: see
+        // there.) Taken after the read, which may wait on Vault.
         let _keyring = s.tenants().lock_keyring();
         if has_key() {
             return Ok(());
@@ -921,6 +922,10 @@ fn finish_step(s: &crate::state::AppState, key: &TakeoverKey) -> anyhow::Result<
                 ),
             })?;
     }
+    // Without the keyring lock. No reload of another term runs now (`Leadership::may_change`),
+    // the takeover's own reloads are done, and a hold only takes keys away. The key's `kid`s
+    // were held from every tenant and the default tenant since the key was read
+    // (`PlatformChain::read_kids`), and the store refuses a key another chain holds.
     install(&*audit, &key.keys)?;
     s.platform_chain().installed(&key.keys);
     if matches!(key.state, TenancyState::Pending(_)) {

@@ -31,8 +31,11 @@
 //! keys (`tenant_import_pending`, `tenant_import_mismatch`, `tenant_import_unrecorded`): no
 //! route and no worker. The hold keeps the digest of the keys read, so nodes with the same key
 //! files report the same digests whether they hold the tenant or serve it
-//! (`crate::cluster_status::tenant_keys_digest`). The next tenants reload, keys reload,
-//! takeover or start checks it again. The store itself refuses every other first record of an
+//! (`crate::cluster_status::tenant_keys_digest`). The next tenants reload, takeover or start
+//! checks it again (its own keys reload cannot be reached: a tenant with no keys has no
+//! routes). A tenants reload checks the tenants it finds with keys too, and holds one whose
+//! import no longer agrees or cannot be read; so does the step that puts keys on a chain
+//! ([`hold_refused`]), for an import that changed after the check. The store itself refuses every other first record of an
 //! imported chain, so a held tenant's import can always still be finished.
 //!
 //! **Imports no tenant with keys stands for.** A start, a takeover and a tenants reload also
@@ -154,14 +157,7 @@ impl Imports {
                 continue;
             };
             return Err(if owner == name {
-                KeyLoadError::Import(
-                    TENANT_KEY_IMPORTED,
-                    format!(
-                        "its key {kid} signed the store it was imported from: give it a new \
-                         signing key of its own, and keep the source's keys out of its key files"
-                    )
-                    .into(),
-                )
+                own_source_key()
             } else {
                 KeyLoadError::Shared(format!(
                     "its key {kid} signed the store tenant `{owner}` was imported from"
@@ -171,24 +167,20 @@ impl Imports {
         let Ok(tenant) = TenantId::parse(name) else {
             return Ok(());
         };
-        let held = |code: &'static str, why: String| {
-            KeyLoadError::Import(code, Unjudged::of(why, Some(keys)))
-        };
         match self.progress(audit, &tenant, unwritten) {
             Ok(ImportProgress::NotImported | ImportProgress::Done(_)) => Ok(()),
             Ok(ImportProgress::Pending { .. }) => match unwritten {
                 Unwritten::Later => Ok(()),
-                _ => Err(held(
+                _ => Err(KeyLoadError::Import(
                     TENANT_IMPORT_PENDING,
-                    "its import records are not written yet: the node that leads writes them"
-                        .into(),
+                    Unjudged::of(
+                        "its import records are not written yet: the node that leads writes them"
+                            .into(),
+                        Some(keys),
+                    ),
                 )),
             },
-            Err(AuditError::Tenancy { code, detail }) => Err(held(code, detail)),
-            Err(e) => Err(held(
-                TENANT_IMPORT_PENDING,
-                format!("its import records could not be checked or written: {e}"),
-            )),
+            Err(e) => Err(held_for(e, keys)),
         }
     }
 
@@ -206,8 +198,9 @@ impl Imports {
         else {
             return Ok(progress);
         };
-        // One completion at a time: the platform chain takes any record, so two runs for one
-        // tenant could both write its twin there. The state is read again under the lock.
+        // One completion at a time: of two runs for one tenant, the store would refuse the
+        // second its records, and the tenant would be held for no reason. The state is read
+        // again under the lock.
         let _writing = writes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -243,20 +236,21 @@ impl Imports {
             .collect()
     }
 
-    /// The tenants of `keyring` with keys that [`check`](Self::check) refuses, with why.
+    /// The tenants of `keyring` with keys that [`check`](Self::check) refuses, with the keys
+    /// refused and why.
     pub(crate) fn check_keyring(
         &self,
         audit: &dyn AuditStore,
         keyring: &Keyring,
         unwritten: Unwritten<'_>,
-    ) -> BTreeMap<String, KeyLoadError> {
+    ) -> BTreeMap<String, Refused> {
         keyring
             .iter()
             .filter_map(|(name, entry)| {
                 let keys = entry.keys().ok()?;
                 let why = self.check(audit, name, &keys, unwritten).err()?;
                 log_held(name, &why);
-                Some((name.clone(), why))
+                Some((name.clone(), Refused { keys, why }))
             })
             .collect()
     }
@@ -322,6 +316,71 @@ fn log_held(name: &str, why: &KeyLoadError) {
     );
 }
 
+/// The hold of a tenant with `keys` whose import does not agree (`e` says so), or could not be
+/// read or finished (any other error): its code, and the digest of `keys` kept.
+pub(crate) fn held_for(e: AuditError, keys: &IssuerKeys) -> KeyLoadError {
+    let (code, why) = match e {
+        AuditError::Tenancy { code, detail } => (code, detail),
+        e => (
+            TENANT_IMPORT_PENDING,
+            format!("its import records could not be checked or written: {e}"),
+        ),
+    };
+    KeyLoadError::Import(code, Unjudged::of(why, Some(keys)))
+}
+
+/// The refusal of keys that hold a key of the tenant's own import.
+pub(crate) fn own_source_key() -> KeyLoadError {
+    KeyLoadError::Import(
+        TENANT_KEY_IMPORTED,
+        "its keys hold a key that signed the store it was imported from: give it a new signing \
+         key of its own, and keep the source's keys out of its key files"
+            .into(),
+    )
+}
+
+/// Keys in force that a tenant may not have, and why.
+pub(crate) struct Refused {
+    /// The keys checked.
+    pub(crate) keys: Arc<IssuerKeys>,
+    /// Why the tenant may not have them.
+    pub(crate) why: KeyLoadError,
+}
+
+/// Hold in `next` each tenant of `refused` that still has the keys refused there: no keys, and
+/// why. A tenant given other keys since they were checked was checked by the reload that gave
+/// them. The tenants held.
+pub(crate) fn hold_in(next: &mut Keyring, refused: BTreeMap<String, Refused>) -> Vec<String> {
+    let mut held = Vec::new();
+    for (name, Refused { keys, why }) in refused {
+        let Some(entry) = next.get(&name) else {
+            continue;
+        };
+        if !entry.keys().is_ok_and(|k| Arc::ptr_eq(&k, &keys)) {
+            continue;
+        }
+        let entry = entry.replaced(entry.issuer_url().to_owned(), Err(why));
+        next.insert(name.clone(), Arc::new(entry));
+        held.push(name);
+    }
+    held
+}
+
+/// Hold each tenant of `refused`, whose chain refused its keys as they were put on it
+/// ([`crate::state::install_chain_keys`]): its import stopped agreeing after it was checked,
+/// or could not be read. With its keys left in the keyring it would be served with a chain
+/// nothing signs. Takes keys away only, so whatever the term. The caller holds the keyring
+/// lock, and brings the workers in line after ([`crate::tenancy::forget_unserved`]).
+pub(crate) fn hold_refused(s: &AppState, refused: BTreeMap<String, Refused>) {
+    if refused.is_empty() {
+        return;
+    }
+    let mut next = (*s.tenants().keyring()).clone();
+    hold_in(&mut next, refused);
+    s.leadership
+        .hold_memory(|c| s.tenants().replace_keyring(c, Arc::new(next)));
+}
+
 /// What the path that runs on this task does with import records that are not written: the
 /// reloads of a takeover leave them to its last step, every other reload writes them.
 pub(crate) fn unwritten_of<'a>(
@@ -359,20 +418,7 @@ pub(crate) fn finish_takeover(s: &AppState) -> Result<(), String> {
     if !held.is_empty() {
         let _keyring = s.tenants().lock_keyring();
         let mut next = (*s.tenants().keyring()).clone();
-        let mut taken = Vec::new();
-        for (name, why) in held {
-            // An entry changed meanwhile was checked by the reload that changed it.
-            let same = matches!(
-                (next.get(&name), checked.get(&name)),
-                (Some(a), Some(b)) if Arc::ptr_eq(a, b)
-            );
-            if same {
-                let refused =
-                    checked[&name].replaced(checked[&name].issuer_url().to_owned(), Err(why));
-                next.insert(name.clone(), Arc::new(refused));
-                taken.push(name);
-            }
-        }
+        let taken = hold_in(&mut next, held);
         s.leadership
             .change_memory(|c| s.tenants().replace_keyring(c, Arc::new(next)))
             .map_err(|e| format!("the held tenants could not be put in force: {}", e.detail))?;
@@ -388,9 +434,13 @@ pub(crate) fn finish_takeover(s: &AppState) -> Result<(), String> {
 /// Before the server appends a record of its own to the chain of `tenant` for a change that
 /// needs no keys of it (a retire, a reused name): write the records of an import that waits
 /// for them, which the store takes first. Nothing for any other tenant. A failure is logged,
-/// and the append that follows is refused by the store.
+/// and the append that follows is refused by the store. While a takeover holds its records
+/// back it writes nothing: that takeover may still be refused.
 pub(crate) fn finish_before_record(s: &AppState, tenant: &TenantId, now: OffsetDateTime) {
     let Some(tenancy) = s.tenancy() else { return };
+    if crate::cluster_status::holding(s) {
+        return;
+    }
     let audit = &**s.unscoped_audit();
     let write = Unwritten::Write(now, &tenancy.import_writes);
     if let Err(e) = Imports::read(audit).and_then(|i| i.progress(audit, tenant, write)) {

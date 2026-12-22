@@ -411,10 +411,10 @@ pub async fn reload_keys(
                 crate::tenancy::key_reload::lock_for_platform_keys(state, &new_kid_set);
             // A key of the platform chain is never the default tenant's: the platform chain
             // signs with a key of its own only (D2 of the tenancy design), at a takeover too.
-            if let Some(kid) = crate::tenancy::key_reload::platform_kids_held(state)
-                .intersection(&new_kid_set)
-                .next()
-            {
+            // A takeover has read that key and may not have installed it yet.
+            let mut of_platform = crate::tenancy::key_reload::platform_kids_held(state);
+            of_platform.extend(state.platform_chain().read_kids());
+            if let Some(kid) = of_platform.intersection(&new_kid_set).next() {
                 return Ok(Err(ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "tenant_key_shared",

@@ -377,7 +377,7 @@ impl Guard<'_> {
             return Ok(Some(format!(
                 "tenant `{}`: {NAME_RETIRED}: the confirmation in [tenancy] reuse_names is \
                  current; a retired name is served again by a tenants reload \
-                 (`POST /admin/tenants/reload`), not at a start",
+                 (`POST /admin/tenants/reload`), not at a start or a takeover",
                 dir.name
             )));
         };
@@ -669,7 +669,9 @@ pub(crate) fn at_reload(
         reuse: &reuse,
         now,
         keys_of,
-        reuse_records: Some(reuse_records),
+        // A takeover may still be refused for its digests: its reload writes no record, and
+        // the reuse waits for the next tenants reload.
+        reuse_records: (!crate::cluster_status::holding(s)).then_some(reuse_records),
     }
     .run(&dirs)
     .map_err(|why| {

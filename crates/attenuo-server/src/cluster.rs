@@ -634,11 +634,11 @@ impl Leadership {
 
     /// Run `hold`, a change that only takes keys away (a tenant held because the full
     /// rollback check could not judge its chain under its keys at a reconnect,
-    /// `crate::tenancy::hold_tenants`), whatever the term: a hold never adds a key or a
+    /// `crate::tenancy::hold_tenants`; or because its import refused its chain the keys,
+    /// `crate::tenancy::imports::hold_refused`), whatever the term: a hold never adds a key or a
     /// tenant, so a request of another term cannot loosen what the node enforces through it,
     /// and the node must hold the tenant whether it leads or not. One change at a time, as
     /// [`change_memory`](Self::change_memory).
-    #[cfg(feature = "postgres")]
     pub(crate) fn hold_memory<R>(&self, hold: impl FnOnce(&Changing<'_>) -> R) -> R {
         let _one = self
             .changing
