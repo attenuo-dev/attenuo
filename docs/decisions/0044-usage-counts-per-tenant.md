@@ -61,11 +61,11 @@ Counts per tenant matter only to someone who runs more than one tenant, and that
 1. `[tenancy] enabled = true` is accepted (step 13c-8 of the [tenancy design](../design/tenancy-enable-and-import.md)).
 2. A hosted version is planned, or a user who runs several tenants asks for counts.
 
-Until then, `attenuo audit export` with `--tenant` and `--kind` can answer a one-off question with tenancy on, and `tenant_decisions_total` shows a trend. Waiting loses little: counts for old days can be made from the chain as long as its records are kept.
+Until then, `attenuo audit export` with `--tenant` and `--kind` can answer a one-off question with tenancy on, and `tenant_decisions_total` shows a trend. Waiting loses little: when it is turned on, the job counts the tenant's own records that are still in the store (section 3).
 
 ### 2. What is counted
 
-A fixed list of six counts (proposed names). Each one depends only on a record's `kind` and `decision`. Both stay clear under ADR-0040 section 1, so no key is needed.
+A fixed list of six counts (proposed names). The first five depend only on a record's `kind` and `decision`. The sixth also needs the ids of the usage records. All of these stay clear under ADR-0040 section 1, so no key is needed.
 
 | Count | Records counted | Meaning | Recommended use |
 |---|---|---|---|
@@ -100,13 +100,13 @@ Step 3 makes it safe to repeat. If the server dies before the commit, the next p
 
 **The table (proposed: `usage_days`).** One row per tenant and day: `tenant`, `day`, `from_seq`, `through_seq`, `through_hash`, the six counts, `state` (`open` or `closed`), and the id and `seq` of the closing record. The open row is also the job's position. A closed row never changes; a trigger refuses it, as for other append-only rows. It needs a migration, number to be assigned.
 
-**Failover.** Counts, positions and chains are in the same database. A new leader reads the open row and goes on. If a failover loses the newest commits, it loses records and their counts together, so the two still agree.
+**Failover.** Counts, positions and chains are in the same database. A new leader reads the open row and goes on. If a failover loses the newest commits, it loses records and their counts together, so the two still agree. This, or a restore of a backup, can also lose the closing of a day. That day is then closed again, with another record and maybe other numbers. So a billing system keeps the `record_id` it used, and compares it before it relies on an old answer.
 
 **Prune.** The counts of a closed day stay after its records are pruned. A prune must therefore not pass the last closed day. This is one more prune guard (proposed code: `usage_behind`), like today's `export_behind` in `crates/attenuo-audit/src/prune.rs`. By default nothing younger than 90 days can be pruned (`min_age_seconds`, [configuration](../reference/config.md)), so in normal use it never blocks. Today only the default chain has prune routes: a `tenant.toml` with `[audit.retention]` is refused (`crates/attenuo-server/src/tenancy/spec.rs`).
 
 **Removing a tenant.** If a tenant's data is removed ([ADR-0043](0043-removing-a-tenants-data.md)), its rows here go too, by the same rules as its other tables. Whoever sends invoices reads the last closed days before that. The step that lands second adds this table to the removal's list, and that ADR's list test fails until it does.
 
-**Where counting starts.** At the head of the chain when the feature is turned on. The first day is marked `partial`. Records that came in with `attenuo tenant import` are not counted: they were used somewhere else.
+**Where counting starts.** At the oldest record of the tenant that the store still holds (owner decision 8). The first day is marked `partial`, since older records may be pruned. After the feature was off, the job goes on from its saved position. If a prune has passed that position in the meantime, it starts at the oldest record left, and that day is `partial` too. Records that came in with `attenuo tenant import` are not counted: they were used somewhere else.
 
 ### 4. The daily record
 
@@ -130,7 +130,7 @@ What this does **not** prove: that the server wrote a record for everything it d
 - A record belongs to the range of `seq` numbers that holds it, and ranges never overlap. The first record dated on a later UTC day starts the new day's range.
 - A record's time is taken when the request is handled, before the commit. So a record dated 23:59:59.9 can land just after one dated 00:00:00.1. It counts in the new day. It is counted once, and the range in the closing record shows where.
 - If no new record arrives, the job closes the day five minutes after midnight UTC (proposed).
-- A closed day is never opened again. A record that arrives later counts in the open day.
+- The server never opens a closed day again. Only a lost commit or a restore can undo a closing (section 3). A record that arrives later counts in the open day.
 - After a takeover the new leader's clock decides. On Postgres a node does not take over when its clock is more than `max_clock_skew_ms` from the database's (configuration page), so a boundary can move by about that much.
 - **Known limit.** If the clock jumps far ahead, the open day gets a future date, and later records stay in it. No count is lost, but the date is wrong. The job logs an error and shows it in the answer. Repairing the date is not designed here.
 
@@ -225,7 +225,7 @@ The switch is `[usage] enabled` (proposed), `false` by default, in the platform'
 - Good, because it needs no second transaction: on Postgres an append already locks the chain's head row (`read_head` in `crates/attenuo-audit/src/postgres/tenant_chain.rs`), and the counter could be written under that lock.
 - Bad, because it adds a statement to the write path. SQLite can share it across a batch of records. On Postgres an append commits its own record (`append_with` in `crates/attenuo-audit/src/postgres/log.rs`), so each append would pay it.
 - Bad, because it is a second copy of what the chain says. `run_span_counts` shows the price: that count needed a check in each write, a repair at open, a check in verify and backup, and a test that finds every writer (`crates/attenuo-audit/src/sqlite/span_counts.rs`). Its first version, with a trigger per row, made large results slower (performance page, "Span counts in the lease store"). Unlike this case, it removed a large read from the hot path.
-- Bad, because it starts from zero: days before it was turned on cannot be filled in.
+- Bad, because it starts from zero. Older days could only be filled in by counting the chain, which is option E's work again.
 
 ### D. A signed daily record alone
 
@@ -256,6 +256,7 @@ The switch is `[usage] enabled` (proposed), `false` by default, in the platform'
 5. **For how long must a number be provable?** Recommended: **as long as the operator keeps the archive files.** Example: acme disputes March in the following December, and March was pruned in September. With the archive, both sides count the file and agree. Without it, there is only the saved row. The other choice is a separately signed statement per day, kept forever, which is a new signed format.
 6. **Is UTC right for every tenant?** Recommended: **yes, UTC only.** Example: a call at 02:00 on 1 April in Mumbai is 20:30 on 31 March in UTC, so it is on March's bill. One rule for all is easier to check than one per tenant.
 7. **May counting hold back a prune?** Recommended: **yes.** Example: the job has been failing since 3 March and the operator prunes through 10 March. The prune is refused with a clear code. If it were allowed, seven days of counts could never be made again.
+8. **When it is turned on, are older days counted?** Recommended: **yes, as far back as the store has records.** Example: a team turns this on in June and has records since March. With "yes": March, April and May appear too, and the first run reads three months of log once. With "no": the counts start in June, and the first run is short.
 
 ## Facts not verified
 

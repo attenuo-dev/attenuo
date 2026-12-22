@@ -2,7 +2,7 @@
 
 - Status: proposed, with [ADR-0045](../decisions/0045-saml-and-scim-for-console-operators.md). Nothing is built. Nothing is built before the owner has answered the decisions in ADR section 10.
 - Date: 2026-12-22. Base: schema 21.
-- Shape: no SAML in attenuo, a tested bridge guide instead; a small SCIM endpoint that can block a console account and end its sessions, and can never give a role; off by default.
+- Shape: no SAML in attenuo, a tested bridge guide instead; a small SCIM endpoint that can block a console account and end its sessions, or lift that block, and can never give a role; off by default.
 - Builds on: [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) section 9 and PR 14 to PR 16 of the [multi-tenancy plan](multi-tenancy-plan.md) (console sign-in, sessions, step-up, revocation).
 
 The plan assumes the recommended answer to each owner decision. If decision 3 is "no", only PR 1 is built. If decision 5 is "yes" (groups set roles), this plan does not cover it, and the ADR must be changed first. New names (config keys, tables, codes, routes) are proposals.
@@ -56,9 +56,9 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
 
 ### PR 3. Config and the login rule. Security-marked.
 
-- **Scope.** `[admin_ui.scim]` parsed and checked, still refused at start: `listen`, `name`, one or two `token_sha256`, `join_claim`, `unknown_accounts` (required, no default), TLS. It needs `[admin_ui.oidc]`. `email`, `preferred_username`, `upn` and the claims about the token (such as `iss`, `aud`, `exp`) are refused as `join_claim`; `sub` is allowed. The callback and the step-up read the claim and apply the rule table of ADR section 6. New codes `console_account_inactive` and `console_account_unknown`, in `ERROR_CODES` and the docs table. The settings that decide who may sign in join the cluster's `console_roles` digest, so nodes with different values are noticed.
-- **Tests.** Each row of the rule table, for a sign-in and for a step-up. An ID token without the claim, with a list, or with an empty value is refused. A session without `external_id` ends under `"refuse"`. A token digest equal to that of an admin token or operator refuses to start. The reload swaps the digests: the old token stops, the new one works. Break-glass token login still works when every account is inactive.
-- **Mutations.** Read a missing claim as "unknown, allow". Compare without case. Apply the rule at sign-in only. Accept `email` as `join_claim`.
+- **Scope.** `[admin_ui.scim]` parsed and checked, still refused at start: `listen`, `name`, one or two `token_sha256`, each with an optional expiry, `join_claim`, `unknown_accounts` (required, no default), TLS. It needs `[admin_ui.oidc]`. `email`, `preferred_username`, `upn` and the claims about the token (such as `iss`, `aud`, `exp`) are refused as `join_claim`; `sub` is allowed. The callback and the step-up read the claim and apply the rule table of ADR section 6. New codes `console_account_inactive` and `console_account_unknown`, in `ERROR_CODES` and the docs table. The settings that decide who may sign in join the cluster's `console_roles` digest, so nodes with different values are noticed.
+- **Tests.** Each row of the rule table, for a sign-in and for a step-up. An ID token without the claim, with a list, or with an empty value is refused. The first start with SCIM on, or with another `join_claim`, ends each session without `external_id`, under `"refuse"` and `"allow"` alike. A token digest equal to that of an admin token or operator refuses to start. The reload swaps the digests: the old token stops, the new one works. Break-glass token login still works when every account is inactive.
+- **Mutations.** Read a missing claim as "unknown, allow". Compare without case. Apply the rule at sign-in only. Keep old sessions under `"allow"`. Accept `email` as `join_claim`.
 - **Must not break.** The flow and step-up tests of `console_oidc` pass with no edits.
 
 ### PR 4. The SCIM routes. Security-marked.

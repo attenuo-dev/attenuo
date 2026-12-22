@@ -6,7 +6,7 @@ consulted: []
 informed: []
 ---
 
-# ADR-0045. SAML and SCIM for console operators: no SAML in attenuo, a tested OIDC bridge guide instead; a small SCIM endpoint that can only take console access away, one connection for the one console provider, on a listener of its own
+# ADR-0045. SAML and SCIM for console operators: no SAML in attenuo, a tested OIDC bridge guide instead; a small SCIM endpoint that can block a console account or lift a block and can never give a role, one connection for the one console provider, on a listener of its own
 
 ## Context and Problem Statement
 
@@ -65,7 +65,7 @@ Login:
 Removing access:
 
 - **B1. Nothing new.** Short sessions, the revoke route, a checklist in the guide.
-- **B2. A small SCIM endpoint that can only take access away.**
+- **B2. A small SCIM endpoint that can block an account, lift that block, and nothing more.**
 - **B3. Full SCIM**, with groups, bulk, sorting and all filters.
 - **B4. OIDC back-channel logout.** The IdP calls attenuo when a login session ends.
 - **B5. attenuo asks the IdP again** during a session, with a refresh token.
@@ -102,13 +102,24 @@ If the owner later says yes to A2, it needs its own ADR. That ADR starts from th
 
 **A3 is never built.** A login that starts at the IdP answers no question attenuo asked. So a stolen or planted answer cannot be told apart from a real one by the check that OIDC `state` gives us today.
 
-### 3. SCIM: only for taking access away
+### 3. SCIM: a block, never a role
 
 A SCIM row says one thing: this account **may** sign in, or **may not**. It never says what the account can do.
 
 - **Roles still come only from ID token claims.** `roles`, `groups` and `entitlements` in a SCIM request are ignored and not stored.
 - A row that says "active" gives nothing by itself. The person still needs a login at the IdP and a claim that maps to a role.
-- So the worst a stolen SCIM token can do is block operators, read the list of accounts, and set a blocked account to active again. The IdP still refuses a person it has disabled. Admin tokens keep working, so nobody is locked out for good.
+- Admin tokens keep working whatever SCIM says, so nobody is locked out for good.
+
+**What a stolen SCIM token can do.** It can:
+
+- block every operator, and end their sessions;
+- read the list of accounts and user names;
+- lift a block. This matters when the person can still sign in at the provider: they were taken out of the SCIM app but not disabled, or a bridge still has a login session for them (section 1);
+- add an account the IdP never assigned, which `unknown_accounts = "refuse"` would have stopped. That person still needs a login and a claim that maps to a role;
+- fill the table, so that no new operator can be added;
+- make records in the platform chain, which is never pruned, by switching an account back and forth. The call limit bounds how fast.
+
+It can not give a role, and can not reach any other route.
 
 This leaves one case open. If Priya moves to another team but stays in the company, her old groups stay in her session until it ends or until a step-up. Her step-up actions stop at the next step-up. Her reads go on. Section 10, decision 5, is about this.
 
@@ -147,7 +158,7 @@ unknown_accounts = "refuse"     # or "allow"; no default
 ```
 
 - **Listener.** An IdP in the cloud must be able to call this address. The console and the admin API must not be opened for that. So SCIM has its own listener that serves `/scim/v2/` and nothing else. Off loopback it needs TLS, at the listener or at a proxy the operator names.
-- **Token.** Only its SHA-256 is in the config, as for `[[admin.operators]]`. It works on this listener only. No other token works there. `POST /admin/operators/reload` would read the digests again, so a leaked token can be stopped without a restart.
+- **Token.** Only its SHA-256 is in the config, as for `[[admin.operators]]`. It works on this listener only. No other token works there. `POST /admin/operators/reload` would read the digests again, so a leaked token can be stopped without a restart. Each entry can have an expiry, as `[[admin.operators]]` entries do with `expires_at`; the shape of the key is left to the plan.
 - **Table.** `console_accounts (id, issuer, external_id, user_name, state, created_at, updated_at)`, unique on `(issuer, external_id)`; `state` is `active`, `inactive` or `deleted`. It is a platform table like `console_sessions`. `console_sessions` gets one more column, `external_id`. **This needs a migration, number to be assigned.**
 - **Deleted rows stay**, as `deleted`. If the row were removed, the block would go with it. A later create with the same `externalId` sets it to `active` with a new SCIM id.
 
@@ -163,7 +174,9 @@ The login rule, with SCIM on:
 
 **No race.** On Postgres, the callback already takes the `console_sessions` lock before it makes a session (`console_finish_sign_in` in `crates/attenuo-audit/src/postgres/console.rs`). It will read the account row under that lock, and the deactivate takes the same lock. So either the session is made first and then deleted, or the callback sees `inactive`. SQLite runs one write at a time. This is why SCIM must not call today's revoke: it does not have to cancel everybody's logins in progress.
 
-A session made before SCIM was on has no `external_id`. With `unknown_accounts = "refuse"` it ends, and the person signs in again.
+A session made before SCIM was on has no `external_id`, so a deactivate could not find it. So the first start with SCIM on, or with another `join_claim`, ends every session that has none, whatever `unknown_accounts` says. Those people sign in again.
+
+**Turning SCIM off lifts every block.** Without the section, nobody reads the account rows, and a blocked person whose IdP login still works can sign in. The server warns at start when blocked rows are left (plan PR 4). In the first version no admin route lists or unblocks accounts. An admin who must let someone in while the IdP is wrong uses an admin token, or turns SCIM off for everybody.
 
 ### 7. Which parts of SCIM
 
@@ -193,7 +206,7 @@ So "no PATCH and no filters" would be too small to work. Both are here in the sm
 1. A SCIM call gives a role, on the platform or in a tenant.
 2. A SCIM token works on the admin, console or main listener, or any other token works for SCIM.
 3. A SCIM call changes an account of another issuer. If tenants get their own connection later: tenant A's token reads or changes anything of tenant B.
-4. A deactivated or deleted account gets a session, also when its login was already in progress.
+4. While SCIM is on, a deactivated or deleted account gets a session, also when its login was already in progress.
 5. A value attenuo does not understand is read as "active".
 6. A SCIM call changes `[admin] token` or `[[admin.operators]]`.
 7. A deactivate that failed answers success.
@@ -208,6 +221,7 @@ So "no PATCH and no filters" would be too small to work. Both are here in the sm
 6. **Wait for tenancy?** Recommended: **no.** Example: a company with one attenuo and no tenants wants SCIM next month. Nothing in this design needs tenancy, so it does not have to wait. Only the schema change must take its turn, because one schema change is in work at a time.
 7. **The IdP must be able to call attenuo. Is that acceptable?** Recommended: **yes, on a port of its own and off by default.** Example: a hospital allows no calls from the internet. It leaves SCIM off, sets `session_max_hours = 1`, and Priya's reading ends within an hour. If several users are like this, build B5.
 8. **Who gives us test accounts at real IdPs?** Recommended: **the owner opens test tenants before the feature stops being called experimental.** Example: our fake IdP sends `active: false` and all tests pass, but a real IdP sends it in another shape. Only a real tenant shows that.
+9. **May the IdP lift a block, or only an attenuo admin?** Recommended: **the IdP may.** Example: Priya was blocked by mistake, and the IdP team puts her back. With "the IdP may": she signs in after the next sync, but a stolen SCIM token could lift a block too. With "only an admin": a stolen token cannot, but every mistake and every returning employee needs an attenuo admin, and a new admin route.
 
 ### Consequences
 
