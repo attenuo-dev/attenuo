@@ -198,6 +198,8 @@
   - [Security review, pass 44](research/security-review-2026-12-22-pass44.md)
   - [Security review, pass 45](research/security-review-2026-12-22-pass45.md)
   - [Security review, pass 46](research/security-review-2026-12-22-pass46.md)
+  - [Security review, pass 47](research/security-review-2026-12-22-pass47.md)
+  - [Security review, pass 48](research/security-review-2026-12-22-pass48.md)
 - [Open-source project practices](research/oss-project-practices.md)
 - [Secret scan of the full history, 2026-11-05](research/secret-scan-2026-11-05.md)
 - [CI minutes, 2026-11-05](research/ci-minutes-2026-11-05.md)
