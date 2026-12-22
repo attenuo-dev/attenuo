@@ -1,6 +1,6 @@
 # Cloud KMS and HSM signers: plan
 
-- Status: proposed, with [ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md). Built: PR 2a. Revised 2026-12-09 after an architecture review.
+- Status: proposed, with [ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md). Built: PR 1, PR 2a. Revised 2026-12-09 after an architecture review.
 - Date: 2026-12-09. Base: `main` at a5861082.
 - Shape: the KMS key signs the audit chain directly and certifies short-lived token keys made in memory; AWS KMS, Google Cloud KMS and PKCS#11 behind a backend-neutral core with priority classes and a rate limiter; hand-written HTTP clients; credentials from workload identity through one shared provider per connection.
 - Builds on: [ADR-0035](../decisions/0035-external-signer.md) and its Vault backend, [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) for tenant keys.
@@ -71,6 +71,11 @@ PR 12 (docs, runbooks, live runs) last
 - **Scope.** A test in `attenuo-token` that builds tokens over a grid (depth 1, 2, 3, 5, 8; 1, 5, 10, 20, 50 capabilities; plain and with one `one_of` constraint) and an approval token, and writes the table of JWS signing-input sizes, replacing the estimate in ADR section 2. It asserts checkpoint, anchor, `ou_sig`, certification and self-test messages are under 256 bytes.
 - **Gate.** If realistic tokens (owner's call on what is realistic, recorded in the ADR) fit in 4,096 bytes with a quarter to spare, the ADR is revised to offer direct mode on AWS; otherwise delegated keys stand.
 - **Must not break.** Nothing; it adds a test.
+- **As built.** `crates/attenuo-token/tests/signing_input_sizes.rs`, with the recorded sizes in `tests/fixtures/signing-input-sizes.txt` (its header says how to write them again), and `crates/attenuo-audit/tests/signed_message_sizes.rs` for the audit log's messages, which `attenuo-token` cannot reach. The tables are in ADR section 2. The gate is not decided: what counts as a realistic token is the owner's call. Where the build differs from the scope:
+  1. Not every message is under 256 bytes. Self-test, secret material and checkpoints are. A prune anchor is up to 397 bytes. `ou_sig` covers the capabilities of hop 0 and grows with them (6,850 bytes at 50 constrained capabilities); delegated keys sign it locally, direct mode asks the key service.
+  2. The certification statement does not exist yet: PR 3 measures it.
+  3. Also measured: the delivery rows, key ceilings and records of the digests in force that a Postgres store signs with the same key as checkpoints. The last grows with the number of tenants and passes 4,096 bytes at 19 tenants, which PR 6 and PR 9a have to handle on AWS.
+  4. The grid also gives the largest capability count that fits in 4,096 and in 3,072 bytes at each depth.
 
 ### PR 2a. Move the core out of the Vault backend (refactor)
 
