@@ -175,8 +175,15 @@ fn run(cut: Cut, store: &PostgresLeaseStore, account: &str, group: &str) -> usiz
     }
 }
 
-/// The advisory lock that stops a transaction of the test right before its commit.
-const GATE: &str = "SELECT pg_catalog.pg_advisory_xact_lock(220022)";
+/// The advisory lock that stops a transaction of the test right before its commit. Its key is
+/// the schema's own: these locks are the whole database's, and tests that shared one would wait
+/// for each other.
+fn gate_lock(schema: &Schema) -> String {
+    format!(
+        "pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('{}', 0))",
+        schema.config.schema
+    )
+}
 
 /// Stop a transaction that wrote a row of `table` in the way `event` says right before its
 /// commit, while the gate is held.
@@ -185,9 +192,10 @@ fn stop_before_commit(schema: &Schema, table: &str, event: &str) {
         .admin
         .execute_batch(&format!(
             "CREATE FUNCTION test_gate() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
-             PERFORM pg_catalog.pg_advisory_xact_lock(220022); RETURN NULL; END $$; \
+             PERFORM {}; RETURN NULL; END $$; \
              CREATE CONSTRAINT TRIGGER test_gate AFTER {event} ON {table} \
-             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_gate();"
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_gate();",
+            gate_lock(schema)
         ))
         .unwrap();
 }
@@ -206,7 +214,7 @@ fn overlap<A: Send, B: Send>(
     stop_before_commit(schema, table, event);
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let held = hold(scope, &gate, GATE.into(), true);
+        let held = hold(scope, &gate, format!("SELECT {}", gate_lock(schema)), true);
         let x = scope.spawn(|| first(&a));
         assert!(
             wait_blocked(&schema.admin, held.pid, 1, || x.is_finished()),
