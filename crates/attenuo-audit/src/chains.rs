@@ -610,7 +610,7 @@ pub(crate) fn check_import(
     if let Some(e) = import
         .entries
         .iter()
-        .find(|e| e.record.format_version() != attenuo_core::RECORD_FORMAT_FIRST)
+        .find(|e| e.format_version() != attenuo_core::RECORD_FORMAT_FIRST)
     {
         return refuse(format!(
             "the record at seq {} is of a record format past the first",

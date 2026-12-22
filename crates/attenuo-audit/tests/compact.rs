@@ -96,6 +96,7 @@ fn prune_record(arguments: &Value) -> DecisionRecord {
         tenant: None,
         tenancy: None,
         access: None,
+        encryption: None,
     }
 }
 

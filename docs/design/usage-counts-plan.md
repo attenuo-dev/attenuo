@@ -1,17 +1,17 @@
 # Usage counts per tenant: plan
 
-- Status: proposed, with [ADR-0044](../decisions/0044-usage-counts-per-tenant.md). Nothing is built, and nothing starts until the owner decides.
+- Status: proposed, with [ADR-0044](../decisions/0044-usage-counts-per-tenant.md). The owner's answers are recorded there (2026-12-22): it waits. Nothing is built, and nothing starts until tenancy is on and a hosted version or a user needs the counts.
 - Date: 2026-12-22. Base: `main` at schema 21.
 - Shape: a background job counts each tenant's audit chain into one small table, one row per tenant and UTC day; a day closes with one record in the tenant's own chain; read by admin routes and the CLI; off by default.
 - Builds on: [ADR-0036](../decisions/0036-audit-export-to-siem.md) (a follower with a stored position), [ADR-0015](../decisions/0015-audit-retention.md) (the prune and its guards), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) (a chain per tenant), [ADR-0040](../decisions/0040-customer-held-encryption-keys.md) (which fields stay clear).
 
-The reasons are in the ADR. This plan assumes its recommended answer to each owner decision. Another answer to decision 5 (a signed statement kept forever) adds a PR. Another answer to decision 3 changes PR 1. All names of tables, routes, commands, config keys and codes below are proposed.
+The reasons are in the ADR. This plan follows the owner's answers. Two points are open and are settled before the first PR: whether a read of all counts leaves a record (ADR section 7), and how a wrong date is repaired after a clock jump (ADR section 5). All names of tables, routes, commands, config keys and codes below are proposed.
 
 ## 1. What must be there first
 
 | Needed | Why | Blocks |
 |---|---|---|
-| An owner decision, and a real need (ADR-0044 section 1) | Nobody can use this today | all |
+| A real need: a hosted version or a user who asks (ADR-0044 section 1) | Nobody can use this today | all |
 | Tenancy step 13c-8 ([tenancy design](tenancy-enable-and-import.md), section 4.10) | `[tenancy] enabled = true` is refused until then, so there is no second tenant to count | PR 3 and later |
 | Sealed audit records ([byok plan](byok-plan.md), PR 5) | Not needed to build. Whichever lands second adds the sealed-chain tests, and those must pass before a release has both | the sealed tests of PR 1 and PR 3 |
 

@@ -1,0 +1,202 @@
+// Offline verification of sealed entries, without any key. The files are in testdata/sealed-logs.
+// The Rust test `sealed_logs` of attenuo-audit writes them, with verdicts.json (what the Rust
+// verifier answers for each file and edit) and clear-after-sealed.json (which clear records may
+// follow a sealed entry). The cases and their names are those of
+// sdk/python/tests/test_audit_sealed.py.
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import {
+  ENTRY_HASH_SEALED_VERSION,
+  ENTRY_HASH_VERSION,
+  ExportError,
+  entryHash,
+  verifyExport,
+  verifyExports,
+  type ExportReport,
+} from "../src/index.js";
+import { canonicalize } from "../src/jcs.js";
+
+type Obj = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+type Replace = readonly [string, string];
+
+const GOLDEN = fileURLToPath(new URL("../../../testdata/sealed-logs", import.meta.url));
+const read = (file: string): string => readFileSync(join(GOLDEN, file), "utf8");
+// Without the shared files this file fails to load: a skip would hide that nothing was checked.
+const CASES: Obj[] = JSON.parse(read("verdicts.json")).cases;
+const RULE: { cases: Obj[]; entries: Obj[] } = JSON.parse(read("clear-after-sealed.json"));
+const JWKS: { keys: unknown[] } = JSON.parse(read("jwks.json"));
+
+/**
+ * The lines of a file after each replacement (of the first occurrence), without the lines `drop`
+ * names, from 1.
+ */
+function lines(file: string, replace: readonly Replace[] = [], drop: number[] = []): string[] {
+  let text = read(file);
+  for (const [from, to] of replace) {
+    if (!text.includes(from)) throw new Error(`${from} is not in ${file}`);
+    text = text.replace(from, () => to);
+  }
+  return text
+    .trimEnd()
+    .split("\n")
+    .filter((_, i) => !drop.includes(i + 1));
+}
+
+/** The report with the Rust field names, `null` for a missing value and no `chain`. */
+function asRust(r: ExportReport): Obj {
+  const rest: Partial<ExportReport> = { ...r };
+  delete rest.chain;
+  const snake = (v: unknown): unknown => {
+    if (v === undefined) return null;
+    if (Array.isArray(v)) return v.map(snake);
+    if (typeof v !== "object" || v === null) return v;
+    return Object.fromEntries(
+      Object.entries(v).map(([k, x]) => [
+        k.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`),
+        snake(x),
+      ]),
+    );
+  };
+  return snake(rest) as Obj;
+}
+
+describe("the shared verdicts", () => {
+  it("the shared files hold every case", () => {
+    expect(CASES.length).toBeGreaterThan(40);
+    expect(RULE.cases.length).toBeGreaterThan(60);
+  });
+
+  it.each(CASES.map((c) => [c.name as string, c] as const))(
+    "each shared verdict is the one of the rust verifier: %s",
+    async (_, c) => {
+      const run = verifyExport(
+        lines(c.file as string, c.replace as Replace[], c.drop_lines as number[]),
+        {
+          checkpointPublicKeys: JWKS,
+          allowUnsignedTail: c.allow_unsigned_tail as boolean,
+          ...(c.chain === null ? {} : { tenant: c.chain as string }),
+        },
+      );
+      if (c.or_break === true) {
+        const ok = await run.then(
+          (r) => r.ok,
+          (x: unknown) => !(x instanceof ExportError),
+        );
+        expect(ok).toBe(false);
+        return;
+      }
+      if (c.error !== null) {
+        const e: unknown = await run.then(
+          () => undefined,
+          (x: unknown) => x,
+        );
+        expect(e).toBeInstanceOf(ExportError);
+        // A `null` member is refused by its type here, and by its spelling in Rust.
+        const want = c.error as string;
+        if (want.includes("not a sealed envelope: ") || want.includes("unknown sealed format")) {
+          const why = want.replace("invalid audit export: ", "");
+          expect((e as Error).message.endsWith(why)).toBe(true);
+        }
+        return;
+      }
+      const got = await run;
+      expect(asRust(got)).toEqual(c.report);
+      expect(got.chain?.tenant ?? null).toBe(c.chain);
+    },
+  );
+});
+
+/**
+ * Whether a log with `record` right after its last sealed entry holds together. A file with a
+ * number beyond 2^53 is refused as a whole.
+ */
+async function followsASealedEntry(record: Obj): Promise<boolean> {
+  const last = RULE.entries.at(-1) as Obj;
+  const seq = (last.seq as number) + 1;
+  const prev = last.entry_hash as string;
+  const entry = {
+    seq,
+    prev_hash: prev,
+    record,
+    entry_hash: await entryHash(seq, prev, record),
+  };
+  const header = { ...(JSON.parse(lines("sealed.jsonl")[0] as string) as Obj), to: seq };
+  const text = [header, ...[...RULE.entries, entry].map((e) => ({ type: "entry", ...e }))];
+  const run = verifyExport(
+    text.map((x) => JSON.stringify(x)),
+    { checkpointPublicKeys: JWKS, allowUnsignedTail: true },
+  );
+  if (!Number.isSafeInteger((record.encryption as Obj | undefined)?.epoch ?? 0)) {
+    await expect(run).rejects.toBeInstanceOf(ExportError);
+    return false;
+  }
+  const report = await run;
+  expect([undefined, seq]).toContain(report.firstBadSeq);
+  expect(report.sealedEntries).toBeGreaterThan(0);
+  return report.firstBadSeq === undefined;
+}
+
+describe("clear records after a sealed one", () => {
+  it.each(RULE.cases.map((c) => [c.name as string, c] as const))(
+    "each clear record after a sealed one is judged as in rust: %s",
+    async (_, c) => {
+      expect(await followsASealedEntry(c.record as Obj)).toBe(c.may_follow);
+    },
+  );
+
+  it("no clear entry follows a sealed one of an earlier file", async () => {
+    const archive = lines("sealed-archive.jsonl");
+    const whole = await verifyExports([archive, lines("sealed-pruned.jsonl")], {
+      checkpointPublicKeys: JWKS,
+    });
+    expect(whole.ok).toBe(true);
+    expect(whole.files.map((f) => f.sealedEntries)).toEqual([1, 3]);
+    // A clear entry in a file of its own holds together there, and not after the archive.
+    const record = (JSON.parse(lines("clear-after-sealed.jsonl")[12] as string) as Obj)
+      .record as Obj;
+    expect(record).not.toHaveProperty("sealed");
+    const last = JSON.parse(archive[5] as string) as Obj;
+    const seq = (last.seq as number) + 1;
+    const prev = last.entry_hash as string;
+    const later = [
+      { ...(JSON.parse(archive[0] as string) as Obj), from: seq, to: seq },
+      {
+        type: "entry",
+        seq,
+        prev_hash: prev,
+        record,
+        entry_hash: await entryHash(seq, prev, record),
+      },
+    ].map((x) => JSON.stringify(x));
+    const report = await verifyExports([archive, later], {
+      checkpointPublicKeys: JWKS,
+      allowUnsignedTail: true,
+    });
+    expect(report.files.every((f) => f.ok)).toBe(true);
+    expect(report.ok).toBe(false);
+    expect(report.links.map((p) => p.reason)).toEqual([
+      `an earlier file holds a sealed entry, and the later file's entry at seq ${seq} is in ` +
+        "the clear",
+    ]);
+  });
+});
+
+it("the entry hash of a sealed record is of version 3", async () => {
+  const entries = lines("sealed.jsonl")
+    .slice(1)
+    .map((l) => JSON.parse(l) as Obj)
+    .filter((e) => e.type === "entry");
+  const versions = new Set<string>();
+  for (const e of entries) {
+    const record = e.record as Obj;
+    const version = "sealed" in record ? ENTRY_HASH_SEALED_VERSION : ENTRY_HASH_VERSION;
+    versions.add(version);
+    const data = canonicalize([version, e.seq, e.prev_hash, record]);
+    expect(createHash("sha256").update(data).digest("hex")).toBe(e.entry_hash);
+    expect(await entryHash(e.seq as number, e.prev_hash as string, record)).toBe(e.entry_hash);
+  }
+  expect([...versions]).toEqual(["attenuo-audit-entry-v2", "attenuo-audit-entry-v3"]);
+});

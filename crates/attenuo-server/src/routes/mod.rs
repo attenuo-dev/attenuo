@@ -828,6 +828,7 @@ pub(crate) fn admin_record(
         tenant: None,
         tenancy: None,
         access: None,
+        encryption: None,
     }
 }
 

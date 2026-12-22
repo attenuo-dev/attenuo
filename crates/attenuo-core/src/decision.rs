@@ -266,6 +266,12 @@ pub struct DecisionRecord {
     /// every other record, which keeps their bytes and hashes unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<AccessInfo>,
+    /// For a record of a data key or an index key taken into use (ADR-0040 section 2): the
+    /// key's id and commitment, and the key that wrapped it. A member of record format 3
+    /// ([`RECORD_FORMAT_SEALED`]). Absent on every other record, which keeps their bytes and
+    /// hashes unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption: Option<EncryptionInfo>,
 }
 
 /// The record format of a record with no member of a later format: what every build reads.
@@ -277,12 +283,20 @@ pub const RECORD_FORMAT_FIRST: u32 = 1;
 /// build that cannot read it refuses the store rather than read the record wrong.
 pub const RECORD_FORMAT_TENANCY: u32 = 2;
 
+/// The record format of a sealed record, and of a clear record that carries
+/// [`DecisionRecord::encryption`] (ADR-0040). A store holds either only when its
+/// `min_reader_version` is at least this.
+pub const RECORD_FORMAT_SEALED: u32 = 3;
+
 impl DecisionRecord {
-    /// The record format this record needs its readers to read: [`RECORD_FORMAT_TENANCY`]
-    /// when it carries [`DecisionRecord::tenancy`] or [`DecisionRecord::access`], otherwise
+    /// The record format this record needs its readers to read: [`RECORD_FORMAT_SEALED`] when
+    /// it carries [`DecisionRecord::encryption`], [`RECORD_FORMAT_TENANCY`] when it carries
+    /// [`DecisionRecord::tenancy`] or [`DecisionRecord::access`], otherwise
     /// [`RECORD_FORMAT_FIRST`].
     pub fn format_version(&self) -> u32 {
-        if self.tenancy.is_some() || self.access.is_some() {
+        if self.encryption.is_some() {
+            RECORD_FORMAT_SEALED
+        } else if self.tenancy.is_some() || self.access.is_some() {
             RECORD_FORMAT_TENANCY
         } else {
             RECORD_FORMAT_FIRST
@@ -354,6 +368,27 @@ pub struct AccessInfo {
     pub tenant_record_id: Uuid,
     /// The id of the record in the platform chain.
     pub platform_record_id: Uuid,
+}
+
+/// What the record of a data key or an index key says (see [`DecisionRecord::encryption`]). It
+/// holds no key bytes: the commitment ties what is sealed under the key to that one key and
+/// tells nothing about it (ADR-0040 section 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptionInfo {
+    /// The key's id: the `dek` or `ix` that sealed records name.
+    pub key_id: String,
+    /// The key's commitment (64 hex).
+    pub commitment: String,
+    /// The backend of the key-encryption key (KEK) that wrapped it.
+    pub kek_backend: String,
+    /// The KEK's printable reference.
+    pub kek_ref: String,
+    /// The KEK version that wrapped it.
+    pub kek_version: u32,
+    /// The id of the node that made the key.
+    pub node: String,
+    /// The epoch of that node.
+    pub epoch: u64,
 }
 
 /// What a single-writer acknowledgement record says (see [`DecisionRecord::single_writer`]):
@@ -787,6 +822,7 @@ impl DecisionRecord {
             tenant: None,
             tenancy: None,
             access: None,
+            encryption: None,
         }
     }
 
@@ -884,6 +920,7 @@ impl DecisionRecord {
             tenant: None,
             tenancy: None,
             access: None,
+            encryption: None,
         }
     }
 }

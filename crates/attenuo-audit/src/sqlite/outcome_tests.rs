@@ -229,12 +229,7 @@ fn a_batch_found_committed_is_handed_over_so_a_change_to_it_still_latches() {
 }
 
 fn entry(seq: u64, r: DecisionRecord) -> AuditEntry {
-    AuditEntry {
-        seq,
-        prev_hash: crate::log::GENESIS_HASH.into(),
-        entry_hash: format!("h{seq}"),
-        record: r,
-    }
+    AuditEntry::clear(seq, crate::log::GENESIS_HASH.into(), r, format!("h{seq}"))
 }
 
 fn uncertain(outcome: Outcome, written: usize, rest: usize) -> CommitFailure {

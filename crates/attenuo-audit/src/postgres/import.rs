@@ -1415,11 +1415,14 @@ pub(crate) fn format_check(values: &[Value], min_reader_version: u32) -> Result<
     ) else {
         return Ok(());
     };
-    // A record that does not parse is the verification's to report.
-    let Ok(record) = serde_json::from_str::<attenuo_core::DecisionRecord>(json) else {
-        return Ok(());
+    let sealed =
+        || serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| v.get("sealed").is_some());
+    let format = match serde_json::from_str::<attenuo_core::DecisionRecord>(json) {
+        Ok(record) => record.format_version(),
+        Err(_) if sealed() => attenuo_core::RECORD_FORMAT_SEALED,
+        // A record that does not parse is the verification's to report.
+        Err(_) => return Ok(()),
     };
-    let format = record.format_version();
     if format > min_reader_version {
         return Err(refuse(
             "bad_value",
@@ -2733,6 +2736,28 @@ mod tests {
         assert!(!reader_version_differs(next, next));
         assert!(reader_version_differs(next + 1, next));
         assert!(reader_version_differs(reader, next));
+    }
+
+    /// A sealed record is of format 3, so a source below it that holds one is refused before a
+    /// row is copied, though the envelope does not read as a record.
+    #[test]
+    fn a_sealed_row_is_past_the_first_formats() {
+        use super::{Value, AUDIT};
+        let sealed = r#"{"sealed":"attenuo-sealed-record-v1"}"#;
+        let row: Vec<Value> = AUDIT
+            .columns
+            .iter()
+            .map(|(name, _)| match *name {
+                "seq" => Value::Int(7),
+                "record_json" => Value::Text(sealed.into()),
+                _ => Value::Null,
+            })
+            .collect();
+        for min in [1, 2] {
+            let err = super::format_check(&row, min).unwrap_err().to_string();
+            assert!(err.contains("a record of format 3"), "{err}");
+        }
+        super::format_check(&row, 3).unwrap();
     }
 
     /// The import refuses a record holding the escape of U+0000 exactly when the store's own
