@@ -5225,3 +5225,87 @@ async fn an_import_that_does_not_agree_is_held_across_takeovers_and_reloads() {
         "the takeover checks it again"
     );
 }
+
+/// The platform key a node reads for a chain without one is checked and installed under the
+/// lock every change of a tenant's keys takes: it waits for a change that runs, and is held
+/// against the keys that change put in force. A tenant given that very key meanwhile keeps
+/// it, and the platform chain gets none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_key_read_late_waits_for_a_change_of_a_tenants_keys() {
+    let Some(db) = Db::new("a_platform_key_read_late_waits_for_a_change_of_a_tenants_keys").await
+    else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    db.write_key("acme", &new_key());
+    let (_reference, _sink, url) = Reference::start().await;
+    let a = db.start("a", &url).await.expect("a starts");
+    let b = db.start("b", &url).await.expect("b starts");
+    b.state().leadership.pause_ticks(true);
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let platform = attenuo_core::TenantId::platform();
+    let pem = std::fs::read_to_string(db.platform_key()).unwrap();
+    let signer = |node: &Node| node.state().unscoped_audit().chain_signer_kid(&platform);
+    assert_eq!(signer(&b), None);
+    let load = tokio::task::block_in_place(|| {
+        let state = b.state();
+        let changing = state.tenants().lock_keyring();
+        let of = Arc::clone(state);
+        let load =
+            tokio::task::spawn_blocking(move || crate::tenancy::platform::load_missing_key(&of));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!load.is_finished(), "it did not wait for the change");
+        assert_eq!(signer(&b), None);
+        let mut next = (*state.tenants().keyring()).clone();
+        let config = crate::state::issuer_config(state.tenancy().unwrap().platform()).unwrap();
+        let same = attenuo_token::Issuer::from_pem(config, &pem).unwrap();
+        let taken = next["acme"].with_keys(crate::issuer_keys::IssuerKeys::new(same).unwrap());
+        next.insert("acme".into(), Arc::new(taken));
+        state
+            .leadership
+            .hold_memory(|c| state.tenants().replace_keyring(c, Arc::new(next)));
+        drop(changing);
+        load
+    });
+    let e = load.await.unwrap().unwrap_err();
+    assert!(e.contains(super::platform::PLATFORM_KEY_SHARED), "{e}");
+    assert_eq!(signer(&b), None, "a key a tenant holds was installed");
+}
+
+/// A platform key a takeover reads from disk is the platform's before it is installed: a
+/// tenant whose key files hold it too is held with no keys (`tenant_key_shared`), and the
+/// takeover goes on. The other tenants are served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_holds_a_tenant_whose_key_is_the_platform_key_it_reads() {
+    let Some(db) =
+        Db::new("a_takeover_holds_a_tenant_whose_key_is_the_platform_key_it_reads").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    for t in ["acme", "beta"] {
+        db.write_tenant(t, "");
+        db.write_key(t, &new_key());
+    }
+    db.finished(&url).await;
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    // After b's start: the platform key moves on, the old one retired, and acme's files name
+    // the same new key.
+    let next = new_key();
+    let previous = db.platform_key().with_file_name("previous");
+    std::fs::create_dir(&previous).unwrap();
+    std::fs::rename(db.platform_key(), previous.join("old.pem")).unwrap();
+    std::fs::write(db.platform_key(), next.private_key_pem()).unwrap();
+    db.write_key("acme", &next);
+    assert!(matches!(b.tick().await, Role::Leader { .. }));
+    accept_the_new_files(&b).await;
+    let platform = attenuo_core::TenantId::platform();
+    let audit = b.state().unscoped_audit();
+    assert_eq!(audit.chain_signer_kid(&platform), Some(next.key_id()));
+    let keyring = b.state().tenants().keyring();
+    let code = keyring["acme"].keys().err().map(|e| e.code());
+    assert_eq!(code, Some("tenant_key_shared"));
+    assert_eq!(chain_signer(&b, "acme"), None);
+    assert!(chain_signer(&b, "beta").is_some(), "beta is served");
+}

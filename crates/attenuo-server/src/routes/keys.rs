@@ -411,7 +411,7 @@ pub async fn reload_keys(
                 crate::tenancy::key_reload::lock_for_platform_keys(state, &new_kid_set);
             // A key of the platform chain is never the default tenant's: the platform chain
             // signs with a key of its own only (D2 of the tenancy design), at a takeover too.
-            if let Some(kid) = crate::tenancy::key_reload::platform_chain_kids(state)
+            if let Some(kid) = crate::tenancy::key_reload::platform_kids_held(state)
                 .intersection(&new_kid_set)
                 .next()
             {

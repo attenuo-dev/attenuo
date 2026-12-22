@@ -79,6 +79,9 @@ pub(crate) enum PlatformKey {
 pub(crate) struct PlatformChain {
     /// The platform key's signer and checkpoint keys, as last installed on the store.
     keys: std::sync::RwLock<Option<(attenuo_token::DetachedSigner, attenuo_audit::CheckpointKeys)>>,
+    /// The `kid`s of the platform key a takeover read and has not put on the platform chain
+    /// yet: no tenant may claim them meanwhile. Empty once a key is installed.
+    read: std::sync::RwLock<BTreeSet<String>>,
     /// How many times keys were installed: a read of the platform chain that took the keys
     /// before an install checks again with the keys after it, as a tenant's does.
     generation: std::sync::atomic::AtomicU64,
@@ -114,12 +117,28 @@ impl PlatformChain {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some((keys.issuer.detached_signer(), keys.checkpoint_keys.clone()));
+        self.set_read(BTreeSet::new());
         *self
             .jwks
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(keys.jwks.clone());
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn set_read(&self, kids: BTreeSet<String>) {
+        *self
+            .read
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = kids;
+    }
+
+    /// The `kid`s of the platform key read by the takeover that runs, until it is installed.
+    pub(crate) fn read_kids(&self) -> BTreeSet<String> {
+        self.read
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The checkpoint keys of the platform key installed (empty while none is) and the
@@ -818,12 +837,12 @@ pub(crate) fn load_missing_key(s: &crate::state::AppState) -> Result<(), String>
     }
     let audit = Arc::clone(s.unscoped_audit());
     // Keyed on the trust, as the check that calls it is: a chain that trusts a key has one.
-    if audit
-        .chain_trust(&TenantId::platform())
-        .kids()
-        .next()
-        .is_some()
-    {
+    let has_key = || {
+        let trust = audit.chain_trust(&TenantId::platform());
+        let any = trust.kids().next().is_some();
+        any
+    };
+    if has_key() {
         return Ok(());
     }
     let load = || -> anyhow::Result<()> {
@@ -832,6 +851,13 @@ pub(crate) fn load_missing_key(s: &crate::state::AppState) -> Result<(), String>
             .tenancy()
             .context("tenancy is on, but the server holds no tenancy")?;
         let read = read_key(tenancy.key_source(), tenancy.platform(), &s.metrics);
+        // From the check to the install, under the lock every change of a tenant's or the
+        // platform's keys takes: none of them can put this key in force elsewhere meanwhile.
+        // Taken after the read, which may wait on Vault.
+        let _keyring = s.tenants().lock_keyring();
+        if has_key() {
+            return Ok(());
+        }
         if let PlatformKey::Use(k) = check_key(&state, read, &others_now(s, &*audit))? {
             install(&*audit, &k)?;
             s.platform_chain().installed(&k);
@@ -869,6 +895,8 @@ fn takeover_read(
             &others,
         )?,
     };
+    // The tenants' keys are read again before this one is installed: held from them till then.
+    s.platform_chain().set_read(kids_of(&keys));
     Ok(Some(TakeoverKey {
         state,
         keys,

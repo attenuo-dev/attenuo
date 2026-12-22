@@ -1493,3 +1493,42 @@ async fn a_retire_of_an_imported_tenant_never_served_records_its_import_first() 
     assert_eq!(own[0].record.id, marker.tenant_record_id);
     assert_eq!(own.len(), 2, "{own:?}");
 }
+
+/// A tenant is refused every key of the platform key this node loaded, a retired one the
+/// store's own trust no longer holds too (a swap whose trust could not be put back leaves
+/// the platform chain trusting its signing key alone), at a tenants reload and at its keys
+/// reload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_is_refused_a_retired_platform_key_the_store_does_not_hold() {
+    let (f, _) = Fixture::new().pending();
+    drop(tokio::task::block_in_place(|| f.start()).unwrap());
+    let retired = f.new_key_pem();
+    let previous = f.root.join("keys/platform/previous");
+    std::fs::create_dir(&previous).unwrap();
+    std::fs::write(previous.join("old.pem"), &**retired).unwrap();
+    let state = std::sync::Arc::new(tokio::task::block_in_place(|| f.start()).unwrap());
+    let config = crate::state::issuer_config(&f.config).unwrap();
+    let kid = attenuo_token::Issuer::from_pem(config.clone(), &retired)
+        .unwrap()
+        .key_id();
+    let platform = TenantId::platform();
+    let audit = state.unscoped_audit();
+    let trusts = || audit.chain_trust(&platform).kids().any(|k| k == kid);
+    assert!(trusts(), "the start gave the chain its retired key");
+    let signing = std::fs::read_to_string(f.key_file()).unwrap();
+    let signing = attenuo_token::Issuer::from_pem(config, &signing).unwrap();
+    let signing = crate::issuer_keys::IssuerKeys::new(signing).unwrap();
+    audit
+        .chain_apply_trust(
+            &platform,
+            attenuo_audit::CheckpointTrust::of_keys(&signing.checkpoint_keys),
+        )
+        .unwrap();
+    assert!(!trusts());
+    gamma_with_key(&f, &retired);
+    reload_tenants(&state).await;
+    assert_eq!(held(&state).map(|h| h.0), Some("tenant_key_shared"));
+    let refused = reload_gammas_keys(&state).await.expect_err("shared");
+    assert_eq!(refused.code, "tenant_key_shared", "{refused:?}");
+    assert_eq!(audit.chain_signer_kid(&gamma()), None);
+}

@@ -110,15 +110,17 @@ pub(crate) async fn reload_own_keys(
 /// The `kid`s of the platform's keys, which no tenant may use: the default tenant's verifying
 /// keys (its JWKS, the signing key and the retired ones), the key that signs the store's own
 /// chain, and every key that chain trusts, a dropped key kept under a ceiling among them, and
-/// the platform chain's key and the keys it trusts. Read
-/// under the keyring lock ([`crate::tenant::TenantRegistry::lock_keyring`]).
+/// the platform chain's key, the retired keys read with it and the keys that chain trusts
+/// ([`platform_kids_held`]), and the platform key a takeover has read and not installed yet.
+/// Read under the keyring lock ([`crate::tenant::TenantRegistry::lock_keyring`]).
 pub(crate) fn platform_kids(state: &AppState) -> BTreeSet<String> {
     let audit = state.unscoped_audit();
     let mut kids = kids_of(&state.tenants().default_tenant().keys());
     kids.extend(audit.checkpoint_signer_kid());
     kids.extend(audit.checkpoint_trust().kids().map(str::to_owned));
     // The platform chain's key, which no tenant may claim either.
-    kids.extend(platform_chain_kids(state));
+    kids.extend(platform_kids_held(state));
+    kids.extend(state.platform_chain().read_kids());
     kids
 }
 
