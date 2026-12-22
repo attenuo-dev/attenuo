@@ -3583,6 +3583,7 @@ mod tests {
         ];
         // (file, interior-mutable fields, what they hold)
         const FIELDS: &[(&str, usize, &str)] = &[
+            ("approval_tokens.rs", 1, "approval tokens already signed, each tied to the keys generation and the grant it was signed from: read only after the approval's state was read from the store"),
             ("routes/authzen.rs", 1, "one request's own state"),
             ("authz/authorizer.rs", 1, "verified chains, keyed by the keys generation they were verified under: a reload starts a new one"),
             ("authz/pipeline.rs", 4, "the run and user locks, and test hooks"),
