@@ -40,14 +40,35 @@ one log, as ``attenuo audit verify --file a --file b`` does::
     report = verify_exports(["archive-1.jsonl", "retained.jsonl"], checkpoint_public_keys=jwks)
     assert report.ok, (report.files, report.links)
 
+An export of the default chain has a header of format ``attenuo-audit-export-v2``. An export of
+a tenant's chain or of the platform chain has one of format ``attenuo-audit-export-v3``, whose
+``chain`` member names the chain and its form. Say which chain you expect with ``tenant`` or
+``platform``: a file of another chain raises :class:`ExportError`::
+
+    report = verify_export("acme.jsonl", checkpoint_public_keys=jwks, tenant="acme")
+    assert report.ok, report
+
+A chain imported from another store starts with a section that store signed, in the version 1
+formats, and goes on with the tenant's own rows, in the version 2 formats. Nothing signs the
+header, so give the source store's keys apart and say where the import ended::
+
+    report = verify_export(
+        "acme.jsonl",
+        checkpoint_public_keys=jwks,
+        tenant="acme",
+        source_public_keys=source_jwks,
+        imported_through=6120,
+    )
+
 A file that fails verification gives a report with ``ok == False``; a file that cannot be read
 as an export at all (no header, the wrong format, a filtered export, a line that is not JSON)
 raises :class:`ExportError`. The Ed25519 check needs the ``cryptography`` package
 (``pip install 'attenuo[verify]'``).
 
-Differences from the Rust check, all on the strict side: the record is hashed as it appears in
-the file (Rust decodes it into its record type first, which drops members it does not know),
-and duplicate object keys, ``NaN`` and ``Infinity`` are refused.
+Differences from the Rust check. The record is hashed as it appears in the file (Rust decodes it
+into its record type first, which drops members it does not know), and its members are not
+checked for their types. Duplicate object keys, ``NaN`` and ``Infinity`` are refused. An
+imported chain whose rows do not start where its header says (``base_seq``) is refused.
 """
 
 from __future__ import annotations
@@ -60,7 +81,7 @@ import os
 import re
 import struct
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import rfc8785
@@ -70,14 +91,18 @@ from .errors import AttenuoError
 __all__ = [
     "ENTRY_HASH_VERSION",
     "EXPORT_FORMAT",
+    "EXPORT_FORMAT_V3",
     "GENESIS_HASH",
     "PRUNE_TOOL",
     "SHIPPED_ANCHOR_FORMAT",
     "SHIPPED_FORMAT",
+    "TENANCY_ENABLE_TOOL",
+    "TENANT_IMPORT_TOOL",
     "AnchorCheckReport",
     "BadAnchor",
     "BadCheckpoint",
     "CrossCheckReport",
+    "ExportChain",
     "ExportError",
     "ExportReport",
     "ExportsReport",
@@ -95,20 +120,42 @@ __all__ = [
 
 #: First element of the array the entry hash covers.
 ENTRY_HASH_VERSION = "attenuo-audit-entry-v2"
-#: ``prev_hash`` of the first entry of a log.
+#: ``prev_hash`` of the first entry of the default chain and of an imported chain. The chain of
+#: a tenant started on the server, and the platform chain, start from a hash of their name.
 GENESIS_HASH = "0" * 64
-#: Value of the header's ``format`` member.
+#: Value of the header's ``format`` member in an export of the default chain.
 EXPORT_FORMAT = "attenuo-audit-export-v2"
+#: Value of the header's ``format`` member in an export of a tenant's chain or of the platform
+#: chain. Its ``chain`` member names the chain and its form.
+EXPORT_FORMAT_V3 = "attenuo-audit-export-v3"
 #: Value of a shipped checkpoint's ``format`` member.
 SHIPPED_FORMAT = "attenuo-shipped-checkpoint-v1"
 #: The tool of a prune's own audit record.
 PRUNE_TOOL = "admin.audit.prune"
+#: The tool of the record of an import: the first of an imported chain's own rows, and its twin
+#: in the platform chain.
+TENANT_IMPORT_TOOL = "tenant.import"
+#: The tool of the records written when tenancy is turned on: one in the default chain, two in
+#: the platform chain. Their ``tenancy`` member ties the two chains.
+TENANCY_ENABLE_TOOL = "tenancy.enable"
 #: Value of a shipped anchor's ``format`` member: the envelope of a prune's signed anchor, which
 #: the sink ships with the checkpoints (ADR-0015). :func:`parse_shipped` skips these lines and
 #: :func:`parse_shipped_anchors` reads them.
 SHIPPED_ANCHOR_FORMAT = "attenuo-shipped-anchor-v1"
 _CHECKPOINT_CONTEXT = "attenuo-checkpoint-v1"
 _ANCHOR_CONTEXT = "attenuo-audit-anchor-v1"
+_CHECKPOINT_CONTEXT_V2 = "attenuo-checkpoint-v2"
+_ANCHOR_CONTEXT_V2 = "attenuo-audit-anchor-v2"
+_GENESIS_V2 = "attenuo-genesis-v2"
+_DEFAULT_TENANT = "default"
+_PLATFORM = "platform"
+#: The highest seq an imported section may end at.
+_IMPORTED_HEAD_MAX = 2**48
+_CHAIN_FIELDS = ("tenant", "genesis_version", "base_seq", "v2_from_seq")
+_TENANT_REFUSED = (
+    "the cross-check takes the default chain only; a tenant's chain is checked with its chain "
+    "form and with the keys of its imported section marked as the source's"
+)
 _CP_FIELDS = ("seq", "head_hash", "at", "kid", "signature")
 _ANCHOR_FIELDS = (
     "through_seq",
@@ -123,6 +170,7 @@ _ANCHOR_FIELDS = (
 )
 _U64_MAX = 2**64 - 1
 _B64URL = re.compile(r"[A-Za-z0-9_-]*")
+_TENANT_NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
 
 
 class ExportError(AttenuoError):
@@ -145,6 +193,26 @@ class BadAnchor:
 
 
 @dataclass(frozen=True)
+class ExportChain:
+    """The chain a file was verified as: a tenant's, or the platform's."""
+
+    #: The tenant's name, or ``platform``.
+    tenant: str
+    #: 2 for a chain started on the server, 1 for one imported from another store.
+    genesis_version: int
+    #: The seq right before the chain's first row: 0, or for an import of a pruned log the last
+    #: seq that was pruned.
+    base_seq: int
+    #: The first of the tenant's own rows. The rows before it are the imported section.
+    v2_from_seq: int
+    #: The file vouches for this form: it verified, and it holds the row that proves the form
+    #: (the first row of a chain started on the server; the ``tenant.import`` record of an
+    #: imported one). When it is false, the form is only what the header says, and nothing
+    #: signs the header.
+    form_signed: bool = False
+
+
+@dataclass(frozen=True)
 class ExportReport:
     """The verdict on an export (the fields of the Rust ``ExportReport``)."""
 
@@ -164,7 +232,7 @@ class ExportReport:
     #: Seq of the first and last entry in the file.
     first_seq: int | None = None
     last_seq: int | None = None
-    #: The file starts at seq 1 with the genesis ``prev_hash``.
+    #: The file starts at seq 1 with the genesis ``prev_hash`` of its chain.
     from_genesis: bool = False
     #: Entries of the header's range are missing from the start or end of the file.
     truncated: bool = False
@@ -182,6 +250,8 @@ class ExportReport:
     anchors: int = 0
     #: The header's anchor, when it does not verify or does not fit the file.
     bad_anchors: tuple[BadAnchor, ...] = field(default_factory=tuple)
+    #: The chain the file was verified as; ``None`` for the default chain.
+    chain: ExportChain | None = None
 
 
 @dataclass(frozen=True)
@@ -220,7 +290,8 @@ class ShippedLine:
 
     #: 1-based line number in the file.
     line: int
-    #: The five checkpoint members: ``seq``, ``head_hash``, ``at``, ``kid``, ``signature``.
+    #: The checkpoint members: ``seq``, ``head_hash``, ``at``, ``kid``, ``signature``, and
+    #: ``tenant`` when the checkpoint names one.
     checkpoint: Mapping[str, Any]
     #: Set when the line was an envelope that does not match its own checkpoint.
     inconsistency: str | None = None
@@ -244,7 +315,8 @@ class ShippedAnchor:
     line: int
     #: The nine members of the signed anchor: ``through_seq``, ``through_hash``, ``prune_seq``,
     #: ``prune_entry_hash``, ``previous_through_seq``, ``archive_sha256``, ``at``, ``kid``,
-    #: ``signature`` (a missing optional member is ``None``).
+    #: ``signature`` (a missing optional member is ``None``), and ``tenant`` when the anchor
+    #: names one.
     anchor: Mapping[str, Any]
     #: The envelope's ``format``, ``kid``, ``signature`` and ``anchor_sha256``, as shipped.
     format: str
@@ -324,6 +396,10 @@ def verify_export(
     *,
     checkpoint_public_keys: Mapping[str, Any],
     allow_unsigned_tail: bool = False,
+    tenant: str | None = None,
+    platform: bool = False,
+    source_public_keys: Mapping[str, Any] | None = None,
+    imported_through: int | None = None,
 ) -> ExportReport:
     """Verify an audit export offline.
 
@@ -340,11 +416,23 @@ def verify_export(
     ``from..=to`` fail, a file short of that range fails, and so do entries after the last valid
     checkpoint unless ``allow_unsigned_tail`` is set (an export taken while the log was ahead of
     its newest checkpoint).
+
+    ``tenant`` names the tenant whose chain the file must be of, and ``platform=True`` says it
+    must be of the platform chain. With neither, the file must be of the default chain. A file
+    whose header names another chain raises :class:`ExportError`. The report's ``chain`` holds
+    the chain and its form.
+
+    For a chain imported from another store, ``source_public_keys`` holds that store's keys (in
+    either form of ``checkpoint_public_keys``) and ``imported_through`` the last seq that was
+    imported. Give both or neither. The source's keys vouch for the imported section only, and
+    the tenant's own keys for the rows after it only. A header that ends the section at another
+    seq raises :class:`ExportError`.
     """
-    keys = _load_keys(checkpoint_public_keys)
-    return _verify_parsed(
-        _parse(_read_text(path_or_lines)), keys, allow_unsigned_tail=allow_unsigned_tail
-    )
+    name = _expected_chain(tenant, platform)
+    keys = _trust(checkpoint_public_keys, name, source_public_keys, imported_through)
+    export = _parse(_read_text(path_or_lines))
+    chain = _chain_of(export[0], name, keys)
+    return _verify_parsed(export, chain, keys, allow_unsigned_tail=allow_unsigned_tail)
 
 
 def verify_exports(
@@ -352,6 +440,10 @@ def verify_exports(
     *,
     checkpoint_public_keys: Mapping[str, Any],
     allow_unsigned_tail: bool = False,
+    tenant: str | None = None,
+    platform: bool = False,
+    source_public_keys: Mapping[str, Any] | None = None,
+    imported_through: int | None = None,
 ) -> ExportsReport:
     """Verify several exports, oldest first, as one log: ``attenuo audit verify --file a
     --file b``.
@@ -364,6 +456,9 @@ def verify_exports(
     end. ``from_genesis`` and ``from_anchor`` say where the set starts: neither is set when the
     first file starts at a later seq without an anchor, so entries before it are not covered.
 
+    ``tenant``, ``platform``, ``source_public_keys`` and ``imported_through`` are those of
+    :func:`verify_export` and apply to every file. The files must name one chain in one form.
+
     Raises :class:`ExportError` for an empty list or a bare string or bytes (pass a list of
     paths).
     """
@@ -372,11 +467,15 @@ def verify_exports(
     sources = list(paths_or_lines)
     if not sources:
         raise ExportError("verify_exports needs at least one file")
-    keys = _load_keys(checkpoint_public_keys)
+    name = _expected_chain(tenant, platform)
+    keys = _trust(checkpoint_public_keys, name, source_public_keys, imported_through)
     parsed = [_parse(_read_text(src)) for src in sources]
+    chains = [_chain_of(p[0], name, keys) for p in parsed]
     files = tuple(
-        _verify_parsed(p, keys, allow_unsigned_tail=allow_unsigned_tail and i == len(parsed) - 1)
-        for i, p in enumerate(parsed)
+        _verify_parsed(
+            p, chain, keys, allow_unsigned_tail=allow_unsigned_tail and i == len(parsed) - 1
+        )
+        for i, (p, chain) in enumerate(zip(parsed, chains, strict=True))
     )
     links = tuple(_link(parsed))
     first = files[0]
@@ -395,11 +494,17 @@ def _link(
 ) -> list[LinkProblem]:
     out: list[LinkProblem] = []
     for i in range(len(parsed) - 1):
-        (_, a_entries, a_cps), (b_header, b_entries, _) = parsed[i], parsed[i + 1]
+        (a_header, a_entries, a_cps), (b_header, b_entries, _) = parsed[i], parsed[i + 1]
 
         def fail(reason: str, i: int = i) -> None:
             out.append(LinkProblem(i, i + 1, reason))
 
+        a_name, b_name = _form_name(a_header), _form_name(b_header)
+        if a_name != b_name:
+            fail(
+                f"the files are of different chains or forms: the earlier names {a_name}, the "
+                f"later {b_name}"
+            )
         if not a_entries or not b_entries:
             fail(
                 "the earlier file holds no entries"
@@ -441,20 +546,28 @@ def _link(
 
 def _verify_parsed(
     export: tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]],
-    keys: dict[str, bytes],
+    chain: _Chain,
+    keys: _Keys,
     *,
     allow_unsigned_tail: bool,
 ) -> ExportReport:
     header, entries, cps = export
+    _check_boundary(chain, entries)
+    _check_base(chain, header, entries)
 
     first_seq = entries[0]["seq"] if entries else None
     last_seq = entries[-1]["seq"] if entries else None
-    from_genesis = first_seq == 1 and entries[0]["prev_hash"] == GENESIS_HASH
+    genesis_hash = chain.genesis_hash()
+    from_genesis = first_seq == 1 and entries[0]["prev_hash"] == genesis_hash
     # An anchor in the header: checked here, and the walk starts where it says.
     anchor = header.get("anchor")
     bad_anchors: list[BadAnchor] = []
     if anchor is not None:
-        reason = _verify_anchor(anchor, keys)
+        reason = _version_problem(chain, anchor["through_seq"], anchor.get("tenant"))
+        if reason is None:
+            reason = _verify_anchor(anchor, keys)
+        if reason is None:
+            reason = _imported_by_own_key(chain, keys, anchor["through_seq"], anchor["kid"])
         if reason is None and anchor["through_seq"] + 1 != header["from"]:
             reason = (
                 f"the header's anchor is through seq {anchor['through_seq']}, but the export "
@@ -484,7 +597,7 @@ def _verify_parsed(
     ok_count = 0
     last_ok: int | None = None
     first_bad: int | None = None
-    expected_seq, expected_prev = 1, GENESIS_HASH
+    expected_seq, expected_prev = 1, genesis_hash
     if start_anchor is not None:
         expected_seq = start_anchor["through_seq"] + 1
         expected_prev = start_anchor["through_hash"]
@@ -496,6 +609,7 @@ def _verify_parsed(
             e["seq"] < _U64_MAX
             and e["seq"] == expected_seq
             and e["prev_hash"] == expected_prev
+            and _names_its_chain(chain, e)
             and _hash_matches(e)
         )
         if not good:
@@ -512,12 +626,12 @@ def _verify_parsed(
     bad: list[BadCheckpoint] = []
     last_signed: int | None = None
     for cp in sorted(inside, key=lambda c: c["seq"]):
-        reason = _verify_checkpoint(cp, keys)
+        reason = _verify_checkpoint_in(chain, cp, keys)
         if reason is not None:
             bad.append(BadCheckpoint(cp["seq"], reason))
             continue
         if cp["seq"] == 0:
-            actual: str | None = GENESIS_HASH if genesis else None
+            actual: str | None = genesis_hash if genesis else None
         else:
             actual = ok_hashes.get(cp["seq"])
         if actual is not None and actual == cp["head_hash"]:
@@ -529,9 +643,31 @@ def _verify_parsed(
     # Outside the window the signature is still checked.
     for cp in cps:
         if not lo <= cp["seq"] <= hi:
-            reason = _verify_checkpoint(cp, keys)
+            reason = _verify_checkpoint_in(chain, cp, keys)
             if reason is not None:
                 bad.append(BadCheckpoint(cp["seq"], reason))
+    # Only a key of the source store vouches for the imported section of an imported chain.
+    for cp in cps:
+        reason = _imported_by_own_key(chain, keys, cp["seq"], cp["kid"])
+        if reason is not None:
+            bad = [b for b in bad if b.seq != cp["seq"]]
+            bad.append(BadCheckpoint(cp["seq"], reason))
+    # A source's key never signs past the imported section, so a valid checkpoint at or above
+    # the first of the tenant's own rows is one of the tenant's.
+    v2_from = chain.v2_from_seq
+    holds_boundary = (
+        first_seq is not None and last_seq is not None and first_seq <= v2_from <= last_seq
+    )
+    if chain.imported and holds_boundary and (last_signed is None or last_signed < v2_from):
+        bad.append(
+            BadCheckpoint(
+                v2_from,
+                f"no checkpoint signed by a key of the tenant's own covers seq {v2_from}, the "
+                f"first of {chain.describe()}'s own rows (its `{TENANT_IMPORT_TOOL}` record): "
+                "where the imported section ends must be vouched for by the tenant's own key, "
+                "not by the export's header",
+            )
+        )
 
     if last_ok is not None and last_signed is not None:
         unsigned_tail = max(last_ok - last_signed, 0)
@@ -572,6 +708,7 @@ def _verify_parsed(
         pruned_through=start_anchor["through_seq"] if start_anchor is not None else None,
         anchors=0 if anchor is None else 1,
         bad_anchors=tuple(bad_anchors),
+        chain=chain.report(ok and (holds_boundary if chain.imported else from_genesis)),
     )
 
 
@@ -615,13 +752,13 @@ def _shipped_lines(text: str) -> list[ShippedLine]:
                 _public_url(obj, where)
                 if not isinstance(obj["checkpoint"], dict):
                     raise ExportError(f"{where}: `checkpoint` must be an object")
-                cp = _cp5(_checkpoint(obj["checkpoint"], where))
+                cp = _cp_members(_checkpoint(obj["checkpoint"], where))
                 out.append(ShippedLine(n, cp, _inconsistency(obj, cp)))
             else:
                 kind = obj.pop("type", "checkpoint")
                 if kind != "checkpoint":
                     raise ExportError(f"{where}: not a checkpoint line (type {json.dumps(kind)})")
-                out.append(ShippedLine(n, _cp5(_checkpoint(obj, where))))
+                out.append(ShippedLine(n, _cp_members(_checkpoint(obj, where))))
     return out
 
 
@@ -660,7 +797,7 @@ def _shipped_anchors(text: str) -> list[ShippedAnchor]:
             out.append(
                 ShippedAnchor(
                     line=n,
-                    anchor=_a9(a),
+                    anchor=_anchor_members(a),
                     format=obj["format"],
                     kid=obj["kid"],
                     signature=obj["signature"],
@@ -676,16 +813,25 @@ def _public_url(obj: Mapping[str, Any], where: str) -> None:
         raise ExportError(f"{where}: `public_url` must be a string")
 
 
-def _a9(a: Mapping[str, Any]) -> dict[str, Any]:
-    return {k: a.get(k) for k in _ANCHOR_FIELDS}
+def _anchor_members(a: Mapping[str, Any]) -> dict[str, Any]:
+    out = {k: a.get(k) for k in _ANCHOR_FIELDS}
+    if a.get("tenant") is not None:
+        out["tenant"] = a["tenant"]
+    return out
+
+
+def _tenant_member(v: Mapping[str, Any]) -> bytes:
+    """The ``tenant`` member with its comma before it, or nothing when there is none."""
+    tenant = v.get("tenant")
+    return b"" if tenant is None else b',"tenant":' + rfc8785.dumps(tenant)
 
 
 def _anchor_sha256(a: Mapping[str, Any]) -> str:
-    """Hex SHA-256 of the RFC 8785 canonical JSON of the nine anchor members."""
+    """Hex SHA-256 of the RFC 8785 canonical JSON of the anchor's members."""
     # Members in code-unit order; the integers by hand, as in `_checkpoint_sha256`.
     data = (
         b'{"archive_sha256":%s,"at":%s,"kid":%s,"previous_through_seq":%s,'
-        b'"prune_entry_hash":%s,"prune_seq":%d,"signature":%s,"through_hash":%s,'
+        b'"prune_entry_hash":%s,"prune_seq":%d,"signature":%s%s,"through_hash":%s,'
         b'"through_seq":%d}'
         % (
             rfc8785.dumps(a.get("archive_sha256")),
@@ -695,6 +841,7 @@ def _anchor_sha256(a: Mapping[str, Any]) -> str:
             rfc8785.dumps(a["prune_entry_hash"]),
             a["prune_seq"],
             rfc8785.dumps(a["signature"]),
+            _tenant_member(a),
             rfc8785.dumps(a["through_hash"]),
             a["through_seq"],
         )
@@ -702,19 +849,23 @@ def _anchor_sha256(a: Mapping[str, Any]) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _cp5(c: Mapping[str, Any]) -> dict[str, Any]:
-    return {k: c[k] for k in _CP_FIELDS}
+def _cp_members(c: Mapping[str, Any]) -> dict[str, Any]:
+    out = {k: c[k] for k in _CP_FIELDS}
+    if c.get("tenant") is not None:
+        out["tenant"] = c["tenant"]
+    return out
 
 
 def _checkpoint_sha256(cp: Mapping[str, Any]) -> str:
-    """Hex SHA-256 of the RFC 8785 canonical JSON of the five checkpoint members."""
+    """Hex SHA-256 of the RFC 8785 canonical JSON of the checkpoint's members."""
     # Members in code-unit order; `seq` by hand since `rfc8785` refuses integers beyond 2**53.
-    data = b'{"at":%s,"head_hash":%s,"kid":%s,"seq":%d,"signature":%s}' % (
+    data = b'{"at":%s,"head_hash":%s,"kid":%s,"seq":%d,"signature":%s%s}' % (
         rfc8785.dumps(cp["at"]),
         rfc8785.dumps(cp["head_hash"]),
         rfc8785.dumps(cp["kid"]),
         cp["seq"],
         rfc8785.dumps(cp["signature"]),
+        _tenant_member(cp),
     )
     return hashlib.sha256(data).hexdigest()
 
@@ -770,20 +921,30 @@ def cross_check(
     boundary lies inside the export and is not its last entry: the export then holds entries a
     later prune removed. A header anchor that the file does not hold is a mismatch too.
 
+    The check takes the default chain only. An export of a tenant's chain or of the platform
+    chain raises :class:`ExportError`. A checkpoint or an anchor that names a tenant, in either
+    file, is a mismatch.
+
     ``ok`` is true only when both checks pass. This does not replace :func:`verify_export`: run
     both.
     """
-    keys = _load_keys(checkpoint_public_keys)
+    keys = _Keys(_load_keys(checkpoint_public_keys))
     header, entries, cps = _parse(_read_text(export))
+    if header.get("chain") is not None:
+        raise ExportError(f"the export is of {_form_name(header)}: {_TENANT_REFUSED}")
+    of_a_tenant = _export_of_a_tenant(header, cps)
     shipped_text = _read_text(shipped)
     lines = _shipped_lines(shipped_text)
     anchors = _check_anchors(header, entries, _shipped_anchors(shipped_text), keys)
+    if of_a_tenant is not None:
+        named = (of_a_tenant, *anchors.mismatches)
+        anchors = replace(anchors, mismatches=named, ok=False)
     lo, hi = header["from"], header["to"]
     header_anchor = header.get("anchor")
-    exported = {c["seq"]: _cp5(c) for c in cps}
+    exported = {c["seq"]: _cp_members(c) for c in cps}
     entry_hashes = {e["seq"]: e["entry_hash"] for e in entries}
     first_by_seq: dict[int, ShippedLine] = {}
-    mismatches: list[ShippedMismatch] = []
+    mismatches: list[ShippedMismatch] = [] if of_a_tenant is None else [of_a_tenant]
     in_range = matched = beyond = below = 0
     for s in lines:
         cp = s.checkpoint
@@ -792,6 +953,9 @@ def cross_check(
         def fail(reason: str, s: ShippedLine = s, seq: int = seq) -> None:
             mismatches.append(ShippedMismatch(seq, s.line, reason))
 
+        if cp.get("tenant") is not None:
+            fail(f"the shipped checkpoint names tenant `{cp['tenant']}`: {_TENANT_REFUSED}")
+            continue
         if s.inconsistency is not None:
             fail(f"shipped envelope is inconsistent: {s.inconsistency}")
             continue
@@ -862,18 +1026,33 @@ def cross_check(
     )
 
 
+def _export_of_a_tenant(
+    header: Mapping[str, Any], cps: list[dict[str, Any]]
+) -> ShippedMismatch | None:
+    """A mismatch at line 0 when a checkpoint or the header anchor of the export names a
+    tenant."""
+    signed = [(c["seq"], c.get("tenant")) for c in cps]
+    anchor = header.get("anchor")
+    if anchor is not None:
+        signed.append((anchor["through_seq"], anchor.get("tenant")))
+    for seq, tenant in signed:
+        if tenant is not None:
+            return ShippedMismatch(seq, 0, f"the export names tenant `{tenant}`: {_TENANT_REFUSED}")
+    return None
+
+
 def _check_anchors(
     header: Mapping[str, Any],
     entries: list[dict[str, Any]],
     shipped: list[ShippedAnchor],
-    keys: dict[str, bytes],
+    keys: _Keys,
 ) -> AnchorCheckReport:
     """The Rust ``cross_check_anchors``, rule for rule."""
     lo, hi = header["from"], header["to"]
     last = max(entries[-1]["seq"], hi) if entries else hi
     end = entries[-1]["seq"] if entries else None
     raw_header_anchor = header.get("anchor")
-    header_anchor = None if raw_header_anchor is None else _a9(raw_header_anchor)
+    header_anchor = None if raw_header_anchor is None else _anchor_members(raw_header_anchor)
     mismatches: list[ShippedMismatch] = []
     checked = matched = beyond = 0
     first_by_through: dict[int, ShippedAnchor] = {}
@@ -885,6 +1064,9 @@ def _check_anchors(
         def fail(reason: str, s: ShippedAnchor = s, through: int = through) -> None:
             mismatches.append(ShippedMismatch(through, s.line, reason))
 
+        if a.get("tenant") is not None:
+            fail(f"the shipped anchor names tenant `{a['tenant']}`: {_TENANT_REFUSED}")
+            continue
         if s.format != SHIPPED_ANCHOR_FORMAT:
             fail(f"shipped envelope is inconsistent: unsupported format `{s.format}`")
             continue
@@ -966,6 +1148,239 @@ def _check_anchors(
         beyond_range=beyond,
         mismatches=tuple(mismatches),
         ok=not mismatches,
+    )
+
+
+# ---- chains ------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Chain:
+    """The chain a file is verified as, in the form its header gives."""
+
+    #: ``None`` for the default chain.
+    tenant: str | None = None
+    genesis_version: int = 2
+    base_seq: int = 0
+    v2_from_seq: int = 1
+
+    @property
+    def imported(self) -> bool:
+        return self.tenant is not None and self.genesis_version == 1
+
+    def describe(self) -> str:
+        if self.tenant is None:
+            return "the default chain"
+        return f"the chain of tenant `{self.tenant}`"
+
+    def genesis_hash(self) -> str:
+        """The ``prev_hash`` of the entry at seq 1."""
+        if self.tenant is None or self.imported:
+            return GENESIS_HASH
+        return hashlib.sha256(rfc8785.dumps([_GENESIS_V2, self.tenant])).hexdigest()
+
+    def tenant_at(self, seq: int) -> str | None:
+        """The tenant a record, a checkpoint or an anchor at ``seq`` names: none in the default
+        chain and in an imported section."""
+        if self.imported and seq < self.v2_from_seq:
+            return None
+        return self.tenant
+
+    def report(self, form_signed: bool) -> ExportChain | None:
+        if self.tenant is None:
+            return None
+        return ExportChain(
+            tenant=self.tenant,
+            genesis_version=self.genesis_version,
+            base_seq=self.base_seq,
+            v2_from_seq=self.v2_from_seq,
+            form_signed=form_signed,
+        )
+
+
+def _name_problem(name: str) -> str | None:
+    """Why ``name`` is not a tenant's name, or ``None``."""
+    if name in (_DEFAULT_TENANT, _PLATFORM):
+        return f"the tenant name `{name}` is reserved"
+    if name.startswith("attenuo"):
+        return "tenant names that start with `attenuo` are reserved"
+    if _TENANT_NAME.fullmatch(name) is None:
+        return "a tenant name is 1 to 40 characters of a-z, 0-9 and `-`, and starts with a letter"
+    return None
+
+
+def _expected_chain(tenant: Any, platform: Any) -> str | None:
+    """The name of the chain the caller asks for; ``None`` for the default chain."""
+    if not isinstance(platform, bool):
+        raise ExportError("`platform` must be a bool")
+    if tenant is not None and not isinstance(tenant, str):
+        raise ExportError("`tenant` must be a string")
+    if platform:
+        if tenant is not None:
+            raise ExportError("give `tenant` or `platform`, not both")
+        return _PLATFORM
+    if tenant is None or tenant == _DEFAULT_TENANT:
+        return None
+    problem = _name_problem(tenant)
+    if problem is not None:
+        raise ExportError(f"`tenant`: {problem}")
+    return str(tenant)
+
+
+def _header_chain(c: Any) -> _Chain:
+    """The ``chain`` member of a v3 header, checked: a name and a form a store can hold."""
+    if not isinstance(c, dict):
+        raise ExportError("header: `chain` must be an object")
+    for member in c:
+        if member not in _CHAIN_FIELDS:
+            raise ExportError(f"header chain: unknown member `{member}`")
+    _need(
+        c, "header chain", tenant="str", genesis_version="uint", base_seq="uint", v2_from_seq="uint"
+    )
+    chain = _Chain(c["tenant"], c["genesis_version"], c["base_seq"], c["v2_from_seq"])
+    problem = None if chain.tenant == _PLATFORM else _name_problem(c["tenant"])
+    if problem is not None:
+        raise ExportError(f"the header's chain `{chain.tenant}`: {problem}")
+    native = (chain.genesis_version, chain.base_seq, chain.v2_from_seq) == (2, 0, 1)
+    imported = (
+        chain.genesis_version == 1
+        and chain.base_seq < chain.v2_from_seq - 1
+        and chain.v2_from_seq - 1 <= _IMPORTED_HEAD_MAX
+    )
+    if not native and not imported:
+        raise ExportError(f"the header's {_form(c)} is not the form of a chain")
+    if imported and chain.tenant == _PLATFORM:
+        raise ExportError("the platform chain is never an imported chain")
+    return chain
+
+
+def _form(c: Mapping[str, Any]) -> str:
+    return (
+        f"genesis_version {c['genesis_version']}, base_seq {c['base_seq']}, "
+        f"v2_from_seq {c['v2_from_seq']}"
+    )
+
+
+def _form_name(header: Mapping[str, Any]) -> str:
+    """The chain a checked header names, with its form."""
+    c = header.get("chain")
+    if c is None:
+        return "the default chain"
+    return f"the chain `{c['tenant']}` in the form {_form(c)}"
+
+
+def _chain_of(header: Mapping[str, Any], name: str | None, keys: _Keys) -> _Chain:
+    """The chain ``name`` in the form the header gives. A header that names another chain is
+    refused, and so is one that ends the imported section where the caller does not."""
+    if header.get("chain") is None:
+        chain = _Chain(name)
+    else:
+        chain = _header_chain(header["chain"])
+        if chain.tenant != name:
+            expected = "the default chain" if name is None else f"the chain `{name}`"
+            how = "platform=True" if chain.tenant == _PLATFORM else f'tenant="{chain.tenant}"'
+            raise ExportError(
+                f"the export is of the chain `{chain.tenant}`, not of {expected} it was to be "
+                f"verified as (verify it as that chain's: {how})"
+            )
+    if keys.imported_through is not None:
+        if not chain.imported:
+            raise ExportError(
+                f"the header gives {chain.describe()} as a chain that is not imported, so "
+                "`source_public_keys` vouches for nothing in it"
+            )
+        ends = chain.v2_from_seq - 1
+        if ends != keys.imported_through:
+            raise ExportError(
+                f"the header says the imported section of {chain.describe()} ends at seq {ends}, "
+                f"and `imported_through` says {keys.imported_through}: the header is not signed, "
+                "so the source's keys vouch only for the section you state"
+            )
+    return chain
+
+
+def _check_boundary(chain: _Chain, entries: list[dict[str, Any]]) -> None:
+    """The first of an imported chain's own rows is its ``tenant.import`` record. Another record
+    there means the header gives a form that is not the chain's."""
+    if not chain.imported:
+        return
+    e = next((e for e in entries if e["seq"] == chain.v2_from_seq), None)
+    if e is None:
+        return
+    r = e["record"]
+    if (
+        r.get("kind") != "admin"
+        or r.get("server") != "attenuo"
+        or r.get("tool") != TENANT_IMPORT_TOOL
+        or r.get("reason") != "admin_action"
+        or r.get("tenant") != chain.tenant
+    ):
+        raise ExportError(
+            f"the entry at seq {e['seq']}, where the export's header says {chain.describe()}'s "
+            f"own rows start, is not the tenant's `{TENANT_IMPORT_TOOL}` record: the header gives "
+            "a form that is not the chain's"
+        )
+
+
+def _check_base(chain: _Chain, header: Mapping[str, Any], entries: list[dict[str, Any]]) -> None:
+    """The rows of an imported chain start right after ``base_seq``, and an anchor of its
+    imported section is through ``base_seq``. The store never prunes inside that section, so
+    anything else means the header gives a form that is not the chain's."""
+    if not chain.imported:
+        return
+    below = next((e["seq"] for e in entries if e["seq"] <= chain.base_seq), None)
+    if below is not None:
+        raise ExportError(
+            f"the export holds an entry at seq {below}, and its header says the rows of "
+            f"{chain.describe()} start after seq {chain.base_seq}: the header gives a form that "
+            "is not the chain's"
+        )
+    anchor = header.get("anchor")
+    through = None if anchor is None else anchor["through_seq"]
+    if through is not None and through < chain.v2_from_seq and through != chain.base_seq:
+        raise ExportError(
+            f"the header's anchor is through seq {through}, in the imported section of "
+            f"{chain.describe()}, and the header says its rows start after seq {chain.base_seq}: "
+            "the header gives a form that is not the chain's"
+        )
+
+
+def _names_its_chain(chain: _Chain, e: Mapping[str, Any]) -> bool:
+    """Whether the record names the tenant its chain has at that seq, or none where the chain
+    has none."""
+    want = chain.tenant_at(e["seq"])
+    if want is None:
+        return "tenant" not in e["record"]
+    return bool(e["record"].get("tenant") == want)
+
+
+def _version_problem(chain: _Chain, seq: int, tenant: str | None) -> str | None:
+    """Why a checkpoint or an anchor at ``seq`` that names ``tenant`` (``None``: version 1) is
+    not one of ``chain``, or ``None``."""
+    want = chain.tenant_at(seq)
+    if want == tenant:
+        return None
+    if want is None:
+        if chain.tenant is None:
+            return f"a version 2 signature of tenant `{tenant}` is not one of the default chain"
+        return (
+            f"a version 2 signature of tenant `{tenant}` at seq {seq} is not one of the imported "
+            f"section of the chain of tenant `{chain.tenant}`, which is version 1"
+        )
+    if tenant is None:
+        return f"a version 1 signature is not one of the chain of tenant `{want}`"
+    return f"a signature of tenant `{tenant}` is not one of the chain of tenant `{want}`"
+
+
+def _imported_by_own_key(chain: _Chain, keys: _Keys, seq: int, kid: str) -> str | None:
+    """Why a checkpoint or an anchor in the imported section, signed by a key that is not given
+    as the source's, does not count, or ``None``."""
+    if not chain.imported or seq >= chain.v2_from_seq or kid not in keys.own:
+        return None
+    return (
+        f"seq {seq} is in the imported section of {chain.describe()} (below seq "
+        f"{chain.v2_from_seq}), and the key `{kid}` that signed it is not given as a key of the "
+        "source store: only the source's keys vouch for what the source held"
     )
 
 
@@ -1110,14 +1525,31 @@ def _check_header(h: Any) -> dict[str, Any]:
     if not isinstance(h, dict):
         raise ExportError("the header must be an object")
     _need(h, "header", format="str", exported_at="str", **{"from": "uint", "to": "uint"})
+    chain = h.get("chain")
     if h["format"] == "attenuo-audit-export-v1":
         raise ExportError(
             "export format `attenuo-audit-export-v1` was written by an earlier attenuo whose "
             "entry hashes were not RFC 8785 canonical; this version verifies only "
-            f"`{EXPORT_FORMAT}` (export the log again with this version)"
+            f"`{EXPORT_FORMAT}` and `{EXPORT_FORMAT_V3}` (export the log again with this version)"
         )
-    if h["format"] != EXPORT_FORMAT:
-        raise ExportError(f"unsupported export format `{h['format']}` (expected `{EXPORT_FORMAT}`)")
+    if h["format"] == EXPORT_FORMAT:
+        if chain is not None:
+            raise ExportError(
+                f"a header of format `{EXPORT_FORMAT}` (the default chain's) has no `chain` "
+                f"member; an export of another chain is of format `{EXPORT_FORMAT_V3}`"
+            )
+    elif h["format"] == EXPORT_FORMAT_V3:
+        if chain is None:
+            raise ExportError(
+                f"a header of format `{EXPORT_FORMAT_V3}` names its chain in a `chain` member, "
+                "and this one has none"
+            )
+        _header_chain(chain)
+    else:
+        raise ExportError(
+            f"unsupported export format `{h['format']}` (expected `{EXPORT_FORMAT}` or "
+            f"`{EXPORT_FORMAT_V3}`)"
+        )
     if h.get("filter") is not None:
         raise ExportError(
             "the export is filtered (its header has a `filter`), so its hash chain has gaps and "
@@ -1151,7 +1583,13 @@ def _anchor(a: Any, where: str = "header anchor") -> dict[str, Any]:
         raise ExportError(f"{where}: `previous_through_seq` must be a non-negative integer or null")
     if a.get("archive_sha256") is not None and not isinstance(a["archive_sha256"], str):
         raise ExportError(f"{where}: `archive_sha256` must be a string or null")
+    _tenant_type(a, where)
     return a
+
+
+def _tenant_type(obj: Mapping[str, Any], where: str) -> None:
+    if obj.get("tenant") is not None and not isinstance(obj["tenant"], str):
+        raise ExportError(f"{where}: `tenant` must be a string or null")
 
 
 def _entry(e: Any, where: str) -> dict[str, Any]:
@@ -1167,6 +1605,7 @@ def _checkpoint(c: Any, where: str) -> dict[str, Any]:
     if not isinstance(c, dict):
         raise ExportError(f"{where}: not a JSON object")
     _need(c, where, seq="uint", head_hash="str", at="str", kid="str", signature="str")
+    _tenant_type(c, where)
     return c
 
 
@@ -1184,6 +1623,48 @@ def _b64url_decode(text: str) -> bytes | None:
     if base64.urlsafe_b64encode(raw).rstrip(b"=").decode() != text:
         return None
     return raw
+
+
+@dataclass(frozen=True)
+class _Keys:
+    """The keys a file is checked with."""
+
+    #: The chain's own keys.
+    own: dict[str, bytes]
+    #: The keys of the store an imported chain came from: they vouch for its imported section.
+    source: dict[str, bytes] = field(default_factory=dict)
+    #: The last imported seq, as the caller states it; set when source keys are given.
+    imported_through: int | None = None
+
+
+def _trust(own_src: Mapping[str, Any], name: str | None, source: Any, through: Any) -> _Keys:
+    """The keys the caller gives, with the source store's keys apart."""
+    own = _load_keys(own_src)
+    if source is None and through is None:
+        return _Keys(own)
+    if source is None or through is None:
+        raise ExportError(
+            "give `source_public_keys` and `imported_through` together: the source's keys vouch "
+            "only for the section you state"
+        )
+    if not isinstance(source, Mapping):
+        raise ExportError("`source_public_keys` must be a mapping")
+    if not _is_uint(through):
+        raise ExportError("`imported_through` must be a non-negative integer")
+    if name is None or name == _PLATFORM:
+        which = "the default chain" if name is None else "the platform chain"
+        raise ExportError(
+            f"`source_public_keys` vouches for nothing in {which}: it is never imported"
+        )
+    keys = _Keys(own, _load_keys(source), through)
+    both = next((kid for kid in keys.source if kid in own), None)
+    if both is not None:
+        raise ExportError(
+            f"the key `{both}` is in both `checkpoint_public_keys` and `source_public_keys`: a "
+            "source store's key vouches for the imported section only, so give it in "
+            "`source_public_keys` alone"
+        )
+    return keys
 
 
 def _load_keys(src: Mapping[str, Any]) -> dict[str, bytes]:
@@ -1250,26 +1731,37 @@ def _is_weak_ed25519_key(raw: bytes) -> bool:
     return not_reduced or bytes(y) in _SMALL_ORDER_Y
 
 
-def _verify_checkpoint(cp: Mapping[str, Any], keys: dict[str, bytes]) -> str | None:
-    """``None`` when the signature verifies, else why not."""
-    payload = b"[%d,%s,%s,%s]" % (
+def _verify_checkpoint_in(chain: _Chain, cp: Mapping[str, Any], keys: _Keys) -> str | None:
+    """``None`` when ``cp`` is of the version and tenant ``chain`` has at its seq and its
+    signature verifies, else why not."""
+    problem = _version_problem(chain, cp["seq"], cp.get("tenant"))
+    return problem if problem is not None else _verify_checkpoint(cp, keys)
+
+
+def _verify_checkpoint(cp: Mapping[str, Any], keys: _Keys) -> str | None:
+    """``None`` when the signature verifies, else why not. The payload is the RFC 8785 JSON of
+    ``[seq, head_hash, at, kid]``, framed with the checkpoint context. A checkpoint that names a
+    tenant is of version 2: its payload starts with the context and the tenant."""
+    payload = b"%d,%s,%s,%s]" % (
         cp["seq"],
         rfc8785.dumps(cp["head_hash"]),
         rfc8785.dumps(cp["at"]),
         rfc8785.dumps(cp["kid"]),
     )
-    return _verify_signed(cp["kid"], _CHECKPOINT_CONTEXT, payload, cp["signature"], keys)
+    contexts = (_CHECKPOINT_CONTEXT, _CHECKPOINT_CONTEXT_V2)
+    return _verify_signed(cp, contexts, payload, keys)
 
 
 def _opt_uint(v: Any) -> bytes:
     return b"null" if v is None else b"%d" % v
 
 
-def _verify_anchor(a: Mapping[str, Any], keys: dict[str, bytes]) -> str | None:
+def _verify_anchor(a: Mapping[str, Any], keys: _Keys) -> str | None:
     """``None`` when the anchor's signature verifies, else why not. The payload is the RFC 8785
     JSON of ``[through_seq, through_hash, prune_seq, prune_entry_hash, previous_through_seq,
-    archive_sha256, at, kid]``, framed with the anchor context."""
-    payload = b"[%d,%s,%d,%s,%s,%s,%s,%s]" % (
+    archive_sha256, at, kid]``, framed with the anchor context, with the context and the tenant
+    first when the anchor names one, as in :func:`_verify_checkpoint`."""
+    payload = b"%d,%s,%d,%s,%s,%s,%s,%s]" % (
         a["through_seq"],
         rfc8785.dumps(a["through_hash"]),
         a["prune_seq"],
@@ -1279,7 +1771,7 @@ def _verify_anchor(a: Mapping[str, Any], keys: dict[str, bytes]) -> str | None:
         rfc8785.dumps(a["at"]),
         rfc8785.dumps(a["kid"]),
     )
-    return _verify_signed(a["kid"], _ANCHOR_CONTEXT, payload, a["signature"], keys)
+    return _verify_signed(a, (_ANCHOR_CONTEXT, _ANCHOR_CONTEXT_V2), payload, keys)
 
 
 def _check_prune_record(a: Mapping[str, Any], e: Mapping[str, Any]) -> str | None:
@@ -1311,9 +1803,23 @@ def _check_prune_record(a: Mapping[str, Any], e: Mapping[str, Any]) -> str | Non
 
 
 def _verify_signed(
-    kid: str, context: str, payload: bytes, signature: str, keys: dict[str, bytes]
+    signed: Mapping[str, Any], contexts: tuple[str, str], members: bytes, keys: _Keys
 ) -> str | None:
-    key = keys.get(kid)
+    """``None`` when the signature of ``signed`` (a checkpoint or an anchor) verifies, else why
+    not. ``contexts`` are those of versions 1 and 2, and ``members`` the rest of the signed
+    array, closed."""
+    kid, tenant = signed["kid"], signed.get("tenant")
+    if tenant is None:
+        context, payload = contexts[0], b"[" + members
+    else:
+        if kid in keys.source:
+            return (
+                f"the key `{kid}` is trusted for the imported section only, not for a version 2 "
+                "payload"
+            )
+        context = contexts[1]
+        payload = b"[%s,%s,%s" % (rfc8785.dumps(context), rfc8785.dumps(tenant), members)
+    key = keys.source.get(kid) or keys.own.get(kid)
     if key is None:
         return f"unknown signing key `{kid}`"
     try:
@@ -1324,7 +1830,7 @@ def _verify_signed(
             "checking checkpoint signatures needs the `cryptography` package "
             "(pip install 'attenuo[verify]')"
         ) from e
-    sig = _b64url_decode(signature)
+    sig = _b64url_decode(signed["signature"])
     ctx = context.encode()
     try:
         Ed25519PublicKey.from_public_bytes(key).verify(
