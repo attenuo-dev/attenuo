@@ -31,7 +31,7 @@ use time::OffsetDateTime;
 use super::log::{pending_json, seq_of, PgChainTx, PostgresAudit, MAX_DRAIN};
 use super::tenant_chain::PgTenantTx;
 use super::trust::Trust;
-use super::{fmt_time, get, Tx};
+use super::{fmt_time, get, Tx, Writer};
 use crate::approval::{Approval, Approver};
 use tokio_postgres::Row;
 
@@ -491,17 +491,21 @@ impl PendingRecordsIn for PostgresAudit {
         now: OffsetDateTime,
         record: &dyn Fn(&Approval) -> DecisionRecord,
     ) -> Result<Recorded<Approval>, AuditError> {
-        let t = tenant.as_str();
-        self.recorded(
-            tenant,
-            |tx| {
-                let a = super::approvals::decide_in(tx, t, id, true, approver, now)?;
-                let rec = record(&a);
-                Ok((a, rec, false))
-            },
-            true,
-            now,
-        )
+        let store = &self.inner.store;
+        let seen = super::approvals::seen_to_decide(store, tenant, id, now)?;
+        store.sealing_write(tenant, |w| {
+            self.recorded(
+                tenant,
+                |tx| {
+                    let a =
+                        super::approvals::decide_in(tx, tenant, id, true, approver, now, &seen, w)?;
+                    let rec = record(&a);
+                    Ok((a, rec, false))
+                },
+                true,
+                now,
+            )
+        })
     }
 
     fn pending_records(&self, tenant: &TenantId) -> Result<u64, AuditError> {

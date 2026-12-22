@@ -12,8 +12,8 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use time::OffsetDateTime;
 
 use super::approvals::{
-    approval_from_row, approval_in, approvals_for_call, pending_of_run, pending_of_tenant,
-    APPROVAL_COLUMNS, APPROVAL_COLUMN_COUNT,
+    approval_from_row, approval_in, approvals_for_call, approvals_of_run, pending_of_run,
+    pending_of_tenant, APPROVAL_COLUMNS, APPROVAL_COLUMN_COUNT,
 };
 use super::budgets::{counter_in, prune_windows_in, refund_in, window_in};
 use super::connection::{
@@ -22,9 +22,7 @@ use super::connection::{
 use super::migrations::{migrate, SchemaState};
 use super::span_counts::{self, Recorded, SpanCountMismatch};
 use super::{fmt_time, parse_time};
-use crate::approval::{
-    rules, Approval, ApprovalFacts, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf,
-};
+use crate::approval::{rules, Approval, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf};
 use crate::budget::{
     kind_static, summarize, ChargeOutcome, CounterKey, CounterSummary, HopLimit, ValueKey,
     USAGE_KINDS,
@@ -34,6 +32,10 @@ use crate::lease::{
     ancestors_of, breadth_first, classify, prune_pass, run_state_prunable, session_prunable,
     IssuedLease, LeasePrune, LeasePruneState, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree,
     PruneOps, RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
+};
+use crate::sealed_approvals::{
+    self, as_pending, changed_since, open_all, open_for_call, ApprovalRow, Created, Seen, Taking,
+    Twins,
 };
 use crate::sealed_rows::{
     open_subjects, revoke_until_stable, wanted, with_ready, with_user, Ready, Reason, StoreSealing,
@@ -2149,32 +2151,26 @@ fn reader_file(conn: &Connection) -> Result<Option<PathBuf>, AuditError> {
     Ok(mode.eq_ignore_ascii_case("wal").then_some(path))
 }
 
-impl ApprovalStoreIn for SqliteLeaseStore {
-    fn pending_approvals(
+impl SqliteLeaseStore {
+    /// The approvals of the run `chain_id` in `state`, as stored.
+    fn run_approvals(
         &self,
         tenant: &TenantId,
-        limit: usize,
-    ) -> Result<Vec<Approval>, AuditError> {
-        let t = tenant.as_str();
+        chain_id: &LeaseId,
+        state: ApprovalState,
+    ) -> Result<Vec<ApprovalRow>, AuditError> {
         let conn = self.conn.lock()?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE state = 'pending' AND tenant = ?2 \
-             ORDER BY rowid LIMIT ?1"
-        ))?;
-        let mut rows = stmt.query(params![limit, t])?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
-            out.push(approval_from_row(r)?);
-        }
-        Ok(out)
+        approvals_of_run(&conn, tenant.as_str(), chain_id, state)
     }
 
-    fn create_approval(
+    /// [`ApprovalStore::create_approval`] in one transaction.
+    fn create_once(
         &self,
         tenant: &TenantId,
         approval: &Approval,
-    ) -> Result<(Approval, bool), AuditError> {
+        twins: &Twins,
+        w: &ValueWriter<'_>,
+    ) -> Result<Created, AuditError> {
         let t = tenant.as_str();
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
@@ -2185,18 +2181,14 @@ impl ApprovalStoreIn for SqliteLeaseStore {
             get_in(&tx, t, &approval.lease)?.as_ref(),
             now,
         )?;
-        let calls = [approval.call_hash.clone()];
-        if let Some(existing) = approvals_for_call(
-            &tx,
-            t,
-            &approval.chain_id,
-            &approval.call_hash,
-            ApprovalState::Pending,
-        )?
-        .into_iter()
-        .find(|a| rules::reusable(&ApprovalFacts::of(a), approval, &calls, now))
-        {
-            return Ok((existing, false));
+        let pending = ApprovalState::Pending;
+        let rows = if twins.by_call_hash() {
+            approvals_for_call(&tx, t, &approval.chain_id, &twins.calls, pending)?
+        } else {
+            approvals_of_run(&tx, t, &approval.chain_id, pending)?
+        };
+        if let Some(found) = twins.find(approval, rows) {
+            return Ok(found);
         }
         let pending = pending_of_run(&tx, t, &approval.chain_id, now)?;
         rules::below_pending_cap(&approval.chain_id, pending)?;
@@ -2209,12 +2201,8 @@ impl ApprovalStoreIn for SqliteLeaseStore {
                 pending_of_tenant(&tx, t, now)?.saturating_add(1),
             )?;
         }
-        let mut stored = approval.clone();
-        stored.state = ApprovalState::Pending;
-        stored.approver = None;
-        stored.decided_at = None;
-        stored.consumed_by = None;
-        stored.expires_at = stored.expires_at.min(lease_expiry);
+        let stored = as_pending(approval, lease_expiry);
+        let cells = w.approval(&stored)?;
         tx.prepare_cached(
             "INSERT INTO approvals (id, chain_id, lease, call_hash, server, tool, arguments, \
              labels, decision_id, chain, created_at, expires_at, state, jkt, untrusted_args, \
@@ -2225,169 +2213,44 @@ impl ApprovalStoreIn for SqliteLeaseStore {
             stored.id,
             stored.chain_id.0,
             stored.lease.0,
-            stored.call_hash,
-            stored.server,
-            stored.tool,
-            serde_json::to_string(&stored.arguments)?,
-            serde_json::to_string(&stored.labels)?,
+            cells.call_hash,
+            cells.server,
+            cells.tool,
+            cells.arguments,
+            cells.labels,
             stored.decision_id,
-            serde_json::to_string(&stored.chain)?,
+            cells.chain,
             fmt_time(stored.created_at)?,
             fmt_time(stored.expires_at)?,
             stored.state.as_str(),
             stored.jkt,
-            (!stored.untrusted_args.is_empty())
-                .then(|| serde_json::to_string(&stored.untrusted_args))
-                .transpose()?,
+            cells.untrusted_args,
             stored.x5t_s256,
             t,
         ])?;
         tx.commit()?;
-        Ok((stored, true))
+        Ok(Created::New(Box::new(stored)))
     }
 
-    fn approval(&self, tenant: &TenantId, id: &str) -> Result<Option<Approval>, AuditError> {
-        let t = tenant.as_str();
-        let conn = self.conn.lock()?;
-        approval_in(&conn, t, id)
-    }
-
-    fn approvals_for_call(
+    /// The transaction of a take: pick among the rows `read` gives and consume the one picked.
+    fn take_once(
         &self,
         tenant: &TenantId,
-        chain_id: &LeaseId,
-        call_hash: &str,
-        state: ApprovalState,
-    ) -> Result<Vec<Approval>, AuditError> {
-        let t = tenant.as_str();
-        let conn = self.conn.lock()?;
-        approvals_for_call(&conn, t, chain_id, call_hash, state)
-    }
-
-    fn approvals(
-        &self,
-        tenant: &TenantId,
-        chain_id: Option<&LeaseId>,
-        state: Option<ApprovalState>,
-        before: Option<u64>,
-        limit: usize,
-    ) -> Result<Vec<(u64, Approval)>, AuditError> {
-        let t = tenant.as_str();
-        let conn = self.conn.lock()?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        // The position is the `position` column (schema version 2), an `INTEGER PRIMARY KEY
-        // AUTOINCREMENT`: it follows insertion order, which is creation order, a row keeps it
-        // (it is the rowid, which `VACUUM` keeps for such a column), and SQLite never gives it
-        // again, even after the newest rows are deleted. A bound is always passed, so the scan
-        // is a range of the table's b-tree from `before` down, however deep the page is.
-        let before = before.map_or(i64::MAX, |b| i64::try_from(b).unwrap_or(i64::MAX));
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {APPROVAL_COLUMNS}, position FROM approvals \
-             WHERE position < ?3 AND +tenant = ?5 AND (?1 IS NULL OR chain_id = ?1) \
-             AND (?2 IS NULL OR state = ?2) ORDER BY position DESC LIMIT ?4"
-        ))?;
-        let mut rows = stmt.query(params![
-            chain_id.map(|c| c.0.as_str()),
-            state.as_ref().map(ApprovalState::as_str),
-            before,
-            limit,
-            t
-        ])?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
-            let pos: i64 = r.get(APPROVAL_COLUMN_COUNT)?;
-            out.push((u64::try_from(pos).unwrap_or(0), approval_from_row(r)?));
-        }
-        Ok(out)
-    }
-
-    fn decide_approval(
-        &self,
-        tenant: &TenantId,
-        id: &str,
-        grant: bool,
-        approver: &Approver,
-        now: OffsetDateTime,
-    ) -> Result<Approval, AuditError> {
-        let t = tenant.as_str();
-        let _gate = self.gate.hold();
-        let mut conn = self.conn.lock()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut a =
-            approval_in(&tx, t, id)?.ok_or_else(|| AuditError::UnknownApproval(id.to_owned()))?;
-        rules::decidable(&ApprovalFacts::of(&a), now)?;
-        rules::live_lease(&a.lease, get_in(&tx, t, &a.lease)?.as_ref(), now)?;
-        a.state = if grant {
-            ApprovalState::Granted
-        } else {
-            ApprovalState::Declined
-        };
-        a.approver = Some(approver.clone());
-        a.decided_at = Some(now);
-        tx.execute(
-            "UPDATE approvals SET state = ?2, approver_subject = ?3, approver_method = ?4, \
-             decided_at = ?5 WHERE id = ?1 AND tenant = ?6 AND state = 'pending'",
-            params![
-                id,
-                a.state.as_str(),
-                approver.subject,
-                approver.method.as_str(),
-                fmt_time(now)?,
-                t
-            ],
-        )?;
-        tx.commit()?;
-        Ok(a)
-    }
-
-    fn take_approval(
-        &self,
-        tenant: &TenantId,
-        chain_id: &LeaseId,
-        lease: &LeaseId,
-        call_hash: &str,
-        holder: Holder<'_>,
+        taking: &Taking<'_>,
+        seen: &Seen,
         decision_id: &str,
-        now: OffsetDateTime,
+        read: impl FnOnce(&Connection) -> Result<Vec<ApprovalRow>, AuditError>,
     ) -> Result<ApprovalTake, AuditError> {
         let t = tenant.as_str();
-        let calls = [call_hash.to_owned()];
-        // Read first, without the write gate or a write transaction (A-4): almost every call
-        // has no granted approval, and then there is nothing to consume. The read can only
-        // answer "nothing to consume": a row it finds is taken, or not, by the write
-        // transaction below, which reads the lease and the row again under the write lock. A
-        // grant committed after this read is left for the next call, as if it had landed
-        // after this one.
-        {
-            let conn = self.conn.lock()?;
-            let any = approvals_for_call(&conn, t, chain_id, call_hash, ApprovalState::Granted)?
-                .iter()
-                .any(|a| rules::usable(&ApprovalFacts::of(a), chain_id, lease, &calls, now));
-            if !any {
-                #[cfg(any(test, feature = "testing"))]
-                {
-                    drop(conn);
-                    self.run_after_approval_read()?;
-                }
-                return Ok(ApprovalTake::Nothing);
-            }
-        }
-        #[cfg(any(test, feature = "testing"))]
-        self.run_after_approval_read()?;
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if rules::live_lease(lease, get_in(&tx, t, lease)?.as_ref(), now).is_err() {
+        let lease = get_in(&tx, t, taking.lease)?;
+        if rules::live_lease(taking.lease, lease.as_ref(), taking.now).is_err() {
             return Ok(ApprovalTake::Nothing);
         }
-        let mut usable: Vec<Approval> =
-            approvals_for_call(&tx, t, chain_id, call_hash, ApprovalState::Granted)?
-                .into_iter()
-                .filter(|a| rules::usable(&ApprovalFacts::of(a), chain_id, lease, &calls, now))
-                .collect();
-        // A request without the binding an approval was asked for with consumes nothing.
-        let mut a = match rules::pick(usable.iter().map(ApprovalFacts::of).enumerate(), holder) {
-            Ok(i) => usable.swap_remove(i),
+        let mut a = match taking.pick(seen, read(&tx)?)? {
+            Ok(a) => a,
             Err(other) => return Ok(other),
         };
         let changed = tx.execute(
@@ -2403,6 +2266,220 @@ impl ApprovalStoreIn for SqliteLeaseStore {
         a.consumed_by = Some(decision_id.to_owned());
         Ok(ApprovalTake::Consumed(Box::new(a)))
     }
+}
+
+impl ApprovalStoreIn for SqliteLeaseStore {
+    fn pending_approvals(
+        &self,
+        tenant: &TenantId,
+        limit: usize,
+    ) -> Result<Vec<Approval>, AuditError> {
+        let t = tenant.as_str();
+        let mut out = Vec::new();
+        {
+            let conn = self.conn.lock()?;
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE state = 'pending' AND tenant = ?2 \
+                 ORDER BY rowid LIMIT ?1"
+            ))?;
+            let mut rows = stmt.query(params![limit, t])?;
+            while let Some(r) = rows.next()? {
+                out.push(approval_from_row(r)?);
+            }
+        }
+        open_all(out, || self.values(tenant))
+    }
+
+    fn create_approval(
+        &self,
+        tenant: &TenantId,
+        approval: &Approval,
+    ) -> Result<(Approval, bool), AuditError> {
+        sealed_approvals::create(
+            approval,
+            || {
+                if !self.sealing.seals(tenant) {
+                    return Ok(Twins::clear(approval));
+                }
+                let pending =
+                    self.run_approvals(tenant, &approval.chain_id, ApprovalState::Pending)?;
+                Twins::look(approval, &pending, || self.values(tenant))
+            },
+            |twins| self.sealing_write(tenant, |w| self.create_once(tenant, approval, twins, w)),
+            || self.values(tenant),
+        )
+    }
+
+    fn approval(&self, tenant: &TenantId, id: &str) -> Result<Option<Approval>, AuditError> {
+        let stored = {
+            let conn = self.conn.lock()?;
+            approval_in(&conn, tenant.as_str(), id)?
+        };
+        stored
+            .map(|row| row.open(&self.values(tenant)?.reader()?))
+            .transpose()
+    }
+
+    fn approvals_for_call(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        call_hash: &str,
+        state: ApprovalState,
+    ) -> Result<Vec<Approval>, AuditError> {
+        if self.sealing.seals(tenant) {
+            let rows = self.run_approvals(tenant, chain_id, state)?;
+            return open_for_call(rows, call_hash, || self.values(tenant));
+        }
+        let calls = [call_hash.to_owned()];
+        let rows = {
+            let conn = self.conn.lock()?;
+            approvals_for_call(&conn, tenant.as_str(), chain_id, &calls, state)?
+        };
+        open_all(rows, || self.values(tenant))
+    }
+
+    fn approvals(
+        &self,
+        tenant: &TenantId,
+        chain_id: Option<&LeaseId>,
+        state: Option<ApprovalState>,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<(u64, Approval)>, AuditError> {
+        let t = tenant.as_str();
+        let mut positions = Vec::new();
+        let mut found = Vec::new();
+        {
+            let conn = self.conn.lock()?;
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            // The position is the `position` column (schema version 2), an `INTEGER PRIMARY KEY
+            // AUTOINCREMENT`: it follows insertion order, which is creation order, a row keeps it
+            // (it is the rowid, which `VACUUM` keeps for such a column), and SQLite never gives it
+            // again, even after the newest rows are deleted. A bound is always passed, so the scan
+            // is a range of the table's b-tree from `before` down, however deep the page is.
+            let before = before.map_or(i64::MAX, |b| i64::try_from(b).unwrap_or(i64::MAX));
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {APPROVAL_COLUMNS}, position FROM approvals \
+                 WHERE position < ?3 AND +tenant = ?5 AND (?1 IS NULL OR chain_id = ?1) \
+                 AND (?2 IS NULL OR state = ?2) ORDER BY position DESC LIMIT ?4"
+            ))?;
+            let mut rows = stmt.query(params![
+                chain_id.map(|c| c.0.as_str()),
+                state.as_ref().map(ApprovalState::as_str),
+                before,
+                limit,
+                t
+            ])?;
+            while let Some(r) = rows.next()? {
+                let pos: i64 = r.get(APPROVAL_COLUMN_COUNT)?;
+                positions.push(u64::try_from(pos).unwrap_or(0));
+                found.push(approval_from_row(r)?);
+            }
+        }
+        let found = open_all(found, || self.values(tenant))?;
+        Ok(positions.into_iter().zip(found).collect())
+    }
+
+    fn decide_approval(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        grant: bool,
+        approver: &Approver,
+        now: OffsetDateTime,
+    ) -> Result<Approval, AuditError> {
+        let t = tenant.as_str();
+        let unknown = || AuditError::UnknownApproval(id.to_owned());
+        let seen = if self.sealing.seals(tenant) {
+            let row = {
+                let conn = self.conn.lock()?;
+                approval_in(&conn, t, id)?.ok_or_else(unknown)?
+            };
+            rules::decidable(&row.facts(), now)?;
+            Seen::one(tenant, &row, &self.values(tenant)?)?
+        } else {
+            Seen::clear(tenant, "")
+        };
+        self.sealing_write(tenant, |w| {
+            let _gate = self.gate.hold();
+            let mut conn = self.conn.lock()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let row = approval_in(&tx, t, id)?.ok_or_else(unknown)?;
+            let whole = seen.whole(&row)?;
+            rules::decidable(&row.facts(), now)?;
+            let mut a = whole.ok_or_else(|| changed_since(id))?;
+            rules::live_lease(&a.lease, get_in(&tx, t, &a.lease)?.as_ref(), now)?;
+            a.state = if grant {
+                ApprovalState::Granted
+            } else {
+                ApprovalState::Declined
+            };
+            a.approver = Some(approver.clone());
+            a.decided_at = Some(now);
+            tx.execute(
+                "UPDATE approvals SET state = ?2, approver_subject = ?3, approver_method = ?4, \
+                 decided_at = ?5 WHERE id = ?1 AND tenant = ?6 AND state = 'pending'",
+                params![
+                    id,
+                    a.state.as_str(),
+                    w.approver_subject(id, &approver.subject)?,
+                    approver.method.as_str(),
+                    fmt_time(now)?,
+                    t
+                ],
+            )?;
+            tx.commit()?;
+            Ok(a)
+        })
+    }
+
+    fn take_approval(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        lease: &LeaseId,
+        call_hash: &str,
+        holder: Holder<'_>,
+        decision_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<ApprovalTake, AuditError> {
+        let t = tenant.as_str();
+        let granted = ApprovalState::Granted;
+        let taking = Taking {
+            chain_id,
+            lease,
+            call_hash,
+            holder,
+            now,
+        };
+        // Read first, without the write gate or a write transaction (A-4): almost every call
+        // has no granted approval, and then there is nothing to consume. The read can only
+        // answer "nothing to consume": a row it finds is taken, or not, by the write
+        // transaction below, which reads the lease and the row again under the write lock. A
+        // grant committed after this read is left for the next call, as if it had landed
+        // after this one.
+        let seen = if self.sealing.seals(tenant) {
+            let rows = self.run_approvals(tenant, chain_id, granted)?;
+            taking.look(tenant, rows, || self.values(tenant))?
+        } else {
+            let seen = Seen::clear(tenant, call_hash);
+            let rows = {
+                let conn = self.conn.lock()?;
+                approvals_for_call(&conn, t, chain_id, &seen.calls, granted)?
+            };
+            taking.any(&seen, &rows)?.then_some(seen)
+        };
+        #[cfg(any(test, feature = "testing"))]
+        self.run_after_approval_read()?;
+        let Some(seen) = seen else {
+            return Ok(ApprovalTake::Nothing);
+        };
+        self.take_once(tenant, &taking, &seen, decision_id, |tx| {
+            approvals_for_call(tx, t, chain_id, &seen.calls, granted)
+        })
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn take_approval_by_id(
@@ -2417,33 +2494,29 @@ impl ApprovalStoreIn for SqliteLeaseStore {
         now: OffsetDateTime,
     ) -> Result<ApprovalTake, AuditError> {
         let t = tenant.as_str();
-        let _gate = self.gate.hold();
-        let mut conn = self.conn.lock()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if rules::live_lease(lease, get_in(&tx, t, lease)?.as_ref(), now).is_err() {
-            return Ok(ApprovalTake::Nothing);
-        }
-        let calls = [call_hash.to_owned()];
-        let Some(mut a) = approval_in(&tx, t, id)?
-            .filter(|a| rules::usable(&ApprovalFacts::of(a), chain_id, lease, &calls, now))
-        else {
-            return Ok(ApprovalTake::Nothing);
+        let taking = Taking {
+            chain_id,
+            lease,
+            call_hash,
+            holder,
+            now,
         };
-        if !holder.satisfies(&a) {
-            return Ok(ApprovalTake::OtherHolder(a.id));
-        }
-        let changed = tx.execute(
-            "UPDATE approvals SET state = 'consumed', consumed_by = ?2 \
-             WHERE id = ?1 AND tenant = ?3 AND state = 'granted'",
-            params![a.id, decision_id, t],
-        )?;
-        if changed != 1 {
-            return Ok(ApprovalTake::Nothing);
-        }
-        tx.commit()?;
-        a.state = ApprovalState::Consumed;
-        a.consumed_by = Some(decision_id.to_owned());
-        Ok(ApprovalTake::Consumed(Box::new(a)))
+        let read = |conn: &Connection| -> Result<Vec<ApprovalRow>, AuditError> {
+            Ok(approval_in(conn, t, id)?.into_iter().collect())
+        };
+        let seen = if self.sealing.seals(tenant) {
+            let rows = {
+                let conn = self.conn.lock()?;
+                read(&conn)?
+            };
+            match taking.look(tenant, rows, || self.values(tenant))? {
+                Some(seen) => seen,
+                None => return Ok(ApprovalTake::Nothing),
+            }
+        } else {
+            Seen::clear(tenant, call_hash)
+        };
+        self.take_once(tenant, &taking, &seen, decision_id, read)
     }
 
     fn restore_approval(

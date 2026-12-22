@@ -676,10 +676,14 @@ impl Writer for PgUnit<'_> {
         }
     }
 
+    fn seals(&self, tenant: &TenantId) -> bool {
+        self.store().sealing.seals(tenant)
+    }
+
     fn values(&self, tenant: &TenantId) -> Result<TenantValues, AuditError> {
         self.same_tenant(tenant)?;
         let store = self.store();
-        if store.sealing.tenant(tenant).is_some() && self.st.borrow().conn.is_some() {
+        if store.sealing.seals(tenant) && self.st.borrow().conn.is_some() {
             return Err(no_key_while_open());
         }
         store.values(tenant)

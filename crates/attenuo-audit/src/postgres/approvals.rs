@@ -10,12 +10,15 @@ use time::OffsetDateTime;
 use tokio_postgres::Row;
 
 use super::leases::{get_row, lock_roots};
-use super::{fmt_time, get, limit, parse_time, PostgresLeaseStore, Tx, Writer};
-use crate::approval::{
-    rules, Approval, ApprovalFacts, ApprovalMethod, ApprovalState, ApprovalTake, Approver, Holder,
-};
+use super::{fmt_time, get, limit, parse_time, End, PostgresLeaseStore, Tx, Writer};
+use crate::approval::{rules, Approval, ApprovalState, ApprovalTake, Approver, Holder};
 use crate::error::AuditError;
+use crate::sealed_approvals::{
+    self, as_pending, changed_since, open_all, open_for_call, ApprovalRow, Created, Seen, Taking,
+    Twins,
+};
 use crate::store::ApprovalStoreIn;
+use crate::value_seal::{ApprovalCells, ValueWriter};
 
 /// Columns of an approval row, in the order [`approval_from_row`] reads them (SQLite's).
 macro_rules! approval_columns {
@@ -29,39 +32,32 @@ macro_rules! approval_columns {
 /// How many columns `approval_columns!` names: the index of a column selected after them.
 const APPROVAL_COLUMN_COUNT: usize = 20;
 
-fn approval_from_row(r: &Row) -> Result<Approval, AuditError> {
+fn approval_from_row(r: &Row) -> Result<ApprovalRow, AuditError> {
     let text = |i: usize| -> Result<String, AuditError> { get(r, i) };
     let opt = |i: usize| -> Result<Option<String>, AuditError> { get(r, i) };
-    let approver = match (opt(13)?, opt(14)?) {
-        (Some(subject), Some(method)) => Some(Approver {
-            subject,
-            method: ApprovalMethod::parse(&method)?,
-        }),
-        _ => None,
-    };
-    Ok(Approval {
+    Ok(ApprovalRow {
         id: text(0)?,
         chain_id: LeaseId(text(1)?),
         lease: LeaseId(text(2)?),
-        call_hash: text(3)?,
-        server: text(4)?,
-        tool: text(5)?,
-        arguments: serde_json::from_str(&text(6)?)?,
-        labels: serde_json::from_str(&text(7)?)?,
         decision_id: text(8)?,
-        chain: serde_json::from_str(&text(9)?)?,
         created_at: parse_time(&text(10)?)?,
         expires_at: parse_time(&text(11)?)?,
         state: ApprovalState::parse(&text(12)?)?,
-        approver,
+        approver_method: opt(14)?,
         decided_at: opt(15)?.as_deref().map(parse_time).transpose()?,
         consumed_by: opt(16)?,
         jkt: opt(17)?,
-        untrusted_args: match opt(18)? {
-            Some(json) => serde_json::from_str(&json)?,
-            None => Vec::new(),
-        },
         x5t_s256: opt(19)?,
+        cells: ApprovalCells {
+            call_hash: text(3)?,
+            server: text(4)?,
+            tool: text(5)?,
+            arguments: text(6)?,
+            labels: text(7)?,
+            chain: text(9)?,
+            untrusted_args: opt(18)?,
+            approver_subject: opt(13)?,
+        },
     })
 }
 
@@ -70,7 +66,7 @@ fn approval_in(
     t: &str,
     id: &str,
     lock: bool,
-) -> Result<Option<Approval>, AuditError> {
+) -> Result<Option<ApprovalRow>, AuditError> {
     let row = if lock {
         tx.query_opt(
             concat!(
@@ -93,39 +89,65 @@ fn approval_in(
     row.as_ref().map(approval_from_row).transpose()
 }
 
-/// The approvals of one run for one call hash in one state, oldest first; with `lock`, each
-/// row `FOR UPDATE`. Expiry is compared in Rust, as on SQLite.
+/// The approvals of one run in one state whose `call_hash` is one of `calls`, the values it can
+/// have for one call, oldest first for each; with `lock`, each row `FOR UPDATE`. Expiry is compared in Rust, as on SQLite.
 fn approvals_for_call(
     tx: &mut Tx<'_>,
     t: &str,
     chain_id: &LeaseId,
-    call_hash: &str,
+    calls: &[String],
     state: ApprovalState,
     lock: bool,
-) -> Result<Vec<Approval>, AuditError> {
-    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 4] =
-        [&chain_id.0, &call_hash, &state.as_str(), &t];
-    let rows = if lock {
-        tx.query(
-            concat!(
-                "SELECT ",
-                approval_columns!(),
-                " FROM approvals WHERE chain_id = $1 AND call_hash = $2 AND state = $3 \
-                 AND tenant = $4 ORDER BY position FOR UPDATE"
-            ),
-            &params,
-        )?
-    } else {
-        tx.query(
-            concat!(
-                "SELECT ",
-                approval_columns!(),
-                " FROM approvals WHERE chain_id = $1 AND call_hash = $2 AND state = $3 \
-                 AND tenant = $4 ORDER BY position"
-            ),
-            &params,
-        )?
-    };
+) -> Result<Vec<ApprovalRow>, AuditError> {
+    let mut out = Vec::new();
+    for call_hash in calls {
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 4] =
+            [&chain_id.0, call_hash, &state.as_str(), &t];
+        let rows = if lock {
+            tx.query(
+                concat!(
+                    "SELECT ",
+                    approval_columns!(),
+                    " FROM approvals WHERE chain_id = $1 AND call_hash = $2 AND state = $3 \
+                     AND tenant = $4 ORDER BY position FOR UPDATE"
+                ),
+                &params,
+            )?
+        } else {
+            tx.query(
+                concat!(
+                    "SELECT ",
+                    approval_columns!(),
+                    " FROM approvals WHERE chain_id = $1 AND call_hash = $2 AND state = $3 \
+                     AND tenant = $4 ORDER BY position"
+                ),
+                &params,
+            )?
+        };
+        for r in &rows {
+            out.push(approval_from_row(r)?);
+        }
+    }
+    Ok(out)
+}
+
+/// The approvals of one run in one state, for any call, oldest first: what an encrypted
+/// tenant's write reads before it uses a key.
+fn approvals_of_run(
+    tx: &mut Tx<'_>,
+    t: &str,
+    chain_id: &LeaseId,
+    state: ApprovalState,
+) -> Result<Vec<ApprovalRow>, AuditError> {
+    let rows = tx.query(
+        concat!(
+            "SELECT ",
+            approval_columns!(),
+            " FROM approvals WHERE chain_id = $1 AND state = $2 AND tenant = $3 \
+             ORDER BY position"
+        ),
+        &[&chain_id.0, &state.as_str(), &t],
+    )?;
     rows.iter().map(approval_from_row).collect()
 }
 
@@ -217,7 +239,8 @@ impl ApprovalStoreIn for PostgresLeaseStore {
                 &[&limit(n), &t],
             )
         })?;
-        rows.iter().map(approval_from_row).collect()
+        let rows: Result<Vec<_>, _> = rows.iter().map(approval_from_row).collect();
+        open_all(rows?, || self.values(tenant))
     }
 
     fn create_approval(
@@ -231,7 +254,9 @@ impl ApprovalStoreIn for PostgresLeaseStore {
     fn approval(&self, tenant: &TenantId, id: &str) -> Result<Option<Approval>, AuditError> {
         let t = tenant.as_str();
         // A fenced read (plan section 2): the approval-token signing reads it.
-        self.tenant_fenced_snapshot(tenant, |tx| approval_in(tx, t, id, false))
+        self.tenant_fenced_snapshot(tenant, |tx| approval_in(tx, t, id, false))?
+            .map(|row| row.open(&self.values(tenant)?.reader()?))
+            .transpose()
     }
 
     fn approvals_for_call(
@@ -242,9 +267,16 @@ impl ApprovalStoreIn for PostgresLeaseStore {
         state: ApprovalState,
     ) -> Result<Vec<Approval>, AuditError> {
         let t = tenant.as_str();
-        self.tenant_fenced_snapshot(tenant, |tx| {
-            approvals_for_call(tx, t, chain_id, call_hash, state, false)
-        })
+        if self.sealing.seals(tenant) {
+            let rows =
+                self.tenant_fenced_snapshot(tenant, |tx| approvals_of_run(tx, t, chain_id, state))?;
+            return open_for_call(rows, call_hash, || self.values(tenant));
+        }
+        let calls = [call_hash.to_owned()];
+        let rows = self.tenant_fenced_snapshot(tenant, |tx| {
+            approvals_for_call(tx, t, chain_id, &calls, state, false)
+        })?;
+        open_all(rows, || self.values(tenant))
     }
 
     fn approvals(
@@ -274,12 +306,15 @@ impl ApprovalStoreIn for PostgresLeaseStore {
                 &[&chain, &state, &before, &limit(n), &t],
             )
         })?;
-        rows.iter()
-            .map(|r| {
-                let pos: i64 = get(r, APPROVAL_COLUMN_COUNT)?;
-                Ok((u64::try_from(pos).unwrap_or(0), approval_from_row(r)?))
-            })
-            .collect()
+        let mut positions = Vec::with_capacity(rows.len());
+        let mut found = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let pos: i64 = get(r, APPROVAL_COLUMN_COUNT)?;
+            positions.push(u64::try_from(pos).unwrap_or(0));
+            found.push(approval_from_row(r)?);
+        }
+        let found = open_all(found, || self.values(tenant))?;
+        Ok(positions.into_iter().zip(found).collect())
     }
 
     fn decide_approval(
@@ -368,86 +403,109 @@ pub(super) fn create_on(
     approval: &Approval,
 ) -> Result<(Approval, bool), AuditError> {
     let t = tenant.as_str();
+    sealed_approvals::create(
+        approval,
+        || {
+            if !w.seals(tenant) {
+                return Ok(Twins::clear(approval));
+            }
+            let pending = w.read_first(tenant, |tx| {
+                approvals_of_run(tx, t, &approval.chain_id, ApprovalState::Pending)
+            })?;
+            Twins::look(approval, &pending, || w.values(tenant))
+        },
+        |twins| {
+            w.sealing_write(tenant, |values| {
+                w.run_with(tenant, |tx| {
+                    let out = create_in(tx, w.quotas(), tenant, approval, twins, values)?;
+                    // Nothing is stored for a twin. A unit's transaction then ends here, so
+                    // that the twin of an encrypted tenant can be opened.
+                    let end = match out {
+                        Created::New(_) => End::Commit,
+                        _ if twins.by_call_hash() => End::Commit,
+                        _ => End::Rollback,
+                    };
+                    Ok(end(out))
+                })
+            })
+        },
+        || w.values(tenant),
+    )
+}
+
+/// The transaction of [`create_on`].
+fn create_in(
+    tx: &mut Tx<'_>,
+    quotas: &crate::TenantQuotas,
+    tenant: &TenantId,
+    approval: &Approval,
+    twins: &Twins,
+    values: &ValueWriter<'_>,
+) -> Result<Created, AuditError> {
+    let t = tenant.as_str();
     let now = approval.created_at;
-    let cap = w.quotas().cap(tenant, crate::QuotaKind::PendingApprovals);
-    let calls = [approval.call_hash.clone()];
-    w.run(tenant, |tx| {
-        // The tenant's quota: its lock after the epoch fence's share lock and before the root
-        // row locks (`leases::lock_quota`).
-        if cap.is_some() {
-            super::leases::lock_quota(tx, t, crate::QuotaKind::PendingApprovals)?;
-        }
-        lock_roots(tx, t, &[&approval.lease])?;
-        let lease_expiry = rules::live_lease(
-            &approval.lease,
-            get_row(tx, t, &approval.lease)?.as_ref(),
-            now,
-        )?;
-        if let Some(existing) = approvals_for_call(
-            tx,
+    let cap = quotas.cap(tenant, crate::QuotaKind::PendingApprovals);
+    // The tenant's quota: its lock after the epoch fence's share lock and before the root
+    // row locks (`leases::lock_quota`).
+    if cap.is_some() {
+        super::leases::lock_quota(tx, t, crate::QuotaKind::PendingApprovals)?;
+    }
+    lock_roots(tx, t, &[&approval.lease])?;
+    let lease_expiry = rules::live_lease(
+        &approval.lease,
+        get_row(tx, t, &approval.lease)?.as_ref(),
+        now,
+    )?;
+    let pending = ApprovalState::Pending;
+    let rows = if twins.by_call_hash() {
+        approvals_for_call(tx, t, &approval.chain_id, &twins.calls, pending, false)?
+    } else {
+        approvals_of_run(tx, t, &approval.chain_id, pending)?
+    };
+    if let Some(found) = twins.find(approval, rows) {
+        return Ok(found);
+    }
+    let pending = pending_of_run(tx, t, &approval.chain_id, now)?;
+    rules::below_pending_cap(&approval.chain_id, pending)?;
+    if cap.is_some() {
+        crate::quota::within(
             t,
-            &approval.chain_id,
-            &approval.call_hash,
-            ApprovalState::Pending,
-            false,
-        )?
-        .into_iter()
-        .find(|a| rules::reusable(&ApprovalFacts::of(a), approval, &calls, now))
-        {
-            return Ok((existing, false));
-        }
-        let pending = pending_of_run(tx, t, &approval.chain_id, now)?;
-        rules::below_pending_cap(&approval.chain_id, pending)?;
-        if cap.is_some() {
-            crate::quota::within(
-                t,
-                crate::QuotaKind::PendingApprovals,
-                cap,
-                pending_of_tenant(tx, t, now)?.saturating_add(1),
-            )?;
-        }
-        let mut stored = approval.clone();
-        stored.state = ApprovalState::Pending;
-        stored.approver = None;
-        stored.decided_at = None;
-        stored.consumed_by = None;
-        stored.expires_at = stored.expires_at.min(lease_expiry);
-        let arguments = serde_json::to_string(&stored.arguments)?;
-        let labels = serde_json::to_string(&stored.labels)?;
-        let chain = serde_json::to_string(&stored.chain)?;
-        let created = fmt_time(stored.created_at)?;
-        let expires = fmt_time(stored.expires_at)?;
-        let untrusted = (!stored.untrusted_args.is_empty())
-            .then(|| serde_json::to_string(&stored.untrusted_args))
-            .transpose()?;
-        tx.execute(
-            "INSERT INTO approvals (id, chain_id, lease, call_hash, server, tool, arguments, \
-             labels, decision_id, chain, created_at, expires_at, state, jkt, \
-             untrusted_args, x5t_s256, tenant) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
-             $17)",
-            &[
-                &stored.id,
-                &stored.chain_id.0,
-                &stored.lease.0,
-                &stored.call_hash,
-                &stored.server,
-                &stored.tool,
-                &arguments,
-                &labels,
-                &stored.decision_id,
-                &chain,
-                &created,
-                &expires,
-                &stored.state.as_str(),
-                &stored.jkt,
-                &untrusted,
-                &stored.x5t_s256,
-                &t,
-            ],
+            crate::QuotaKind::PendingApprovals,
+            cap,
+            pending_of_tenant(tx, t, now)?.saturating_add(1),
         )?;
-        Ok((stored, true))
-    })
+    }
+    let stored = as_pending(approval, lease_expiry);
+    let cells = values.approval(&stored)?;
+    let created = fmt_time(stored.created_at)?;
+    let expires = fmt_time(stored.expires_at)?;
+    tx.execute(
+        "INSERT INTO approvals (id, chain_id, lease, call_hash, server, tool, arguments, \
+         labels, decision_id, chain, created_at, expires_at, state, jkt, \
+         untrusted_args, x5t_s256, tenant) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
+         $17)",
+        &[
+            &stored.id,
+            &stored.chain_id.0,
+            &stored.lease.0,
+            &cells.call_hash,
+            &cells.server,
+            &cells.tool,
+            &cells.arguments,
+            &cells.labels,
+            &stored.decision_id,
+            &cells.chain,
+            &created,
+            &expires,
+            &stored.state.as_str(),
+            &stored.jkt,
+            &cells.untrusted_args,
+            &stored.x5t_s256,
+            &t,
+        ],
+    )?;
+    Ok(Created::New(Box::new(stored)))
 }
 
 /// [`ApprovalStore::decide_approval`] through `w`.
@@ -459,8 +517,30 @@ pub(super) fn decide_on(
     approver: &Approver,
     now: OffsetDateTime,
 ) -> Result<Approval, AuditError> {
-    let t = tenant.as_str();
-    w.run(tenant, |tx| decide_in(tx, t, id, grant, approver, now))
+    let seen = seen_to_decide(w, tenant, id, now)?;
+    w.sealing_write(tenant, |values| {
+        w.run(tenant, |tx| {
+            decide_in(tx, tenant, id, grant, approver, now, &seen, values)
+        })
+    })
+}
+
+/// What [`decide_in`] sees before its transaction: the approval `id` of an encrypted tenant,
+/// opened. One that does not open is not decided.
+pub(super) fn seen_to_decide(
+    w: &impl Writer,
+    tenant: &TenantId,
+    id: &str,
+    now: OffsetDateTime,
+) -> Result<Seen, AuditError> {
+    if !w.seals(tenant) {
+        return Ok(Seen::clear(tenant, ""));
+    }
+    let row = w
+        .read_first(tenant, |tx| approval_in(tx, tenant.as_str(), id, false))?
+        .ok_or_else(|| AuditError::UnknownApproval(id.to_owned()))?;
+    rules::decidable(&row.facts(), now)?;
+    Seen::one(tenant, &row, &w.values(tenant)?)
 }
 
 /// [`ApprovalStore::take_approval`] through `w`.
@@ -476,36 +556,64 @@ pub(super) fn take_on(
     now: OffsetDateTime,
 ) -> Result<ApprovalTake, AuditError> {
     let t = tenant.as_str();
-    let calls = [call_hash.to_owned()];
+    let granted = ApprovalState::Granted;
+    let taking = Taking {
+        chain_id,
+        lease,
+        call_hash,
+        holder,
+        now,
+    };
     // Read first, in a fenced snapshot rather than a write transaction: almost every call
     // has no granted approval. A row found here is taken, or not, by the write transaction
     // below, which reads the lease and the rows again under their locks.
-    let any = w.read_first(tenant, |tx| {
-        Ok(
-            approvals_for_call(tx, t, chain_id, call_hash, ApprovalState::Granted, false)?
-                .iter()
-                .any(|a| rules::usable(&ApprovalFacts::of(a), chain_id, lease, &calls, now)),
-        )
-    })?;
-    if !any {
+    let seen = if w.seals(tenant) {
+        let rows = w.read_first(tenant, |tx| approvals_of_run(tx, t, chain_id, granted))?;
+        taking.look(tenant, rows, || w.values(tenant))?
+    } else {
+        let seen = Seen::clear(tenant, call_hash);
+        let any = w.read_first(tenant, |tx| {
+            let rows = approvals_for_call(tx, t, chain_id, &seen.calls, granted, false)?;
+            taking.any(&seen, &rows)
+        })?;
+        any.then_some(seen)
+    };
+    let Some(seen) = seen else {
         return Ok(ApprovalTake::Nothing);
-    }
-    w.run(tenant, |tx| {
-        lock_roots(tx, t, &[lease])?;
-        if rules::live_lease(lease, get_row(tx, t, lease)?.as_ref(), now).is_err() {
-            return Ok(ApprovalTake::Nothing);
-        }
-        let mut usable: Vec<Approval> =
-            approvals_for_call(tx, t, chain_id, call_hash, ApprovalState::Granted, true)?
-                .into_iter()
-                .filter(|a| rules::usable(&ApprovalFacts::of(a), chain_id, lease, &calls, now))
-                .collect();
-        // A request without the binding an approval was asked for with consumes nothing.
-        let a = match rules::pick(usable.iter().map(ApprovalFacts::of).enumerate(), holder) {
-            Ok(i) => usable.swap_remove(i),
-            Err(other) => return Ok(other),
+    };
+    take_with(w, tenant, &taking, &seen, decision_id, |tx| {
+        approvals_for_call(tx, t, chain_id, &seen.calls, granted, true)
+    })
+}
+
+/// The transaction of a take: pick among the rows `read` gives and consume the one picked.
+fn take_with(
+    w: &impl Writer,
+    tenant: &TenantId,
+    taking: &Taking<'_>,
+    seen: &Seen,
+    decision_id: &str,
+    read: impl Fn(&mut Tx<'_>) -> Result<Vec<ApprovalRow>, AuditError>,
+) -> Result<ApprovalTake, AuditError> {
+    let t = tenant.as_str();
+    w.run_with(tenant, |tx| {
+        lock_roots(tx, t, &[taking.lease])?;
+        let lease = get_row(tx, t, taking.lease)?;
+        let taken = if rules::live_lease(taking.lease, lease.as_ref(), taking.now).is_err() {
+            ApprovalTake::Nothing
+        } else {
+            match taking.pick(seen, read(tx)?)? {
+                Ok(a) => consume(tx, t, a, decision_id)?,
+                Err(other) => other,
+            }
         };
-        consume(tx, t, a, decision_id)
+        // A unit's transaction ends here when nothing is taken, so that an encrypted
+        // tenant's keys can be used after it.
+        Ok(match taken {
+            ApprovalTake::Consumed(_) => End::Commit(taken),
+            _ if !seen.sealed() => End::Commit(taken),
+            _ => End::Rollback(taken),
+        })
     })
 }
 
@@ -523,22 +631,26 @@ pub(super) fn take_by_id_on(
     now: OffsetDateTime,
 ) -> Result<ApprovalTake, AuditError> {
     let t = tenant.as_str();
-    let calls = [call_hash.to_owned()];
-    w.run(tenant, |tx| {
-        lock_roots(tx, t, &[lease])?;
-        if rules::live_lease(lease, get_row(tx, t, lease)?.as_ref(), now).is_err() {
-            return Ok(ApprovalTake::Nothing);
+    let taking = Taking {
+        chain_id,
+        lease,
+        call_hash,
+        holder,
+        now,
+    };
+    let read = |tx: &mut Tx<'_>, lock| -> Result<Vec<ApprovalRow>, AuditError> {
+        Ok(approval_in(tx, t, id, lock)?.into_iter().collect())
+    };
+    let seen = if w.seals(tenant) {
+        let rows = w.read_first(tenant, |tx| read(tx, false))?;
+        match taking.look(tenant, rows, || w.values(tenant))? {
+            Some(seen) => seen,
+            None => return Ok(ApprovalTake::Nothing),
         }
-        let Some(a) = approval_in(tx, t, id, true)?
-            .filter(|a| rules::usable(&ApprovalFacts::of(a), chain_id, lease, &calls, now))
-        else {
-            return Ok(ApprovalTake::Nothing);
-        };
-        if !holder.satisfies(&a) {
-            return Ok(ApprovalTake::OtherHolder(a.id));
-        }
-        consume(tx, t, a, decision_id)
-    })
+    } else {
+        Seen::clear(tenant, call_hash)
+    };
+    take_with(w, tenant, &taking, &seen, decision_id, |tx| read(tx, true))
 }
 
 /// [`ApprovalStore::restore_approval`] through `w`.
@@ -561,23 +673,27 @@ pub(super) fn restore_on(
 
 /// [`ApprovalStore::decide_approval`] in the caller's write transaction (the store's, or a
 /// pending record's, `postgres/pending.rs`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn decide_in(
     tx: &mut Tx<'_>,
-    t: &str,
+    tenant: &TenantId,
     id: &str,
     grant: bool,
     approver: &Approver,
     now: OffsetDateTime,
+    seen: &Seen,
+    values: &ValueWriter<'_>,
 ) -> Result<Approval, AuditError> {
+    let t = tenant.as_str();
+    let unknown = || AuditError::UnknownApproval(id.to_owned());
     let decided = fmt_time(now)?;
     // The lease's root first (as every write to the tree), then the approval's row.
-    let lease = approval_in(tx, t, id, false)?
-        .ok_or_else(|| AuditError::UnknownApproval(id.to_owned()))?
-        .lease;
+    let lease = approval_in(tx, t, id, false)?.ok_or_else(unknown)?.lease;
     lock_roots(tx, t, &[&lease])?;
-    let mut a =
-        approval_in(tx, t, id, true)?.ok_or_else(|| AuditError::UnknownApproval(id.to_owned()))?;
-    rules::decidable(&ApprovalFacts::of(&a), now)?;
+    let row = approval_in(tx, t, id, true)?.ok_or_else(unknown)?;
+    let whole = seen.whole(&row)?;
+    rules::decidable(&row.facts(), now)?;
+    let mut a = whole.ok_or_else(|| changed_since(id))?;
     rules::live_lease(&a.lease, get_row(tx, t, &a.lease)?.as_ref(), now)?;
     a.state = if grant {
         ApprovalState::Granted
@@ -592,7 +708,7 @@ pub(super) fn decide_in(
         &[
             &id,
             &a.state.as_str(),
-            &approver.subject,
+            &values.approver_subject(id, &approver.subject)?,
             &approver.method.as_str(),
             &decided,
             &t,

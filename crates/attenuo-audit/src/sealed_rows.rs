@@ -44,6 +44,11 @@ impl StoreSealing {
         Self(Some(sealing))
     }
 
+    /// Whether `tenant` is encrypted.
+    pub(crate) fn seals(&self, tenant: &TenantId) -> bool {
+        self.tenant(tenant).is_some()
+    }
+
     /// The sealer of `tenant`, or `None` when it is not encrypted.
     pub(crate) fn tenant(&self, tenant: &TenantId) -> Option<Arc<dyn TenantSealer>> {
         self.0.as_ref()?.tenant(tenant)
@@ -84,9 +89,25 @@ impl TenantValues {
         )
     }
 
+    /// Whether the tenant is encrypted.
+    pub(crate) fn sealed(&self) -> bool {
+        self.sealer.is_some()
+    }
+
+    /// What a tag column can hold in the rows whose value is `value`
+    /// ([`ValueReader::lookup`]).
+    pub(crate) fn lookup(
+        &self,
+        field: TagField,
+        value: &str,
+        fresh: bool,
+    ) -> Result<Vec<String>, AuditError> {
+        self.reader()?.lookup(field, value, fresh)
+    }
+
     /// What `lease_subjects.subject` can hold in the rows of `subject`: see [`Subjects`].
     fn subjects(&self, subject: &str, fresh: bool) -> Result<Subjects, AuditError> {
-        let values = self.reader()?.lookup(TagField::Subject, subject, fresh)?;
+        let values = self.lookup(TagField::Subject, subject, fresh)?;
         let locks = values
             .iter()
             .filter(|v| self.sealer.is_none() || *v != subject)
@@ -95,7 +116,7 @@ impl TenantValues {
         Ok(Subjects {
             values,
             locks,
-            sealed: self.sealer.is_some(),
+            sealed: self.sealed(),
         })
     }
 
@@ -190,7 +211,7 @@ pub(crate) fn revoke_until_stable(
     for _ in 1..READS_OF_THE_KEYS {
         covered.extend(subjects.values.iter().cloned());
         out = out.joined(pass(&Wanted { selector, subjects })?);
-        if values.sealer.is_none() {
+        if !values.sealed() {
             return Ok(out);
         }
         subjects = values.subjects_beyond(subject, &covered)?;

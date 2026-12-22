@@ -52,6 +52,7 @@ pub struct Case {
 /// lacks must be listed there for `f`; a listed case whose needs `f` meets fails, so the list
 /// cannot go stale.
 pub fn run(f: &dyn Factory, case: &Case) {
+    factory::RUNNING.set(case.name);
     let missing: Vec<Cap> = case.needs.iter().copied().filter(|c| !f.has(*c)).collect();
     if missing.is_empty() && f.tenant_run() {
         if let Some(reason) = skips::tenant_reason(f.name(), case.name) {

@@ -1163,6 +1163,9 @@ pub(crate) trait Writer {
     /// and fails when that finds a lease `wanted` did not name.
     fn reread_at_commit(&self, wanted: &Wanted<'_>);
 
+    /// Whether `tenant` is encrypted.
+    fn seals(&self, tenant: &TenantId) -> bool;
+
     /// How `tenant`'s values are read and looked up; refused while a transaction is open.
     fn values(&self, tenant: &TenantId) -> Result<TenantValues, AuditError>;
 
@@ -1212,6 +1215,10 @@ impl Writer for PostgresLeaseStore {
     }
 
     fn reread_at_commit(&self, _: &Wanted<'_>) {}
+
+    fn seals(&self, tenant: &TenantId) -> bool {
+        self.sealing.seals(tenant)
+    }
 
     fn values(&self, tenant: &TenantId) -> Result<TenantValues, AuditError> {
         Self::values(self, tenant)

@@ -2,10 +2,9 @@
 //! a store needs to write, read and look up the values of its tables that hold content or an
 //! identity.
 //!
-//! **Not reachable yet.** No store uses this module: `[encryption]` is refused at start until
-//! plan PR 7. This is the first of three parts: the interfaces, the read rules and the one
-//! codec of each table. The lease store and the outbox use them next, then the console's
-//! sessions.
+//! **Not reachable yet.** No operator can turn this on: `[encryption]` is refused at start
+//! until plan PR 7, and only the tests give a store its sealing. The lease store and the
+//! outbox use this module (see `sealed_rows`); the console's sessions use it next.
 //!
 //! # Interfaces
 //!
