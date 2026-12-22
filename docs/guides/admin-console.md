@@ -65,6 +65,7 @@ Each of these brings back the login screen.
 - A provider that supports the authorization code flow with PKCE (`S256`) and `client_secret_basic` at its token endpoint, publishes a discovery document at `<issuer>/.well-known/openid-configuration`, and signs ID tokens with RS256, ES256 or EdDSA.
 - A client registered at the provider for the console, with its client secret, and the redirect URI `https://<console host>/admin/ui/callback` (or `http://localhost:<port>/admin/ui/callback` when you reach the console over a tunnel on loopback).
 - A claim in the ID token that says who may do what, such as `groups`.
+- A provider that offers only SAML needs a bridge: see [Console sign-in when your company only has SAML](console-saml-bridge.md).
 - The console served over HTTPS (`[admin_ui.tls]` or a proxy in front of it), or reached at `http://localhost` over a tunnel: the session cookie is `Secure`.
 - On Postgres, the schema migrated to the server's version, 12 or later (`attenuo store migrate`). On SQLite the server migrates the file at start.
 
@@ -129,6 +130,16 @@ The answer counts the sessions it ended (`revoked`) and the sign-ins in progress
 A sign-in in progress does not say whose it is until the provider sends the browser back, so the revocation cancels every sign-in in progress, of every operator: anyone who was at the provider's sign-in page at that moment gets `console_login_state_invalid` and signs in again. That is what stops a sign-in of the removed person that was already under way (say, held at the provider while step 1 happened) from making a session after step 2. It is also the cost of the route: each call makes everyone who is signing in start again, which is why it needs `admin`, a recent sign-in from the console, and is limited to 6 calls a minute per caller. Revoke the accounts you need, then stop.
 
 Reloading a mapping that no longer matches them ends their sessions too. Between sign-ins, a session is checked against the provider again only at a step-up (below), which reads their groups afresh.
+
+### When a person leaves
+
+Console access can come from three places. Go through all of them:
+
+1. **The provider.** Disable the account, or take it out of the console groups. This stops new sign-ins. With a [SAML bridge](console-saml-bridge.md), do it at the company's own provider. If the bridge was not set up as that guide says, end the person's session at the bridge too.
+2. **Open console sessions.** Run the revocation above with their `sub`. attenuo is not told when an account is disabled, so without this an open session goes on until it is idle for `session_idle_minutes` or reaches `session_max_hours`.
+3. **Admin tokens.** The provider does not know about these. Delete the person's `[[admin.operators]]` entry and run `attenuo admin operator reload`. If they knew `[admin] token`, change it and restart the server.
+
+If you cannot run step 2 quickly each time, set `session_max_hours = 1`: an open session then ends within an hour by itself.
 
 ### Step-up: a recent sign-in for risky actions
 

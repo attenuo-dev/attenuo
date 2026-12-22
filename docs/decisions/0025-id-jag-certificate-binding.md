@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-11-26
-decision-makers: []
+status: accepted
+date: 2026-12-22
+decision-makers: [7Mudit]
 consulted: []
 informed: []
 ---

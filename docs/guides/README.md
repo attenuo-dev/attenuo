@@ -24,6 +24,7 @@ Task-oriented guides for people who want to run attenuo or build on it. They des
 | [Kubernetes hardening](kubernetes-hardening.md) | See what the Helm chart locks down by default, what to add (NetworkPolicy, digest pinning, Pod Security), why it runs one replica on SQLite, and what changes on Postgres |
 | [Capacity](capacity.md) | Size the server: decisions per second, latency, database growth per million audit entries, memory, measured on one machine |
 | [Admin console](admin-console.md) | Look at the audit log, a decision, a lease tree, the loaded policies and the chain's signatures in a browser; revoke or reload from it if you allow writes |
+| [Console sign-in when your company only has SAML](console-saml-bridge.md) | Let operators sign in to the console through a SAML-only identity provider, with Keycloak as a bridge |
 
 Suggested order: Getting started, then Identity providers and Integrating MCP clients, then Deploying.
 
