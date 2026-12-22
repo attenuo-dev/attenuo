@@ -103,13 +103,27 @@ pub async fn spawn_router_on(
 ///
 /// The address of a listener that was dropped is not one: the system can give its port to the
 /// next socket that binds port 0, in this test or in one that runs beside it, which then
-/// answers. This is the local address of the client end of a connection held open here.
-/// Nothing listens on it, and the system gives its port to nobody else meanwhile.
+/// answers. Here a socket keeps the port and nothing listens on it.
 pub struct RefusedAddr {
     /// The address.
     pub addr: SocketAddr,
-    _held: (std::net::TcpStream, std::net::TcpStream),
+    _held: Held,
 }
+
+/// On Linux, a socket that is bound and never listens. Bound without `SO_REUSEADDR`, as
+/// [`tokio::net::TcpSocket`] leaves it, its port goes to no other socket.
+///
+/// The client end of an open connection refuses almost every connect there, but not all: Linux
+/// can give a new connect to that port the same port as its own, and the socket is then
+/// connected to itself.
+#[cfg(target_os = "linux")]
+type Held = tokio::net::TcpSocket;
+
+/// Elsewhere, the two ends of an open connection; the address is the client's. macOS does not
+/// answer a connect to a port that is bound and does not listen, so the connect would wait for
+/// its timeout. That macOS never connects a socket to itself this way is assumed, not measured.
+#[cfg(not(target_os = "linux"))]
+type Held = (std::net::TcpStream, std::net::TcpStream);
 
 impl RefusedAddr {
     /// `http://{addr}{path}`.
@@ -122,7 +136,24 @@ impl RefusedAddr {
 ///
 /// # Panics
 ///
+/// When no loopback port can be taken.
+#[cfg(target_os = "linux")]
+pub fn refused_addr() -> RefusedAddr {
+    let held = tokio::net::TcpSocket::new_v4().expect("a socket");
+    held.bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("bind a loopback port");
+    RefusedAddr {
+        addr: held.local_addr().expect("the socket's address"),
+        _held: held,
+    }
+}
+
+/// A new [`RefusedAddr`].
+///
+/// # Panics
+///
 /// When a loopback connection cannot be made.
+#[cfg(not(target_os = "linux"))]
 pub fn refused_addr() -> RefusedAddr {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
     let to = listener.local_addr().expect("the listener's address");

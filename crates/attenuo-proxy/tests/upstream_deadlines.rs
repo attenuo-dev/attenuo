@@ -398,14 +398,18 @@ async fn collect(resp: reqwest::Response) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The address the tests use for "nothing listens here" refuses a connect, and no other socket
-/// can be given its port while it is held.
+/// The address the tests use for "nothing listens here" refuses every connect while it is held,
+/// and no other socket can be given its port. On Linux the connects are so many that they try
+/// every port the system gives out as their own: none may end up connected to itself.
 #[test]
 fn a_refused_addr_stays_refused_while_it_is_held() {
     let closed = refused_addr();
-    let e = std::net::TcpStream::connect(closed.addr).unwrap_err();
-    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused);
-    if cfg!(target_os = "linux") {
+    let linux = cfg!(target_os = "linux");
+    for _ in 0..if linux { 100_000 } else { 1 } {
+        let e = std::net::TcpStream::connect(closed.addr).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused, "{e}");
+    }
+    if linux {
         let e = std::net::TcpListener::bind(closed.addr).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
     }
