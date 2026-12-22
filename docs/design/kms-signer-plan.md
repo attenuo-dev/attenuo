@@ -178,7 +178,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 
 ### PR 12. Docs, runbooks and the live runs
 
-- **Scope.** The deploying guide gets one part per backend: key creation, the minimal key policy or IAM binding (with source restrictions), credentials, the `kid` pipeline, and three runbooks: file key to KMS (public key through `previous_key_paths` first, kept while the audit log needs it), back to a file key (what the guard of PR 4 refuses and how to satisfy it), and AWS rotation (new key, pin, reload, swap, public key to `previous_key_paths`, then disable). Capacity: quota, limiter settings, the measured latency and the cost table. The threat model's signer section. Each live script run once; the ADR's section 10 updated.
+- **Scope.** The deploying guide gets one part per backend: key creation, the minimal key policy or IAM binding (with source restrictions), credentials, the `kid` pipeline, and three runbooks: file key to KMS (public key through `previous_key_paths` first, kept while the audit log needs it), back to a file key (what the guard of PR 4 refuses and how to satisfy it), and AWS rotation (new key, pin, reload, swap, public key to the audit-only list of PR 4, then disable). Capacity: quota, limiter settings, the measured latency and the cost table. The threat model's signer section. Each live script run once; the ADR's section 10 updated.
 - **Tests.** `check-links.py`, `check-public-hygiene.py`.
 - **Must not break.** The docs build.
 
