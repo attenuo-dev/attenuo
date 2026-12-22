@@ -1,5 +1,5 @@
 //! The AWS credentials of a cloud signer (ADR-0041 section 4): where they come from
-//! ([`CredentialSource`]) and one object per configured connection that keeps them fresh
+//! ([`CredentialSource`]) and the object per configured connection that keeps them fresh
 //! ([`CredentialProvider`]).
 //!
 //! - `web_identity`: `AssumeRoleWithWebIdentity` at a configured STS endpoint, with a token
@@ -10,31 +10,29 @@
 //! Every path, role and URL is a setting. No `AWS_*` environment variable is read: a chain of
 //! defaults can pick up a developer's key where a role was meant.
 //!
-//! **One refresh at a time.** A provider runs one thread, and only that thread asks for
-//! credentials: at two thirds of their lifetime, and when a caller needs new ones
-//! ([`CredentialProvider::credentials`] once they have expired, [`CredentialProvider::refresh`]
-//! once AWS refused them). Callers wait for the refresh in progress and share its outcome. The
-//! token file is read again for each. A refresh that fails leaves the credentials in use until
-//! they expire, and is tried again after 1 s, then after twice as long each time, up to 60 s.
-//! However many callers there are and however short the credentials live, a refresh starts 1 s
-//! after the end of the one before it at the earliest.
+//! The token file is read again at each refresh. When refreshes come, who waits for them and
+//! what a failed one does: [`super::super::refresh`].
 //!
-//! **What it never does**: put a token or a secret in a message, a log line or a `Debug`; hand
-//! out expired credentials; follow a redirect; or send a token over plain `http://` but to the
-//! addresses [`super::super::http::Endpoint::parse`] takes.
+//! **What it never does**: put a token or a secret in a message, a log line or a `Debug`;
+//! follow a redirect; or send a token over plain `http://` but to the addresses
+//! [`super::super::http::Endpoint::parse`] takes.
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Deserialize;
-use tokio::sync::{mpsc, watch};
 use zeroize::{Zeroize as _, Zeroizing};
 
 use super::sigv4::AwsCredentials;
 use super::xml;
-use crate::cloud::http::{secret_header, Answer, Client, Endpoint, HttpError};
+use crate::cloud::http::{secret_header, Client, Endpoint};
+use crate::cloud::refresh::{self, http_error, object, refused, Issued, Provider};
+
+pub use crate::cloud::refresh::{
+    CredentialError, CredentialErrorKind, CredentialStatus, EXPIRING_WITHIN,
+};
 
 /// The link-local addresses a `container` source may use over plain `http://`: the ECS
 /// endpoint and the EKS Pod Identity agent.
@@ -42,9 +40,6 @@ pub const CONTAINER_ADDRESSES: [IpAddr; 2] = [
     IpAddr::V4(Ipv4Addr::new(169, 254, 170, 2)),
     IpAddr::V4(Ipv4Addr::new(169, 254, 170, 23)),
 ];
-
-/// Within this of their expiry, credentials are [`CredentialStatus::Expiring`].
-pub const EXPIRING_WITHIN: Duration = Duration::from_secs(5 * 60);
 
 /// The `RoleSessionName` sent to STS: the name CloudTrail shows for the session.
 const ROLE_SESSION_NAME: &str = "attenuo";
@@ -54,15 +49,6 @@ const MAX_TOKEN_BYTES: u64 = 16 * 1024;
 const MAX_KEY_FILE_BYTES: u64 = 4 * 1024;
 /// Largest answer read.
 const MAX_BODY: usize = xml::MAX_DOCUMENT;
-/// Tries of the first refresh, at start, while it fails in a way that may pass.
-const START_ATTEMPTS: u32 = 3;
-/// The shortest time between the end of one refresh and the start of the next, and the first
-/// pause after a failed one.
-const MIN_PAUSE: Duration = Duration::from_secs(1);
-/// The longest pause after a failed refresh.
-const MAX_PAUSE: Duration = Duration::from_secs(60);
-/// Credentials are refreshed at least this often, whatever expiry the answer gives.
-const MAX_AGE: Duration = Duration::from_secs(12 * 60 * 60);
 /// The error codes of STS's `400` answers that say nothing about the token or the role: STS
 /// could not reach the identity provider, or takes no more requests now.
 const PASSING_CODES: [&str; 4] = [
@@ -71,9 +57,6 @@ const PASSING_CODES: [&str; 4] = [
     "ThrottlingException",
     "RequestLimitExceeded",
 ];
-/// The longest sleep of the thread, so that a wall clock set forward is noticed.
-const MAX_SLEEP: Duration = Duration::from_secs(30);
-
 /// Where credentials come from. Paths, a role and URLs; no secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialSource {
@@ -130,153 +113,10 @@ pub struct CredentialSettings {
     pub timeout: Duration,
 }
 
-/// What `/readyz` shows as `checks.signer_credentials`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CredentialStatus {
-    /// Valid for more than [`EXPIRING_WITHIN`], or without an expiry.
-    Ok,
-    /// Valid, and within [`EXPIRING_WITHIN`] of their expiry: the refreshes since two thirds of
-    /// the lifetime failed (or the source hands out credentials that short).
-    Expiring,
-    /// Expired: nothing can be signed.
-    Failing,
-}
+/// The AWS credentials of one configured connection, kept fresh ([`Provider`]).
+pub type CredentialProvider = Provider<AwsCredentials>;
 
-impl CredentialStatus {
-    /// `ok`, `expiring` or `failing`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Expiring => "expiring",
-            Self::Failing => "failing",
-        }
-    }
-
-    fn of(expires: Option<SystemTime>, now: SystemTime) -> Self {
-        match expires.map(|e| e.duration_since(now).unwrap_or_default()) {
-            None => Self::Ok,
-            Some(Duration::ZERO) => Self::Failing,
-            Some(left) if left <= EXPIRING_WITHIN => Self::Expiring,
-            Some(_) => Self::Ok,
-        }
-    }
-}
-
-/// The kind of a [`CredentialError`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CredentialErrorKind {
-    /// The endpoint cannot be reached, or answers that it cannot serve now.
-    Unavailable,
-    /// No answer in time.
-    Timeout,
-    /// The endpoint refused the token or the role.
-    Denied,
-    /// The answer is not one that holds usable credentials.
-    BadAnswer,
-    /// A file cannot be read or does not hold what it should.
-    File,
-    /// The last refresh gave credentials that have expired since, and it is too soon for
-    /// another one.
-    Expired,
-}
-
-/// Why there are no credentials. Its text holds no token and no secret, and of an answer only
-/// its status, STS's error code, and the scheme, host and port a redirect names.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{detail}")]
-pub struct CredentialError {
-    /// The kind.
-    pub kind: CredentialErrorKind,
-    /// What happened.
-    pub detail: String,
-}
-
-impl CredentialError {
-    fn new(kind: CredentialErrorKind, detail: impl Into<String>) -> Self {
-        Self {
-            kind,
-            detail: detail.into(),
-        }
-    }
-
-    fn is_transient(&self) -> bool {
-        matches!(
-            self.kind,
-            CredentialErrorKind::Unavailable | CredentialErrorKind::Timeout
-        )
-    }
-}
-
-/// Credentials and when they expire.
-struct Issued {
-    creds: Arc<AwsCredentials>,
-    expires: Option<SystemTime>,
-}
-
-impl Issued {
-    fn is_valid(&self) -> bool {
-        self.expires.is_none_or(|e| SystemTime::now() < e)
-    }
-}
-
-/// What the callers and the refresh thread share.
-struct State {
-    current: Issued,
-    /// The error of the last refresh, when it failed.
-    last_error: Option<CredentialError>,
-    /// When the last refresh ended.
-    ended: Instant,
-}
-
-impl State {
-    /// What the last refresh gave. Never expired credentials.
-    fn outcome(&self) -> Result<Arc<AwsCredentials>, CredentialError> {
-        match &self.last_error {
-            Some(e) => Err(e.clone()),
-            None if self.current.is_valid() => Ok(Arc::clone(&self.current.creds)),
-            None => Err(CredentialError::new(
-                CredentialErrorKind::Expired,
-                "the credentials of the last refresh have expired, and it is too soon for \
-                 another one",
-            )),
-        }
-    }
-}
-
-/// What a caller finds: its answer, or the count of refreshes that have ended, to wait for the
-/// next one.
-enum Look {
-    Answer(Result<Arc<AwsCredentials>, CredentialError>),
-    Wait(u64),
-}
-
-/// The work of the refresh thread.
-type Job = Box<dyn FnOnce() + Send>;
-
-/// The credentials of one configured connection, kept fresh by a thread of its own. Shared by
-/// every signer on the connection. The thread ends when the provider is dropped.
-pub struct CredentialProvider {
-    section: &'static str,
-    source: &'static str,
-    state: Arc<Mutex<State>>,
-    /// Asks the thread for a refresh, naming the count of [`done`](Self::done) the caller saw.
-    demand: mpsc::UnboundedSender<u64>,
-    /// How many refreshes have ended. Counted, and read to wait for the next one, with `state`
-    /// locked.
-    done: watch::Receiver<u64>,
-}
-
-impl std::fmt::Debug for CredentialProvider {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CredentialProvider")
-            .field("section", &self.section)
-            .field("source", &self.source)
-            .field("status", &self.status())
-            .finish_non_exhaustive()
-    }
-}
-
-impl CredentialProvider {
+impl Provider<AwsCredentials> {
     /// Check `settings`, get the first credentials (up to three tries while the endpoint cannot
     /// be reached) and start the refresh thread. Blocks; it may be called inside a runtime.
     ///
@@ -285,300 +125,15 @@ impl CredentialProvider {
     /// A setting that is not usable, or the reason there are no credentials. The message starts
     /// with the section and holds no token or secret.
     pub fn connect(settings: &CredentialSettings) -> anyhow::Result<Arc<Self>> {
-        Self::connect_on(settings, |job| {
-            std::thread::Builder::new()
-                .name("attenuo-aws-creds".into())
-                .spawn(job)
-                .map(drop)
-        })
-    }
-
-    /// [`connect`](Self::connect), with the refresh thread started by `spawn`.
-    fn connect_on(
-        settings: &CredentialSettings,
-        spawn: impl FnOnce(Job) -> std::io::Result<()>,
-    ) -> anyhow::Result<Arc<Self>> {
         let section = settings.section;
         let source = Source::new(settings).map_err(|e| anyhow::anyhow!("{section} {e}"))?;
-        let name = settings.source.name();
-        if name == "static" {
+        if let Source::Static { .. } = source {
             tracing::warn!(
                 "{section} credentials = \"static\": a long-lived access key is on this host and \
                  nothing rotates it; use web_identity or container where the platform has them"
             );
         }
-        let (first_tx, first_rx) = std::sync::mpsc::sync_channel(1);
-        let (demand, demands) = mpsc::unbounded_channel();
-        let (done_tx, done) = watch::channel(0);
-        spawn(Box::new(move || {
-            // Built on this thread: one built by the caller would be dropped there when the
-            // thread cannot start, and a runtime dropped inside another one panics.
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(e) => {
-                    let _ = first_tx.send(Err(CredentialError::new(
-                        CredentialErrorKind::Unavailable,
-                        format!("the refresh thread has no runtime: {e}"),
-                    )));
-                    return;
-                }
-            };
-            runtime.block_on(async move {
-                let first = match source.first().await {
-                    Ok(first) => first,
-                    Err(e) => {
-                        let _ = first_tx.send(Err(e));
-                        return;
-                    }
-                };
-                let due = Due::after(first.expires);
-                let state = Arc::new(Mutex::new(State {
-                    current: first,
-                    last_error: None,
-                    ended: Instant::now(),
-                }));
-                if first_tx.send(Ok(Arc::clone(&state))).is_err() {
-                    return;
-                }
-                Refresher {
-                    section,
-                    source,
-                    state,
-                    done: done_tx,
-                }
-                .run(demands, due)
-                .await;
-            });
-        }))
-        .map_err(|e| {
-            anyhow::anyhow!("{section} credentials ({name}): the refresh thread cannot start: {e}")
-        })?;
-        // The client bounds each request; this is the backstop.
-        let bound = (settings.timeout + 2 * MIN_PAUSE) * START_ATTEMPTS;
-        let wait = move || first_rx.recv_timeout(bound);
-        let first = match tokio::runtime::Handle::try_current() {
-            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(wait)
-            }
-            _ => wait(),
-        };
-        let state = first
-            .map_err(|_| anyhow::anyhow!("{section} credentials ({name}): no answer in time"))?
-            .map_err(|e| anyhow::anyhow!("{section} credentials ({name}): {e}"))?;
-        Ok(Arc::new(Self {
-            section,
-            source: name,
-            state,
-            demand,
-            done,
-        }))
-    }
-
-    /// The credentials to sign with now. They are returned at once while they are valid; when
-    /// they have expired, this waits for a refresh, or fails at once when the last one ended
-    /// less than 1 s ago. The caller bounds its wait, and may drop this future at any time.
-    ///
-    /// # Errors
-    ///
-    /// The credentials have expired, and the refresh failed or gave others that have expired
-    /// too.
-    pub async fn credentials(&self) -> Result<Arc<AwsCredentials>, CredentialError> {
-        self.valid(None).await
-    }
-
-    /// New credentials in place of `refused`, which AWS answered with a 403. When others are
-    /// already in use, those; otherwise this waits for a refresh. Callers that ask together
-    /// share one refresh.
-    ///
-    /// The answer is `refused` itself ([`Arc::ptr_eq`]) when the last refresh ended less than
-    /// 1 s ago and gave these: a refusal of credentials that new is not about their age, so
-    /// asking AWS again with them is no use.
-    ///
-    /// # Errors
-    ///
-    /// The refresh failed, or gave credentials that have expired since.
-    pub async fn refresh(
-        &self,
-        refused: &Arc<AwsCredentials>,
-    ) -> Result<Arc<AwsCredentials>, CredentialError> {
-        self.valid(Some(refused)).await
-    }
-
-    /// Valid credentials other than `refused`, or the outcome of a refresh.
-    async fn valid(
-        &self,
-        refused: Option<&Arc<AwsCredentials>>,
-    ) -> Result<Arc<AwsCredentials>, CredentialError> {
-        match self.look(refused) {
-            Look::Answer(answer) => answer,
-            Look::Wait(seen) => self.refreshed(seen).await,
-        }
-    }
-
-    fn look(&self, refused: Option<&Arc<AwsCredentials>>) -> Look {
-        let state = lock(&self.state);
-        let current = &state.current;
-        if current.is_valid() && !refused.is_some_and(|r| Arc::ptr_eq(r, &current.creds)) {
-            return Look::Answer(Ok(Arc::clone(&current.creds)));
-        }
-        // Whatever the last refresh gave: callers do not ask for more than one a second.
-        if state.ended.elapsed() < MIN_PAUSE {
-            return Look::Answer(state.outcome());
-        }
-        // Read before the lock goes: a refresh that ends after this look is counted above it,
-        // so the caller takes its outcome and does not ask for another one.
-        Look::Wait(*self.done.borrow())
-    }
-
-    /// Wait for the first refresh to end after the count was `seen` (the one in progress, or
-    /// one that starts now), and its outcome.
-    async fn refreshed(&self, seen: u64) -> Result<Arc<AwsCredentials>, CredentialError> {
-        let stopped = || {
-            CredentialError::new(
-                CredentialErrorKind::Unavailable,
-                "the credential refresh thread has stopped",
-            )
-        };
-        let mut done = self.done.clone();
-        self.demand.send(seen).map_err(|_| stopped())?;
-        done.wait_for(|n| *n > seen).await.map_err(|_| stopped())?;
-        lock(&self.state).outcome()
-    }
-
-    /// Whether the credentials are valid, and for long enough. Reads memory only.
-    pub fn status(&self) -> CredentialStatus {
-        CredentialStatus::of(lock(&self.state).current.expires, SystemTime::now())
-    }
-
-    /// The source's name, for logs: `web_identity`, `container` or `static`.
-    pub fn source(&self) -> &'static str {
-        self.source
-    }
-}
-
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// When the next refresh is due, on both clocks: the monotonic one stands still while a host
-/// is suspended, and the wall clock can be set back.
-#[derive(Debug, Clone, Copy)]
-struct Due {
-    mono: Instant,
-    wall: SystemTime,
-}
-
-impl Due {
-    fn in_(pause: Duration) -> Self {
-        Self {
-            mono: Instant::now() + pause,
-            wall: SystemTime::now() + pause,
-        }
-    }
-
-    /// The refresh of credentials just received; none for those without an expiry.
-    fn after(expires: Option<SystemTime>) -> Option<Self> {
-        expires.map(|e| Self::in_(refresh_after(e, SystemTime::now())))
-    }
-
-    fn left(self) -> Duration {
-        let mono = self.mono.saturating_duration_since(Instant::now());
-        let wall = self.wall.duration_since(SystemTime::now());
-        mono.min(wall.unwrap_or_default())
-    }
-}
-
-/// How long after `now`, when they were received, credentials that expire at `expires` are
-/// refreshed: two thirds of the time they have.
-fn refresh_after(expires: SystemTime, now: SystemTime) -> Duration {
-    let lifetime = expires.duration_since(now).unwrap_or_default();
-    (lifetime / 3 * 2).clamp(MIN_PAUSE, MAX_AGE)
-}
-
-/// The pause after `failures` failed refreshes in a row.
-fn pause_after(failures: u32) -> Duration {
-    (MIN_PAUSE * (1 << failures.saturating_sub(1).min(6))).min(MAX_PAUSE)
-}
-
-/// The refresh thread's side: the only place that asks for credentials after the start.
-struct Refresher {
-    section: &'static str,
-    source: Source,
-    state: Arc<Mutex<State>>,
-    done: watch::Sender<u64>,
-}
-
-impl Refresher {
-    /// Refresh when due and on demand, one at a time, until the provider is dropped.
-    async fn run(self, mut demands: mpsc::UnboundedReceiver<u64>, mut due: Option<Due>) {
-        let mut failures = 0;
-        loop {
-            let sleep = async {
-                match due {
-                    Some(d) => tokio::time::sleep(d.left().min(MAX_SLEEP)).await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                demand = demands.recv() => match demand {
-                    None => return,
-                    // A refresh ended since the caller looked: it has its answer.
-                    Some(seen) if *self.done.borrow() > seen => continue,
-                    Some(_) => {}
-                },
-                () = sleep => {
-                    if due.is_some_and(|d| !d.left().is_zero()) {
-                        continue;
-                    }
-                }
-            }
-            let result = tokio::select! {
-                // First, so that nothing is kept or logged for a provider that is gone.
-                biased;
-                () = self.done.closed() => return,
-                result = self.source.fetch(false) => result,
-            };
-            due = self.ended(result, &mut failures);
-        }
-    }
-
-    /// The end of one refresh: its outcome in the state, and the callers woken.
-    fn ended(&self, result: Result<Issued, CredentialError>, failures: &mut u32) -> Option<Due> {
-        let (section, source) = (self.section, self.source.name());
-        let due = match &result {
-            Ok(issued) => {
-                *failures = 0;
-                tracing::info!(source, "{section}: the cloud credentials were refreshed");
-                Due::after(issued.expires)
-            }
-            Err(e) => {
-                *failures += 1;
-                let pause = pause_after(*failures);
-                tracing::warn!(
-                    source,
-                    error = %e,
-                    retry_seconds = pause.as_secs(),
-                    "{section}: refreshing the cloud credentials failed; those in use stay in use \
-                     until they expire"
-                );
-                Some(Due::in_(pause))
-            }
-        };
-        let mut state = lock(&self.state);
-        state.ended = Instant::now();
-        match result {
-            Ok(issued) => {
-                state.current = issued;
-                state.last_error = None;
-            }
-            Err(e) => state.last_error = Some(e),
-        }
-        // Counted with the state still locked: whoever sees this outcome sees it counted.
-        self.done.send_modify(|n| *n += 1);
-        due
+        Self::start(section, settings.timeout, source)
     }
 }
 
@@ -656,6 +211,11 @@ impl Source {
             }),
         }
     }
+}
+
+impl refresh::Source for Source {
+    type Creds = AwsCredentials;
+    const THREAD: &'static str = "attenuo-aws-creds";
 
     fn name(&self) -> &'static str {
         match self {
@@ -665,23 +225,8 @@ impl Source {
         }
     }
 
-    /// The first credentials: tried again while the failure may pass.
-    async fn first(&self) -> Result<Issued, CredentialError> {
-        let mut tries = 1;
-        loop {
-            match self.fetch(tries == 1).await {
-                Err(e) if e.is_transient() && tries < START_ATTEMPTS => {
-                    tries += 1;
-                    tokio::time::sleep(MIN_PAUSE / 4).await;
-                }
-                other => return other,
-            }
-        }
-    }
-
-    /// Get credentials once, reading every file again. `warn`: log a token file that others
-    /// can read.
-    async fn fetch(&self, warn: bool) -> Result<Issued, CredentialError> {
+    /// Every file is read again. `warn`: log a token file that others can read.
+    async fn fetch(&self, warn: bool) -> Result<Issued<AwsCredentials>, CredentialError> {
         match self {
             Self::WebIdentity {
                 client,
@@ -727,7 +272,7 @@ async fn assume_role(
     client: &Client,
     role_arn: &str,
     token: &str,
-) -> Result<Issued, CredentialError> {
+) -> Result<Issued<AwsCredentials>, CredentialError> {
     let form = form_urlencoded::Serializer::new(String::new())
         .append_pair("Action", "AssumeRoleWithWebIdentity")
         .append_pair("Version", "2011-06-15")
@@ -748,7 +293,14 @@ async fn assume_role(
         .await
         .map_err(|e| http_error("STS", &e))?;
     if answer.status != 200 {
-        return Err(refused("STS", &answer, xml::error_code(&answer.body)));
+        let code = xml::error_code(&answer.body);
+        let passing =
+            answer.status == 400 && code.as_deref().is_some_and(|c| PASSING_CODES.contains(&c));
+        let mut e = refused("STS", &answer, code);
+        if passing {
+            e.kind = CredentialErrorKind::Unavailable;
+        }
+        return Err(e);
     }
     let bad = |why: &str| {
         CredentialError::new(
@@ -783,17 +335,11 @@ impl Drop for ContainerAnswer {
     }
 }
 
-/// `T` read from a JSON object. The derived reader of a struct would also take an array of its
-/// members' values in order, so anything but an object is refused first.
-fn object<T: serde::de::DeserializeOwned>(json: &[u8]) -> Option<T> {
-    let first = json.iter().find(|b| !b" \t\r\n".contains(b))?;
-    (*first == b'{')
-        .then(|| serde_json::from_slice(json).ok())
-        .flatten()
-}
-
 /// `GET` the credentials URL with the token as the `Authorization` header.
-async fn from_container(client: &Client, token: Option<&str>) -> Result<Issued, CredentialError> {
+async fn from_container(
+    client: &Client,
+    token: Option<&str>,
+) -> Result<Issued<AwsCredentials>, CredentialError> {
     const WHO: &str = "the credentials URL";
     let mut request = client
         .request(reqwest::Method::GET, client.endpoint().path())
@@ -828,43 +374,18 @@ async fn from_container(client: &Client, token: Option<&str>) -> Result<Issued, 
     .map_err(|why| bad(&why))
 }
 
-fn http_error(who: &str, e: &HttpError) -> CredentialError {
-    let kind = match e {
-        HttpError::Timeout => CredentialErrorKind::Timeout,
-        HttpError::Unavailable(_) => CredentialErrorKind::Unavailable,
-        _ => CredentialErrorKind::BadAnswer,
-    };
-    CredentialError::new(kind, format!("{who}: {e}"))
-}
-
-/// The error of an answer that is not 200: its status and, from STS, the error code.
-fn refused(who: &str, answer: &Answer, code: Option<String>) -> CredentialError {
-    let kind = match answer.status {
-        400 if code.as_deref().is_some_and(|c| PASSING_CODES.contains(&c)) => {
-            CredentialErrorKind::Unavailable
-        }
-        400 | 401 | 403 => CredentialErrorKind::Denied,
-        429 | 500..=599 => CredentialErrorKind::Unavailable,
-        _ => CredentialErrorKind::BadAnswer,
-    };
-    let code = code.map(|c| format!(" ({c})")).unwrap_or_default();
-    CredentialError::new(kind, format!("{who} answered HTTP {}{code}", answer.status))
-}
-
 /// Temporary credentials of an answer, checked. The error quotes no value.
-fn issued(id: &str, secret: &str, token: &str, expiration: &str) -> Result<Issued, String> {
+fn issued(
+    id: &str,
+    secret: &str,
+    token: &str,
+    expiration: &str,
+) -> Result<Issued<AwsCredentials>, String> {
     let creds = usable(id, secret, Some(token))?;
     let expires =
         time::OffsetDateTime::parse(expiration, &time::format_description::well_known::Rfc3339)
             .map_err(|_| "Expiration is not an RFC 3339 time".to_owned())?;
-    let expires = SystemTime::from(expires);
-    if expires <= SystemTime::now() {
-        return Err("the credentials have already expired (or this host's clock is wrong)".into());
-    }
-    Ok(Issued {
-        creds: Arc::new(creds),
-        expires: Some(expires),
-    })
+    Issued::until(creds, expires.into())
 }
 
 /// Credentials whose parts can go into a SigV4 header. The error quotes none of them.
@@ -964,191 +485,6 @@ fn one_line(key: &str, path: &Path, bytes: &[u8]) -> Result<Zeroizing<String>, C
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const HOUR: Duration = Duration::from_secs(3600);
-
-    #[test]
-    fn a_refresh_is_due_at_two_thirds_of_the_lifetime() {
-        let now = SystemTime::UNIX_EPOCH + 1000 * HOUR;
-        assert_eq!(refresh_after(now + HOUR, now), Duration::from_secs(2400));
-        assert_eq!(refresh_after(now + 6 * HOUR, now), 4 * HOUR);
-        // Bounded both ways.
-        assert_eq!(refresh_after(now + 1000 * HOUR, now), MAX_AGE);
-        assert_eq!(refresh_after(now, now), MIN_PAUSE);
-        assert_eq!(refresh_after(now - HOUR, now), MIN_PAUSE);
-    }
-
-    #[test]
-    fn a_failed_refresh_is_tried_again_after_1_to_60_seconds() {
-        let secs: Vec<u64> = (1..=8).map(|n| pause_after(n).as_secs()).collect();
-        assert_eq!(secs, [1, 2, 4, 8, 16, 32, 60, 60]);
-        assert_eq!(pause_after(u32::MAX), MAX_PAUSE);
-    }
-
-    #[test]
-    fn the_status_follows_the_time_left() {
-        let now = SystemTime::UNIX_EPOCH + 1000 * HOUR;
-        let of = |left: Duration| CredentialStatus::of(Some(now + left), now).as_str();
-        assert_eq!(of(HOUR), "ok");
-        assert_eq!(of(Duration::from_secs(301)), "ok");
-        assert_eq!(of(Duration::from_secs(300)), "expiring");
-        assert_eq!(of(Duration::from_secs(1)), "expiring");
-        assert_eq!(of(Duration::ZERO), "failing");
-        let past = CredentialStatus::of(Some(now - HOUR), now);
-        assert_eq!(past, CredentialStatus::Failing);
-        assert_eq!(CredentialStatus::of(None, now), CredentialStatus::Ok);
-    }
-
-    #[test]
-    fn a_refresh_is_due_when_either_clock_says_so() {
-        let (mono, wall) = (Instant::now(), SystemTime::now());
-        let due = |m: Duration, w: Duration| Due {
-            mono: mono + m,
-            wall: wall + w,
-        };
-        // The wall clock was set forward, or the host was suspended.
-        let past = Due {
-            mono: mono + HOUR,
-            wall: wall - HOUR,
-        };
-        assert_eq!(past.left(), Duration::ZERO);
-        // The wall clock was set back.
-        assert_eq!(due(Duration::ZERO, HOUR).left(), Duration::ZERO);
-        let left = due(HOUR, 2 * HOUR).left();
-        assert!(left <= HOUR && left > HOUR / 2, "{left:?}");
-        let left = due(2 * HOUR, HOUR).left();
-        assert!(left <= HOUR && left > HOUR / 2, "{left:?}");
-    }
-
-    fn creds(id: &str) -> Arc<AwsCredentials> {
-        Arc::new(usable(id, "made-up", None).unwrap())
-    }
-
-    /// A provider with credentials `current` that expired a second ago, and the ends its
-    /// thread would hold.
-    fn expired(
-        current: &Arc<AwsCredentials>,
-        ended: Instant,
-    ) -> (
-        CredentialProvider,
-        mpsc::UnboundedReceiver<u64>,
-        watch::Sender<u64>,
-    ) {
-        let (demand, demands) = mpsc::unbounded_channel();
-        let (done_tx, done) = watch::channel(0);
-        let provider = CredentialProvider {
-            section: "[test]",
-            source: "web_identity",
-            state: Arc::new(Mutex::new(State {
-                current: Issued {
-                    creds: Arc::clone(current),
-                    expires: Some(SystemTime::now() - Duration::from_secs(1)),
-                },
-                last_error: None,
-                ended,
-            })),
-            demand,
-            done,
-        };
-        (provider, demands, done_tx)
-    }
-
-    /// What the thread does at the end of a refresh that worked.
-    fn end_refresh(
-        p: &CredentialProvider,
-        done: &watch::Sender<u64>,
-        creds: &Arc<AwsCredentials>,
-        expires: SystemTime,
-    ) {
-        let mut state = lock(&p.state);
-        state.current = Issued {
-            creds: Arc::clone(creds),
-            expires: Some(expires),
-        };
-        state.last_error = None;
-        state.ended = Instant::now();
-        done.send_modify(|n| *n += 1);
-    }
-
-    #[tokio::test]
-    async fn expired_credentials_are_never_an_answer() {
-        let (old, new) = (creds("OLD"), creds("NEW"));
-        let (p, mut demands, done) = expired(&old, Instant::now());
-        // Less than 1 s after the last refresh, although it worked: no answer, and no refresh.
-        let at_once = async {
-            [
-                p.credentials().await,
-                p.refresh(&old).await,
-                p.refresh(&new).await,
-            ]
-        };
-        let answers = tokio::time::timeout(Duration::from_millis(500), at_once).await;
-        for answer in answers.expect("a caller waits for a refresh") {
-            assert_eq!(answer.unwrap_err().kind, CredentialErrorKind::Expired);
-        }
-        assert!(demands.try_recv().is_err(), "a refresh was asked for");
-
-        // Later, a refresh is asked for. What it gives has expired by the time it is read.
-        lock(&p.state).ended = Instant::now().checked_sub(MIN_PAUSE).unwrap();
-        let past = SystemTime::now() - Duration::from_secs(1);
-        for refused in [None, Some(&old)] {
-            let caller = async {
-                match refused {
-                    None => p.credentials().await,
-                    Some(r) => p.refresh(r).await,
-                }
-            };
-            let thread = async {
-                demands.recv().await.unwrap();
-                end_refresh(&p, &done, &new, past);
-            };
-            let (answer, ()) = tokio::join!(caller, thread);
-            assert_eq!(answer.unwrap_err().kind, CredentialErrorKind::Expired);
-            lock(&p.state).ended = Instant::now().checked_sub(MIN_PAUSE).unwrap();
-        }
-    }
-
-    /// A refresh that ends between a caller's look at the state and its wait is its answer: it
-    /// does not wait for, or ask for, another one.
-    #[tokio::test]
-    async fn a_refresh_that_ends_after_the_look_is_the_answer() {
-        let (old, new) = (creds("OLD"), creds("NEW"));
-        let long_ago = Instant::now().checked_sub(MIN_PAUSE).unwrap();
-        let (p, mut demands, done) = expired(&old, long_ago);
-        let Look::Wait(seen) = p.look(None) else {
-            panic!("an answer from expired credentials");
-        };
-        end_refresh(&p, &done, &new, SystemTime::now() + HOUR);
-        let answer = tokio::time::timeout(Duration::from_secs(5), p.refreshed(seen));
-        let answer = answer.await.expect("it waits for another refresh");
-        assert!(Arc::ptr_eq(&answer.unwrap(), &new));
-        // The thread passes over the demand: a refresh has ended since the count it names.
-        assert!(*done.borrow() > demands.try_recv().unwrap());
-    }
-
-    /// Inside a runtime, as at a server's start.
-    #[tokio::test]
-    async fn a_thread_that_cannot_start_is_an_error() {
-        let settings = CredentialSettings {
-            section: "[test]",
-            source: CredentialSource::Container {
-                credentials_url: "http://127.0.0.1:9/".into(),
-                authorization_token_path: None,
-                ca_pem_path: None,
-            },
-            timeout: Duration::from_secs(1),
-        };
-        let e = CredentialProvider::connect_on(&settings, |job| {
-            drop(job);
-            Err(std::io::Error::other("no more threads"))
-        })
-        .unwrap_err()
-        .to_string();
-        assert!(
-            e.starts_with("[test] ") && e.ends_with("no more threads"),
-            "{e}"
-        );
-    }
 
     #[test]
     fn a_role_arn_names_a_role() {
