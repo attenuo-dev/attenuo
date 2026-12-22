@@ -97,6 +97,7 @@ private_key_pem_path = "data/issuer.pem"
 # # ca_pem_path = "/etc/attenuo/vault-ca.pem"   # the only roots trusted for Vault
 # timeout_ms = 1000                        # timeout_ms x max_attempts + pauses <= 2500 ms
 # max_attempts = 2
+# # max_signatures_per_second = 50         # at least 5; a fifth is kept for the audit log; default none
 
 [policy]
 # Cedar policies. POST /admin/policies/reload re-reads this file.

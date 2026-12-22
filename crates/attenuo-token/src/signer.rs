@@ -12,6 +12,10 @@
 //! checkpoint signed by an external signer is the same bytes a file key holding the same
 //! private key would have made, and every verifier (the server, the SDKs, `audit verify`) checks
 //! it with nothing new. The `kid` is the one of the public key, as for a file key.
+//!
+//! Every signature has a [`SignatureClass`], which the issuer hands to the signer
+//! ([`ExternalSigner::sign_class`]), so that a signer can keep signing the audit log while it
+//! refuses tokens.
 
 use std::sync::Arc;
 
@@ -21,6 +25,36 @@ use ring::signature::{UnparsedPublicKey, ED25519};
 
 use crate::error::TokenError;
 use crate::keys::{PublicKey, SigningKey};
+
+/// What a signature is for. An external signer may treat the classes apart: the audit log's
+/// signatures are few and every decision depends on them, while tokens are asked for by
+/// callers, as many as they like (ADR-0041 section 3).
+///
+/// The issuer signs a checkpoint, an anchor and every other signature of a
+/// [`crate::DetachedSigner`] as [`SignatureClass::Audit`], and everything else (tokens, the
+/// originating-user signature, approval tokens, the self-test, the secret material) as
+/// [`SignatureClass::Token`]. A signature whose class nobody states counts as `Token`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SignatureClass {
+    /// The audit log's own signatures: checkpoints, prune anchors and the records that say
+    /// which keys and configuration are in force.
+    Audit,
+    /// Everything else.
+    Token,
+}
+
+impl SignatureClass {
+    /// Every class, in a fixed order (for metrics).
+    pub const ALL: [SignatureClass; 2] = [SignatureClass::Audit, SignatureClass::Token];
+
+    /// The label of the class (`audit`, `token`), as metrics and logs show it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Audit => "audit",
+            Self::Token => "token",
+        }
+    }
+}
 
 /// A signer of the issuer key that lives outside this process.
 ///
@@ -62,6 +96,40 @@ pub trait ExternalSigner: Send + Sync {
         let _ = deadline;
         self.sign(message)
     }
+
+    /// The signature the issuer asks for: of `class`, and with no wait past `deadline` when
+    /// there is one. This is the only signing method the issuer calls.
+    ///
+    /// The default ignores the class: [`ExternalSigner::sign_by`], or [`ExternalSigner::sign`]
+    /// with no deadline. A signer that treats the classes apart overrides it, and treats what
+    /// comes through the other two as [`SignatureClass::Token`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ExternalSigner::sign`].
+    fn sign_class(
+        &self,
+        class: SignatureClass,
+        message: &[u8],
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<u8>, SignerError> {
+        let _ = class;
+        match deadline {
+            Some(deadline) => self.sign_by(message, deadline),
+            None => self.sign(message),
+        }
+    }
+
+    /// Whether signing one message twice gives the same bytes, as RFC 8032 says it does. The
+    /// default is `true`, and [`crate::Issuer::self_test`] holds the signer to it.
+    ///
+    /// A key service that mixes randomness into the nonce signs just as well, but
+    /// [`crate::Issuer::secret_material`] cannot be made from its signatures: the caller has to
+    /// bring a secret of its own. This is a fact about the service, so a constant of the
+    /// implementation, never something found out by trying.
+    fn is_deterministic(&self) -> bool {
+        true
+    }
 }
 
 /// Why an [`ExternalSigner`] gave no usable signature.
@@ -90,7 +158,7 @@ impl SignerError {
 /// The category of a [`SignerError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignerErrorKind {
-    /// The backend cannot be reached, or answered that it cannot serve now (a `5xx`, `429`).
+    /// The backend cannot be reached, or answered that it cannot serve now (a `5xx`).
     Unavailable,
     /// The backend did not answer in time.
     Timeout,
@@ -100,16 +168,23 @@ pub enum SignerErrorKind {
     BadResponse,
     /// The backend answered with a signature that does not verify under the key's public key.
     BadSignature,
+    /// Too many signatures: the backend said so (a `429`), or the client's own limit did.
+    Throttled,
+    /// The message is longer than the backend signs. The backend was not asked, and asking
+    /// again does not help.
+    MessageTooLarge,
 }
 
 impl SignerErrorKind {
     /// Every kind, in a fixed order (for metrics).
-    pub const ALL: [SignerErrorKind; 5] = [
+    pub const ALL: [SignerErrorKind; 7] = [
         SignerErrorKind::Unavailable,
         SignerErrorKind::Timeout,
         SignerErrorKind::Denied,
         SignerErrorKind::BadResponse,
         SignerErrorKind::BadSignature,
+        SignerErrorKind::Throttled,
+        SignerErrorKind::MessageTooLarge,
     ];
 
     /// The snake_case label of the kind (`bad_signature`), as metrics and logs show it.
@@ -120,6 +195,8 @@ impl SignerErrorKind {
             Self::Denied => "denied",
             Self::BadResponse => "bad_response",
             Self::BadSignature => "bad_signature",
+            Self::Throttled => "throttled",
+            Self::MessageTooLarge => "message_too_large",
         }
     }
 
@@ -130,6 +207,8 @@ impl SignerErrorKind {
             Self::Denied => "the backend refused the credential or the key",
             Self::BadResponse => "the backend's answer is not a signature",
             Self::BadSignature => "the backend's signature does not verify under the key",
+            Self::Throttled => "too many signatures were asked for",
+            Self::MessageTooLarge => "the message is longer than the backend signs",
         }
     }
 }
@@ -200,17 +279,28 @@ impl IssuerKey {
         }
     }
 
-    /// An Ed25519 signature over `message`. An external signer's answer is checked against
-    /// the public key before it is returned.
-    pub(crate) fn sign_raw(&self, message: &[u8]) -> Result<Vec<u8>, TokenError> {
-        self.sign_raw_by(message, None)
+    /// Whether one message signed twice gives the same bytes: always for a file key, as the
+    /// signer says for an external one ([`ExternalSigner::is_deterministic`]).
+    pub(crate) fn is_deterministic(&self) -> bool {
+        match self {
+            Self::File(_) => true,
+            Self::External { signer, .. } => signer.is_deterministic(),
+        }
     }
 
-    /// [`IssuerKey::sign_raw`] within `deadline`, when there is one: an external signer is
-    /// not asked once it has passed ([`SignerErrorKind::Timeout`]), and is asked to end its
-    /// wait by it ([`ExternalSigner::sign_by`]). A file key signs at once and ignores it.
-    pub(crate) fn sign_raw_by(
+    /// An Ed25519 signature over `message`, of [`SignatureClass::Token`]. An external
+    /// signer's answer is checked against the public key before it is returned.
+    pub(crate) fn sign_raw(&self, message: &[u8]) -> Result<Vec<u8>, TokenError> {
+        self.sign_raw_as(SignatureClass::Token, message, None)
+    }
+
+    /// [`IssuerKey::sign_raw`] of `class` and within `deadline`, when there is one: an
+    /// external signer is not asked once it has passed ([`SignerErrorKind::Timeout`]), and is
+    /// asked to end its wait by it ([`ExternalSigner::sign_class`]). A file key signs at once
+    /// and ignores both.
+    pub(crate) fn sign_raw_as(
         &self,
+        class: SignatureClass,
         message: &[u8],
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<u8>, TokenError> {
@@ -218,14 +308,13 @@ impl IssuerKey {
             Self::File(k) => Ok(k.sign_raw(message)),
             Self::External { signer, public } => {
                 let sig = match deadline {
-                    None => signer.sign(message),
                     Some(d) if std::time::Instant::now() >= d => Err(SignerError::new(
                         signer.backend(),
                         SignerErrorKind::Timeout,
                         "the signing budget of this audit signature is spent; the signer was \
                          not asked",
                     )),
-                    Some(d) => signer.sign_by(message, d),
+                    deadline => signer.sign_class(class, message, deadline),
                 }
                 .map_err(TokenError::Signer)?;
                 if UnparsedPublicKey::new(&ED25519, public.raw())
@@ -244,9 +333,19 @@ impl IssuerKey {
         }
     }
 
-    /// [`IssuerKey::sign_raw`], base64url (no padding).
+    /// [`IssuerKey::sign_detached_as`] of [`SignatureClass::Token`].
     pub(crate) fn sign_detached(
         &self,
+        message: &[u8],
+        deadline: Option<std::time::Instant>,
+    ) -> Result<String, TokenError> {
+        self.sign_detached_as(SignatureClass::Token, message, deadline)
+    }
+
+    /// [`IssuerKey::sign_raw_as`], base64url (no padding).
+    pub(crate) fn sign_detached_as(
+        &self,
+        class: SignatureClass,
         message: &[u8],
         deadline: Option<std::time::Instant>,
     ) -> Result<String, TokenError> {
@@ -254,7 +353,7 @@ impl IssuerKey {
             // The file path exactly as before external signers.
             Self::File(k) => Ok(k.sign_detached(message)),
             Self::External { .. } => {
-                Ok(URL_SAFE_NO_PAD.encode(self.sign_raw_by(message, deadline)?))
+                Ok(URL_SAFE_NO_PAD.encode(self.sign_raw_as(class, message, deadline)?))
             }
         }
     }
@@ -287,6 +386,8 @@ pub(crate) mod tests {
         pub(crate) calls: AtomicU32,
         /// The deadline of the last [`ExternalSigner::sign_by`] call.
         pub(crate) deadline: Mutex<Option<std::time::Instant>>,
+        /// The class of each signature asked for, in order.
+        pub(crate) classes: Mutex<Vec<SignatureClass>>,
     }
 
     impl LocalSigner {
@@ -297,7 +398,13 @@ pub(crate) mod tests {
                 mode: Mutex::new(Mode::Good),
                 calls: AtomicU32::new(0),
                 deadline: Mutex::new(None),
+                classes: Mutex::new(Vec::new()),
             })
+        }
+
+        /// The classes of the signatures asked for since the last call.
+        pub(crate) fn take_classes(&self) -> Vec<SignatureClass> {
+            std::mem::take(&mut *self.classes.lock().unwrap())
         }
 
         pub(crate) fn set(&self, mode: Mode) {
@@ -337,6 +444,63 @@ pub(crate) mod tests {
             *self.deadline.lock().unwrap() = Some(deadline);
             self.sign(message)
         }
+        fn sign_class(
+            &self,
+            class: SignatureClass,
+            message: &[u8],
+            deadline: Option<std::time::Instant>,
+        ) -> Result<Vec<u8>, SignerError> {
+            self.classes.lock().unwrap().push(class);
+            match deadline {
+                Some(d) => self.sign_by(message, d),
+                None => self.sign(message),
+            }
+        }
+    }
+
+    /// A signer that knows nothing of classes, as one written before they existed: it notes
+    /// which of its two methods was called.
+    struct Older(SigningKey, Mutex<Vec<&'static str>>);
+
+    impl ExternalSigner for Older {
+        fn backend(&self) -> &'static str {
+            "older"
+        }
+        fn public_key(&self) -> [u8; 32] {
+            self.0.public_key().raw().try_into().unwrap()
+        }
+        fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignerError> {
+            self.1.lock().unwrap().push("sign");
+            Ok(self.0.sign_raw(message))
+        }
+        fn sign_by(&self, message: &[u8], _: std::time::Instant) -> Result<Vec<u8>, SignerError> {
+            self.1.lock().unwrap().push("sign_by");
+            Ok(self.0.sign_raw(message))
+        }
+    }
+
+    /// The defaults of the trait: a signer without classes is still asked through the method
+    /// it has, with its deadline, and counts as deterministic.
+    #[test]
+    fn a_signer_without_classes_is_asked_as_before() {
+        let older = Arc::new(Older(SigningKey::generate().unwrap(), Mutex::default()));
+        let key = IssuerKey::external(older.clone()).unwrap();
+        assert!(key.is_deterministic());
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        key.sign_detached_as(SignatureClass::Audit, b"m", Some(later))
+            .unwrap();
+        key.sign_detached_as(SignatureClass::Audit, b"m", None)
+            .unwrap();
+        key.sign_raw(b"m").unwrap();
+        assert_eq!(*older.1.lock().unwrap(), ["sign_by", "sign", "sign"]);
+    }
+
+    #[test]
+    fn classes_have_distinct_labels() {
+        assert_eq!(
+            SignatureClass::ALL.map(SignatureClass::label),
+            ["audit", "token"]
+        );
     }
 
     #[test]

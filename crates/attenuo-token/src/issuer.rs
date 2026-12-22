@@ -200,13 +200,14 @@ impl Issuer {
     /// Check that the external signer signs with the key it names: sign a fixed message twice
     /// (under a reserved context, so it is no token or checkpoint), check both signatures
     /// against the public key, and check they are equal, since Ed25519 signatures are
-    /// deterministic and [`Issuer::secret_material`] relies on that. A file key passes without
-    /// signing anything.
+    /// deterministic and [`Issuer::secret_material`] relies on that. For a signer that says it
+    /// is not deterministic ([`ExternalSigner::is_deterministic`]) both must verify and may
+    /// differ. A file key passes without signing anything.
     ///
     /// # Errors
     ///
     /// [`TokenError::Signer`] when the signer gives no signature, one that does not verify, or
-    /// two different ones.
+    /// two different ones although it says it is deterministic.
     pub fn self_test(&self) -> Result<(), TokenError> {
         let IssuerKey::External { signer, .. } = self.key.as_ref() else {
             return Ok(());
@@ -215,7 +216,18 @@ impl Issuer {
             crate::detached::frame(crate::signer::SELF_TEST_CONTEXT, self.key_id().as_bytes());
         let first = self.key.sign_raw(&message)?;
         let second = self.key.sign_raw(&message)?;
+        if !signer.is_deterministic() {
+            return Ok(());
+        }
         deterministic(signer.backend(), &first, &second)
+    }
+
+    /// Whether the key gives the same signature for the same message every time: always for a
+    /// file key, as the signer says for an external one
+    /// ([`ExternalSigner::is_deterministic`]). When it does not, [`Issuer::secret_material`]
+    /// fails and the caller needs a secret from elsewhere.
+    pub fn signs_deterministically(&self) -> bool {
+        self.key.is_deterministic()
     }
 
     /// Bytes only this key's holder can compute, the same for the key on every start and
@@ -226,8 +238,18 @@ impl Issuer {
     ///
     /// # Errors
     ///
-    /// [`TokenError::Signer`] when the external signer gives no usable signature.
+    /// [`TokenError::Signer`] when the external signer gives no usable signature, and
+    /// [`TokenError::Key`] when it does not sign deterministically
+    /// ([`Issuer::signs_deterministically`]): its signature would be another secret on every
+    /// start and replica. The signer is not asked then.
     pub fn secret_material(&self) -> Result<Vec<u8>, TokenError> {
+        if !self.signs_deterministically() {
+            return Err(TokenError::Key(
+                "the external signer does not sign deterministically, so no secret can be made \
+                 from its signature"
+                    .into(),
+            ));
+        }
         match self.key.file() {
             Some(k) => Ok(k.private_pem().into_bytes()),
             None => self
@@ -876,8 +898,70 @@ mod tests {
         ));
     }
 
-    /// Two valid signatures of one message that differ cannot be made with `ring` (it signs
-    /// deterministically), so the comparison the self-test ends with is tested on its own.
+    /// Tokens, the originating-user signature, approval tokens, the self-test and the secret
+    /// material are of the token class; what the audit log signs with is of the audit class.
+    #[test]
+    fn each_signature_is_asked_for_in_its_class() {
+        use crate::signer::SignatureClass::{Audit, Token};
+        let (_, external, local) = pair();
+        external.self_test().unwrap();
+        external.secret_material().unwrap();
+        assert_eq!(local.take_classes(), [Token; 3]);
+        let now = datetime!(2026-11-29 12:00 UTC);
+        let caps = CapabilitySet::from_iter([Capability::new("github", "read_*")]);
+        // `ou_sig` and the JWS.
+        let root = external
+            .issue_root(user(now), AgentId::new("planner"), caps.clone(), None, now)
+            .unwrap();
+        assert_eq!(local.take_classes(), [Token; 2]);
+        external
+            .exchange(&root.token, AgentId::new("coder"), caps, None, now)
+            .unwrap();
+        assert_eq!(local.take_classes(), [Token]);
+        external.detached_signer().sign("ctx", b"head").unwrap();
+        assert_eq!(local.take_classes(), [Audit]);
+    }
+
+    /// A signer that hedges its nonce: two valid signatures of one message differ. It passes
+    /// the self-test and mints when it says so, and no secret is made from its signatures; one
+    /// that claims to be deterministic is refused by the self-test.
+    #[test]
+    fn a_hedged_signer_must_say_so_and_gives_no_secret_material() {
+        use crate::testing::HedgedSigner;
+        let hedged = Arc::new(HedgedSigner::new());
+        let (a, b) = (hedged.sign(b"m").unwrap(), hedged.sign(b"m").unwrap());
+        assert_ne!(a, b);
+        let issuer = Issuer::with_external_signer(config(), hedged.clone()).unwrap();
+        assert!(!issuer.signs_deterministically());
+        issuer.self_test().unwrap();
+        let calls = hedged.calls();
+        assert!(matches!(issuer.secret_material(), Err(TokenError::Key(_))));
+        assert_eq!(hedged.calls(), calls, "the signer was asked");
+        let now = datetime!(2026-11-29 12:00 UTC);
+        let caps = CapabilitySet::from_iter([Capability::new("github", "read_*")]);
+        let root = issuer
+            .issue_root(user(now), AgentId::new("planner"), caps, None, now)
+            .unwrap();
+        issuer.verifier().verify(&root.token, now).unwrap();
+        // A wrong signature is refused as ever.
+        hedged.break_signatures();
+        assert!(issuer.self_test().is_err());
+
+        let liar = Issuer::with_external_signer(
+            config(),
+            Arc::new(HedgedSigner::claiming_to_be_deterministic()),
+        )
+        .unwrap();
+        match liar.self_test() {
+            Err(TokenError::Signer(e)) => {
+                assert_eq!(e.kind, SignerErrorKind::BadResponse);
+                assert!(e.detail.contains("pure Ed25519"), "{}", e.detail);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The comparison the self-test of a deterministic signer ends with, on its own.
     #[test]
     fn the_self_test_refuses_two_different_signatures() {
         deterministic("local", &[1; 64], &[1; 64]).unwrap();
