@@ -48,6 +48,7 @@ Section 1 lists what holds tenant-relevant state today, read from the code. Sect
 | `tenant_audit`, `tenant_checkpoints`, `tenant_audit_anchors`, `tenant_audit_heads`, `chain_meta` | new | the other chains (PR 5) |
 | `checkpoint_deliveries`, `audit_export_cursors` | sink and seq | chain added to the key (PR 5, PR 12) |
 | `console_sessions`, `console_logins` | new | SSO sessions and pending logins (PR 14) |
+| `console_accounts`, `console_groups`, `console_group_members`, `console_scim_state` | new | unchanged, platform-wide: they belong to the one console provider ([SCIM plan](saml-scim-plan.md)) |
 | `cluster_epoch`, `cluster_lease`, `cluster_nodes` | `id = 1`, node id | unchanged, platform-wide |
 
 ## 2. Rules for every PR

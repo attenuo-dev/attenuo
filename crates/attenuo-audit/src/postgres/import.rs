@@ -59,11 +59,11 @@
 //!
 //! **Not copied.** The console's sign-ins in progress and sessions ([`NOT_COPIED_TABLES`]):
 //! operators sign in again. Their accounts and groups are copied, with the change counter, so
-//! that a person who was blocked stays blocked. `checkpoint_deliveries` starts empty (SQLite kept the sink's progress in
-//! memory): the first leader ships the newest checkpoint again, and a prune waits for a
-//! delivery after the import. The leader rows stay at epoch 0, so the first node to start
-//! is the first leader. Rows below the newest anchor that a prune had not deleted yet are not
-//! retained and not copied. The schema version history is Postgres's own.
+//! that a person who was blocked stays blocked. `checkpoint_deliveries` starts empty (SQLite
+//! kept the sink's progress in memory): the first leader ships the newest checkpoint again,
+//! and a prune waits for a delivery after the import. The leader rows stay at epoch 0, so the
+//! first node to start is the first leader. Rows below the newest anchor that a prune had not
+//! deleted yet are not retained and not copied. The schema version history is Postgres's own.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
