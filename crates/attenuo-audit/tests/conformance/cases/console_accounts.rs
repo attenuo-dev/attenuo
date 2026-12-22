@@ -935,6 +935,18 @@ pub fn unknown_members_do_not_hide_the_known_ones(f: &dyn Factory) {
         [GroupProblem::UnknownMembers(ids(&[&away]))],
         "{name}"
     );
+    // A whole list with an unknown id stores the known ones and marks the group.
+    let done = change(&db, &g.id, &ops(vec![set(ids(&[bob, cat]))]));
+    assert!(!done.after.incomplete, "{name}");
+    let done = change(
+        &db,
+        &g.id,
+        &ops(vec![set(vec![bob.id.clone(), "nobody".into()])]),
+    );
+    assert_eq!(done.problems, unknown, "{name}");
+    assert_eq!(members(&db, &g.id), ["bob"], "{name}");
+    let stored = accounts(&db).console_group(ISSUER, &g.id).unwrap().unwrap();
+    assert!(stored.group.incomplete, "{name}: one member is missing");
 }
 
 pub fn a_member_that_did_not_fit_is_signed_out_by_the_next_whole_list(f: &dyn Factory) {
