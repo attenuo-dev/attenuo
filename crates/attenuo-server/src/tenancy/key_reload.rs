@@ -939,10 +939,7 @@ pub async fn reload_tenant_keys(
                                     "the tenant is held with no keys until a tenants reload \
                                      finds its import in order",
                                 ));
-                                crate::tenancy::imports::hold_refused(
-                                    s,
-                                    [(name.clone(), why)].into(),
-                                );
+                                crate::tenancy::hold_refused(s, [(name.clone(), why)].into());
                                 holders_changed = true;
                             }
                         }
@@ -1503,7 +1500,7 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
                 s.tenants().replace_keyring(c, Arc::clone(&next));
             })?;
             let refused = crate::state::install_chain_keys(s, &next, &before);
-            crate::tenancy::imports::hold_refused(s, refused);
+            crate::tenancy::hold_refused(s, refused);
             // Each tenant's workers follow who has keys now.
             crate::tenancy::forget_unserved(s);
             tracing::info!(
@@ -1580,6 +1577,6 @@ pub(crate) fn platform_keys_win(state: &AppState, kids: &BTreeSet<String>) -> Re
         state.tenants().replace_keyring(c, Arc::clone(&next));
     })?;
     let refused = crate::state::install_chain_keys(state, &next, &before);
-    crate::tenancy::imports::hold_refused(state, refused);
+    crate::tenancy::hold_refused(state, refused);
     Ok(())
 }

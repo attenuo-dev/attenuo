@@ -35,7 +35,7 @@
 //! checks it again (its own keys reload cannot be reached: a tenant with no keys has no
 //! routes). A tenants reload checks the tenants it finds with keys too, and holds one whose
 //! import no longer agrees or cannot be read; so does the step that puts keys on a chain
-//! ([`hold_refused`]), for an import that changed after the check. The store itself refuses every other first record of an
+//! ([`crate::tenancy::hold_refused`]), for an import that changed after the check. The store itself refuses every other first record of an
 //! imported chain, so a held tenant's import can always still be finished.
 //!
 //! **Imports no tenant with keys stands for.** A start, a takeover and a tenants reload also
@@ -364,21 +364,6 @@ pub(crate) fn hold_in(next: &mut Keyring, refused: BTreeMap<String, Refused>) ->
         held.push(name);
     }
     held
-}
-
-/// Hold each tenant of `refused`, whose chain refused its keys as they were put on it
-/// ([`crate::state::install_chain_keys`]): its import stopped agreeing after it was checked,
-/// or could not be read. With its keys left in the keyring it would be served with a chain
-/// nothing signs. Takes keys away only, so whatever the term. The caller holds the keyring
-/// lock, and brings the workers in line after ([`crate::tenancy::forget_unserved`]).
-pub(crate) fn hold_refused(s: &AppState, refused: BTreeMap<String, Refused>) {
-    if refused.is_empty() {
-        return;
-    }
-    let mut next = (*s.tenants().keyring()).clone();
-    hold_in(&mut next, refused);
-    s.leadership
-        .hold_memory(|c| s.tenants().replace_keyring(c, Arc::new(next)));
 }
 
 /// What the path that runs on this task does with import records that are not written: the

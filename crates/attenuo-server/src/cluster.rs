@@ -635,7 +635,7 @@ impl Leadership {
     /// Run `hold`, a change that only takes keys away (a tenant held because the full
     /// rollback check could not judge its chain under its keys at a reconnect,
     /// `crate::tenancy::hold_tenants`; or because its import refused its chain the keys,
-    /// `crate::tenancy::imports::hold_refused`), whatever the term: a hold never adds a key or a
+    /// `crate::tenancy::hold_refused`), whatever the term: a hold never adds a key or a
     /// tenant, so a request of another term cannot loosen what the node enforces through it,
     /// and the node must hold the tenant whether it leads or not. One change at a time, as
     /// [`change_memory`](Self::change_memory).
@@ -3499,17 +3499,19 @@ mod tests {
             (
                 "tenancy/mod.rs",
                 "hold_memory(",
-                1,
+                2,
                 "hold_tenants: a reconnect's hold of tenants whose chain the full rollback check \
-                 could not judge, which only takes keys away, so a request of another term \
-                 cannot loosen what the node enforces through it",
+                 could not judge; hold_refused: the hold of tenants whose chain was refused \
+                 their keys for their import as a change put them there. Both only take keys \
+                 away, so a request of another term cannot loosen what the node enforces \
+                 through them",
             ),
             (
                 "tenancy/mod.rs",
                 ".replace_keyring(",
-                1,
-                "inside Leadership::hold_memory (hold_tenants above): the held tenants' entries \
-                 lose their keys, nothing else changes",
+                2,
+                "inside Leadership::hold_memory (hold_tenants and hold_refused above): the held \
+                 tenants' entries lose their keys, nothing else changes",
             ),
             (
                 "tenancy/platform.rs",

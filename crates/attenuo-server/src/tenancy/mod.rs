@@ -617,6 +617,24 @@ pub(crate) fn hold_tenants(state: &crate::state::AppState, held: BTreeMap<Tenant
     }
 }
 
+/// Hold each tenant of `refused`, whose chain refused its keys as they were put on it
+/// ([`crate::state::install_chain_keys`]): its import stopped agreeing after it was checked,
+/// or could not be read. With its keys left in the keyring it would be served with a chain
+/// nothing signs. Takes keys away only, so whatever the term. The caller holds the keyring
+/// lock, and brings the workers in line after ([`forget_unserved`]).
+pub(crate) fn hold_refused(
+    s: &crate::state::AppState,
+    refused: BTreeMap<String, imports::Refused>,
+) {
+    if refused.is_empty() {
+        return;
+    }
+    let mut next = (*s.tenants().keyring()).clone();
+    imports::hold_in(&mut next, refused);
+    s.leadership
+        .hold_memory(|c| s.tenants().replace_keyring(c, Arc::new(next)));
+}
+
 /// Drop the rate tables and DPoP replay parts of each tenant other than the default that the
 /// tenants in force no longer serve (removed or disabled), after that set changed; a replay
 /// part goes once none of its proofs is live ([`crate::dpop::Dpop::drop_replay_parts_except`]).

@@ -395,7 +395,7 @@ impl InForce {
             Some(replaced) => crate::state::install_chain_keys(state, &self.keyring, &replaced),
             None => crate::state::install_chain_keys(state, &taken, &self.keyring),
         };
-        crate::tenancy::imports::hold_refused(state, refused);
+        crate::tenancy::hold_refused(state, refused);
         crate::tenancy::forget_unserved(state);
         if put_back.is_some() {
             tracing::warn!(

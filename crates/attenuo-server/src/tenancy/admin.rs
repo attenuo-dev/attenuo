@@ -417,7 +417,7 @@ pub(crate) async fn reload_tenants(
                 }
             })?;
             let refused = crate::state::install_chain_keys(s, &keyring, &before);
-            crate::tenancy::imports::hold_refused(s, refused);
+            crate::tenancy::hold_refused(s, refused);
             let keyring = s.tenants().keyring();
             imports.note_others(&**s.unscoped_audit(), &keyring, &keys_of.import_faults);
             // A tenant given keys, disabled or removed keeps no digest of the last leader's.
