@@ -818,12 +818,13 @@ def parse_shipped_anchors(
     path_or_lines: str | os.PathLike[str] | Iterable[str | bytes],
 ) -> list[ShippedAnchor]:
     """Every shipped prune anchor of a shipped file: the values of a line that have an
-    ``anchor`` member, with their 1-based line number. Other lines are skipped, and so is a line
-    that is not JSON (:func:`parse_shipped` reports it). Objects written back to back on one
-    line (S3 objects joined with ``cat``, which adds no newline) are each read.
+    ``anchor`` member, with their 1-based line number. Other lines are skipped. Objects written
+    back to back on one line (S3 objects joined with ``cat``) are each read.
 
-    Raises :class:`ExportError` naming the line when a value with an ``anchor`` member is not a
-    shipped anchor (a member missing or of the wrong type). An envelope that disagrees with its
+    Raises :class:`ExportError` naming the line when a line cannot be read, since it may hold an
+    anchor (it is not JSON, has an object with a member twice, or is nested too deeply), or when
+    a value with an ``anchor`` member is not a shipped anchor (a member missing or of the wrong
+    type). An envelope that disagrees with its
     anchor is not an error here: :func:`cross_check` reports it.
     """
     return _shipped_anchors(_read_text(path_or_lines))
@@ -835,11 +836,11 @@ def _shipped_anchors(text: str) -> list[ShippedAnchor]:
         line = raw.removesuffix("\r")
         if _is_blank(line):
             continue
+        where = f"shipped anchors, line {n}"
         try:
             values = _line_values(line)
-        except ValueError:
-            continue
-        where = f"shipped anchors, line {n}"
+        except ValueError as e:
+            raise ExportError(f"{where}: {e}") from e
         for obj in values:
             if not isinstance(obj, dict) or "anchor" not in obj:
                 continue
@@ -1498,8 +1499,39 @@ def _int(text: str) -> int | float:
     return -0.0 if text == "-0" else int(text)
 
 
+#: Arrays and objects inside each other in one JSON value, as in the Rust and TypeScript readers.
+_MAX_DEPTH = 127
+_TOO_DEEP = f"nested too deeply (more than {_MAX_DEPTH} arrays and objects inside each other)"
+#: A bracket, or what decides whether one is inside a string: a quote, or an escape there.
+_LEVEL_TOKEN = re.compile(r'["\[\]{}]|\\.')
+
+
+def _check_depth(text: str, start: int, end: int) -> None:
+    """Refuse ``text[start:end]``, known to be valid JSON, when it is nested deeper than
+    :data:`_MAX_DEPTH`."""
+    if text.count("[", start, end) + text.count("{", start, end) <= _MAX_DEPTH:
+        return
+    depth, in_string = 0, False
+    for m in _LEVEL_TOKEN.finditer(text, start, end):
+        c = m[0]
+        if c == '"':
+            in_string = not in_string
+        elif in_string:
+            continue
+        elif c in ("[", "{"):
+            depth += 1
+            if depth > _MAX_DEPTH:
+                raise ValueError(_TOO_DEEP)
+        else:
+            depth -= 1
+
+
 def _loads(text: str) -> Any:
-    return json.loads(text, object_pairs_hook=_no_dupes, parse_constant=_no_const, parse_int=_int)
+    value, end = _decode(text, _skip_ws(text, 0))
+    end = _skip_ws(text, end)
+    if end != len(text):
+        raise json.JSONDecodeError("Extra data", text, end)
+    return value
 
 
 # The characters Rust's `str::trim` strips (Unicode White_Space), which decide a blank line in
@@ -1516,7 +1548,22 @@ def _is_blank(line: str) -> bool:
 
 
 _DECODER = json.JSONDecoder(object_pairs_hook=_no_dupes, parse_constant=_no_const, parse_int=_int)
-_JSON_WS = " \t\n\r"
+_JSON_WS = re.compile(r"[ \t\n\r]*")
+
+
+def _skip_ws(text: str, i: int) -> int:
+    m = _JSON_WS.match(text, i)
+    return m.end() if m else i
+
+
+def _decode(text: str, start: int) -> tuple[Any, int]:
+    """The JSON value of ``text`` at ``start``, and where it ends."""
+    try:
+        value, end = _DECODER.raw_decode(text, start)
+    except RecursionError:
+        raise ValueError("nested too deeply to read") from None
+    _check_depth(text, start, end)
+    return value, end
 
 
 def _line_values(line: str) -> list[Any]:
@@ -1525,11 +1572,10 @@ def _line_values(line: str) -> list[Any]:
     out: list[Any] = []
     i, n = 0, len(line)
     while True:
-        while i < n and line[i] in _JSON_WS:
-            i += 1
+        i = _skip_ws(line, i)
         if i >= n:
             return out
-        value, i = _DECODER.raw_decode(line, i)
+        value, i = _decode(line, i)
         out.append(value)
 
 
