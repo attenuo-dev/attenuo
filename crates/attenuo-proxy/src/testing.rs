@@ -99,6 +99,42 @@ pub async fn spawn_router_on(
     Ok(Spawned { addr, handle })
 }
 
+/// A loopback address where a connect is refused at once, for as long as this is held.
+///
+/// The address of a listener that was dropped is not one: the system can give its port to the
+/// next socket that binds port 0, in this test or in one that runs beside it, which then
+/// answers. This is the local address of the client end of a connection held open here.
+/// Nothing listens on it, and the system gives its port to nobody else meanwhile.
+pub struct RefusedAddr {
+    /// The address.
+    pub addr: SocketAddr,
+    _held: (std::net::TcpStream, std::net::TcpStream),
+}
+
+impl RefusedAddr {
+    /// `http://{addr}{path}`.
+    pub fn url(&self, path: &str) -> String {
+        format!("http://{}{}", self.addr, path)
+    }
+}
+
+/// A new [`RefusedAddr`].
+///
+/// # Panics
+///
+/// When a loopback connection cannot be made.
+pub fn refused_addr() -> RefusedAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+    let to = listener.local_addr().expect("the listener's address");
+    let client = std::net::TcpStream::connect(to).expect("connect to the listener");
+    // Accepted and kept, so the connection stays established.
+    let (server, _) = listener.accept().expect("accept the connection");
+    RefusedAddr {
+        addr: client.local_addr().expect("the client's address"),
+        _held: (client, server),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // FakeMcpServer
 // ---------------------------------------------------------------------------------------------
