@@ -25,7 +25,9 @@
 //! the approval id, and `cnf.jkt` or `cnf.x5t#S256` when the request that asked for it proved
 //! the calling hop's DPoP key or TLS client certificate, ADR-0027) all come from
 //! the stored approval, so every answer carries the same token
-//! ([`attenuo_token::approval`]). The agent may retry with it in
+//! ([`attenuo_token::approval`]) until a key reload. It is signed for the first answer and kept
+//! in memory until it expires (`crate::approval_tokens`); the approval itself, its state and the
+//! caller are checked on every request before. The agent may retry with it in
 //! `params._meta["dev.attenuo/approval"]` (AuthZEN: `context.approval_token`) instead of
 //! relying on the identical-retry lookup; the stored approval still makes it single use.
 //!
@@ -241,6 +243,16 @@ pub fn approval_token(
     a: &Approval,
     now: OffsetDateTime,
 ) -> Option<String> {
+    token_with(a, now, |grant| issuer.issue_approval(grant))
+}
+
+/// As [`approval_token`], with the token of the grant from `sign`, which is asked only for an
+/// approval that is granted and unexpired at `now`.
+fn token_with(
+    a: &Approval,
+    now: OffsetDateTime,
+    sign: impl FnOnce(&attenuo_token::ApprovalGrant<'_>) -> Result<String, attenuo_token::TokenError>,
+) -> Option<String> {
     if a.state != ApprovalState::Granted || a.is_expired(now) {
         return None;
     }
@@ -257,7 +269,7 @@ pub fn approval_token(
         jkt: a.jkt.as_deref(),
         x5t_s256: a.x5t_s256.as_deref(),
     };
-    match issuer.issue_approval(&grant) {
+    match sign(&grant) {
         Ok(t) => Some(t),
         Err(e) => {
             tracing::error!(error = %e, approval = %a.id, "approval token could not be signed");
@@ -274,7 +286,12 @@ fn approval_body(tenant: &TenantState, a: &Approval, now: OffsetDateTime) -> Val
     if tenant.pipeline.quarantine().approval_held(&a.id, now) {
         return v;
     }
-    if let Some(t) = approval_token(&tenant.keys().issuer, a, now) {
+    let keys = tenant.keys();
+    // Signed once, then kept until it expires or the keys change.
+    let token = token_with(a, now, |grant| {
+        tenant.approval_tokens.get_or_sign(&keys, grant, now)
+    });
+    if let Some(t) = token {
         v["approval_token"] = json!(t);
     }
     v
@@ -802,6 +819,125 @@ mod tests {
             consumed_by: None,
             jkt: jkt.map(str::to_owned),
             x5t_s256: None,
+        }
+    }
+
+    /// The approval of [`approval`], granted by an operator.
+    fn granted(id: &str) -> Approval {
+        let mut a = approval(id, ApprovalState::Granted, None);
+        a.approver = Some(Approver {
+            subject: "urn:attenuo:admin".into(),
+            method: ApprovalMethod::AdminToken,
+        });
+        a.decided_at = Some(a.created_at);
+        a
+    }
+
+    fn shown(tenant: &TenantState, a: &Approval, now: OffsetDateTime) -> Option<String> {
+        approval_body(tenant, a, now)
+            .get("approval_token")
+            .map(|t| t.as_str().unwrap().to_owned())
+    }
+
+    /// Showing a granted approval again gives the same token with no new signature; a key
+    /// reload gives one of the new key.
+    #[test]
+    fn a_granted_approval_shown_again_is_not_signed_again() {
+        use crate::approval_tokens::CountingSigner;
+        let (_dir, state, _, _) = gated();
+        let tenant = state.tenants().default_tenant();
+        let config = tenant.keys().issuer.config().clone();
+        let a = granted("a");
+        let now = a.created_at;
+        let mut last = None;
+        for _ in 0..2 {
+            let signer = CountingSigner::new();
+            tenant.keys.swap(
+                signer.keys(config.clone()),
+                &crate::cluster::Changing::for_tests(),
+            );
+            let first = shown(tenant, &a, now).expect("a token");
+            for s in [0, 1, 119] {
+                let later = now + time::Duration::seconds(s);
+                assert_eq!(shown(tenant, &a, later).as_ref(), Some(&first));
+            }
+            assert_eq!(signer.signed(), 1);
+            tenant.keys().verifier.verify_approval(&first, now).unwrap();
+            assert_ne!(last, Some(first.clone()));
+            last = Some(first);
+        }
+    }
+
+    /// The state and the expiry of the approval as stored now decide, and so does a hold: a
+    /// token kept from when it was granted is not shown.
+    #[test]
+    fn a_kept_token_is_not_shown_once_the_approval_is_not_live() {
+        let (_dir, state, _, _) = gated();
+        let tenant = state.tenants().default_tenant();
+        let a = granted("a");
+        let now = a.created_at;
+        assert!(shown(tenant, &a, now).is_some());
+        for st in [
+            ApprovalState::Pending,
+            ApprovalState::Declined,
+            ApprovalState::Consumed,
+        ] {
+            let mut b = a.clone();
+            b.state = st;
+            assert_eq!(shown(tenant, &b, now), None, "{st:?}");
+        }
+        assert_eq!(shown(tenant, &a, a.expires_at), None);
+        assert!(shown(tenant, &a, now).is_some());
+        tenant
+            .pipeline
+            .quarantine()
+            .hold_approval(&a.id, a.expires_at, true, now);
+        assert_eq!(shown(tenant, &a, now), None);
+    }
+
+    /// Two tenants with an approval of the same id and content: each shows a token of its own
+    /// key and `iss`.
+    #[tokio::test]
+    async fn a_kept_token_is_never_shown_to_another_tenant() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (tenants, keys) = (root.join("tenants"), root.join("keys"));
+        std::fs::create_dir(&keys).unwrap();
+        for t in ["alpha", "beta"] {
+            std::fs::create_dir_all(tenants.join(t)).unwrap();
+            std::fs::write(
+                tenants.join(t).join(crate::tenancy::spec::TENANT_FILE),
+                format!("display_name = \"{t}\"\n"),
+            )
+            .unwrap();
+        }
+        let mut cfg = crate::Config::from_toml(
+            "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n",
+        )
+        .unwrap();
+        cfg.tenancy = Some(crate::config::TenancySection {
+            enabled: true,
+            directory: Some(tenants),
+            egress_allow: vec!["mcp.example.com".into()],
+            keys_directory: Some(keys),
+            ..Default::default()
+        });
+        let state = Arc::new(AppState::from_config_with_tenancy_for_tests(&cfg).unwrap());
+        let a = granted("a");
+        let now = a.created_at;
+        let mut seen = Vec::new();
+        for t in ["default", "alpha", "beta"] {
+            let tenant = if t == "default" {
+                Arc::clone(state.tenants().default_tenant())
+            } else {
+                let id = attenuo_core::TenantId::parse(t).unwrap();
+                crate::tenancy::routes::resolve(&state, &id).await.unwrap()
+            };
+            let token = shown(&tenant, &a, now).unwrap();
+            assert_eq!(shown(&tenant, &a, now).as_ref(), Some(&token));
+            tenant.keys().verifier.verify_approval(&token, now).unwrap();
+            assert!(!seen.contains(&token));
+            seen.push(token);
         }
     }
 

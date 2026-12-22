@@ -53,7 +53,7 @@ use crate::checkpoint::{
     Start,
 };
 use crate::error::AuditError;
-use crate::log::{verify_entries_in, AuditEntry, VerifyReport};
+use crate::log::{verify_entries_in, AuditEntry, VerifyReport, SEALED_MEMBER};
 use crate::pending::ChainOptions;
 use crate::prune::StoredAnchor;
 
@@ -422,11 +422,12 @@ impl CheckpointTx for PgTenantTx<'_, '_> {
         self.flush()?;
         let row = self.tx.query_one(
             "SELECT min(seq) FROM tenant_audit WHERE tenant = $1 AND seq > $2 AND seq <= $3 \
-             AND (record_json::json -> 'sealed') IS NOT NULL",
+             AND strpos(record_json, $4) > 0",
             &[
                 &self.tenant.as_str(),
                 &big(after, "seq")?,
                 &big(through, "seq")?,
+                &SEALED_MEMBER,
             ],
         )?;
         let min: Option<i64> = get(&row, 0)?;

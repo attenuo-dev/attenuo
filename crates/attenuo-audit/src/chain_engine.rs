@@ -1745,7 +1745,7 @@ fn guards_and_expect<T: PruneTx + ?Sized>(
 /// `tx` that writes nothing: what a prune signs. In order: a repeat of a prune made already
 /// ([`repeat_of`]) answers [`PruneStart::Already`]; otherwise an imported section the store
 /// cannot check refuses it ([`PruneTx::refuse_imported_unverified`]), and so does a sealed
-/// entry in the log; the guards are checked
+/// entry in the log or a head that cannot be read; the guards are checked
 /// ([`check_guards`]) and `expect` against the log; the head `H` is read with its checkpoint
 /// (a stored one that disagrees with the head is [`AuditError::Corrupt`]); and the prune
 /// record that `record` builds from [`Anchor::prune_arguments`] is chained at `P = H + 1`.
@@ -1771,8 +1771,8 @@ pub(crate) fn prune_prepare<T: PruneTx + ?Sized>(
     // The record of a prune is written in the clear, which the chain does not allow after a
     // sealed entry.
     let sealed = match first_sealed(tx, 0, head)? {
-        // The head is looked at whatever the store's reader version says: it is signed below.
-        None if head > 0 => tx.first_sealed_row(head - 1, head)?,
+        // The head is signed below, so it is read whatever the store's reader version says.
+        None => tx.entry(head)?.filter(AuditEntry::is_sealed).map(|e| e.seq),
         found => found,
     };
     if let Some(seq) = sealed {

@@ -873,13 +873,13 @@ function checkPublicUrl(obj: Obj, where: string): void {
 
 /**
  * Every shipped prune anchor of a shipped file: the values of a line that have an `anchor`
- * member, with their 1-based line number. Other lines are skipped, and so is a line that is not
- * JSON (`parseShipped` reports it). Objects written back to back on one line (S3 objects joined
- * with `cat`, which adds no newline) are each read.
+ * member, with their 1-based line number. Other lines are skipped. Objects written back to back
+ * on one line (S3 objects joined with `cat`, which adds no newline) are each read.
  *
- * Throws `ExportError` naming the line when a value with an `anchor` member is not a shipped
- * anchor (a member missing or of the wrong type). An envelope that disagrees with its anchor is
- * not an error here: `crossCheck` reports it.
+ * Throws `ExportError` naming the line when a line cannot be read, since it may hold an anchor
+ * (it is not JSON, has an object with a member twice, or is nested too deeply), or when a value
+ * with an `anchor` member is not a shipped anchor (a member missing or of the wrong type). An
+ * envelope that disagrees with its anchor is not an error here: `crossCheck` reports it.
  */
 export async function parseShippedAnchors(source: ExportSource): Promise<ShippedAnchor[]> {
   return shippedAnchors(await readText(source));
@@ -890,14 +890,8 @@ function shippedAnchors(text: string): ShippedAnchor[] {
   for (const [n, raw] of text.split("\n").entries()) {
     const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
     if (isBlank(line)) continue;
-    let values: JsonValue[];
-    try {
-      values = parseJsonValues(line, FRACTIONS);
-    } catch {
-      continue;
-    }
     const where = `shipped anchors, line ${n + 1}`;
-    for (const obj of values) {
+    for (const obj of lineValues(line, where)) {
       if (!isObj(obj) || !("anchor" in obj)) continue;
       need(obj, where, { format: "str", kid: "str", signature: "str", anchor_sha256: "str" });
       checkPublicUrl(obj, where);

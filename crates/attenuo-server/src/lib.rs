@@ -85,6 +85,7 @@
 pub(crate) mod actor;
 // Used by the integration tests.
 pub mod admin_ui;
+pub(crate) mod approval_tokens;
 pub mod audit_export;
 // Used by the integration tests.
 pub mod auto_prune;
@@ -99,6 +100,9 @@ pub(crate) mod client_spiffe;
 pub(crate) mod client_spiffe_endpoint;
 pub(crate) mod client_x5c;
 pub(crate) mod clientauth;
+// The shared parts of the cloud signers (ADR-0041): SigV4 signs the S3 sink's requests; the
+// credential provider and its HTTP client are not reachable from a running server yet.
+pub mod cloud;
 // Used by the integration tests (the route lists, a manual leadership).
 pub mod cluster;
 pub mod cluster_status;

@@ -54,7 +54,7 @@ use crate::error::AuditError;
 use crate::export::RecordFilter;
 use crate::log::{
     canonical_record_json, entry_from_columns, AuditEntry, AuditSink, EntryColumns, VerifyReport,
-    ENTRY_HASH_VERSION, GENESIS_HASH,
+    ENTRY_HASH_VERSION, GENESIS_HASH, SEALED_MEMBER,
 };
 use crate::prune::StoredAnchor;
 use crate::query::{like_contains, EntryFilter, Order};
@@ -1298,8 +1298,8 @@ impl CheckpointTx for PgChainTx<'_, '_> {
         self.flush()?;
         let row = self.tx.query_one(
             "SELECT min(seq) FROM audit WHERE seq > $1 AND seq <= $2 \
-             AND (record_json::json -> 'sealed') IS NOT NULL",
-            &[&big(after, "seq")?, &big(through, "seq")?],
+             AND strpos(record_json, $3) > 0",
+            &[&big(after, "seq")?, &big(through, "seq")?, &SEALED_MEMBER],
         )?;
         let min: Option<i64> = get(&row, 0)?;
         Ok(min.and_then(|s| u64::try_from(s).ok()))

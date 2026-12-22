@@ -1,6 +1,6 @@
 # Cloud KMS and HSM signers: plan
 
-- Status: proposed, with [ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md). Built: PR 1, PR 2a. Revised 2026-12-09 after an architecture review.
+- Status: proposed, with [ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md). What is built has an As built note under its PR; nothing else is. Revised 2026-12-09 after an architecture review.
 - Date: 2026-12-09. Base: `main` at a5861082.
 - Shape: the KMS key signs the audit chain directly and certifies short-lived token keys made in memory; AWS KMS, Google Cloud KMS and PKCS#11 behind a backend-neutral core with priority classes and a rate limiter; hand-written HTTP clients; credentials from workload identity through one shared provider per connection.
 - Builds on: [ADR-0035](../decisions/0035-external-signer.md) and its Vault backend, [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) for tenant keys.
@@ -66,6 +66,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 - **Scope.** `scripts/kms-probe.sh` (not in CI): with AWS or GCP credentials present it creates one Ed25519 key, and for each backend found reports: determinism (one message signed 20 times); the AWS 4,096-byte boundary and the GCP `data` limit (bisect up to 64 KiB); latency (p50, p99 of 200 signatures); the throttling error's shape at a small burst within a set cost cap; the KMS JSON headers, the STS answer shape, the container and metadata answer shapes; `GetPublicKey` on a disabled key; the multi-Region key id prefix; whether a `Sign` or `asymmetricSign` appears in CloudTrail or Cloud Audit Logs with default settings (polling with a deadline). It deletes or schedules deletion of what it made and prints a summary that goes into ADR section 10. Skips with exit 0 without credentials.
 - **Tests.** The script's own dry run with no credentials (skips cleanly).
 - **Must not break.** Nothing.
+- **As built.** `scripts/kms-probe.sh` exists, with `scripts/test-kms-probe.sh`, which runs it against stand-ins for `aws`, `gcloud` and `curl` and is not wired into CI. The live run has not happened: the gate stays open and ADR section 10 is unchanged. It signs through `curl` (SigV4 for AWS, a bearer token for GCP) so that status, headers and timings are the service's own, and it makes the AWS key multi-Region to see the key id prefix.
 
 ### PR 1. Measure signing-input sizes (gate)
 
@@ -127,6 +128,53 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 - **Tests.** The AWS SigV4 vectors, moved; fake STS and container endpoint: refresh before expiry, the token file re-read, concurrent callers sharing one refresh, failures on `/readyz`; the extractor's edge cases and a fuzz target; plain HTTP refused off the allowed literal addresses; the egress refusal.
 - **Mutations.** Standard 7 and 8; read the token once at start; two concurrent refreshes.
 - **Must not break.** The S3 sink's requests byte for byte.
+- **As built.** Library code only: no config section names a cloud signer, so nothing in a running server builds a client or a provider, and `/readyz`, the config and the error codes are unchanged. `cloud/aws/sigv4.rs` holds the code moved from the S3 sink, which keeps its names by re-export. `cloud/http.rs` is a client bound to one endpoint; `cloud/aws/creds.rs` the provider; `cloud/aws/xml.rs` the reader of the STS answer, with the fuzz target `sts_credentials_xml`; `cloud::check_egress` the egress check. Tests: `tests/aws_credentials.rs` (a fake STS and container endpoint over HTTP on loopback), `tests/cloud_http_proxy.rs`, and the unit tests of each file. PR 6 fills `CredentialSettings` from its section, calls `check_egress` at start when tenancy is on, and shows `CredentialProvider::status` as `checks.signer_credentials`. Where the ADR left a detail open:
+  1. The refresh thread is the only code that asks for credentials after the start. Callers that need new ones wait for the refresh in progress and share its outcome. A failed refresh is tried again after 1 s, then after twice as long each time, up to 60 s. A refresh starts 1 s after the end of the one before it at the earliest, whatever that one gave, so callers cannot ask faster however short the credentials live. The start tries three times when the endpoint cannot be reached or answers `5xx` or `429`, or when STS answers `400` with `IDPCommunicationError`, `Throttling`, `ThrottlingException` or `RequestLimitExceeded`. A provider dropped during a refresh gives the request up and logs nothing.
+  2. The status follows the time left only, as ADR section 4 says: a failed refresh with more than 5 minutes left is a log line, and the status stays `ok`. Expired credentials are never handed out: when those of the last refresh have expired and it is too soon for another one, the caller gets an error of the kind `Expired`.
+  3. An answer whose `Expiration` has passed is refused. Credentials are refreshed at least every 12 hours, whatever their expiry.
+  4. `RoleSessionName`, which STS requires, is always `attenuo`. No `DurationSeconds` is sent, so sessions last the default 3,600 s.
+  5. The container source may have no token file, since ECS may give none. The members it reads (`AccessKeyId`, `SecretAccessKey`, `Token`, `Expiration`) are still unverified (ADR section 10).
+  6. A token file that others can read is taken, with a warning at start: Kubernetes chooses the mode of a projected token. The files of a static key must not be open to others.
+  7. `ca_pem_path` gives the only roots trusted for its endpoint, as for Vault. The credential endpoint has a setting of its own, apart from the one of the KMS endpoint.
+  8. Plain `http://`, and any request to a loopback address, never uses a proxy from the environment. Requests to an `https://` name may, through a tunnel the proxy cannot read.
+  9. The reader of the STS answer refuses `&` and `<!` anywhere in the document, and each of the four elements, and of the three around them, given twice or in any other place.
+  10. The egress check reads ranges as `egress_allow` does, and covers the IPv6 addresses too: `fd00:ec2::254` (AWS instance metadata) and `fd00:ec2::23` (EKS Pod Identity agent), both named in the source of the AWS SDK, and `fd20:ce::254` (Google Cloud metadata), as Google documents it. A range of NAT64 addresses is not read as the IPv4 addresses in it. Limit: the container source takes plain `http://` to the IPv4 addresses only, so it refuses `http://[fd00:ec2::23]`, and a cluster with IPv6 only cannot use Pod Identity with it.
+
+  Mutations, each applied, seen to fail the test named, and reverted:
+
+  | Mutation | Test that fails |
+  |---|---|
+  | Follow a redirect (standard 7) | `a_redirect_is_not_followed` |
+  | Take plain `http://` to any host (standard 7) | `plain_http_is_refused_off_the_literal_addresses_before_anything_is_read` and `plain_http_is_taken_to_the_listed_literal_addresses_only` |
+  | Take plain `http://` to `localhost` (standard 7) | `plain_http_is_refused_off_the_literal_addresses_before_anything_is_read` |
+  | Send a request that is not for the client's endpoint (standard 7) | `a_client_sends_to_its_own_endpoint_only` |
+  | Use the environment's proxy for plain `http://` (standard 7) | `requests_in_plain_http_or_to_loopback_do_not_use_the_environments_proxy` |
+  | Use the environment's proxy for `https://` to a loopback address (standard 7) | `requests_in_plain_http_or_to_loopback_do_not_use_the_environments_proxy` |
+  | Show the secret key in `Debug` (standard 8) | `no_secret_reaches_a_log_line_or_debug_output` |
+  | Show the path of the container's URL in the `Debug` of the settings | `no_secret_reaches_a_log_line_or_debug_output` |
+  | Log the web identity token (standard 8) | `no_secret_reaches_a_log_line_or_debug_output` |
+  | Pass on the JSON parser's message, which can quote the answer (standard 8) | `an_answer_that_is_not_credentials_is_refused_and_not_quoted` |
+  | Log the path of the container's URL (standard 8) | `no_secret_reaches_a_log_line_or_debug_output` |
+  | Show an answer's body in `Debug` (standard 8) | `a_secret_header_is_sensitive_and_its_error_does_not_quote_it` |
+  | Read the token file once at start | `a_refresh_comes_before_expiry_and_reads_the_token_file_again` |
+  | Let each waiting caller start a refresh of its own | `concurrent_callers_share_one_refresh` |
+  | Refresh at expiry instead of at two thirds | `a_refresh_comes_before_expiry_and_reads_the_token_file_again` |
+  | Hand out expired credentials | `failed_refreshes_show_as_expiring_then_failing` |
+  | Give the outcome of a refresh without checking that it is still valid | `expired_credentials_are_never_an_answer` |
+  | Hold the 1 s between refreshes only after a failed one | `credentials_that_live_shortly_do_not_let_callers_ask_more_often` and `expired_credentials_are_never_an_answer` |
+  | Read the count of refreshes after the lock is released | `a_refresh_that_ends_after_the_look_is_the_answer` |
+  | Go on with a refresh when the provider is dropped | `a_provider_dropped_during_a_refresh_ends_it` |
+  | Take each STS `400` as a refusal | `the_start_tries_again_only_what_may_pass` |
+  | Leave the wall clock, or the monotonic one, out of when a refresh is due (two mutations) | `a_refresh_is_due_when_either_clock_says_so` |
+  | Use `block_in_place` in a runtime of one thread | `connect_works_inside_a_runtime_of_one_thread` |
+  | Build the runtime before its thread starts | `a_thread_that_cannot_start_is_an_error` |
+  | Drop valid credentials when a refresh fails | `a_failed_refresh_leaves_long_lived_credentials_ok` |
+  | Leave `169.254.170.23`, `fd00:ec2::254`, `fd00:ec2::23` or `fd20:ce::254` out of the egress check (four mutations) | `egress_allow_must_not_cover_a_credential_address` |
+  | Accept an element given twice | `each_element_is_there_exactly_once` |
+  | Accept a second element around the four values | `each_element_around_the_values_is_there_once` |
+  | Take a JSON array as the container's answer | `an_answer_that_is_not_credentials_is_refused_and_not_quoted` |
+  | Accept an element in another place | `an_element_in_another_place_is_refused` |
+  | Accept an entity | `entities_doctype_cdata_and_comments_are_refused` |
 
 ### PR 6. `[issuer.aws_kms]`. Security review.
 
@@ -175,6 +223,26 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 - **Tests.** Two polls sign once; a key reload signs again; a revoked or expired approval shows no token.
 - **Mutations.** Serve a cached token after a key reload.
 - **Must not break.** The approval token's bytes and lifetime.
+- **As built.** `crates/attenuo-server/src/approval_tokens.rs` (`ApprovalTokens`), asked by `approval_body` in `routes/approvals.rs`, the one place that shows a token (the grant's answer and both `GET`s; the list never carries one). No schema change and no setting.
+  1. The approval is read from the store on every request, and the caller, a hold, the state and the expiry are checked as before. Only then is a kept token looked up. So what is kept decides nothing about who may see a token.
+  2. An entry holds the token, its `exp` and a digest of all it was signed from: the generation of the keys in force, the signing `kid`, `iss`, `aud` and every field of the grant. It is used only when the digest is the same and `exp` has not passed. Every keys reload starts a new generation, so the token is signed again after one, also when the key stays the same.
+  3. Each tenant's state has its own `ApprovalTokens`. A state built again (after a change of the tenant's file or keys) starts with none.
+  4. At most 1,024 tokens are kept for one tenant. Expired ones are dropped when a new one is kept. If that is not enough, the one that expires first goes, and is signed again if it is asked for.
+  5. **Limits.** Tokens are kept in the memory of one process. In a cluster each node may sign a token once, and so does a node after a restart. The lock is not held while signing, so requests that find no token at the same moment may each sign; later ones share the first token. The grant's own answer signs the token, so polls normally find it. The token is the same bytes on every node, since Ed25519 signatures are deterministic.
+  6. While the external signer is down, an approval whose token was signed before still shows it. One whose token was not signed is shown without it, as before. `tests/vault_signer.rs` had to change for this: its test expected no token after Vault went down, for an approval already shown with one.
+  7. Mutations, each applied and reverted:
+
+     | Mutation | Test that fails |
+     | --- | --- |
+     | Serve a kept token after a keys reload (no generation and no `kid` in the digest) | `a_token_signed_before_a_key_reload_is_not_served`, `a_granted_approval_shown_again_is_not_signed_again` |
+     | Leave the generation out of the digest, keep the `kid` | `a_token_signed_before_a_key_reload_is_not_served` |
+     | Skip the state check before a kept token is looked up | `a_kept_token_is_not_shown_once_the_approval_is_not_live` |
+     | Skip the check of a hold | `a_kept_token_is_not_shown_once_the_approval_is_not_live` |
+     | Serve a kept token past its `exp` | `a_kept_token_is_not_served_past_its_exp` |
+     | One map for all tenants, by approval id alone | `a_kept_token_is_never_shown_to_another_tenant` |
+     | Look up by approval id alone, in each tenant's own map | `any_other_input_signs_again` |
+     | Drop nothing when full | `the_kept_tokens_are_bounded` |
+     | Keep nothing | `a_token_is_signed_once_and_is_the_token_the_issuer_makes`, `a_granted_approval_shown_again_is_not_signed_again`, `an_approval_token_is_signed_by_vault` |
 
 ### PR 12. Docs, runbooks and the live runs
 
