@@ -1,0 +1,2110 @@
+{
+  "cases": [
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a tenant's chain",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 6,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 6,
+        "last_signed_seq": 6,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "platform",
+      "drop_lines": [],
+      "error": null,
+      "file": "platform.jsonl",
+      "imported_through": null,
+      "keys": [
+        "platform"
+      ],
+      "name": "the platform chain",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 3,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 3,
+        "last_signed_seq": 3,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "default.jsonl",
+      "imported_through": null,
+      "keys": [
+        "default"
+      ],
+      "name": "the default chain",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 1,
+        "entries": 3,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 3,
+        "last_signed_seq": 3,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "imported.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "an imported chain",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 5,
+        "entries": 8,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 8,
+        "last_signed_seq": 8,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "imported-pruned.jsonl",
+      "imported_through": 7,
+      "keys": [
+        "tenant"
+      ],
+      "name": "an imported chain of a pruned source",
+      "replace": [],
+      "report": {
+        "anchors": 1,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 4,
+        "entries": 5,
+        "first_bad_seq": null,
+        "first_seq": 5,
+        "from_anchor": true,
+        "from_genesis": false,
+        "last_seq": 9,
+        "last_signed_seq": 9,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": 4,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant-archive.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a tenant's archive",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 1,
+        "entries": 3,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 3,
+        "last_signed_seq": 3,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant-pruned.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a tenant's pruned chain",
+      "replace": [],
+      "report": {
+        "anchors": 1,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 4,
+        "first_bad_seq": null,
+        "first_seq": 4,
+        "from_anchor": true,
+        "from_genesis": false,
+        "last_seq": 7,
+        "last_signed_seq": 7,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": 3,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "imported-head.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "the imported section alone",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 6,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 6,
+        "last_signed_seq": 6,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "imported-tail.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "the tenant's own rows alone",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 2,
+        "first_bad_seq": null,
+        "first_seq": 7,
+        "from_anchor": false,
+        "from_genesis": false,
+        "last_seq": 8,
+        "last_signed_seq": 8,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: the export is of the chain `beta`, not of the chain `acme` it was to be verified as (verify it as that chain's: `--tenant beta`)",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "tenant renamed",
+      "replace": [
+        [
+          "\"tenant\":\"acme\"",
+          "\"tenant\":\"beta\""
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "beta",
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "tenant renamed and read as that tenant",
+      "replace": [
+        [
+          "\"tenant\":\"acme\"",
+          "\"tenant\":\"beta\""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "a signature of tenant `acme` is not one of the chain of tenant `beta`",
+            "seq": 3
+          },
+          {
+            "reason": "a signature of tenant `acme` is not one of the chain of tenant `beta`",
+            "seq": 6
+          }
+        ],
+        "checkpoints": 2,
+        "entries": 1,
+        "first_bad_seq": 1,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": false,
+        "last_seq": 6,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "beta",
+      "drop_lines": [],
+      "error": "invalid audit export: the export is of the chain `acme`, not of the chain `beta` it was to be verified as (verify it as that chain's: `--tenant acme`)",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "read as another tenant",
+      "replace": [],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "platform",
+      "drop_lines": [],
+      "error": "invalid audit export: the export is of the chain `acme`, not of the chain `platform` it was to be verified as (verify it as that chain's: `--tenant acme`)",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a tenant's chain read as the platform's",
+      "replace": [],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: the export is of the chain `acme`, not of the default chain (verify it as that chain's: `--tenant acme`)",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a tenant's chain read as the default chain",
+      "replace": [],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: the export is of the chain `platform`, not of the default chain (verify it as that chain's: `--platform`)",
+      "file": "platform.jsonl",
+      "imported_through": null,
+      "keys": [
+        "platform"
+      ],
+      "name": "the platform chain read as the default chain",
+      "replace": [],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: the export is of the chain `platform`, not of the chain `acme` it was to be verified as (verify it as that chain's: `--platform`)",
+      "file": "platform.jsonl",
+      "imported_through": null,
+      "keys": [
+        "platform"
+      ],
+      "name": "the platform chain read as a tenant's",
+      "replace": [],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: chain_meta genesis_version 1, base_seq 0, v2_from_seq 1 is not a form of chain this build reads",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "native genesis_version 1",
+      "replace": [
+        [
+          "\"genesis_version\":2",
+          "\"genesis_version\":1"
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: chain_meta genesis_version 3, base_seq 0, v2_from_seq 1 is not a form of chain this build reads",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "native genesis_version 3",
+      "replace": [
+        [
+          "\"genesis_version\":2",
+          "\"genesis_version\":3"
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: line 1: invalid type: string \"2\", expected i64",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "native genesis_version as text",
+      "replace": [
+        [
+          "\"genesis_version\":2",
+          "\"genesis_version\":\"2\""
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: chain_meta genesis_version 2, base_seq 1, v2_from_seq 1 is not a form of chain this build reads",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "native base_seq 1",
+      "replace": [
+        [
+          "\"base_seq\":0",
+          "\"base_seq\":1"
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: chain_meta genesis_version 2, base_seq 0, v2_from_seq 2 is not a form of chain this build reads",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "native v2_from_seq 2",
+      "replace": [
+        [
+          "\"v2_from_seq\":1",
+          "\"v2_from_seq\":2"
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: the entry at seq 4, where the export's header says the chain of tenant `acme`'s own rows start, is not the tenant's `tenant.import` record: the header gives a form that is not the chain's",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "native relabelled as imported",
+      "replace": [
+        [
+          "\"genesis_version\":2",
+          "\"genesis_version\":1"
+        ],
+        [
+          "\"v2_from_seq\":1",
+          "\"v2_from_seq\":4"
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: line 1: missing field `base_seq`",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "base_seq missing",
+      "replace": [
+        [
+          "\"base_seq\":0,",
+          ""
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: line 1: missing field `v2_from_seq`",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "v2_from_seq missing",
+      "replace": [
+        [
+          ",\"v2_from_seq\":1",
+          ""
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: line 1: unknown field `extra`, expected one of `tenant`, `genesis_version`, `base_seq`, `v2_from_seq`",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "an unknown member of chain",
+      "replace": [
+        [
+          "\"base_seq\":0,",
+          "\"base_seq\":0,\"extra\":1,"
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: a header of format `attenuo-audit-export-v3` names its chain in a `chain` member, and this one has none",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "chain is null",
+      "replace": [
+        [
+          "\"chain\":{\"base_seq\":0,\"genesis_version\":2,\"tenant\":\"acme\",\"v2_from_seq\":1},",
+          "\"chain\":null,"
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: line 1: invalid length 0, expected struct ExportChain with 4 elements",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "chain is a list",
+      "replace": [
+        [
+          "\"chain\":{\"base_seq\":0,\"genesis_version\":2,\"tenant\":\"acme\",\"v2_from_seq\":1},",
+          "\"chain\":[],"
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: the header's chain `default`: the tenant name \"default\" is reserved",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "tenant is default",
+      "replace": [
+        [
+          "\"tenant\":\"acme\"",
+          "\"tenant\":\"default\""
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: the header's chain `Acme`: a tenant name starts with a letter a-z",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "tenant is no tenant name",
+      "replace": [
+        [
+          "\"tenant\":\"acme\"",
+          "\"tenant\":\"Acme\""
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: the header's chain `attenuo-x`: tenant names that start with \"attenuo\" are reserved",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "tenant is a reserved name",
+      "replace": [
+        [
+          "\"tenant\":\"acme\"",
+          "\"tenant\":\"attenuo-x\""
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: unsupported export format `attenuo-audit-export-v4` (expected `attenuo-audit-export-v2` or `attenuo-audit-export-v3`)",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "an unknown format",
+      "replace": [
+        [
+          "attenuo-audit-export-v3",
+          "attenuo-audit-export-v4"
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: a header of format `attenuo-audit-export-v2` (the default chain's) has no `chain` member; an export of another chain is of format `attenuo-audit-export-v3`",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a v2 header with a chain",
+      "replace": [
+        [
+          "attenuo-audit-export-v3",
+          "attenuo-audit-export-v2"
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: a header of format `attenuo-audit-export-v3` names its chain in a `chain` member, and this one has none",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a v3 header without a chain",
+      "replace": [
+        [
+          "\"chain\":{\"base_seq\":0,\"genesis_version\":2,\"tenant\":\"acme\",\"v2_from_seq\":1},",
+          ""
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [
+        1
+      ],
+      "error": "invalid audit export: the export has no header line; the header declares the range of entries the file holds",
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "no header",
+      "replace": [],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a v2 header read as the tenant's",
+      "replace": [
+        [
+          "attenuo-audit-export-v3",
+          "attenuo-audit-export-v2"
+        ],
+        [
+          "\"chain\":{\"base_seq\":0,\"genesis_version\":2,\"tenant\":\"acme\",\"v2_from_seq\":1},",
+          ""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 6,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 6,
+        "last_signed_seq": 6,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a v2 header read as the default chain",
+      "replace": [
+        [
+          "attenuo-audit-export-v3",
+          "attenuo-audit-export-v2"
+        ],
+        [
+          "\"chain\":{\"base_seq\":0,\"genesis_version\":2,\"tenant\":\"acme\",\"v2_from_seq\":1},",
+          ""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "a version 2 signature of tenant `acme` is not one of the default chain",
+            "seq": 3
+          },
+          {
+            "reason": "a version 2 signature of tenant `acme` is not one of the default chain",
+            "seq": 6
+          }
+        ],
+        "checkpoints": 2,
+        "entries": 1,
+        "first_bad_seq": 1,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": false,
+        "last_seq": 6,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: a header of format `attenuo-audit-export-v3` names its chain in a `chain` member, and this one has none",
+      "file": "default.jsonl",
+      "imported_through": null,
+      "keys": [
+        "default"
+      ],
+      "name": "a v3 header on the default chain",
+      "replace": [
+        [
+          "attenuo-audit-export-v2",
+          "attenuo-audit-export-v3"
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "default.jsonl",
+      "imported_through": null,
+      "keys": [
+        "default"
+      ],
+      "name": "a v3 header and a chain on the default chain",
+      "replace": [
+        [
+          "attenuo-audit-export-v2",
+          "attenuo-audit-export-v3"
+        ],
+        [
+          "\"exported_at\"",
+          "\"chain\":{\"base_seq\":0,\"genesis_version\":2,\"tenant\":\"acme\",\"v2_from_seq\":1},\"exported_at\""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "a version 1 signature is not one of the chain of tenant `acme`",
+            "seq": 3
+          }
+        ],
+        "checkpoints": 1,
+        "entries": 1,
+        "first_bad_seq": 1,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": false,
+        "last_seq": 3,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "default.jsonl",
+      "imported_through": null,
+      "keys": [
+        "default"
+      ],
+      "name": "the default chain read as a tenant's",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "a version 1 signature is not one of the chain of tenant `acme`",
+            "seq": 3
+          }
+        ],
+        "checkpoints": 1,
+        "entries": 1,
+        "first_bad_seq": 1,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": false,
+        "last_seq": 3,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: chain_meta genesis_version 2, base_seq 0, v2_from_seq 7 is not a form of chain this build reads",
+      "file": "imported.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "imported genesis_version 2",
+      "replace": [
+        [
+          "\"genesis_version\":1",
+          "\"genesis_version\":2"
+        ]
+      ],
+      "report": null,
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: chain_meta genesis_version 1, base_seq 6, v2_from_seq 7 is not a form of chain this build reads",
+      "file": "imported.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "imported base_seq past the section",
+      "replace": [
+        [
+          "\"base_seq\":0",
+          "\"base_seq\":6"
+        ]
+      ],
+      "report": null,
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: the entry at seq 6, where the export's header says the chain of tenant `acme`'s own rows start, is not the tenant's `tenant.import` record: the header gives a form that is not the chain's",
+      "file": "imported.jsonl",
+      "imported_through": 5,
+      "keys": [
+        "tenant"
+      ],
+      "name": "imported v2_from_seq too early",
+      "replace": [
+        [
+          "\"v2_from_seq\":7",
+          "\"v2_from_seq\":6"
+        ]
+      ],
+      "report": null,
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: the entry at seq 8, where the export's header says the chain of tenant `acme`'s own rows start, is not the tenant's `tenant.import` record: the header gives a form that is not the chain's",
+      "file": "imported.jsonl",
+      "imported_through": 7,
+      "keys": [
+        "tenant"
+      ],
+      "name": "imported v2_from_seq too late",
+      "replace": [
+        [
+          "\"v2_from_seq\":7",
+          "\"v2_from_seq\":8"
+        ]
+      ],
+      "report": null,
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "imported.jsonl",
+      "imported_through": 8,
+      "keys": [
+        "tenant"
+      ],
+      "name": "imported v2_from_seq past the file",
+      "replace": [
+        [
+          "\"v2_from_seq\":7",
+          "\"v2_from_seq\":9"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "seq 7 is in the imported section of the chain of tenant `acme` (below seq 9), and the key `WdrA1MdCuXL8MhTRiwFQVA` that signed it is not given as a key of the source store: only the source's keys vouch for what the source held",
+            "seq": 7
+          },
+          {
+            "reason": "seq 8 is in the imported section of the chain of tenant `acme` (below seq 9), and the key `WdrA1MdCuXL8MhTRiwFQVA` that signed it is not given as a key of the source store: only the source's keys vouch for what the source held",
+            "seq": 8
+          }
+        ],
+        "checkpoints": 5,
+        "entries": 7,
+        "first_bad_seq": 7,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 8,
+        "last_signed_seq": 6,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "imported.jsonl",
+      "imported_through": 281474976710656,
+      "keys": [
+        "tenant"
+      ],
+      "name": "imported v2_from_seq at the bound",
+      "replace": [
+        [
+          "\"v2_from_seq\":7",
+          "\"v2_from_seq\":281474976710657"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "seq 7 is in the imported section of the chain of tenant `acme` (below seq 281474976710657), and the key `WdrA1MdCuXL8MhTRiwFQVA` that signed it is not given as a key of the source store: only the source's keys vouch for what the source held",
+            "seq": 7
+          },
+          {
+            "reason": "seq 8 is in the imported section of the chain of tenant `acme` (below seq 281474976710657), and the key `WdrA1MdCuXL8MhTRiwFQVA` that signed it is not given as a key of the source store: only the source's keys vouch for what the source held",
+            "seq": 8
+          }
+        ],
+        "checkpoints": 5,
+        "entries": 7,
+        "first_bad_seq": 7,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 8,
+        "last_signed_seq": 6,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: chain_meta genesis_version 1, base_seq 0, v2_from_seq 281474976710658 is not a form of chain this build reads",
+      "file": "imported.jsonl",
+      "imported_through": 281474976710657,
+      "keys": [
+        "tenant"
+      ],
+      "name": "imported v2_from_seq past the bound",
+      "replace": [
+        [
+          "\"v2_from_seq\":7",
+          "\"v2_from_seq\":281474976710658"
+        ]
+      ],
+      "report": null,
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "platform",
+      "drop_lines": [],
+      "error": "invalid audit export: the platform chain is never an imported chain",
+      "file": "platform.jsonl",
+      "imported_through": null,
+      "keys": [
+        "platform"
+      ],
+      "name": "the platform chain as imported",
+      "replace": [
+        [
+          "\"genesis_version\":2",
+          "\"genesis_version\":1"
+        ],
+        [
+          "\"v2_from_seq\":1",
+          "\"v2_from_seq\":3"
+        ]
+      ],
+      "report": null,
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant-checkpoint-of-another.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a checkpoint of another tenant",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "a signature of tenant `beta` is not one of the chain of tenant `acme`",
+            "seq": 6
+          }
+        ],
+        "checkpoints": 2,
+        "entries": 6,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 6,
+        "last_signed_seq": 3,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 3,
+        "unsigned_tail_rejected": true
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [
+        7
+      ],
+      "error": null,
+      "file": "tenant-checkpoint-of-another.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a checkpoint of another tenant past the last entry",
+      "replace": [
+        [
+          "\"to\":6",
+          "\"to\":5"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "a signature of tenant `beta` is not one of the chain of tenant `acme`",
+            "seq": 6
+          }
+        ],
+        "checkpoints": 2,
+        "entries": 5,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 5,
+        "last_signed_seq": 3,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 2,
+        "unsigned_tail_rejected": true
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant-checkpoint-version-1.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a version 1 checkpoint in a tenant's chain",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "a version 1 signature is not one of the chain of tenant `acme`",
+            "seq": 6
+          }
+        ],
+        "checkpoints": 2,
+        "entries": 6,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 6,
+        "last_signed_seq": 3,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 3,
+        "unsigned_tail_rejected": true
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant-checkpoint-of-another.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a checkpoint relabelled as this tenant's",
+      "replace": [
+        [
+          "\"tenant\":\"beta\"",
+          "\"tenant\":\"acme\""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "signature does not verify",
+            "seq": 6
+          }
+        ],
+        "checkpoints": 2,
+        "entries": 6,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 6,
+        "last_signed_seq": 3,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 3,
+        "unsigned_tail_rejected": true
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "imported-version-2-in-section.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a version 2 checkpoint in the imported section",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "seq 4 is in the imported section of the chain of tenant `acme` (below seq 7), and the key `WdrA1MdCuXL8MhTRiwFQVA` that signed it is not given as a key of the source store: only the source's keys vouch for what the source held",
+            "seq": 4
+          }
+        ],
+        "checkpoints": 5,
+        "entries": 8,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 8,
+        "last_signed_seq": 8,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "imported-version-1-after-section.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a version 1 checkpoint after the imported section",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "a version 1 signature is not one of the chain of tenant `acme`",
+            "seq": 8
+          }
+        ],
+        "checkpoints": 5,
+        "entries": 8,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 8,
+        "last_signed_seq": 7,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 1,
+        "unsigned_tail_rejected": true
+      },
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "imported-signed-by-source.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "the tenant's own rows signed by the source",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "the key `Q9VwOX2zlDLncd6VuHwTIg` is trusted for the imported section only, not for a version 2 payload",
+            "seq": 7
+          },
+          {
+            "reason": "the key `Q9VwOX2zlDLncd6VuHwTIg` is trusted for the imported section only, not for a version 2 payload",
+            "seq": 8
+          },
+          {
+            "reason": "no checkpoint signed by a key of the tenant's own covers seq 7, the first of the chain of tenant `acme`'s own rows (its `tenant.import` record): where the imported section ends must be vouched for by the tenant's own key, not by the export's header",
+            "seq": 7
+          }
+        ],
+        "checkpoints": 5,
+        "entries": 8,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 8,
+        "last_signed_seq": 6,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 2,
+        "unsigned_tail_rejected": true
+      },
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant-anchor-of-another.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "an anchor of another tenant",
+      "replace": [],
+      "report": {
+        "anchors": 1,
+        "bad_anchors": [
+          {
+            "reason": "a signature of tenant `beta` is not one of the chain of tenant `acme`",
+            "through_seq": 3
+          }
+        ],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 4,
+        "first_bad_seq": null,
+        "first_seq": 4,
+        "from_anchor": false,
+        "from_genesis": false,
+        "last_seq": 7,
+        "last_signed_seq": 7,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant-anchor-version-1.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a version 1 anchor in a tenant's chain",
+      "replace": [],
+      "report": {
+        "anchors": 1,
+        "bad_anchors": [
+          {
+            "reason": "a version 1 signature is not one of the chain of tenant `acme`",
+            "through_seq": 3
+          }
+        ],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 4,
+        "first_bad_seq": null,
+        "first_seq": 4,
+        "from_anchor": false,
+        "from_genesis": false,
+        "last_seq": 7,
+        "last_signed_seq": 7,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "default.jsonl",
+      "imported_through": null,
+      "keys": [
+        "default"
+      ],
+      "name": "a tenant's checkpoint in the default chain",
+      "replace": [
+        [
+          "\"signature\":",
+          "\"tenant\":\"acme\",\"signature\":"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "a version 2 signature of tenant `acme` is not one of the default chain",
+            "seq": 3
+          }
+        ],
+        "checkpoints": 1,
+        "entries": 3,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 3,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 3,
+        "unsigned_tail_rejected": true
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "imported.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "an imported chain without the source's keys",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "unknown signing key `Q9VwOX2zlDLncd6VuHwTIg`",
+            "seq": 2
+          },
+          {
+            "reason": "unknown signing key `Q9VwOX2zlDLncd6VuHwTIg`",
+            "seq": 4
+          },
+          {
+            "reason": "unknown signing key `Q9VwOX2zlDLncd6VuHwTIg`",
+            "seq": 6
+          }
+        ],
+        "checkpoints": 5,
+        "entries": 8,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 8,
+        "last_signed_seq": 8,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "imported.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant",
+        "source"
+      ],
+      "name": "the source's key as an ordinary key",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "seq 2 is in the imported section of the chain of tenant `acme` (below seq 7), and the key `Q9VwOX2zlDLncd6VuHwTIg` that signed it is not given as a key of the source store: only the source's keys vouch for what the source held",
+            "seq": 2
+          },
+          {
+            "reason": "seq 4 is in the imported section of the chain of tenant `acme` (below seq 7), and the key `Q9VwOX2zlDLncd6VuHwTIg` that signed it is not given as a key of the source store: only the source's keys vouch for what the source held",
+            "seq": 4
+          },
+          {
+            "reason": "seq 6 is in the imported section of the chain of tenant `acme` (below seq 7), and the key `Q9VwOX2zlDLncd6VuHwTIg` that signed it is not given as a key of the source store: only the source's keys vouch for what the source held",
+            "seq": 6
+          }
+        ],
+        "checkpoints": 5,
+        "entries": 8,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 8,
+        "last_signed_seq": 8,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "imported-pruned.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant",
+        "source"
+      ],
+      "name": "the source's key as an ordinary key, with an anchor",
+      "replace": [],
+      "report": {
+        "anchors": 1,
+        "bad_anchors": [
+          {
+            "reason": "seq 4 is in the imported section of the chain of tenant `acme` (below seq 8), and the key `Q9VwOX2zlDLncd6VuHwTIg` that signed it is not given as a key of the source store: only the source's keys vouch for what the source held",
+            "through_seq": 4
+          }
+        ],
+        "bad_checkpoints": [
+          {
+            "reason": "seq 6 is in the imported section of the chain of tenant `acme` (below seq 8), and the key `Q9VwOX2zlDLncd6VuHwTIg` that signed it is not given as a key of the source store: only the source's keys vouch for what the source held",
+            "seq": 6
+          },
+          {
+            "reason": "seq 7 is in the imported section of the chain of tenant `acme` (below seq 8), and the key `Q9VwOX2zlDLncd6VuHwTIg` that signed it is not given as a key of the source store: only the source's keys vouch for what the source held",
+            "seq": 7
+          }
+        ],
+        "checkpoints": 4,
+        "entries": 5,
+        "first_bad_seq": null,
+        "first_seq": 5,
+        "from_anchor": false,
+        "from_genesis": false,
+        "last_seq": 9,
+        "last_signed_seq": 9,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "imported.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "an imported record altered",
+      "replace": [
+        [
+          "\"session_id\":\"sess-1\"",
+          "\"session_id\":\"sess-9\""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "no checkpoint signed by a key of the tenant's own covers seq 7, the first of the chain of tenant `acme`'s own rows (its `tenant.import` record): where the imported section ends must be vouched for by the tenant's own key, not by the export's header",
+            "seq": 7
+          }
+        ],
+        "checkpoints": 5,
+        "entries": 1,
+        "first_bad_seq": 1,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 8,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "imported.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "an imported record that names the tenant",
+      "replace": [
+        [
+          "\"tool\":\"create_issue\"}",
+          "\"tool\":\"create_issue\",\"tenant\":\"acme\"}"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "no checkpoint signed by a key of the tenant's own covers seq 7, the first of the chain of tenant `acme`'s own rows (its `tenant.import` record): where the imported section ends must be vouched for by the tenant's own key, not by the export's header",
+            "seq": 7
+          }
+        ],
+        "checkpoints": 5,
+        "entries": 1,
+        "first_bad_seq": 1,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 8,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a tenant's record without its tenant",
+      "replace": [
+        [
+          ",\"tenant\":\"acme\",\"tool\"",
+          ",\"tool\""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 1,
+        "first_bad_seq": 1,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 6,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant.jsonl",
+      "imported_through": null,
+      "keys": [
+        "tenant"
+      ],
+      "name": "a tenant's record of another tenant",
+      "replace": [
+        [
+          ",\"tenant\":\"acme\",\"tool\"",
+          ",\"tenant\":\"beta\",\"tool\""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 1,
+        "first_bad_seq": 1,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 6,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [
+        8
+      ],
+      "error": null,
+      "file": "imported.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "the import record missing",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "no checkpoint signed by a key of the tenant's own covers seq 7, the first of the chain of tenant `acme`'s own rows (its `tenant.import` record): where the imported section ends must be vouched for by the tenant's own key, not by the export's header",
+            "seq": 7
+          }
+        ],
+        "checkpoints": 5,
+        "entries": 7,
+        "first_bad_seq": 8,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 8,
+        "last_signed_seq": 6,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: the entry at seq 7, where the export's header says the chain of tenant `acme`'s own rows start, is not the tenant's `tenant.import` record: the header gives a form that is not the chain's",
+      "file": "imported.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "the import record altered",
+      "replace": [
+        [
+          "\"tool\":\"tenant.import\"",
+          "\"tool\":\"tenant.other\""
+        ]
+      ],
+      "report": null,
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": null,
+      "file": "imported.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "the import record's subject altered",
+      "replace": [
+        [
+          "urn:attenuo:cli:ops",
+          "urn:attenuo:cli:eve"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "no checkpoint signed by a key of the tenant's own covers seq 7, the first of the chain of tenant `acme`'s own rows (its `tenant.import` record): where the imported section ends must be vouched for by the tenant's own key, not by the export's header",
+            "seq": 7
+          }
+        ],
+        "checkpoints": 5,
+        "entries": 7,
+        "first_bad_seq": 7,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 8,
+        "last_signed_seq": 6,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": true,
+      "chain": "acme",
+      "drop_lines": [
+        13,
+        14
+      ],
+      "error": null,
+      "file": "imported.jsonl",
+      "imported_through": 6,
+      "keys": [
+        "tenant"
+      ],
+      "name": "no checkpoint of the tenant's own",
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "no checkpoint signed by a key of the tenant's own covers seq 7, the first of the chain of tenant `acme`'s own rows (its `tenant.import` record): where the imported section ends must be vouched for by the tenant's own key, not by the export's header",
+            "seq": 7
+          }
+        ],
+        "checkpoints": 3,
+        "entries": 8,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 8,
+        "last_signed_seq": 6,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 2,
+        "unsigned_tail_rejected": false
+      },
+      "source": "source"
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "platform",
+      "drop_lines": [],
+      "error": null,
+      "file": "platform.jsonl",
+      "imported_through": null,
+      "keys": [
+        "platform"
+      ],
+      "name": "the enable record altered",
+      "replace": [
+        [
+          "\"step\":\"platform_start\"",
+          "\"step\":\"default_mark\""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 1,
+        "first_bad_seq": 1,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 3,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      },
+      "source": null
+    }
+  ]
+}
