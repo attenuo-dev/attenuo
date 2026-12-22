@@ -102,6 +102,9 @@ pub use export::{
     verify_export_with, Export, ExportChain, ExportFileReport, ExportHeader, ExportReport,
     LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3,
 };
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub use key_rows::SetValuesSealed;
 pub use key_rows::{valid_node_id, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn};
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]

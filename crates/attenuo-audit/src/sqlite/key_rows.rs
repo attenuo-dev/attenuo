@@ -181,4 +181,46 @@ impl KeyRowsIn for SqliteLeaseStore {
             Ok(n == 1)
         })
     }
+
+    fn values_sealed_at(&self, tenant: &TenantId) -> Result<Option<OffsetDateTime>, AuditError> {
+        self.sealed_since.get_or(tenant, || {
+            let at: Option<Option<String>> = self
+                .conn
+                .lock()?
+                .query_row(
+                    "SELECT values_sealed_at FROM encryption_state WHERE tenant = ?1",
+                    params![tenant.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(at
+                .flatten()
+                .map(|t| OffsetDateTime::parse(&t, &Rfc3339))
+                .transpose()?)
+        })
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl crate::key_rows::SetValuesSealed for SqliteLeaseStore {
+    fn set_values_sealed_at_for_tests(
+        &self,
+        tenant: &TenantId,
+        at: Option<OffsetDateTime>,
+    ) -> Result<(), AuditError> {
+        let at = at.map(utc_text).transpose()?;
+        self.key_write(|tx| {
+            let n = tx.execute(
+                "UPDATE encryption_state SET values_sealed_at = ?2 WHERE tenant = ?1",
+                params![tenant.as_str(), at],
+            )?;
+            if n == 0 {
+                tx.execute(
+                    "INSERT INTO encryption_state (tenant, values_sealed_at) VALUES (?1, ?2)",
+                    params![tenant.as_str(), at],
+                )?;
+            }
+            Ok(())
+        })
+    }
 }

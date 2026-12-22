@@ -1400,6 +1400,8 @@ pub struct PostgresLeaseStore {
     /// Where the next `prune_run_state` pass of each tenant starts: the table and the
     /// position in it.
     run_state_cursor: Mutex<HashMap<String, (u8, i64)>>,
+    /// The tenants whose values are all sealed ([`crate::KeyRowsIn::values_sealed_at`]).
+    sealed_since: crate::key_rows::SealedSince,
     /// The node's leader fence: the epoch every write and fenced read is checked with.
     fence: Fence,
     /// The budget keys read from `budget_meta` at open, as [`budget_keys_text`] writes them
@@ -1724,6 +1726,7 @@ impl PostgresLeaseStore {
             pool,
             session_cursor: Mutex::default(),
             run_state_cursor: Mutex::default(),
+            sealed_since: crate::key_rows::SealedSince::default(),
             fence: fence.clone(),
             budget_keys: None,
             quotas: crate::TenantQuotas::new(),

@@ -351,11 +351,82 @@ pub trait KeyRowsIn: Send + Sync {
         id: &str,
         at: OffsetDateTime,
     ) -> Result<bool, AuditError>;
+
+    /// Since when every value of `tenant` in this store is sealed
+    /// (`encryption_state.values_sealed_at`), or `None` while clear values may remain. Once
+    /// set it never changes, so a store may answer a set time from memory; an unset one is
+    /// read again on every call. It decides whether a clear value of an encrypted tenant may
+    /// still be read ([`crate::value_seal`]). Nothing sets it yet: the import of the clear
+    /// rows does (plan PR 8).
+    ///
+    /// # Errors
+    ///
+    /// A store fault, or a time that does not parse.
+    fn values_sealed_at(&self, tenant: &TenantId) -> Result<Option<OffsetDateTime>, AuditError>;
 }
 
-/// The key rows of [`MemoryLeaseStore`](crate::MemoryLeaseStore).
+/// Tests: set [`KeyRowsIn::values_sealed_at`], which no shipped code writes yet.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub trait SetValuesSealed {
+    /// Write the `encryption_state` row of `tenant`, with no time or with `at`.
+    ///
+    /// # Errors
+    ///
+    /// A store fault: on the databases also when another time is set already.
+    fn set_values_sealed_at_for_tests(
+        &self,
+        tenant: &TenantId,
+        at: Option<OffsetDateTime>,
+    ) -> Result<(), AuditError>;
+}
+
+/// The set answers of [`KeyRowsIn::values_sealed_at`], kept by a database's store: a set time
+/// never changes, so it is read once. An unset one is never kept. The lock is held for the
+/// map only, never across a statement.
 #[derive(Debug, Default)]
-pub(crate) struct MemoryKeyRows(Mutex<BTreeMap<(TenantId, String), KeyRow>>);
+pub(crate) struct SealedSince(Mutex<BTreeMap<TenantId, OffsetDateTime>>);
+
+impl SealedSince {
+    /// The kept time of `tenant`, or what `read` gives, kept when it is set.
+    pub(crate) fn get_or(
+        &self,
+        tenant: &TenantId,
+        read: impl FnOnce() -> Result<Option<OffsetDateTime>, AuditError>,
+    ) -> Result<Option<OffsetDateTime>, AuditError> {
+        let kept = self.0.lock()?.get(tenant).copied();
+        if kept.is_some() {
+            return Ok(kept);
+        }
+        let read = read()?;
+        if let Some(at) = read {
+            self.0.lock()?.insert(tenant.clone(), at);
+        }
+        Ok(read)
+    }
+}
+
+/// The key rows of [`MemoryLeaseStore`](crate::MemoryLeaseStore), and since when each
+/// tenant's values are all sealed.
+#[derive(Debug, Default)]
+pub(crate) struct MemoryKeyRows(
+    Mutex<BTreeMap<(TenantId, String), KeyRow>>,
+    Mutex<BTreeMap<TenantId, OffsetDateTime>>,
+);
+
+#[cfg(any(test, feature = "testing"))]
+impl SetValuesSealed for MemoryKeyRows {
+    fn set_values_sealed_at_for_tests(
+        &self,
+        tenant: &TenantId,
+        at: Option<OffsetDateTime>,
+    ) -> Result<(), AuditError> {
+        if let Some(at) = at {
+            self.1.lock()?.insert(tenant.clone(), at);
+        }
+        Ok(())
+    }
+}
 
 impl KeyRowsIn for MemoryKeyRows {
     fn insert_key_row(&self, tenant: &TenantId, row: &KeyRow) -> Result<bool, AuditError> {
@@ -445,6 +516,10 @@ impl KeyRowsIn for MemoryKeyRows {
             }
             _ => Ok(false),
         }
+    }
+
+    fn values_sealed_at(&self, tenant: &TenantId) -> Result<Option<OffsetDateTime>, AuditError> {
+        Ok(self.1.lock()?.get(tenant).copied())
     }
 }
 
