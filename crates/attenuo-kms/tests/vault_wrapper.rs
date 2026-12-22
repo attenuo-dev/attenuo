@@ -61,7 +61,7 @@ use attenuo_kms::{
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use fake_vault::wrap::{Fault, Op};
+use fake_vault::wrap::{Fault, Ignores, Op};
 use fake_vault::{random_token, FakeVault, Mode};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::json;
@@ -679,9 +679,12 @@ fn the_start_check() {
     failed(&fx, Kind::KeyNotFound);
     fx.vault.make_wrap_key("kek");
     fx.kek.check(soon()).unwrap();
-    // A Vault that does not know associated data would drop the binding in silence.
-    fx.vault.ignore_associated_data();
-    refused(&fx.kek, "associated_data");
+    // A Vault that does not know associated data would drop the binding: one that says so, as
+    // Vault 1.12 does, and one that would not.
+    fx.vault.ignore_associated_data(Ignores::WithWarning);
+    refused(&fx.kek, "answered that it ignored `associated_data`");
+    fx.vault.ignore_associated_data(Ignores::Silently);
+    refused(&fx.kek, "another context");
 
     let fx = Fx::new();
     fx.vault.deny_lookup_self();
@@ -689,6 +692,26 @@ fn the_start_check() {
     let fx = Fx::new();
     fx.expire_token();
     failed(&fx, Kind::CredentialRefused);
+}
+
+/// An older Vault that takes the place of the one the start check saw, and says that it did not
+/// look at the associated data: the unbound key is not given back to be stored.
+#[test]
+fn a_key_vault_did_not_bind_is_refused() {
+    let fx = Fx::new();
+    let mine = ctx("acme", "dek-1");
+    fx.kek.check(soon()).unwrap();
+    let (_, wrapped) = fx.wrapped(&mine);
+    fx.vault.ignore_associated_data(Ignores::WithWarning);
+    let e = fx.kek.wrap(&random_key(), &mine, soon()).unwrap_err();
+    assert_eq!(e.kind(), Kind::BadResponse, "{e}");
+    assert!(e.detail().contains("ignored `associated_data`"), "{e}");
+    assert!(fx.kek.rewrap(&wrapped, &mine, soon()).is_err());
+    // Another warning is no reason to refuse.
+    let text = format!("vault:v1:{}", STANDARD.encode([7u8; 60]));
+    let body = json!({"data": {"ciphertext": text}, "warnings": ["something else"]}).to_string();
+    fx.vault.set_fault(Op::Encrypt, Some(Fault::Raw(200, body)));
+    fx.kek.wrap(&random_key(), &mine, soon()).unwrap();
 }
 
 #[test]

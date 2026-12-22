@@ -9,9 +9,9 @@
 //! - `POST /v1/<mount>/sign/<key>` with `{"input": <base64>, "key_version": n}`:
 //!   `{"data": {"signature": "vault:v<n>:<base64 of the 64 bytes>", "key_version": n}}`.
 //!
-//! Both need `X-Vault-Token` to be the fake's token, else `403 {"errors": ["permission
-//! denied"]}`, and `X-Vault-Request: true`, else `412`, as a Vault Agent listener with
-//! `require_request_header` answers. The keys are made at start with `ring`, and the token is random: nothing
+//! Both need `X-Vault-Token` to be the fake's token, else `403` with the words Vault has for a
+//! token it does not know ([`wrap::WrapState::dead_token`]), and `X-Vault-Request: true`, else
+//! `412`, as a Vault Agent listener with `require_request_header` answers. The keys are made at start with `ring`, and the token is random: nothing
 //! secret is written in the source. [`Mode`] makes it fail in the ways the tests need. It runs
 //! on a thread and runtime of its own, so a test that blocks its own runtime (a server built
 //! inside an async test) cannot stall it.
@@ -391,6 +391,14 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             tokio::time::sleep(d).await;
             None
         }
+        Some(wrap::Fault::Held(gate)) => {
+            gate.acquire().await.expect("never closed").forget();
+            None
+        }
+        Some(wrap::Fault::DeadToken) => {
+            let (status, doc) = state.lock().unwrap().wrap.dead_token();
+            Some((status, doc.to_string()))
+        }
         Some(wrap::Fault::Errors(status, texts)) => {
             Some((status, json!({ "errors": texts }).to_string()))
         }
@@ -472,7 +480,7 @@ fn answer(
     let mut st = state.lock().unwrap();
     let st = &mut *st;
     if token != Some(st.token.as_str()) {
-        return (403, json!({"errors": ["permission denied"]}));
+        return st.wrap.dead_token();
     }
     let keys_path = format!("/v1/{}/keys/{}", st.mount, st.key);
     let sign_path = format!("/v1/{}/sign/{}", st.mount, st.key);

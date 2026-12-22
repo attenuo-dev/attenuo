@@ -5,8 +5,14 @@
 //! It answers as Vault 1.20 was seen to (docs/design/byok-plan.md, PR 9): the texts of its
 //! errors, the ciphertext form `vault:v<n>:<base64 of nonce, ciphertext and tag>`, the
 //! associated data checked by `decrypt`, and a `rewrap` that knows no associated data.
+//!
+//! What a refusal says is read from the source of `hashicorp/vault`: `vault/request_handling.go`
+//! (`fetchACLTokenEntryAndEntity`, `CheckToken`, `handleRequest`) and
+//! `sdk/logical/response_util.go` (`RespondError`) at v1.13.0 and v1.20.0. An answer has one
+//! string in `errors`, and several causes are listed inside it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
@@ -14,6 +20,7 @@ use base64::Engine as _;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 /// What a request asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,6 +39,10 @@ pub enum Fault {
     Drop,
     /// Wait, then answer as Vault does.
     Slow(Duration),
+    /// Wait until the test gives this a permit, then answer as Vault does.
+    Held(Arc<Semaphore>),
+    /// Answer as a node of Vault that does not know the token.
+    DeadToken,
     /// This status and Vault's error form with these texts.
     Errors(u16, Vec<String>),
     /// This status and body.
@@ -140,12 +151,26 @@ pub struct WrapState {
     keys: HashMap<String, AeadKey>,
     rights: Rights,
     /// Answers `associated_data` as a Vault before 1.13: not looked at.
-    ignores_aad: bool,
+    ignores_aad: Option<Ignores>,
+    /// The `associated_data` of every request that had one, decoded.
+    aads: Vec<(Op, Vec<u8>)>,
+    /// Refuses a token it does not know in the words of a Vault before 1.17.
+    old_words: bool,
     faults: HashMap<Op, VecDeque<Option<Fault>>>,
     calls: HashMap<Op, usize>,
     namespace: Option<String>,
 }
 
+/// How a Vault that does not know `associated_data` answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ignores {
+    /// With the warning Vault 1.12 adds (`sdk/framework/backend.go`, `HandleRequest`).
+    WithWarning,
+    /// With nothing.
+    Silently,
+}
+
+/// A refusal by policy, the same at v1.13.0 and v1.20.0: one cause in go-multierror's form.
 fn denied() -> (u16, Value) {
     (
         403,
@@ -175,6 +200,17 @@ fn parse<'a>(mount: &str, path: &'a str) -> Option<(Op, &'a str)> {
 }
 
 impl WrapState {
+    /// The refusal of a token that is not known. Before 1.17 the bare error; from 1.17 on two
+    /// causes in go-multierror's form.
+    pub fn dead_token(&self) -> (u16, Value) {
+        let text = if self.old_words {
+            "permission denied"
+        } else {
+            "2 errors occurred:\n\t* permission denied\n\t* invalid token\n\n"
+        };
+        (403, json!({ "errors": [text] }))
+    }
+
     /// Count a request for a wrapping key and take the fault set for it. The signer's own
     /// key read is not one.
     pub fn arrived(
@@ -268,9 +304,18 @@ impl WrapState {
             return Some(refused("error parsing JSON"));
         };
         let field = |name: &str| req[name].as_str().map(str::to_owned);
-        let aad = field("associated_data")
-            .filter(|_| !self.ignores_aad && op != Op::Rewrap)
-            .map(|b| STANDARD.decode(b).unwrap())
+        let sent = field("associated_data").map(|b| STANDARD.decode(b).unwrap());
+        if let Some(aad) = &sent {
+            self.aads.push((op, aad.clone()));
+        }
+        let warnings = match (self.ignores_aad, &sent) {
+            (Some(Ignores::WithWarning), Some(_)) => {
+                json!(["Endpoint ignored these unrecognized parameters: [associated_data]"])
+            }
+            _ => Value::Null,
+        };
+        let aad = sent
+            .filter(|_| self.ignores_aad.is_none() && op != Op::Rewrap)
             .unwrap_or_default();
         let latest = key.versions.len() as u64;
         Some(match op {
@@ -288,11 +333,14 @@ impl WrapState {
                     json!({"data": {
                         "ciphertext": key.seal(version, &plain, &aad),
                         "key_version": version,
-                    }}),
+                    }, "warnings": warnings}),
                 )
             }
             Op::Decrypt => match key.open(&field("ciphertext").unwrap(), &aad) {
-                Ok(plain) => (200, json!({"data": {"plaintext": STANDARD.encode(plain)}})),
+                Ok(plain) => (
+                    200,
+                    json!({"data": {"plaintext": STANDARD.encode(plain)}, "warnings": warnings}),
+                ),
                 Err(why) => refused(why),
             },
             _ => match key.open(&field("ciphertext").unwrap(), &aad) {
@@ -390,8 +438,21 @@ impl super::FakeVault {
     }
 
     /// Behave as a Vault before 1.13, which does not know `associated_data`.
-    pub fn ignore_associated_data(&self) {
-        self.wrapping(|w| w.ignores_aad = true);
+    pub fn ignore_associated_data(&self, how: Ignores) {
+        self.wrapping(|w| w.ignores_aad = Some(how));
+    }
+
+    /// The associated data of every request for `op` that had one, as the bytes Vault binds.
+    pub fn associated_data(&self, op: Op) -> Vec<Vec<u8>> {
+        self.wrapping(|w| {
+            let of_op = w.aads.iter().filter(|(o, _)| *o == op);
+            of_op.map(|(_, aad)| aad.clone()).collect()
+        })
+    }
+
+    /// Refuse a token that is not known in the words of a Vault before 1.17.
+    pub fn use_old_words(&self) {
+        self.wrapping(|w| w.old_words = true);
     }
 
     /// Make every request for `op` go wrong so from now on (`None` to stop).

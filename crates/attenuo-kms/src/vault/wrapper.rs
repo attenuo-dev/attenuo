@@ -278,6 +278,21 @@ impl VaultWrapper {
         })
     }
 
+    /// Have Vault encrypt `key` for `ctx`.
+    fn seal(
+        &self,
+        key: &[u8; KEY_LEN],
+        ctx: &WrapContext,
+        deadline: Instant,
+    ) -> Result<Sealed, WrapError> {
+        let mut dek = Box::new(Zeroizing::new([0u8; KEY_LEN]));
+        dek.copy_from_slice(key);
+        let ctx = ctx.clone();
+        self.run(deadline, |kek| async move {
+            kek.seal(&dek, &ctx, deadline).await
+        })
+    }
+
     fn run<T: Send + 'static, F>(
         &self,
         by: Instant,
@@ -293,7 +308,8 @@ impl VaultWrapper {
     /// cannot be taken out of Vault (neither exportable nor open to a plaintext backup); the
     /// token may ask `auth/token/lookup-self`, without which a refused key looks like a
     /// refused token; and a new key wraps, unwraps, and does not unwrap for another context.
-    /// The last is refused of a Vault that ignores associated data (before 1.13).
+    /// The last is refused of a Vault that ignores associated data (before 1.13), whether it
+    /// says so in its answer or not.
     ///
     /// # Errors
     ///
@@ -333,7 +349,10 @@ impl VaultWrapper {
                 "the system random source failed",
             )
         })?;
-        let wrapped = self.wrap(&fresh, &mine, deadline)?;
+        let wrapped = match self.seal(&fresh, &mine, deadline)? {
+            Sealed::Bound(wrapped) => wrapped,
+            Sealed::Unbound => return Err(unsuitable(NOT_BOUND.into())),
+        };
         let back = self.unwrap(&wrapped, &mine, deadline)?;
         if !bool::from(back[..].ct_eq(&fresh[..])) {
             return Err(unsuitable(
@@ -368,12 +387,7 @@ impl KeyWrapper for VaultWrapper {
         ctx: &WrapContext,
         deadline: Instant,
     ) -> Result<Wrapped, WrapError> {
-        let mut dek = Box::new(Zeroizing::new([0u8; KEY_LEN]));
-        dek.copy_from_slice(key);
-        let ctx = ctx.clone();
-        self.run(deadline, |kek| async move {
-            kek.wrap(&dek, &ctx, deadline).await
-        })
+        self.seal(key, ctx, deadline)?.bound(&self.key)
     }
 
     fn unwrap(
@@ -401,7 +415,7 @@ impl KeyWrapper for VaultWrapper {
         let (wrapped, ctx) = (wrapped.clone(), ctx.clone());
         self.run(deadline, |kek| async move {
             let key = kek.unwrap(&wrapped, &ctx, deadline).await?;
-            kek.wrap(&key, &ctx, deadline).await
+            kek.seal(&key, &ctx, deadline).await?.bound(&kek)
         })
     }
 }
@@ -411,6 +425,27 @@ enum KeyState {
     Usable(VaultKeyState),
     Unsuitable(&'static str),
 }
+
+/// What an `encrypt` gave.
+enum Sealed {
+    Bound(Wrapped),
+    /// Vault said that it did not look at the associated data, so the key is bound to nothing.
+    Unbound,
+}
+
+impl Sealed {
+    /// The wrapped key, if it may be stored.
+    fn bound(self, kek: &Key) -> Result<Wrapped, WrapError> {
+        match self {
+            Self::Bound(wrapped) => Ok(wrapped),
+            Self::Unbound => Err(kek.bad(NOT_BOUND)),
+        }
+    }
+}
+
+/// Why a key that Vault did not bind is not used.
+const NOT_BOUND: &str = "Vault answered that it ignored `associated_data`, which Transit takes \
+     from Vault 1.13 on, so the wrapped key is not bound to its tenant and id; it is not used";
 
 /// A request body: its JSON and where the one value in it that must not be repeated is.
 struct Body {
@@ -455,6 +490,9 @@ fn wrapped_text(text: &str, version: u32) -> Option<&str> {
 #[derive(Deserialize)]
 struct Data<T> {
     data: T,
+    /// Vault's `warnings`, a list of strings or `null`. In any form: only a name is looked for.
+    #[serde(default)]
+    warnings: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -502,7 +540,7 @@ impl Key {
     /// Read the key and hold it to the rules of a KEK.
     async fn read(&self, by: Instant) -> Result<KeyState, WrapError> {
         let answer = self.ask("keys", None, by).await?;
-        let Data { data: key }: Data<KeyAnswer> = serde_json::from_slice(answer.bytes())
+        let Data { data: key, .. }: Data<KeyAnswer> = serde_json::from_slice(answer.bytes())
             .map_err(|_| self.bad("the answer does not describe a Transit key"))?;
         Ok(if key.ty != KEY_TYPE {
             KeyState::Unsuitable("it is not of type aes256-gcm96")
@@ -528,12 +566,12 @@ impl Key {
         })
     }
 
-    async fn wrap(
+    async fn seal(
         &self,
         dek: &[u8; KEY_LEN],
         ctx: &WrapContext,
         by: Instant,
-    ) -> Result<Wrapped, WrapError> {
+    ) -> Result<Sealed, WrapError> {
         let version = match self.read(by).await? {
             KeyState::Usable(state) => state.latest_version,
             // As a key file that others can read.
@@ -551,15 +589,23 @@ impl Key {
             &format!(",\"key_version\":{version}"),
         );
         let answer = self.ask("encrypt", Some(&body), by).await?;
-        let Data { data }: Data<Encrypted> = serde_json::from_slice(answer.bytes())
+        let Data { data, warnings }: Data<Encrypted> = serde_json::from_slice(answer.bytes())
             .map_err(|_| self.bad("the answer has no `data.ciphertext`"))?;
+        // Vault names a parameter it does not know in a warning and goes on without it. The
+        // start check refuses such a Vault; this one took its place since.
+        if warnings.to_string().contains("associated_data") {
+            return Ok(Sealed::Unbound);
+        }
         if wrapped_text(&data.ciphertext, version).is_none() {
             return Err(self.bad(&format!(
                 "what it answered is not a 32-byte key wrapped under version {version} \
                  (`vault:v{version}:<base64>`)"
             )));
         }
-        Ok(Wrapped::new(version, data.ciphertext.into_bytes()))
+        Ok(Sealed::Bound(Wrapped::new(
+            version,
+            data.ciphertext.into_bytes(),
+        )))
     }
 
     async fn unwrap(
@@ -592,7 +638,7 @@ impl Key {
         );
         let answer = self.ask("decrypt", Some(&body), by).await?;
         let not_a_key = || self.bad("what it answered is not a key of 32 bytes in base64");
-        let Data { data }: Data<Decrypted<'_>> =
+        let Data { data, .. }: Data<Decrypted<'_>> =
             serde_json::from_slice(answer.bytes()).map_err(|_| not_a_key())?;
         if data.plaintext.len() != KEY_TEXT_LEN {
             return Err(not_a_key());
