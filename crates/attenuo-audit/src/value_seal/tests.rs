@@ -573,7 +573,7 @@ fn a_sealed_value_with_no_sealer_is_refused() {
     });
 }
 
-/// Texts that carry the mark of a value envelope and are not one, made from `envelope`.
+/// Texts that are damaged, or of another sealed form, made from `envelope`.
 fn broken(envelope: &str) -> Vec<(&'static str, String)> {
     let mut v: Value = serde_json::from_str(envelope).unwrap();
     v["extra"] = json!(1);
@@ -583,7 +583,6 @@ fn broken(envelope: &str) -> Vec<(&'static str, String)> {
         ("cut short", envelope[..envelope.len() - 1].to_owned()),
         ("its start cut", envelope[1..].to_owned()),
         ("text after it", format!("{envelope} ")),
-        ("in an array", format!("[{envelope}]")),
         (
             "a short nonce",
             json!({"ct": "AAAAAAAAAAAAAAAAAAAAAA", "dek": "d", "nonce": "AA",
@@ -655,6 +654,13 @@ fn the_read_rule_of_each_kind_of_text() {
         b"attenuo-sealed-value-v1".to_vec(),
         vec![0xff, 0xfe],
         quoted.into_bytes(),
+        // The mark, or an envelope, below the top of valid JSON is a caller's content.
+        format!("[{envelope}]").into_bytes(),
+        json!({ "note": SEALED_VALUE_V1 }).to_string().into_bytes(),
+        json!({ "a": { "sealed": SEALED_VALUE_V1 } })
+            .to_string()
+            .into_bytes(),
+        json!(SEALED_VALUE_V1).to_string().into_bytes(),
     ];
     for sealer in [false, true] {
         for values_sealed in [false, true] {
@@ -697,6 +703,8 @@ fn a_clear_value_of_the_form_of_a_sealed_one_is_not_written() {
     like.arguments = serde_json::from_str(&envelope).unwrap();
     assert!(clear.approval(&like).is_err());
     like.arguments = json!({ "body": envelope });
+    clear.approval(&like).unwrap();
+    like.arguments = json!({ "note": SEALED_VALUE_V1 });
     clear.approval(&like).unwrap();
     like.tool.clone_from(&envelope);
     assert!(clear.approval(&like).is_err());

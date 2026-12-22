@@ -52,8 +52,10 @@
 //! whether its values are all sealed (`encryption_state.values_sealed_at`):
 //!
 //! - An envelope needs a sealer. With none it is an error, never content.
-//! - A text that carries the mark of a value envelope but is not one is an error, with a
-//!   sealer or without: a broken envelope is never read as content.
+//! - A broken envelope is an error, with a sealer or without, and never read as content: a
+//!   JSON object whose own `sealed` member names a sealed form, or a text that is not JSON and
+//!   carries the mark of a value envelope. Valid JSON that holds the mark, or an envelope,
+//!   anywhere else is clear.
 //! - Any other text is clear. With a sealer it is accepted only while the tenant's values are
 //!   not all sealed yet.
 //! - A tag column is clear only when its carrier is. A tag is checked against the value the
@@ -327,32 +329,35 @@ fn shape_of(text: &[u8]) -> Shape {
     if !holds(text, b"sealed") && !holds(text, b"\\u") {
         return Shape::Clear;
     }
-    // The mark is looked for as a whole JSON string. In valid JSON its quotes are escaped
-    // inside any other string, so content that only quotes an envelope does not carry it.
-    let marked = holds(text, format!("\"{SEALED_VALUE_V1}\"").as_bytes());
-    let Ok(utf8) = std::str::from_utf8(text) else {
-        return if marked {
-            Shape::Broken(SealError::Malformed("not UTF-8"))
-        } else {
-            Shape::Clear
-        };
+    let utf8 = std::str::from_utf8(text).ok();
+    let e = match utf8.map(ValueEnvelope::parse) {
+        Some(Ok(envelope)) => return Shape::Envelope(envelope),
+        Some(Err(e)) => e,
+        None => SealError::Malformed("not UTF-8"),
     };
-    match ValueEnvelope::parse(utf8) {
-        Ok(envelope) => Shape::Envelope(envelope),
-        Err(e) if marked || names_a_sealed_form(utf8) => Shape::Broken(e),
-        Err(_) => Shape::Clear,
+    let json = utf8.and_then(|t| serde_json::from_str::<Value>(t).ok());
+    let broken = match json {
+        // Valid JSON is judged by its own `sealed` member only. A caller's arguments may hold
+        // the mark, or a whole envelope, anywhere below it.
+        Some(v) => names_a_sealed_form(&v),
+        // Not JSON (cut short, or bytes changed): an envelope still carries its mark.
+        None => holds(text, format!("\"{SEALED_VALUE_V1}\"").as_bytes()),
+    };
+    if broken {
+        Shape::Broken(e)
+    } else {
+        Shape::Clear
     }
 }
 
-/// Whether `text` is a JSON object whose `sealed` member names a sealed form: another version
+/// Whether `value` is a JSON object whose `sealed` member names a sealed form: another version
 /// than this build knows, a record's envelope in a column, or this version written with
 /// escapes.
-fn names_a_sealed_form(text: &str) -> bool {
-    serde_json::from_str::<Value>(text).is_ok_and(|v| {
-        v.get("sealed")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.starts_with(SEALED_PREFIX))
-    })
+fn names_a_sealed_form(value: &Value) -> bool {
+    value
+        .get("sealed")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.starts_with(SEALED_PREFIX))
 }
 
 /// The one rule that says how a stored text of `column` is read. `sealer` is whether the
