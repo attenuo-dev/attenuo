@@ -23,7 +23,7 @@ Run on 2026-12-22 with Keycloak 26.8.2 in dev mode (plain HTTP on loopback) and 
 
 ## Set up the bridge
 
-Use a realm of its own, here `bridge`, at `https://bridge.example.com`. Create no users in it: people arrive from your IdP. The names in **bold** are the labels in Keycloak 26.8.2.
+Use a realm of its own, here `bridge`, at `https://bridge.example.com`. Create no users in it: people arrive from your IdP. The names in **bold** are Keycloak's labels. Each one was looked up in the text files of Keycloak 26.8.2, but nobody clicked through the pages, and a label can differ in another version. If you cannot find a setting, do not leave it out: check 5 [below](#check-it-before-you-rely-on-it) shows whether signatures are really checked.
 
 ### 1. Connect your company's IdP
 
@@ -49,7 +49,7 @@ Give your IdP team these two values for the SAML app:
 
 Ask them to send a **persistent** name id that is never given to another person, and these attributes: `groups`, `email`, `firstName`, `lastName`. Ask them to assign the app only to people who may use the console.
 
-When your IdP changes its signing certificate, the bridge refuses every sign-in until you give it the new one. Plan that change together.
+When your IdP changes its signing certificate, the bridge refuses every sign-in until it has the new one. With **Use metadata descriptor URL** off, you put it into **Validating X509 certificates** by hand, so plan the change together. With it on, Keycloak fetches the certificates from the metadata URL; the script did not test that.
 
 ### 2. Bring the groups over, at every sign-in
 
@@ -130,6 +130,7 @@ Use a test person at your IdP.
 | 2 | Take them out of the group, sign out, sign in again | Refused with `console_login_no_role` |
 | 3 | Sign in as an admin, wait 5 minutes, press a reload | Your IdP asks for the password or second factor **again**. If it does not, see the limits above |
 | 4 | Sign in, disable them at your IdP, sign in again in the same browser | Your IdP refuses. If the console opens, step 3 of the setup is missing |
+| 5 | In the `corp` provider, note the value of **Validating X509 certificates**. Turn **Use metadata descriptor URL** off if it is on. Replace the certificate with another one, such as the bridge realm's own from **Realm settings**, **Keys**. Save, then sign in | The bridge refuses the response ("Invalid signature in response from identity provider"). **If the console opens, signatures are not checked and anyone can sign in as anybody: stop, and turn on Validate Signatures.** Put the old values back afterwards |
 
 ## When a person leaves
 
@@ -141,4 +142,4 @@ Disabling someone at your IdP stops their **next** sign-in. attenuo is not told,
 scripts/live-saml-bridge-smoke.sh
 ```
 
-It needs docker, `curl` and `python3`, takes about a minute, and removes what it started. It is not part of CI.
+It needs docker, `curl` and `python3`. The first run pulls the Keycloak image from Docker Hub and builds the server; after that a run takes about a minute. It removes the container and the files it made. It is not part of CI.
