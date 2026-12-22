@@ -314,10 +314,12 @@ fn wrap_key(kek: &[u8; KEY_LEN]) -> aead::LessSafeKey {
 /// Why an owner-checked file was not read. The text never holds what the file does.
 pub(crate) enum Unread {
     /// It does not exist, with the system's reason.
+    #[cfg_attr(not(unix), allow(dead_code))] // no file is read there
     Missing(String),
     /// It breaks a rule: its type, owner, mode or size, or it may not be opened.
     Refused(String),
     /// Another error of the system.
+    #[cfg_attr(not(unix), allow(dead_code))]
     Io(String),
 }
 
