@@ -376,6 +376,81 @@ fn a_late_failure_of_a_call_given_up_says_nothing() {
     }
 }
 
+/// A refusal of the key counts however late it comes: the call was given up, and another call
+/// for the tenant was answered since, for another key or for the same one.
+#[test]
+fn a_late_refusal_of_the_key_still_withdraws() {
+    for same_key in [false, true] {
+        let f = Fixture::new();
+        let k = f.key("acme", "dek-1");
+        let other = f.key("acme", "dek-2");
+        let mut held = vec![f.ok(&k), f.ok(&other)];
+        f.clock.advance(CACHE);
+        std::thread::scope(|s| {
+            let go = f.kms.hold();
+            let late = s.spawn(|| f.get(&k));
+            f.kms.wait_for_calls(3);
+            f.cache.deadlines_pass("acme");
+            held.push(f.ok(if same_key { &k } else { &other }));
+            assert_eq!(f.kms.calls(), 4, "a newer call was answered");
+            assert_eq!(f.cache.failing("acme"), None);
+            go.send(Then::Fail(WrapErrorKind::KeyDenied)).unwrap();
+            let e = late.join().unwrap().unwrap_err();
+            assert_eq!(e.kind(), WrapErrorKind::KeyDenied);
+        });
+        assert_eq!(f.cache.cached_keys("acme"), 0, "the same key: {same_key}");
+        assert!(held.iter().all(|h| !f.cache.is_current(h)));
+        assert_eq!(f.cache.failing("acme"), Some(WrapErrorKind::KeyDenied));
+    }
+}
+
+/// The same while a newer call for the row is under way: its key is not kept either.
+#[test]
+fn a_late_refusal_withdraws_what_a_newer_call_brings() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    let held = f.ok(&k);
+    f.clock.advance(CACHE);
+    std::thread::scope(|s| {
+        let go = f.kms.hold();
+        let late = s.spawn(|| f.get(&k));
+        f.kms.wait_for_calls(2);
+        f.cache.deadlines_pass("acme");
+        let go_newer = f.kms.hold();
+        let newer = s.spawn(|| f.get(&k));
+        f.kms.wait_for_calls(3);
+        go.send(Then::Fail(WrapErrorKind::KeyDenied)).unwrap();
+        assert!(late.join().unwrap().is_err());
+        assert_eq!(f.cache.failing("acme"), Some(WrapErrorKind::KeyDenied));
+        go_newer.send(Then::Answer).unwrap();
+        let newer = newer.join().unwrap().unwrap();
+        assert!(!f.cache.is_current(&newer));
+    });
+    assert!(!f.cache.is_current(&held));
+    assert_eq!(f.cache.cached_keys("acme"), 0);
+}
+
+/// A refusal of the key from before a forget drops what is cached by then, but it is no failure
+/// of the tenant as it is now.
+#[test]
+fn a_refusal_from_before_a_forget_sets_no_failure() {
+    let f = Fixture::new();
+    let k = f.key("acme", "dek-1");
+    let mut fresh = None;
+    let got = together(&f, &k, 4, Then::Fail(WrapErrorKind::KeyDenied), || {
+        f.cache.forget_tenant("acme");
+        fresh = Some(f.ok(&k));
+    });
+    assert_eq!(got.len(), 4);
+    for r in got {
+        assert_eq!(r.unwrap_err().kind(), WrapErrorKind::KeyDenied);
+    }
+    assert!(!f.cache.is_current(&fresh.unwrap()));
+    assert_eq!(f.cache.cached_keys("acme"), 0);
+    assert_eq!(f.cache.failing("acme"), None);
+    assert_eq!(f.cache.tenants(), 0, "nothing is left of the tenant");
+}
+
 /// The same with a failure that comes late but is still the last word: it counts.
 #[test]
 fn a_late_failure_with_no_answer_since_counts() {
@@ -553,6 +628,48 @@ fn a_row_with_a_bad_answer_does_not_pause_the_others() {
     assert_eq!(f.cache.answered_at(&h), Some(f.clock.now()));
 }
 
+/// An answer that is not valid ends the tenant's pause only when it answers the one call let
+/// through: another call began before the failure that set the pause.
+#[test]
+fn a_bad_answer_does_not_end_a_pause_set_meanwhile() {
+    let f = Fixture::new();
+    let [bad, down, bad_too, good, good_too] =
+        ["dek-1", "dek-2", "dek-3", "dek-4", "dek-5"].map(|id| f.key("acme", id));
+    std::thread::scope(|s| {
+        let go = f.kms.hold();
+        let slow = s.spawn(|| f.get(&bad));
+        f.kms.wait_for_calls(1);
+        f.kms
+            .hold()
+            .send(Then::Fail(WrapErrorKind::Unavailable))
+            .unwrap();
+        assert!(f.get(&down).is_err());
+        go.send(Then::Fail(WrapErrorKind::BadResponse)).unwrap();
+        assert!(slow.join().unwrap().is_err());
+    });
+    assert_eq!(f.kms.calls(), 2);
+    let e = f.get(&good).unwrap_err();
+    assert_eq!(e.kind(), WrapErrorKind::Unavailable);
+    assert_eq!(f.kms.calls(), 2, "still paused");
+    // The one call after the pause: any answer to it shows that the service is back.
+    f.clock.advance(RETRY_PAUSE);
+    f.kms
+        .hold()
+        .send(Then::Fail(WrapErrorKind::BadResponse))
+        .unwrap();
+    assert!(f.get(&bad_too).is_err());
+    // So the others need not take turns.
+    std::thread::scope(|s| {
+        let go = f.kms.hold();
+        let slow = s.spawn(|| f.ok(&good));
+        f.kms.wait_for_calls(4);
+        f.ok(&good_too);
+        go.send(Then::Answer).unwrap();
+        slow.join().unwrap();
+    });
+    assert_eq!(f.kms.calls(), 5);
+}
+
 #[test]
 fn after_the_pause_one_call_is_let_through() {
     let f = Fixture::new();
@@ -651,6 +768,7 @@ fn a_call_without_time_pauses_nothing() {
     let k = f.key("acme", "dek-1");
     f.kms.inner.fail_all(Some(WrapErrorKind::Timeout));
     assert!(f.get_by(&k, Instant::now()).is_err());
+    assert_eq!(f.cache.failing("acme"), None);
     f.kms.inner.fail_all(None);
     f.ok(&k);
 }

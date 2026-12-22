@@ -180,8 +180,9 @@ impl fmt::Debug for KeyHandle {
     }
 }
 
-/// How long the key service is left alone after it could not be used, measured as the other
-/// times of the cache are ([`ClockReading::since`]). It is far below the shortest
+/// How long the key service is left alone, for a tenant after it could not be used or refused
+/// attenuo's credential, and for one wrapped key after an answer that was not valid. Measured
+/// as the other times of the cache are ([`ClockReading::since`]). It is far below the shortest
 /// `cache_seconds`, so what it adds is only how soon after an outage the next call is made.
 pub const RETRY_PAUSE: Duration = Duration::from_secs(5);
 
@@ -340,13 +341,22 @@ impl Pause {
     }
 }
 
+/// What a call that ended was to its tenant ([`TenantState::landed`]).
+struct Landed {
+    /// Still the call for its row: not given up, and none was made since.
+    current: bool,
+    /// The one call let through after the tenant's pause, which still stands.
+    probe: bool,
+}
+
 struct TenantState {
     keys: HashMap<EntryKey, Entry>,
     /// Changed when the tenant's keys are withdrawn (a key-class error) or forgotten, to a
     /// value never used before, so that a call that started before does not put its key
     /// back.
     generation: u64,
-    /// The kind of the last failed call, until a call succeeds or the tenant is forgotten.
+    /// The kind of the last failed call, until a call succeeds or the tenant is forgotten. A
+    /// call that had no time, was given up, or began before the tenant was forgotten sets none.
     failing: Option<WrapErrorKind>,
     /// Requests of this tenant that make a call or wait for one.
     under_way: usize,
@@ -370,14 +380,25 @@ impl TenantState {
             .map(Pause::refusal)
     }
 
-    /// Pause after `error`, of a call for `row` that ended at `now`.
-    fn pause_after(&mut self, row: &RowKey, now: ClockReading, error: &WrapError, most: usize) {
+    /// Pause after `error`, of a call for `row` that ended at `now`. `probe`: it was the one
+    /// call let through after the tenant's pause.
+    fn pause_after(
+        &mut self,
+        row: &RowKey,
+        now: ClockReading,
+        error: &WrapError,
+        most: usize,
+        probe: bool,
+    ) {
         if error.kind() != WrapErrorKind::BadResponse {
             self.pause = Some(Pause::new(now, error.clone()));
             return;
         }
-        // It did answer, so the other rows may ask.
-        self.pause = None;
+        // The key service did answer, so the other rows may ask. Only for the probe: any other
+        // call began before the pause that stands now, which another call's failure set.
+        if probe {
+            self.pause = None;
+        }
         if self.bad_rows.len() >= most && !self.bad_rows.contains_key(row) {
             let oldest = self
                 .bad_rows
@@ -400,21 +421,18 @@ impl TenantState {
         self.flights.retain(|_, f| !f.overdue());
     }
 
-    /// The call `flight` for `row` ended. Whether it was still the current one.
-    fn landed(&mut self, row: &RowKey, flight: &Arc<Flight>) -> bool {
-        if let Some(p) = &mut self.pause {
-            if p.probe.as_ref().is_some_and(|f| Arc::ptr_eq(f, flight)) {
-                p.probe = None;
-            }
-        }
-        let ours = self
-            .flights
-            .get(row)
-            .is_some_and(|f| Arc::ptr_eq(f, flight));
-        if ours {
+    /// The call `flight` for `row` ended.
+    fn landed(&mut self, row: &RowKey, flight: &Arc<Flight>) -> Landed {
+        let is_it = |f: &Arc<Flight>| Arc::ptr_eq(f, flight);
+        let probe = self
+            .pause
+            .as_mut()
+            .is_some_and(|p| p.probe.take_if(|f| is_it(f)).is_some());
+        let current = self.flights.get(row).is_some_and(is_it);
+        if current {
             self.flights.remove(row);
         }
-        ours
+        Landed { current, probe }
     }
 }
 
@@ -520,7 +538,8 @@ static CACHE_IDS: AtomicU64 = AtomicU64::new(0);
 ///   call.
 /// - After that, the next [`KeyCache::unwrap`] calls the backend again. A good call
 ///   refreshes the key and starts the time again from when the call started.
-/// - A key-class error drops every key of that tenant at once, and no other tenant's.
+/// - A key-class error drops every key of that tenant at once, and no other tenant's, also when
+///   it comes from a call that was given up or that began before the tenant was forgotten.
 /// - A service- or credential-class error keeps the key, and returns it, until
 ///   `max_unavailable_seconds` after its last good call; then the key is dropped and the
 ///   error returned.
@@ -530,14 +549,16 @@ static CACHE_IDS: AtomicU64 = AtomicU64::new(0);
 ///   makes no call and gets the kept key, or the error at once when there is none, also for a
 ///   key that was never cached. Then one call is let through; the others still make none until
 ///   it ends. An error about the service or the credential pauses the tenant, an answer that
-///   is not valid only the row it was for. A good call, a key-class error,
-///   [`KeyCache::service_answered`] and [`KeyCache::forget_tenant`] end the pause.
+///   is not valid only the row it was for. A good call, a key-class error, any answer to the
+///   one call let through, [`KeyCache::service_answered`] and [`KeyCache::forget_tenant`] end
+///   the tenant's pause.
 /// - One call is made per wrapped key however many requests find it due at once. The others
 ///   wait for its answer, without the cache's lock and at most until their own deadline, and
 ///   take it: its key, a key-class error as a withdrawal, any other error as their own call's.
 ///   If the calling request panics, one of them calls instead. A call still under way after
 ///   its own deadline is not joined, and once the key service gave another good answer, or
-///   another call was made for its row, its failure says nothing about the tenant any more.
+///   another call was made for its row, its failure says nothing about the tenant any more,
+///   unless it is a key-class error.
 /// - At most `max_cached_keys` keys are held per tenant; the tenant's least recently used
 ///   goes first, so one tenant's reads never push out another's keys.
 ///
@@ -808,7 +829,7 @@ impl KeyCache {
         let out = {
             let mut guard = self.lock();
             let inner = &mut *guard;
-            let current = inner.tenant(tenant).landed(row, &leading.flight);
+            let landed = inner.tenant(tenant).landed(row, &leading.flight);
             match result {
                 Ok(bytes) => {
                     let used = next(&mut inner.uses);
@@ -860,8 +881,14 @@ impl KeyCache {
                     }
                 }
                 Err(e) if e.class().withdraws_keys() => {
+                    // A call given up counts here, and so does one from before a withdrawal or a
+                    // forget: keys are dropped rather too often than too late.
+                    let known = inner.tenant(tenant).generation == generation;
                     let dropped = inner.drop_tenant(tenant);
-                    inner.tenant(tenant).failing = Some(e.kind());
+                    if known {
+                        // Not for the tenant as it is since a forget.
+                        inner.tenant(tenant).failing = Some(e.kind());
+                    }
                     log = Some((Log::Withdrawn { dropped }, e.kind()));
                     Err(e)
                 }
@@ -869,12 +896,11 @@ impl KeyCache {
                     let st = inner.tenant(tenant);
                     // A call given up already says nothing: its failure may be older than another
                     // call's good answer.
-                    if st.generation == generation && current {
+                    // Nor does one that never had time.
+                    if st.generation == generation && landed.current && in_time {
                         st.failing = Some(e.kind());
-                        // Not for a call that never had time.
-                        if in_time {
-                            st.pause_after(row, now, &e, self.config.max_cached_keys);
-                        }
+                        let most = self.config.max_cached_keys;
+                        st.pause_after(row, now, &e, most, landed.probe);
                     }
                     let kind = e.kind();
                     let kept = self.kept_in(inner, tenant, row, &now, e);
@@ -949,7 +975,7 @@ impl KeyCache {
         let ours = st.flights.get(row).is_some_and(|f| Arc::ptr_eq(f, flight));
         if ours && flight.overdue() {
             st.failing = Some(WrapErrorKind::Timeout);
-            st.pause_after(row, now, &too_late(), self.config.max_cached_keys);
+            st.pause_after(row, now, &too_late(), self.config.max_cached_keys, false);
         }
     }
 
