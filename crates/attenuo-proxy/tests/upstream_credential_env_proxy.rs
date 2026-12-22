@@ -23,10 +23,9 @@ const SECRET: &str = "ghp_ENVPROXY-s3cr3t-0123456789";
 
 #[tokio::test]
 async fn an_environment_proxy_never_sees_a_credential_for_http_or_loopback() {
-    // A port nothing listens on: every request sent through the proxy fails to connect.
-    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_proxy = format!("http://{}", dead.local_addr().unwrap());
-    drop(dead);
+    // Every request sent through the proxy fails to connect.
+    let dead = attenuo_proxy::testing::refused_addr();
+    let dead_proxy = dead.url("");
     for var in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
         std::env::set_var(var, &dead_proxy);
     }
