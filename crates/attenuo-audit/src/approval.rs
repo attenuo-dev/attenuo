@@ -231,6 +231,52 @@ impl Approval {
     }
 }
 
+/// What the rules of an approval's life ([`rules`]) read of it: the columns every store keeps
+/// clear, and the `call_hash` column, which holds the call hash itself or, when the tenant's
+/// values are sealed, a keyed tag of it ([`crate::value_seal`]). So a store applies the rules
+/// inside its transaction, where it opens no sealed value.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ApprovalFacts<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) chain_id: &'a LeaseId,
+    pub(crate) lease: &'a LeaseId,
+    /// The `call_hash` column: compared with every value it can have for a call.
+    pub(crate) call_hash: &'a str,
+    pub(crate) created_at: OffsetDateTime,
+    pub(crate) expires_at: OffsetDateTime,
+    pub(crate) state: ApprovalState,
+    pub(crate) jkt: Option<&'a str>,
+    pub(crate) x5t_s256: Option<&'a str>,
+}
+
+impl<'a> ApprovalFacts<'a> {
+    /// The facts of an approval at hand (a store that seals nothing).
+    pub(crate) fn of(a: &'a Approval) -> Self {
+        Self {
+            id: &a.id,
+            chain_id: &a.chain_id,
+            lease: &a.lease,
+            call_hash: &a.call_hash,
+            created_at: a.created_at,
+            expires_at: a.expires_at,
+            state: a.state,
+            jkt: a.jkt.as_deref(),
+            x5t_s256: a.x5t_s256.as_deref(),
+        }
+    }
+
+    /// `expires_at` has passed.
+    pub(crate) fn is_expired(&self, now: OffsetDateTime) -> bool {
+        self.expires_at <= now
+    }
+
+    /// Whether the `call_hash` column is one of `accepted`: the values it can have for the
+    /// call asked about.
+    pub(crate) fn is_for_call(&self, accepted: &[String]) -> bool {
+        accepted.iter().any(|c| c == self.call_hash)
+    }
+}
+
 /// The holder binding a request proved for the token it presented: the thumbprint of the
 /// DPoP key it proved possession of (`jkt`), or of the TLS client certificate it showed
 /// (`x5t_s256`), or neither (a bearer token, a PEP's unsigned AuthZEN chain).
@@ -253,6 +299,11 @@ impl Holder<'_> {
     /// An approval asked for without one is satisfied by any request. Thumbprints are
     /// compared in constant time.
     pub fn satisfies(&self, approval: &Approval) -> bool {
+        self.satisfies_facts(&ApprovalFacts::of(approval))
+    }
+
+    /// [`satisfies`](Self::satisfies) for the clear columns of a stored approval.
+    pub(crate) fn satisfies_facts(&self, approval: &ApprovalFacts<'_>) -> bool {
         let one = |wanted: Option<&str>, proved: Option<&str>| match wanted {
             None => true,
             Some(w) => {
@@ -260,8 +311,8 @@ impl Holder<'_> {
             }
         };
         // Both are checked, so a row with both set (never written) needs both: fail closed.
-        let key = one(approval.jkt.as_deref(), self.jkt);
-        let cert = one(approval.x5t_s256.as_deref(), self.x5t_s256);
+        let key = one(approval.jkt, self.jkt);
+        let cert = one(approval.x5t_s256, self.x5t_s256);
         key && cert
     }
 
@@ -345,7 +396,7 @@ impl ApprovalTake {
     }
 }
 
-/// Checks shared by the memory and SQLite stores.
+/// Checks shared by every store, over the clear columns of an approval ([`ApprovalFacts`]).
 pub(crate) mod rules {
     use super::*;
 
@@ -365,31 +416,41 @@ pub(crate) mod rules {
     }
 
     /// May `a` be granted or declined at `now`?
-    pub(crate) fn decidable(a: &Approval, now: OffsetDateTime) -> Result<(), AuditError> {
+    pub(crate) fn decidable(a: &ApprovalFacts<'_>, now: OffsetDateTime) -> Result<(), AuditError> {
         if a.state != ApprovalState::Pending {
             return Err(AuditError::ApprovalNotPending {
-                id: a.id.clone(),
+                id: a.id.to_owned(),
                 state: a.state.as_str(),
             });
         }
         if a.is_expired(now) {
-            return Err(AuditError::ApprovalExpired(a.id.clone()));
+            return Err(AuditError::ApprovalExpired(a.id.to_owned()));
         }
         Ok(())
     }
 
-    /// Is `a` a granted, unexpired approval for this call of this hop?
+    /// Is `a` a granted, unexpired approval for this call of this hop? `calls` holds the
+    /// values its `call_hash` column can have for the call.
     pub(crate) fn usable(
-        a: &Approval,
+        a: &ApprovalFacts<'_>,
         chain_id: &LeaseId,
         lease: &LeaseId,
-        call_hash: &str,
+        calls: &[String],
+        now: OffsetDateTime,
+    ) -> bool {
+        usable_by_hop(a, chain_id, lease, now) && a.is_for_call(calls)
+    }
+
+    /// [`usable`] for some call of this hop: what the clear columns say with no key.
+    pub(crate) fn usable_by_hop(
+        a: &ApprovalFacts<'_>,
+        chain_id: &LeaseId,
+        lease: &LeaseId,
         now: OffsetDateTime,
     ) -> bool {
         a.state == ApprovalState::Granted
-            && &a.chain_id == chain_id
-            && &a.lease == lease
-            && a.call_hash == call_hash
+            && a.chain_id == chain_id
+            && a.lease == lease
             && !a.is_expired(now)
     }
 
@@ -411,19 +472,19 @@ pub(crate) mod rules {
     /// does not hold a place: revoking a child that filled the run's places frees them at once
     /// (SR-97).
     pub(crate) fn counts_as_pending(
-        a: &Approval,
+        a: &ApprovalFacts<'_>,
         lease: Option<&LeaseRow>,
         chain_id: &LeaseId,
         now: OffsetDateTime,
     ) -> bool {
-        &a.chain_id == chain_id && holds_a_place(a, lease, now)
+        a.chain_id == chain_id && holds_a_place(a, lease, now)
     }
 
     /// Is `a` a pending, unexpired approval whose hop's lease is known and not revoked: one
     /// that counts towards its run's cap ([`counts_as_pending`]) and its tenant's quota of
     /// pending approvals ([`crate::quota`])? `lease` is the store's row for `a.lease`.
     pub(crate) fn holds_a_place(
-        a: &Approval,
+        a: &ApprovalFacts<'_>,
         lease: Option<&LeaseRow>,
         now: OffsetDateTime,
     ) -> bool {
@@ -435,13 +496,27 @@ pub(crate) mod rules {
     /// Is `a` a pending, unexpired approval for this call of this hop, asked for with the same
     /// holder binding (one a repeated gated call should reuse instead of creating another)?
     /// A gated call with another binding gets an approval of its own, which only it can use.
-    pub(crate) fn reusable(a: &Approval, new: &Approval, now: OffsetDateTime) -> bool {
+    /// `calls` holds the values the `call_hash` column can have for the call of `new`.
+    pub(crate) fn reusable(
+        a: &ApprovalFacts<'_>,
+        new: &Approval,
+        calls: &[String],
+        now: OffsetDateTime,
+    ) -> bool {
+        reusable_by_hop(a, new, now) && a.is_for_call(calls)
+    }
+
+    /// [`reusable`] for some call of this hop: what the clear columns say with no key.
+    pub(crate) fn reusable_by_hop(
+        a: &ApprovalFacts<'_>,
+        new: &Approval,
+        now: OffsetDateTime,
+    ) -> bool {
         a.state == ApprovalState::Pending
-            && a.chain_id == new.chain_id
-            && a.lease == new.lease
-            && a.call_hash == new.call_hash
-            && a.jkt == new.jkt
-            && a.x5t_s256 == new.x5t_s256
+            && a.chain_id == &new.chain_id
+            && a.lease == &new.lease
+            && a.jkt == new.jkt.as_deref()
+            && a.x5t_s256 == new.x5t_s256.as_deref()
             && !a.is_expired(now)
     }
 
@@ -451,26 +526,26 @@ pub(crate) mod rules {
     /// candidate, else [`ApprovalTake::Nothing`]. So a bound hop spends its own approval
     /// before an unbound one of the same call. Returns the index to consume.
     pub(crate) fn pick<'a>(
-        candidates: impl IntoIterator<Item = (usize, &'a Approval)>,
+        candidates: impl IntoIterator<Item = (usize, ApprovalFacts<'a>)>,
         holder: Holder<'_>,
     ) -> Result<usize, ApprovalTake> {
-        let mut all: Vec<(usize, &Approval)> = candidates.into_iter().collect();
+        let mut all: Vec<(usize, ApprovalFacts<'_>)> = candidates.into_iter().collect();
         all.sort_by_key(|(_, a)| a.created_at);
         // `satisfies` compares the values (in constant time); then the same kinds is exact.
-        let exact = |a: &Approval| {
-            holder.satisfies(a)
+        let exact = |a: &ApprovalFacts<'_>| {
+            holder.satisfies_facts(a)
                 && a.jkt.is_some() == holder.jkt.is_some()
                 && a.x5t_s256.is_some() == holder.x5t_s256.is_some()
         };
         let found = all
             .iter()
             .find(|(_, a)| exact(a))
-            .or_else(|| all.iter().find(|(_, a)| holder.satisfies(a)));
+            .or_else(|| all.iter().find(|(_, a)| holder.satisfies_facts(a)));
         if let Some((i, _)) = found {
             return Ok(*i);
         }
         Err(match all.first() {
-            Some((_, a)) => ApprovalTake::OtherHolder(a.id.clone()),
+            Some((_, a)) => ApprovalTake::OtherHolder(a.id.to_owned()),
             None => ApprovalTake::Nothing,
         })
     }

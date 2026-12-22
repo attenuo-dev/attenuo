@@ -22,7 +22,9 @@ use super::connection::{
 use super::migrations::{migrate, SchemaState};
 use super::span_counts::{self, Recorded, SpanCountMismatch};
 use super::{fmt_time, parse_time};
-use crate::approval::{rules, Approval, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf};
+use crate::approval::{
+    rules, Approval, ApprovalFacts, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf,
+};
 use crate::budget::{
     kind_static, summarize, ChargeOutcome, CounterKey, CounterSummary, HopLimit, ValueKey,
     USAGE_KINDS,
@@ -2030,6 +2032,7 @@ impl ApprovalStoreIn for SqliteLeaseStore {
             get_in(&tx, t, &approval.lease)?.as_ref(),
             now,
         )?;
+        let calls = [approval.call_hash.clone()];
         if let Some(existing) = approvals_for_call(
             &tx,
             t,
@@ -2038,7 +2041,7 @@ impl ApprovalStoreIn for SqliteLeaseStore {
             ApprovalState::Pending,
         )?
         .into_iter()
-        .find(|a| rules::reusable(a, approval, now))
+        .find(|a| rules::reusable(&ApprovalFacts::of(a), approval, &calls, now))
         {
             return Ok((existing, false));
         }
@@ -2159,7 +2162,7 @@ impl ApprovalStoreIn for SqliteLeaseStore {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut a =
             approval_in(&tx, t, id)?.ok_or_else(|| AuditError::UnknownApproval(id.to_owned()))?;
-        rules::decidable(&a, now)?;
+        rules::decidable(&ApprovalFacts::of(&a), now)?;
         rules::live_lease(&a.lease, get_in(&tx, t, &a.lease)?.as_ref(), now)?;
         a.state = if grant {
             ApprovalState::Granted
@@ -2195,6 +2198,7 @@ impl ApprovalStoreIn for SqliteLeaseStore {
         now: OffsetDateTime,
     ) -> Result<ApprovalTake, AuditError> {
         let t = tenant.as_str();
+        let calls = [call_hash.to_owned()];
         // Read first, without the write gate or a write transaction (A-4): almost every call
         // has no granted approval, and then there is nothing to consume. The read can only
         // answer "nothing to consume": a row it finds is taken, or not, by the write
@@ -2205,7 +2209,7 @@ impl ApprovalStoreIn for SqliteLeaseStore {
             let conn = self.conn.lock()?;
             let any = approvals_for_call(&conn, t, chain_id, call_hash, ApprovalState::Granted)?
                 .iter()
-                .any(|a| rules::usable(a, chain_id, lease, call_hash, now));
+                .any(|a| rules::usable(&ApprovalFacts::of(a), chain_id, lease, &calls, now));
             if !any {
                 #[cfg(any(test, feature = "testing"))]
                 {
@@ -2226,10 +2230,10 @@ impl ApprovalStoreIn for SqliteLeaseStore {
         let mut usable: Vec<Approval> =
             approvals_for_call(&tx, t, chain_id, call_hash, ApprovalState::Granted)?
                 .into_iter()
-                .filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
+                .filter(|a| rules::usable(&ApprovalFacts::of(a), chain_id, lease, &calls, now))
                 .collect();
         // A request without the binding an approval was asked for with consumes nothing.
-        let mut a = match rules::pick(usable.iter().enumerate(), holder) {
+        let mut a = match rules::pick(usable.iter().map(ApprovalFacts::of).enumerate(), holder) {
             Ok(i) => usable.swap_remove(i),
             Err(other) => return Ok(other),
         };
@@ -2266,8 +2270,9 @@ impl ApprovalStoreIn for SqliteLeaseStore {
         if rules::live_lease(lease, get_in(&tx, t, lease)?.as_ref(), now).is_err() {
             return Ok(ApprovalTake::Nothing);
         }
-        let Some(mut a) =
-            approval_in(&tx, t, id)?.filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
+        let calls = [call_hash.to_owned()];
+        let Some(mut a) = approval_in(&tx, t, id)?
+            .filter(|a| rules::usable(&ApprovalFacts::of(a), chain_id, lease, &calls, now))
         else {
             return Ok(ApprovalTake::Nothing);
         };

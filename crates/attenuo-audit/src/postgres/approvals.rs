@@ -12,7 +12,7 @@ use tokio_postgres::Row;
 use super::leases::{get_row, lock_roots};
 use super::{fmt_time, get, limit, parse_time, PostgresLeaseStore, Tx, Writer};
 use crate::approval::{
-    rules, Approval, ApprovalMethod, ApprovalState, ApprovalTake, Approver, Holder,
+    rules, Approval, ApprovalFacts, ApprovalMethod, ApprovalState, ApprovalTake, Approver, Holder,
 };
 use crate::error::AuditError;
 use crate::store::ApprovalStoreIn;
@@ -370,6 +370,7 @@ pub(super) fn create_on(
     let t = tenant.as_str();
     let now = approval.created_at;
     let cap = w.quotas().cap(tenant, crate::QuotaKind::PendingApprovals);
+    let calls = [approval.call_hash.clone()];
     w.run(tenant, |tx| {
         // The tenant's quota: its lock after the epoch fence's share lock and before the root
         // row locks (`leases::lock_quota`).
@@ -391,7 +392,7 @@ pub(super) fn create_on(
             false,
         )?
         .into_iter()
-        .find(|a| rules::reusable(a, approval, now))
+        .find(|a| rules::reusable(&ApprovalFacts::of(a), approval, &calls, now))
         {
             return Ok((existing, false));
         }
@@ -475,6 +476,7 @@ pub(super) fn take_on(
     now: OffsetDateTime,
 ) -> Result<ApprovalTake, AuditError> {
     let t = tenant.as_str();
+    let calls = [call_hash.to_owned()];
     // Read first, in a fenced snapshot rather than a write transaction: almost every call
     // has no granted approval. A row found here is taken, or not, by the write transaction
     // below, which reads the lease and the rows again under their locks.
@@ -482,7 +484,7 @@ pub(super) fn take_on(
         Ok(
             approvals_for_call(tx, t, chain_id, call_hash, ApprovalState::Granted, false)?
                 .iter()
-                .any(|a| rules::usable(a, chain_id, lease, call_hash, now)),
+                .any(|a| rules::usable(&ApprovalFacts::of(a), chain_id, lease, &calls, now)),
         )
     })?;
     if !any {
@@ -496,10 +498,10 @@ pub(super) fn take_on(
         let mut usable: Vec<Approval> =
             approvals_for_call(tx, t, chain_id, call_hash, ApprovalState::Granted, true)?
                 .into_iter()
-                .filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
+                .filter(|a| rules::usable(&ApprovalFacts::of(a), chain_id, lease, &calls, now))
                 .collect();
         // A request without the binding an approval was asked for with consumes nothing.
-        let a = match rules::pick(usable.iter().enumerate(), holder) {
+        let a = match rules::pick(usable.iter().map(ApprovalFacts::of).enumerate(), holder) {
             Ok(i) => usable.swap_remove(i),
             Err(other) => return Ok(other),
         };
@@ -521,13 +523,14 @@ pub(super) fn take_by_id_on(
     now: OffsetDateTime,
 ) -> Result<ApprovalTake, AuditError> {
     let t = tenant.as_str();
+    let calls = [call_hash.to_owned()];
     w.run(tenant, |tx| {
         lock_roots(tx, t, &[lease])?;
         if rules::live_lease(lease, get_row(tx, t, lease)?.as_ref(), now).is_err() {
             return Ok(ApprovalTake::Nothing);
         }
         let Some(a) = approval_in(tx, t, id, true)?
-            .filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
+            .filter(|a| rules::usable(&ApprovalFacts::of(a), chain_id, lease, &calls, now))
         else {
             return Ok(ApprovalTake::Nothing);
         };
@@ -574,7 +577,7 @@ pub(super) fn decide_in(
     lock_roots(tx, t, &[&lease])?;
     let mut a =
         approval_in(tx, t, id, true)?.ok_or_else(|| AuditError::UnknownApproval(id.to_owned()))?;
-    rules::decidable(&a, now)?;
+    rules::decidable(&ApprovalFacts::of(&a), now)?;
     rules::live_lease(&a.lease, get_row(tx, t, &a.lease)?.as_ref(), now)?;
     a.state = if grant {
         ApprovalState::Granted

@@ -12,7 +12,9 @@ use attenuo_core::limits::MAX_LIMIT;
 use attenuo_core::{Charge, LeaseId, LimitKind, TenantId, WindowCharge};
 use time::OffsetDateTime;
 
-use crate::approval::{rules, Approval, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf};
+use crate::approval::{
+    rules, Approval, ApprovalFacts, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf,
+};
 use crate::budget::{
     plan, summarize, ChargeOutcome, CounterKey, CounterSummary, HopLimit, ValueKey,
     DISTINCT_VALUE_KIND, USAGE_KINDS,
@@ -1962,23 +1964,29 @@ impl ApprovalStore for MemoryTenant {
         let now = approval.created_at;
         let lease_expiry = rules::live_lease(&approval.lease, rows.get(&approval.lease), now)?;
         let mut approvals = self.approvals.lock()?;
+        let calls = [approval.call_hash.clone()];
         if let Some((_, existing)) = approvals
             .values()
-            .find(|(_, a)| rules::reusable(a, approval, now))
+            .find(|(_, a)| rules::reusable(&ApprovalFacts::of(a), approval, &calls, now))
         {
             return Ok((existing.clone(), false));
         }
         let pending = approvals
             .values()
             .filter(|(_, a)| {
-                rules::counts_as_pending(a, rows.get(&a.lease), &approval.chain_id, now)
+                rules::counts_as_pending(
+                    &ApprovalFacts::of(a),
+                    rows.get(&a.lease),
+                    &approval.chain_id,
+                    now,
+                )
             })
             .count();
         rules::below_pending_cap(&approval.chain_id, pending)?;
         // The tenant's quota, counted under the same locks as the write.
         let held = approvals
             .values()
-            .filter(|(_, a)| rules::holds_a_place(a, rows.get(&a.lease), now))
+            .filter(|(_, a)| rules::holds_a_place(&ApprovalFacts::of(a), rows.get(&a.lease), now))
             .count();
         self.one_more(crate::QuotaKind::PendingApprovals, held)?;
         let mut stored = approval.clone();
@@ -2035,7 +2043,7 @@ impl ApprovalStore for MemoryTenant {
         let (_, a) = approvals
             .get_mut(id)
             .ok_or_else(|| AuditError::UnknownApproval(id.to_owned()))?;
-        rules::decidable(a, now)?;
+        rules::decidable(&ApprovalFacts::of(a), now)?;
         rules::live_lease(&a.lease, rows.get(&a.lease), now)?;
         a.state = if grant {
             ApprovalState::Granted
@@ -2061,17 +2069,18 @@ impl ApprovalStore for MemoryTenant {
             return Ok(ApprovalTake::Nothing);
         }
         let mut approvals = self.approvals.lock()?;
+        let calls = [call_hash.to_owned()];
         let usable: Vec<String> = approvals
             .values()
             .map(|(_, a)| a)
-            .filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
+            .filter(|a| rules::usable(&ApprovalFacts::of(a), chain_id, lease, &calls, now))
             .map(|a| a.id.clone())
             .collect();
         let picked = rules::pick(
             usable
                 .iter()
                 .enumerate()
-                .filter_map(|(i, id)| approvals.get(id).map(|(_, a)| (i, a))),
+                .filter_map(|(i, id)| approvals.get(id).map(|(_, a)| (i, ApprovalFacts::of(a)))),
             holder,
         );
         let id = match picked {
@@ -2102,10 +2111,11 @@ impl ApprovalStore for MemoryTenant {
             return Ok(ApprovalTake::Nothing);
         }
         let mut approvals = self.approvals.lock()?;
+        let calls = [call_hash.to_owned()];
         let Some(a) = approvals
             .get_mut(id)
             .map(|(_, a)| a)
-            .filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
+            .filter(|a| rules::usable(&ApprovalFacts::of(a), chain_id, lease, &calls, now))
         else {
             return Ok(ApprovalTake::Nothing);
         };
@@ -2552,7 +2562,9 @@ impl LeaseRegistryIn for MemoryLeaseStore {
                 .approvals
                 .lock()?
                 .values()
-                .filter(|(_, a)| rules::holds_a_place(a, rows.get(&a.lease), now))
+                .filter(|(_, a)| {
+                    rules::holds_a_place(&ApprovalFacts::of(a), rows.get(&a.lease), now)
+                })
                 .count(),
         };
         part.one_more(kind, held)
