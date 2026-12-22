@@ -323,6 +323,26 @@ pub(crate) async fn reload_tenants(
     if let Some(found) = crate::tenancy::key_reload::rollback_found(&state) {
         return Err(found);
     }
+    // A tenant brought in by an import gets keys only once its import records are written
+    // (here, on a node that leads and is not taking over) and agree with its import marker.
+    // Before the keyring lock: an append may wait on its chain.
+    let imports_of = Arc::clone(&tenancy);
+    // A tenant that has keys, which this reload leaves as they are, is checked too: one whose
+    // import no longer agrees, or cannot be read, is held.
+    let (read, refused, imports) = state
+        .blocking(move |s| {
+            s.leadership.may_change()?;
+            let audit = &**s.unscoped_audit();
+            let imports = crate::tenancy::imports::Imports::read(audit)?;
+            let unwritten = crate::tenancy::imports::unwritten_of(s, &imports_of, now);
+            let refused = imports.check_keyring(audit, &s.tenants().keyring(), unwritten);
+            Ok::<_, ApiError>((
+                imports.check_reads(audit, read, unwritten),
+                refused,
+                imports,
+            ))
+        })
+        .await?;
     // The record and the swap: one task on the blocking pool that owns the reload lock, as
     // the other reloads. On a leader on Postgres the digests in force, with each tenant's new
     // digest, commit with the record.
@@ -337,9 +357,19 @@ pub(crate) async fn reload_tenants(
         .cloned()
         .collect();
     let keys_of = Arc::clone(&tenancy);
+    #[cfg(test)]
+    let hook = tenancy
+        .before_keyring_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let audit_id = state
         .blocking(move |s| {
             let _reloading = reloading;
+            #[cfg(test)]
+            if let Some(h) = hook {
+                h(RELOAD_TOOL);
+            }
             s.leadership.may_change()?;
             // The tenants' keys (plan PR 7), under the keyring lock from the check of the new
             // keys to the swap: a tenant with keys keeps them (only its own keys reload changes
@@ -350,13 +380,15 @@ pub(crate) async fn reload_tenants(
             // platform's keys reload's, and no tenant's chain is waited on here.
             let _keyring = s.tenants().lock_keyring();
             let before = s.tenants().keyring();
-            let keyring = Arc::new(keys_of.keyring_for(
+            let mut keyring = keys_of.keyring_for(
                 &crate::tenancy::key_reload::platform_kids(s),
                 &s.metrics,
                 &before,
                 &next,
                 read,
-            ));
+            );
+            crate::tenancy::imports::hold_in(&mut keyring, refused);
+            let keyring = Arc::new(keyring);
             let (in_force, audit_id) = crate::cluster_status::record_reload_with(
                 s,
                 "tenants",
@@ -384,7 +416,10 @@ pub(crate) async fn reload_tenants(
                     s.admin_access.forget_tenant(name);
                 }
             })?;
-            crate::state::install_chain_keys(s, &keyring, &before);
+            let refused = crate::state::install_chain_keys(s, &keyring, &before);
+            crate::tenancy::hold_refused(s, refused);
+            let keyring = s.tenants().keyring();
+            imports.note_others(&**s.unscoped_audit(), &keyring, &keys_of.import_faults);
             // A tenant given keys, disabled or removed keeps no digest of the last leader's.
             crate::cluster_status::prune_kept(s);
             crate::tenancy::forget_unserved(s);

@@ -1445,7 +1445,8 @@ async fn a_tenant_whose_chain_keys_the_store_refuses_is_left_with_no_chain_key()
         "beta".to_owned(),
         Arc::new(entry.with_keys(crate::issuer_keys::IssuerKeys::new(issuer).unwrap())),
     );
-    crate::state::install_chain_keys(&state, &next, &before);
+    let refused = crate::state::install_chain_keys(&state, &next, &before);
+    assert!(refused.is_empty());
     let audit = state.unscoped_audit();
     assert_eq!(audit.chain_signer_kid(&tb), None, "beta's chain kept a key");
     assert_eq!(audit.chain_trust(&tb).kids().count(), 0);
@@ -1471,10 +1472,9 @@ async fn a_tenant_whose_chain_trust_is_refused_signs_with_nothing_meanwhile() {
     issuer.trust_previous_public_key(alpha).unwrap();
     let entry = state.tenants().tenant_keys("beta").unwrap();
     let next = entry.with_keys(crate::issuer_keys::IssuerKeys::new(issuer).unwrap());
-    assert!(!crate::state::install_chain_key(
-        &state,
-        "beta",
-        Some(&next)
+    assert!(matches!(
+        crate::state::install_chain_key(&state, "beta", Some(&next)),
+        crate::state::ChainKey::AnotherChains
     ));
     assert_eq!(state.unscoped_audit().chain_signer_kid(&tb), None);
 }

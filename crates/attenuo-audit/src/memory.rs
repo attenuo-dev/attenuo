@@ -123,6 +123,17 @@ impl crate::AuditTenancy for MemoryAudit {
         Ok(crate::TenancyFacts::default())
     }
 
+    /// The memory store holds no imported chain: no rows.
+    fn import_rows(
+        &self,
+        tenant: &TenantId,
+        _first_own: u64,
+        _twin: uuid::Uuid,
+    ) -> Result<crate::ImportRows, AuditError> {
+        tenant_chain(tenant)?;
+        Ok(crate::ImportRows::default())
+    }
+
     fn enable_mark(
         &self,
         _marker: &crate::TenancyMarker,

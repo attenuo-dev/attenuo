@@ -16,9 +16,10 @@ use std::path::{Path, PathBuf};
 
 use attenuo_audit::postgres::{import_sqlite, lead_for_tests};
 use attenuo_audit::tenant_import::{
-    codes, complete_import, import_progress, tenant_import, ImportPoint, ImportProgress,
-    TenantImport, TenantImportError, TenantImportMarker, TenantImportReport, TenantImportTarget,
-    IMPORT_TOOL, TENANT_IMPORT_MISMATCH, TENANT_IMPORT_UNRECORDED,
+    codes, complete_import, import_in_facts, import_progress, import_record, imports_named,
+    tenant_import, ImportPoint, ImportProgress, ImportRecord, TenantImport, TenantImportError,
+    TenantImportMarker, TenantImportReport, TenantImportTarget, IMPORT_TOOL,
+    TENANT_IMPORT_MISMATCH, TENANT_IMPORT_PENDING, TENANT_IMPORT_UNRECORDED,
 };
 use attenuo_audit::{
     canonical_record_json, entry_hash_from_json, Approval, ApprovalMethod, ApprovalState,
@@ -361,6 +362,22 @@ impl Side {
                     .unwrap();
             }
             Self::Postgres(t, _) => t.batch(sql).unwrap(),
+        }
+    }
+
+    /// Replace the import marker of `tenant` behind the store's back, its guards off.
+    fn rewrite_marker(&self, tenant: &str, marker: &TenantImportMarker) {
+        let sql = format!(
+            "UPDATE audit_meta SET value = '{}' WHERE key = 'tenant_import:{tenant}'",
+            marker.to_text()
+        );
+        match self {
+            Self::Sqlite(p) => crate::import_chains::hack(p, &sql),
+            Self::Postgres(t, _) => t
+                .batch(&format!(
+                    "BEGIN; SET LOCAL session_replication_role = replica; {sql}; COMMIT"
+                ))
+                .unwrap(),
         }
     }
 
@@ -1505,9 +1522,10 @@ fn a_tenant_with_an_import_marker_is_held_until_both_import_records_exist() {
     }
 }
 
-/// A tenant whose first record of its own section is not the `tenant.import` record its marker
-/// names (another record written there first) is refused when read, and nothing more is
-/// written for it.
+/// Until the marker's `tenant.import` record is there the store refuses every other record of
+/// the tenant's own section, so the import can still be finished whatever was tried first. A
+/// tenant whose first own record is not the one its marker names (the marker changed behind
+/// the store's back) is refused when read, and nothing more is written for it.
 #[test]
 fn a_first_own_record_other_than_the_import_record_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -1519,7 +1537,7 @@ fn a_first_own_record_other_than_the_import_record_is_refused() {
         dir.path(),
         &k,
     ) {
-        imported(tenant_import(
+        let marker = imported(tenant_import(
             side.target(),
             &ask("gamma", &source, &[&src_key]),
         ));
@@ -1532,8 +1550,41 @@ fn a_first_own_record_other_than_the_import_record_is_refused() {
         store
             .chain_set_signer(&TenantId::platform(), Some(k.platform.detached_signer()))
             .unwrap();
-        let first = store.chain_append(&g, record(3000), PLAIN).unwrap();
-        assert_eq!(first.seq, 14);
+        match store.chain_append(&g, record(3000), PLAIN) {
+            Err(AuditError::Tenancy { code, .. }) => {
+                assert_eq!(code, TENANT_IMPORT_PENDING, "{}", side.name());
+            }
+            other => panic!("{}: expected a refusal, got {other:?}", side.name()),
+        }
+        assert_eq!(store.chain_head(&g).unwrap().unwrap().seq, 13);
+        // The refused record left nothing in the way.
+        let done = complete_import(&*store, &g, now(), &mut |_| Ok(())).unwrap();
+        assert_eq!(done, ImportProgress::Done(Box::new(marker.clone())));
+        let twins = || {
+            store
+                .chain_head(&TenantId::platform())
+                .unwrap()
+                .unwrap()
+                .seq
+        };
+        let platform_head = twins();
+        // Its record a second time is refused, as the second of two runs would see it.
+        match store.chain_append(
+            &g,
+            import_record(&marker, &g, ImportRecord::Tenant, now()),
+            PLAIN,
+        ) {
+            Err(AuditError::Tenancy { code, .. }) => assert_eq!(code, TENANT_IMPORT_MISMATCH),
+            other => panic!("{}: expected a refusal, got {other:?}", side.name()),
+        }
+        assert_eq!(store.chain_append(&g, record(3001), PLAIN).unwrap().seq, 15);
+
+        // A marker that names another record than the one at the first own seq.
+        let changed = TenantImportMarker {
+            tenant_record_id: uuid::Uuid::new_v4(),
+            ..marker.clone()
+        };
+        side.rewrite_marker("gamma", &changed);
         for result in [
             import_progress(&*store, &g),
             complete_import(&*store, &g, now(), &mut |_| Ok(())),
@@ -1545,7 +1596,72 @@ fn a_first_own_record_other_than_the_import_record_is_refused() {
                 other => panic!("{}: expected a mismatch, got {other:?}", side.name()),
             }
         }
-        assert_eq!(store.chain_head(&g).unwrap().unwrap().seq, 14);
+        assert_eq!(store.chain_head(&g).unwrap().unwrap().seq, 15);
+        assert_eq!(twins(), platform_head, "{}", side.name());
+    }
+}
+
+/// What the facts alone say of each import, a read any node may make: the same codes for a
+/// chain without its marker, a marker without its chain and a marker of another head, and the
+/// marker itself for an import that agrees, whether its records are written or not.
+#[test]
+fn the_facts_alone_tell_an_import_that_does_not_agree() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let section_dir = dir.path().join("section");
+    std::fs::create_dir_all(&section_dir).unwrap();
+    for side in sides(
+        "the_facts_alone_tell_an_import_that_does_not_agree",
+        dir.path(),
+        &k,
+    ) {
+        let marker = imported(tenant_import(
+            side.target(),
+            &ask("gamma", &source, &[&src_key]),
+        ));
+        let store = side.open(&k);
+        let planted = tenant("planted");
+        store
+            .chain_import(
+                &planted,
+                &section_of(&section_dir, &src_key),
+                &keys(&src_key),
+            )
+            .unwrap();
+        side.exec(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:acme', '{\"state\":\"done\"}')",
+        );
+        let facts = store.tenancy_facts().unwrap();
+        let code = |t: &str| match import_in_facts(&facts, &tenant(t)) {
+            Err(AuditError::Tenancy { code, .. }) => code,
+            other => panic!("{}: {t}: {other:?}", side.name()),
+        };
+        assert_eq!(code("planted"), TENANT_IMPORT_UNRECORDED);
+        assert_eq!(code("acme"), TENANT_IMPORT_MISMATCH);
+        assert_eq!(
+            import_in_facts(&facts, &tenant("gamma")).unwrap(),
+            Some(marker.clone())
+        );
+        assert_eq!(import_in_facts(&facts, &tenant("delta")).unwrap(), None);
+        assert_eq!(
+            imports_named(&facts).into_iter().collect::<Vec<_>>(),
+            vec!["acme", "beta", "gamma", "planted"],
+            "{}",
+            side.name()
+        );
+        let mut moved = marker.clone();
+        moved.source_head_seq += 1;
+        side.rewrite_marker("gamma", &moved);
+        let facts = store.tenancy_facts().unwrap();
+        assert!(matches!(
+            import_in_facts(&facts, &tenant("gamma")),
+            Err(AuditError::Tenancy {
+                code: TENANT_IMPORT_MISMATCH,
+                ..
+            })
+        ));
     }
 }
 
