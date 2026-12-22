@@ -149,6 +149,7 @@ PR 12 (docs, runbooks, live runs) last
   | Use the environment's proxy for plain `http://` (standard 7) | `requests_in_plain_http_or_to_loopback_do_not_use_the_environments_proxy` |
   | Use the environment's proxy for `https://` to a loopback address (standard 7) | `requests_in_plain_http_or_to_loopback_do_not_use_the_environments_proxy` |
   | Show the secret key in `Debug` (standard 8) | `no_secret_reaches_a_log_line_or_debug_output` |
+  | Show the path of the container's URL in the `Debug` of the settings | `no_secret_reaches_a_log_line_or_debug_output` |
   | Log the web identity token (standard 8) | `no_secret_reaches_a_log_line_or_debug_output` |
   | Pass on the JSON parser's message, which can quote the answer (standard 8) | `an_answer_that_is_not_credentials_is_refused_and_not_quoted` |
   | Log the path of the container's URL (standard 8) | `no_secret_reaches_a_log_line_or_debug_output` |

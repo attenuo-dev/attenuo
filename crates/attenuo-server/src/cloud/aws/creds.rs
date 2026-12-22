@@ -74,8 +74,9 @@ const PASSING_CODES: [&str; 4] = [
 /// The longest sleep of the thread, so that a wall clock set forward is noticed.
 const MAX_SLEEP: Duration = Duration::from_secs(30);
 
-/// Where credentials come from. Paths, a role and URLs; no secret.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Where credentials come from. Paths, a role and URLs; no secret. `Debug` shows a URL's scheme,
+/// host and port only: the path of a container's credentials URL can identify the task.
+#[derive(Clone, PartialEq, Eq)]
 pub enum CredentialSource {
     /// `credentials = "web_identity"`.
     WebIdentity {
@@ -106,6 +107,50 @@ pub enum CredentialSource {
         /// The file with the secret access key.
         secret_access_key_path: PathBuf,
     },
+}
+
+impl std::fmt::Debug for CredentialSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let origin = |url: &str| {
+            reqwest::Url::parse(url).map_or_else(
+                |_| "not a URL".to_owned(),
+                |u| u.origin().ascii_serialization(),
+            )
+        };
+        // By name and with no `..`, so that a new field does not build until it is added here.
+        match self {
+            Self::WebIdentity {
+                sts_endpoint,
+                role_arn,
+                web_identity_token_path,
+                ca_pem_path,
+            } => f
+                .debug_struct("WebIdentity")
+                .field("sts_endpoint", &origin(sts_endpoint))
+                .field("role_arn", role_arn)
+                .field("web_identity_token_path", web_identity_token_path)
+                .field("ca_pem_path", ca_pem_path)
+                .finish(),
+            Self::Container {
+                credentials_url,
+                authorization_token_path,
+                ca_pem_path,
+            } => f
+                .debug_struct("Container")
+                .field("credentials_url", &origin(credentials_url))
+                .field("authorization_token_path", authorization_token_path)
+                .field("ca_pem_path", ca_pem_path)
+                .finish(),
+            Self::Static {
+                access_key_id_path,
+                secret_access_key_path,
+            } => f
+                .debug_struct("Static")
+                .field("access_key_id_path", access_key_id_path)
+                .field("secret_access_key_path", secret_access_key_path)
+                .finish(),
+        }
+    }
 }
 
 impl CredentialSource {

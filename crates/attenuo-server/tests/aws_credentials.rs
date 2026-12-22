@@ -880,6 +880,8 @@ fn no_secret_reaches_a_log_line_or_debug_output() {
                 s
             }
         };
+        shown += &format!("{s:?}");
+        assert!(shown.contains(&fake.url()), "{shown}");
         let p = connect(&s);
         shown += &format!("{p:?} {:?}", rt.block_on(p.credentials()));
         wait_until("a good refresh after a failed one", || {
