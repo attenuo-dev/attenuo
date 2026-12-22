@@ -708,10 +708,8 @@ impl Authorizer for Metered {
 /// stays charged once and the approval stays used, whatever the failure.
 #[tokio::test]
 async fn a_source_that_fails_keeps_the_charge_and_the_approval_used() {
-    // A port nothing listens on.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let down = format!("http://{}/mcp", closed.local_addr().unwrap());
-    drop(closed);
+    let closed = attenuo_proxy::testing::refused_addr();
+    let down = closed.url("/mcp");
     let upstream = Upstream::default();
     let task = upstream.spawn().await;
     let failures = failures().map(|(error, _, _, reason, _)| (Some(error), reason));

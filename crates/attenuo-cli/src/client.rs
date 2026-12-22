@@ -470,9 +470,9 @@ fn json_reply(reply: Reply) -> Result<Value> {
         ..
     } = reply;
     if status.is_success() {
-        return serde_json::from_str(&text).with_context(|| {
+        return attenuo_audit::strict_json(&text).with_context(|| {
             format!(
-                "server sent non-JSON ({status}): {}",
+                "the server's answer ({status}) cannot be read: {}",
                 escape_controls(&text)
             )
         });
@@ -748,6 +748,33 @@ pub(crate) fn query_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An answer is read as an export is: the anchor of a prune comes in one, and is checked
+    /// against its signature.
+    #[test]
+    fn a_success_with_a_member_twice_is_refused() {
+        let reply = |text: &str| Reply {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            text: text.into(),
+            admin_hint: false,
+        };
+        let good = json_reply(reply(r#"{"anchor":{"through_seq":3}}"#)).unwrap();
+        assert_eq!(good["anchor"]["through_seq"], 3);
+        for (text, why) in [
+            (
+                r#"{"anchor":{"through_seq":3,"through_seq":4}}"#,
+                "duplicate member",
+            ),
+            (
+                r#"{"anchor":{"$serde_json::private::RawValue":"{}"}}"#,
+                "reserved member",
+            ),
+        ] {
+            let err = format!("{:#}", json_reply(reply(text)).unwrap_err());
+            assert!(err.contains(why), "{err}");
+        }
+    }
 
     #[test]
     fn sse_and_json_bodies() {

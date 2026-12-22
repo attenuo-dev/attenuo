@@ -1,17 +1,17 @@
 # Cloud KMS and HSM signers: plan
 
-- Status: proposed, with [ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md). Built: PR 1, PR 2a. Revised 2026-12-09 after an architecture review.
+- Status: proposed, with [ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md). What is built has an As built note under its PR; nothing else is. Revised 2026-12-09 after an architecture review.
 - Date: 2026-12-09. Base: `main` at a5861082.
 - Shape: the KMS key signs the audit chain directly and certifies short-lived token keys made in memory; AWS KMS, Google Cloud KMS and PKCS#11 behind a backend-neutral core with priority classes and a rate limiter; hand-written HTTP clients; credentials from workload identity through one shared provider per connection.
 - Builds on: [ADR-0035](../decisions/0035-external-signer.md) and its Vault backend, [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) for tenant keys.
 
-Section 1 lists what the work touches, read from the code. Section 2 lists the rules every PR keeps. Section 3 is the plan. The reasons are in the ADR. **PR 0 and PR 1 gate the rest**: their results can change the token-signing decision on AWS (ADR section 2) and the determinism design (ADR section 5).
+Section 1 lists what the work touches, read from the code. Section 2 lists the rules every PR keeps. Section 3 is the plan. The reasons are in the ADR. **PR 0 and PR 1 gate the rest**: their results can change the token-signing decision on AWS (ADR section 2; decided on 2026-12-22, after PR 1) and the determinism design (ADR section 5).
 
 ## 1. Inventory
 
 | What | Where today | Becomes |
 |---|---|---|
-| Signer trait, error kinds | `attenuo-token/src/signer.rs` | Trait unchanged; `SignerErrorKind::Throttled` (PR 2b) |
+| Signer trait, error kinds | `attenuo-token/src/signer.rs` | Two methods with default bodies, `sign_class` and `is_deterministic`; `SignerErrorKind::Throttled` and `MessageTooLarge` (PR 2b) |
 | Self-test, secret material | `Issuer::self_test`, `Issuer::secret_material` (`issuer.rs`) | Equality check per backend; `secret_material_path` fallback (PR 2b) |
 | Runner, fail-fast, wait bound, pins, metrics | `vault_signer.rs` | `external_signer/core.rs` (PR 2a), classes and limiter (PR 2b) |
 | Vault calls; `429` as `Unavailable` | `vault_signer.rs` | `external_signer/vault.rs` (PR 2a); `429` as `Throttled` (PR 2b) |
@@ -19,7 +19,7 @@ Section 1 lists what the work touches, read from the code. Section 2 lists the r
 | Checkpoint keys, audit `kid` check | `IssuerKeys::checkpoint_keys`, `check_external_audit_kids` (skips file keys) | The audit key set; key history for every source (PR 4) |
 | JWKS | `IssuerKeys::jwks`, from the snapshot | Plus delegated keys from the store (PR 3) |
 | SigV4, S3 credentials | `sink.rs` (`sigv4_authorization`; `S3Deliver::from_config`) | `cloud/aws/sigv4.rs`, `cloud/aws/creds.rs` (PR 5) |
-| Tenant keys | `tenancy/keys.rs`: section cloned, one client, thread and window per tenant | Shared provider and limiter, per-tenant rate shares (PR 2b, PR 9a, PR 9b) |
+| Tenant keys | `tenancy/keys.rs`: section cloned, one client, thread and window per tenant | Per-tenant rate shares in the limiter (PR 2b); shared provider, and the limiter wired to the tenants (PR 9a, PR 9b) |
 | Egress | `tenancy/egress.rs` (`is_public` refuses `169.254.0.0/16`) | Start refused when `egress_allow` covers a credential endpoint (PR 5) |
 | Approval tokens | signed each time a granted approval is shown | Cached (PR 11) |
 
@@ -53,12 +53,13 @@ PR 5 (AWS creds) ---------------------------+--> PR 6 (AWS KMS) ---------+--> PR
 PR 7 (GCP token) ---------------------------+--> PR 8 (GCP KMS) ---------+--> PR 9b (GCP tenants)
 PR 2b --> PR 10 (PKCS#11)
 PR 11 (approval cache) independent
-PR 12 (docs, runbooks, live runs) last
+PR 12 (docs, runbooks, live runs) last of these
+ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or PR 10), 13e
 ```
 
 1. PR 0, PR 1, PR 2a, PR 5, PR 7 and PR 11 can start at once.
 2. PR 3 and PR 4 need PR 2b. PR 6 needs PR 3, PR 4, PR 5 and the gate. PR 8 needs PR 3, PR 4 and PR 7.
-3. PR 9a needs PR 6; PR 9b needs PR 8. PR 10 needs PR 2b. PR 12 is last.
+3. PR 9a needs PR 6; PR 9b needs PR 8. PR 10 needs PR 2b. PR 12 is last of these: it does not wait for PR 13. PR 13 (tokens signed directly with ES256) needs ADR-0047 accepted. Its step for AWS, 13c, needs PR 4, PR 6 and PR 11, and waits for neither PR 8 nor PR 10. 13d needs the backend it is for.
 
 ### PR 0. A live probe against real accounts
 
@@ -72,7 +73,7 @@ PR 12 (docs, runbooks, live runs) last
 - **Scope.** A test in `attenuo-token` that builds tokens over a grid (depth 1, 2, 3, 5, 8; 1, 5, 10, 20, 50 capabilities; plain and with one `one_of` constraint) and an approval token, and writes the table of JWS signing-input sizes, replacing the estimate in ADR section 2. It asserts checkpoint, anchor, `ou_sig`, certification and self-test messages are under 256 bytes.
 - **Gate.** If realistic tokens (owner's call on what is realistic, recorded in the ADR) fit in 4,096 bytes with a quarter to spare, the ADR is revised to offer direct mode on AWS; otherwise delegated keys stand.
 - **Must not break.** Nothing; it adds a test.
-- **As built.** `crates/attenuo-token/tests/signing_input_sizes.rs`, with the recorded sizes in `tests/fixtures/signing-input-sizes.txt` (its header says how to write them again), and `crates/attenuo-audit/tests/signed_message_sizes.rs` for the audit log's messages, which `attenuo-token` cannot reach. The tables are in ADR section 2. The gate is not decided: what counts as a realistic token is the owner's call. Where the build differs from the scope:
+- **As built.** `crates/attenuo-token/tests/signing_input_sizes.rs`, with the recorded sizes in `tests/fixtures/signing-input-sizes.txt` (its header says how to write them again), and `crates/attenuo-audit/tests/signed_message_sizes.rs` for the audit log's messages, which `attenuo-token` cannot reach. The tables are in ADR section 2. The gate was decided on 2026-12-22: the maintainers read an agent with ten constrained tools that delegates once as realistic, and it needs 4,923 bytes, so delegated keys stand on AWS, as the owner accepted that day (ADR section 2, "Tokens on AWS"). Where the build differs from the scope:
   1. Not every message is under 256 bytes. Self-test, secret material and checkpoints are. A prune anchor is up to 397 bytes. `ou_sig` covers the capabilities of hop 0 and grows with them (6,850 bytes at 50 constrained capabilities); delegated keys sign it locally, direct mode asks the key service.
   2. The certification statement does not exist yet: PR 3 measures it.
   3. Also measured: the delivery rows, key ceilings and records of the digests in force that a Postgres store signs with the same key as checkpoints. The last grows with the number of tenants and passes 4,096 bytes at 19 tenants, which PR 6 and PR 9a have to handle on AWS.
@@ -106,6 +107,55 @@ PR 12 (docs, runbooks, live runs) last
 - **Tests.** A token-class outage leaves checkpoints signing; an exhausted bucket fails token signatures at once and leaves the audit share; one tenant at its share cannot take another's; throttling opens only its class's window and a probe closes it; an over-long message counts nothing; a hedged in-memory signer passes with `secret_material_path` and is refused without it.
 - **Mutations.** Standard 4, 5, 6; give the audit class no reserve; let an over-long message open the window.
 - **Must not break.** The Vault suite except the `429` cases, which are updated and listed.
+- **As built.** `SignatureClass` is in `attenuo-token`; `external_signer/limiter.rs` holds the limiter and `external_signer/secret.rs` the secret from a file. The Vault suite had no `429` case, so none changed; one test changed because of the split windows (`vault_down_mints_nothing_fails_fast_and_the_server_recovers`: the first checkpoint after a failed token signature now asks Vault). Choices, and where the build differs from the scope above:
+  1. **The class.** `ExternalSigner::sign_class(class, message, deadline)` has a default body that calls `sign` or `sign_by`, so a signer written before it works. `DetachedSigner` signs as audit: it is what signs the checkpoints and anchors of every chain (the default one, the tenants', the platform's) and, on Postgres, the delivery rows, the key ceilings and the records of the digests in force. `Issuer` signs everything else, as token. A signature with no class is a token's.
+  2. **The order.** The message's length, then the window of the class, then the limiter, then the call. What one of them refuses was never asked, so it counts nothing as a failure and opens no window. A probe that finds no slot leaves the window as it was, and the next request is the probe.
+  3. **The bucket** holds one second's worth, so in any `t` seconds at most `rate` x (1 + `t`) requests are sent. An operator who sets the limit equal to a hard quota can pass it by a burst: the guide says to stay below. Each node has its own bucket, and a keys reload starts a new one, full. Reading the key at start and at a reload takes no slot.
+  4. **The minimum is 5.** The reserve is a fifth, at least 2, so 5 leaves 3 slots for tokens: what a start signs at once (the self-test's two signatures and the secret material), none of which waits. At 2 the token class would have nothing, and at 3 or 4 no server could start.
+  5. **Every request takes a slot**, a retry and the request after a credential read again included. When there is none for a retry, the signature ends with the error the service gave.
+  6. **The limiter's wait is inside the bound** of one signature (2,500 ms, and the audit log's signing budget). When the wait left less than one attempt's `timeout_ms` and no answer came in it, the result is `throttled` and opens no window: too little time was given to say that the service failed. The requests sent then are not in `signer_requests_total`.
+  7. **Tenant shares.** Each tenant earns credit at (unreserved rate) / tenants, up to one second of it, at least one slot. It starts with none, so registering again gains nothing. A tenant without credit may take only what the others' credit leaves, and gives up the part of a slot it had saved. The promise needs at least as many unreserved slots a second as tenants, and an audit log that signs no more than its reserve; above that, tenants with credit compete for what there is.
+  8. **Wiring the tenants is left to PR 9a** (or an earlier step that turns tenancy on). A tenant's signer is made by `state::external_issuer(config, section, metrics)`, called from `tenancy/keys.rs`, which passes neither the tenant's name nor anything shared but the metrics, so each would get a limiter, and the whole rate, of its own. Until then `max_signatures_per_second` is refused with `[tenancy.vault]`, at the start of tenancy (`TenancySection::check_enabled`) and by `POST /admin/keys/reload`. The step must: make one `Limiter` per connection and keep it over keys reloads; pass it and the tenant's name to `external_signer::vault::connect`, which takes `Limiter::share(name)`; give the default tenant's and the platform chain's signers shares of the same limiter; refuse, or warn about, a limit whose unreserved part is below the number of tenants; and then remove `config::check_signature_limit` and its two calls.
+  9. **`secret_material_path` has no config key yet.** `external_signer::secret::key_secret(issuer, path)` is the seam, and `state.rs` calls it with `None`. The first backend that PR 0 finds not deterministic adds the key to its own section (PR 6, PR 8 or PR 10) by setting `Backend::DETERMINISTIC` to `false`. The file is read by the rules of a private key file, holds 32 to 4,096 bytes, and is used as it is. A file set for a deterministic key is refused, as it would not be read.
+  10. **`signer_message_too_large`** is `400 invalid_scope` for a token, as the other tokens that would be too large (`ChainError::TooLarge`), and the exchange is recorded as refused. For a message of the audit log it is `500 server_error`: nobody's request can mend it. It is not a value of `signer_requests_total`, since the service is never asked.
+  11. `Retry-After: 1` is new on every `503 signer_unavailable`; there was no such header before.
+  12. The log lines keep their text and gain a `class` field.
+  13. **The core holds the pins and the bound.** `external_signer/pins.rs` holds `pin` and `Pinned`, whose fields are private to it, and `Signer::new` takes its keys only as a `Pinned`, so a backend cannot sign with a version it did not check. `Link::start` refuses a `timeout_ms` and `max_attempts` that let one signature wait more than 2,500 ms, whatever the backend's own check of its section let through.
+  14. **Known limits.** The slots of a root token's two signatures are taken one by one, so far past the limit most root tokens get one slot and fail on the second. An identity token or actor token that was already used is found out after the token is signed. The guide says to set `[limits] token_requests_per_minute` with the limit. On Postgres the record of the digests in force is signed inside its transaction, so the limiter's wait happens there too, inside the bound.
+  15. Each mutation was applied, the tests run, and the change reverted. Tests with no file named are unit tests of `external_signer`:
+
+      | Mutation | Tests that fail |
+      |---|---|
+      | Standard 4: a signature that does not verify is asked for again | `a_refusal_and_a_bad_signature_are_not_asked_again` |
+      | Standard 4: a `4xx` is asked for again | `a_refusal_and_a_bad_signature_are_not_asked_again`, `one_failed_request_is_retried` (`tests/vault_signer.rs`) |
+      | A `throttled` answer is asked for again | `a_throttled_service_closes_the_window_of_its_class`, `a_refusal_and_a_bad_signature_are_not_asked_again`, `a_vault_that_is_asked_too_often_is_not_asked_again` (`tests/vault_signer.rs`) |
+      | Vault's `429` is `unavailable` as before | `a_vault_that_is_asked_too_often_is_not_asked_again` (`tests/vault_signer.rs`) |
+      | Standard 5: both classes share one window | `a_failing_class_leaves_the_other_one_signing` and three more unit tests, `an_outage_of_one_class_leaves_the_other_signing` and two more (`tests/vault_signer.rs`) |
+      | `DetachedSigner` signs as token | `detached_signatures_are_of_the_audit_class`, `each_signature_is_asked_for_in_its_class` (`attenuo-token`) |
+      | Standard 6: a token signature waits for the bucket | `tokens_leave_the_reserve_and_are_refused_at_once`, `the_limiter_refuses_tokens_without_opening_a_window` and four more unit tests, `the_limit_holds_tokens_back_and_leaves_the_audit_log_its_part` (`tests/vault_signer.rs`) |
+      | Standard 6: the limiter's wait is added to the bound | `the_limiters_wait_is_part_of_the_bound`, `a_wait_that_leaves_too_little_time_opens_no_window` |
+      | Standard 6: an audit signature waits for a slot past its deadline | `an_audit_signature_waits_for_the_next_slot_and_not_past_its_deadline`, `the_limiters_wait_is_part_of_the_bound` and three more |
+      | The audit class has no reserve | `the_reserve_is_a_fifth_and_at_least_two`, `tokens_leave_the_reserve_and_are_refused_at_once`, `threads_together_never_get_more_than_the_rate` and six more |
+      | The audit reserve is lent to a tenant past its share | `a_tenant_at_its_share_leaves_the_others_theirs`, `the_reserve_is_a_fifth_and_at_least_two` and seven more |
+      | A tenant past its share takes another's credit | `a_tenant_at_its_share_leaves_the_others_theirs`, `signers_share_one_limiter` |
+      | A tenant that borrows a slot keeps what it had saved | `a_tenant_with_credit_gets_all_of_it` |
+      | A message that is too long opens the window | `a_message_too_long_counts_nothing` |
+      | A refusal by the limiter opens the window | `the_limiter_refuses_tokens_without_opening_a_window` and two more, `the_limit_holds_tokens_back_and_leaves_the_audit_log_its_part` (`tests/vault_signer.rs`) |
+      | An answer cut short by the limiter's wait opens the window | `a_wait_that_leaves_too_little_time_opens_no_window` |
+      | A probe without a slot leaves `probing` set | `a_probe_without_a_slot_leaves_the_next_one_to_probe` |
+      | A retry takes no slot | `a_retry_takes_a_slot`, `the_request_with_a_new_credential_takes_a_slot` |
+      | The request after a credential read again takes no slot | `the_request_with_a_new_credential_takes_a_slot` |
+      | A request the window refuses takes a slot | `a_probe_without_a_slot_leaves_the_next_one_to_probe` and seven more |
+      | A signer that is not deterministic is accepted without the file | `a_hedged_signer_needs_the_file` |
+      | A signer that says it is deterministic and is not passes the self-test | `a_hedged_signer_must_say_so_and_gives_no_secret_material` (`attenuo-token`) |
+      | The limit is accepted with `[tenancy.vault]`, at start | `the_enabled_checks` (`config::tenancy`) |
+      | The same, by a keys reload | `a_limit_the_tenants_do_not_share_is_refused` (`routes::keys`) |
+      | A limit below 5 is accepted | `the_section_is_checked_before_anything_is_read` |
+      | A field of `Pinned` is open to the other modules, or `Signer::new` takes bare versions | `a_pinned_key_is_made_by_pin_alone` |
+      | `pin` does not hold the signing version to `expected_kids` | `only_expected_kids_are_pinned`, `only_pinned_versions_are_trusted_and_the_signing_one_must_be` |
+      | `pin` trusts the other versions it does not find in `expected_kids` | the same two |
+      | The core starts with any wait | `no_backend_starts_with_a_longer_wait` |
+      | `/readyz` and the metrics take one class for the other | `signer_metrics_are_kept_by_class`, `an_outage_of_one_class_leaves_the_other_signing` (`tests/vault_signer.rs`) and three more |
 
 ### PR 3. Delegated token keys. Security review.
 
@@ -116,7 +166,7 @@ PR 12 (docs, runbooks, live runs) last
 
 ### PR 4. The audit key and the rollback guard. Security review.
 
-- **Scope.** An optional audit key per backend, wired at the `open_storage` seam; its public keys in `/.well-known/attenuo-audit-keys.json`, never in the token JWKS; `CheckpointKeys` and `check_external_audit_kids` over the audit set; a key history in the store (each signing `kid` and its source) and the start and reload refusing, for every key source, when a `kid` that signed as an external key is no longer trusted.
+- **Scope.** An optional audit key per backend, wired at the `open_storage` seam; its public keys in `/.well-known/attenuo-audit-keys.json`, never in the token JWKS; `CheckpointKeys` and `check_external_audit_kids` over the audit set; a key history in the store (each signing `kid` and its source) and the start and reload refusing, for every key source, when a `kid` that signed as an external key is no longer trusted. A setting for public keys that verify the audit chain only, `[issuer] previous_audit_key_paths`, for retired audit keys: they never join the JWKS for tokens.
 - **Tests.** Checkpoints signed by the audit key verify with `audit verify --jwks <audit set>`; a token signed by the audit key is refused; a move from Vault back to a file key that forgets the Vault keys is refused at start, and one that keeps them starts; a file-only history is not refused (today's behaviour).
 - **Mutations.** Standard 9; skip the history check for file keys when the `kid` signed as external.
 - **Must not break.** Deployments without an audit key: the same JWKS and checkpoint keys.
@@ -127,6 +177,53 @@ PR 12 (docs, runbooks, live runs) last
 - **Tests.** The AWS SigV4 vectors, moved; fake STS and container endpoint: refresh before expiry, the token file re-read, concurrent callers sharing one refresh, failures on `/readyz`; the extractor's edge cases and a fuzz target; plain HTTP refused off the allowed literal addresses; the egress refusal.
 - **Mutations.** Standard 7 and 8; read the token once at start; two concurrent refreshes.
 - **Must not break.** The S3 sink's requests byte for byte.
+- **As built.** Library code only: no config section names a cloud signer, so nothing in a running server builds a client or a provider, and `/readyz`, the config and the error codes are unchanged. `cloud/aws/sigv4.rs` holds the code moved from the S3 sink, which keeps its names by re-export. `cloud/http.rs` is a client bound to one endpoint; `cloud/aws/creds.rs` the provider; `cloud/aws/xml.rs` the reader of the STS answer, with the fuzz target `sts_credentials_xml`; `cloud::check_egress` the egress check. Tests: `tests/aws_credentials.rs` (a fake STS and container endpoint over HTTP on loopback), `tests/cloud_http_proxy.rs`, and the unit tests of each file. PR 6 fills `CredentialSettings` from its section, calls `check_egress` at start when tenancy is on, and shows `CredentialProvider::status` as `checks.signer_credentials`. Where the ADR left a detail open:
+  1. The refresh thread is the only code that asks for credentials after the start. Callers that need new ones wait for the refresh in progress and share its outcome. A failed refresh is tried again after 1 s, then after twice as long each time, up to 60 s. A refresh starts 1 s after the end of the one before it at the earliest, whatever that one gave, so callers cannot ask faster however short the credentials live. The start tries three times when the endpoint cannot be reached or answers `5xx` or `429`, or when STS answers `400` with `IDPCommunicationError`, `Throttling`, `ThrottlingException` or `RequestLimitExceeded`. A provider dropped during a refresh gives the request up and logs nothing.
+  2. The status follows the time left only, as ADR section 4 says: a failed refresh with more than 5 minutes left is a log line, and the status stays `ok`. Expired credentials are never handed out: when those of the last refresh have expired and it is too soon for another one, the caller gets an error of the kind `Expired`.
+  3. An answer whose `Expiration` has passed is refused. Credentials are refreshed at least every 12 hours, whatever their expiry.
+  4. `RoleSessionName`, which STS requires, is always `attenuo`. No `DurationSeconds` is sent, so sessions last the default 3,600 s.
+  5. The container source may have no token file, since ECS may give none. The members it reads (`AccessKeyId`, `SecretAccessKey`, `Token`, `Expiration`) are still unverified (ADR section 10).
+  6. A token file that others can read is taken, with a warning at start: Kubernetes chooses the mode of a projected token. The files of a static key must not be open to others.
+  7. `ca_pem_path` gives the only roots trusted for its endpoint, as for Vault. The credential endpoint has a setting of its own, apart from the one of the KMS endpoint.
+  8. Plain `http://`, and any request to a loopback address, never uses a proxy from the environment. Requests to an `https://` name may, through a tunnel the proxy cannot read.
+  9. The reader of the STS answer refuses `&` and `<!` anywhere in the document, and each of the four elements, and of the three around them, given twice or in any other place.
+  10. The egress check reads ranges as `egress_allow` does, and covers the IPv6 addresses too: `fd00:ec2::254` (AWS instance metadata) and `fd00:ec2::23` (EKS Pod Identity agent), both named in the source of the AWS SDK, and `fd20:ce::254` (Google Cloud metadata), as Google documents it. A range of NAT64 addresses is not read as the IPv4 addresses in it. Limit: the container source takes plain `http://` to the IPv4 addresses only, so it refuses `http://[fd00:ec2::23]`, and a cluster with IPv6 only cannot use Pod Identity with it.
+
+  Mutations, each applied, seen to fail the test named, and reverted:
+
+  | Mutation | Test that fails |
+  |---|---|
+  | Follow a redirect (standard 7) | `a_redirect_is_not_followed` |
+  | Take plain `http://` to any host (standard 7) | `plain_http_is_refused_off_the_literal_addresses_before_anything_is_read` and `plain_http_is_taken_to_the_listed_literal_addresses_only` |
+  | Take plain `http://` to `localhost` (standard 7) | `plain_http_is_refused_off_the_literal_addresses_before_anything_is_read` |
+  | Send a request that is not for the client's endpoint (standard 7) | `a_client_sends_to_its_own_endpoint_only` |
+  | Use the environment's proxy for plain `http://` (standard 7) | `requests_in_plain_http_or_to_loopback_do_not_use_the_environments_proxy` |
+  | Use the environment's proxy for `https://` to a loopback address (standard 7) | `requests_in_plain_http_or_to_loopback_do_not_use_the_environments_proxy` |
+  | Show the secret key in `Debug` (standard 8) | `no_secret_reaches_a_log_line_or_debug_output` |
+  | Show the path of the container's URL in the `Debug` of the settings | `no_secret_reaches_a_log_line_or_debug_output` |
+  | Log the web identity token (standard 8) | `no_secret_reaches_a_log_line_or_debug_output` |
+  | Pass on the JSON parser's message, which can quote the answer (standard 8) | `an_answer_that_is_not_credentials_is_refused_and_not_quoted` |
+  | Log the path of the container's URL (standard 8) | `no_secret_reaches_a_log_line_or_debug_output` |
+  | Show an answer's body in `Debug` (standard 8) | `a_secret_header_is_sensitive_and_its_error_does_not_quote_it` |
+  | Read the token file once at start | `a_refresh_comes_before_expiry_and_reads_the_token_file_again` |
+  | Let each waiting caller start a refresh of its own | `concurrent_callers_share_one_refresh` |
+  | Refresh at expiry instead of at two thirds | `a_refresh_comes_before_expiry_and_reads_the_token_file_again` |
+  | Hand out expired credentials | `failed_refreshes_show_as_expiring_then_failing` |
+  | Give the outcome of a refresh without checking that it is still valid | `expired_credentials_are_never_an_answer` |
+  | Hold the 1 s between refreshes only after a failed one | `credentials_that_live_shortly_do_not_let_callers_ask_more_often` and `expired_credentials_are_never_an_answer` |
+  | Read the count of refreshes after the lock is released | `a_refresh_that_ends_after_the_look_is_the_answer` |
+  | Go on with a refresh when the provider is dropped | `a_provider_dropped_during_a_refresh_ends_it` |
+  | Take each STS `400` as a refusal | `the_start_tries_again_only_what_may_pass` |
+  | Leave the wall clock, or the monotonic one, out of when a refresh is due (two mutations) | `a_refresh_is_due_when_either_clock_says_so` |
+  | Use `block_in_place` in a runtime of one thread | `connect_works_inside_a_runtime_of_one_thread` |
+  | Build the runtime before its thread starts | `a_thread_that_cannot_start_is_an_error` |
+  | Drop valid credentials when a refresh fails | `a_failed_refresh_leaves_long_lived_credentials_ok` |
+  | Leave `169.254.170.23`, `fd00:ec2::254`, `fd00:ec2::23` or `fd20:ce::254` out of the egress check (four mutations) | `egress_allow_must_not_cover_a_credential_address` |
+  | Accept an element given twice | `each_element_is_there_exactly_once` |
+  | Accept a second element around the four values | `each_element_around_the_values_is_there_once` |
+  | Take a JSON array as the container's answer | `an_answer_that_is_not_credentials_is_refused_and_not_quoted` |
+  | Accept an element in another place | `an_element_in_another_place_is_refused` |
+  | Accept an entity | `entities_doctype_cdata_and_comments_are_refused` |
 
 ### PR 6. `[issuer.aws_kms]`. Security review.
 
@@ -164,7 +261,7 @@ PR 12 (docs, runbooks, live runs) last
 
 ### PR 10. `[issuer.pkcs11]` behind the `pkcs11` feature (Linux). Security review.
 
-- **Scope.** `cryptoki`; open, check, hash and load one descriptor; key attribute checks; `CKM_EDDSA`; session pool; PIN file; delegated and direct modes; `[tenancy.pkcs11]`. `deny.toml` checked. A CI job with a software token if one supports Ed25519 (PR 0 or this PR finds out); otherwise this PR waits (ADR open question 5). `scripts/live-pkcs11-smoke.sh`.
+- **Scope.** `cryptoki`; open, check, hash and load one descriptor; key attribute checks; `CKM_EDDSA`, and AWS CloudHSM's own `CKM_CLOUDHSM_EDDSA`, chosen by a config key and never guessed; the module's limit on a message (16,000 bytes on CloudHSM) as `max_message`; session pool; PIN file; delegated and direct modes; `[tenancy.pkcs11]`. `deny.toml` checked. A CI job with a software token if one supports Ed25519 (PR 0 or this PR finds out); otherwise this PR waits (ADR open question 5). `scripts/live-pkcs11-smoke.sh`.
 - **Tests.** Signing and verification; a module replaced between open and load still loads the hashed file (the test swaps the path after open); a wrong digest refused before loading; an extractable key refused; a stuck call abandoned at the bound.
 - **Mutations.** Load by path after hashing; accept an extractable key; standard 1 to 3 and 6.
 - **Must not break.** The default build has no `cryptoki`, `libloading` or new `unsafe` (`cargo tree` check in CI).
@@ -198,6 +295,13 @@ PR 12 (docs, runbooks, live runs) last
 
 ### PR 12. Docs, runbooks and the live runs
 
-- **Scope.** The deploying guide gets one part per backend: key creation, the minimal key policy or IAM binding (with source restrictions), credentials, the `kid` pipeline, and three runbooks: file key to KMS (public key through `previous_key_paths` first, kept while the audit log needs it), back to a file key (what the guard of PR 4 refuses and how to satisfy it), and AWS rotation (new key, pin, reload, swap, public key to `previous_key_paths`, then disable). Capacity: quota, limiter settings, the measured latency and the cost table. The threat model's signer section. Each live script run once; the ADR's section 10 updated.
+- **Scope.** The deploying guide gets one part per backend: key creation, the minimal key policy or IAM binding (with source restrictions), credentials, the `kid` pipeline, and three runbooks: file key to KMS (public key through `previous_key_paths` first, kept while the audit log needs it), back to a file key (what the guard of PR 4 refuses and how to satisfy it), and AWS rotation (new key, pin, reload, swap, public key to the audit-only list of PR 4, then disable). Capacity: quota, limiter settings, the measured latency and the cost table. The threat model's signer section. Each live script run once; the ADR's section 10 updated.
 - **Tests.** `check-links.py`, `check-public-hygiene.py`.
 - **Must not break.** The docs build.
+
+### PR 13. Tokens signed directly by the key service, with ES256. Security review.
+
+- **Scope.** Opt-in: `token_signing = "direct"` on AWS KMS with an `ECC_NIST_P256` key for tokens, for organisations that allow no token key outside the KMS or an HSM. The design and the split into steps 13a to 13e are in [ADR-0047](../decisions/0047-tokens-signed-with-es256.md): verifiers first, then the issuer, then AWS, then PKCS#11 and Google Cloud KMS, and last the audit chain, which Azure and Google's HSM keys need. The audit chain stays Ed25519 on AWS.
+- **Why last.** A second algorithm touches the server, the proxy, both SDKs and `ou_sig`. The backends of PR 6, PR 8 and PR 10 can be used without it.
+- **Until then.** AWS CloudHSM through PR 10 is the one route on AWS with no token key outside an HSM, in non-FIPS mode only.
+- **Must not break.** A verifier that knows only Ed25519 refuses an ES256 token and does not guess. A server with an Ed25519 key issues the same bytes as before.

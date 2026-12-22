@@ -211,6 +211,8 @@ macro_rules! with_cases {
             audit_checkpoints_at_boundaries => cases::signed_log::checkpoints_at_boundaries, [SignedLog];
             audit_signer_down_at_a_boundary => cases::signed_log::signer_down_at_a_boundary, [SignedLog];
             audit_slack_only_for_eligible_records => cases::signed_log::slack_only_for_eligible_records, [SignedLog];
+            audit_prune_of_a_short_log => cases::signed_log::prune_of_a_short_log, [SignedLog];
+            audit_prune_with_a_head_that_is_not_json => cases::signed_log::prune_with_a_head_that_is_not_json, [SignedLog, RawEdit];
             audit_prune_and_anchors => cases::signed_log::prune_and_anchors, [SignedLog];
             audit_reads_clamp_to_the_anchor => cases::signed_log::reads_clamp_to_the_anchor, [SignedLog];
             audit_export_never_passes_the_head => cases::signed_log::export_never_passes_the_head, [SignedLog];

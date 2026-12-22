@@ -153,6 +153,27 @@ describe("parseJson", () => {
   });
 });
 
+describe("the nesting bound", () => {
+  const nested = (n: number): string => "[".repeat(n) + "]".repeat(n);
+
+  it("is 127 arrays and objects inside each other, as in the Rust and Python readers", () => {
+    for (const good of [nested(127), `${"[".repeat(127)}1${"]".repeat(127)}`]) {
+      expect(JSON.stringify(parseJson(good))).toBe(good);
+      expect(parseJsonValues(good + good)).toHaveLength(2);
+    }
+    for (const bad of [
+      nested(128),
+      `{"a":${nested(127)}}`,
+      `${"[".repeat(127)}{}`,
+      nested(60_000),
+    ]) {
+      expect(() => parseJson(bad)).toThrow("nested too deeply");
+      expect(() => parseJsonValues(`{}${bad}`)).toThrow("nested too deeply");
+    }
+    expect(parseJson(`"${"[".repeat(200)}"`)).toBe("[".repeat(200));
+  });
+});
+
 describe("parseJsonValues", () => {
   it("reads values written back to back, as S3 objects joined with cat are", () => {
     expect(parseJsonValues('{"a":1}{"b":[2]} {"c":null}\n')).toEqual([

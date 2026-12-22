@@ -1039,7 +1039,6 @@ describe.skipIf(!existsSync(GOLDEN))("shipped anchors in the golden files", () =
       "through_hash",
       "through_seq",
     ]);
-    expect(await parseShippedAnchors(["not json\n", '{"seq":1}\n'])).toEqual([]);
   });
 
   it("reports inconsistent anchor envelopes and counts a retried delivery once", async () => {
@@ -1105,6 +1104,16 @@ describe("shipped anchors", () => {
     [{ anchor: { through_seq: -1 } }, "`through_seq` must be a non-negative integer"],
   ])("refuses a value with an anchor member that is not a shipped anchor: %j", async (c, m) => {
     await expect(parseShippedAnchors([anchorLine(c)])).rejects.toThrow(m);
+  });
+
+  it("skips a line without an anchor, and refuses one that cannot be read", async () => {
+    expect(await parseShippedAnchors(["\n", '{"seq":1}\n'])).toEqual([]);
+    const deep = `{"anchor":${"[".repeat(127)}${"]".repeat(127)}}`;
+    for (const bad of ["not json", '{"anchor":1,"anchor":1}', deep]) {
+      const read = parseShippedAnchors(['{"seq":1}\n', bad]);
+      await expect(read).rejects.toThrow(ExportError);
+      await expect(read).rejects.toThrow("shipped anchors, line 2: ");
+    }
   });
 
   const anchorEnvelope = async (a: Obj): Promise<string> =>
