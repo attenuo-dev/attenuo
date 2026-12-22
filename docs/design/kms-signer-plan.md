@@ -1,6 +1,6 @@
 # Cloud KMS and HSM signers: plan
 
-- Status: proposed, with [ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md). Nothing here is built. Revised 2026-12-09 after an architecture review.
+- Status: proposed, with [ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md). Built: PR 1. Revised 2026-12-09 after an architecture review.
 - Date: 2026-12-09. Base: `main` at a5861082.
 - Shape: the KMS key signs the audit chain directly and certifies short-lived token keys made in memory; AWS KMS, Google Cloud KMS and PKCS#11 behind a backend-neutral core with priority classes and a rate limiter; hand-written HTTP clients; credentials from workload identity through one shared provider per connection.
 - Builds on: [ADR-0035](../decisions/0035-external-signer.md) and its Vault backend, [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) for tenant keys.
