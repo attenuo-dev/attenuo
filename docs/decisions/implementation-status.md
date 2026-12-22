@@ -44,7 +44,7 @@ The code is complete, but each of these ADRs says that facts written from memory
 | [0041](0041-cloud-kms-and-hsm-signers.md) | Cloud KMS and HSM signers | An operator cannot use a cloud KMS or an HSM: there is no `[issuer.aws_kms]` or `[issuer.gcp_kms]` section. The [plan](../design/kms-signer-plan.md) says which steps are merged. The ADR asks for a probe and a measurement before it is accepted. |
 | [0043](0043-removing-a-tenants-data.md) | Removing a tenant's data | Design only. It waits for the owner decisions in the ADR. The [plan](../design/tenant-removal-plan.md) has the steps. |
 | [0044](0044-usage-counts-per-tenant.md) | Usage counts per tenant | Design only. The ADR recommends building nothing until tenancy is on and someone needs the counts. The [plan](../design/usage-counts-plan.md) has the steps. |
-| [0045](0045-saml-and-scim-for-console-operators.md) | SAML and SCIM for console operators | Design only. It waits for the owner decisions in the ADR. The [plan](../design/saml-scim-plan.md) has the steps. |
+| [0045](0045-saml-and-scim-for-console-operators.md) | SAML and SCIM for console operators | The [bridge guide](../guides/console-saml-bridge.md) is written, with a test script. No code. The SCIM endpoint waits for the owner decisions in the ADR. The [plan](../design/saml-scim-plan.md) has the steps. |
 
 ## Keeping this page
 
