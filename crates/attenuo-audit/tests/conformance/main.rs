@@ -342,7 +342,6 @@ macro_rules! with_cases {
             key_rows_each_tenant_keeps_its_rows => cases::key_rows::each_tenant_keeps_its_rows, [];
             key_rows_a_second_handle_sees_them => cases::key_rows::a_second_handle_sees_them, [SecondHandle];
             key_rows_the_sealing_time_of_values_is_each_tenants_own => cases::key_rows::the_sealing_time_of_values_is_each_tenants_own, [];
-            key_rows_a_second_handle_sees_the_sealing_time => cases::key_rows::a_second_handle_sees_the_sealing_time, [SecondHandle];
             key_rows_a_row_not_of_the_stored_form_is_a_store_error => cases::key_rows::a_row_not_of_the_stored_form_is_a_store_error, [RawKeyRows];
             // The DPoP restart fence's node marker (beside the plan's items: a trait method of
             // every server store).

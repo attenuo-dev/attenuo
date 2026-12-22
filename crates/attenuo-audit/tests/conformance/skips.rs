@@ -381,11 +381,6 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
-        case: "key_rows_a_second_handle_sees_the_sealing_time",
-        reason: NO_SECOND_HANDLE,
-    },
-    Skip {
-        backend: "memory",
         case: "key_rows_a_row_not_of_the_stored_form_is_a_store_error",
         reason: NO_RAW_KEY_ROWS,
     },
@@ -402,11 +397,6 @@ pub const SKIPS: &[Skip] = &[
     Skip {
         backend: "sqlite-memory",
         case: "key_rows_a_second_handle_sees_them",
-        reason: NO_SECOND_HANDLE_IN_MEMORY,
-    },
-    Skip {
-        backend: "sqlite-memory",
-        case: "key_rows_a_second_handle_sees_the_sealing_time",
         reason: NO_SECOND_HANDLE_IN_MEMORY,
     },
     Skip {

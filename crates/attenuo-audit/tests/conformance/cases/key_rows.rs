@@ -344,7 +344,8 @@ pub fn each_tenant_keeps_its_rows(f: &dyn Factory) {
 }
 
 /// A second handle on the database (the next process, another pool connection) reads the
-/// rows the first wrote, and its claim and retire reach the first.
+/// rows the first wrote, and its claim and retire reach the first; so it is with the time the
+/// tenant's values were all sealed.
 pub fn a_second_handle_sees_them(f: &dyn Factory) {
     let name = f.name();
     let db = f.open();
@@ -376,6 +377,13 @@ pub fn a_second_handle_sees_them(f: &dyn Factory) {
         KeyRowState::Active,
         "{name}"
     );
+
+    // Since when the tenant's values are sealed: set through the first after the second read
+    // it unset.
+    assert_eq!(second.raw.values_sealed_at(&t).unwrap(), None, "{name}");
+    let at = datetime!(2026-12-10 12:00:00 UTC);
+    db.raw.set_values_sealed_at_for_tests(&t, Some(at)).unwrap();
+    assert_eq!(second.raw.values_sealed_at(&t).unwrap(), Some(at), "{name}");
 }
 
 /// A row changed behind the store into a form its own checks refuse (on SQLite a commitment
@@ -428,17 +436,4 @@ pub fn the_sealing_time_of_values_is_each_tenants_own(f: &dyn Factory) {
         assert_eq!(read(&theirs), Some(at), "{name}");
         assert_eq!(read(&platform), None, "{name}");
     }
-}
-
-/// A second handle on the database reads the time the first set, also when it read it unset
-/// before.
-pub fn a_second_handle_sees_the_sealing_time(f: &dyn Factory) {
-    let name = f.name();
-    let db = f.open();
-    let t = db.tenant.clone();
-    let second = f.open_second(&db);
-    assert_eq!(second.raw.values_sealed_at(&t).unwrap(), None, "{name}");
-    let at = datetime!(2026-12-10 12:00:00 UTC);
-    db.raw.set_values_sealed_at_for_tests(&t, Some(at)).unwrap();
-    assert_eq!(second.raw.values_sealed_at(&t).unwrap(), Some(at), "{name}");
 }
