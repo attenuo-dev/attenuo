@@ -1,6 +1,6 @@
 # Per-user upstream credentials: plan
 
-- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0 is done; no server code is built.
+- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0 and PR 1 are done: the proxy can ask a source for each request, and no configuration sets one yet, so nothing can be turned on.
 - Date: 2026-12-22. Base: `main` at c3649a6, schema 21.
 - Shape: the proxy asks a credential source for each request instead of reading one secret per upstream. The first source exchanges a statement signed by attenuo at the company's broker and stores nothing. The second uses a refresh token that the user gave by signing in once, stored sealed.
 - Builds on: [ADR-0030](../decisions/0030-upstream-credentials.md) (upstream credentials), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) section 11 (the lease check before a send), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) (tenants, egress, the OIDC code), [ADR-0040](../decisions/0040-customer-held-encryption-keys.md) (sealed values, step 2 only).
@@ -85,6 +85,62 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
   - the `DELETE` of a refused session and a refusal to an upstream request carry a credential of the same user, and fetch none.
 - **Mutations.** Standard 2 to 6, 8 and 9. Also: take the credential after `settle`; send the call again after a `401`; fetch after `recheck_before_forward` and call it a second time.
 - **Must not break.** All of `upstream_credential` tests, message for message. The proxy benchmark within noise for an upstream with a shared secret and for one with none.
+- **As built (2026-12-22).** The trait is `UserCredentialSource` (`crates/attenuo-proxy/src/user_credential.rs`), set with `ProxyConfig::with_user_credential_source`. `crates/attenuo-proxy/src/proxy/upstream.rs` holds the only way to a request to an upstream: an `Upstream` cannot send, the credential gate turns it into a `Caller` for the verified chain, and the source's answer turns that into a `Sender`, which builds every request. So a request without the user's credential cannot be written.
+
+  What differs from the plan, or was left open by it:
+  - The source is asked with a `CredentialKey` (upstream, URL, issuer, user key, agents) and not with the chain. The proxy makes the key from the chain in one place, and the source only says which value names the user. Each credential keeps the key it was made for. One with another key is not sent.
+  - The question "can this user be served" is `user_key` returning a value or none.
+  - The proxy counts a wait when the source reports one, and also when the source did not answer at once.
+  - The key names no tenant. A source serves the proxy of one tenant, so two tenants must not share one. PR 3 has to keep to that.
+  - The shared secret stays a kind of its own beside the source and is not an implementation of the trait. An upstream with both is refused by the builder, and is not mounted when the public fields were set by hand.
+  - The router finds a source by the name and URL its upstream had when the source was set. When no upstream has them (the public fields were changed afterwards), no upstream without a credential of its own is mounted, and an error log says why. An entry with the source's name but another URL is never mounted without a credential, and the builder refuses a source for a name that two upstreams have. Upstreams with a shared credential or a source of their own are mounted.
+  - A failure of the source after the decision costs what an unreachable upstream costs: the call stays charged and an approval stays used. The test uses an authorizer of its own that counts both, because the crate's `StaticAuthorizer` has no budget and no approval that is used up. The server's own counters are tested with a source once a configuration can set one (PR 2b).
+  - The proxy puts no time limit on the source. PR 2b bounds it (ADR section 4).
+  - A user's token may have 16 to 16,384 visible characters. PR 2b can set a lower limit.
+  - The rule that a user's credential goes only to an `https` or loopback URL is a start check of PR 2a.
+  - When the credential for a `DELETE` cannot be had, the session stays bound, so the client can try again.
+  - The new cause of `proxy_streams_ended_total` is `upstream_credential_expired`.
+
+  Mutations, each applied by hand, seen to fail and taken back. The number is that of section 2.
+
+  | Mutation | Failing tests |
+  |---|---|
+  | 2: send with no credential when the source fails | `a_source_that_fails_sends_nothing_and_keeps_no_id` |
+  | 2: send with no credential for a user the source does not serve | `a_user_the_source_does_not_serve_is_refused_before_the_body_is_read` |
+  | 3: ask the source before the decisions | `a_request_with_nothing_to_forward_asks_for_no_credential`, `a_batch_with_one_allowed_call_asks_once` |
+  | 3: ask the source also when nothing is left to forward | `a_request_with_nothing_to_forward_asks_for_no_credential` |
+  | 4: no lease check after a wait | `a_lease_revoked_while_the_source_fetches_stops_a_post`, `a_lease_revoked_while_the_source_fetches_stops_an_undecided_request`, `a_lease_revoked_while_waiting_for_anothers_fetch_stops_the_request` |
+  | 4: do not count a wait that only the source reports | `a_wait_counts_whether_the_source_says_so_or_not` |
+  | 4: do not count a wait that only the proxy sees | `a_wait_counts_whether_the_source_says_so_or_not` |
+  | 4: for `GET` and `DELETE`, get the credential after the second lease check | `a_lease_revoked_while_the_source_fetches_stops_an_undecided_request` |
+  | 5: let a user through whom the source does not serve, under the `sub` of the chain | `a_user_the_source_does_not_serve_is_refused_before_the_body_is_read` |
+  | 6: leave the issuer out of the key | `a_credential_made_for_any_other_key_is_not_sent`, `a_key_holds_what_the_chain_says_and_there_is_none_without_a_user_or_an_agent` |
+  | 6: take the user from the name of the agent | `five_thousand_mixed_calls_each_carry_their_own_credential` |
+  | 6: leave the agents out of the key | `five_thousand_mixed_calls_each_carry_their_own_credential` |
+  | 8: put the credential in the log line of a wrong one | `no_log_line_holds_a_users_credential_and_a_faulty_source_logs_once` |
+  | 9: search for nothing | `an_answer_that_carries_an_earlier_credential_is_withheld`, `the_credential_the_request_carried_is_always_searched_for` |
+  | 9: search only for the credential that was sent | `a_listen_stream_that_carries_a_newer_credential_is_cut`, `an_answer_that_carries_an_earlier_credential_is_withheld` |
+  | 9: search only for what the source lists | `the_credential_the_request_carried_is_always_searched_for` |
+  | 9: search for the list of another user | `an_answer_that_carries_an_earlier_credential_is_withheld` |
+  | 9: read the list once per stream | `a_listen_stream_that_carries_a_newer_credential_is_cut` |
+  | Take the credential after `settle` and `sending` | `a_source_that_fails_sends_nothing_and_keeps_no_id` |
+  | Send the call again after a `401` | `a_credential_the_upstream_refuses_is_reported_and_not_retried` |
+  | Fetch after `recheck_before_forward` and call it a second time | `a_lease_revoked_while_the_source_fetches_stops_a_post` |
+  | Send a credential made for another key | `a_credential_made_for_another_user_is_not_sent`, `a_credential_made_for_any_other_key_is_not_sent` |
+  | Do not tell the source about a `401` | `a_credential_the_upstream_refuses_is_reported_and_not_retried` |
+  | Do not tell the source about a `401` to the proxy's own `DELETE` | `a_credential_refused_on_the_delete_of_a_refused_session_is_reported` |
+  | Do not tell the source about a `401` to a refusal the proxy sent | `a_credential_refused_on_a_refusal_sent_to_the_upstream_is_reported` |
+  | Do not end a `GET` stream with its credential | `a_listen_stream_ends_with_its_credential_and_a_running_answer_does_not`, `the_end_of_the_credential_is_a_clean_end_on_time` |
+  | End a `POST` answer with the credential too | `a_listen_stream_ends_with_its_credential_and_a_running_answer_does_not` (20 of 20 runs) |
+  | Mount a second entry of a source's name without a credential, or one whose URL changed | `a_source_does_not_follow_its_upstreams_name_to_another_url` |
+  | Find a source by the name alone | `a_source_does_not_follow_its_upstreams_name_to_another_url` |
+  | Mount an upstream without a credential when a source names no upstream | `a_source_whose_upstream_was_renamed_leaves_none_open_without_a_credential`, `no_log_line_holds_a_users_credential_and_a_faulty_source_logs_once` |
+  | Send a user's credential through the proxy of the environment | `an_environment_proxy_never_sees_a_credential_for_http_or_loopback` |
+  | Log every credential made for another key at error level | `no_log_line_holds_a_users_credential_and_a_faulty_source_logs_once` |
+  | Decide the calls again when the source fails | `a_source_that_fails_keeps_the_charge_and_the_approval_used`, `a_source_that_fails_sends_nothing_and_keeps_no_id` |
+  | Requests attenuo sends itself keep the old credential, or carry none | `the_delete_of_a_refused_session_carries_a_credential_of_the_same_user`, `a_refusal_sent_to_the_upstream_carries_a_credential_of_the_same_user` |
+  | Leave the decision ids out of the error | `a_source_that_fails_sends_nothing_and_keeps_no_id` |
+  | Leave the kind of credential out of the record | `the_record_of_an_allowed_call_says_which_kind_of_credential` |
 
 ### PR 2a. Config and the assertion. Security-marked.
 

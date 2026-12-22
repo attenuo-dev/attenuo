@@ -3150,6 +3150,7 @@ fn append_synthetic(h: &Harness, n: usize) {
             tenant: None,
             tenancy: None,
             access: None,
+            encryption: None,
         };
         h.state.unscoped_audit().append(record).unwrap();
     }

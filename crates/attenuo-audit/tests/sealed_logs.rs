@@ -1,0 +1,1112 @@
+//! The golden exports of sealed logs (`testdata/sealed-logs/`), shared with the Python and
+//! TypeScript verifiers (ADR-0040 section 2). They are checked here without any key: a log
+//! sealed after a clear start, a tenant's sealed chain, an archive and the log pruned after it,
+//! and edits of them. `verdicts.json` holds what this crate answers for each file and edit, and
+//! `clear-after-sealed.json` the clear records that may follow a sealed entry and those that may
+//! not; the other suites must answer the same.
+//!
+//! Every byte is fixed (keys and nonces from fixed seeds, fixed ids and times), so a test here
+//! makes the files again and compares them with the committed ones.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use attenuo_audit::seal::{
+    IndexKey, KeyMaterial, OpenOnlyDek, RecordEnvelope, SealingDek, ENTRY_HASH_SEALED_VERSION,
+    KEY_LEN,
+};
+use attenuo_audit::sealed_log::{
+    clear_after_sealed, header_only_denial, header_only_revocation, header_record, key_record,
+    DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL,
+};
+use attenuo_audit::{
+    chain_of_export, checkpoint_line, entry_line, header_line, link_exports, parse_export,
+    verify_entries, verify_export_file_in, verify_export_in, verify_export_with, Anchor,
+    AuditEntry, ChainRef, Checkpoint, CheckpointKeys, ExportHeader, VerifyOptions,
+    ENTRY_HASH_VERSION, GENESIS_HASH, PRUNE_TOOL,
+};
+use attenuo_core::{jcs, Decision, DecisionRecord, EncryptionInfo, LeaseId, RecordKind, TenantId};
+use attenuo_token::{Issuer, IssuerConfig};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use common::record;
+use serde_json::{json, Value};
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+fn golden_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/sealed-logs")
+}
+
+/// The key that signs the checkpoints of the files, from a fixed seed. It signs nothing outside
+/// them.
+fn issuer() -> Issuer {
+    let mut der = hex::decode("302e020100300506032b657004220420").unwrap();
+    der.extend([31; 32]);
+    let pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        STANDARD.encode(der)
+    );
+    Issuer::from_pem(
+        IssuerConfig {
+            issuer: "https://attenuo.test".into(),
+            audience: "attenuo".into(),
+            max_depth: 4,
+            default_ttl: Duration::minutes(5),
+        },
+        &pem,
+    )
+    .unwrap()
+}
+
+fn jwks() -> Value {
+    let keys: Vec<Value> = issuer()
+        .trusted_public_keys()
+        .into_iter()
+        .map(|(kid, pem)| {
+            let b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+            let der = STANDARD.decode(b64).unwrap();
+            json!({"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig",
+                   "kid": kid, "x": URL_SAFE_NO_PAD.encode(&der[der.len() - 32..])})
+        })
+        .collect();
+    json!({ "keys": keys })
+}
+
+fn keys() -> CheckpointKeys {
+    CheckpointKeys::from_jwks(&jwks()).unwrap()
+}
+
+fn at(seconds: u64) -> OffsetDateTime {
+    time::macros::datetime!(2026-12-10 09:00 UTC) + Duration::seconds(seconds as i64)
+}
+
+fn id(n: u64) -> Uuid {
+    Uuid::from_u128(0x4000_8000_0000_0000_0000 + u128::from(n))
+}
+
+/// The `i`th ordinary record, with a fixed id and time.
+fn plain(i: u64) -> DecisionRecord {
+    let mut r = record(i as usize);
+    r.id = id(i);
+    r.at = at(i);
+    r
+}
+
+fn sha256(text: &str) -> [u8; 32] {
+    hex::decode(attenuo_core::digest::sha256_bytes(text.as_bytes()))
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+
+/// Key bytes from a seed: SHA-256 of its text.
+fn material(seed: &str) -> KeyMaterial {
+    let bytes: [u8; KEY_LEN] = sha256(seed);
+    KeyMaterial::from_bytes(Zeroizing::new(bytes))
+}
+
+fn acme() -> TenantId {
+    TenantId::parse("acme").unwrap()
+}
+
+const NODE: &str = "node-a/00000000000000000000000000000001";
+
+/// The keys of one tenant of the files: an index key `<tenant>-i1` and data keys `<tenant>-d<n>`,
+/// their nonces from the seeds `<dek> nonce <i>`.
+struct Keys {
+    tenant: &'static str,
+    index: IndexKey,
+}
+
+impl Keys {
+    fn new(tenant: &'static str) -> Self {
+        let ix = format!("{tenant}-i1");
+        let index = IndexKey::fixed_for_tests(tenant, &ix, material(&ix)).unwrap();
+        Self { tenant, index }
+    }
+
+    fn dek(&self, n: u64) -> SealingDek {
+        let id = format!("{}-d{n}", self.tenant);
+        let nonces = (0..8)
+            .map(|i| sha256(&format!("{id} nonce {i}"))[..12].try_into().unwrap())
+            .collect();
+        SealingDek::with_fixed_nonces(self.tenant, &id, material(&id), nonces).unwrap()
+    }
+}
+
+fn info(key_id: &str, commitment: String) -> EncryptionInfo {
+    EncryptionInfo {
+        key_id: key_id.to_owned(),
+        commitment,
+        kek_backend: "file".into(),
+        kek_ref: "keys/kek".into(),
+        kek_version: 1,
+        node: NODE.into(),
+        epoch: 1,
+    }
+}
+
+/// The record of `dek` taken into use, as entry `n`.
+fn dek_record(dek: &SealingDek, n: u64) -> DecisionRecord {
+    let info = info(dek.id(), dek.commitment().to_string());
+    key_record(
+        DEK_CREATED_TOOL,
+        info,
+        "urn:attenuo:admin:key-ring",
+        id(n),
+        at(n),
+    )
+}
+
+fn index_record(index: &IndexKey, n: u64) -> DecisionRecord {
+    let info = info(index.id(), index.commitment().to_string());
+    key_record(
+        INDEX_KEY_CREATED_TOOL,
+        info,
+        "urn:attenuo:admin:key-ring",
+        id(n),
+        at(n),
+    )
+}
+
+/// A chain as it is built: each record stamped for it and linked to the one before.
+struct Log {
+    chain: ChainRef,
+    entries: Vec<AuditEntry>,
+}
+
+impl Log {
+    fn new(chain: ChainRef) -> Self {
+        Self {
+            chain,
+            entries: Vec::new(),
+        }
+    }
+
+    fn stamp(&self, record: DecisionRecord) -> DecisionRecord {
+        DecisionRecord {
+            tenant: self.chain.tenant().map(|t| t.as_str().to_owned()),
+            ..record
+        }
+    }
+
+    fn clear(&mut self, record: DecisionRecord) -> &mut Self {
+        let record = self.stamp(record);
+        let next = AuditEntry::next_in(&self.chain, self.entries.last(), record);
+        self.entries.push(next);
+        self
+    }
+
+    fn seal(&mut self, dek: &SealingDek, index: &IndexKey, record: DecisionRecord) -> &mut Self {
+        let envelope = dek.seal_record(index, &self.stamp(record)).unwrap();
+        let next = AuditEntry::next_sealed_in(&self.chain, self.entries.last(), envelope).unwrap();
+        self.entries.push(next);
+        self
+    }
+
+    fn hash(&self, seq: u64) -> &str {
+        &self.entries[seq as usize - 1].entry_hash
+    }
+
+    fn cp(&self, seq: u64) -> Checkpoint {
+        let signer = issuer().detached_signer();
+        Checkpoint::sign_in(&signer, &self.chain, seq, self.hash(seq), at(200)).unwrap()
+    }
+
+    fn export(&self, from: u64, to: u64, anchor: Option<Anchor>, cps: &[u64]) -> String {
+        let header = ExportHeader::new_in(&self.chain, from, to, "2026-12-11T00:00:00Z".into())
+            .with_anchor(anchor);
+        let mut text = header_line(&header);
+        for e in &self.entries[from as usize - 1..to as usize] {
+            text.push_str(&entry_line(e));
+        }
+        for seq in cps {
+            text.push_str(&checkpoint_line(&self.cp(*seq)));
+        }
+        text
+    }
+}
+
+fn sha(text: &str) -> String {
+    attenuo_core::digest::sha256_bytes(text.as_bytes())
+}
+
+fn denial(n: u64) -> DecisionRecord {
+    let leases = vec![LeaseId("lease-1".into()), LeaseId("lease-2".into())];
+    header_only_denial(
+        RecordKind::Decision,
+        Some("lease-1".into()),
+        leases,
+        id(n),
+        at(n),
+    )
+}
+
+fn revocation(n: u64) -> DecisionRecord {
+    let leases = vec![LeaseId("lease-1".into())];
+    header_only_revocation("urn:attenuo:admin:alice", leases, id(n), at(n))
+}
+
+/// The default chain of the files: two clear records, the keys, then sealed records under two
+/// data keys, with the clear records that may stand between them. Its seq 11 is a sealed prune
+/// record through 5.
+fn default_log() -> Log {
+    let keys = Keys::new("default");
+    let (d1, d2) = (keys.dek(1), keys.dek(2));
+    let mut log = Log::new(ChainRef::default_chain());
+    log.clear(plain(1))
+        .clear(plain(2))
+        .clear(index_record(&keys.index, 3))
+        .clear(dek_record(&d1, 4))
+        .seal(&d1, &keys.index, plain(5))
+        .seal(&d1, &keys.index, plain(6))
+        .clear(denial(7))
+        .clear(revocation(8))
+        .clear(dek_record(&d2, 9))
+        .seal(&d2, &keys.index, plain(10));
+    let through = log.hash(5).to_owned();
+    let digest = sha(&log.export(1, 5, None, &[2, 5]));
+    let mut prune = revocation(11);
+    prune.kind = RecordKind::Admin;
+    prune.tool = PRUNE_TOOL.into();
+    prune.leases.clear();
+    prune.arguments_digest = attenuo_core::digest::sha256_json(&Anchor::prune_arguments(
+        5,
+        &through,
+        None,
+        Some(&digest),
+    ));
+    log.seal(&d2, &keys.index, prune);
+    log
+}
+
+fn tenant_log() -> Log {
+    let keys = Keys::new("acme");
+    let d1 = keys.dek(1);
+    let mut log = Log::new(ChainRef::of(&acme()));
+    log.clear(index_record(&keys.index, 1))
+        .clear(dek_record(&d1, 2))
+        .seal(&d1, &keys.index, plain(3))
+        .seal(&d1, &keys.index, plain(4))
+        .clear(denial(5));
+    log
+}
+
+/// The anchor of the default chain's prune through 5, its record at `prune_seq`.
+fn anchor(log: &Log, prune_seq: u64) -> Anchor {
+    Anchor::sign(
+        &issuer().detached_signer(),
+        5,
+        log.hash(5),
+        prune_seq,
+        log.hash(prune_seq),
+        None,
+        Some(sha(&log.export(1, 5, None, &[2, 5]))),
+        at(200),
+    )
+    .unwrap()
+}
+
+/// Every golden file but the two of verdicts, by name.
+fn files() -> BTreeMap<&'static str, String> {
+    let mut out = BTreeMap::new();
+    let log = default_log();
+    out.insert("sealed.jsonl", log.export(1, 11, None, &[2, 6, 11]));
+    out.insert("sealed-archive.jsonl", log.export(1, 5, None, &[2, 5]));
+    out.insert(
+        "sealed-pruned.jsonl",
+        log.export(6, 11, Some(anchor(&log, 11)), &[6, 11]),
+    );
+    // An anchor that names a sealed denial as its prune record.
+    let mut other = default_log();
+    other.entries.truncate(10);
+    out.insert(
+        "sealed-pruned-by-a-decision.jsonl",
+        other.export(6, 10, Some(anchor(&other, 10)), &[6, 10]),
+    );
+    // A clear record after the sealed ones, hashed and signed as if it belonged there.
+    let mut clear = default_log();
+    clear.clear(plain(12));
+    out.insert(
+        "clear-after-sealed.jsonl",
+        clear.export(1, 12, None, &[6, 12]),
+    );
+    let tenant = tenant_log();
+    out.insert("tenant-sealed.jsonl", tenant.export(1, 5, None, &[5]));
+    // The tenant's envelopes in the default chain: hashed for it, but they name the tenant.
+    let mut foreign = Log::new(ChainRef::default_chain());
+    let envelope = tenant.entries[2].envelope().unwrap().clone();
+    let next = AuditEntry::next_sealed_in(&foreign.chain, None, envelope).unwrap();
+    foreign.entries.push(next);
+    out.insert("sealed-of-a-tenant.jsonl", foreign.export(1, 1, None, &[1]));
+    out.insert("jwks.json", pretty(&jwks()));
+    out
+}
+
+/// One case of `verdicts.json`: a golden file with edits, and how it is read.
+struct Case {
+    name: &'static str,
+    file: &'static str,
+    /// Each text replaced once, its first occurrence.
+    replace: &'static [(&'static str, &'static str)],
+    /// Lines left out, by number from 1.
+    drop: &'static [usize],
+    /// The chain it is read as: `None` for the default chain.
+    chain: Option<&'static str>,
+    allow_unsigned_tail: bool,
+    /// An SDK may report the entry as a break where this crate refuses the file.
+    or_break: bool,
+}
+
+const SEALED: Case = Case {
+    name: "a log sealed after a clear start",
+    file: "sealed.jsonl",
+    replace: &[],
+    drop: &[],
+    chain: None,
+    allow_unsigned_tail: false,
+    or_break: false,
+};
+const TENANT: Case = Case {
+    name: "a tenant's sealed chain",
+    file: "tenant-sealed.jsonl",
+    chain: Some("acme"),
+    ..SEALED
+};
+/// The start of the first envelope of `sealed.jsonl`, up to its time.
+const AT: &str = r#""at":"2026-12-10T09:00:05Z","chain_id":"#;
+const ID: &str = r#""id":"00000000-0000-4000-8000-000000000005","ix""#;
+
+#[rustfmt::skip]
+const CASES: &[Case] = &[
+    SEALED,
+    TENANT,
+    Case { name: "an archive that ends sealed", file: "sealed-archive.jsonl", ..SEALED },
+    Case { name: "a sealed log after a prune", file: "sealed-pruned.jsonl", ..SEALED },
+    Case { name: "a window that starts sealed", replace: &[(r#""from":1"#, r#""from":5"#)], drop: &[2, 3, 4, 5, 13], ..SEALED },
+    Case { name: "a sealed log with no checkpoint", drop: &[13, 14, 15], allow_unsigned_tail: true, ..SEALED },
+    // The chain.
+    Case { name: "a clear record after a sealed one", file: "clear-after-sealed.jsonl", ..SEALED },
+    Case { name: "a sealed entry missing", drop: &[7], ..SEALED },
+    Case { name: "a sealed entry not signed", drop: &[15], ..SEALED },
+    Case { name: "a sealed decision as the prune record", file: "sealed-pruned-by-a-decision.jsonl", ..SEALED },
+    Case { name: "a tenant's envelope in the default chain", file: "sealed-of-a-tenant.jsonl", ..SEALED },
+    Case { name: "a tenant's sealed chain read as the default chain", chain: None, ..TENANT },
+    Case { name: "an envelope of another tenant", replace: &[(r#""tenant":"acme","tool":"t1:"#, r#""tenant":"beta","tool":"t1:"#)], ..TENANT },
+    Case { name: "an envelope without its tenant", replace: &[(r#""tenant":"acme","tool":"t1:"#, r#""tool":"t1:"#)], ..TENANT },
+    Case { name: "a data key's record altered", replace: &[(r#""kek_version":1"#, r#""kek_version":2"#)], ..SEALED },
+    // The clear header, each member it has.
+    Case { name: "the reason altered", replace: &[(r#""reason":"policy_deny","sealed""#, r#""reason":"policy_allow","sealed""#)], ..SEALED },
+    Case { name: "the decision altered", replace: &[(r#""decision":"deny","dek""#, r#""decision":"allow","dek""#)], ..SEALED },
+    Case { name: "the kind altered", replace: &[(r#""kind":"decision","leases":["l1","l2"],"nonce""#, r#""kind":"exchange","leases":["l1","l2"],"nonce""#)], ..SEALED },
+    Case { name: "the time altered", replace: &[(AT, r#""at":"2026-12-10T09:00:06Z","chain_id":"#)], ..SEALED },
+    Case { name: "the id altered", replace: &[(ID, r#""id":"00000000-0000-4000-8000-000000000099","ix""#)], ..SEALED },
+    Case { name: "the data key altered", replace: &[(r#""dek":"default-d1""#, r#""dek":"default-d2""#)], ..SEALED },
+    Case { name: "the index key altered", replace: &[(r#""ix":"default-i1""#, r#""ix":"default-i2""#)], ..SEALED },
+    Case { name: "the leases altered", replace: &[(r#""leases":["l1","l2"],"nonce""#, r#""leases":["l1","l9"],"nonce""#)], ..SEALED },
+    Case { name: "a tag altered", replace: &[(r#""server":"t1:9"#, r#""server":"t1:8"#)], ..SEALED },
+    Case { name: "the nonce altered", replace: &[(r#""nonce":"ljc7"#, r#""nonce":"ljc8"#)], ..SEALED },
+    Case { name: "the ciphertext altered", replace: &[(r#""ct":"3I6j"#, r#""ct":"3I6k"#)], ..SEALED },
+    // The clear start of the log.
+    Case { name: "a clear record with a member added", replace: &[(r#""record":{"#, r#""record":{"added":1,"#)], ..SEALED },
+    Case { name: "a clear record's time in another spelling", replace: &[(r#""at":"2026-12-10T09:00:01Z""#, r#""at":"2026-12-10T09:00:01+00:00""#)], ..SEALED },
+    // What is not an envelope.
+    Case { name: "an unknown sealed form", replace: &[("attenuo-sealed-record-v1", "attenuo-sealed-record-v2")], ..SEALED },
+    Case { name: "sealed is null", replace: &[(r#""sealed":"attenuo-sealed-record-v1""#, r#""sealed":null"#)], ..SEALED },
+    Case { name: "an unknown member of the envelope", replace: &[(r#""dek":"default-d1""#, r#""dek":"default-d1","extra":1"#)], ..SEALED },
+    Case { name: "an envelope with its session in the clear", replace: &[(r#""sealed":"attenuo-sealed-record-v1""#, r#""sealed":"attenuo-sealed-record-v1","session_id":"s""#)], ..SEALED },
+    Case { name: "an envelope without its data key", replace: &[(r#""dek":"default-d1","#, "")], ..SEALED },
+    Case { name: "an envelope without its reason", replace: &[(r#""reason":"policy_deny","sealed""#, r#""sealed""#)], ..SEALED },
+    Case { name: "a tag in capitals", replace: &[(r#""subject":"t1:"#, r#""subject":"T1:"#)], ..SEALED },
+    Case { name: "a subject in the clear", replace: &[(r#""subject":"t1:"#, r#""subject":"alice t1:"#)], ..SEALED },
+    Case { name: "a data key id with a space", replace: &[(r#""dek":"default-d1""#, r#""dek":"default d1""#)], ..SEALED },
+    Case { name: "a nonce with padding", replace: &[(r#"","reason":"policy_deny","sealed""#, r#"=","reason":"policy_deny","sealed""#)], ..SEALED },
+    Case { name: "a short nonce", replace: &[(r#""nonce":"ljc7EkRbDf_vRpKE""#, r#""nonce":"ljc7EkRbDf_v""#)], ..SEALED },
+    Case { name: "a tenant that is default", replace: &[(r#""tool":"t1:"#, r#""tenant":"default","tool":"t1:"#)], ..SEALED },
+    Case { name: "a tenant that is null", replace: &[(r#""tool":"t1:"#, r#""tenant":null,"tool":"t1:"#)], ..SEALED },
+    Case { name: "a time in another spelling", replace: &[(AT, r#""at":"2026-12-10T09:00:05+00:00","chain_id":"#)], ..SEALED },
+    Case { name: "a time with a zero at the end of its fraction", replace: &[(AT, r#""at":"2026-12-10T09:00:05.10Z","chain_id":"#)], ..SEALED },
+    Case { name: "a time on no day", replace: &[(AT, r#""at":"2026-02-29T09:00:05Z","chain_id":"#)], ..SEALED },
+    Case { name: "a time that is none", replace: &[(AT, r#""at":"yesterday","chain_id":"#)], ..SEALED },
+    Case { name: "an id in capitals", replace: &[(ID, r#""id":"ABCDEF00-0000-4000-8000-000000000005","ix""#)], ..SEALED },
+    Case { name: "an id that is none", replace: &[(ID, r#""id":"5","ix""#)], ..SEALED },
+    Case { name: "an unknown kind", replace: &[(r#""kind":"decision","leases":["l1","l2"],"nonce""#, r#""kind":"other","leases":["l1","l2"],"nonce""#)], ..SEALED },
+    Case { name: "an unknown decision", replace: &[(r#""decision":"deny","dek""#, r#""decision":"maybe","dek""#)], ..SEALED },
+    Case { name: "a member of the envelope twice", replace: &[(r#""decision":"deny","dek""#, r#""decision":"allow","decision":"deny","dek""#)], ..SEALED },
+    // Other spellings with the same canonical JSON, so the hashes stay right.
+    Case { name: "a key record's version with a fraction", replace: &[(r#""kek_version":1,"key_id":"default-d2""#, r#""kek_version":1.0,"key_id":"default-d2""#)], or_break: true, ..SEALED },
+    Case { name: "a key record's epoch with an exponent", replace: &[(D2_EPOCH, r#"ff7e94e218dcdafd3f46e435604faa8","epoch":1e0"#)], or_break: true, ..SEALED },
+    Case { name: "a denial's depth with a fraction", replace: &[(DENIED_DEPTH, r#""at":"2026-12-10T09:00:07Z","chain_depth":0.0"#)], or_break: true, ..SEALED },
+    Case { name: "a denial's depth below zero", replace: &[(DENIED_DEPTH, r#""at":"2026-12-10T09:00:07Z","chain_depth":-0"#)], or_break: true, ..SEALED },
+    Case { name: "a clear record's member twice", replace: &[(DENIED_DEPTH, r#""at":"2026-12-10T09:00:07Z","chain_depth":0,"chain_depth":0"#)], ..SEALED },
+    Case { name: "a clear record as a text in a reserved member", replace: &[(r#""record":{"agents":[],"arguments_digest":"","at":"2026-12-10T09:00:07Z""#, r#""record":{"$serde_json::private::RawValue":"{}"},"was":{"agents":[],"arguments_digest":"","at":"2026-12-10T09:00:07Z""#)], or_break: true, ..SEALED },
+    Case { name: "a list as a text in a reserved member", replace: &[(r#""leases":["lease-1","lease-2"]"#, r#""leases":{"$serde_json::private::RawValue":"[\"lease-1\",\"lease-2\"]"}"#)], or_break: true, ..SEALED },
+    // Half of a surrogate pair, which has no canonical JSON.
+    Case { name: "a denial's chain id that is no text", replace: &[(r#""chain_id":"lease-1","decision":"deny","id":"00000000-0000-4000-8000-000000000007""#, r#""chain_id":"\ud800","decision":"deny","id":"00000000-0000-4000-8000-000000000007""#)], or_break: true, ..SEALED },
+    Case { name: "an envelope's reason that is no text", replace: &[(r#""reason":"policy_deny","sealed""#, r#""reason":"\ud800","sealed""#)], or_break: true, ..SEALED },
+];
+/// The depth of the first denial with no key, and the end of the commitment and the epoch of the
+/// second data key's record, in `sealed.jsonl`.
+const DENIED_DEPTH: &str = r#""at":"2026-12-10T09:00:07Z","chain_depth":0"#;
+const D2_EPOCH: &str = r#"ff7e94e218dcdafd3f46e435604faa8","epoch":1"#;
+
+fn edited(c: &Case, files: &BTreeMap<&str, String>) -> String {
+    let mut text = files[c.file].clone();
+    for (from, to) in c.replace {
+        assert!(text.contains(from), "{}: {from} is not in the file", c.name);
+        text = text.replacen(from, to, 1);
+    }
+    text.lines()
+        .enumerate()
+        .filter(|(i, _)| !c.drop.contains(&(i + 1)))
+        .map(|(_, l)| format!("{l}\n"))
+        .collect()
+}
+
+/// What this crate answers for a case: its report, or the error's text.
+fn verdict(c: &Case, files: &BTreeMap<&str, String>) -> Result<Value, String> {
+    let expected = c.chain.map(|n| TenantId::parse(n).unwrap());
+    let text = edited(c, files);
+    let options = VerifyOptions {
+        allow_unsigned_tail: c.allow_unsigned_tail,
+    };
+    let run = || {
+        let export = parse_export(&text)?;
+        let chain = chain_of_export(&export, expected.as_ref())?;
+        let report = verify_export_in(&chain, &export, &keys(), options)?;
+        // The reader that streams the file answers the same.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.jsonl");
+        std::fs::write(&path, &text).unwrap();
+        let streamed = verify_export_file_in(&chain, &path, &keys(), options)?;
+        assert_eq!(streamed.report, report, "{}", c.name);
+        Ok::<_, attenuo_audit::AuditError>(report)
+    };
+    run()
+        .map(|r| {
+            let mut v = serde_json::to_value(r).unwrap();
+            // The other suites do not report it.
+            v.as_object_mut().unwrap().remove("widest_checkpoint_gap");
+            v
+        })
+        .map_err(|e| e.to_string())
+}
+
+fn verdicts(files: &BTreeMap<&str, String>) -> String {
+    let cases: Vec<Value> = CASES
+        .iter()
+        .map(|c| {
+            let (report, error) = match verdict(c, files) {
+                Ok(r) => (r, Value::Null),
+                Err(e) => (Value::Null, json!(e)),
+            };
+            json!({
+                "name": c.name,
+                "file": c.file,
+                "replace": c.replace,
+                "drop_lines": c.drop,
+                "chain": c.chain,
+                "allow_unsigned_tail": c.allow_unsigned_tail,
+                "report": report,
+                "error": error,
+                "or_break": c.or_break,
+            })
+        })
+        .collect();
+    pretty(&json!({ "cases": cases }))
+}
+
+/// The entry hash of a stored record, straight from the ADR's text: SHA-256 of the canonical
+/// JSON of `[version, seq, prev_hash, record]`.
+fn spec_hash(version: &str, seq: u64, prev: &str, record: &Value) -> String {
+    sha(&jcs::to_string(&json!([version, seq, prev, record])).unwrap())
+}
+
+/// The clear records that may follow a sealed entry, and edits of them that may not: each with
+/// the members set (or, for `null`, taken out) that make it another record.
+fn clear_records() -> Vec<(String, Value, bool)> {
+    let keys = Keys::new("default");
+    let dek = serde_json::to_value(dek_record(&keys.dek(1), 1)).unwrap();
+    let index = serde_json::to_value(index_record(&keys.index, 2)).unwrap();
+    let denied = serde_json::to_value(denial(3)).unwrap();
+    let revoked = serde_json::to_value(revocation(4)).unwrap();
+    let mut out: Vec<(String, Value, bool)> = Vec::new();
+    fn edit(record: &Value, edits: &[(&str, Value)]) -> Value {
+        let mut r = record.clone();
+        for (path, v) in edits {
+            let (parent, name) = path.rsplit_once('/').unwrap();
+            let members = r.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+            if v.is_null() {
+                assert!(members.remove(name).is_some(), "{path}");
+            } else {
+                members.insert(name.into(), v.clone());
+            }
+        }
+        r
+    }
+    // An edit of a key record's member `encryption`, its digest made again.
+    let key = |edits: &[(&str, Value)]| {
+        let r = edit(&dek, edits);
+        let digest = sha(&jcs::to_string(&r["encryption"]).unwrap());
+        edit(&r, &[("/arguments_digest", json!(digest))])
+    };
+    let mut push = |name: &str, r: Value, may: bool| out.push((name.to_owned(), r, may));
+    push("a data key's record", dek.clone(), true);
+    push("an index key's record", index.clone(), true);
+    push("a denial with no key", denied.clone(), true);
+    push("a revocation with no key", revoked.clone(), true);
+    for (name, path, value) in [
+        (
+            "by the admin token",
+            "/originating_subject",
+            json!("urn:attenuo:admin"),
+        ),
+        (
+            "of another time",
+            "/at",
+            json!("2026-12-10T09:00:00.123456789+05:30"),
+        ),
+    ] {
+        push(
+            &format!("a data key's record {name}"),
+            edit(&dek, &[(path, value)]),
+            true,
+        );
+    }
+    push(
+        "a key record of another version and epoch",
+        key(&[
+            ("/encryption/kek_version", json!(4_294_967_295_u64)),
+            ("/encryption/epoch", json!(9_007_199_254_740_991_u64)),
+        ]),
+        true,
+    );
+    push(
+        "a key record with a long reference",
+        key(&[("/encryption/kek_ref", json!("\u{1f511}".repeat(512)))]),
+        true,
+    );
+    push(
+        "a denied exchange with no key",
+        edit(&denied, &[("/kind", json!("exchange"))]),
+        true,
+    );
+    push(
+        "a denial with no lease and no chain",
+        edit(
+            &denied,
+            &[("/leases", json!([])), ("/chain_id", Value::Null)],
+        ),
+        true,
+    );
+
+    push(
+        "an ordinary record",
+        serde_json::to_value(plain(9)).unwrap(),
+        false,
+    );
+    let admin = edit(&dek, &[("/encryption", Value::Null)]);
+    push("a key record without its key", admin.clone(), false);
+    push(
+        "another admin record",
+        edit(&admin, &[("/tool", json!("admin.policies.reload"))]),
+        false,
+    );
+    for (name, path, value) in [
+        ("of another tool", "/tool", json!("encryption.other")),
+        (
+            "of a tool whose form is not fixed yet",
+            "/tool",
+            json!("encryption.rewrap"),
+        ),
+        ("of another server", "/server", json!("github")),
+        ("denied", "/decision", json!("deny")),
+        ("of another reason", "/reason", json!("policy_allow")),
+        ("of another kind", "/kind", json!("decision")),
+        ("of a user", "/originating_subject", json!("alice")),
+        (
+            "of a subject that only starts as the admin's",
+            "/originating_subject",
+            json!("urn:attenuo:administrator"),
+        ),
+        (
+            "of an admin with no name",
+            "/originating_subject",
+            json!("urn:attenuo:admin:"),
+        ),
+        (
+            "of an admin with a text for a name",
+            "/originating_subject",
+            json!("urn:attenuo:admin:a b"),
+        ),
+        ("with an agent", "/agents", json!(["planner"])),
+        ("with a depth", "/chain_depth", json!(1)),
+        (
+            "with a chain digest",
+            "/chain_digest",
+            json!("00".repeat(32)),
+        ),
+        ("with a chain id", "/chain_id", json!("lease-1")),
+        ("with a lease", "/leases", json!(["lease-1"])),
+        ("with a session", "/session_id", json!("s")),
+        ("with a policy", "/policy_ids", json!(["p"])),
+        (
+            "with an access",
+            "/access",
+            json!({"tenant": "acme", "reason": "a text", "expires_at": "2026-12-10T09:00:00Z", "tenant_record_id": id(1), "platform_record_id": id(2)}),
+        ),
+        ("with a member no record has", "/note", json!("a text")),
+        (
+            "with another digest",
+            "/arguments_digest",
+            json!("00".repeat(32)),
+        ),
+    ] {
+        push(
+            &format!("a key record {name}"),
+            edit(&dek, &[(path, value)]),
+            false,
+        );
+    }
+    for (name, path, value) in [
+        ("a member more", "/encryption/note", json!("a text")),
+        ("no node", "/encryption/node", Value::Null),
+        (
+            "a node of another form",
+            "/encryption/node",
+            json!("node-a"),
+        ),
+        (
+            "a text as its key id",
+            "/encryption/key_id",
+            json!("a text"),
+        ),
+        ("no key id", "/encryption/key_id", json!("")),
+        ("a long key id", "/encryption/key_id", json!("k".repeat(65))),
+        (
+            "a commitment in capitals",
+            "/encryption/commitment",
+            json!("AB".repeat(32)),
+        ),
+        (
+            "a short commitment",
+            "/encryption/commitment",
+            json!("ab".repeat(31)),
+        ),
+        (
+            "a backend in capitals",
+            "/encryption/kek_backend",
+            json!("File"),
+        ),
+        ("an empty reference", "/encryption/kek_ref", json!("")),
+        (
+            "too long a reference",
+            "/encryption/kek_ref",
+            json!("k".repeat(513)),
+        ),
+        (
+            "a reference with a NUL",
+            "/encryption/kek_ref",
+            json!("a\u{0}b"),
+        ),
+        ("version 0", "/encryption/kek_version", json!(0)),
+        (
+            "an epoch past what every reader holds",
+            "/encryption/epoch",
+            json!(9_007_199_254_740_992_u64),
+        ),
+    ] {
+        push(
+            &format!("a key record with {name}"),
+            key(&[(path, value)]),
+            false,
+        );
+    }
+    for (name, path, value) in [
+        ("of another reason", "/reason", json!("policy_deny")),
+        ("that allows", "/decision", json!("allow")),
+        ("with a subject", "/originating_subject", json!("alice")),
+        ("with an agent", "/agents", json!(["planner"])),
+        ("with a depth", "/chain_depth", json!(2)),
+        (
+            "with a chain digest",
+            "/chain_digest",
+            json!("00".repeat(32)),
+        ),
+        ("with a server", "/server", json!("github")),
+        ("with a tool", "/tool", json!("create_issue")),
+        (
+            "with a digest of its arguments",
+            "/arguments_digest",
+            json!("00".repeat(32)),
+        ),
+        ("with a session", "/session_id", json!("s")),
+        ("with a policy", "/policy_ids", json!(["p"])),
+        ("with the record it is about", "/decision_id", json!(id(1))),
+        ("with a member no record has", "/note", json!("a text")),
+    ] {
+        push(
+            &format!("a denial with no key {name}"),
+            edit(&denied, &[(path, value)]),
+            false,
+        );
+    }
+    for (name, path, value) in [
+        ("of another tool", "/tool", json!("admin.keys.reload")),
+        ("of another server", "/server", json!("github")),
+        ("of another reason", "/reason", json!("a text")),
+        ("of another kind", "/kind", json!("admin")),
+        ("by a user", "/originating_subject", json!("alice")),
+        ("by no one", "/originating_subject", json!("")),
+        ("with an agent", "/agents", json!(["planner"])),
+        (
+            "with a digest of its arguments",
+            "/arguments_digest",
+            json!("00".repeat(32)),
+        ),
+        ("with a chain id", "/chain_id", json!("lease-1")),
+        ("with a policy", "/policy_ids", json!(["p"])),
+    ] {
+        push(
+            &format!("a revocation with no key {name}"),
+            edit(&revoked, &[(path, value)]),
+            false,
+        );
+    }
+    out
+}
+
+/// The entries every case of `clear-after-sealed.json` starts with: the keys, then a sealed one.
+fn before() -> Log {
+    let keys = Keys::new("default");
+    let dek = keys.dek(1);
+    let mut log = Log::new(ChainRef::default_chain());
+    log.clear(index_record(&keys.index, 1))
+        .clear(dek_record(&dek, 2))
+        .seal(&dek, &keys.index, plain(3));
+    log
+}
+
+fn clear_after_sealed_file() -> String {
+    let entries: Vec<Value> = before()
+        .entries
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap())
+        .collect();
+    let cases: Vec<Value> = clear_records()
+        .into_iter()
+        .map(|(name, record, may)| json!({"name": name, "record": record, "may_follow": may}))
+        .collect();
+    pretty(&json!({"entries": entries, "cases": cases}))
+}
+
+/// The text of a JSON value with the members of every object in the order of their names, the
+/// same in a build of this crate alone and in one of the workspace (where another crate turns
+/// `serde_json`'s `preserve_order` on).
+fn pretty(value: &Value) -> String {
+    fn sorted(value: &Value) -> Value {
+        match value {
+            Value::Object(members) => {
+                let mut names: Vec<&String> = members.keys().collect();
+                names.sort();
+                Value::Object(
+                    names
+                        .into_iter()
+                        .map(|n| (n.clone(), sorted(&members[n])))
+                        .collect(),
+                )
+            }
+            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+            other => other.clone(),
+        }
+    }
+    serde_json::to_string_pretty(&sorted(value)).unwrap() + "\n"
+}
+
+/// Writes `testdata/sealed-logs/`. Run it with `cargo test -p attenuo-audit --test sealed_logs
+/// write_sealed_log_files -- --ignored` after a change of the formats or of the cases, then
+/// commit the files.
+#[test]
+#[ignore = "writes the golden files; run by hand"]
+fn write_sealed_log_files() {
+    let dir = golden_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = files();
+    for (name, text) in &files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    std::fs::write(dir.join("verdicts.json"), verdicts(&files)).unwrap();
+    std::fs::write(
+        dir.join("clear-after-sealed.json"),
+        clear_after_sealed_file(),
+    )
+    .unwrap();
+}
+
+/// The committed files and verdicts are the ones this crate makes now, byte for byte.
+#[test]
+fn the_sealed_log_files_are_current() {
+    let read = |n: &str| std::fs::read_to_string(golden_dir().join(n)).unwrap();
+    let files = files();
+    for (name, text) in &files {
+        assert_eq!(read(name), *text, "{name}");
+    }
+    assert_eq!(read("verdicts.json"), verdicts(&files));
+    assert_eq!(read("clear-after-sealed.json"), clear_after_sealed_file());
+}
+
+/// The cases that verify are these and no other, and each says how many of its entries are
+/// sealed.
+#[test]
+fn only_the_honest_files_verify() {
+    let files = files();
+    let ok: Vec<(&str, u64)> = CASES
+        .iter()
+        .filter_map(|c| Some((c.name, verdict(c, &files).ok()?)))
+        .filter(|(_, r)| r["ok"] == true)
+        .map(|(name, r)| (name, r["sealed_entries"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        ok,
+        [
+            ("a log sealed after a clear start", 4),
+            ("a tenant's sealed chain", 2),
+            ("an archive that ends sealed", 1),
+            ("a sealed log after a prune", 3),
+            ("a window that starts sealed", 4),
+            ("a sealed log with no checkpoint", 4),
+        ]
+    );
+}
+
+/// An edit that leaves an envelope breaks the chain at its entry; one that does not leave an
+/// envelope is refused as the file is read.
+#[test]
+fn an_edited_envelope_breaks_the_chain_or_is_refused() {
+    let files = files();
+    for (name, seq) in [
+        ("a clear record after a sealed one", 12),
+        ("a tenant's envelope in the default chain", 1),
+        ("an envelope of another tenant", 3),
+        ("the reason altered", 5),
+        ("the decision altered", 5),
+        ("the time altered", 5),
+        ("the id altered", 5),
+        ("the data key altered", 5),
+        ("the index key altered", 5),
+    ] {
+        let c = CASES.iter().find(|c| c.name == name).unwrap();
+        let r = verdict(c, &files).unwrap();
+        assert_eq!(
+            (&r["ok"], &r["first_bad_seq"]),
+            (&json!(false), &json!(seq)),
+            "{name}: {r}"
+        );
+    }
+    for (name, why) in [
+        ("an unknown sealed form", "unknown sealed format"),
+        ("sealed is null", "unknown sealed format"),
+        (
+            "an unknown member of the envelope",
+            "not a sealed envelope: members",
+        ),
+        ("a tag in capitals", "not a sealed envelope: tag"),
+        ("a tenant that is null", "not in canonical form"),
+        ("a time in another spelling", "not a sealed envelope: at"),
+        ("an id in capitals", "not a sealed envelope: id"),
+        ("an unknown kind", "not a sealed envelope: kind"),
+        ("an unknown decision", "not a sealed envelope: decision"),
+    ] {
+        let c = CASES.iter().find(|c| c.name == name).unwrap();
+        let e = verdict(c, &files).unwrap_err();
+        assert!(e.contains(why), "{name}: {e}");
+    }
+}
+
+/// After a sealed entry, a clear record passes only when it is one of the two kinds that may
+/// follow, member for member. Each record here has the hash and the link its place needs, so
+/// only the rule can refuse it. Before any sealed entry every one of them passes that a store
+/// writes.
+#[test]
+fn a_clear_record_after_a_sealed_one_is_of_a_fixed_form() {
+    let log = before();
+    let run = |entries: &[Value]| {
+        let last = entries.last().unwrap()["seq"].as_u64().unwrap();
+        let header = ExportHeader::new_in(&log.chain, 1, last, "2026-12-11T00:00:00Z".into());
+        let whole = json!({"header": header, "entries": entries, "checkpoints": []});
+        let options = VerifyOptions {
+            allow_unsigned_tail: true,
+        };
+        verify_export_with(&parse_export(&whole.to_string())?, &keys(), options)
+    };
+    let entry = |seq: u64, prev: &str, record: &Value| {
+        let hash = spec_hash(ENTRY_HASH_VERSION, seq, prev, record);
+        json!({"seq": seq, "prev_hash": prev, "record": record, "entry_hash": hash})
+    };
+    let sealed: Vec<Value> = log
+        .entries
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap())
+        .collect();
+    let mut seen = (0, 0);
+    for (name, record, may) in clear_records() {
+        let mut entries = sealed.clone();
+        entries.push(entry(4, log.hash(3), &record));
+        // A key record without a member does not decode at all.
+        let Ok(r) = run(&entries) else {
+            assert_eq!(name, "a key record with no node");
+            continue;
+        };
+        assert_eq!(r.report.ok, may, "{name}");
+        assert_eq!(r.report.first_bad_seq, (!may).then_some(4), "{name}");
+        // The rule alone, on what a store can hold: a record that decodes to these bytes.
+        let decoded: DecisionRecord = serde_json::from_value(record.clone()).unwrap();
+        let whole = serde_json::to_value(&decoded).unwrap() == record;
+        assert_eq!(clear_after_sealed(&decoded) && whole, may, "{name}");
+        let first = run(&[entry(1, GENESIS_HASH, &record)]).unwrap();
+        assert_eq!(first.report.ok, whole, "{name}");
+        if may {
+            seen.0 += 1;
+        } else {
+            seen.1 += 1;
+        }
+    }
+    assert!(seen.0 >= 9 && seen.1 >= 50, "{seen:?}");
+}
+
+/// The rule holds over a whole log, not for the entry right after a sealed one only.
+#[test]
+fn a_clear_record_is_refused_however_long_after_a_sealed_one() {
+    let mut log = before();
+    log.clear(denial(4)).clear(revocation(5)).clear(denial(6));
+    let verify = |log: &Log| verify_entries(log.entries.iter().cloned().map(Ok)).unwrap();
+    assert!(verify(&log).ok);
+    log.clear(plain(7));
+    assert_eq!(verify(&log).first_bad_seq, Some(7));
+}
+
+/// Each form of a record has its own hash: an envelope under the clear construction, or a
+/// clear record under the sealed one, does not hold together.
+#[test]
+fn a_hash_of_the_other_construction_never_matches() {
+    let log = before();
+    for (i, own, other) in [
+        (0, ENTRY_HASH_VERSION, ENTRY_HASH_SEALED_VERSION),
+        (2, ENTRY_HASH_SEALED_VERSION, ENTRY_HASH_VERSION),
+    ] {
+        let e = &log.entries[i];
+        assert!(e.hash_matches());
+        let mut v = serde_json::to_value(e).unwrap();
+        let hash = |version| spec_hash(version, e.seq, &e.prev_hash, &v["record"]);
+        assert_eq!(hash(own), e.entry_hash);
+        let swapped = hash(other);
+        v["entry_hash"] = json!(swapped);
+        let read: AuditEntry = serde_json::from_value(v).unwrap();
+        assert!(!read.hash_matches());
+    }
+}
+
+/// An entry reads back as it was written, and says what its header says: the record's clear
+/// members, tags for the names, nothing of the rest. A change of that record without the
+/// envelope is found.
+#[test]
+fn a_sealed_entry_says_what_its_header_says() {
+    let log = default_log();
+    let e = &log.entries[4];
+    let text = serde_json::to_string(e).unwrap();
+    let back: AuditEntry = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, *e);
+    assert_eq!(serde_json::to_string(&back).unwrap(), text);
+    let envelope = e.envelope().unwrap();
+    assert_eq!(e.stored_json(), envelope.to_json());
+    assert_eq!(RecordEnvelope::parse(&e.stored_json()).unwrap(), *envelope);
+    let whole = plain(5);
+    let keys = Keys::new("default");
+    let dek = keys.dek(1);
+    let opener =
+        OpenOnlyDek::new("default", dek.id(), material(dek.id()), &dek.commitment()).unwrap();
+    assert_eq!(opener.open_record(&keys.index, envelope).unwrap(), whole);
+
+    let r = &e.record;
+    assert_eq!(*r, header_record(envelope.header()).unwrap());
+    assert_eq!(
+        (
+            r.id,
+            r.at,
+            r.kind,
+            &r.decision,
+            &r.reason,
+            &r.chain_id,
+            &r.leases,
+            &r.tenant
+        ),
+        (
+            whole.id,
+            whole.at,
+            whole.kind,
+            &whole.decision,
+            &whole.reason,
+            &whole.chain_id,
+            &whole.leases,
+            &whole.tenant
+        )
+    );
+    assert_eq!(r.decision, Decision::Deny);
+    for name in [&r.originating_subject, &r.server, &r.tool, &r.agents[0].0] {
+        assert!(name.starts_with("t1:"), "{name}");
+    }
+    assert_eq!(r.agents.len(), whole.agents.len());
+    assert_eq!(
+        (
+            r.chain_depth,
+            r.chain_digest.as_str(),
+            r.arguments_digest.as_str(),
+            &r.session_id,
+            r.policy_ids.len()
+        ),
+        (0, "", "", &None, 0)
+    );
+    for hidden in ["alice", "github", "create_issue", "sess-"] {
+        assert!(!text.contains(hidden), "{hidden}: {text}");
+    }
+    let mut changed = e.clone();
+    assert!(changed.hash_matches());
+    changed.record.reason = "policy_allow".into();
+    assert!(!changed.hash_matches());
+}
+
+/// Two files of one log: a clear record in the later one is found when the earlier one holds
+/// a sealed entry, though each file verifies alone. The sealed file need not be the one right
+/// before it.
+#[test]
+fn a_clear_start_after_a_sealed_file_does_not_link() {
+    let file = |log: &Log, from, to, cps: &[u64]| {
+        let export = parse_export(&log.export(from, to, None, cps)).unwrap();
+        let r = verify_export_in(&log.chain, &export, &keys(), VerifyOptions::default()).unwrap();
+        assert!(r.report.ok, "{r:?}");
+        export
+    };
+    let mut log = before();
+    log.clear(denial(4)).clear(denial(5)).clear(plain(6));
+    let files = [
+        file(&log, 1, 3, &[3]),
+        file(&log, 4, 5, &[5]),
+        file(&log, 6, 6, &[6]),
+    ];
+    let problems = link_exports(&files.iter().collect::<Vec<_>>());
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!((problems[0].earlier, problems[0].later), (1, 2));
+    assert!(
+        problems[0].reason.contains("seq 6 is in the clear"),
+        "{problems:?}"
+    );
+    // Records that may follow a sealed entry link, and so does a sealed file after a clear one.
+    assert!(link_exports(&[&files[0], &files[1]]).is_empty());
+    let log = default_log();
+    let (a, b) = (file(&log, 1, 2, &[2]), file(&log, 3, 11, &[11]));
+    assert!(link_exports(&[&a, &b]).is_empty());
+}

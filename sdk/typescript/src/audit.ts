@@ -32,13 +32,19 @@
  * tenant's own rows, in the version 2 formats. Nothing signs the header, so give the source
  * store's keys apart (`sourcePublicKeys`) and say where the import ended (`importedThrough`).
  *
+ * An entry may be sealed: its `record` is an envelope that holds what the record says as
+ * ciphertext. Its hash, its link, its clear header and the checkpoints over it are checked
+ * without the key, and `sealedEntries` counts such entries. What is sealed in them is not
+ * checked. After a sealed entry only the few clear records that say nothing of a call may
+ * follow; any other clear entry there fails the chain walk.
+ *
  * A file that fails verification gives a report with `ok: false`; a file that cannot be read as
  * an export at all (no header, the wrong format, a filtered export, a line that is not JSON)
  * throws `ExportError`.
  *
- * Differences from the Rust check. The record is hashed as it appears in the file (Rust decodes
- * it into its record type first, which drops members it does not know), and its members are not
- * checked for their types. Duplicate object members are refused. Integers beyond 2^53 are not
+ * Differences from the Rust check. The record is hashed as it appears in the file, and the members
+ * of a record in the clear are not checked for their names and types (Rust reports a member it
+ * does not know as a break). Duplicate object members are refused, as there. Integers beyond 2^53 are not
  * handled (a `seq` that large is refused with `ExportError`).
  */
 
@@ -50,7 +56,10 @@ import {
   type FractionMarks,
   type JsonValue,
 } from "./jcs.js";
-import { b64urlDecode } from "./token.js";
+import { ENTRY_HASH_SEALED_VERSION, envelopeProblem, isSealed, mayFollowSealed } from "./sealed.js";
+import { b64urlStrict } from "./token.js";
+
+export { ENTRY_HASH_SEALED_VERSION };
 
 /** First element of the array the entry hash covers. */
 export const ENTRY_HASH_VERSION = "attenuo-audit-entry-v2";
@@ -206,6 +215,11 @@ export interface ExportReport {
   badAnchors: BadAnchor[];
   /** The chain the file was verified as; absent for the default chain. */
   chain?: ExportChain;
+  /**
+   * Of the entries that hold together, how many are sealed; absent when there is none. What is
+   * sealed in them was not checked: that needs the key.
+   */
+  sealedEntries?: number;
 }
 
 /** One parsed line of a shipped-checkpoint file. */
@@ -407,10 +421,14 @@ async function sha256Hex(text: string): Promise<string> {
 
 /**
  * SHA-256 (hex) of the RFC 8785 canonical JSON of
- * `["attenuo-audit-entry-v2", seq, prevHash, record]`.
+ * `["attenuo-audit-entry-v2", seq, prevHash, record]`, or of
+ * `["attenuo-audit-entry-v3", seq, prevHash, record]` when `record` is sealed (it has a member
+ * `sealed`).
  */
 export function entryHash(seq: number, prevHash: string, record: unknown): Promise<string> {
-  return sha256Hex(canonicalize([ENTRY_HASH_VERSION, seq, prevHash, record]));
+  const version =
+    isObj(record) && isSealed(record) ? ENTRY_HASH_SEALED_VERSION : ENTRY_HASH_VERSION;
+  return sha256Hex(canonicalize([version, seq, prevHash, record]));
 }
 
 /**
@@ -435,7 +453,8 @@ export async function verifyExport(
  * only), then each file and the next must link: both hold entries, the seqs are contiguous, the
  * later file's first `prev_hash` is the earlier file's last entry hash, the earlier file has a
  * checkpoint at its last seq naming that hash, and an anchor in the later file's header, if
- * present, names the earlier file's end. `fromGenesis` and `fromAnchor` say where the set
+ * present, names the earlier file's end, and no entry is in the clear after a sealed entry of an
+ * earlier file, but the few records that may be. `fromGenesis` and `fromAnchor` say where the set
  * starts: neither is set when the first file starts at a later seq without an anchor, so
  * entries before it are not covered. The options apply to every file, and the files must name one
  * chain in one form.
@@ -475,7 +494,7 @@ export async function verifyExports(
       ),
     );
   }
-  const links = linkProblems(parsed);
+  const links = await linkProblems(parsed);
   // Files that link are one log of one form, so what one of them proves holds for all.
   if (links.length === 0 && formSigned(chains[0] as Chain, files)) {
     for (const f of files) if (f.chain !== undefined) f.chain.formSigned = true;
@@ -506,8 +525,9 @@ function formSigned(chain: Chain, files: readonly ExportReport[]): boolean {
   return base && signed >= chain.v2FromSeq;
 }
 
-function linkProblems(parsed: Parsed[]): LinkProblem[] {
+async function linkProblems(parsed: Parsed[]): Promise<LinkProblem[]> {
   const out: LinkProblem[] = [];
+  let sealed = false;
   for (let i = 0; i + 1 < parsed.length; i++) {
     const a = parsed[i] as Parsed;
     const b = parsed[i + 1] as Parsed;
@@ -521,6 +541,17 @@ function linkProblems(parsed: Parsed[]): LinkProblem[] {
         `the files are of different chains or forms: the earlier names ${aName}, the later ` +
           bName,
       );
+    }
+    sealed ||= a.entries.some((e) => isSealed(e.record));
+    if (sealed) {
+      for (const e of b.entries) {
+        if (await mayFollow(e)) continue;
+        fail(
+          "an earlier file holds a sealed entry, and the later file's entry at seq " +
+            `${e.seq} is in the clear`,
+        );
+        break;
+      }
     }
     const last = a.entries[a.entries.length - 1];
     const first = b.entries[0];
@@ -618,6 +649,7 @@ async function verifyParsed(
   let okCount = 0;
   let lastOk: number | undefined;
   let firstBad: number | undefined;
+  let sealedCount = 0;
   let expectedSeq = startAnchor === undefined ? 1 : startAnchor.through_seq + 1;
   let expectedPrev = startAnchor === undefined ? genesisHash : startAnchor.through_hash;
   for (const [i, e] of entries.entries()) {
@@ -630,13 +662,15 @@ async function verifyParsed(
       e.seq === expectedSeq &&
       e.prev_hash === expectedPrev &&
       namesItsChain(chain, e) &&
-      (await hashMatches(e));
+      (await hashMatches(e)) &&
+      (sealedCount === 0 || (await mayFollow(e)));
     if (!good) {
       firstBad = e.seq;
       break;
     }
     lastOk = e.seq;
     okCount++;
+    if (isSealed(e.record)) sealedCount++;
     if (wanted.has(e.seq)) okHashes.set(e.seq, e.entry_hash);
     expectedSeq = e.seq + 1;
     expectedPrev = e.entry_hash;
@@ -742,6 +776,7 @@ async function verifyParsed(
           },
         }),
   };
+  if (sealedCount > 0) report.sealedEntries = sealedCount;
   if (report.chain !== undefined) report.chain.formSigned = formSigned(chain, [report]);
   return report;
 }
@@ -1189,6 +1224,11 @@ async function checkAnchors(
     mismatches,
     ok: mismatches.length === 0,
   };
+}
+
+/** Whether `e` may stand after a sealed entry: it is sealed too, or one of the clear records. */
+async function mayFollow(e: Entry): Promise<boolean> {
+  return isSealed(e.record) || (await mayFollowSealed(e.record, sha256Hex, uintAt));
 }
 
 async function hashMatches(e: Entry): Promise<boolean> {
@@ -1644,6 +1684,12 @@ function toEntry(e: unknown, where: string): Entry {
   if (!isObj(e)) throw new ExportError(`${where}: not a JSON object`);
   need(e, where, { seq: "uint", prev_hash: "str", entry_hash: "str" });
   if (!isObj(e.record)) throw new ExportError(`${where}: \`record\` must be an object`);
+  if (isSealed(e.record)) {
+    const isTenant = (name: string): boolean =>
+      name === PLATFORM || nameProblem(name) === undefined;
+    const problem = envelopeProblem(e.record, isTenant);
+    if (problem !== undefined) throw new ExportError(`${where}: ${problem}`);
+  }
   return e as Entry;
 }
 
@@ -1655,21 +1701,6 @@ function toCheckpoint(c: unknown, where: string): Checkpoint {
 }
 
 // ---- checkpoints ---------------------------------------------------------------------------
-
-/** Strict unpadded base64url: no padding, no stray characters, no non-zero trailing bits. */
-function b64urlStrict(text: string): Uint8Array | undefined {
-  if (!/^[A-Za-z0-9_-]*$/.test(text) || text.length % 4 === 1) return undefined;
-  let raw: Uint8Array;
-  try {
-    raw = b64urlDecode(text);
-  } catch {
-    return undefined;
-  }
-  let binary = "";
-  for (const b of raw) binary += String.fromCharCode(b);
-  const again = btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  return again === text ? raw : undefined;
-}
 
 function rawKey(kid: string, v: unknown): Uint8Array {
   const raw = typeof v === "string" ? b64urlStrict(v) : v instanceof Uint8Array ? v : undefined;
@@ -1850,12 +1881,18 @@ function verifyAnchor(a: Anchor, keys: Keys): Promise<string | undefined> {
 /**
  * `undefined` when `e` is the anchor's prune record: at `prune_seq`, hashing to
  * `prune_entry_hash`, an allowed admin record of `PRUNE_TOOL` by the server, whose
- * `arguments_digest` is that of the anchor's values.
+ * `arguments_digest` is that of the anchor's values. Of a sealed entry, only that it is an allowed
+ * admin record is checked besides the hash, which the anchor's signature covers.
  */
 async function checkPruneRecord(a: Anchor, e: Entry): Promise<string | undefined> {
   const r = e.record;
   if (e.seq !== a.prune_seq || e.entry_hash !== a.prune_entry_hash) {
     return "the entry at prune_seq does not hash to prune_entry_hash";
+  }
+  if (isSealed(r)) {
+    return r.kind === "admin" && r.decision === "allow"
+      ? undefined
+      : "the sealed entry at prune_seq is not an allowed admin record";
   }
   if (
     r.kind !== "admin" ||

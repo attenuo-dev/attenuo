@@ -367,6 +367,7 @@ fn record(i: usize, kind: RecordKind, at: OffsetDateTime) -> DecisionRecord {
         tenant: None,
         tenancy: None,
         access: None,
+        encryption: None,
     }
 }
 
