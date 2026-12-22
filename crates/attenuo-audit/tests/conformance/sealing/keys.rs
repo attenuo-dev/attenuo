@@ -40,6 +40,7 @@ fn by_user(m: Mark) -> LeaseSelector {
 
 on_both!(
     rows_tagged_under_every_index_key_are_found,
+    an_approval_asked_for_twice_while_a_key_is_made_is_one,
     a_key_that_cannot_be_used_fails_every_lookup,
     a_lease_issued_under_a_new_key_during_a_revocation_is_revoked,
     a_unit_that_misses_a_lease_of_the_user_says_so,
@@ -65,6 +66,13 @@ fn rows_tagged_under_every_index_key_are_found(f: &dyn Factory) {
     let second = second_call(A);
     assert!(store.create_approval(&second).unwrap().1);
     store.register_issued(&late(A)).unwrap();
+    // Also by a process that does not know the second key yet.
+    bed.keys.remember(1);
+    again.call_hash.clone_from(&second.call_hash);
+    let (twin, new) = store.create_approval(&again).unwrap();
+    assert!(!new);
+    assert_eq!(twin.id, second.id);
+    bed.keys.remember(0);
     for a in [&first, &second] {
         store
             .decide_approval(&a.id, true, &A.approver(), t0())
@@ -90,8 +98,44 @@ fn rows_tagged_under_every_index_key_are_found(f: &dyn Factory) {
             "{take:?}"
         );
     }
+    let found = store.preview_selected(&by_user(A)).unwrap();
+    assert_eq!(found.matched.len(), 3, "{found:?}");
     let out = store.revoke_selected(&by_user(A), "left", t0()).unwrap();
     assert_eq!(out.revoked.len(), 3, "{out:?}");
+}
+
+/// Two calls at once ask for the same approval, the second under an index key made since the
+/// first looked for one: there is one approval, and both have it.
+fn an_approval_asked_for_twice_while_a_key_is_made_is_one(f: &dyn Factory) {
+    for in_unit in [false, true] {
+        let bed = Bed::new(f);
+        A.issue(&bed.db);
+        let mut other = A.approval();
+        other.id = "00000000-0000-4000-8000-000000000009".into();
+        {
+            let (store, other) = (bed.db.leases.clone(), other.clone());
+            let sealer = bed.keys.sealer(DEFAULT_TENANT);
+            let first = AtomicUsize::new(0);
+            bed.keys.on_call(move |_, call| {
+                if *call == Call::Prepare && first.fetch_add(1, Ordering::SeqCst) == 0 {
+                    sealer.rotate_index();
+                    let (store, other) = (store.clone(), other.clone());
+                    elsewhere(move || store.create_approval(&other).map(|_| ()))
+                        .expect("create the other");
+                }
+                Ok(())
+            });
+        }
+        let (got, new) = if in_unit {
+            let unit = bed.db.recorded.begin_change();
+            unit.create_approval(&A.approval()).unwrap()
+        } else {
+            bed.db.leases.create_approval(&A.approval()).unwrap()
+        };
+        assert!(!new, "in a unit: {in_unit}");
+        assert_eq!(got.id, other.id);
+        assert_eq!(bed.count("approvals"), "1");
+    }
 }
 
 /// A lookup that cannot use one of the tenant's keys fails, whatever it could have found, and
