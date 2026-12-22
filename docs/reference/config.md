@@ -476,7 +476,7 @@ One table per MCP server, using streamable HTTP.
 
 | Key | Meaning |
 | --- | --- |
-| `name` | Mount name, served at `/mcp/<name>`. It is the `server` part of capabilities and of action ids. ASCII letters, digits, `_`, `.`, `-`, but not `.` or `..` (path dot segments); `attenuo` is reserved. |
+| `name` | Mount name, served at `/mcp/<name>`. It is the `server` part of capabilities and of action ids. ASCII letters, digits, `_`, `.`, `-`, but not `.` or `..` (path dot segments); `attenuo` is reserved. Two entries with one name are refused. |
 | `url` | Upstream MCP endpoint. Do not put a secret in it (a query parameter or user info): the URL is not treated as a secret. Use `[upstreams.credential]`. |
 | `allow_sampling` | Default `false`. Relay the `sampling/*` requests this server sends to the client on its own (it asks the client's model for a completion). See below. |
 | `allow_elicitation` | Default `false`. Relay the `elicitation/*` requests this server sends to the client on its own (it asks the client's user for input), and its error answers that ask for URL elicitation (code `-32042`). See below. |

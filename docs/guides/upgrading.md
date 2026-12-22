@@ -89,6 +89,7 @@ The CHANGELOG's Unreleased section is the full record. The list below has one li
 
 ### Every BREAKING change since 0.6.0
 
+- Config: give each `[[upstreams]]` entry its own `name`. Two entries with one name are refused: the server does not start, and a tenant whose file has them does not load. Compare the `url` and the credential of the two, then remove one or give it a new name. The rules for the old name stay with the entry that keeps it; add the new name to the policies, the catalog and the `[[root_grants]]`.
 - Rust API: a store implemented outside this repository must implement the new required method `import_rows` of `attenuo_audit::AuditTenancy` (run the conformance suite against it). Set `imported_chains` where you build `attenuo_audit::TenancyFacts` with a struct literal. `attenuo_server::tenancy::keys::KeyLoadError::Import` now carries an `Unjudged` as its second field. Config files, policies and the HTTP API need no change for this.
 - Rust API: `attenuo_proxy::ProxyConfig` has the new field `user_credentials` (set it to `UserCredentialSources::default()`, or build it with `ProxyConfig::new`), `attenuo_proxy::guard::StreamGuard` has the new field `ends_at` (set it to `None`, or build it with `StreamGuard::new`), and a `match` on `attenuo_proxy::StreamEndCause` needs an arm for `UpstreamCredentialExpired`. Config files, policies and the HTTP API need no change for this.
 

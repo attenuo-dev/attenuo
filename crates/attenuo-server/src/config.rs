@@ -4703,21 +4703,25 @@ impl Config {
 
     /// Reject server names that contain `/`, are empty or are the reserved `attenuo` in
     /// `[[upstreams]]`, the tool catalog (inline and `catalog_path`) and `[[root_grants]]`
-    /// capabilities, and the agent id `attenuo` in `[[agents]]`, `[[peps]]` and
-    /// `[[root_grants]]` (SR-34).
+    /// capabilities, two `[[upstreams]]` of one name, and the agent id `attenuo` in
+    /// `[[agents]]`, `[[peps]]` and `[[root_grants]]` (SR-34).
     ///
     /// # Errors
     ///
     /// When a server name in `[[upstreams]]`, the catalog or a `[[root_grants]]` capability is
-    /// refused by [`check_server_name`], when the catalog cannot be loaded or does not validate,
-    /// when a `[[root_grants]]` capability does not parse, is over the size bounds (SR-123) or
-    /// has limits no token may carry ([`Capability::validate_limits`]), or when an agent id in
-    /// `[[agents]]`, `[[peps]]` or `[[root_grants]]` is `attenuo`. The message names the
-    /// section; for `[[root_grants]]` it also names the entry by index (from 0, in file
-    /// order), issuer, agent and subject.
+    /// refused by [`check_server_name`], when two `[[upstreams]]` have one name, when the
+    /// catalog cannot be loaded or does not validate, when a `[[root_grants]]` capability does
+    /// not parse, is over the size bounds (SR-123) or has limits no token may carry
+    /// ([`Capability::validate_limits`]), or when an agent id in `[[agents]]`, `[[peps]]` or
+    /// `[[root_grants]]` is `attenuo`. The message names the section; for `[[root_grants]]` it
+    /// also names the entry by index (from 0, in file order), issuer, agent and subject.
     pub fn check_server_names(&self) -> anyhow::Result<()> {
+        let mut names = std::collections::BTreeSet::new();
         for u in &self.upstreams {
             check_server_name(&u.name).map_err(|e| anyhow::anyhow!("[[upstreams]]: {e}"))?;
+            if !names.insert(u.name.as_str()) {
+                anyhow::bail!("[[upstreams]]: the name `{}` is listed twice", u.name);
+            }
         }
         let catalog = self.policy.load_catalog()?;
         for ((server, _), _) in catalog.iter() {
@@ -6270,6 +6274,21 @@ mod tests {
             .unwrap()
             .check_server_names()
             .unwrap();
+    }
+
+    /// `/mcp/<name>` leads to one upstream, so a name may stand for one only. Names are
+    /// compared as they are written.
+    #[test]
+    fn two_upstreams_of_one_name_are_rejected() {
+        let check = |names: [&str; 3]| {
+            let entry =
+                |n| format!("[[upstreams]]\nname = \"{n}\"\nurl = \"http://127.0.0.1:1/\"\n");
+            let config = Config::from_toml(&names.map(entry).concat()).unwrap();
+            config.check_server_names().map_err(|e| e.to_string())
+        };
+        let err = check(["github", "jira", "github"]).unwrap_err();
+        assert_eq!(err, "[[upstreams]]: the name `github` is listed twice");
+        check(["github", "jira", "GitHub"]).unwrap();
     }
 
     /// SR-13: `/` in a server name makes `Tool::"<server>/<tool>"` ambiguous.
