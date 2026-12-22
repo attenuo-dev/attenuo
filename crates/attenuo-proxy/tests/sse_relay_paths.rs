@@ -379,3 +379,43 @@ async fn a_cut_stream_ends_without_another_event_of_the_upstream() {
             .unwrap_or_else(|_| panic!("{method}: the upstream's body stayed open"));
     }
 }
+
+/// An upstream whose stream breaks off is not relayed as one that ended: the client gets what
+/// came before the break and then a broken body, with a credential for the upstream or without.
+#[tokio::test]
+async fn a_stream_that_breaks_off_does_not_end_cleanly() {
+    let answer = || async {
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/message",
+            "params": {"level": "info", "data": "before-the-break"}});
+        let events = futures_util::stream::iter([format!("data: {note}\n\n")]).map(Ok);
+        // The break comes a moment later, so that the event before it is on its way.
+        let broken = futures_util::stream::once(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Err(std::io::Error::other("the upstream broke off"))
+        });
+        let body = axum::body::Body::from_stream(events.chain(broken));
+        ([(header::CONTENT_TYPE, "text/event-stream")], body)
+    };
+    let up = spawn_router(axum::Router::new().route("/mcp", post(answer).get(answer)))
+        .await
+        .unwrap();
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "read_file", "arguments": {}}});
+    for credential in [true, false] {
+        let (proxy, _) = proxy_to(&up.url("/mcp"), credential).await;
+        for method in [reqwest::Method::POST, reqwest::Method::GET] {
+            let case = format!("{method}, credential: {credential}");
+            let answer = send(&proxy, method, None, call.clone()).await;
+            assert_eq!(answer.status(), StatusCode::OK, "{case}");
+            let chunks: Vec<_> = answer.bytes_stream().collect().await;
+            let (last, before) = chunks.split_last().unwrap();
+            assert!(last.is_err(), "{case}: the body ended cleanly");
+            let text: Vec<u8> = before
+                .iter()
+                .flat_map(|c| c.as_ref().unwrap().to_vec())
+                .collect();
+            let text = String::from_utf8(text).unwrap();
+            assert!(text.contains("before-the-break"), "{case}: {text}");
+        }
+    }
+}
