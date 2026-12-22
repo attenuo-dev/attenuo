@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
+use crate::blocking::blocking;
 use crate::clock::{Clock, ClockReading};
 use ring::digest;
 use subtle::ConstantTimeEq;
@@ -258,6 +259,10 @@ impl Flight {
 
     /// Wait until the call ends, `None` at `deadline`. Called without the cache's lock.
     fn wait(&self, deadline: Instant) -> Option<Outcome> {
+        blocking(|| self.wait_here(deadline))
+    }
+
+    fn wait_here(&self, deadline: Instant) -> Option<Outcome> {
         let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if outcome.is_some() {

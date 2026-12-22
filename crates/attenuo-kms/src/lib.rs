@@ -41,6 +41,7 @@
     clippy::cast_possible_wrap
 )]
 
+mod blocking;
 mod cache;
 mod clock;
 mod file;

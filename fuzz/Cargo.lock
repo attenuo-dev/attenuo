@@ -200,9 +200,11 @@ dependencies = [
  "reqwest",
  "ring",
  "rustix",
+ "serde",
  "serde_json",
  "subtle",
  "thiserror",
+ "tokio",
  "tracing",
  "zeroize",
 ]

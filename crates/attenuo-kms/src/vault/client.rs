@@ -8,7 +8,7 @@
 
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderValue, CONTENT_TYPE, LOCATION};
 use serde_json::Value;
@@ -34,6 +34,12 @@ const MAX_ERRORS_CHARS: usize = 512;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct VaultConfigError(String);
+
+impl VaultConfigError {
+    pub(crate) fn new(text: String) -> Self {
+        Self(text)
+    }
+}
 
 fn refuse(text: String) -> Result<(), VaultConfigError> {
     Err(VaultConfigError(text))
@@ -257,6 +263,23 @@ impl ClientError {
     pub fn detail(&self) -> &str {
         &self.detail
     }
+
+    /// This error without what it quotes of the answer, if that repeats the start of one of
+    /// `secrets` (what the request held).
+    pub(crate) fn without(mut self, secrets: &[&str]) -> Self {
+        let repeats = secrets
+            .iter()
+            .filter_map(|s| s.get(..16))
+            .any(|start| self.detail.contains(start));
+        if repeats {
+            self.errors = self.errors.map(|_| vec!["(left out)".into()]);
+            self.detail = match self.status {
+                Some(status) => format!("HTTP {status}: (left out: it repeats the request)"),
+                None => "(left out: it repeats the request)".into(),
+            };
+        }
+        self
+    }
 }
 
 /// The body of a `200` answer. Its buffer is zeroed when it drops, as an answer can hold a key;
@@ -299,14 +322,38 @@ pub(crate) struct TokenInUse(Arc<Zeroizing<String>>);
 
 impl TokenInUse {
     /// Whether both are the same token.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        self.same(&other.0)
+    }
+
     fn same(&self, other: &str) -> bool {
         bool::from(self.0.as_bytes().ct_eq(other.as_bytes()))
     }
 }
 
+/// One request, with the token and the deadline its caller chose.
+pub(crate) struct Call<'a> {
+    pub(crate) path: Path<'a>,
+    /// JSON to `POST`; `None` for a `GET`.
+    pub(crate) body: Option<Zeroizing<Vec<u8>>>,
+    pub(crate) token: &'a TokenInUse,
+    pub(crate) by: Instant,
+}
+
+/// What a [`Call`] asks for.
+#[derive(Clone, Copy)]
+pub(crate) enum Path<'a> {
+    /// Under the Transit mount.
+    Mount(&'a str),
+    /// Under `/v1/`.
+    Root(&'a str),
+}
+
 /// The connection to one Transit mount: what every request to it needs.
 pub struct VaultClient {
     client: reqwest::Client,
+    /// `<address>/v1/`.
+    root: reqwest::Url,
     /// `<address>/v1/<mount>/`.
     base: reqwest::Url,
     namespace: Option<HeaderValue>,
@@ -383,6 +430,7 @@ impl VaultClient {
             .transpose()?;
         Ok(Self {
             client,
+            root: url(&[])?,
             base: url(&mount)?,
             namespace,
             token: Mutex::new(TokenInUse(Arc::new(token))),
@@ -439,6 +487,27 @@ impl VaultClient {
     pub async fn post(&self, path: &str, body: Zeroizing<Vec<u8>>) -> Result<Answer, ClientError> {
         let req = self.request(reqwest::Method::POST, &self.base, path, &self.token())?;
         send(with_body(req, body)).await
+    }
+
+    /// Make `call`, ending it at its deadline.
+    pub(crate) async fn call(&self, call: Call<'_>) -> Result<Answer, ClientError> {
+        let (under, path) = match call.path {
+            Path::Mount(p) => (&self.base, p),
+            Path::Root(p) => (&self.root, p),
+        };
+        let method = match call.body {
+            Some(_) => reqwest::Method::POST,
+            None => reqwest::Method::GET,
+        };
+        let mut req = self
+            .request(method, under, path, call.token)?
+            .timeout(call.by.saturating_duration_since(Instant::now()));
+        if let Some(body) = call.body {
+            req = with_body(req, body);
+        }
+        send(req)
+            .await
+            .map_err(|e| e.without(&[call.token.0.as_str()]))
     }
 
     fn request(
@@ -630,6 +699,22 @@ mod tests {
         assert_eq!(error_list(&json!({})), None);
     }
 
+    #[test]
+    fn an_answer_that_repeats_the_request_is_not_quoted() {
+        let secret = "k".repeat(43);
+        let error = |text: &str| ClientError {
+            kind: ClientErrorKind::BadResponse,
+            status: Some(400),
+            errors: Some(vec![text.to_owned()]),
+            detail: format!("HTTP 400: {text}"),
+        };
+        let e = error(&format!("bad plaintext {secret}")).without(&[&secret]);
+        assert!(!format!("{e:?} {e}").contains("kkkk"), "{e:?}");
+        assert!(e.detail().starts_with("HTTP 400"));
+        let plain = error("encryption key not found");
+        assert_eq!(plain.clone().without(&[&secret, "", "short"]), plain);
+    }
+
     fn config<'a>(address: &'a str, token: &str) -> VaultClientConfig<'a> {
         VaultClientConfig {
             section: "[test.vault]",
@@ -653,6 +738,7 @@ mod tests {
             ok.base.as_str(),
             "https://vault.example:8200/v1/team/transit/"
         );
+        assert_eq!(ok.root.as_str(), "https://vault.example:8200/v1/");
         assert!(!format!("{ok:?}").contains(&token));
         for (address, want) in [
             ("http://vault.example:8200", "cleartext"),

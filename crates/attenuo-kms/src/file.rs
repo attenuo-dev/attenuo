@@ -311,79 +311,92 @@ fn wrap_key(kek: &[u8; KEY_LEN]) -> aead::LessSafeKey {
     )
 }
 
-/// The KEK in the file at `path`, after every file rule.
+/// Why an owner-checked file was not read. The text never holds what the file does.
+pub(crate) enum Unread {
+    /// It does not exist, with the system's reason.
+    Missing(String),
+    /// It breaks a rule: its type, owner, mode or size, or it may not be opened.
+    Refused(String),
+    /// Another error of the system.
+    Io(String),
+}
+
+/// The bytes of the file at `path` after the file rules (a regular file of at most `max`
+/// bytes, opened without blocking, whose owner and mode pass [`key_mode_ok`]), in a buffer
+/// that is zeroed when it drops.
 #[cfg(unix)]
-fn read_key_file(path: &Path) -> Result<Box<Zeroizing<[u8; KEY_LEN]>>, WrapError> {
-    let shown = path.display();
-    let denied = |why: String| {
-        WrapError::new(
-            WrapErrorKind::KeyDenied,
-            format!("the key file {shown} cannot be used: {why}"),
-        )
-    };
+pub(crate) fn read_checked(path: &Path, max: u64) -> Result<Zeroizing<Vec<u8>>, Unread> {
     let io = |e: std::io::Error| {
         let not_found = matches!(
             e.kind(),
             std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
         ) || e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error());
         if not_found {
-            WrapError::new(
-                WrapErrorKind::KeyNotFound,
-                format!("the key file {shown} does not exist ({e})"),
-            )
+            Unread::Missing(e.to_string())
         } else if e.kind() == std::io::ErrorKind::PermissionDenied {
-            denied(format!("cannot open it ({e})"))
+            Unread::Refused(format!("cannot open it ({e})"))
         } else {
-            WrapError::new(
-                WrapErrorKind::Unavailable,
-                format!("cannot read the key file {shown} ({e})"),
-            )
+            Unread::Io(e.to_string())
         }
     };
     let file = open_nonblocking(path).map_err(io)?;
     let meta = file.metadata().map_err(io)?;
     if !meta.is_file() {
-        return Err(denied("not a regular file".into()));
+        return Err(Unread::Refused("not a regular file".into()));
     }
-    check_key_mode(&meta).map_err(denied)?;
+    check_key_mode(&meta).map_err(Unread::Refused)?;
     // One bounded read into room for all of it at once, so no reallocation leaves a copy
     // behind; a file longer than the bound is refused whatever its metadata says.
-    let cap = usize::try_from(MAX_KEY_FILE_BYTES).expect("1024 fits") + 1;
+    let cap = usize::try_from(max).unwrap_or(usize::MAX).saturating_add(1);
     let mut text = Zeroizing::new(Vec::with_capacity(cap));
-    file.take(MAX_KEY_FILE_BYTES + 1)
+    file.take(max.saturating_add(1))
         .read_to_end(&mut text)
         .map_err(io)?;
     if text.len() >= cap {
-        return Err(denied(format!("larger than {MAX_KEY_FILE_BYTES} bytes")));
+        return Err(Unread::Refused(format!("larger than {max} bytes")));
     }
+    Ok(text)
+}
+
+/// On a system without Unix owners and modes, the file rules cannot be checked, so no such
+/// file is read.
+#[cfg(not(unix))]
+pub(crate) fn read_checked(_: &Path, _: u64) -> Result<Zeroizing<Vec<u8>>, Unread> {
+    Err(Unread::Refused(NO_OWNER_AND_MODE.into()))
+}
+
+/// The refusal on a system without Unix owners and modes.
+#[cfg_attr(unix, allow(dead_code))]
+const NO_OWNER_AND_MODE: &str = "the file backend needs Unix file owners and modes to check who \
+     can read the key, and this system has none";
+
+/// The KEK in the file at `path`, after every file rule.
+fn read_key_file(path: &Path) -> Result<Box<Zeroizing<[u8; KEY_LEN]>>, WrapError> {
+    let shown = path.display();
+    let denied = |why: &str| {
+        WrapError::new(
+            WrapErrorKind::KeyDenied,
+            format!("the key file {shown} cannot be used: {why}"),
+        )
+    };
+    let text = read_checked(path, MAX_KEY_FILE_BYTES).map_err(|e| match e {
+        Unread::Missing(why) => WrapError::new(
+            WrapErrorKind::KeyNotFound,
+            format!("the key file {shown} does not exist ({why})"),
+        ),
+        Unread::Refused(why) => denied(&why),
+        Unread::Io(why) => WrapError::new(
+            WrapErrorKind::Unavailable,
+            format!("cannot read the key file {shown} ({why})"),
+        ),
+    })?;
     parse_key_text(&text).ok_or_else(|| {
         denied(
             "it does not hold a key. It must hold 32 random bytes in base64 and nothing else \
              (44 characters, standard alphabet with padding, one newline at most at the end), \
-             as `openssl rand -base64 32` writes; a key of 32 zero bytes is refused"
-                .into(),
+             as `openssl rand -base64 32` writes; a key of 32 zero bytes is refused",
         )
     })
-}
-
-/// On a system without Unix owners and modes, the file rules cannot be checked, so the
-/// backend is refused.
-#[cfg(not(unix))]
-fn read_key_file(path: &Path) -> Result<Box<Zeroizing<[u8; KEY_LEN]>>, WrapError> {
-    Err(no_owner_and_mode(path))
-}
-
-/// The refusal of the backend on a system without Unix owners and modes.
-#[cfg_attr(unix, allow(dead_code))]
-fn no_owner_and_mode(path: &Path) -> WrapError {
-    WrapError::new(
-        WrapErrorKind::KeyDenied,
-        format!(
-            "the key file {} cannot be used: the file backend needs Unix file owners and modes \
-             to check who can read the key, and this system has none",
-            path.display()
-        ),
-    )
 }
 
 /// Read the key file, and once more at once if the first read is refused for its contents
@@ -407,7 +420,6 @@ fn read_with_retry(
 /// The key in a key file's text: the base64 of 32 bytes that are not all zero, with one
 /// newline (`\n` or `\r\n`) at most after it. `None` for anything else; the reason is not
 /// given, since it could quote the text.
-#[cfg_attr(not(unix), allow(dead_code))]
 fn parse_key_text(text: &[u8]) -> Option<Box<Zeroizing<[u8; KEY_LEN]>>> {
     let body = text
         .strip_suffix(b"\r\n")
@@ -509,10 +521,7 @@ mod tests {
 
     #[test]
     fn without_owner_and_mode_the_backend_is_refused() {
-        let e = no_owner_and_mode(Path::new("kek.b64"));
-        assert_eq!(e.kind(), WrapErrorKind::KeyDenied);
-        assert!(e.detail().contains("kek.b64"));
-        assert!(e.detail().contains("Unix file owners and modes"));
+        assert!(NO_OWNER_AND_MODE.contains("Unix file owners and modes"));
     }
 
     #[test]

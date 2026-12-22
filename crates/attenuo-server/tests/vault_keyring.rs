@@ -1,0 +1,324 @@
+//! A tenant's key ring over the `vault` key wrapper, against the fake Vault: what a refused
+//! token, a policy taken away, a rotation, a slow Vault and a Vault that answers another key's
+//! ciphertext do to sealing and opening. No running server builds a key ring yet
+//! (`[encryption]` is refused at start), so the rings are built here.
+
+#![cfg(unix)]
+
+mod common;
+mod fake_vault;
+
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ::ring::rand::SecureRandom as _;
+use attenuo_audit::seal::{Cell, KeyPart};
+use attenuo_audit::{AuditError, KeyRowPurpose, MemoryLeaseStore};
+use attenuo_core::{DecisionRecord, TenantId};
+use attenuo_kms::testing::ManualClock;
+use attenuo_kms::vault::{VaultConnection, VaultSettings, VaultWrapper};
+use attenuo_kms::{CacheConfig, KeyCache, WrapErrorKind, RETRY_PAUSE};
+use attenuo_server::encryption::ring::{
+    ChainCommitments, ChainKey, KeyEvent, KeyRing, NodeClaim, RingConfig, RingError, RingParts,
+    SealedRecord,
+};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use fake_vault::wrap::{Fault, Op};
+use fake_vault::{FakeVault, Mode};
+use serde_json::json;
+
+const ACME: &str = "acme";
+const GLOBEX: &str = "globex";
+const CACHE: Duration = Duration::from_secs(300);
+const BOUND: Duration = Duration::from_secs(900);
+
+type ChainKeys = HashMap<(String, KeyRowPurpose, String), ChainKey>;
+
+/// The commitments "in the chain": what the tests wrote from the rings' key records.
+#[derive(Default)]
+struct Chain(Mutex<ChainKeys>);
+
+impl ChainCommitments for Chain {
+    fn committed(
+        &self,
+        tenant: &TenantId,
+        purpose: KeyRowPurpose,
+        id: &str,
+    ) -> Result<Option<ChainKey>, AuditError> {
+        let key = (tenant.as_str().to_owned(), purpose, id.to_owned());
+        Ok(self.0.lock().unwrap().get(&key).cloned())
+    }
+}
+
+struct Fx {
+    vault: FakeVault,
+    _dir: tempfile::TempDir,
+    token_path: PathBuf,
+    connection: Arc<VaultConnection>,
+    rows: Arc<MemoryLeaseStore>,
+    chain: Arc<Chain>,
+    clock: Arc<ManualClock>,
+    cache: Arc<KeyCache>,
+}
+
+fn write_token(path: &Path, token: &str) {
+    let next = path.with_extension("next");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&next)
+        .unwrap();
+    writeln!(f, "{token}").unwrap();
+    std::fs::rename(&next, path).unwrap();
+}
+
+impl Fx {
+    /// A Vault with a key for each tenant, `kek-<tenant>`, and one token for both.
+    fn new() -> Self {
+        let vault = FakeVault::start("transit", "issuer");
+        for t in [ACME, GLOBEX] {
+            vault.make_wrap_key(&format!("kek-{t}"));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("token");
+        write_token(&token_path, &vault.token());
+        let connection = VaultConnection::open(VaultSettings {
+            section: "[encryption.vault]",
+            address: &vault.address(),
+            mount: "transit",
+            namespace: None,
+            token_path: &token_path,
+            roots: None,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let clock = Arc::new(ManualClock::default());
+        Self {
+            vault,
+            _dir: dir,
+            token_path,
+            connection,
+            rows: Arc::default(),
+            chain: Arc::default(),
+            cache: Arc::new(KeyCache::new(CacheConfig::default(), clock.clone())),
+            clock,
+        }
+    }
+
+    /// A new process: a new cache; its rings are new too.
+    fn restart(&mut self) {
+        self.cache = Arc::new(KeyCache::new(CacheConfig::default(), self.clock.clone()));
+    }
+
+    fn ring_with(&self, tenant: &str, config: RingConfig) -> KeyRing {
+        let key = format!("kek-{tenant}");
+        KeyRing::new(
+            TenantId::parse(tenant).unwrap(),
+            RingParts {
+                store: self.rows.clone(),
+                wrapper: Arc::new(
+                    VaultWrapper::new(&self.connection, "[encryption.vault]", &key).unwrap(),
+                ),
+                cache: self.cache.clone(),
+                clock: self.clock.clone(),
+                chain: self.chain.clone(),
+                node: NodeClaim::for_process("node-a", 1).unwrap(),
+                config,
+            },
+        )
+        .unwrap()
+    }
+
+    fn ring(&self, tenant: &str) -> KeyRing {
+        self.ring_with(tenant, RingConfig::default())
+    }
+
+    /// Seal a record and write its key records to the chain, as the audit writer does.
+    fn seal(&self, ring: &KeyRing) -> Result<SealedRecord, RingError> {
+        let sealed = ring.seal_record(&record(ring.tenant().as_str()))?;
+        let mut chain = self.chain.0.lock().unwrap();
+        for r in sealed.key_records() {
+            let purpose = match r.event {
+                KeyEvent::DekCreated => KeyRowPurpose::Dek,
+                KeyEvent::IndexKeyCreated => KeyRowPurpose::Index,
+            };
+            assert_eq!(r.kek_backend, "vault");
+            chain.insert(
+                (r.tenant.as_str().to_owned(), purpose, r.key_id.clone()),
+                ChainKey {
+                    commitment: r.commitment.clone(),
+                    made_at: r.made_at,
+                },
+            );
+        }
+        ring.confirm_recorded(sealed.key_records());
+        Ok(sealed)
+    }
+}
+
+fn record(tenant: &str) -> DecisionRecord {
+    serde_json::from_value(json!({
+        "id": uuid::Uuid::new_v4().to_string(),
+        "at": "2026-12-09T10:00:00Z",
+        "kind": "decision",
+        "chain_id": "lease-root",
+        "decision": "deny",
+        "reason": "policy_deny",
+        "originating_subject": "user:alice",
+        "agents": ["agent:planner"],
+        "chain_depth": 1,
+        "chain_digest": "cd",
+        "leases": ["lease-root"],
+        "server": "github",
+        "tool": "create_issue",
+        "arguments_digest": "ad",
+        "tenant": tenant
+    }))
+    .unwrap()
+}
+
+fn cell(tenant: &str) -> Cell<'_> {
+    Cell {
+        tenant,
+        table: "leases",
+        column: "subject",
+        row_key: &[KeyPart::Int(1)],
+    }
+}
+
+#[test]
+fn a_new_process_opens_what_was_sealed_under_a_vault_kek() {
+    let mut fx = Fx::new();
+    let ring = fx.ring(ACME);
+    let sealed = fx.seal(&ring).unwrap();
+    assert_eq!(sealed.key_records()[0].kek_ref, "transit/kek-acme");
+    assert_eq!(sealed.key_records()[0].kek_version, 1);
+    // The KEK is rotated: new keys go under version 2, and the old ones still open.
+    fx.vault.rotate_wrap_key("kek-acme");
+    drop(ring);
+    fx.restart();
+    let ring = fx.ring(ACME);
+    ring.open_record(sealed.envelope()).unwrap();
+    let after = fx.seal(&ring).unwrap();
+    assert_eq!(after.key_records()[0].kek_version, 2);
+    ring.open_record(after.envelope()).unwrap();
+}
+
+#[test]
+fn an_expired_shared_token_keeps_every_tenant_working_within_the_bound() {
+    let fx = Fx::new();
+    let rings = [fx.ring(ACME), fx.ring(GLOBEX)];
+    let sealed = [0, 1].map(|i| fx.seal(&rings[i]).unwrap());
+    let deks = [0, 1].map(|i| rings[i].active_dek().unwrap());
+    fx.vault.rotate_token();
+    fx.clock.advance(CACHE);
+    for i in [0, 1] {
+        rings[i].open_record(sealed[i].envelope()).unwrap();
+        fx.seal(&rings[i]).unwrap();
+        rings[i].seal_value(&cell([ACME, GLOBEX][i]), b"v").unwrap();
+        assert_eq!(rings[i].active_dek().as_ref(), Some(&deks[i]));
+    }
+    // Past the bound nothing opens or seals, and it is the credential that says why.
+    fx.clock.advance(BOUND - CACHE);
+    for i in [0, 1] {
+        match rings[i].open_record(sealed[i].envelope()) {
+            Err(RingError::Unavailable(e)) => {
+                assert_eq!(e.kind(), WrapErrorKind::CredentialRefused);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // A new token: both work again, and what was sealed opens.
+    write_token(&fx.token_path, &fx.vault.rotate_token());
+    fx.clock.advance(RETRY_PAUSE);
+    for i in [0, 1] {
+        rings[i].open_record(sealed[i].envelope()).unwrap();
+        fx.seal(&rings[i]).unwrap();
+    }
+}
+
+#[test]
+fn a_policy_removed_for_one_tenants_key_stops_that_tenant_only() {
+    let fx = Fx::new();
+    let (acme, globex) = (fx.ring(ACME), fx.ring(GLOBEX));
+    let ours = fx.seal(&acme).unwrap();
+    let theirs = fx.seal(&globex).unwrap();
+    fx.vault.deny_wrap_key("kek-acme", true);
+    fx.clock.advance(CACHE);
+    assert!(matches!(
+        acme.open_record(ours.envelope()),
+        Err(RingError::Withdrawn(WrapErrorKind::KeyDenied))
+    ));
+    assert!(matches!(
+        acme.seal_value(&cell(ACME), b"v"),
+        Err(RingError::Withdrawn(WrapErrorKind::KeyDenied))
+    ));
+    globex.open_record(theirs.envelope()).unwrap();
+    fx.seal(&globex).unwrap();
+    // Restored: it resumes, with what was sealed.
+    fx.vault.deny_wrap_key("kek-acme", false);
+    acme.open_record(ours.envelope()).unwrap();
+    fx.seal(&acme).unwrap();
+}
+
+/// A Vault that gives back another key than the row's is caught by the commitment in the
+/// chain, and nothing opens or seals under that key.
+#[test]
+fn a_vault_that_answers_another_keys_ciphertext_opens_nothing() {
+    let mut fx = Fx::new();
+    let ring = fx.ring(ACME);
+    let sealed = fx.seal(&ring).unwrap();
+    let mut other = [0u8; 32];
+    ::ring::rand::SystemRandom::new().fill(&mut other).unwrap();
+    let other = json!({"data": {"plaintext": STANDARD.encode(other)}});
+    let other = Fault::Raw(200, other.to_string());
+    drop(ring);
+    fx.restart();
+    let ring = fx.ring(ACME);
+    fx.vault.set_fault(Op::Decrypt, Some(other.clone()));
+    assert!(matches!(
+        ring.open_record(sealed.envelope()),
+        Err(RingError::CommitmentMismatch(_))
+    ));
+    fx.vault.set_fault(Op::Decrypt, None);
+    fx.restart();
+    let ring = fx.ring(ACME);
+    ring.open_record(sealed.envelope()).unwrap();
+    // A new key that comes back as another is not used either.
+    fx.vault.set_fault(Op::Decrypt, Some(other));
+    let globex = fx.ring(GLOBEX);
+    assert!(matches!(
+        globex.seal_value(&cell(GLOBEX), b"v"),
+        Err(RingError::CommitmentMismatch(_))
+    ));
+    assert_eq!(globex.active_dek(), None);
+}
+
+/// A Vault slower than `kms_timeout` holds each use up for that long at most, and only the
+/// first of them.
+#[test]
+fn a_slow_vault_holds_up_one_use() {
+    let fx = Fx::new();
+    let config = RingConfig {
+        kms_timeout: Duration::from_millis(400),
+        ..RingConfig::default()
+    };
+    let ring = fx.ring_with(ACME, config);
+    let sealed = fx.seal(&ring).unwrap();
+    fx.vault.set_mode(Mode::Slow(Duration::from_secs(5)));
+    fx.clock.advance(CACHE);
+    let before = fx.vault.calls(Op::Decrypt);
+    let start = std::time::Instant::now();
+    for _ in 0..50 {
+        ring.open_record(sealed.envelope()).unwrap();
+        ring.seal_value(&cell(ACME), b"v").unwrap();
+    }
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert_eq!(fx.vault.calls(Op::Decrypt) - before, 1);
+}
