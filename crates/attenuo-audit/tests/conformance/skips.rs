@@ -121,6 +121,16 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
+        case: "audit_prune_of_a_short_log",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
+        case: "audit_prune_with_a_head_that_is_not_json",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
         case: "audit_prune_and_anchors",
         reason: NO_SIGNED_LOG,
     },
@@ -559,7 +569,7 @@ fn skip_counts_per_backend() {
     assert_eq!(
         counts,
         [
-            ("memory", 70),
+            ("memory", 72),
             ("sqlite", 3),
             ("sqlite-memory", 14),
             ("postgres", 0)
@@ -567,7 +577,7 @@ fn skip_counts_per_backend() {
         "cases run: {} per backend",
         CASES.len()
     );
-    assert_eq!(SKIPS.len(), 87);
+    assert_eq!(SKIPS.len(), 89);
 }
 
 /// How many second-tenant runs each backend refuses; every entry names a case, on backends
