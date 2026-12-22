@@ -24,13 +24,23 @@
  * (the archives of the prunes, then the retained export), and checks that they link into one
  * log, as `attenuo audit verify --file a --file b` does.
  *
+ * An export of the default chain has a header of format `attenuo-audit-export-v2`. An export of
+ * a tenant's chain or of the platform chain has one of format `attenuo-audit-export-v3`, whose
+ * `chain` member names the chain and its form. Say which chain you expect with `tenant` or
+ * `platform`: a file of another chain throws `ExportError`. A chain imported from another store
+ * starts with a section that store signed, in the version 1 formats, and goes on with the
+ * tenant's own rows, in the version 2 formats. Nothing signs the header, so give the source
+ * store's keys apart (`sourcePublicKeys`) and say where the import ended (`importedThrough`).
+ *
  * A file that fails verification gives a report with `ok: false`; a file that cannot be read as
  * an export at all (no header, the wrong format, a filtered export, a line that is not JSON)
  * throws `ExportError`.
  *
- * Differences from the Rust check: it is stricter (the record is hashed as it appears in the
- * file, duplicate object members are refused) and it cannot handle integers beyond 2^53 (a
- * `seq` that large is refused with `ExportError`).
+ * Differences from the Rust check. The record is hashed as it appears in the file (Rust decodes
+ * it into its record type first, which drops members it does not know), and its members are not
+ * checked for their types. Duplicate object members are refused. An imported chain whose rows do
+ * not start where its header says (`base_seq`) is refused. Integers beyond 2^53 are not handled
+ * (a `seq` that large is refused with `ExportError`).
  */
 
 import { AttenuoError } from "./errors.js";
@@ -45,14 +55,32 @@ import { b64urlDecode } from "./token.js";
 
 /** First element of the array the entry hash covers. */
 export const ENTRY_HASH_VERSION = "attenuo-audit-entry-v2";
-/** `prev_hash` of the first entry of a log. */
+/**
+ * `prev_hash` of the first entry of the default chain and of an imported chain. The chain of a
+ * tenant started on the server, and the platform chain, start from a hash of their name.
+ */
 export const GENESIS_HASH = "0".repeat(64);
-/** Value of the header's `format` member. */
+/** Value of the header's `format` member in an export of the default chain. */
 export const EXPORT_FORMAT = "attenuo-audit-export-v2";
+/**
+ * Value of the header's `format` member in an export of a tenant's chain or of the platform
+ * chain. Its `chain` member names the chain and its form.
+ */
+export const EXPORT_FORMAT_V3 = "attenuo-audit-export-v3";
 /** Value of a shipped checkpoint's `format` member. */
 export const SHIPPED_FORMAT = "attenuo-shipped-checkpoint-v1";
 /** The tool of a prune's own audit record. */
 export const PRUNE_TOOL = "admin.audit.prune";
+/**
+ * The tool of the record of an import: the first of an imported chain's own rows, and its twin in
+ * the platform chain.
+ */
+export const TENANT_IMPORT_TOOL = "tenant.import";
+/**
+ * The tool of the records written when tenancy is turned on: one in the default chain, two in the
+ * platform chain. Their `tenancy` member ties the two chains.
+ */
+export const TENANCY_ENABLE_TOOL = "tenancy.enable";
 /**
  * Value of a shipped anchor's `format` member: the envelope of a prune's signed anchor, which the
  * sink ships with the checkpoints (ADR-0015). `parseShipped` skips these lines and
@@ -61,6 +89,16 @@ export const PRUNE_TOOL = "admin.audit.prune";
 export const SHIPPED_ANCHOR_FORMAT = "attenuo-shipped-anchor-v1";
 const CHECKPOINT_CONTEXT = "attenuo-checkpoint-v1";
 const ANCHOR_CONTEXT = "attenuo-audit-anchor-v1";
+const CHECKPOINT_CONTEXT_V2 = "attenuo-checkpoint-v2";
+const ANCHOR_CONTEXT_V2 = "attenuo-audit-anchor-v2";
+const GENESIS_V2 = "attenuo-genesis-v2";
+const DEFAULT_TENANT = "default";
+const PLATFORM = "platform";
+/** The highest seq an imported section may end at. */
+const IMPORTED_HEAD_MAX = 2 ** 48;
+const TENANT_REFUSED =
+  "the cross-check takes the default chain only; a tenant's chain is checked with its chain " +
+  "form and with the keys of its imported section marked as the source's";
 
 /** The input is not an audit export this version can verify. */
 export class ExportError extends AttenuoError {}
@@ -105,6 +143,27 @@ export interface ExportsReport {
   prunedThrough: number | undefined;
 }
 
+/** The chain a file was verified as: a tenant's, or the platform's. */
+export interface ExportChain {
+  /** The tenant's name, or `platform`. */
+  tenant: string;
+  /** 2 for a chain started on the server, 1 for one imported from another store. */
+  genesisVersion: number;
+  /**
+   * The seq right before the chain's first row: 0, or for an import of a pruned log the last seq
+   * that was pruned.
+   */
+  baseSeq: number;
+  /** The first of the tenant's own rows. The rows before it are the imported section. */
+  v2FromSeq: number;
+  /**
+   * The file vouches for this form: it verified, and it holds the row that proves the form (the
+   * first row of a chain started on the server; the `tenant.import` record of an imported one).
+   * When it is false, the form is only what the header says, and nothing signs the header.
+   */
+  formSigned: boolean;
+}
+
 /** The verdict on an export (the fields of the Rust `ExportReport`). */
 export interface ExportReport {
   /** Every check passed (and, unless `allowUnsignedTail`, every entry is countersigned). */
@@ -123,7 +182,7 @@ export interface ExportReport {
   /** Seq of the first and last entry in the file. */
   firstSeq: number | undefined;
   lastSeq: number | undefined;
-  /** The file starts at seq 1 with the genesis `prev_hash`. */
+  /** The file starts at seq 1 with the genesis `prev_hash` of its chain. */
   fromGenesis: boolean;
   /** Entries of the header's range are missing from the start or end of the file. */
   truncated: boolean;
@@ -143,25 +202,29 @@ export interface ExportReport {
   anchors: number;
   /** The header's anchor, when it does not verify or does not fit the file. */
   badAnchors: BadAnchor[];
+  /** The chain the file was verified as; absent for the default chain. */
+  chain?: ExportChain;
 }
 
 /** One parsed line of a shipped-checkpoint file. */
 export interface ShippedLine {
   /** 1-based line number in the file. */
   line: number;
-  /** The five checkpoint members. */
+  /** The checkpoint's members. */
   checkpoint: CheckpointFields;
   /** Set when the line was an envelope that does not match its own checkpoint. */
   inconsistency: string | undefined;
 }
 
-/** `seq`, `head_hash`, `at`, `kid` and `signature` of a checkpoint. */
+/** The members of a checkpoint. */
 export interface CheckpointFields {
   seq: number;
   head_hash: string;
   at: string;
   kid: string;
   signature: string;
+  /** The tenant a version 2 checkpoint names; absent in version 1. */
+  tenant?: string;
 }
 
 /** A shipped checkpoint the export disagrees with, or one that is unusable. */
@@ -172,7 +235,7 @@ export interface ShippedMismatch {
   reason: string;
 }
 
-/** The nine members of a signed prune anchor (a missing optional member is `null`). */
+/** The members of a signed prune anchor (a missing optional member is `null`). */
 export interface AnchorFields {
   through_seq: number;
   through_hash: string;
@@ -183,6 +246,8 @@ export interface AnchorFields {
   at: string;
   kid: string;
   signature: string;
+  /** The tenant a version 2 anchor names; absent in version 1. */
+  tenant?: string;
 }
 
 /** One shipped prune anchor (`attenuo-shipped-anchor-v1`) of a shipped file. */
@@ -278,6 +343,24 @@ export interface VerifyExportOptions {
    * taken while the log was ahead of its newest checkpoint). Default false.
    */
   allowUnsignedTail?: boolean;
+  /**
+   * The tenant whose chain the file must be of. With neither this nor `platform`, the file must be
+   * of the default chain. A file whose header names another chain throws `ExportError`.
+   */
+  tenant?: string;
+  /** The file must be of the platform chain. Default false. */
+  platform?: boolean;
+  /**
+   * For a chain imported from another store, that store's keys, in either form of
+   * `checkpointPublicKeys`. They vouch for the imported section only, and the tenant's own keys for
+   * the rows after it only. Give it with `importedThrough`.
+   */
+  sourcePublicKeys?: VerifyExportOptions["checkpointPublicKeys"];
+  /**
+   * The last seq that was imported. A header that ends the imported section at another seq throws
+   * `ExportError`. Give it with `sourcePublicKeys`.
+   */
+  importedThrough?: number;
 }
 
 type Obj = { [key: string]: JsonValue };
@@ -293,6 +376,7 @@ interface Checkpoint extends Obj {
   at: string;
   kid: string;
   signature: string;
+  tenant: string | null;
 }
 interface Anchor extends Obj {
   through_seq: number;
@@ -304,6 +388,7 @@ interface Anchor extends Obj {
   at: string;
   kid: string;
   signature: string;
+  tenant: string | null;
 }
 interface Parsed {
   header: Obj;
@@ -335,8 +420,11 @@ export async function verifyExport(
   source: ExportSource,
   opts: VerifyExportOptions,
 ): Promise<ExportReport> {
-  const keys = await loadKeys(opts.checkpointPublicKeys);
-  return verifyParsed(parse(await readText(source)), keys, opts.allowUnsignedTail === true);
+  const name = expectedChain(opts);
+  const keys = await trust(opts, name);
+  const parsed = parse(await readText(source));
+  const chain = chainOf(parsed.header, name, keys);
+  return verifyParsed(parsed, chain, keys, opts.allowUnsignedTail === true);
 }
 
 /**
@@ -347,7 +435,8 @@ export async function verifyExport(
  * checkpoint at its last seq naming that hash, and an anchor in the later file's header, if
  * present, names the earlier file's end. `fromGenesis` and `fromAnchor` say where the set
  * starts: neither is set when the first file starts at a later seq without an anchor, so
- * entries before it are not covered.
+ * entries before it are not covered. The options apply to every file, and the files must name one
+ * chain in one form.
  *
  * Throws `ExportError` for an empty list, and for a bare string or `Uint8Array` (pass an array
  * of sources).
@@ -368,13 +457,20 @@ export async function verifyExports(
   }
   const list = [...sources];
   if (list.length === 0) throw new ExportError("verifyExports needs at least one export");
-  const keys = await loadKeys(opts.checkpointPublicKeys);
+  const name = expectedChain(opts);
+  const keys = await trust(opts, name);
   const parsed: Parsed[] = [];
   for (const src of list) parsed.push(parse(await readText(src)));
+  const chains = parsed.map((p) => chainOf(p.header, name, keys));
   const files: ExportReport[] = [];
   for (const [i, p] of parsed.entries()) {
     files.push(
-      await verifyParsed(p, keys, opts.allowUnsignedTail === true && i === parsed.length - 1),
+      await verifyParsed(
+        p,
+        chains[i] as Chain,
+        keys,
+        opts.allowUnsignedTail === true && i === parsed.length - 1,
+      ),
     );
   }
   const links = linkProblems(parsed);
@@ -397,6 +493,14 @@ function linkProblems(parsed: Parsed[]): LinkProblem[] {
     const fail = (reason: string): void => {
       out.push({ earlier: i, later: i + 1, reason });
     };
+    const aName = formName(a.header);
+    const bName = formName(b.header);
+    if (aName !== bName) {
+      fail(
+        `the files are of different chains or forms: the earlier names ${aName}, the later ` +
+          bName,
+      );
+    }
     const last = a.entries[a.entries.length - 1];
     const first = b.entries[0];
     if (last === undefined || first === undefined) {
@@ -440,23 +544,30 @@ function linkProblems(parsed: Parsed[]): LinkProblem[] {
 
 async function verifyParsed(
   parsed: Parsed,
-  keys: Map<string, Uint8Array>,
+  chain: Chain,
+  keys: Keys,
   allowUnsignedTail: boolean,
 ): Promise<ExportReport> {
   const { header, entries, checkpoints: cps } = parsed;
   const from = header.from as number;
   const to = header.to as number;
+  checkBoundary(chain, entries);
+  checkBase(chain, header, entries);
 
   const first = entries[0];
   const lastEntry = entries[entries.length - 1];
   const firstSeq = first?.seq;
   const lastSeq = lastEntry?.seq;
-  const fromGenesis = firstSeq === 1 && first?.prev_hash === GENESIS_HASH;
+  const genesisHash = await genesisHashOf(chain);
+  const fromGenesis = firstSeq === 1 && first?.prev_hash === genesisHash;
   // An anchor in the header: checked here, and the walk starts where it says.
   const anchor = (header.anchor ?? undefined) as Anchor | undefined;
   const badAnchors: BadAnchor[] = [];
   if (anchor !== undefined) {
-    let reason = await verifyAnchor(anchor, keys);
+    let reason =
+      versionProblem(chain, anchor.through_seq, anchor.tenant) ??
+      (await verifyAnchor(anchor, keys)) ??
+      importedByOwnKey(chain, keys, anchor.through_seq, anchor.kid);
     if (reason === undefined && anchor.through_seq + 1 !== from) {
       reason =
         `the header's anchor is through seq ${anchor.through_seq}, but the export starts at ` +
@@ -487,14 +598,18 @@ async function verifyParsed(
   let lastOk: number | undefined;
   let firstBad: number | undefined;
   let expectedSeq = startAnchor === undefined ? 1 : startAnchor.through_seq + 1;
-  let expectedPrev = startAnchor === undefined ? GENESIS_HASH : startAnchor.through_hash;
+  let expectedPrev = startAnchor === undefined ? genesisHash : startAnchor.through_hash;
   for (const [i, e] of entries.entries()) {
     count++;
     if (i === 0 && !genesis && startAnchor === undefined) {
       expectedSeq = e.seq;
       expectedPrev = e.prev_hash;
     }
-    const good = e.seq === expectedSeq && e.prev_hash === expectedPrev && (await hashMatches(e));
+    const good =
+      e.seq === expectedSeq &&
+      e.prev_hash === expectedPrev &&
+      namesItsChain(chain, e) &&
+      (await hashMatches(e));
     if (!good) {
       firstBad = e.seq;
       break;
@@ -508,15 +623,15 @@ async function verifyParsed(
   const chainOk = firstBad === undefined;
 
   // Checkpoints inside the entry window must match an entry hash.
-  const bad: BadCheckpoint[] = [];
+  let bad: BadCheckpoint[] = [];
   let lastSigned: number | undefined;
   for (const cp of [...inside].sort((a, b) => a.seq - b.seq)) {
-    const reason = await verifyCheckpoint(cp, keys);
+    const reason = await verifyCheckpointIn(chain, cp, keys);
     if (reason !== undefined) {
       bad.push({ seq: cp.seq, reason });
       continue;
     }
-    const actual = cp.seq === 0 ? (genesis ? GENESIS_HASH : undefined) : okHashes.get(cp.seq);
+    const actual = cp.seq === 0 ? (genesis ? genesisHash : undefined) : okHashes.get(cp.seq);
     if (actual !== undefined && actual === cp.head_hash) {
       lastSigned = lastSigned === undefined ? cp.seq : Math.max(lastSigned, cp.seq);
     } else if (actual !== undefined) {
@@ -528,9 +643,32 @@ async function verifyParsed(
   // Outside the window the signature is still checked.
   for (const cp of cps) {
     if (cp.seq < lo || cp.seq > hi) {
-      const reason = await verifyCheckpoint(cp, keys);
+      const reason = await verifyCheckpointIn(chain, cp, keys);
       if (reason !== undefined) bad.push({ seq: cp.seq, reason });
     }
+  }
+  // Only a key of the source store vouches for the imported section of an imported chain.
+  for (const cp of cps) {
+    const reason = importedByOwnKey(chain, keys, cp.seq, cp.kid);
+    if (reason !== undefined) {
+      bad = bad.filter((b) => b.seq !== cp.seq);
+      bad.push({ seq: cp.seq, reason });
+    }
+  }
+  // A source's key never signs past the imported section, so a valid checkpoint at or above the
+  // first of the tenant's own rows is one of the tenant's.
+  const v2From = chain.v2FromSeq;
+  const holdsBoundary =
+    firstSeq !== undefined && lastSeq !== undefined && firstSeq <= v2From && v2From <= lastSeq;
+  if (isImported(chain) && holdsBoundary && (lastSigned === undefined || lastSigned < v2From)) {
+    bad.push({
+      seq: v2From,
+      reason:
+        `no checkpoint signed by a key of the tenant's own covers seq ${v2From}, the first of ` +
+        `${describeChain(chain)}'s own rows (its \`${TENANT_IMPORT_TOOL}\` record): where the ` +
+        "imported section ends must be vouched for by the tenant's own key, not by the export's " +
+        "header",
+    });
   }
 
   let unsignedTail = 0;
@@ -571,13 +709,35 @@ async function verifyParsed(
     prunedThrough: startAnchor?.through_seq,
     anchors: anchor === undefined ? 0 : 1,
     badAnchors,
+    ...(chain.tenant === undefined
+      ? {}
+      : {
+          chain: {
+            tenant: chain.tenant,
+            genesisVersion: chain.genesisVersion,
+            baseSeq: chain.baseSeq,
+            v2FromSeq: chain.v2FromSeq,
+            formSigned: ok && (isImported(chain) ? holdsBoundary : fromGenesis),
+          },
+        }),
   };
 }
 
-const CP_FIELDS = ["seq", "head_hash", "at", "kid", "signature"] as const;
+const CP_FIELDS = ["seq", "head_hash", "at", "kid", "signature", "tenant"] as const;
 
-function cp5(c: Checkpoint): CheckpointFields {
-  return { seq: c.seq, head_hash: c.head_hash, at: c.at, kid: c.kid, signature: c.signature };
+/** The `tenant` member of a checkpoint or an anchor, when it names one. */
+const tenantMember = (v: { tenant?: string | null }): { tenant?: string } =>
+  typeof v.tenant === "string" ? { tenant: v.tenant } : {};
+
+function checkpointFields(c: Checkpoint): CheckpointFields {
+  return {
+    seq: c.seq,
+    head_hash: c.head_hash,
+    at: c.at,
+    kid: c.kid,
+    signature: c.signature,
+    ...tenantMember(c),
+  };
 }
 
 const sameCheckpoint = (a: CheckpointFields, b: CheckpointFields): boolean =>
@@ -614,7 +774,7 @@ async function shippedLines(text: string): Promise<ShippedLine[]> {
         checkPublicUrl(obj, where);
         if (!isObj(obj.checkpoint))
           throw new ExportError(`${where}: \`checkpoint\` must be an object`);
-        const cp = cp5(toCheckpoint(obj.checkpoint, where));
+        const cp = checkpointFields(toCheckpoint(obj.checkpoint, where));
         out.push({ line: n + 1, checkpoint: cp, inconsistency: await inconsistency(obj, cp) });
       } else {
         const { type, ...rest } = obj;
@@ -625,7 +785,7 @@ async function shippedLines(text: string): Promise<ShippedLine[]> {
         if (objMarks !== undefined) FRACTIONS.set(rest, objMarks);
         out.push({
           line: n + 1,
-          checkpoint: cp5(toCheckpoint(rest, where)),
+          checkpoint: checkpointFields(toCheckpoint(rest, where)),
           inconsistency: undefined,
         });
       }
@@ -686,7 +846,7 @@ function shippedAnchors(text: string): ShippedAnchor[] {
       checkAnchor(obj.anchor, `${where}: anchor`);
       out.push({
         line: n + 1,
-        anchor: anchor9(obj.anchor as Anchor),
+        anchor: anchorFields(obj.anchor as Anchor),
         format: obj.format as string,
         kid: obj.kid as string,
         signature: obj.signature as string,
@@ -698,7 +858,7 @@ function shippedAnchors(text: string): ShippedAnchor[] {
   return out;
 }
 
-function anchor9(a: Anchor): AnchorFields {
+function anchorFields(a: Anchor): AnchorFields {
   return {
     through_seq: a.through_seq,
     through_hash: a.through_hash,
@@ -709,6 +869,7 @@ function anchor9(a: Anchor): AnchorFields {
     at: a.at,
     kid: a.kid,
     signature: a.signature,
+    ...tenantMember(a),
   };
 }
 
@@ -722,6 +883,7 @@ const ANCHOR_FIELDS = [
   "at",
   "kid",
   "signature",
+  "tenant",
 ] as const;
 
 const sameAnchor = (a: AnchorFields, b: AnchorFields): boolean =>
@@ -756,24 +918,36 @@ async function inconsistency(env: Obj, cp: CheckpointFields): Promise<string | u
  * Two different shipped checkpoints for one seq are reported too, and so is an envelope whose
  * `kid`, `signature` or `checkpoint_sha256` disagrees with its checkpoint. This does not
  * replace `verifyExport`: run both.
+ *
+ * The check takes the default chain only. An export of a tenant's chain or of the platform chain
+ * throws `ExportError`. A checkpoint or an anchor that names a tenant, in either file, is a
+ * mismatch.
  */
 export async function crossCheck(
   exportSource: ExportSource,
   shippedSource: ExportSource,
   opts: Pick<VerifyExportOptions, "checkpointPublicKeys">,
 ): Promise<CrossCheckReport> {
-  const keys = await loadKeys(opts.checkpointPublicKeys);
+  const keys: Keys = { own: await loadKeys(opts.checkpointPublicKeys), source: new Map() };
   const { header, entries, checkpoints } = parse(await readText(exportSource));
+  if (header.chain !== undefined && header.chain !== null) {
+    throw new ExportError(`the export is of ${formName(header)}: ${TENANT_REFUSED}`);
+  }
+  const ofATenant = exportOfATenant(header, checkpoints);
   const shippedText = await readText(shippedSource);
   const shipped = await shippedLines(shippedText);
   const anchors = await checkAnchors(header, entries, shippedAnchors(shippedText), keys);
+  if (ofATenant !== undefined) {
+    anchors.mismatches.unshift(ofATenant);
+    anchors.ok = false;
+  }
   const from = header.from as number;
   const to = header.to as number;
   const headerAnchor = (header.anchor ?? undefined) as Anchor | undefined;
-  const exported = new Map(checkpoints.map((c) => [c.seq, cp5(c)]));
+  const exported = new Map(checkpoints.map((c) => [c.seq, checkpointFields(c)]));
   const entryHashes = new Map(entries.map((e) => [e.seq, e.entry_hash]));
   const firstBySeq = new Map<number, ShippedLine>();
-  const mismatches: ShippedMismatch[] = [];
+  const mismatches: ShippedMismatch[] = ofATenant === undefined ? [] : [ofATenant];
   let inRange = 0;
   let matched = 0;
   let beyond = 0;
@@ -783,6 +957,10 @@ export async function crossCheck(
     const fail = (reason: string): void => {
       mismatches.push({ seq: cp.seq, line: s.line, reason });
     };
+    if (cp.tenant !== undefined) {
+      fail(`the shipped checkpoint names tenant \`${cp.tenant}\`: ${TENANT_REFUSED}`);
+      continue;
+    }
     if (s.inconsistency !== undefined) {
       fail(`shipped envelope is inconsistent: ${s.inconsistency}`);
       continue;
@@ -861,12 +1039,23 @@ export async function crossCheck(
   };
 }
 
+/** A mismatch at line 0 when a checkpoint or the header anchor of the export names a tenant. */
+function exportOfATenant(header: Obj, checkpoints: Checkpoint[]): ShippedMismatch | undefined {
+  const signed = checkpoints.map((c) => ({ seq: c.seq, ...tenantMember(c) }));
+  const anchor = (header.anchor ?? undefined) as Anchor | undefined;
+  if (anchor !== undefined) signed.push({ seq: anchor.through_seq, ...tenantMember(anchor) });
+  const named = signed.find((s) => s.tenant !== undefined);
+  if (named === undefined) return undefined;
+  const reason = `the export names tenant \`${named.tenant}\`: ${TENANT_REFUSED}`;
+  return { seq: named.seq, line: 0, reason };
+}
+
 /** The Rust `cross_check_anchors`, rule for rule. */
 async function checkAnchors(
   header: Obj,
   entries: Entry[],
   shipped: ShippedAnchor[],
-  keys: Map<string, Uint8Array>,
+  keys: Keys,
 ): Promise<AnchorCheckReport> {
   const from = header.from as number;
   const to = header.to as number;
@@ -874,7 +1063,7 @@ async function checkAnchors(
   const last = lastEntry === undefined ? to : Math.max(lastEntry.seq, to);
   const end = lastEntry?.seq;
   const rawHeaderAnchor = (header.anchor ?? undefined) as Anchor | undefined;
-  const headerAnchor = rawHeaderAnchor === undefined ? undefined : anchor9(rawHeaderAnchor);
+  const headerAnchor = rawHeaderAnchor === undefined ? undefined : anchorFields(rawHeaderAnchor);
   const mismatches: ShippedMismatch[] = [];
   let checked = 0;
   let matched = 0;
@@ -887,6 +1076,10 @@ async function checkAnchors(
     const fail = (reason: string): void => {
       mismatches.push({ seq: through, line: s.line, reason });
     };
+    if (a.tenant !== undefined) {
+      fail(`the shipped anchor names tenant \`${a.tenant}\`: ${TENANT_REFUSED}`);
+      continue;
+    }
     if (s.format !== SHIPPED_ANCHOR_FORMAT) {
       fail(`shipped envelope is inconsistent: unsupported format \`${s.format}\``);
       continue;
@@ -981,6 +1174,241 @@ async function hashMatches(e: Entry): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+// ---- chains --------------------------------------------------------------------------------
+
+/** The chain a file is verified as, in the form its header gives. */
+interface Chain {
+  /** Undefined for the default chain. */
+  tenant: string | undefined;
+  genesisVersion: number;
+  baseSeq: number;
+  v2FromSeq: number;
+}
+
+const isImported = (chain: Chain): boolean =>
+  chain.tenant !== undefined && chain.genesisVersion === 1;
+
+const describeChain = (chain: Chain): string =>
+  chain.tenant === undefined ? "the default chain" : `the chain of tenant \`${chain.tenant}\``;
+
+/** The `prev_hash` of the entry at seq 1. */
+async function genesisHashOf(chain: Chain): Promise<string> {
+  if (chain.tenant === undefined || isImported(chain)) return GENESIS_HASH;
+  return sha256Hex(canonicalize([GENESIS_V2, chain.tenant]));
+}
+
+/**
+ * The tenant a record, a checkpoint or an anchor at `seq` names: none in the default chain and in
+ * an imported section.
+ */
+const tenantAt = (chain: Chain, seq: number): string | undefined =>
+  isImported(chain) && seq < chain.v2FromSeq ? undefined : chain.tenant;
+
+/** Why `name` is not a tenant's name, or undefined. */
+function nameProblem(name: string): string | undefined {
+  if (name === DEFAULT_TENANT || name === PLATFORM)
+    return `the tenant name \`${name}\` is reserved`;
+  if (name.startsWith("attenuo")) return "tenant names that start with `attenuo` are reserved";
+  if (!/^[a-z][a-z0-9-]{0,39}$/.test(name)) {
+    return "a tenant name is 1 to 40 characters of a-z, 0-9 and `-`, and starts with a letter";
+  }
+  return undefined;
+}
+
+/** The name of the chain the caller asks for; undefined for the default chain. */
+function expectedChain(opts: VerifyExportOptions): string | undefined {
+  const { tenant, platform }: { tenant?: unknown; platform?: unknown } = opts;
+  if (platform !== undefined && typeof platform !== "boolean") {
+    throw new ExportError("`platform` must be a boolean");
+  }
+  if (tenant !== undefined && typeof tenant !== "string") {
+    throw new ExportError("`tenant` must be a string");
+  }
+  if (platform === true) {
+    if (tenant !== undefined) throw new ExportError("give `tenant` or `platform`, not both");
+    return PLATFORM;
+  }
+  if (tenant === undefined || tenant === DEFAULT_TENANT) return undefined;
+  const problem = nameProblem(tenant);
+  if (problem !== undefined) throw new ExportError(`\`tenant\`: ${problem}`);
+  return tenant;
+}
+
+const CHAIN_FIELDS = ["tenant", "genesis_version", "base_seq", "v2_from_seq"];
+
+/** The `chain` member of a v3 header, checked: a name and a form a store can hold. */
+function headerChain(c: unknown): Chain {
+  if (!isObj(c)) throw new ExportError("header: `chain` must be an object");
+  for (const member of Object.keys(c)) {
+    if (!CHAIN_FIELDS.includes(member)) {
+      throw new ExportError(`header chain: unknown member \`${member}\``);
+    }
+  }
+  need(c, "header chain", {
+    tenant: "str",
+    genesis_version: "uint",
+    base_seq: "uint",
+    v2_from_seq: "uint",
+  });
+  const tenant = c.tenant as string;
+  const genesisVersion = c.genesis_version as number;
+  const baseSeq = c.base_seq as number;
+  const v2FromSeq = c.v2_from_seq as number;
+  const problem = tenant === PLATFORM ? undefined : nameProblem(tenant);
+  if (problem !== undefined) throw new ExportError(`the header's chain \`${tenant}\`: ${problem}`);
+  const native = genesisVersion === 2 && baseSeq === 0 && v2FromSeq === 1;
+  const imported =
+    genesisVersion === 1 && baseSeq < v2FromSeq - 1 && v2FromSeq - 1 <= IMPORTED_HEAD_MAX;
+  if (!native && !imported) {
+    throw new ExportError(`the header's ${formText(c)} is not the form of a chain`);
+  }
+  if (imported && tenant === PLATFORM) {
+    throw new ExportError("the platform chain is never an imported chain");
+  }
+  return { tenant, genesisVersion, baseSeq, v2FromSeq };
+}
+
+const formText = (c: Obj): string =>
+  `genesis_version ${String(c.genesis_version)}, base_seq ${String(c.base_seq)}, ` +
+  `v2_from_seq ${String(c.v2_from_seq)}`;
+
+/** The chain a checked header names, with its form. */
+function formName(header: Obj): string {
+  const c = header.chain;
+  if (!isObj(c)) return "the default chain";
+  return `the chain \`${String(c.tenant)}\` in the form ${formText(c)}`;
+}
+
+/**
+ * The chain `name` in the form the header gives. A header that names another chain is refused, and
+ * so is one that ends the imported section where the caller does not.
+ */
+function chainOf(header: Obj, name: string | undefined, keys: Keys): Chain {
+  let chain: Chain = { tenant: name, genesisVersion: 2, baseSeq: 0, v2FromSeq: 1 };
+  if (header.chain !== undefined && header.chain !== null) {
+    chain = headerChain(header.chain);
+    if (chain.tenant !== name) {
+      const expected = name === undefined ? "the default chain" : `the chain \`${name}\``;
+      const how = chain.tenant === PLATFORM ? "platform: true" : `tenant: "${chain.tenant}"`;
+      throw new ExportError(
+        `the export is of the chain \`${chain.tenant}\`, not of ${expected} it was to be ` +
+          `verified as (verify it as that chain's: ${how})`,
+      );
+    }
+  }
+  if (keys.importedThrough !== undefined) {
+    if (!isImported(chain)) {
+      throw new ExportError(
+        `the header gives ${describeChain(chain)} as a chain that is not imported, so ` +
+          "`sourcePublicKeys` vouches for nothing in it",
+      );
+    }
+    const ends = chain.v2FromSeq - 1;
+    if (ends !== keys.importedThrough) {
+      throw new ExportError(
+        `the header says the imported section of ${describeChain(chain)} ends at seq ${ends}, ` +
+          `and \`importedThrough\` says ${keys.importedThrough}: the header is not signed, so ` +
+          "the source's keys vouch only for the section you state",
+      );
+    }
+  }
+  return chain;
+}
+
+/**
+ * The first of an imported chain's own rows is its `tenant.import` record. Another record there
+ * means the header gives a form that is not the chain's.
+ */
+function checkBoundary(chain: Chain, entries: Entry[]): void {
+  if (!isImported(chain)) return;
+  const e = entries.find((x) => x.seq === chain.v2FromSeq);
+  if (e === undefined) return;
+  const r = e.record;
+  if (
+    r.kind !== "admin" ||
+    r.server !== "attenuo" ||
+    r.tool !== TENANT_IMPORT_TOOL ||
+    r.reason !== "admin_action" ||
+    r.tenant !== chain.tenant
+  ) {
+    throw new ExportError(
+      `the entry at seq ${e.seq}, where the export's header says ${describeChain(chain)}'s own ` +
+        `rows start, is not the tenant's \`${TENANT_IMPORT_TOOL}\` record: the header gives a ` +
+        "form that is not the chain's",
+    );
+  }
+}
+
+/**
+ * The rows of an imported chain start right after `base_seq`, and an anchor of its imported section
+ * is through `base_seq`. The store never prunes inside that section, so anything else means the
+ * header gives a form that is not the chain's.
+ */
+function checkBase(chain: Chain, header: Obj, entries: Entry[]): void {
+  if (!isImported(chain)) return;
+  const below = entries.find((e) => e.seq <= chain.baseSeq);
+  if (below !== undefined) {
+    throw new ExportError(
+      `the export holds an entry at seq ${below.seq}, and its header says the rows of ` +
+        `${describeChain(chain)} start after seq ${chain.baseSeq}: the header gives a form that ` +
+        "is not the chain's",
+    );
+  }
+  const through = ((header.anchor ?? undefined) as Anchor | undefined)?.through_seq;
+  if (through !== undefined && through < chain.v2FromSeq && through !== chain.baseSeq) {
+    throw new ExportError(
+      `the header's anchor is through seq ${through}, in the imported section of ` +
+        `${describeChain(chain)}, and the header says its rows start after seq ` +
+        `${chain.baseSeq}: the header gives a form that is not the chain's`,
+    );
+  }
+}
+
+/**
+ * Whether the record names the tenant its chain has at that seq, or none where the chain has none.
+ */
+function namesItsChain(chain: Chain, e: Entry): boolean {
+  const want = tenantAt(chain, e.seq);
+  return want === undefined ? !Object.hasOwn(e.record, "tenant") : e.record.tenant === want;
+}
+
+/**
+ * Why a checkpoint or an anchor at `seq` that names `tenant` (none: version 1) is not one of
+ * `chain`, or undefined.
+ */
+function versionProblem(
+  chain: Chain,
+  seq: number,
+  named: string | null | undefined,
+): string | undefined {
+  const want = tenantAt(chain, seq);
+  const tenant = named ?? undefined;
+  if (want === tenant) return undefined;
+  if (want === undefined) {
+    return chain.tenant === undefined
+      ? `a version 2 signature of tenant \`${tenant}\` is not one of the default chain`
+      : `a version 2 signature of tenant \`${tenant}\` at seq ${seq} is not one of the imported ` +
+          `section of the chain of tenant \`${chain.tenant}\`, which is version 1`;
+  }
+  if (tenant === undefined) {
+    return `a version 1 signature is not one of the chain of tenant \`${want}\``;
+  }
+  return `a signature of tenant \`${tenant}\` is not one of the chain of tenant \`${want}\``;
+}
+
+/**
+ * Why a checkpoint or an anchor in the imported section, signed by a key that is not given as the
+ * source's, does not count, or undefined.
+ */
+function importedByOwnKey(chain: Chain, keys: Keys, seq: number, kid: string): string | undefined {
+  if (!isImported(chain) || seq >= chain.v2FromSeq || !keys.own.has(kid)) return undefined;
+  return (
+    `seq ${seq} is in the imported section of ${describeChain(chain)} (below seq ` +
+    `${chain.v2FromSeq}), and the key \`${kid}\` that signed it is not given as a key of the ` +
+    "source store: only the source's keys vouch for what the source held"
+  );
 }
 
 // ---- parsing -------------------------------------------------------------------------------
@@ -1117,12 +1545,29 @@ function checkHeader(h: unknown): Obj {
     throw new ExportError(
       "export format `attenuo-audit-export-v1` was written by an earlier attenuo whose entry " +
         `hashes were not RFC 8785 canonical; this version verifies only \`${EXPORT_FORMAT}\` ` +
-        "(export the log again with this version)",
+        `and \`${EXPORT_FORMAT_V3}\` (export the log again with this version)`,
     );
   }
-  if (h.format !== EXPORT_FORMAT) {
+  const named = h.chain !== undefined && h.chain !== null;
+  if (h.format === EXPORT_FORMAT) {
+    if (named) {
+      throw new ExportError(
+        `a header of format \`${EXPORT_FORMAT}\` (the default chain's) has no \`chain\` member; ` +
+          `an export of another chain is of format \`${EXPORT_FORMAT_V3}\``,
+      );
+    }
+  } else if (h.format === EXPORT_FORMAT_V3) {
+    if (!named) {
+      throw new ExportError(
+        `a header of format \`${EXPORT_FORMAT_V3}\` names its chain in a \`chain\` member, and ` +
+          "this one has none",
+      );
+    }
+    headerChain(h.chain);
+  } else {
     throw new ExportError(
-      `unsupported export format \`${String(h.format)}\` (expected \`${EXPORT_FORMAT}\`)`,
+      `unsupported export format \`${String(h.format)}\` (expected \`${EXPORT_FORMAT}\` or ` +
+        `\`${EXPORT_FORMAT_V3}\`)`,
     );
   }
   if (h.filter !== undefined && h.filter !== null) {
@@ -1163,6 +1608,13 @@ function checkAnchor(a: unknown, where = "header anchor"): void {
   if (digest !== undefined && digest !== null && typeof digest !== "string") {
     throw new ExportError(`${where}: \`archive_sha256\` must be a string or null`);
   }
+  checkTenantType(a, where);
+}
+
+function checkTenantType(o: Obj, where: string): void {
+  if (o.tenant !== undefined && o.tenant !== null && typeof o.tenant !== "string") {
+    throw new ExportError(`${where}: \`tenant\` must be a string or null`);
+  }
 }
 
 function toEntry(e: unknown, where: string): Entry {
@@ -1175,6 +1627,7 @@ function toEntry(e: unknown, where: string): Entry {
 function toCheckpoint(c: unknown, where: string): Checkpoint {
   if (!isObj(c)) throw new ExportError(`${where}: not a JSON object`);
   need(c, where, { seq: "uint", head_hash: "str", at: "str", kid: "str", signature: "str" });
+  checkTenantType(c, where);
   return c as Checkpoint;
 }
 
@@ -1255,6 +1708,50 @@ export function isWeakEd25519Key(raw: Uint8Array): boolean {
   return notReduced || SMALL_ORDER_Y.has(hex);
 }
 
+/** The keys a file is checked with. */
+interface Keys {
+  /** The chain's own keys. */
+  own: Map<string, Uint8Array>;
+  /** The keys of the store an imported chain came from: they vouch for its imported section. */
+  source: Map<string, Uint8Array>;
+  /** The last imported seq, as the caller states it; set when source keys are given. */
+  importedThrough?: number;
+}
+
+/** The keys the caller gives, with the source store's keys apart. */
+async function trust(opts: VerifyExportOptions, name: string | undefined): Promise<Keys> {
+  const own = await loadKeys(opts.checkpointPublicKeys);
+  const source = opts.sourcePublicKeys;
+  const through: unknown = opts.importedThrough;
+  if (source === undefined && through === undefined) return { own, source: new Map() };
+  if (source === undefined || through === undefined) {
+    throw new ExportError(
+      "give `sourcePublicKeys` and `importedThrough` together: the source's keys vouch only for " +
+        "the section you state",
+    );
+  }
+  if (!isObj(source)) throw new ExportError("`sourcePublicKeys` must be an object");
+  if (!isUint(through)) {
+    throw new ExportError("`importedThrough` must be a non-negative integer");
+  }
+  if (name === undefined || name === PLATFORM) {
+    const which = name === undefined ? "the default chain" : "the platform chain";
+    throw new ExportError(
+      `\`sourcePublicKeys\` vouches for nothing in ${which}: it is never imported`,
+    );
+  }
+  const keys: Keys = { own, source: await loadKeys(source), importedThrough: through };
+  const both = [...keys.source.keys()].find((kid) => own.has(kid));
+  if (both !== undefined) {
+    throw new ExportError(
+      `the key \`${both}\` is in both \`checkpointPublicKeys\` and \`sourcePublicKeys\`: a ` +
+        "source store's key vouches for the imported section only, so give it in " +
+        "`sourcePublicKeys` alone",
+    );
+  }
+  return keys;
+}
+
 async function loadKeys(
   src: VerifyExportOptions["checkpointPublicKeys"],
 ): Promise<Map<string, Uint8Array>> {
@@ -1282,22 +1779,39 @@ async function loadKeys(
   return keys;
 }
 
-/** Undefined when the signature verifies, else why not. */
-function verifyCheckpoint(
-  cp: CheckpointFields,
-  keys: Map<string, Uint8Array>,
+/**
+ * Undefined when `cp` is of the version and tenant `chain` has at its seq and its signature
+ * verifies, else why not.
+ */
+async function verifyCheckpointIn(
+  chain: Chain,
+  cp: Checkpoint,
+  keys: Keys,
 ): Promise<string | undefined> {
-  const payload = canonicalize([cp.seq, cp.head_hash, cp.at, cp.kid]);
-  return verifySigned(cp.kid, CHECKPOINT_CONTEXT, payload, cp.signature, keys);
+  return versionProblem(chain, cp.seq, cp.tenant) ?? (await verifyCheckpoint(cp, keys));
+}
+
+/**
+ * Undefined when the signature verifies, else why not. The payload is the RFC 8785 JSON of `[seq,
+ * head_hash, at, kid]`, framed with the checkpoint context. A checkpoint that names a tenant is of
+ * version 2: its payload starts with the context and the tenant.
+ */
+function verifyCheckpoint(
+  cp: CheckpointFields | Checkpoint,
+  keys: Keys,
+): Promise<string | undefined> {
+  const members = [cp.seq, cp.head_hash, cp.at, cp.kid];
+  return verifySigned(cp, [CHECKPOINT_CONTEXT, CHECKPOINT_CONTEXT_V2], members, keys);
 }
 
 /**
  * The anchor's signature: over the RFC 8785 JSON of `[through_seq, through_hash, prune_seq,
  * prune_entry_hash, previous_through_seq, archive_sha256, at, kid]`, framed with the anchor
- * context.
+ * context, with the context and the tenant first when the anchor names one, as in
+ * `verifyCheckpoint`.
  */
-function verifyAnchor(a: Anchor, keys: Map<string, Uint8Array>): Promise<string | undefined> {
-  const payload = canonicalize([
+function verifyAnchor(a: Anchor, keys: Keys): Promise<string | undefined> {
+  const members = [
     a.through_seq,
     a.through_hash,
     a.prune_seq,
@@ -1306,8 +1820,8 @@ function verifyAnchor(a: Anchor, keys: Map<string, Uint8Array>): Promise<string 
     a.archive_sha256 ?? null,
     a.at,
     a.kid,
-  ]);
-  return verifySigned(a.kid, ANCHOR_CONTEXT, payload, a.signature, keys);
+  ];
+  return verifySigned(a, [ANCHOR_CONTEXT, ANCHOR_CONTEXT_V2], members, keys);
 }
 
 /**
@@ -1342,14 +1856,24 @@ async function checkPruneRecord(a: Anchor, e: Entry): Promise<string | undefined
   return undefined;
 }
 
+/**
+ * Undefined when the signature of `signed` (a checkpoint or an anchor) verifies, else why not.
+ * `contexts` are those of versions 1 and 2, and `members` the rest of the signed array.
+ */
 async function verifySigned(
-  kid: string,
-  context: string,
-  payloadText: string,
-  signature: string,
-  keys: Map<string, Uint8Array>,
+  signed: { kid: string; signature: string; tenant?: string | null },
+  contexts: readonly [string, string],
+  members: JsonValue[],
+  keys: Keys,
 ): Promise<string | undefined> {
-  const key = keys.get(kid);
+  const { kid, signature } = signed;
+  const tenant = signed.tenant ?? undefined;
+  if (tenant !== undefined && keys.source.has(kid)) {
+    return `the key \`${kid}\` is trusted for the imported section only, not for a version 2 payload`;
+  }
+  const context = tenant === undefined ? contexts[0] : contexts[1];
+  const payloadText = canonicalize(tenant === undefined ? members : [context, tenant, ...members]);
+  const key = keys.source.get(kid) ?? keys.own.get(kid);
   if (key === undefined) return `unknown signing key \`${kid}\``;
   const sig = b64urlStrict(signature);
   if (sig === undefined) return "signature does not verify";
