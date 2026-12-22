@@ -20,7 +20,7 @@ New names (config keys, codes, metrics, tables) are proposals until the PR that 
 | Echo check | the one secret of the upstream | the list of secrets to search for, of this user at this upstream | 1 |
 | The user in a token | `chain.originating_user` (`crates/attenuo-token/src/claims.rs`), attributes from `[[idps]] attribute_claims` | plus `[[idps]] user_key_claim` | 2a |
 | Signing | `Issuer` (`crates/attenuo-token/src/issuer.rs`) | one more token form, `attenuo-user+jwt` | 2a |
-| Fetch clients | `crates/attenuo-server/src/idp/jwks.rs`: URL rules, backoff, one fetch at a time | the same rules for a token endpoint | 2b |
+| Fetch clients | `crates/attenuo-server/src/idp/jwks.rs`: URL rules, backoff, one fetch at a time | the same URL rules for a token endpoint; its own rules for pauses (ADR section 4) | 2b |
 | Secrets from the config | `crates/attenuo-server/src/upstream_credentials.rs` | the broker's client secret | 2a |
 | Audit member `upstream_credential` | `"bearer"`, `"header"` | also `"user_exchange"`, later `"user_connection"` | 2b, 7 |
 | Tenants | tenant files, `tenancy/egress.rs`, `tenancy/proxy.rs` | `[[token_brokers]]` in a tenant's file | 3 |
@@ -29,7 +29,7 @@ New names (config keys, codes, metrics, tables) are proposals until the PR that 
 
 ## 2. Rules for every PR
 
-- With no user credential in the config, every request, record, metric and error is as before, and the existing suites pass without edits other than added cases.
+- With no user credential in the config, every request, record and error is as before, no metric changes its value (a new label value may appear at 0), and the existing suites pass without edits other than added cases.
 - A new setting is refused at start until the PR that makes it work.
 - PR 0 to PR 4 change no schema. PR 5 does: its number is assigned when it lands.
 - `Refs: ADR-0046` in each commit. New codes in `ERROR_CODES` and the docs table, new metrics in the metrics guard, new keys in the configuration reference and the reference config.
@@ -99,33 +99,33 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
 
 ### PR 2b. The exchange and the memory. Security-marked.
 
-- **Scope.** Both grants, the answer rules, the two lists, the limits, the errors, the counter and the new record value of ADR sections 3 to 7. The settings are accepted, as experimental. A guide with the setup for Keycloak and for an RFC 8693 broker, the checks the operator should turn on at the broker, the clock, and the limits: Okta, Entra ID, GitHub and Slack do not work with this step. The threat model gets the new asset (user tokens in memory) and the new power of the issuer key.
+- **Scope.** Both grants, the answer rules, the two lists, the limits, the errors, the counter and the new record value of ADR sections 3 to 7. The settings are accepted, as experimental. A guide with the setup for Keycloak and for an RFC 8693 broker, the checks the operator should turn on at the broker, the clock, what to do about runs from before (ADR section 2), and the limits: Okta, Entra ID, GitHub and Slack do not work with this step. The threat model gets the new asset (user tokens in memory) and the new power of the issuer key.
 - **Tests.** Against a fake token endpoint that checks signature, `typ`, `aud`, `exp` and `jti`, and gives each token a name for the user, agents and target it was asked for:
   - the mixed run of PR 1 with the real source: each call carries the token of exactly its user, its agent list and its upstream;
   - the memory key, as a unit test, with each part changed;
   - a denied call and a run the gate refuses: the broker is not asked;
   - the fake broker refuses an agent token and an approval token as an assertion;
-  - a token type other than `Bearer`, a missing or wrong `issued_token_type`, a redirect, an answer that is too large, a token with a space or a line break, an `expires_in` below 30: refused;
+  - a token type other than `Bearer`, a missing or wrong `issued_token_type`, a redirect, an answer that is too large, a token with a space or a line break, an `expires_in` below 30: `502`, `upstream_credential_unavailable`, and one log line that names the rule;
   - a `refresh_token` in the answer is nowhere afterwards;
-  - with a test clock: expiry 30 seconds early, half the life of one that lives under 60 seconds, the `max_cache_seconds` cap, no `expires_in`, huge and negative values;
+  - with a test clock: expiry 30 seconds early, half the life of one that lives under 60 seconds, the `max_cache_seconds` cap, no `expires_in` (60 seconds to send, an hour to search), huge and negative values;
   - each OAuth error code gives the code of ADR section 5. An `error_description` with a marker text is in the log, cut, and nowhere else; one that quotes the assertion or the client secret is not in the log either;
   - an answer with a wider `scope` than was asked for logs one warning, and an equal set in another order none;
   - 100 calls at once for one user make one fetch, and it goes on when the first client goes away;
   - an upstream that always answers `401`, and a broker that always refuses, each see one request in 10 seconds for one key; after that a new one is made; another user is not affected;
-  - a broker that answers one user with `500`, `429` or text that does not parse still serves another user at once; one that gives no answer is not asked again for 5 seconds, by anyone, and then is;
+  - a broker that answers one user with `500`, `429` or text that does not parse still serves another user at once; one that gives no answer is not asked again for 5 seconds, by anyone, and then is; one that hangs for one user and answers another starts no pause;
   - the 65th fetch of a broker and the 5th of one user wait for a place, get `503` after 5 seconds, and start no pause;
   - the 10,001st token drops the one nearest to expiry, and the key it belonged to can fetch again at once;
   - a late `401` for an old token leaves the newer one in place;
   - a broker that hangs costs at most 10 seconds, and other upstreams go on;
-  - a token that left the first list by age, by a `401` and by the 10,000 limit is still found in an answer. With 70 agent lists of one user, each with a live token, all 70 are found. The 65th older token drops the oldest older one, with a warning;
+  - a token that left the first list by age, by a `401` and by the 10,000 limit is still found in an answer. With 70 agent lists of one user, each with a live token, all 70 are found. The 65th older token drops the oldest older one, with a warning, and so do the limits for a whole tenant;
   - the whole suite's output searched for every token, assertion and secret used in it.
 - **Mutations.** Standard 1 to 9. Also: keep a token past its expiry; keep a refusal for ever; remove the 10-second rule; start the 5-second pause on a `500`, or on a wait for a place; let the limit of the second list drop a live token; count the 4 places per agent and not per user; use one list for both purposes; accept `DPoP`; show `error_description` to the agent.
 - **Must not break.** The shared credentials.
 
 ### PR 3. Brokers of tenants. Security-marked.
 
-- **Scope.** `[[token_brokers]]` in a tenant's file, with the secret from the tenant's directory only, the tenant's egress rule on `token_url` at start and at each connection, the assertion signed by the tenant's own key with the tenant's issuer. Both token lists, the places and the pauses are per tenant. A tenants reload that changes a broker or its secret empties that broker's memory, one that changes nothing keeps it, and taking a tenant out of service empties all of the tenant's. The provider and workload checks of ADR section 2 are made inside each tenant.
-- **Tests.** Two tenants with the same provider, users, agents, upstream name and broker name: no token crosses. A broker on a private address is refused. A name that changes to a private address after start is refused. One tenant's slow broker does not hold up another tenant.
+- **Scope.** `[[token_brokers]]` in a tenant's file, with the secret from the tenant's directory only, the tenant's egress rule on `token_url` at start and at each connection, the assertion signed by the tenant's own key with the tenant's issuer. Both token lists, the places and the pauses are per tenant. A tenants reload that changes a broker or its secret empties the list of tokens to send for that broker and keeps the list to search for, one that changes nothing keeps both, and taking a tenant out of service empties all of the tenant's. The provider checks of ADR section 2 are made inside each tenant. A tenant's file cannot hold `[[wag_issuers]]` today; when it can, the workload check goes with it.
+- **Tests.** Two tenants with the same provider, users, agents, upstream name and broker name: no token crosses. A broker on a private address is refused. A name that changes to a private address after start is refused. One tenant's slow broker does not hold up another tenant. After a reload with a new secret, a token from before is not sent and is still found in an answer.
 - **Mutations.** Standard 1 for the tenant. Sign with the platform's key. Skip the egress rule at connection time.
 - **Must not break.** A server without tenants.
 

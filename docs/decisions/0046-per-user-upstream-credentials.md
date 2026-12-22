@@ -102,9 +102,9 @@ The setting exists because of `sub` at Entra ID. There, `sub` is different for e
 
 **One provider per broker.** The broker knows the user by attenuo's issuer and the `sub` attenuo states. If users of two providers came to it that way, user `1001` of one would be user `1001` of the other. So two `[[token_brokers]]` entries of one deployment or tenant with the same `token_url` or the same `assertion_audience` must have the same `idp`. URLs are compared in their normal form here and in every other start check.
 
-**Not with the development root mint.** `POST /admin/root-token` lets an admin name any user, unchecked. With a user credential that would be a way to act as anyone at the upstream. The server refuses to start with `[dev] allow_root_mint = true` and a user credential.
+**Not with the development root mint.** `POST /admin/root-token` lets an admin name any user, unchecked. With a user credential that would be a way to act as anyone at the upstream. The server refuses to start with `[dev] allow_root_mint = true` and a user credential, a tenant's included.
 
-**Runs from before.** A root token minted before that switch was turned off, and a workload's run from before its `[[wag_issuers]]` entry was removed, live until they expire. The server cannot tell them from a user's run. So the guide says: after either change, wait for `[issuer] max_ttl_seconds`, or revoke those runs, before adding a broker for that provider.
+**Runs from before.** A root token minted before that switch was turned off, and a workload's run from before its `[[wag_issuers]]` entry was removed, live until they expire. The server cannot tell them from a user's run. So the guide says: after either change, wait for the longest `[issuer] max_ttl_seconds` in force since then, or revoke those runs, before giving an upstream the first user credential for that provider.
 
 ### 3. The exchange
 
@@ -161,7 +161,7 @@ The order for a `POST` is:
 
 An allowed call whose token cannot be had was still decided and recorded as allowed, and is not sent. That is the same as a call to an upstream that is down, and it costs the same: the call counts against the budget, and an approval it used is used up. The error carries the decision ids.
 
-**Kept in memory only.** A token is kept until 30 seconds before it expires, or for half its life when it lives less than 60 seconds, and at most `max_cache_seconds` (default 300) whatever the broker says. With no `expires_in` it is kept for 60 seconds at most. The key of an entry is all of: tenant, upstream, issuer, user key, and the list of agents in `act`. The token is tied to the upstream's URL, as ADR-0030's credential is. The memory holds at most 10,000 tokens to send for each tenant, and drops the ones nearest to expiry first; a dropped one costs one more request to the broker. Nothing is written to the store, so there is no migration, and a restart or a takeover starts empty.
+**Kept in memory only.** A token is kept until 30 seconds before it expires, or for half its life when it lives less than 60 seconds, and at most `max_cache_seconds` (default 300) whatever the broker says. With no `expires_in` it is kept for 60 seconds at most. The key of an entry is all of: tenant, upstream, issuer, user key, and the list of agents in `act`. The token is tied to the upstream's URL, as ADR-0030's credential is. The memory holds at most 10,000 tokens to send, or 64 MiB of them, for each tenant, and drops the ones nearest to expiry first; a dropped one costs one more request to the broker. Nothing is written to the store, so there is no migration, and a restart or a takeover starts empty.
 
 **How long after the company blocks a user at the broker does attenuo stop?** For new requests, at most `max_cache_seconds`, even with no change in attenuo. A `GET` listen stream is closed when the token it was opened with expires (after an hour, if the broker gave no `expires_in`), and the client opens it again with a new token. It ends as it does when an upstream closes it: no error event, because the agent's attenuo token is fine, and no `stream.end` record. The metric for ended streams gets a new cause. The answer to a call that is already running is not cut. Revoking the run or the user in attenuo stops the next call at once and ends open streams, as today.
 
@@ -170,7 +170,7 @@ An allowed call whose token cannot be had was still decided and recorded as allo
 - One request at a time for one key; others wait for it. The fetch belongs to no single request: it goes on when the client that caused it goes away.
 - At most one fetch in 10 seconds for one key, counted from the end of the last one, whatever came of it. A refusal, a failure, or a `401` from the upstream for a token that new, is answered from memory until then, and nothing is sent. The rule does not hold for a token that was dropped only to make room.
 - **One user's failure stops only that user.** An answer from the broker, whatever it says (`5xx` and `429` included), counts for the key that asked.
-- When the broker gave no answer at all (no connection, or none within the 10 seconds a sent request has), it is not asked again for 5 seconds, for anyone in that tenant.
+- When the broker gave no answer at all (no connection, or none within the 10 seconds a sent request has), it is not asked again for 5 seconds, for anyone in that tenant. After a time-out the pause starts only when no other request to the broker was answered since that one was sent, so a broker that hangs for one user does not stop the others.
 - At most 64 fetches at once per broker, and at most 4 of them for one user, so one user's agents cannot take all the places. One more waits up to 5 seconds for a place, and then gets `503`. That wait is not a failure of the broker and starts no pause.
 
 ### 5. When it fails
@@ -179,12 +179,12 @@ An allowed call whose token cannot be had was still decided and recorded as allo
 | --- | --- | --- |
 | The run's user is not of this provider, or has no user key | `403`, `-32003`, `upstream_user_not_eligible` | With a `deny` record. |
 | The broker refuses the statement: `invalid_grant`, `access_denied`, and `invalid_request` for a token exchange (RFC 8693 section 2.2.2) | `502`, `-32005`, `upstream_user_refused` | The user is unknown there, not linked, or blocked. The same codes come when the broker does not trust attenuo's key, audience or clock, and then for every user. So a warning names the broker and the code, at most one a minute per broker, and the guide says what it means when all users are refused. |
-| The broker gives no answer, answers `5xx` or `429`, or something that does not parse; or no place is free | `503` with `Retry-After`, `upstream_credential_unavailable` | |
-| The broker refuses attenuo itself (`invalid_client`, `invalid_scope`, `invalid_target`, ...) | `502`, `-32005`, `upstream_credential_unavailable` | An operator has to act. An error log names the broker and the OAuth error code. |
+| The broker gives no answer, or answers `5xx` or `429`; or no place is free | `503` with `Retry-After`, `upstream_credential_unavailable` | |
+| The broker refuses attenuo itself (`invalid_client`, `invalid_scope`, `invalid_target`, ...), answers with a redirect, or gives an answer that section 3 refuses | `502`, `-32005`, `upstream_credential_unavailable` | An operator has to act. An error log names the broker and the OAuth error code or the rule, at most once a minute per broker. |
 | The signer is not available | `503` with `Retry-After`, `signer_unavailable` | As for a token ([ADR-0035](0035-external-signer.md)). The code has no JSON-RPC form yet and gets one. |
 | The upstream answers `401` | `502`, `upstream_auth_refused`, as today | The token is also dropped from memory, so a later call fetches a new one, within the limits of section 4. Only the token that request carried is dropped, not a newer one. The call is **not** sent again: a tool call may have had an effect before the `401`. |
 
-The broker's `error_description` is not shown to the agent. It goes to the log, cut and escaped, because it is text from outside, and not at all when it contains the client secret or any part of the assertion's signature. None of these answers is a `401`: the agent's attenuo token is fine, and an MCP client would start a new sign-in on a `401`.
+The broker's `error_description` is not shown to the agent. It goes to the log, cut and escaped, because it is text from outside, and not at all when it contains the client secret, as it is or in Base64, or 16 characters in a row of the assertion's signature. An `error` code that is not a registered one is cut and escaped too. None of these answers is a `401`: the agent's attenuo token is fine, and an MCP client would start a new sign-in on a `401`.
 
 ### 6. The echo check with many secrets
 
@@ -192,7 +192,7 @@ ADR-0030 searches every answer of an upstream for the one secret it was sent. He
 
 So there are two lists. One holds the tokens to send (section 4). The other holds the tokens to **search for**: every token attenuo got for this tenant, user and upstream, through any of the user's agents, until the token itself expires (an hour, if the broker did not say). A token leaves the first list early, after `max_cache_seconds` or a `401`, and stays in the second. Every answer of the upstream to this user is searched for all of them, in headers, bodies and each event of a stream, with the list as it is at that moment.
 
-The token a request carried, and every token still in the first list, are always searched for. The second list has a limit only for older ones: 64 per user and upstream, and 50,000 in all for each tenant. When one is reached the oldest of them goes, is no longer searched for, and a warning says so, at most once a minute. An answer is searched for all tokens in one pass. The limits ADR-0030 states stay too: a copy in another encoding passes.
+The token a request carried, and every token still in the first list, are always searched for. The second list has a limit only for older ones: 64 per user and upstream, and 50,000 tokens or 64 MiB in all for each tenant. When one is reached the oldest of them goes, is no longer searched for, and a warning says so, at most once a minute. An answer is searched for all tokens in one pass. After a restart or a takeover both lists are empty, so an answer is no longer searched for the tokens from before. The limits ADR-0030 states stay too: a copy in another encoding passes.
 
 An upstream that gives one user's token to another user is not caught. It is the same as an upstream that shows one user another's data.
 
