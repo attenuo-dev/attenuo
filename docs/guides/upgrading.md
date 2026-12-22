@@ -26,6 +26,7 @@ What that means in practice:
 | 0.4.0 | 2026-12-12 | 21 |
 | 0.4.1 | 2026-12-14 | 21 |
 | 0.5.0 | 2026-12-15 | 21 |
+| 0.6.0 | prepared on `main`, not tagged yet | 21 |
 
 The schema versions come from `SCHEMA_VERSION` in `crates/attenuo-audit/src/sqlite/migrations.rs` at each tag.
 
@@ -82,13 +83,25 @@ On the experimental Postgres store (`[store] backend = "postgres"`) with two or 
 | **The CLI** | Use the CLI of the server's version for the commands that open the database file (`audit backup`, `audit compact`): they refuse a file at another schema version. |
 | **HTTP API and errors** | Additive within a version; breaking changes are announced ([rules](../reference/api-compatibility.md#the-rules)). |
 
-## Upgrading from 0.5.0 to the next release
+## Upgrading from 0.6.0 to the next release
 
 The CHANGELOG's Unreleased section is the full record. The list below has one line for every entry there marked `BREAKING`, with what you must do. `scripts/check-upgrading.py` (run in CI with the link check) fails when the CHANGELOG's Unreleased section has a `BREAKING` entry more or fewer than this list, so a new one cannot be added without a line here.
 
+### Every BREAKING change since 0.6.0
+
+- Rust API: a store implemented outside this repository must implement the new required method `import_rows` of `attenuo_audit::AuditTenancy` (run the conformance suite against it). Set `imported_chains` where you build `attenuo_audit::TenancyFacts` with a struct literal. `attenuo_server::tenancy::keys::KeyLoadError::Import` now carries an `Unjudged` as its second field. Config files, policies and the HTTP API need no change for this.
+
+## Upgrading from 0.5.0 to 0.6.0
+
+The CHANGELOG's 0.6.0 section is the full record, and the [0.6.0 release notes](../release/0.6.0.md#upgrade-from-050) have the steps, in the order to do them. The list below has one line for every entry there marked `BREAKING`, with what you must do. `scripts/check-upgrading.py` checks this list against that section too.
+
+**No schema change.** The database stays at schema 21, as in 0.4.0, 0.4.1 and 0.5.0, so starting 0.6.0 migrates nothing. The record format's reader version stays 1 too. Of the 23 `BREAKING` entries, 16 change a default or a behaviour and 7 are in the Rust API. Back up the database and the issuer key before you upgrade all the same ([Before you upgrade](#before-you-upgrade)).
+
+**New config keys.** 0.5.0 refuses to start on a key it does not know. Add the new keys named below when you start 0.6.0, not before, and take them out again if you go back.
+
 Two new limits are on by default and count per peer address: `[limits] token_unauthenticated_requests_per_minute` (1200, failed `POST /token` requests) and `[limits] admin_failed_auth_per_minute` (60, failed admin sign-ins). Callers behind one reverse proxy, load balancer or NAT share one address, so one failing caller there can hold the others off for the rest of the minute: on the admin bearer API (revocation included) and on token requests. Before you upgrade such a setup, give the admin API its own listener (`[admin] listen`), or set the key to `0` and limit per client address at the proxy. Console access through SSO is not affected.
 
-### Every BREAKING change since 0.5.0
+### Every BREAKING change in 0.6.0
 
 - Config: a server that listens off loopback and has an `[[agents]]` or `[[peps]]` entry holding the digest of a published example secret (`planner-secret-change-me`, `coder-secret-change-me`, `demo-planner-secret`, `demo-reviewer-secret`, `demo-auditor-secret`, `demo-coder-secret`, `demo-tester-secret`, `bench-secret`) no longer starts. Give each such agent a new secret (`openssl rand -hex 32`), set `secret_sha256` to `printf %s "$SECRET" | sha256sum`, and give the agent the new secret. The error names the entries. If you start `docker-compose.yml` or `deploy/compose-ha/docker-compose.yml` by hand, follow the new steps at the top of the file: make the coder's secret, write a copy of the config with its digest in place of `@CODER_SECRET_SHA256@`, and name the copy in `ATTENUO_DEMO_CONFIG` (`run-docker.sh` and the smoke scripts do this for you).
 - Rust API: `attenuo_policy::LintOptions` has the new field `many_user_issuers` (`bool`, set it to `false`, or keep `..Default::default()`). Config files, policies and the HTTP API need no change.
@@ -113,7 +126,14 @@ Two new limits are on by default and count per peer address: `[limits] token_una
 - Behaviour: a client that sends the proxy a JSON-RPC batch of more than 256 messages now gets `400` `batch_too_large` for the whole batch, and nothing of it is forwarded. MCP revisions from 2025-06-18 on have no batches; a client of 2025-03-26 that sends longer ones must split them.
 - Behaviour: an MCP server that answers a request with a URL elicitation error (`-32042`, or any error with `data.elicitations`) now has that answer replaced by the proxy's `-32003` `upstream_request_refused` error, with none of its text or URLs. If you trust a server to send its users to URLs, set `allow_elicitation = true` in its `[[upstreams]]` entry (for a tenant, in the tenant's file), then restart (a tenants reload for a tenant). Watch `proxy_upstream_requests_refused_total{kind="elicitation"}`.
 - Rust API: `attenuo_audit::SignedVerifyReport` has the new field `widest_checkpoint_gap` (`Option<CheckpointGap>`, set it to `None`), and `attenuo_server::routes::admin::VerifyAnswer` the new field `checkpoint_every` (`u64`). Set them where you build either with a struct literal. Reports read from JSON need no change: a report without the field reads as `None`.
-- Rust API: a store implemented outside this repository must implement the new required method `import_rows` of `attenuo_audit::AuditTenancy` (run the conformance suite against it). Set `imported_chains` where you build `attenuo_audit::TenancyFacts` with a struct literal. `attenuo_server::tenancy::keys::KeyLoadError::Import` now carries an `Unjudged` as its second field. Config files, policies and the HTTP API need no change for this.
+
+### Other changes in 0.6.0
+
+- **The bundled SQLite** is 3.55.0 (it was 3.54.1). The file format and the schema are unchanged, so an existing database opens as before.
+- **Alerts on log lines.** Several server and proxy warnings, and the `error` lines `request failed` and `response failed`, are now written at most once a minute per kind, with `suppressed`, the number left out; the rest are at debug level. An alert that counts lines should count the metrics instead, which still count every event ([Deploying](deploying.md)).
+- **Whole numbers above 922337203685477** that a call writes with a fraction or an exponent (`1e15`) now reach Cedar as a `long`, as the same number written as an integer does. A policy that compared the old string form (`"1000000000000000.0"`) must compare the number.
+- **A lifetime of 0 seconds** at `POST /token` or `POST /admin/root-token` is now `400` `invalid_grant`, code `ttl_out_of_range`; it was a `500`.
+- **New warnings that refuse nothing.** `attenuo policy lint --config` and `attenuo policy check` warn on `User::"<sub>"` when more than one issuer of users is trusted ([writing policies](writing-policies.md#users-with-the-same-sub-at-two-issuers)). The server warns at start about an `[[idps]]` entry whose `attribute_claims` copies `email` but not `email_verified`; the default list does. `attenuo audit verify` prints a `WARNING` when checkpoints are further apart than expected; its exit code does not change.
 
 ## Upgrading from 0.4.1 to 0.5.0
 
