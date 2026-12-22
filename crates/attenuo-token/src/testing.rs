@@ -182,8 +182,8 @@ impl Scalar {
 
     fn to_bytes(self) -> [u8; 32] {
         let mut bytes = [0u8; 32];
-        for (chunk, word) in bytes.chunks_exact_mut(8).zip(self.0) {
-            chunk.copy_from_slice(&word.to_le_bytes());
+        for (i, word) in self.0.iter().enumerate() {
+            bytes[i * 8..][..8].copy_from_slice(&word.to_le_bytes());
         }
         bytes
     }

@@ -549,6 +549,10 @@ pub const AUDIT_OUTCOME_UNKNOWN_DETAIL: &str = "the audit store could not say wh
 /// (`[issuer.vault]`, ADR-0035) gave no usable signature: nothing was signed or written.
 pub const SIGNER_UNAVAILABLE: &str = "signer_unavailable";
 
+/// `code` of an answer refused because what was to be signed is longer than the external
+/// signer that holds the issuer key signs. It is refused before the signer is asked.
+pub const SIGNER_MESSAGE_TOO_LARGE: &str = "signer_message_too_large";
+
 /// The code of a tenant at its quota of live leases or pending approvals (`429`, ADR-0039
 /// section 8): the `error` of the answer, and the diagnostic of a gated call that got no
 /// approval for it.
@@ -559,9 +563,25 @@ pub const TENANT_QUOTA_EXCEEDED: &str = "tenant_quota_exceeded";
 /// presented chain, as the other refusals of the exchange and the renewal.
 pub const REASON_TENANT_QUOTA_EXCEEDED: &str = TENANT_QUOTA_EXCEEDED;
 
-/// `503 temporarily_unavailable`, `code` [`SIGNER_UNAVAILABLE`]: the external signer gave no
-/// usable signature. The cause (its category and Vault's words, never a credential) is
-/// logged; the body says only that signing failed and to retry.
+/// `400 invalid_scope`, `code` [`SIGNER_MESSAGE_TOO_LARGE`]: the token asked for is longer than
+/// the external signer signs. As the other tokens that would be too large
+/// (`ChainError::TooLarge`), it is the caller's to ask for less; the same request again fails
+/// again, so it is not a `503`.
+fn token_too_large_to_sign() -> ApiError {
+    ApiError::bad_request(
+        "invalid_scope",
+        "the token would be longer than the key service that holds the issuer's signing key \
+         signs; nothing was signed; ask for fewer or shorter capabilities, or a shorter chain",
+    )
+    // The literal, as [`SIGNER_MESSAGE_TOO_LARGE`], so the error-code scan sees it.
+    .with_code("signer_message_too_large")
+}
+
+/// `503 temporarily_unavailable`, `code` [`SIGNER_UNAVAILABLE`], with `Retry-After: 1`: the
+/// external signer gave no usable signature. The cause (its category and Vault's words, never
+/// a credential) is logged; the body says only that signing failed and to retry. An audit
+/// message too long for the signer is a server fault that no retry mends: `500
+/// server_error`, `code` [`SIGNER_MESSAGE_TOO_LARGE`].
 pub fn signer_unavailable(e: &attenuo_token::SignerError) -> ApiError {
     tracing::error!(
         backend = e.backend,
@@ -569,6 +589,15 @@ pub fn signer_unavailable(e: &attenuo_token::SignerError) -> ApiError {
         error = %e.detail,
         "refused: the external signer gave no usable signature"
     );
+    if e.kind == attenuo_token::SignerErrorKind::MessageTooLarge {
+        return ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "the message to sign is longer than the key service that holds the issuer's signing \
+             key signs; nothing was signed",
+        )
+        .with_code("signer_message_too_large");
+    }
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "temporarily_unavailable",
@@ -577,6 +606,7 @@ pub fn signer_unavailable(e: &attenuo_token::SignerError) -> ApiError {
     )
     // The literal, as [`SIGNER_UNAVAILABLE`], so the error-code scan of the tests sees it.
     .with_code("signer_unavailable")
+    .with_retry_after(1)
 }
 
 /// Map a token error to an OAuth-style error code and status.
@@ -606,6 +636,9 @@ impl From<attenuo_token::TokenError> for ApiError {
                     .with_description("no_lifetime_left")
             }
             TokenError::Key(_) => return ApiError::internal(e),
+            TokenError::Signer(e) if e.kind == attenuo_token::SignerErrorKind::MessageTooLarge => {
+                return token_too_large_to_sign()
+            }
             TokenError::Signer(e) => return signer_unavailable(e),
             // RFC 8707 §2 (ADR-0032).
             TokenError::ResourceNotInParent(resource) => {
@@ -729,6 +762,36 @@ pub fn mint_refusal(e: attenuo_token::TokenError) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A message too long for the external signer is no `503`: the same request fails again.
+    /// For a token it is the caller's to ask for less, for the audit log a server fault, and
+    /// neither says how long. Every other failure of the signer is a `503` to try again.
+    #[test]
+    fn a_message_too_long_for_the_signer_is_not_retryable() {
+        use attenuo_token::{SignerError, SignerErrorKind, TokenError};
+        for kind in SignerErrorKind::ALL {
+            let e = || SignerError::new("memory", kind, "5000 bytes");
+            let token = ApiError::from(TokenError::Signer(e()));
+            let audit = ApiError::from(attenuo_audit::AuditError::Signer(e()));
+            for (got, too_large) in [
+                (token, (StatusCode::BAD_REQUEST, "invalid_scope")),
+                (audit, (StatusCode::INTERNAL_SERVER_ERROR, "server_error")),
+            ] {
+                assert!(!got.detail.contains("5000"), "{}", got.detail);
+                let shown = (got.status, got.code.as_str());
+                if kind == SignerErrorKind::MessageTooLarge {
+                    assert_eq!(shown, too_large);
+                    assert_eq!(got.stable_code(), SIGNER_MESSAGE_TOO_LARGE);
+                    assert_eq!(got.retry_after, None);
+                } else {
+                    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+                    assert_eq!(shown, (unavailable, "temporarily_unavailable"));
+                    assert_eq!(got.stable_code(), SIGNER_UNAVAILABLE);
+                    assert_eq!(got.retry_after, Some(1));
+                }
+            }
+        }
+    }
 
     /// SR-43: a storage error (here as `AuditError` would carry it) never reaches the body.
     #[tokio::test]
@@ -1269,6 +1332,7 @@ mod tests {
                 // The external signer (ADR-0035): a 503 to retry, with no detail of its own.
                 assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE, "{name}");
                 assert_eq!(got.stable_code(), SIGNER_UNAVAILABLE, "{name}");
+                assert_eq!(got.retry_after, Some(1), "{name}");
                 assert!(!got.detail.contains("2000 ms"), "{name}: {}", got.detail);
                 continue;
             }
