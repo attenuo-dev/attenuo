@@ -52,7 +52,7 @@ Columns:
 | Maintenance cursors | `session_cursor`, `run_state_cursor` (`sqlite/leases.rs`) | active | Repeated work | Start over at takeover |
 | DPoP proof `jti` cache | `ProofReplayCache` (`dpop.rs`) | active | A proof accepted once per node | Unchanged; the restart fence covers takeover (PR 7) |
 | DPoP nonce key, subject digest key | derived at start (`state.rs` 270 to 284), not on reload (`issuer_keys.rs` 21 to 25) | files | Different keys, nonces refused (a retry) | Same derivation; fingerprint in `cluster_nodes` (PR 7) |
-| Issuer keys or Vault signer | `load_issuer`, `issuer_keys.rs`, `vault_signer.rs` | files | Tokens refused across nodes unless keys match | Same files; digests in `cluster_nodes` (PR 7) |
+| Issuer keys or Vault signer | `load_issuer`, `issuer_keys.rs`, `external_signer/vault.rs` | files | Tokens refused across nodes unless keys match | Same files; digests in `cluster_nodes` (PR 7) |
 | Policy set, operators, agents, IdPs, actor trust | `AppState` fields, reload routes in `routes/admin.rs`, `routes/keys.rs` | files | A reload reaches one node | Reload on the leader; standbys show digests and load at promotion (PR 7) |
 | Annotation narrowing | `PolicyEngine::narrowed` (`attenuo-policy/src/lib.rs`) | active | Differs per node | Unchanged; rebuilt by `tools/list` after takeover |
 | Policy and token caches | `RequestCache`, `ScreenMemo`, `VerifiedTokens` | active | None | Unchanged |

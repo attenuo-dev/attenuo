@@ -1467,6 +1467,28 @@ fn a_flood_of_one_tenants_units_leaves_the_pool_to_another() {
     unit_of(&a, 4).unwrap();
 }
 
+/// The first record the store takes in the own section of `tenant`'s imported chain: the
+/// `tenant.import` record of an import marker the schema's owner writes here, as the import
+/// command does.
+pub(crate) fn first_own(
+    schema: &Schema,
+    log: &attenuo_audit::PostgresAudit,
+    tenant: &TenantId,
+    source: &attenuo_token::Issuer,
+) -> attenuo_core::DecisionRecord {
+    use attenuo_audit::tenant_import::{import_record, marker_for_tests, ImportRecord};
+    let marker = marker_for_tests(&log.chain_head(tenant).unwrap().unwrap(), source);
+    sql(
+        schema,
+        &format!(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:{tenant}', '{}')",
+            marker.to_text()
+        ),
+    )
+    .unwrap();
+    import_record(&marker, tenant, ImportRecord::Tenant, now())
+}
+
 /// What a single-tenant SQLite log signed by `issuer` every two entries retains after four
 /// entries, never pruned: an import of seqs 1 to 4 and their checkpoints.
 pub(crate) fn sqlite_source(issuer: &attenuo_token::Issuer) -> attenuo_audit::ChainImport {
@@ -1524,7 +1546,8 @@ fn an_imported_section_is_written_only_by_the_owner() {
         .unwrap();
     assert_eq!((meta.base_seq(), meta.v2_from_seq()), (0, 5));
     assert!(log.chain_verify_signed(&a, &both).unwrap().ok);
-    log.chain_append(&a, record(9), PLAIN).unwrap();
+    log.chain_append(&a, first_own(&schema, &log, &a, &source), PLAIN)
+        .unwrap();
     let owner = "attenuo: the chain_meta row of the imported chain";
     let x_meta = "INSERT INTO chain_meta (tenant, genesis_version, v2_from_seq, base_seq) \
                   VALUES ('chain-x', 1, 3, 0)";
@@ -1914,7 +1937,16 @@ fn chain_meta_is_kept_in_range_and_the_first_own_row_needs_the_imported_head_sig
         .unwrap();
     }
     let victim = t("victim");
+    // With no import marker the store takes nothing.
     let r = log.chain_append(&victim, record(9), PLAIN);
+    assert!(
+        matches!(&r, Err(attenuo_audit::AuditError::Tenancy { code, .. })
+            if *code == attenuo_audit::tenant_import::TENANT_IMPORT_UNRECORDED),
+        "{r:?}"
+    );
+    // With a marker the owner forged too, the database still refuses the first own row.
+    let first = first_own(&schema, &log, &victim, &source);
+    let r = log.chain_append(&victim, first.clone(), PLAIN);
     assert!(
         matches!(&r, Err(e) if e.to_string().contains("needs the checkpoint of its head")),
         "{r:?}"
@@ -1929,7 +1961,47 @@ fn chain_meta_is_kept_in_range_and_the_first_own_row_needs_the_imported_head_sig
         ),
     )
     .unwrap();
-    assert_eq!(log.chain_append(&victim, record(9), PLAIN).unwrap().seq, 3);
+    assert_eq!(log.chain_append(&victim, first, PLAIN).unwrap().seq, 3);
+}
+
+/// A record that waits for an imported chain whose own section is still empty stays where it
+/// is while the chain's `tenant.import` record is written, and goes in right after it: the
+/// import can be finished with records waiting.
+#[test]
+fn a_waiting_record_goes_in_after_the_import_record() {
+    let Some(schema) = ready("a_waiting_record_goes_in_after_the_import_record") else {
+        return;
+    };
+    let source = issuer();
+    let log =
+        signed(&schema, &issuer(), 100).with_drain_interval(std::time::Duration::from_secs(3600));
+    let a = t("chain-w");
+    let source_keys = crate::audit::keys_of(&[&source]);
+    log.chain_import(&a, &sqlite_source(&source), &source_keys)
+        .unwrap();
+    let first = first_own(&schema, &log, &a, &source);
+    let mut waiting = record(5);
+    waiting.tenant = Some("chain-w".into());
+    let json = attenuo_audit::canonical_record_json(&waiting).replace('\'', "''");
+    sql(
+        &schema,
+        &format!(
+            "INSERT INTO audit_pending (tenant, record_id, record_json, slack, created_at) \
+             VALUES ('chain-w', '{}', '{json}', false, '2026-10-23T00:00:00Z')",
+            waiting.id
+        ),
+    )
+    .unwrap();
+    assert_eq!(log.chain_append(&a, first.clone(), PLAIN).unwrap().seq, 5);
+    let own = log.chain_append(&a, record(6), PLAIN).unwrap();
+    let ids: Vec<_> = log
+        .chain_range(&a, 5, 10)
+        .unwrap()
+        .iter()
+        .map(|e| e.record.id)
+        .collect();
+    assert_eq!(ids, [first.id, waiting.id, own.record.id]);
+    assert!(log.chain_verify(&a).unwrap().ok);
 }
 
 /// A source's key vouches for the imported section only (`CheckpointTrust::with_source_keys`):
@@ -1951,7 +2023,8 @@ fn a_source_key_vouches_for_the_imported_section_only() {
     let scoped = attenuo_audit::CheckpointTrust::of_keys(&crate::audit::keys_of(&[&target]))
         .with_source_keys(&source_keys);
     log.chain_apply_trust(&a, scoped).unwrap();
-    assert_eq!(log.chain_append(&a, record(9), PLAIN).unwrap().seq, 5);
+    let first = first_own(&schema, &log, &a, &source);
+    assert_eq!(log.chain_append(&a, first, PLAIN).unwrap().seq, 5);
     log.chain_checkpoint_signed(&a, time::OffsetDateTime::now_utc())
         .unwrap();
     let six = log.chain_append(&a, record(10), PLAIN).unwrap();

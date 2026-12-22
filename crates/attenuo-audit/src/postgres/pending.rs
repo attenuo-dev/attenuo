@@ -140,7 +140,13 @@ impl DrainTx for PgTenantTx<'_, '_> {
 ///
 /// A store fault, or [`AuditError::Corrupt`] for a pending row that does not decode or names
 /// another record id: the append fails, and the row stays.
+///
+/// Nothing is drained while an imported chain waits for the first record of its own section:
+/// that record goes first, and the append after it drains the rows.
 pub(super) fn drain_in<T: DrainTx>(ctx: &mut T, every: Option<u64>) -> Result<Drained, AuditError> {
+    if chain_engine::awaits_import_record(ctx)? {
+        return Ok(Drained::default());
+    }
     let (head, _) = ctx.head_link()?;
     let rows = ctx.pending_rows()?;
     if rows.is_empty() {

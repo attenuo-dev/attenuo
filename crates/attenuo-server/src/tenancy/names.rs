@@ -377,7 +377,7 @@ impl Guard<'_> {
             return Ok(Some(format!(
                 "tenant `{}`: {NAME_RETIRED}: the confirmation in [tenancy] reuse_names is \
                  current; a retired name is served again by a tenants reload \
-                 (`POST /admin/tenants/reload`), not at a start",
+                 (`POST /admin/tenants/reload`), not at a start or a takeover",
                 dir.name
             )));
         };
@@ -653,6 +653,7 @@ pub(crate) fn at_reload(
         );
         let id = record.id.to_string();
         let platform = crate::routes::platform_audit(s).map_err(|e| e.detail)?;
+        crate::tenancy::imports::finish_before_record(s, tenant, now);
         let tenant_chain = s.stores_of(tenant.clone()).audit;
         attenuo_audit::AuditSink::append(&*tenant_chain, record.clone())
             .map_err(|e| format!("the tenant's chain: {e}"))?;
@@ -668,7 +669,9 @@ pub(crate) fn at_reload(
         reuse: &reuse,
         now,
         keys_of,
-        reuse_records: Some(reuse_records),
+        // A takeover may still be refused for its digests: its reload writes no record, and
+        // the reuse waits for the next tenants reload.
+        reuse_records: (!crate::cluster_status::holding(s)).then_some(reuse_records),
     }
     .run(&dirs)
     .map_err(|why| {
@@ -811,6 +814,8 @@ fn retire_under_lock(
         }
     }
     let platform = crate::routes::platform_audit(s)?;
+    // An imported tenant retired before it was ever served: its import records first.
+    crate::tenancy::imports::finish_before_record(s, tenant, now);
     let args = json!({"tenant": tenant.as_str(), "reason": reason});
     let id = uuid::Uuid::new_v4();
     let record = |decision: Decision, why: &str| {

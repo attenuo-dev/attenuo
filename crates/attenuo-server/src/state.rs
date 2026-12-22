@@ -1084,15 +1084,16 @@ impl AppState {
                 let read = read
                     .into_inner()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let keyring = Arc::new(tenancy.keyring_for(
+                let mut keyring = tenancy.keyring_for(
                     &crate::tenancy::key_reload::platform_kids(&self),
                     &self.metrics,
                     &none,
                     &tenants,
                     read,
-                ));
-                install_chain_keys(&self, &keyring, &none);
-                keyring
+                );
+                let refused = install_chain_keys(&self, &keyring, &none);
+                crate::tenancy::imports::hold_in(&mut keyring, refused);
+                Arc::new(keyring)
             }
         };
         self.tenants.replace_others(&changing, tenants);
@@ -1679,13 +1680,13 @@ pub(crate) fn check_key_source(issuer: &crate::config::IssuerSection) -> anyhow:
 ///
 /// # Errors
 ///
-/// As [`crate::vault_signer::connect`], and when the self-test fails.
+/// As [`crate::external_signer::vault::connect`], and when the self-test fails.
 pub(crate) fn external_issuer(
     ic: IssuerConfig,
     vault: &crate::config::VaultSignerSection,
     metrics: &Arc<Metrics>,
 ) -> anyhow::Result<Issuer> {
-    let signer = Arc::new(crate::vault_signer::connect(
+    let signer = Arc::new(crate::external_signer::vault::connect(
         vault,
         &|var| std::env::var_os(var),
         Some(Arc::clone(metrics)),
@@ -1981,23 +1982,22 @@ impl TenancyAtStart {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         let none = crate::tenancy::keys::Keyring::new();
-        let keyring = Arc::new(
-            self.tenancy.keyring_for(
-                &platform,
-                &self.metrics,
-                &none,
-                &self
-                    .tenants
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-                read,
-            ),
+        let mut keyring = self.tenancy.keyring_for(
+            &platform,
+            &self.metrics,
+            &none,
+            &self
+                .tenants
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            read,
         );
-        install_chain_keys_on(audit, &keyring, &none);
+        let refused = install_chain_keys_on(audit, &keyring, &none);
+        crate::tenancy::imports::hold_in(&mut keyring, refused);
         *self
             .keyring
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(keyring);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(keyring));
     }
 
     /// Hold the tenants of `held`, whose chain the full rollback check at start could not
@@ -2041,21 +2041,29 @@ impl TenancyAtStart {
     }
 
     /// The tenants brought in by `attenuo tenant import` ([`crate::tenancy::imports`]), at a
-    /// SQLite start once the keys and the platform key are in force and before the state
-    /// serves: a tenant whose keys hold a key of an import is held, then the `tenant.import`
-    /// records of every other imported tenant are written; a tenant whose records cannot be
-    /// written, or do not agree with its marker, is held. A held tenant has no keys and its
-    /// chain none (fail closed). Nothing for a store with no imported tenant.
+    /// start once the keys are in force and before the state serves: a tenant whose keys hold
+    /// a key of an import is held; on SQLite (`writes`) the `tenant.import` records of every
+    /// other imported tenant are written; a tenant whose records are not written, or do not
+    /// agree with its marker, is held. A Postgres node does not lead yet and writes nothing:
+    /// its takeover does. A held tenant has no keys and its chain none (fail closed). Every
+    /// other import of the store is checked too. Nothing for a store with no import.
     ///
     /// # Errors
     ///
-    /// A store fault reading the import markers: the start fails.
-    fn complete_imports(
+    /// A store fault reading the imports: the start fails.
+    fn check_imports(
         &self,
         audit: &dyn AuditStore,
+        writes: bool,
         now: OffsetDateTime,
     ) -> Result<(), attenuo_audit::AuditError> {
-        let markers = audit.tenancy_facts()?.import_markers;
+        use crate::tenancy::imports::{Imports, Unwritten};
+        let imports = Imports::read(audit)?;
+        let unwritten = if writes {
+            Unwritten::Write(now, &self.tenancy.import_writes)
+        } else {
+            Unwritten::Hold
+        };
         let mut slot = self
             .keyring
             .lock()
@@ -2063,50 +2071,45 @@ impl TenancyAtStart {
         let Some(keyring) = slot.as_ref() else {
             return Ok(());
         };
-        let mut held = crate::tenancy::imports::screen(keyring, &markers);
-        let mut others = (**keyring).clone();
-        others.retain(|name, _| !held.contains_key(name));
-        held.extend(crate::tenancy::imports::complete_all(
-            audit, &others, &markers, now,
-        ));
-        if held.is_empty() {
-            return Ok(());
-        }
         let mut next = (**keyring).clone();
-        for (name, why) in held {
-            tracing::error!(
-                tenant = %name,
-                code = why.code(),
-                reason = %why,
-                "an imported tenant is held with no keys"
-            );
-            if let Some(k) = next.get(&name) {
-                let refused = k.replaced(k.issuer_url().to_owned(), Err(why));
-                next.insert(name.clone(), Arc::new(refused));
-            }
+        let refused = imports.check_keyring(audit, keyring, unwritten);
+        for name in crate::tenancy::imports::hold_in(&mut next, refused) {
             install_chain_key_on(audit, &name, None);
         }
+        imports.note_others(audit, &next, &self.tenancy.import_faults);
         *slot = Some(Arc::new(next));
         Ok(())
     }
 }
 
 /// [`install_chain_keys_on`] the state's own audit log.
+#[must_use = "a tenant refused its keys must be held"]
 pub(crate) fn install_chain_keys(
     state: &AppState,
     next: &crate::tenancy::keys::Keyring,
     previous: &crate::tenancy::keys::Keyring,
-) {
-    install_chain_keys_on(&**state.unscoped_audit(), next, previous);
+) -> std::collections::BTreeMap<String, crate::tenancy::imports::Refused> {
+    install_chain_keys_on(&**state.unscoped_audit(), next, previous)
 }
 
-/// [`install_chain_key_on`] the state's own audit log.
+/// [`give_chain_key`] on the state's own audit log.
 pub(crate) fn install_chain_key(
     state: &AppState,
     name: &str,
     keys: Option<&crate::tenancy::keys::TenantKeys>,
-) -> bool {
-    install_chain_key_on(&**state.unscoped_audit(), name, keys)
+) -> ChainKey {
+    give_chain_key(&**state.unscoped_audit(), name, keys)
+}
+
+/// What came of putting a tenant's keys on its chain ([`give_chain_key`]).
+pub(crate) enum ChainKey {
+    /// Done, or failed with a store fault that is logged.
+    Done,
+    /// The store refused a key because another chain holds it.
+    AnotherChains,
+    /// The tenant's import refuses it these keys, or could not be read: the chain has no key,
+    /// and the tenant must be held.
+    Refused(crate::tenancy::imports::Refused),
 }
 
 /// Put each tenant's keys in force on its audit chain (plan PR 7): a tenant of `next` with
@@ -2123,20 +2126,34 @@ pub(crate) fn install_chain_key(
 /// tenant refused because the key it gets is still another's (a key that moves between
 /// tenants in one change, after the checks of the keyring) goes again once the others are in.
 /// A tenant still refused then is left with no key, logged: it fails closed.
+///
+/// The tenants whose import refuses them the keys ([`ChainKey::Refused`]) are answered, by
+/// name: their chains have no key, and the caller holds them.
+#[must_use = "a tenant refused its keys must be held"]
 pub(crate) fn install_chain_keys_on<
     A: attenuo_audit::AuditChainsIn + attenuo_audit::AuditTenancy + ?Sized,
 >(
     audit: &A,
     next: &crate::tenancy::keys::Keyring,
     previous: &crate::tenancy::keys::Keyring,
-) {
+) -> std::collections::BTreeMap<String, crate::tenancy::imports::Refused> {
+    let mut refused = std::collections::BTreeMap::new();
     for name in previous.keys().filter(|n| !next.contains_key(*n)) {
         install_chain_key_on(audit, name, None);
     }
     let mut pending: Vec<&String> = next.keys().collect();
     loop {
         let before = pending.len();
-        pending.retain(|name| !install_chain_key_on(audit, name, next.get(*name).map(|k| &**k)));
+        pending.retain(
+            |name| match give_chain_key(audit, name, next.get(*name).map(|k| &**k)) {
+                ChainKey::Done => false,
+                ChainKey::AnotherChains => true,
+                ChainKey::Refused(why) => {
+                    refused.insert((*name).clone(), why);
+                    false
+                }
+            },
+        );
         if pending.is_empty() || pending.len() == before {
             break;
         }
@@ -2148,22 +2165,11 @@ pub(crate) fn install_chain_keys_on<
         );
         install_chain_key_on(audit, name, None);
     }
+    refused
 }
 
-/// [`install_chain_keys_on`] for the one tenant `name`: `keys` its entry, `None` for a tenant
-/// gone (its chain then has no key). `false` when the store refused a key because another
-/// chain holds it (nothing of this tenant's chain changed but, when it was the trust, its
-/// signer, which is then set to none, so a key another chain holds under a ceiling is no
-/// chain's signer while the tenant waits for its retry); `true` otherwise, other failures
-/// logged. A store fault is not retried here: the
-/// store leaves the chain failed closed (on Postgres, trusting its signer's key alone, or with
-/// no signer and no key when the fault came while the signer was set) until its keys are
-/// given again, by a keys reload, a takeover or a start.
-///
-/// A tenant brought in by `attenuo tenant import` gets the keys of its source again, from its
-/// import marker, marked as a source's: they vouch for its imported section only
-/// ([`crate::tenancy::imports`]). A marker that does not read, or keys of the tenant that hold
-/// one of its source's keys, leave its chain with no keys (fail closed).
+/// [`give_chain_key`], with `false` only when the store refused a key because another chain
+/// holds it. For a chain given no keys.
 pub(crate) fn install_chain_key_on<
     A: attenuo_audit::AuditChainsIn + attenuo_audit::AuditTenancy + ?Sized,
 >(
@@ -2171,26 +2177,61 @@ pub(crate) fn install_chain_key_on<
     name: &str,
     keys: Option<&crate::tenancy::keys::TenantKeys>,
 ) -> bool {
+    !matches!(give_chain_key(audit, name, keys), ChainKey::AnotherChains)
+}
+
+/// [`install_chain_keys_on`] for the one tenant `name`: `keys` its entry, `None` for a tenant
+/// gone (its chain then has no key). [`ChainKey::AnotherChains`] when the store refused a key because another
+/// chain holds it (nothing of this tenant's chain changed but, when it was the trust, its
+/// signer, which is then set to none, so a key another chain holds under a ceiling is no
+/// chain's signer while the tenant waits for its retry); [`ChainKey::Done`] otherwise, other
+/// failures logged. A store fault is not retried here: the
+/// store leaves the chain failed closed (on Postgres, trusting its signer's key alone, or with
+/// no signer and no key when the fault came while the signer was set) until its keys are
+/// given again, by a keys reload, a takeover or a start.
+///
+/// A tenant brought in by `attenuo tenant import` gets the keys of its source again, from its
+/// import marker, marked as a source's: they vouch for its imported section only
+/// ([`crate::tenancy::imports`]). An import whose chain, marker and records do not agree or
+/// cannot be read, or keys of the tenant that hold one of its source's keys, leave its chain
+/// with no keys (fail closed), and the tenant is to be held: [`ChainKey::Refused`].
+pub(crate) fn give_chain_key<
+    A: attenuo_audit::AuditChainsIn + attenuo_audit::AuditTenancy + ?Sized,
+>(
+    audit: &A,
+    name: &str,
+    keys: Option<&crate::tenancy::keys::TenantKeys>,
+) -> ChainKey {
+    use crate::tenancy::imports::Refused;
     let Ok(tenant) = TenantId::parse(name) else {
-        return true;
+        return ChainKey::Done;
     };
     if tenant.is_default() {
-        return true;
+        return ChainKey::Done;
     }
-    let source = match keys.map(|_| crate::tenancy::imports::source_keys(audit, &tenant)) {
-        Some(Err(e)) => {
+    let keys = keys.and_then(|k| k.keys().ok());
+    let source = match keys
+        .as_ref()
+        .map(|k| (k, crate::tenancy::imports::source_keys(audit, &tenant)))
+    {
+        Some((keys, Err(e))) => {
             tracing::error!(
                 tenant = %name,
                 error = %e,
-                "the tenant's import marker does not read: its chain has no key and fails closed"
+                "the tenant's import does not agree with its marker or cannot be read: its chain has \
+                 no key and fails closed"
             );
-            return install_chain_key_on(audit, name, None);
+            install_chain_key_on(audit, name, None);
+            return ChainKey::Refused(Refused {
+                why: crate::tenancy::imports::held_for(e, keys),
+                keys: Arc::clone(keys),
+            });
         }
-        Some(Ok(source)) => source,
+        Some((_, Ok(source))) => source,
         None => None,
     };
-    let (signer, trust) = match keys.map(|k| k.keys()) {
-        Some(Ok(k)) => {
+    let (signer, trust) = match keys {
+        Some(k) => {
             let own = crate::tenancy::keys::kids_of(&k);
             match &source {
                 Some(s) if own.iter().any(|kid| s.kids.contains(kid)) => {
@@ -2200,7 +2241,11 @@ pub(crate) fn install_chain_key_on<
                         "the tenant's keys hold a key of the store it was imported from: its \
                          chain has no key and fails closed"
                     );
-                    (None, attenuo_audit::CheckpointTrust::default())
+                    install_chain_key_on(audit, name, None);
+                    return ChainKey::Refused(Refused {
+                        why: crate::tenancy::imports::own_source_key(),
+                        keys: k,
+                    });
                 }
                 Some(s) => (
                     Some(k.issuer.detached_signer()),
@@ -2213,7 +2258,7 @@ pub(crate) fn install_chain_key_on<
                 ),
             }
         }
-        _ => (None, attenuo_audit::CheckpointTrust::default()),
+        None => (None, attenuo_audit::CheckpointTrust::default()),
     };
     // The signer first: a chain first given keys trusts its signer from the start, so it
     // never has an entry with no signer (which would read as a chain with no key).
@@ -2242,11 +2287,11 @@ pub(crate) fn install_chain_key_on<
             other => other,
         });
     match set {
-        Ok(()) => true,
-        Err(attenuo_audit::AuditError::KeyOfAnotherChain(_)) => false,
+        Ok(()) => ChainKey::Done,
+        Err(attenuo_audit::AuditError::KeyOfAnotherChain(_)) => ChainKey::AnotherChains,
         Err(e) => {
             tracing::error!(tenant = %name, error = %e, "the tenant's chain key was not set");
-            true
+            ChainKey::Done
         }
     }
 }
@@ -3155,7 +3200,7 @@ fn open_storage(
         finish_enable_at_start(&as_store, rules, enable, at_start)?;
         // The records of each imported tenant, before anything else of its chain.
         if let Some(t) = at_start {
-            t.complete_imports(&*as_store, OffsetDateTime::now_utc())?;
+            t.check_imports(&*as_store, true, OffsetDateTime::now_utc())?;
         }
         watch_append_shedding(&wal_metrics, &audit);
         watch_db_size(&wal_metrics, &audit);
@@ -3225,7 +3270,7 @@ fn open_storage(
     finish_enable_at_start(&as_store, rules, enable, at_start)?;
     // The records of each imported tenant, before anything else of its chain.
     if let Some(t) = at_start {
-        t.complete_imports(&*as_store, OffsetDateTime::now_utc())?;
+        t.check_imports(&*as_store, true, OffsetDateTime::now_utc())?;
     }
     // Weak: the store's checkpoint hook holds the metrics, so a strong reference back would
     // keep the store (and its final WAL checkpoint on drop) alive forever.
@@ -3386,6 +3431,10 @@ fn open_postgres(
             );
             if let Some(t) = at_start {
                 t.hold(&*audit, start_check.take_held());
+                // This node does not lead yet: an import whose records are missing holds its
+                // tenant until a takeover writes them.
+                t.check_imports(&*audit, false, OffsetDateTime::now_utc())
+                    .context("the tenants' imports")?;
             }
         }
         Err(attenuo_audit::RollbackVerdict::Rollback(why)) => anyhow::bail!(
