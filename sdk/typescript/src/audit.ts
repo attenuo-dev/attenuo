@@ -38,9 +38,8 @@
  *
  * Differences from the Rust check. The record is hashed as it appears in the file (Rust decodes
  * it into its record type first, which drops members it does not know), and its members are not
- * checked for their types. Duplicate object members are refused. An imported chain whose rows do
- * not start where its header says (`base_seq`) is refused. Integers beyond 2^53 are not handled
- * (a `seq` that large is refused with `ExportError`).
+ * checked for their types. Duplicate object members are refused. Integers beyond 2^53 are not
+ * handled (a `seq` that large is refused with `ExportError`).
  */
 
 import { AttenuoError } from "./errors.js";
@@ -157,9 +156,12 @@ export interface ExportChain {
   /** The first of the tenant's own rows. The rows before it are the imported section. */
   v2FromSeq: number;
   /**
-   * The file vouches for this form: it verified, and it holds the row that proves the form (the
-   * first row of a chain started on the server; the `tenant.import` record of an imported one).
-   * When it is false, the form is only what the header says, and nothing signs the header.
+   * The signatures of the file prove this form. The file verified, and for a chain started on the
+   * server it starts at the chain's genesis and holds a checkpoint. For an imported chain it holds
+   * a checkpoint of the tenant's own keys at or past `v2FromSeq`, and it starts at seq 1 with
+   * `baseSeq` 0 or right after an anchor of the source store through `baseSeq`. Files that link
+   * into one log in `verifyExports` prove it together. When it is false, the form is only what the
+   * header says, and nothing signs the header.
    */
   formSigned: boolean;
 }
@@ -474,6 +476,10 @@ export async function verifyExports(
     );
   }
   const links = linkProblems(parsed);
+  // Files that link are one log of one form, so what one of them proves holds for all.
+  if (links.length === 0 && formSigned(chains[0] as Chain, files)) {
+    for (const f of files) if (f.chain !== undefined) f.chain.formSigned = true;
+  }
   const first = files[0] as ExportReport;
   return {
     ok: files.every((f) => f.ok) && links.length === 0,
@@ -483,6 +489,21 @@ export async function verifyExports(
     fromAnchor: first.fromAnchor,
     prunedThrough: first.prunedThrough,
   };
+}
+
+/**
+ * Whether the signatures of `files`, one file or several that link into one log, prove the form of
+ * `chain` (`ExportChain.formSigned`).
+ */
+function formSigned(chain: Chain, files: readonly ExportReport[]): boolean {
+  const signed = Math.max(...files.map((f) => f.lastSignedSeq ?? -1));
+  const first = files[0] as ExportReport;
+  if (signed < 0 || !files.every((f) => f.ok)) return false;
+  // An imported chain's own rows could pass as a window of a native chain.
+  if (!isImported(chain)) return first.fromGenesis;
+  // An anchor in the imported section counts only when a key of the source signed it.
+  const base = chain.baseSeq === 0 ? first.fromGenesis : first.prunedThrough === chain.baseSeq;
+  return base && signed >= chain.v2FromSeq;
 }
 
 function linkProblems(parsed: Parsed[]): LinkProblem[] {
@@ -691,7 +712,7 @@ async function verifyParsed(
     !truncated &&
     outsideRange === 0 &&
     !unsignedTailRejected;
-  return {
+  const report: ExportReport = {
     ok,
     entries: count,
     firstBadSeq: firstBad,
@@ -717,10 +738,12 @@ async function verifyParsed(
             genesisVersion: chain.genesisVersion,
             baseSeq: chain.baseSeq,
             v2FromSeq: chain.v2FromSeq,
-            formSigned: ok && (isImported(chain) ? holdsBoundary : fromGenesis),
+            formSigned: false,
           },
         }),
   };
+  if (report.chain !== undefined) report.chain.formSigned = formSigned(chain, [report]);
+  return report;
 }
 
 const CP_FIELDS = ["seq", "head_hash", "at", "kid", "signature", "tenant"] as const;
@@ -1435,7 +1458,7 @@ async function readText(src: ExportSource): Promise<string> {
 
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
 const isUint = (v: unknown): v is number =>
-  typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && !Object.is(v, -0);
 
 /**
  * Where the parsed shipped and export data wrote a number with a fraction or an exponent. Rust

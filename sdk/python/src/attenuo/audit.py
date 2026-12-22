@@ -67,8 +67,7 @@ raises :class:`ExportError`. The Ed25519 check needs the ``cryptography`` packag
 
 Differences from the Rust check. The record is hashed as it appears in the file (Rust decodes it
 into its record type first, which drops members it does not know), and its members are not
-checked for their types. Duplicate object keys, ``NaN`` and ``Infinity`` are refused. An
-imported chain whose rows do not start where its header says (``base_seq``) is refused.
+checked for their types. Duplicate object keys, ``NaN`` and ``Infinity`` are refused.
 """
 
 from __future__ import annotations
@@ -80,7 +79,7 @@ import json
 import os
 import re
 import struct
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -205,10 +204,12 @@ class ExportChain:
     base_seq: int
     #: The first of the tenant's own rows. The rows before it are the imported section.
     v2_from_seq: int
-    #: The file vouches for this form: it verified, and it holds the row that proves the form
-    #: (the first row of a chain started on the server; the ``tenant.import`` record of an
-    #: imported one). When it is false, the form is only what the header says, and nothing
-    #: signs the header.
+    #: The signatures of the file prove this form. The file verified, and for a chain started on
+    #: the server it starts at the chain's genesis and holds a checkpoint. For an imported chain
+    #: it holds a checkpoint of the tenant's own keys at or past ``v2_from_seq``, and it starts
+    #: at seq 1 with ``base_seq`` 0 or right after an anchor of the source store through
+    #: ``base_seq``. Files that link into one log in :func:`verify_exports` prove it together.
+    #: When it is false, the form is only what the header says, and nothing signs the header.
     form_signed: bool = False
 
 
@@ -478,6 +479,11 @@ def verify_exports(
         for i, (p, chain) in enumerate(zip(parsed, chains, strict=True))
     )
     links = tuple(_link(parsed))
+    # Files that link are one log of one form, so what one of them proves holds for all.
+    if not links and _form_signed(chains[0], files):
+        files = tuple(
+            replace(f, chain=chain.report(True)) for f, chain in zip(files, chains, strict=True)
+        )
     first = files[0]
     return ExportsReport(
         ok=all(f.ok for f in files) and not links,
@@ -487,6 +493,21 @@ def verify_exports(
         from_anchor=first.from_anchor,
         pruned_through=first.pruned_through,
     )
+
+
+def _form_signed(chain: _Chain, files: tuple[ExportReport, ...]) -> bool:
+    """Whether the signatures of ``files``, one file or several that link into one log, prove
+    the form of ``chain`` (:attr:`ExportChain.form_signed`)."""
+    first = files[0]
+    signed = max((f.last_signed_seq for f in files if f.last_signed_seq is not None), default=None)
+    if signed is None or not all(f.ok for f in files):
+        return False
+    if not chain.imported:
+        # An imported chain's own rows could pass as a window of a native chain.
+        return first.from_genesis
+    # An anchor in the imported section counts only when a key of the source signed it.
+    base = first.from_genesis if chain.base_seq == 0 else first.pruned_through == chain.base_seq
+    return base and signed >= chain.v2_from_seq
 
 
 def _link(
@@ -690,7 +711,7 @@ def _verify_parsed(
         and outside == 0
         and not tail_rejected
     )
-    return ExportReport(
+    report = ExportReport(
         ok=ok,
         entries=count,
         first_bad_seq=first_bad,
@@ -708,8 +729,8 @@ def _verify_parsed(
         pruned_through=start_anchor["through_seq"] if start_anchor is not None else None,
         anchors=0 if anchor is None else 1,
         bad_anchors=tuple(bad_anchors),
-        chain=chain.report(ok and (holds_boundary if chain.imported else from_genesis)),
     )
+    return replace(report, chain=chain.report(_form_signed(chain, (report,))))
 
 
 def parse_shipped(
@@ -826,6 +847,15 @@ def _tenant_member(v: Mapping[str, Any]) -> bytes:
     return b"" if tenant is None else b',"tenant":' + rfc8785.dumps(tenant)
 
 
+def _digest_or_none(digest: Callable[[Mapping[str, Any]], str], v: Mapping[str, Any]) -> str | None:
+    """``digest(v)``, or ``None`` when ``v`` has no canonical JSON (text with a lone surrogate),
+    so that no stated digest matches it."""
+    try:
+        return digest(v)
+    except rfc8785.CanonicalizationError:
+        return None
+
+
 def _anchor_sha256(a: Mapping[str, Any]) -> str:
     """Hex SHA-256 of the RFC 8785 canonical JSON of the anchor's members."""
     # Members in code-unit order; the integers by hand, as in `_checkpoint_sha256`.
@@ -875,7 +905,7 @@ def _inconsistency(env: Mapping[str, Any], cp: Mapping[str, Any]) -> str | None:
         return f"unsupported format `{env['format']}`"
     if env["kid"] != cp["kid"] or env["signature"] != cp["signature"]:
         return "`kid` or `signature` differs from the checkpoint's own"
-    if env["checkpoint_sha256"] != _checkpoint_sha256(cp):
+    if env["checkpoint_sha256"] != _digest_or_none(_checkpoint_sha256, cp):
         return "`checkpoint_sha256` does not match the checkpoint"
     return None
 
@@ -1076,7 +1106,7 @@ def _check_anchors(
                 "anchor's own"
             )
             continue
-        if s.anchor_sha256 != _anchor_sha256(a):
+        if s.anchor_sha256 != _digest_or_none(_anchor_sha256, a):
             fail("shipped envelope is inconsistent: `anchor_sha256` does not match the anchor")
             continue
         why = _verify_anchor(a, keys)
@@ -1425,8 +1455,14 @@ def _no_const(name: str) -> Any:
     raise ValueError(f"`{name}` is not JSON")
 
 
+def _int(text: str) -> int | float:
+    """An integer of the file. ``-0`` stays a float, as in Rust: it is not an unsigned integer,
+    and its canonical form is ``0`` either way."""
+    return -0.0 if text == "-0" else int(text)
+
+
 def _loads(text: str) -> Any:
-    return json.loads(text, object_pairs_hook=_no_dupes, parse_constant=_no_const)
+    return json.loads(text, object_pairs_hook=_no_dupes, parse_constant=_no_const, parse_int=_int)
 
 
 # The characters Rust's `str::trim` strips (Unicode White_Space), which decide a blank line in
@@ -1442,7 +1478,7 @@ def _is_blank(line: str) -> bool:
     return not line.strip(_RUST_WS)
 
 
-_DECODER = json.JSONDecoder(object_pairs_hook=_no_dupes, parse_constant=_no_const)
+_DECODER = json.JSONDecoder(object_pairs_hook=_no_dupes, parse_constant=_no_const, parse_int=_int)
 _JSON_WS = " \t\n\r"
 
 
@@ -1742,14 +1778,8 @@ def _verify_checkpoint(cp: Mapping[str, Any], keys: _Keys) -> str | None:
     """``None`` when the signature verifies, else why not. The payload is the RFC 8785 JSON of
     ``[seq, head_hash, at, kid]``, framed with the checkpoint context. A checkpoint that names a
     tenant is of version 2: its payload starts with the context and the tenant."""
-    payload = b"%d,%s,%s,%s]" % (
-        cp["seq"],
-        rfc8785.dumps(cp["head_hash"]),
-        rfc8785.dumps(cp["at"]),
-        rfc8785.dumps(cp["kid"]),
-    )
-    contexts = (_CHECKPOINT_CONTEXT, _CHECKPOINT_CONTEXT_V2)
-    return _verify_signed(cp, contexts, payload, keys)
+    members = [cp["seq"], cp["head_hash"], cp["at"], cp["kid"]]
+    return _verify_signed(cp, (_CHECKPOINT_CONTEXT, _CHECKPOINT_CONTEXT_V2), members, keys)
 
 
 def _opt_uint(v: Any) -> bytes:
@@ -1761,17 +1791,17 @@ def _verify_anchor(a: Mapping[str, Any], keys: _Keys) -> str | None:
     JSON of ``[through_seq, through_hash, prune_seq, prune_entry_hash, previous_through_seq,
     archive_sha256, at, kid]``, framed with the anchor context, with the context and the tenant
     first when the anchor names one, as in :func:`_verify_checkpoint`."""
-    payload = b"%d,%s,%d,%s,%s,%s,%s,%s]" % (
+    members = [
         a["through_seq"],
-        rfc8785.dumps(a["through_hash"]),
+        a["through_hash"],
         a["prune_seq"],
-        rfc8785.dumps(a["prune_entry_hash"]),
-        _opt_uint(a.get("previous_through_seq")),
-        rfc8785.dumps(a.get("archive_sha256")),
-        rfc8785.dumps(a["at"]),
-        rfc8785.dumps(a["kid"]),
-    )
-    return _verify_signed(a, (_ANCHOR_CONTEXT, _ANCHOR_CONTEXT_V2), payload, keys)
+        a["prune_entry_hash"],
+        a.get("previous_through_seq"),
+        a.get("archive_sha256"),
+        a["at"],
+        a["kid"],
+    ]
+    return _verify_signed(a, (_ANCHOR_CONTEXT, _ANCHOR_CONTEXT_V2), members, keys)
 
 
 def _check_prune_record(a: Mapping[str, Any], e: Mapping[str, Any]) -> str | None:
@@ -1803,14 +1833,14 @@ def _check_prune_record(a: Mapping[str, Any], e: Mapping[str, Any]) -> str | Non
 
 
 def _verify_signed(
-    signed: Mapping[str, Any], contexts: tuple[str, str], members: bytes, keys: _Keys
+    signed: Mapping[str, Any], contexts: tuple[str, str], members: list[Any], keys: _Keys
 ) -> str | None:
     """``None`` when the signature of ``signed`` (a checkpoint or an anchor) verifies, else why
     not. ``contexts`` are those of versions 1 and 2, and ``members`` the rest of the signed
-    array, closed."""
+    array."""
     kid, tenant = signed["kid"], signed.get("tenant")
     if tenant is None:
-        context, payload = contexts[0], b"[" + members
+        context = contexts[0]
     else:
         if kid in keys.source:
             return (
@@ -1818,7 +1848,7 @@ def _verify_signed(
                 "payload"
             )
         context = contexts[1]
-        payload = b"[%s,%s,%s" % (rfc8785.dumps(context), rfc8785.dumps(tenant), members)
+        members = [context, tenant, *members]
     key = keys.source.get(kid) or keys.own.get(kid)
     if key is None:
         return f"unknown signing key `{kid}`"
@@ -1830,6 +1860,14 @@ def _verify_signed(
             "checking checkpoint signatures needs the `cryptography` package "
             "(pip install 'attenuo[verify]')"
         ) from e
+    try:
+        # The integers by hand, as in `entry_hash`.
+        payload = b"[%s]" % b",".join(
+            b"%d" % m if isinstance(m, int) else rfc8785.dumps(m) for m in members
+        )
+    except rfc8785.CanonicalizationError:
+        # Text with a lone surrogate has no canonical JSON, so nothing can have signed it.
+        return "signature does not verify"
     sig = _b64url_decode(signed["signature"])
     ctx = context.encode()
     try:

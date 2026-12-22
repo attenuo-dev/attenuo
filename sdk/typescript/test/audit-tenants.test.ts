@@ -3,7 +3,7 @@
 // verdicts.json with what the Rust verifier answers for each file and edit. The cases and their
 // names are those of sdk/python/tests/test_audit_tenants.py.
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -31,9 +31,9 @@ type Replace = readonly [string, string];
 type Options = Partial<VerifyExportOptions>;
 
 const GOLDEN = fileURLToPath(new URL("../../../testdata/tenant-chains", import.meta.url));
-const here = existsSync(GOLDEN);
 const read = (file: string): string => readFileSync(join(GOLDEN, file), "utf8");
-const CASES: Obj[] = here ? JSON.parse(read("verdicts.json")).cases : [];
+// Without the shared files this file fails to load: a skip would hide that nothing was checked.
+const CASES: Obj[] = JSON.parse(read("verdicts.json")).cases;
 const CHAIN = '"chain":{"base_seq":0,"genesis_version":2,"tenant":"acme","v2_from_seq":1},';
 
 const jwks = (...names: string[]): { keys: unknown[] } => ({
@@ -107,7 +107,7 @@ function asRust(r: ExportReport): Obj {
   return snake(rest) as Obj;
 }
 
-describe.skipIf(!here)("the shared verdicts", () => {
+describe("the shared verdicts", () => {
   it.each(CASES.map((c) => [c.name as string, c] as const))(
     "each shared verdict is the one of the rust verifier: %s",
     async (_, c) => {
@@ -135,12 +135,12 @@ describe.skipIf(!here)("the shared verdicts", () => {
     },
   );
 
-  it("holds every case", () => {
+  it("the shared verdicts hold every case", () => {
     expect(CASES.length).toBeGreaterThan(50);
   });
 });
 
-describe.skipIf(!here)("the chains that verify", () => {
+describe("the chains that verify", () => {
   it("a tenants chain verifies", async () => {
     const r = await tenant();
     expect(r).toMatchObject({ ok: true, fromGenesis: true, lastSignedSeq: 6 });
@@ -191,22 +191,87 @@ describe.skipIf(!here)("the chains that verify", () => {
     }
   });
 
+  /** `formSigned` of a file that verified. */
+  const signed = (r: ExportReport): boolean | undefined => {
+    expect(r.ok).toBe(true);
+    return r.chain?.formSigned;
+  };
+
   it("the form is signed only by a file that holds its proof", async () => {
-    const signed = async (r: Promise<ExportReport>): Promise<boolean | undefined> =>
-      (await r).chain?.formSigned;
-    expect(await signed(tenant())).toBe(true);
-    const failed = tenant("tenant.jsonl", ['"kind":"decision"', '"kind":"other"']);
-    expect(await signed(failed)).toBe(false);
-    expect(await signed(tenant("tenant-pruned.jsonl"))).toBe(false);
-    expect(await signed(imported())).toBe(true);
-    expect(await signed(imported("imported-tail.jsonl"))).toBe(true);
-    expect(await signed(imported("imported-head.jsonl"))).toBe(false);
+    expect(signed(await tenant())).toBe(true);
+    expect(signed(await tenant("tenant-pruned.jsonl"))).toBe(false);
+    expect(signed(await imported())).toBe(true);
+    const pruned = await imported("imported-pruned.jsonl", [], { importedThrough: 7 });
+    expect(signed(pruned)).toBe(true);
+    // The source's section alone, and the tenant's rows alone.
+    expect(signed(await imported("imported-head.jsonl"))).toBe(false);
+    expect(signed(await imported("imported-tail.jsonl"))).toBe(false);
+    // A file that fails proves nothing.
     const altered: Replace = ['"session_id":"sess-1"', '"session_id":"sess-9"'];
-    expect(await signed(imported("imported.jsonl", [altered]))).toBe(false);
+    for (const r of [
+      await tenant("tenant.jsonl", ['"kind":"decision"', '"kind":"other"']),
+      await imported("imported.jsonl", [altered]),
+      // Its signed rows alone would prove the form, but the last row is not signed.
+      await imported("imported.jsonl", [], { drop: [14] }),
+    ]) {
+      expect([r.ok, r.chain?.formSigned]).toEqual([false, false]);
+    }
+  });
+
+  it("a file with no checkpoint does not sign its form", async () => {
+    const r = await verifyExport(lines("tenant.jsonl", [], [8, 9]), {
+      checkpointPublicKeys: jwks("tenant"),
+      tenant: "acme",
+      allowUnsignedTail: true,
+    });
+    expect([r.fromGenesis, r.lastSignedSeq]).toEqual([true, undefined]);
+    expect(signed(r)).toBe(false);
+  });
+
+  it("a base seq the file does not prove is not signed", async () => {
+    const window: Replace[] = [
+      ['"base_seq":0', '"base_seq":2'],
+      ['"from":1', '"from":3'],
+    ];
+    let r = await imported("imported.jsonl", window, { drop: [2, 3, 10] });
+    expect([r.chain?.baseSeq, signed(r)]).toEqual([2, false]);
+    r = await tenant("imported-tail.jsonl", ['"base_seq":0', '"base_seq":5']);
+    expect([r.chain?.baseSeq, signed(r)]).toEqual([5, false]);
+  });
+
+  it("an imported tail read as a native chain is not signed", async () => {
+    const form = (genesis: number, from: number): string =>
+      `"base_seq":0,"genesis_version":${genesis},"tenant":"acme","v2_from_seq":${from}`;
+    const r = await tenant("imported-tail.jsonl", [form(1, 7), form(2, 1)]);
+    expect([r.lastSignedSeq, signed(r)]).toEqual([8, false]);
+  });
+
+  it("rows above the boundary do not sign the form", async () => {
+    const from8: Replace[] = [['"from":7', '"from":8']];
+    let r = await imported("imported-tail.jsonl", from8, {
+      drop: [2, 4, 5],
+      allowUnsignedTail: true,
+    });
+    expect([r.firstSeq, signed(r)]).toEqual([8, false]);
+    r = await imported("imported-tail.jsonl", from8, { drop: [2, 4] });
+    expect([r.lastSignedSeq, signed(r)]).toEqual([8, false]);
+  });
+
+  it("an imported chain verifies after the tenants own prune", async () => {
+    const r = await imported("imported-own-prune.jsonl");
+    expect([r.fromAnchor, r.prunedThrough, signed(r)]).toEqual([true, 8, false]);
+    const both = await verifyExports([lines("imported.jsonl"), lines("imported-own-prune.jsonl")], {
+      checkpointPublicKeys: jwks("tenant"),
+      tenant: "acme",
+      sourcePublicKeys: jwks("source"),
+      importedThrough: 6,
+    });
+    expect(both.ok).toBe(true);
+    expect(both.files.map(signed)).toEqual([true, true]);
   });
 });
 
-describe.skipIf(!here)("the header", () => {
+describe("the header", () => {
   it.each([
     ['"tenant":"acme"', '"tenant":"beta"', "is of the chain `beta`, not of the chain `acme`"],
     ['"genesis_version":2', '"genesis_version":1', "is not the form of a chain"],
@@ -317,6 +382,25 @@ describe.skipIf(!here)("the header", () => {
     );
   });
 
+  it("a filtered v3 export is refused", async () => {
+    await refused(
+      tenant("tenant.jsonl", ['"from":1', '"filter":{"tool":"x"},"from":1']),
+      "the export is filtered",
+    );
+  });
+
+  it("a minus zero is not an unsigned integer", async () => {
+    for (const [from, to, why] of [
+      ['"base_seq":0', '"base_seq":-0', "`base_seq` must be"],
+      ['"from":1', '"from":-0', "`from` must be"],
+      ['"seq":1', '"seq":-0', "`seq` must be"],
+    ] as const) {
+      await refused(tenant("tenant.jsonl", [from, to]), why);
+    }
+    const cp = (lines("default.jsonl").at(-1) as string).replace('"seq":3', '"seq":-0');
+    await refused(parseShipped([cp]), "`seq` must be");
+  });
+
   it("a v3 header on the default chain is refused", async () => {
     const checkpointPublicKeys = jwks("default");
     const v3: Replace = [EXPORT_FORMAT, EXPORT_FORMAT_V3];
@@ -344,7 +428,7 @@ describe.skipIf(!here)("the header", () => {
   });
 });
 
-describe.skipIf(!here)("checkpoints, anchors and records", () => {
+describe("checkpoints, anchors and records", () => {
   it("a checkpoint signed for another tenant fails", async () => {
     let r = await tenant("tenant-checkpoint-of-another.jsonl");
     expect(r.ok).toBe(false);
@@ -383,6 +467,38 @@ describe.skipIf(!here)("checkpoints, anchors and records", () => {
     const r = await tenant(file);
     expect(r.ok).toBe(false);
     expect(r.badAnchors[0]?.reason).toContain(why);
+  });
+
+  it("a signed text with a lone surrogate fails", async () => {
+    const lone = "\\ud800";
+    const why = "signature does not verify";
+    for (const member of ["head_hash", "at"]) {
+      const text = lines("tenant.jsonl");
+      const last = text.pop() as string;
+      text.push(last.replace(`"${member}":"`, () => `"${member}":"${lone}`));
+      const r = await verifyExport(text, { checkpointPublicKeys: jwks("tenant"), tenant: "acme" });
+      expect(r.ok).toBe(false);
+      expect(r.badCheckpoints).toEqual([{ seq: 6, reason: why }]);
+    }
+    for (const member of ["through_hash", "at", "prune_entry_hash", "archive_sha256"]) {
+      const edit: Replace = [`"${member}":"`, `"${member}":"${lone}`];
+      const r = await tenant("tenant-pruned.jsonl", edit);
+      expect([r.ok, r.badAnchors[0]?.reason]).toEqual([false, why]);
+    }
+    // A shipped copy whose digest is of another text.
+    const opts = { checkpointPublicKeys: jwks("default") };
+    const at = /"at":"[^"]*"/g;
+    const cp = shippedCheckpoint(lines("default.jsonl").at(-1) as string);
+    let c = await crossCheck(
+      lines("default.jsonl"),
+      [cp.replace(at, () => `"at":"${lone}"`)],
+      opts,
+    );
+    expect(c.mismatches[0]?.reason).toContain("`checkpoint_sha256` does not match");
+    const { anchor } = JSON.parse(lines("imported-pruned.jsonl")[0] as string) as Obj;
+    const shipped = shippedAnchor(anchor as Obj).replace(at, () => `"at":"${lone}"`);
+    c = await crossCheck(lines("default.jsonl"), [shipped], opts);
+    expect(c.anchors.mismatches[0]?.reason).toContain("`anchor_sha256` does not match");
   });
 
   it("an altered record of the imported section fails", async () => {
@@ -457,7 +573,7 @@ describe.skipIf(!here)("checkpoints, anchors and records", () => {
   });
 });
 
-describe.skipIf(!here)("keys and options", () => {
+describe("keys and options", () => {
   it("the sources keys vouch for the imported section only", async () => {
     let r = await imported("imported-signed-by-source.jsonl");
     expect(r.ok).toBe(false);
@@ -534,7 +650,7 @@ const shippedAnchor = (anchor: Obj): string =>
     anchor_sha256: digest(anchor as JsonValue),
   });
 
-describe.skipIf(!here)("several files, and shipped checkpoints", () => {
+describe("several files, and shipped checkpoints", () => {
   const own = (): VerifyExportOptions => ({ checkpointPublicKeys: jwks("tenant"), tenant: "acme" });
 
   it("the files of a tenants chain verify as one log", async () => {
@@ -549,7 +665,33 @@ describe.skipIf(!here)("several files, and shipped checkpoints", () => {
       importedThrough: 6,
     });
     expect(r).toMatchObject({ ok: true, fromGenesis: true });
-    expect(r.files.map((f) => f.chain?.formSigned)).toEqual([false, true]);
+    // Each file proves a part of the form, and the log they form proves it all.
+    const signed = (x: typeof r): (boolean | undefined)[] =>
+      x.files.map((f) => f.ok && f.chain?.formSigned);
+    expect(signed(r)).toEqual([true, true]);
+    const opts = { ...own(), sourcePublicKeys: jwks("source"), importedThrough: 6 };
+    // Without the first file nothing proves where the chain starts.
+    r = await verifyExports([lines("imported-tail.jsonl")], opts);
+    expect([r.ok, signed(r)]).toEqual([true, [false]]);
+    // Files that do not link prove nothing together.
+    r = await verifyExports([lines("imported-tail.jsonl"), lines("imported-head.jsonl")], opts);
+    expect([r.ok, signed(r)]).toEqual([false, [false, false]]);
+  });
+
+  it("each of several files is of the chain asked for", async () => {
+    const files = [lines("tenant-archive.jsonl"), lines("tenant-pruned.jsonl")];
+    const parts = [lines("imported-head.jsonl"), lines("imported-tail.jsonl")];
+    const source = { tenant: "acme", sourcePublicKeys: jwks("source"), importedThrough: 5 };
+    const cases: [string[][], Options, string][] = [
+      [files, { tenant: "beta" }, "is of the chain `acme`, not of the chain `beta`"],
+      [files, {}, "is of the chain `acme`, not of the default chain"],
+      [files, { platform: true }, "is of the chain `acme`, not of the chain `platform`"],
+      [parts, source, "ends at seq 6, and `importedThrough` says 5"],
+    ];
+    for (const [sources, opts, why] of cases) {
+      const run = verifyExports(sources, { checkpointPublicKeys: jwks("tenant"), ...opts });
+      await refused(run, why);
+    }
   });
 
   it("files of different forms do not link", async () => {

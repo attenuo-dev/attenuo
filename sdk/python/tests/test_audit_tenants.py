@@ -31,11 +31,8 @@ from attenuo.audit import (
 )
 
 GOLDEN = Path(__file__).resolve().parents[3] / "testdata" / "tenant-chains"
-pytestmark = pytest.mark.skipif(not GOLDEN.is_dir(), reason="the repository's testdata is not here")
-
-CASES: list[dict[str, Any]] = (
-    json.loads((GOLDEN / "verdicts.json").read_text())["cases"] if GOLDEN.is_dir() else []
-)
+# Without the shared files this module fails to load: a skip would hide that nothing was checked.
+CASES: list[dict[str, Any]] = json.loads((GOLDEN / "verdicts.json").read_text())["cases"]
 CHAIN = '"chain":{"base_seq":0,"genesis_version":2,"tenant":"acme","v2_from_seq":1},'
 
 
@@ -88,6 +85,10 @@ def platform(*replace: tuple[str, str]) -> ExportReport:
 
 def reasons(r: ExportReport) -> list[tuple[int, str]]:
     return [(b.seq, b.reason) for b in r.bad_checkpoints]
+
+
+def test_the_shared_verdicts_hold_every_case() -> None:
+    assert len(CASES) > 50
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
@@ -150,19 +151,75 @@ def test_the_default_chain_verifies_with_no_chain_in_its_report() -> None:
         assert r.ok and r.chain is None, r
 
 
-def test_the_form_is_signed_only_by_a_file_that_holds_its_proof() -> None:
-    def signed(r: ExportReport) -> bool:
-        assert r.chain is not None
-        return r.chain.form_signed
+def signed(r: ExportReport) -> bool:
+    """`form_signed` of a file that verified."""
+    assert r.ok and r.chain is not None, r
+    return r.chain.form_signed
 
-    altered = ('"session_id":"sess-1"', '"session_id":"sess-9"')
+
+def test_the_form_is_signed_only_by_a_file_that_holds_its_proof() -> None:
     assert signed(tenant())
-    assert not signed(tenant("tenant.jsonl", ('"kind":"decision"', '"kind":"other"')))
     assert not signed(tenant("tenant-pruned.jsonl"))
     assert signed(imported())
-    assert signed(imported("imported-tail.jsonl"))
+    assert signed(imported("imported-pruned.jsonl", through=7))
+    # The source's section alone, and the tenant's rows alone.
     assert not signed(imported("imported-head.jsonl"))
-    assert not signed(imported("imported.jsonl", altered))
+    assert not signed(imported("imported-tail.jsonl"))
+    # A file that fails proves nothing.
+    altered = ('"session_id":"sess-1"', '"session_id":"sess-9"')
+    for r in (
+        tenant("tenant.jsonl", ('"kind":"decision"', '"kind":"other"')),
+        imported("imported.jsonl", altered),
+        # Its signed rows alone would prove the form, but the last row is not signed.
+        imported("imported.jsonl", drop=(14,)),
+    ):
+        assert not r.ok and r.chain is not None and not r.chain.form_signed, r
+
+
+def test_a_file_with_no_checkpoint_does_not_sign_its_form() -> None:
+    r = verify_export(
+        lines("tenant.jsonl", drop=(8, 9)),
+        checkpoint_public_keys=jwks("tenant"),
+        tenant="acme",
+        allow_unsigned_tail=True,
+    )
+    assert r.from_genesis and r.last_signed_seq is None and not signed(r), r
+
+
+def test_a_base_seq_the_file_does_not_prove_is_not_signed() -> None:
+    window = (('"base_seq":0', '"base_seq":2'), ('"from":1', '"from":3'))
+    r = imported("imported.jsonl", *window, drop=(2, 3, 10))
+    assert r.chain is not None and r.chain.base_seq == 2 and not signed(r), r
+    r = tenant("imported-tail.jsonl", ('"base_seq":0', '"base_seq":5'))
+    assert r.chain is not None and r.chain.base_seq == 5 and not signed(r), r
+
+
+def test_an_imported_tail_read_as_a_native_chain_is_not_signed() -> None:
+    form = '"base_seq":0,"genesis_version":%d,"tenant":"acme","v2_from_seq":%d'
+    r = tenant("imported-tail.jsonl", (form % (1, 7), form % (2, 1)))
+    assert r.last_signed_seq == 8 and not signed(r), r
+
+
+def test_rows_above_the_boundary_do_not_sign_the_form() -> None:
+    r = imported(
+        "imported-tail.jsonl", ('"from":7', '"from":8'), drop=(2, 4, 5), allow_unsigned_tail=True
+    )
+    assert r.first_seq == 8 and not signed(r), r
+    r = imported("imported-tail.jsonl", ('"from":7', '"from":8'), drop=(2, 4))
+    assert r.last_signed_seq == 8 and not signed(r), r
+
+
+def test_an_imported_chain_verifies_after_the_tenants_own_prune() -> None:
+    r = imported("imported-own-prune.jsonl")
+    assert r.from_anchor and r.pruned_through == 8 and not signed(r), r
+    both = verify_exports(
+        [GOLDEN / "imported.jsonl", GOLDEN / "imported-own-prune.jsonl"],
+        checkpoint_public_keys=jwks("tenant"),
+        tenant="acme",
+        source_public_keys=jwks("source"),
+        imported_through=6,
+    )
+    assert both.ok and all(signed(f) for f in both.files), both
 
 
 # ---- the header ----------------------------------------------------------------------------
@@ -279,6 +336,24 @@ def test_a_v2_header_with_a_chain_is_refused() -> None:
         tenant("tenant.jsonl", (EXPORT_FORMAT_V3, EXPORT_FORMAT))
 
 
+def test_a_filtered_v3_export_is_refused() -> None:
+    with pytest.raises(ExportError, match="the export is filtered"):
+        tenant("tenant.jsonl", ('"from":1', '"filter":{"tool":"x"},"from":1'))
+
+
+def test_a_minus_zero_is_not_an_unsigned_integer() -> None:
+    for old, new, why in (
+        ('"base_seq":0', '"base_seq":-0', "`base_seq` must be"),
+        ('"from":1', '"from":-0', "`from` must be"),
+        ('"seq":1', '"seq":-0', "`seq` must be"),
+    ):
+        with pytest.raises(ExportError, match=why):
+            tenant("tenant.jsonl", (old, new))
+    cp = lines("default.jsonl")[-1].replace('"seq":3', '"seq":-0')
+    with pytest.raises(ExportError, match="`seq` must be"):
+        parse_shipped([cp])
+
+
 def test_a_v3_header_on_the_default_chain_is_refused() -> None:
     keys = jwks("default")
     v3 = (EXPORT_FORMAT, EXPORT_FORMAT_V3)
@@ -336,6 +411,28 @@ def test_an_anchor_of_another_tenant_or_version_fails() -> None:
     ):
         r = tenant(file)
         assert not r.ok and why in r.bad_anchors[0].reason, r
+
+
+def test_a_signed_text_with_a_lone_surrogate_fails() -> None:
+    lone = "\\ud800"
+    for member in ("head_hash", "at"):
+        text = lines("tenant.jsonl")
+        text[-1] = text[-1].replace(f'"{member}":"', f'"{member}":"{lone}', 1)
+        r = verify_export(text, checkpoint_public_keys=jwks("tenant"), tenant="acme")
+        assert not r.ok and reasons(r) == [(6, "signature does not verify")], r
+    for member in ("through_hash", "at", "prune_entry_hash", "archive_sha256"):
+        r = tenant("tenant-pruned.jsonl", (f'"{member}":"', f'"{member}":"{lone}'))
+        assert not r.ok and r.bad_anchors[0].reason == "signature does not verify", r
+    # A shipped copy: the envelope's digest cannot be the one of such a text.
+    cp = json.loads(lines("default.jsonl")[-1])
+    keys = jwks("default")
+    bad_cp = shipped_checkpoint({**cp, "at": "x"}).replace('"at": "x"', f'"at": "{lone}"')
+    c = cross_check(lines("default.jsonl"), [bad_cp], checkpoint_public_keys=keys)
+    assert "`checkpoint_sha256` does not match" in c.mismatches[0].reason, c
+    anchor = json.loads(lines("imported-pruned.jsonl")[0])["anchor"]
+    bad_anchor = shipped_anchor({**anchor, "at": "x"}).replace('"at": "x"', f'"at": "{lone}"')
+    c = cross_check(lines("default.jsonl"), [bad_anchor], checkpoint_public_keys=keys)
+    assert "`anchor_sha256` does not match" in c.anchors.mismatches[0].reason, c
 
 
 def test_an_altered_record_of_the_imported_section_fails() -> None:
@@ -467,7 +564,29 @@ def test_the_files_of_a_tenants_chain_verify_as_one_log() -> None:
     parts = [GOLDEN / "imported-head.jsonl", GOLDEN / "imported-tail.jsonl"]
     r = verify_exports(parts, **options, **source)
     assert r.ok and r.from_genesis, r
-    assert [f.chain and f.chain.form_signed for f in r.files] == [False, True]
+    # Each file proves a part of the form, and the log they form proves it all.
+    assert all(signed(f) for f in r.files), r
+    # Without the first file nothing proves where the chain starts.
+    r = verify_exports(parts[1:], **options, **source)
+    assert r.ok and not signed(r.files[0]), r
+    # Files that do not link prove nothing together.
+    r = verify_exports([parts[1], parts[0]], **options, **source)
+    assert not r.ok and not any(signed(f) for f in r.files), r
+
+
+def test_each_of_several_files_is_of_the_chain_asked_for() -> None:
+    files = [GOLDEN / "tenant-archive.jsonl", GOLDEN / "tenant-pruned.jsonl"]
+    source: dict[str, Any] = {"tenant": "acme", "source_public_keys": jwks("source")}
+    parts = [GOLDEN / "imported-head.jsonl", GOLDEN / "imported-tail.jsonl"]
+    cases: list[tuple[list[Path], dict[str, Any], str]] = [
+        (files, {"tenant": "beta"}, "is of the chain `acme`, not of the chain `beta`"),
+        (files, {}, "is of the chain `acme`, not of the default chain"),
+        (files, {"platform": True}, "is of the chain `acme`, not of the chain `platform`"),
+        (parts, {**source, "imported_through": 5}, "ends at seq 6, and `imported_through` says 5"),
+    ]
+    for paths, options, why in cases:
+        with pytest.raises(ExportError, match=why):
+            verify_exports(paths, checkpoint_public_keys=jwks("tenant"), **options)
 
 
 def test_files_of_different_forms_do_not_link() -> None:
