@@ -28,7 +28,7 @@ use attenuo_kms::{
 };
 use attenuo_server::encryption::ring::{
     ChainCommitments, ChainKey, KeyEvent, KeyRing, NodeClaim, RingConfig, RingError, RingParts,
-    SealedRecord,
+    SealedRecord, MAKE_BACKOFF,
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -268,9 +268,11 @@ fn a_policy_removed_for_one_tenants_key_stops_that_tenant_only() {
     ));
     globex.open_record(theirs.envelope()).unwrap();
     fx.seal(&globex).unwrap();
-    // Restored: it resumes, with what was sealed.
+    // Restored: what was sealed opens at once, and it seals again once the ring's back-off
+    // after the refusal has passed.
     fx.vault.deny_wrap_key("kek-acme", false);
     acme.open_record(ours.envelope()).unwrap();
+    fx.clock.advance(MAKE_BACKOFF);
     fx.seal(&acme).unwrap();
 }
 
