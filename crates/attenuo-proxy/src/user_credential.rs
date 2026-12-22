@@ -20,9 +20,8 @@
 //!   from the answer of the source for the caller. There is no way from an upstream with a
 //!   source to a request without a credential.
 //!
-//! The router finds the source of an upstream by the upstream's name, and the fields of
-//! [`crate::ProxyConfig`] are public, so an upstream can get another name after its source was
-//! set. When a source names no upstream, the router mounts no upstream that has no credential
+//! The router finds the source of an upstream by the name and URL the upstream had when the
+//! source was set. The fields of [`crate::ProxyConfig`] are public, so both can change later. When no upstream has the name and URL a source was set for, the router mounts no upstream that has no credential
 //! of its own, because any of them may be the one the source was set for.
 //!
 //! When the source is asked, and what happens to its failures, is in `proxy.rs`: for a `POST`
@@ -384,18 +383,36 @@ pub enum UserCredentialSourceError {
 
 /// The sources of the upstreams that take the user's own credential, by upstream name
 /// ([`crate::ProxyConfig::user_credentials`]). Two are equal when they hold the same sources
-/// under the same names. `Debug` lists names and record values.
+/// under the same names and URLs. `Debug` lists names and record values.
 #[derive(Clone, Default)]
-pub struct UserCredentialSources(BTreeMap<String, Arc<dyn UserCredentialSource>>);
+pub struct UserCredentialSources(BTreeMap<String, SourceForUrl>);
+
+/// A source, and the URL its upstream had when the source was set.
+#[derive(Clone)]
+struct SourceForUrl {
+    url: String,
+    source: Arc<dyn UserCredentialSource>,
+}
 
 impl UserCredentialSources {
-    pub(crate) fn insert(&mut self, name: String, source: Arc<dyn UserCredentialSource>) {
-        self.0.insert(name, source);
+    pub(crate) fn insert(
+        &mut self,
+        name: String,
+        url: String,
+        source: Arc<dyn UserCredentialSource>,
+    ) {
+        self.0.insert(name, SourceForUrl { url, source });
+    }
+
+    /// The source set for the upstream `name` at exactly `url`.
+    pub(crate) fn get_for(&self, name: &str, url: &str) -> Option<&Arc<dyn UserCredentialSource>> {
+        let entry = self.0.get(name).filter(|s| s.url == url)?;
+        Some(&entry.source)
     }
 
     /// The source of the upstream named `name`.
     pub fn get(&self, name: &str) -> Option<&Arc<dyn UserCredentialSource>> {
-        self.0.get(name)
+        self.0.get(name).map(|s| &s.source)
     }
 
     /// The names of the upstreams that have a source.
@@ -413,7 +430,9 @@ impl PartialEq for UserCredentialSources {
     fn eq(&self, other: &Self) -> bool {
         self.0.len() == other.0.len()
             && self.0.iter().zip(&other.0).all(|((an, a), (bn, b))| {
-                an == bn && std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+                an == bn
+                    && a.url == b.url
+                    && std::ptr::addr_eq(Arc::as_ptr(&a.source), Arc::as_ptr(&b.source))
             })
     }
 }
@@ -423,7 +442,11 @@ impl Eq for UserCredentialSources {}
 impl std::fmt::Debug for UserCredentialSources {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_map()
-            .entries(self.0.iter().map(|(name, s)| (name, s.record_value())))
+            .entries(
+                self.0
+                    .iter()
+                    .map(|(name, s)| (name, s.source.record_value())),
+            )
             .finish()
     }
 }
@@ -528,7 +551,7 @@ mod tests {
         let one: Arc<dyn UserCredentialSource> = Arc::new(ByAttribute("oid"));
         let set = |source: &Arc<dyn UserCredentialSource>| {
             let mut set = UserCredentialSources::default();
-            set.insert("u".into(), source.clone());
+            set.insert("u".into(), "https://u.example/mcp".into(), source.clone());
             set
         };
         assert_eq!(set(&one), set(&one));

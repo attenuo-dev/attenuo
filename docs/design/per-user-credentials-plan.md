@@ -93,7 +93,7 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
   - The proxy counts a wait when the source reports one, and also when the source did not answer at once.
   - The key names no tenant. A source serves the proxy of one tenant, so two tenants must not share one. PR 3 has to keep to that.
   - The shared secret stays a kind of its own beside the source and is not an implementation of the trait. An upstream with both is refused by the builder, and is not mounted when the public fields were set by hand.
-  - The router finds a source by the upstream's name. When a source names no upstream (one was renamed in the public fields after its source was set), no upstream without a credential of its own is mounted, and an error log says why. Upstreams with a shared credential or a source of their own are mounted.
+  - The router finds a source by the name and URL its upstream had when the source was set. When no upstream has them (the public fields were changed afterwards), no upstream without a credential of its own is mounted, and an error log says why. Upstreams with a shared credential or a source of their own are mounted.
   - A failure of the source after the decision costs what an unreachable upstream costs: the call stays charged and an approval stays used. The test uses an authorizer of its own that counts both, because the crate's `StaticAuthorizer` has no budget and no approval that is used up. The server's own counters are tested with a source once a configuration can set one (PR 2b).
   - The proxy puts no time limit on the source. PR 2b bounds it (ADR section 4).
   - A user's token may have 16 to 16,384 visible characters. PR 2b can set a lower limit.
@@ -132,6 +132,7 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
   | Do not tell the source about a `401` to a refusal the proxy sent | `a_credential_refused_on_a_refusal_sent_to_the_upstream_is_reported` |
   | Do not end a `GET` stream with its credential | `a_listen_stream_ends_with_its_credential_and_a_running_answer_does_not`, `the_end_of_the_credential_is_a_clean_end_on_time` |
   | End a `POST` answer with the credential too | `a_listen_stream_ends_with_its_credential_and_a_running_answer_does_not` (20 of 20 runs) |
+  | Find a source by the name alone | `a_source_does_not_follow_its_upstreams_name_to_another_url` |
   | Mount an upstream without a credential when a source names no upstream | `a_source_whose_upstream_was_renamed_leaves_none_open_without_a_credential`, `no_log_line_holds_a_users_credential_and_a_faulty_source_logs_once` |
   | Send a user's credential through the proxy of the environment | `an_environment_proxy_never_sees_a_credential_for_http_or_loopback` |
   | Log every credential made for another key at error level | `no_log_line_holds_a_users_credential_and_a_faulty_source_logs_once` |

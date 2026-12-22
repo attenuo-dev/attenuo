@@ -1189,3 +1189,44 @@ async fn a_source_whose_upstream_was_renamed_leaves_none_open_without_a_credenti
     let key = source.made_for(upstream.seen()[1].token()).unwrap();
     assert_eq!(key.user().upstream(), "wiki");
 }
+
+/// A source counts only for the URL its upstream had when it was set. Two upstreams that
+/// swapped names, or one that got another URL: neither the source nor a request without a
+/// credential reaches the wrong one.
+#[tokio::test]
+async fn a_source_does_not_follow_its_upstreams_name_to_another_url() {
+    for swap in [true, false] {
+        let upstream = Upstream::default();
+        let task = upstream.spawn().await;
+        let source = MemorySource::new(ISSUER);
+        let entries = vec![
+            UpstreamConfig::new(JIRA, task.url("/mcp")),
+            UpstreamConfig::new("plain", task.url("/other")),
+        ];
+        let mut config = ProxyConfig::new("127.0.0.1:0".parse().unwrap(), entries)
+            .with_user_credential_source(JIRA, source.clone())
+            .unwrap();
+        if swap {
+            config.upstreams[0].name = "plain".into();
+            config.upstreams[1].name = JIRA.into();
+        } else {
+            config.upstreams[0].url = task.url("/other");
+        }
+        let proxy = spawn_router(router(config, Arc::new(people())))
+            .await
+            .unwrap();
+        for server in [JIRA, "plain"] {
+            let answer = Answer::of(
+                reqwest::Client::new()
+                    .post(proxy.url(&format!("/mcp/{server}")))
+                    .bearer_auth(bearer("alice", "planner"))
+                    .header("accept", "application/json, text/event-stream")
+                    .json(&call(1, "read_it")),
+            )
+            .await;
+            assert_eq!(answer.status, StatusCode::NOT_FOUND, "{server}, {swap}");
+        }
+        assert!(upstream.seen().is_empty());
+        assert!(source.asked().is_empty());
+    }
+}

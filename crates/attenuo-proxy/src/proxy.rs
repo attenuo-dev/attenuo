@@ -471,17 +471,19 @@ pub fn router_with_clock(
     }
     let credentials = config.credentials;
     let sources = config.user_credentials;
-    // The fields are public, so an upstream may have got another name after its source was set
-    // with `ProxyConfig::with_user_credential_source`. Which one is not known, so then none
+    // The fields are public, so an upstream may have got another name or URL after its source
+    // was set with `ProxyConfig::with_user_credential_source`. Which one is not known, so then none
     // without a credential of its own is mounted (below).
     let mut source_without_upstream = false;
     for name in sources.upstreams() {
-        if !config.upstreams.iter().any(|u| u.name == name) {
+        let served =
+            |u: &crate::UpstreamConfig| u.name == name && sources.get_for(name, &u.url).is_some();
+        if !config.upstreams.iter().any(served) {
             source_without_upstream = true;
             tracing::error!(
                 server = ?name,
-                "a user credential source names no upstream; no upstream without a credential \
-                 of its own is mounted"
+                "a user credential source was set for a name and URL that no upstream has; no \
+                 upstream without a credential of its own is mounted"
             );
         }
     }
@@ -504,9 +506,11 @@ pub fn router_with_clock(
                 );
                 return None;
             }
-            let credential = match (credential, sources.get(&u.name)) {
+            let credential = match (credential, sources.get_for(&u.name, &u.url)) {
                 // Fail closed: with both, a call could go out with the wrong one.
-                (_, Some(_)) if credentials.get(&u.name).is_some() || u.credential.is_some() => {
+                _ if sources.get(&u.name).is_some()
+                    && (credentials.get(&u.name).is_some() || u.credential.is_some()) =>
+                {
                     tracing::error!(
                         server = ?u.name,
                         "upstream has a shared credential and a user credential source; not mounted"
@@ -520,8 +524,8 @@ pub fn router_with_clock(
                 (None, None) if source_without_upstream => {
                     tracing::error!(
                         server = ?u.name,
-                        "upstream has no credential, and a user credential source names no \
-                         upstream: it may be the one that source was set for; not mounted"
+                        "upstream has no credential, and a user credential source was set for a \
+                         name and URL that no upstream has: it may be this one; not mounted"
                     );
                     return None;
                 }

@@ -181,15 +181,15 @@ async fn no_log_line_holds_a_users_credential_and_a_faulty_source_logs_once() {
         lines("DEBUG", "a credential made for another user").len(),
         2
     );
-    let orphan = lines("ERROR", "a user credential source names no upstream; ");
+    let orphan = lines(
+        "ERROR",
+        "a user credential source was set for a name and URL that no upstream has; ",
+    );
     assert!(
         orphan.len() == 1 && orphan[0].contains(SERVER),
         "{orphan:?}"
     );
-    let not_mounted = lines(
-        "ERROR",
-        "it may be the one that source was set for; not mounted",
-    );
+    let not_mounted = lines("ERROR", "it may be this one; not mounted");
     assert!(
         not_mounted.len() == 1 && not_mounted[0].contains("renamed"),
         "{not_mounted:?}"
