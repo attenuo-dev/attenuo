@@ -406,6 +406,75 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 
       One thing can be changed with no test failing, the `typeof` of the two times on SQLite: the check of the date refuses a blob too, and the check is kept as schema 21 writes it. The fence and the durability are not code of this step: every write transaction of the store starts with them, and the mutations were made there.
 
+- **As built (3c, first part).** 3c is too large to read as one change, so it is two. The first part makes, publishes and replaces the keys of the `default` tenant on a SQLite store, with the caches, the configuration, the status and the documents. The code is in `crates/attenuo-server/src/delegated_keys/` (`manager.rs`, `schedule.rs`), the lists in `issuer_keys.rs` and `routes/wellknown.rs`, the setting in `config/token_signing.rs`. No setting turns it on: every section refuses `token_signing = "delegated"`. The tests reach it through one constructor, `AppState::from_config_with_delegated_keys_for_tests`, which refuses Postgres and tenancy. The decisions are in the [amendment of ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md#amendment-the-delegated-key-in-the-server). The second part has: the takeover and Postgres; the keys reload, which answers `409` `reload_unavailable` while delegated keys sign; the withdrawal of all keys; the change back to direct signing; `attenuo tenant import` (3b item 15); the list of ADR-0043 (3b item 16); the tests of both SDKs. Choices of the first part, and what the second has to know:
+  1. **One manager for one tenant.** `Manager` takes the tenant's handles on the stores, its keys, the lock of its keys reload and a clock. It knows no other tenant and no configuration, so another tenant is one more manager. `Keeper` runs it on a thread of its own, looks at the clock every second, and ends with the server's state.
+  2. **What a restart finds between two steps.** Each line is a test that breaks there and starts again on the same stores.
+
+      | The server ends after | What the next start finds |
+      |---|---|
+      | the key is made | nothing |
+      | it is certified | a line in the log of the key service |
+      | it is recorded | a record of a key that has no row, was never listed and signed nothing |
+      | the row is stored | a row in force: the key is listed until its `verify_until`, and nobody can sign with it |
+      | it is listed | the same |
+      | it signed | the same, and its tokens verify to their end |
+
+  3. **The authority is asked with no lock held.** The steps after that hold the lock of the keys reload and are left out when the authority changed meanwhile, or when the server ends. Then the certificate is thrown away.
+  4. **Every change of keys builds a new issuer** from the authority, the retired keys and the certificates in force, and puts it in force through `Leadership::change_memory`, as a reload does. The generation of the keys goes up, so kept tokens are verified again.
+  5. **Times.** 30 s between `not_before` and the first use, 30 s between the last use and `not_after`; the next key is asked for twice `jwks_publish_ahead_seconds` before its first use. Two keys are made at least 10 s apart, so that a clock that jumps to and fro does not ask the key service every second. The pauses after a failure go by the time since the start and not by the clock.
+  6. **`verify_until`** is `not_after` plus the longest of `[issuer] max_ttl_seconds` (or the default lifetime) and `[approvals] ttl_seconds`. A longer one in the configuration holds from the next start on; the issuer cuts what an older key signs.
+  7. **Kept tokens.** `VerifiedToken::trusted_until` is the earliest end of the keys behind a token. The cache of verified tokens does not serve one past it. Approval tokens are kept by `token_key_id` and the end that `IssuedApproval` says. When that end is before the approval's, the answer names it, `approval_token_expires_at`.
+  8. **The ways that take an expired token** are one, `POST /admin/policies/simulate`. It refuses a token of a key past its time.
+  9. **`node` is `single`** in the certificates of the only node of a store. They are public, so it is not the name of the host.
+  10. **The audit public key is published nowhere** while delegated keys sign: the JWKS is for tokens and does not have the authority. PR 4 publishes it at `/.well-known/attenuo-audit-keys.json`, before a section accepts the setting.
+  11. **Every start adds a key** to the JWKS, for about the lifetime of a key and of a token. A server that restarts all the time makes a long list. Nothing bounds it but the time each start takes.
+  12. **`/readyz`** has `checks.delegated_key`, which does not change `ready`, as the other checks of the signer. The metrics are `delegated_keys_listed`, `delegated_key_not_after_timestamp_seconds` (a time and not the seconds left, as the one of the TLS certificate, so that a stopped server does not show an old number of seconds) and `delegated_key_failures_total{step}`. `attenuo health` prints the checks of `/readyz` as they are.
+  13. **The takeover** needs three things here: the name of the node and its epoch in place of `single` and none, the rows read again on the new leader, and the scope of the term for the thread's writes. The source tests list the thread as one that runs on the only node of a store.
+  14. **The key history of PR 4** replaces `Manager::changed_at`, which reads from all rows since when the authority is in use.
+  15. Each mutation was applied, the tests run, and the change reverted. The tests are those of `delegated_keys/tests.rs` and `schedule.rs` unless a file is named; "(HTTP)" are those of `tests/delegated_keys.rs`:
+
+      | Mutation | Tests that fail |
+      |---|---|
+      | The next key signs as soon as its `not_before` allows, before its publish time is over | `the_next_key_is_listed_before_it_signs_and_the_old_one_after` and two more |
+      | A key leaves the JWKS at `not_after` | the same and four more |
+      | The signature of a certificate is not checked | `a_changed_member_is_refused` and three more (`attenuo-token`) |
+      | A start trusts a row whose certificate does not verify | `a_row_the_issuer_key_did_not_sign_is_not_trusted` |
+      | A published key has one more member | `what_is_shown_of_a_key_is_its_certificate_and_nothing_else`, `a_token_verifies_with_the_published_keys_and_their_certificates` (HTTP) |
+      | No record is written; a record that fails is ignored; the row comes before the record | `a_key_without_a_record_is_not_stored_nor_published` |
+      | A row that fails is ignored | `a_key_without_a_row_is_not_published` |
+      | A certificate for another tenant is asked for | 22 tests |
+      | A changed authority is not noticed | `a_certificate_of_an_issuer_key_that_was_replaced_meanwhile_is_not_used` |
+      | Keys go in force without the lock of the reload | `a_new_key_goes_in_force_under_the_lock_of_the_keys_reload` |
+      | A key is recorded after the server ended | `nothing_is_written_once_the_server_ends` |
+      | A key is used to its `not_after`, or from its `not_before` | `the_times_fit_for_every_setting` and one or two more |
+      | The next key is asked for half a lead time before the change | `over_many_changes_a_verifier_with_an_old_list_never_refuses_a_token` and sixteen more |
+      | A late key is used at a time that has passed | `a_late_key_is_due_until_it_is_there` |
+      | Two keys may be made one after the other | `a_clock_that_keeps_jumping_makes_few_keys` |
+      | The pause does not grow, or has no end | `a_failed_try_is_made_again_after_longer_and_longer` |
+      | A step that panicked is made again every second | `a_step_that_panicked_waits_like_one_that_failed` |
+      | The first key is not made at the start, or the start goes on without it | `a_key_without_a_record_is_not_stored_nor_published` and two more |
+      | Older keys are dropped when a new one is made | 14 tests |
+      | Rows that cannot be read count as none | `a_table_that_cannot_be_read_signs_and_trusts_nothing` |
+      | A start does not take up the rows | `a_restart_lists_the_keys_before_it_and_signs_with_its_own` and five more |
+      | The retired keys are not checked against the rows, or not against the withdrawn ones | `a_delegated_key_among_the_retired_keys_refuses_the_start` |
+      | A retired authority certifies with no end, or a second too long; the change is taken from the rows in force, or is now | `a_retired_authority_certifies_nothing_long_after_the_change` |
+      | A row that only says it is of the authority sets the time of the change | the same |
+      | The certificates of a retired authority are left out | `the_keys_of_a_retired_authority_are_trusted_while_it_is_listed` |
+      | A time of the change that is not known counts as none | `a_damaged_row_of_the_past_leaves_out_the_retired_authority_only` |
+      | The status does not look at the time | `without_the_authority_the_key_signs_until_its_end_and_no_longer` |
+      | `/readyz` does not show the check | `a_vault_that_stays_away_ends_the_signing_and_nothing_else` (HTTP) and two more |
+      | `verify_until` counts the tokens and not the approvals; the JWKS has no `Cache-Control` | `a_token_verifies_with_the_published_keys_and_their_certificates` (HTTP) |
+      | The issuer is not made for delegated keys | five of six (HTTP) |
+      | A keys reload is let through | `a_keys_reload_is_refused_while_delegated_keys_sign` (HTTP) |
+      | The Postgres store is let through | `a_start_that_cannot_be_served_is_refused` (HTTP) |
+      | Tenancy is let through | `delegated_keys_are_refused_with_tenancy` (`state.rs`) |
+      | A section accepts the setting | `no_section_takes_delegated_yet` (`config/token_signing.rs`) |
+      | A kept token is served past the end of its key | `a_kept_token_ends_with_the_key_that_signed_it` and one more (`authz/tests.rs`) |
+      | A kept approval token goes by the issuer key | `a_kept_token_is_the_one_of_the_token_key_in_use` (`approval_tokens.rs`) |
+      | The end of a shorter approval token is not told | `a_token_that_ends_before_its_approval_says_when` (`routes/approvals.rs`) |
+      | An expired token of a key past its time is taken | `an_expired_token_of_a_key_past_its_time_is_refused` (`routes/policies.rs`) |
+      | The list of certificates keeps a key past its time; the JWKS may be kept for the whole lead time, or past the end of a key in it | `delegated_keys_are_listed_and_certified_until_their_time` (`issuer_keys.rs`) |
+
 ### PR 4. The audit key and the rollback guard. Security review.
 
 - **Scope.** An optional audit key per backend, wired at the `open_storage` seam; its public keys in `/.well-known/attenuo-audit-keys.json`, never in the token JWKS; `CheckpointKeys` and `check_external_audit_kids` over the audit set; a key history in the store (each signing `kid`, its source, and from when to when it signed tokens directly, for the overlap of a change to delegated signing), the overlap in the issuer (PR 3, As built 3a item 10), and the start and reload refusing, for every key source, when a `kid` that signed as an external key is no longer trusted. A setting for public keys that verify the audit chain only, `[issuer] previous_audit_key_paths`, for retired audit keys: they never join the JWKS for tokens.
