@@ -2115,8 +2115,8 @@ pub(super) fn tenant_checkpoint_row_at(
 }
 
 /// [`tenant_checkpoint_row_at`] for many chains in one statement, by the tenant the row names:
-/// the row of each tenant of `asked` at the seq beside it, judged under `trust_of` that tenant.
-/// A chain with no such row is not in the answer.
+/// the row of each tenant of `asked` at the seq beside it, judged under the trust `trust_of` has
+/// for that tenant. A chain with no such row is not in the answer.
 ///
 /// # Errors
 ///
@@ -2124,7 +2124,7 @@ pub(super) fn tenant_checkpoint_row_at(
 pub(super) fn tenant_checkpoint_rows_at(
     tx: &mut Tx<'_>,
     asked: &[(&TenantId, i64)],
-    trust_of: impl Fn(&TenantId) -> std::sync::Arc<Trust>,
+    trust_of: &BTreeMap<&str, &std::sync::Arc<Trust>>,
 ) -> Result<BTreeMap<String, (String, String)>, AuditError> {
     let (tenants, seqs): (Vec<&str>, Vec<i64>) =
         asked.iter().map(|(t, seq)| (t.as_str(), *seq)).unzip();
@@ -2143,7 +2143,10 @@ pub(super) fn tenant_checkpoint_rows_at(
         let tenant = named(&asked, row, 5)?;
         let chain = ChainRef::of(tenant);
         let cp = tenant_checkpoint_of(&chain, row)?;
-        let found = if trust_of(tenant).tenant_checkpoint_as_reference(&chain, &cp) {
+        let vouched = trust_of
+            .get(tenant.as_str())
+            .is_some_and(|trust| trust.tenant_checkpoint_as_reference(&chain, &cp));
+        let found = if vouched {
             (cp.head_hash, cp.signature)
         } else {
             (String::new(), String::new())

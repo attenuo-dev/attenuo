@@ -2545,8 +2545,8 @@ fn migration_16_keeps_every_row() {
             "{index}: {master:?}"
         );
     }
-    // With migration 17's table of the tenants' export cursors, and what migrations 18, 21
-    // and 22 add.
+    // With migration 17's table of the tenants' export cursors, and what migrations 18, 21,
+    // 22 and 23 add.
     assert!(added.contains(&"table tenant_export_cursors".to_owned()));
     assert!(objects_of_18_and_21_on()
         .iter()

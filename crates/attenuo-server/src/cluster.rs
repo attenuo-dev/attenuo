@@ -235,6 +235,9 @@ pub struct ClusterCounters {
     /// and whose keys the node does not have, passed unjudged because no rollback reference
     /// is required (plan PR 7).
     pub rollback_unjudged: AtomicU64,
+    /// Chains of a full rollback check that the sink did not answer for in the time the run has
+    /// for it.
+    pub rollback_late: AtomicU64,
     /// `1` while the last tick of the lease refused the replication settings, `0` otherwise.
     pub replication_refused: AtomicU64,
     /// `1` while the last tick of the lease found a replication warning (no standby in sync,

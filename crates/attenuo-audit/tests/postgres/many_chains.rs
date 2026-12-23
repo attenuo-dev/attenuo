@@ -68,18 +68,19 @@ fn many_chains_are_read_as_each_alone() {
     append(&log, &t("node-signed"), 0..9);
     lease.tick().unwrap();
     let node_signed = deliver(&log, &t("node-signed"));
-    let prune = |name: &str| {
+    let prune = |name: &str, through: u64| {
         log.chain_retention(&t(name))
             .unwrap()
-            .prune_through_expecting(4, None, &Default::default(), &limits(), &prune_record)
+            .prune_through_expecting(through, None, &Default::default(), &limits(), &prune_record)
             .unwrap();
     };
-    prune("node-signed");
+    prune("node-signed", 4);
     log.chains_require_own_keys();
     let names = [
         "absent",
         "anchor-done",
         "anchor-planted",
+        "anchor-sent",
         "damaged",
         "delivery-planted",
         "fresh",
@@ -112,8 +113,62 @@ fn many_chains_are_read_as_each_alone() {
         "swap-one",
         "swap-two",
     ] {
-        prune(name);
+        prune(name, 4);
         lease.tick().unwrap();
+    }
+    // Newer rows of another kind or to another sink, which verify: an anchor above the newest
+    // checkpoint delivered, and a checkpoint delivered to the sink the node had before.
+    for name in ["anchor-sent", "other-sink"] {
+        append(&log, &t(name), 9..14);
+        lease.tick().unwrap();
+    }
+    prune("anchor-sent", 12);
+    let anchor = log
+        .chain_retention(&t("anchor-sent"))
+        .unwrap()
+        .newest_anchor()
+        .unwrap()
+        .expect("an anchor")
+        .anchor;
+    assert!(anchor.through_seq > delivered["anchor-sent"]);
+    assert!(log
+        .record_delivery_in(
+            &ChainRef::of(&t("anchor-sent")),
+            DeliveryKind::Anchor,
+            anchor.through_seq,
+            &anchor.through_hash,
+        )
+        .unwrap());
+    let open = |sink: Option<&str>| {
+        let log = PostgresAudit::open(&db.config, &lease.fence())
+            .unwrap()
+            .with_checkpointing(node.detached_signer(), 4);
+        match sink {
+            Some(sink) => log.with_delivery_sink(sink),
+            None => log,
+        }
+    };
+    let before = open(Some("sink-b"));
+    let (seq, hash) = newest(&log, &t("other-sink"));
+    assert!(seq > delivered["other-sink"]);
+    let chain = ChainRef::of(&t("other-sink"));
+    assert!(before
+        .record_delivery_in(&chain, DeliveryKind::Checkpoint, seq, &hash)
+        .unwrap());
+    assert_eq!(before.delivered_through_in(&chain).unwrap(), Some(seq));
+    // A node with no sink to deliver to knows of no delivery.
+    let none = open(None);
+    let asked = [(t("plain"), Some(8)), (t("other-sink"), None)];
+    for d in none
+        .delivered_through_each(&asked.clone().map(|(t, _)| t))
+        .unwrap()
+    {
+        assert_eq!(d.unwrap(), None);
+    }
+    for ((tenant, seq), view) in asked.iter().zip(none.rollback_view_each(&asked).unwrap()) {
+        let (view, chain) = (view.unwrap(), ChainRef::of(tenant));
+        assert_eq!(view, none.rollback_view_in(&chain, *seq).unwrap());
+        assert_eq!(view.delivered_seq, None);
     }
     append(&log, &t("twice"), 9..14);
     let first = delivered["twice"];
@@ -147,7 +202,6 @@ fn many_chains_are_read_as_each_alone() {
              ELSE 'allow' END WHERE tenant = 'damaged' AND seq = 8; \
          ALTER TABLE tenant_audit ENABLE TRIGGER USER; \
          UPDATE tenant_checkpoints SET signature = 'not-a-signature' WHERE tenant = 'forged'; \
-         UPDATE checkpoint_deliveries SET sink = 'sink-b' WHERE chain = 'other-sink'; \
          UPDATE checkpoint_deliveries SET chain = CASE chain WHEN 'swap-one' THEN 'swap-two' \
              ELSE 'swap-one' END WHERE chain LIKE 'swap-%'; \
          UPDATE tenant_audit_anchors SET tenant = 'swap-0' WHERE tenant = 'swap-one'; \
@@ -181,7 +235,7 @@ fn many_chains_are_read_as_each_alone() {
     let mut tenants: Vec<TenantId> = names.iter().map(|n| t(n)).collect();
     tenants.extend([t("imported"), t("node-signed"), TenantId::platform()]);
     let want = |tenant: &TenantId| match tenant.as_str() {
-        "absent" | "fresh" | "imported" | "other-sink" | "swap-one" | "swap-two" => None,
+        "absent" | "fresh" | "imported" | "swap-one" | "swap-two" => None,
         // The node signs the deliveries, whatever key signs the chain.
         "node-signed" => Some(node_signed),
         "platform" => Some(of_platform),
@@ -523,6 +577,13 @@ fn migration_23_changes_indexes_only() {
             "{name}"
         );
     }
+    assert_eq!(
+        int(&format!(
+            "SELECT count(*) FROM pg_indexes WHERE schemaname = '{s}' AND indexname = \
+             'tenant_audit_admin_idx' AND indexdef LIKE '%USING btree (tenant, tool, seq) WHERE%'"
+        )),
+        1
+    );
     crate::drop_schema(&admin, &config);
     crate::drop_schema(&admin, &admin_config);
 }

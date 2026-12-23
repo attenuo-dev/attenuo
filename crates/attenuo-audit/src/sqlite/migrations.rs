@@ -1237,8 +1237,8 @@ fn v22_console_accounts(conn: &Connection) -> Result<(), AuditError> {
 /// tool, for the read of the last one that retired a tenant's name or served it again
 /// ([`crate::names`]): most chains have none, and without the index a read finds that out only
 /// at the end of the chain. The tool is that of the column, which in a sealed chain is a keyed
-/// tag. An append of any other record does not touch the index. No statement uses it yet; one
-/// that shall must name both conditions as they stand here.
+/// tag. An append of any other record does not touch the index. No statement
+/// is sure to use it yet; one that shall must name both conditions as they stand here.
 fn v23_admin_index(conn: &Connection) -> Result<(), AuditError> {
     conn.execute_batch(
         "CREATE INDEX tenant_audit_admin_idx ON tenant_audit(tenant, tool, seq)
@@ -1308,8 +1308,8 @@ macro_rules! undo_console_accounts {
 }
 
 /// Tests only (`testing` feature): SQL that takes a current file back to version 21, before
-/// migration 22 (and 23, whose one index is dropped first): the account and group tables dropped with their rows, and the columns it added
-/// to the console tables. The other `undo_` SQL of this module, which go back further, do this
+/// migration 22 (and 23, whose one index is dropped first): the account and group tables dropped
+/// with their rows, and the columns it added to the console tables. The other `undo_` SQL of this module, which go back further, do this
 /// first.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]

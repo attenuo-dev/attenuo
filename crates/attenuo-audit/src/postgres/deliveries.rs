@@ -654,8 +654,10 @@ impl PostgresAudit {
             .filter_map(|(t, seq)| Some((t, i64::try_from((*seq)?).ok()?)))
             .collect();
         let entries = super::tenant_chain::tenant_entries_at(tx, &at)?;
-        let mut checkpoints =
-            super::trust::tenant_checkpoint_rows_at(tx, &at, |t| self.inner.trust_of(t))?;
+        // The keys of each chain once: a reload in between judges no chain by two sets of them.
+        let trusts: Vec<_> = tenants.iter().map(|t| self.inner.trust_of(t)).collect();
+        let trust_of: BTreeMap<&str, _> = names.iter().copied().zip(&trusts).collect();
+        let mut checkpoints = super::trust::tenant_checkpoint_rows_at(tx, &at, &trust_of)?;
         let mut anchors = super::trust::tenant_newest_anchors(tx, &tenants)?;
         let deliveries = match &self.inner.delivery_sink {
             Some(sink) => newest_of_each(tx, &names, sink, DeliveryKind::Checkpoint)?,
@@ -667,7 +669,8 @@ impl PostgresAudit {
         }
         Ok(page
             .iter()
-            .map(|(t, _)| {
+            .zip(&trusts)
+            .map(|((t, _), trust)| {
                 let (name, chain) = (t.as_str(), ChainRef::of(t));
                 if t.is_default() || named.get(name) != Some(&1) {
                     return None;
@@ -680,7 +683,7 @@ impl PostgresAudit {
                 let delivered_seq = settled(&self.inner.trust, &chain, deliveries.get(name))?;
                 let anchor = match anchors.remove(name) {
                     None => None,
-                    Some(a) if self.inner.trust_of(t).tenant_anchor(&chain, &a.anchor) => {
+                    Some(a) if trust.tenant_anchor(&chain, &a.anchor) => {
                         Some((a.anchor.through_seq, a.anchor.through_hash))
                     }
                     Some(_) => return None,

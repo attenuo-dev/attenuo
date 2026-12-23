@@ -22,8 +22,10 @@
 //! row, and [`crate::sink::reference::READS_AT_ONCE`] chains from the sink side by side. Each
 //! chain is then judged alone, by its own rows, answer and keys, in the order of the names, so
 //! the outcome does not depend on which answer came first. All reads of the sink in one run
-//! share one time ([`When::sink_time`]); a chain with keys that the sink did not answer for by
-//! then is [`RollbackVerdict::Unavailable`], and so is the run.
+//! share one time ([`When::sink_time`]); a chain that the sink did not answer for by then is
+//! one it could not be read for: [`RollbackVerdict::Unavailable`] where a reference is required
+//! or the database records a delivery of it, else judged by the database alone, logged and
+//! counted.
 //!
 //! A rollback found by either is kept in memory until the process ends: the node never leads
 //! again, and every leader-only route answers `503 audit_rollback_detected`. A restart forgets
@@ -136,8 +138,6 @@ enum Newest {
     NoSink,
     /// It could not be read, and why.
     NotRead(String),
-    /// The sink did not answer in the time of the run.
-    Late,
     /// The sink holds no checkpoint of the chain.
     Nothing,
     /// Its newest checkpoint, which verifies as one of this chain under the chain's keys.
@@ -154,7 +154,7 @@ impl Newest {
         match answer {
             None => Self::NoSink,
             Some(Answer::NotRead(why)) => Self::NotRead(why),
-            Some(Answer::Late) => Self::Late,
+            Some(Answer::Late) => Self::NotRead(LATE.into()),
             Some(Answer::Read(None)) => Self::Nothing,
             Some(Answer::Read(Some(s))) => match keys.verify_in(chain, &s.checkpoint) {
                 Ok(()) => Self::Verified(Reference {
@@ -176,8 +176,8 @@ impl Newest {
     }
 
     /// [`judge_reference`] of `view` against this; without a sink that can be read back, where
-    /// none is required, only what the database holds is checked. A sink that was late is no
-    /// answer, required or not.
+    /// none is required, only what the database holds is checked. A sink that did not
+    /// answer in time is one that could not be read.
     ///
     /// `delivered` is the newest delivery the database recorded before the sink was asked. The
     /// sink's answer must be at or past that one. A delivery recorded since then (in `view`)
@@ -198,7 +198,6 @@ impl Newest {
         let unverified;
         let reference = match self {
             Self::NoSink if !required => return Ok(()),
-            Self::Late => return Err(late()),
             Self::NoSink => Err(NO_SINK),
             Self::NotRead(why) => Err(why.as_str()),
             Self::Nothing => Ok(None),
@@ -233,7 +232,6 @@ impl Newest {
                      this node trusts: {why}"
                 )))
             }
-            Self::Late => return Err(late()),
             Self::NoSink | Self::NotRead(_) if !required => return Ok(()),
             Self::NoSink => NO_SINK,
             Self::NotRead(why) => why,
@@ -248,14 +246,8 @@ impl Newest {
 /// Why there is no reference to read.
 const NO_SINK: &str = "no [audit.sink] can be read back (S3, or a webhook with reference_url)";
 
-/// The verdict on a chain the sink did not answer for in time.
-fn late() -> RollbackVerdict {
-    RollbackVerdict::Unavailable(
-        "its newest checkpoint could not be read from the sink in time: the chain cannot be \
-         checked against what left the database"
-            .into(),
-    )
-}
+/// Why a chain the sink did not answer for in time was not read.
+const LATE: &str = "the sink did not answer in the time the check has for it";
 
 /// What was read of one chain ([`FullCheck::read`]).
 struct Seen {
@@ -799,25 +791,25 @@ impl FullCheck {
     /// nothing is known of any chain of it then. What failed for one chain alone, or came too
     /// late, is in its [`Seen`].
     fn read(&self, page: &[Due], time: &mut SinkTime) -> Result<Vec<Seen>, RollbackVerdict> {
-        // The newest delivery of each chain the database listed: what the sink must hold, and
-        // where a sink that lists may start. (This node's keys vouch for a delivery, not the
-        // chain's.) A chain it did not list had none then, and is listed from the beginning.
-        let listed: Vec<TenantId> = page
-            .iter()
-            .filter(|d| d.in_database)
-            .map(|d| d.tenant.clone())
-            .collect();
-        let delivered = self.audit.delivered_through_each(&listed).map_err(|e| {
-            RollbackVerdict::Unavailable(format!("the deliveries could not be read: {e}"))
-        })?;
-        let mut delivered: std::collections::BTreeMap<_, _> = listed
+        // The newest delivery of each chain: what the sink must hold, and where a sink that
+        // lists may start. (This node's keys vouch for a delivery, not the chain's.) A chain
+        // the database did not list is asked for too: it may have been born since.
+        let tenants: Vec<TenantId> = page.iter().map(|d| d.tenant.clone()).collect();
+        let mut delivered = self
+            .audit
+            .delivered_through_each(&tenants)
+            .map_err(|e| {
+                RollbackVerdict::Unavailable(format!("the deliveries could not be read: {e}"))
+            })?
             .into_iter()
-            .zip(delivered)
-            .map(|(t, d)| (t, d.map_err(|e| e.to_string())))
-            .collect();
+            .map(|d| d.map_err(|e| e.to_string()));
         let delivered: Vec<Result<Option<u64>, String>> = page
             .iter()
-            .map(|d| delivered.remove(&d.tenant).unwrap_or(Ok(None)))
+            .map(|_| {
+                delivered
+                    .next()
+                    .unwrap_or_else(|| Err("nothing was read of the chain".into()))
+            })
             .collect();
         let answers = self.ask(page, &delivered, time);
         let newest: Vec<Newest> = page
@@ -897,10 +889,14 @@ impl FullCheck {
             let start = Instant::now();
             let mut answers = sink.newest_of(&asks, start + *left).into_iter();
             *left = left.saturating_sub(start.elapsed());
+            let mut late = 0;
             for i in at {
                 // An answer that is missing is none, never that of another chain.
-                out[i] = Some(answers.next().unwrap_or(Answer::Late));
+                let answer = answers.next().unwrap_or(Answer::Late);
+                late += u64::from(answer == Answer::Late);
+                out[i] = Some(answer);
             }
+            self.count_late(late, keyless);
         }
         out
     }
@@ -1103,6 +1099,25 @@ impl FullCheck {
              they go in force"
         );
         self.count_unjudged();
+    }
+
+    /// Log and count `late` chains of a page the sink did not answer for in the time of the
+    /// run. Each is a chain the sink could not be read for, and ends as one: this says how many
+    /// were not compared with the sink, also where the run passes.
+    fn count_late(&self, late: u64, keyless: bool) {
+        if late == 0 {
+            return;
+        }
+        tracing::warn!(
+            chains = late,
+            keys_held = !keyless,
+            "the sink did not answer in time for some chains of the full rollback check: they \
+             were not compared with what the sink holds"
+        );
+        self.facts
+            .1
+            .rollback_late
+            .fetch_add(late, Ordering::Relaxed);
     }
 
     /// Count a tenant's chain that was not judged against the sink.

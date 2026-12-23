@@ -518,7 +518,8 @@ thread_local! {
 
 /// Tests: how many statements this thread sent to Postgres so far (a transaction's `BEGIN` and
 /// `COMMIT` included), each a wait for one answer: what a call costs with a database that is
-/// not on the same machine.
+/// not on the same machine. The first use of a statement on a connection waits once more, to
+/// prepare it; that is not counted.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub fn statements_of_this_thread() -> u64 {

@@ -1747,8 +1747,8 @@ CREATE TABLE console_scim_state (
 ///   read of the last one that retired a tenant's name or served it again ([`crate::names`]):
 ///   most chains have none, and without the index a read finds that out only at the end of the
 ///   chain. The tool is that of the column, which in a sealed chain is a keyed tag. An append of
-///   any other record does not touch it. No statement uses it yet; one that shall must name both
-///   conditions as they stand here (not as parameters), or a general plan passes it by.
+///   any other record does not touch it. No statement is sure to use it yet; one that shall must
+///   name both conditions as they stand here (not as parameters), or a general plan passes it by.
 ///
 /// The index of `tenant_audit` is made first: it reads that table once, which on a large log
 /// is most of the step's time, and the other table is not locked for it. The old index goes
@@ -3257,10 +3257,13 @@ mod tests {
     /// whose account is blocked: it refuses the schema (`SchemaTooNew`), at open and at a
     /// takeover. This build runs on it.
     #[test]
-    fn a_build_of_version_21_does_not_run_on_version_22() {
+    fn a_build_of_the_version_before_does_not_run_on_version_22_or_23() {
         let step = MIGRATIONS.iter().find(|m| m.version == 22).unwrap();
         assert!(!runs_on(21, step.version, step.compatible_from));
         assert!(runs_on(22, step.version, step.compatible_from));
+        let step = MIGRATIONS.iter().find(|m| m.version == 23).unwrap();
+        assert!(!runs_on(22, step.version, step.compatible_from));
+        assert!(runs_on(23, step.version, step.compatible_from));
     }
 
     /// Version 11 adds the column to the tables SQLite's migration 11 adds it to, and to
