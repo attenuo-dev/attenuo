@@ -36,6 +36,8 @@ pub mod chain_share;
 pub mod chains;
 pub mod checkpoint;
 pub mod console;
+pub mod console_accounts;
+pub mod delegated_keys;
 pub mod enable;
 pub mod error;
 pub mod export;
@@ -99,6 +101,13 @@ pub use console::{
     ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo,
     CONSOLE_PRUNE_BATCH, TAKEN_CLIENT,
 };
+pub use console_accounts::{
+    AccountBounds, AccountCreate, AccountDeleted, AccountProblem, AccountRule, AccountState,
+    AccountUpdate, AccountUpdated, ConsoleAccount, ConsoleAccountStore, ConsoleGroup,
+    ConsoleGroupWithMembers, GroupChange, GroupChanged, GroupCreate, GroupDeleted, GroupProblem,
+    JoinSettings, MemberOp, NewAccount, NewGroup, Page, UnknownAccounts, MAX_ACCOUNT_TEXT_BYTES,
+};
+pub use delegated_keys::{DelegatedKeyRow, DelegatedKeysIn};
 pub use enable::{
     complete_enable, AuditTenancy, EnableCommand, EnableCommandError, EnableOutcome, EnablePoint,
     EnableReport, ImportRows, InForceMark, TenancyFacts, TenancyMarker, TenancyProgress,

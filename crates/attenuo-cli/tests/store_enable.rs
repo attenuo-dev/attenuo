@@ -22,35 +22,51 @@ fn store(dir: &std::path::Path) -> std::path::PathBuf {
     path
 }
 
+/// The runs a user may ask for: with nothing said about the way back, a dry run, and the one
+/// that would write.
+const RUNS: [&[&str]; 3] = [&[], &["--dry-run"], &["--acknowledge-no-way-back"]];
+
+/// The whole answer, byte for byte, as text and as JSON.
+#[track_caller]
+fn not_available(text: &std::process::Output, json: &std::process::Output) {
+    let detail = "turning tenancy on is not available in this release: nothing was checked or \
+                  written";
+    assert_eq!(text.status.code(), Some(2), "{text:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&text.stderr),
+        format!("store enable-tenancy refused (not_available): {detail}\n")
+    );
+    assert!(text.stdout.is_empty(), "{text:?}");
+    assert_eq!(json.status.code(), Some(2), "{json:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&json.stdout).unwrap(),
+        serde_json::json!({
+            "ok": false,
+            "refused": {"code": "not_available", "detail": detail},
+        })
+    );
+    assert!(json.stderr.is_empty(), "{json:?}");
+}
+
 #[test]
 fn enable_tenancy_is_not_available_and_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let db = store(dir.path());
     let before = std::fs::read(&db).unwrap();
-    for dry in [false, true] {
-        let mut cmd = attenuo();
-        cmd.args(["store", "enable-tenancy", "--db"])
-            .arg(&db)
-            .args(["--operator", "ops"]);
-        if dry {
-            cmd.arg("--dry-run");
-        }
-        let out = cmd.output().unwrap();
-        assert_eq!(out.status.code(), Some(2), "{out:?}");
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.contains("not_available"), "{err}");
-        assert!(out.stdout.is_empty());
+    for more in RUNS {
+        let run = |json: bool| {
+            let mut cmd = attenuo();
+            if json {
+                cmd.arg("--json");
+            }
+            cmd.args(["store", "enable-tenancy", "--db"])
+                .arg(&db)
+                .args(["--operator", "ops"])
+                .args(more);
+            cmd.output().unwrap()
+        };
+        not_available(&run(false), &run(true));
     }
-    let out = attenuo()
-        .args(["--json", "store", "enable-tenancy", "--db"])
-        .arg(&db)
-        .args(["--operator", "ops"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["ok"], false);
-    assert_eq!(v["refused"]["code"], "not_available");
     assert_eq!(
         std::fs::read(&db).unwrap(),
         before,
@@ -69,23 +85,27 @@ fn enable_tenancy_is_not_available_and_changes_nothing() {
 /// On Postgres too, in a build with the backend or without it: no connection is made.
 #[test]
 fn enable_tenancy_on_a_url_is_not_available() {
-    let out = attenuo()
-        .args([
-            "--json",
-            "store",
-            "enable-tenancy",
-            "--url",
-            "postgres://attenuo@127.0.0.1:1/none",
-            "--schema",
-            "attenuo",
-            "--operator",
-            "ops",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["refused"]["code"], "not_available");
+    for more in RUNS {
+        let run = |json: bool| {
+            let mut cmd = attenuo();
+            if json {
+                cmd.arg("--json");
+            }
+            cmd.args([
+                "store",
+                "enable-tenancy",
+                "--url",
+                "postgres://attenuo@127.0.0.1:1/none",
+                "--schema",
+                "attenuo",
+                "--operator",
+                "ops",
+            ])
+            .args(more);
+            cmd.output().unwrap()
+        };
+        not_available(&run(false), &run(true));
+    }
 }
 
 /// The flags it will take are checked as usage: a store and an operator are required.

@@ -1329,8 +1329,9 @@ async fn without_tenancy_the_routes_are_absent() {
     plain.tenancy = None;
     let (app, state) = crate::build(&plain).unwrap();
     assert!(state.tenancy().is_none());
-    // No store rules run, and the platform chain has no key.
-    assert!(state.store_rules().is_none());
+    // The store's rules run with tenancy off, and the platform chain has no key.
+    assert!(state.store_rules().is_some_and(|r| !r.tenancy_on));
+    assert!(!state.platform_records_required());
     assert_eq!(
         state
             .unscoped_audit()

@@ -225,6 +225,11 @@ pub fn check_operator(operator: &str) -> Result<(), AuditError> {
 
 /// What a store holds of tenancy, read in one snapshot ([`AuditTenancy::tenancy_facts`]).
 /// [`judge`] turns it into a [`TenancyState`].
+///
+/// Without a marker `platform_first` and `default_anchor` are not read, and are `None`: a
+/// server without tenancy reads the facts at every start, and a store never enabled must not
+/// fail it for an anchor or a row that only a marked store is judged by. The other reads take
+/// no more than the tables every store has.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TenancyFacts {
     /// The marker's stored text, `None` without one.
@@ -235,7 +240,7 @@ pub struct TenancyFacts {
     pub platform_rows: bool,
     /// The `through_seq` of the platform chain's newest anchor.
     pub platform_anchor: Option<u64>,
-    /// The platform chain's row at seq 1, while it is kept.
+    /// The platform chain's row at seq 1, while it is kept. Not read without a marker.
     pub platform_first: Option<AuditEntry>,
     /// The platform chain's record with the marker's `platform_record_id`.
     pub platform_record: Option<AuditEntry>,
@@ -243,7 +248,7 @@ pub struct TenancyFacts {
     pub default_record: Option<AuditEntry>,
     /// The `through_seq` of the default chain's newest anchor that a prune left (on Postgres,
     /// marked done by the prune role or signed under the store's trust; a planted row is
-    /// passed over).
+    /// passed over). Not read without a marker.
     pub default_anchor: Option<u64>,
     /// The `entry_hash` of the default chain's row at the head seq the platform record names,
     /// while that row is kept. `None` without a platform record, for a head seq of 0, or when
@@ -911,17 +916,25 @@ pub enum EnableReport {
     Marked(TenancyMarker),
     /// A dry run whose checks all passed: nothing was written.
     DryRun,
-    /// The store was already pending or enabled ([`TenancyState::as_str`]): nothing was
-    /// written.
-    Already(&'static str),
+    /// The store was already pending or enabled: its state, with the marker and the records
+    /// it holds. Nothing was written.
+    Already(Box<TenancyState>),
 }
 
 /// The command's refusal: another server holds the store.
 pub const REFUSED_IN_USE: &str = "in_use";
 /// The command's refusal: the schema is not this build's.
 pub const REFUSED_SCHEMA_NOT_CURRENT: &str = "schema_not_current";
+/// The command's refusal (Postgres): the login does not have the rights of the role that
+/// owns the schema's tables.
+pub const REFUSED_NOT_OWNER: &str = "not_owner";
 /// The command's refusal: a `store import` into the Postgres schema did not finish.
 pub const REFUSED_IMPORT_PENDING: &str = "import_pending";
+/// The command's refusal (SQLite): the file is on a network filesystem.
+pub const REFUSED_NETWORK_FILESYSTEM: &str = "network_filesystem";
+/// The command's refusal (Postgres): a prune of the default chain began to delete rows and did
+/// not finish.
+pub const REFUSED_PRUNE_UNFINISHED: &str = "prune_unfinished";
 /// The command's refusal: a single-writer marker is not acknowledged and recorded.
 pub const REFUSED_LATCHED: &str = "latched";
 /// The command's refusal: the store holds a tenant chain.
@@ -937,13 +950,14 @@ pub const REFUSED_SESSION_MOVED: &str = "session_moved";
 pub enum EnableCommandError {
     /// A check refused the store; nothing was written. Exit code 2.
     Refused {
-        /// The check's code (`in_use`, `schema_not_current`, `import_pending`, `latched`,
-        /// `tenant_rows`, `chain_broken`, or a code of [`judge`]).
+        /// The check's code (`in_use`, `schema_not_current`, `not_owner`, `import_pending`,
+        /// `network_filesystem`, `prune_unfinished`, `latched`, `tenant_rows`, `chain_broken`, `session_moved`, `operator_invalid`, or a
+        /// code of [`judge`]).
         code: &'static str,
         /// What was found, for people.
         detail: String,
     },
-    /// Postgres: the commit's outcome is not known. Run the command again: it reads the
+    /// The commit failed or its answer was lost: its outcome is not known. Run the command again: it reads the
     /// marker. Exit code 4.
     NotConfirmed(String),
     /// Any other error. Exit code 1.
@@ -1013,7 +1027,7 @@ pub(crate) fn already(facts: &TenancyFacts) -> Result<Option<EnableReport>, Enab
         return Ok(None);
     }
     let state = judge(facts)?;
-    Ok(Some(EnableReport::Already(state.as_str())))
+    Ok(Some(EnableReport::Already(Box::new(state))))
 }
 
 #[cfg(test)]

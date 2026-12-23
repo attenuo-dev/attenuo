@@ -57,12 +57,18 @@
 //! (the anchors of a tenant's imported section go through their guard), and
 //! `session_replication_role` is never set.
 //!
+//! **Delegated token keys** (`delegated_keys`) are copied, the withdrawn and expired ones too:
+//! the tokens a key signed keep verifying after the move, a withdrawn key stays withdrawn, and
+//! the certificates the audit records name stay readable. A row whose certificate says
+//! something else than its columns is refused (`bad_value`).
+//!
 //! **Not copied.** The console's sign-ins in progress and sessions ([`NOT_COPIED_TABLES`]):
-//! operators sign in again. `checkpoint_deliveries` starts empty (SQLite kept the sink's progress in
-//! memory): the first leader ships the newest checkpoint again, and a prune waits for a
-//! delivery after the import. The leader rows stay at epoch 0, so the first node to start
-//! is the first leader. Rows below the newest anchor that a prune had not deleted yet are not
-//! retained and not copied. The schema version history is Postgres's own.
+//! operators sign in again. Their accounts and groups are copied, with the change counter, so
+//! that a person who was blocked stays blocked. `checkpoint_deliveries` starts empty (SQLite
+//! kept the sink's progress in memory): the first leader ships the newest checkpoint again,
+//! and a prune waits for a delivery after the import. The leader rows stay at epoch 0, so the
+//! first node to start is the first leader. Rows below the newest anchor that a prune had not
+//! deleted yet are not retained and not copied. The schema version history is Postgres's own.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -75,6 +81,7 @@ use super::digest::{Digester, TableDigest, Value};
 use super::pool::{Deadline, PgConn};
 use super::{get, Connector, PostgresConfig, Tx};
 use crate::checkpoint::{verify_with_checkpoints, Checkpoint, CheckpointKeys, SignedVerifyReport};
+use crate::delegated_keys::DelegatedKeyRow;
 use crate::error::AuditError;
 use crate::log::{entry_from_columns, AuditEntry, EntryColumns, GENESIS_HASH};
 use crate::prune::StoredAnchor;
@@ -456,6 +463,81 @@ pub(crate) const TABLES: &[TableSpec] = &[
         sqlite_order: "id",
         pg_order: "id",
         overriding: true,
+    },
+    TableSpec {
+        name: "delegated_keys",
+        columns: &[
+            ("tenant", Text),
+            ("kid", Text),
+            ("node", Text),
+            ("epoch", OptInt),
+            ("certified_by", Text),
+            ("not_before", Int),
+            ("not_after", Int),
+            ("verify_until", Int),
+            ("certificate", Text),
+            ("created_at", Text),
+            ("withdrawn_at", OptText),
+        ],
+        sqlite_order: "tenant, kid",
+        pg_order: "tenant COLLATE \"C\", kid COLLATE \"C\"",
+        overriding: false,
+    },
+    TableSpec {
+        name: "console_accounts",
+        columns: &[
+            ("id", Text),
+            ("issuer", Text),
+            ("external_id", Text),
+            ("user_name", Text),
+            ("user_name_key", Text),
+            ("state", Text),
+            ("held", Bool),
+            ("last_change", Int),
+            ("created_at", Int),
+            ("updated_at", Int),
+        ],
+        sqlite_order: "id",
+        pg_order: "id COLLATE \"C\"",
+        overriding: false,
+    },
+    TableSpec {
+        name: "console_groups",
+        columns: &[
+            ("id", Text),
+            ("issuer", Text),
+            ("display_name", Text),
+            ("display_name_key", Text),
+            ("external_id", OptText),
+            ("incomplete", Bool),
+            ("created_at", Int),
+            ("updated_at", Int),
+        ],
+        sqlite_order: "id",
+        pg_order: "id COLLATE \"C\"",
+        overriding: false,
+    },
+    TableSpec {
+        name: "console_group_members",
+        columns: &[("group_id", Text), ("account_id", Text)],
+        sqlite_order: "group_id, account_id",
+        pg_order: "group_id COLLATE \"C\", account_id COLLATE \"C\"",
+        overriding: false,
+    },
+    TableSpec {
+        name: "console_scim_state",
+        columns: &[
+            ("id", Int),
+            ("change_counter", Int),
+            ("unknown_change", Int),
+            ("issuer", OptText),
+            ("client_id", OptText),
+            ("join_claim", OptText),
+            ("unknown_accounts", OptText),
+        ],
+        sqlite_order: "id",
+        pg_order: "id",
+        overriding: false,
     },
     TableSpec {
         name: "audit_export_cursors",
@@ -1111,9 +1193,14 @@ pub(crate) const NON_EMPTY: &str = "SELECT array_remove(ARRAY[ \
      CASE WHEN EXISTS (SELECT 1 FROM user_window_charges) THEN 'user_window_charges' END, \
      CASE WHEN EXISTS (SELECT 1 FROM used_credentials) THEN 'used_credentials' END, \
      CASE WHEN EXISTS (SELECT 1 FROM notice_outbox) THEN 'notice_outbox' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM delegated_keys) THEN 'delegated_keys' END, \
      CASE WHEN EXISTS (SELECT 1 FROM audit_export_cursors) THEN 'audit_export_cursors' END, \
      CASE WHEN EXISTS (SELECT 1 FROM console_logins) THEN 'console_logins' END, \
      CASE WHEN EXISTS (SELECT 1 FROM console_sessions) THEN 'console_sessions' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM console_accounts) THEN 'console_accounts' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM console_groups) THEN 'console_groups' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM console_group_members) THEN 'console_group_members' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM console_scim_state) THEN 'console_scim_state' END, \
      CASE WHEN EXISTS (SELECT 1 FROM chain_meta) THEN 'chain_meta' END, \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_audit_heads) THEN 'tenant_audit_heads' END, \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_audit) THEN 'tenant_audit' END, \
@@ -1318,6 +1405,12 @@ pub(crate) fn row_check(
         "checkpoints" => &[("seq", 0, "seq >= 0")],
         "audit_anchors" => &[("through_seq", 1, "through_seq > 0")],
         "run_span_counts" => &[("spans", 1, "spans > 0")],
+        "console_accounts" => &[("last_change", 0, "last_change >= 0")],
+        "console_scim_state" => &[
+            ("id", 1, "id = 1"),
+            ("change_counter", 0, "change_counter >= 0"),
+            ("unknown_change", 0, "unknown_change >= 0"),
+        ],
         "audit_export_cursors" => &[
             ("delivered_seq", 0, "delivered_seq >= 0"),
             ("last_sent_seq", 0, "last_sent_seq >= 0"),
@@ -1344,7 +1437,60 @@ pub(crate) fn row_check(
             }
         }
     }
+    let text_at = |name: &str| {
+        column(name).and_then(|i| match &values[i] {
+            Value::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+    };
+    let words: &[(&str, &[&str], &str)] = match spec.name {
+        "console_accounts" => &[(
+            "state",
+            &["active", "inactive", "deleted"],
+            "active, inactive or deleted",
+        )],
+        "console_scim_state" => &[("unknown_accounts", &["refuse", "allow"], "refuse or allow")],
+        _ => &[],
+    };
+    for (name, allowed, rule) in words {
+        if let Some(v) = text_at(name).filter(|v| !allowed.contains(v)) {
+            let shown = format!("{:?}", v.chars().take(64).collect::<String>());
+            return Err(bad(key(), name, shown, rule));
+        }
+    }
     match spec.name {
+        "delegated_keys" => {
+            if let Err(e) = delegated_key_check(values) {
+                let text = |i: usize| match &values[i] {
+                    Value::Text(t) => t.chars().take(64).collect::<String>(),
+                    _ => String::new(),
+                };
+                return Err(refuse(
+                    "bad_value",
+                    format!(
+                        "delegated_keys {:?} of tenant {:?}: {e}; this store cannot be imported \
+                         as it is",
+                        text(1),
+                        text(0)
+                    ),
+                ));
+            }
+        }
+        "console_scim_state" => {
+            let settings = ["issuer", "client_id", "join_claim", "unknown_accounts"];
+            let set = settings.iter().filter(|n| text_at(n).is_some()).count();
+            if set != 0 && set != settings.len() {
+                return Err(bad(
+                    key(),
+                    "issuer",
+                    "set without the settings that go with it, or left out beside them".into(),
+                    "issuer, client_id, join_claim and unknown_accounts are all set or all null",
+                ));
+            }
+            if int_at("id").is_some_and(|id| id != 1) {
+                return Err(bad(key(), "id", key(), "id = 1"));
+            }
+        }
         "audit" => {
             if let (Value::Int(seq), Value::Text(json)) = (&values[0], &values[16]) {
                 if holds_nul_escape(json) {
@@ -1376,6 +1522,50 @@ pub(crate) fn row_check(
         _ => {}
     }
     Ok(())
+}
+
+/// Whether a row of `delegated_keys`, its values in the order of its spec, is one a store may
+/// hold: [`DelegatedKeyRow::check`], which every read of the copy would make.
+fn delegated_key_check(values: &[Value]) -> Result<(), AuditError> {
+    let wrong = || AuditError::Storage("a value of another type than its column's".into());
+    let time = |t: &str| {
+        OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339)
+            .map_err(AuditError::from)
+    };
+    let [Value::Text(tenant), Value::Text(kid), Value::Text(node), epoch, Value::Text(certified_by), Value::Int(not_before), Value::Int(not_after), Value::Int(verify_until), Value::Text(certificate), Value::Text(created_at), withdrawn_at] =
+        values
+    else {
+        return Err(wrong());
+    };
+    let tenant = if tenant == attenuo_core::tenant::DEFAULT_TENANT {
+        attenuo_core::TenantId::default_tenant()
+    } else {
+        attenuo_core::TenantId::parse(tenant).map_err(|e| AuditError::Storage(e.to_string()))?
+    };
+    DelegatedKeyRow {
+        kid: kid.clone(),
+        node: node.clone(),
+        epoch: match epoch {
+            Value::Null => None,
+            Value::Int(e) => Some(
+                u64::try_from(*e)
+                    .map_err(|_| AuditError::Storage(format!("epoch {e} is out of range")))?,
+            ),
+            _ => return Err(wrong()),
+        },
+        certified_by: certified_by.clone(),
+        not_before: *not_before,
+        not_after: *not_after,
+        verify_until: *verify_until,
+        certificate: certificate.clone(),
+        created_at: time(created_at)?,
+        withdrawn_at: match withdrawn_at {
+            Value::Null => None,
+            Value::Text(t) => Some(time(t)?),
+            _ => return Err(wrong()),
+        },
+    }
+    .check(&tenant)
 }
 
 /// Every row the copy will read, read once before anything is written: a value the Postgres

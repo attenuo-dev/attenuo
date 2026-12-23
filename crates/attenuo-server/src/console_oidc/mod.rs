@@ -1429,6 +1429,8 @@ async fn finish_verified(
         last_seen: now_s,
         expires_at: now_s
             + i64::try_from(oidc.section.session_max_hours * 3600).unwrap_or(i64::MAX / 2),
+        external_id: None,
+        client_id: Some(oidc.section.client_id.clone()),
     };
     let who = identity_of(&session, role);
     // With the taken sign-in, in one transaction: a revocation since the take cancelled it.
@@ -1652,7 +1654,10 @@ async fn finish_step_up(
     let undo = match raised {
         Ok(StepUp::Raised { undo }) => Some(undo),
         Ok(StepUp::OtherAccount) => return Err(refuse(Refusal::StepUpSubjectMismatch).await),
-        Ok(StepUp::Gone) => return Err(refuse(Refusal::StepUpSessionGone).await),
+        // The last two are answers of an account rule, and none is given; the session is gone.
+        Ok(StepUp::Gone | StepUp::AccountUnknown | StepUp::AccountInactive) => {
+            return Err(refuse(Refusal::StepUpSessionGone).await)
+        }
         Ok(StepUp::NoRole) => {
             tracing::info!(
                 issuer = %verified.issuer,

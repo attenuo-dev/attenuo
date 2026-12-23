@@ -6,6 +6,8 @@ pub mod audit_reads;
 pub mod chain_keys;
 pub mod chains;
 pub mod console;
+pub mod console_accounts;
+pub mod delegated_keys;
 pub mod export;
 pub mod imported_chains;
 pub mod issued;

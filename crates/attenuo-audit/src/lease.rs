@@ -981,12 +981,15 @@ pub struct MemoryLeaseStore {
     value_key: Mutex<Option<ValueKey>>,
     /// Single-use credential markers ([`crate::replay`]).
     used_credentials: crate::replay::MemoryReplay,
-    /// Console sign-ins and sessions ([`crate::console`]), platform rows.
+    /// Console sign-ins, sessions, accounts and groups ([`crate::console`],
+    /// [`crate::console_accounts`]), platform rows.
     console: crate::console::MemoryConsole,
     /// Each tenant's quotas ([`crate::quota`]), which every tenant's part reads.
     quotas: crate::TenantQuotas,
     /// The key rows of customer-held encryption keys ([`crate::key_rows`]), every tenant's.
     key_rows: crate::key_rows::MemoryKeyRows,
+    /// The delegated token keys ([`crate::delegated_keys`]), every tenant's.
+    delegated_keys: crate::delegated_keys::MemoryDelegatedKeys,
 }
 
 impl MemoryLeaseStore {
@@ -2995,6 +2998,40 @@ impl crate::replay::ReplayStore for MemoryLeaseStore {
     }
 }
 
+impl crate::delegated_keys::DelegatedKeysIn for MemoryLeaseStore {
+    fn insert_delegated_key(
+        &self,
+        tenant: &TenantId,
+        row: &crate::delegated_keys::DelegatedKeyRow,
+    ) -> Result<bool, AuditError> {
+        self.delegated_keys.insert_delegated_key(tenant, row)
+    }
+
+    fn delegated_key(
+        &self,
+        tenant: &TenantId,
+        kid: &str,
+    ) -> Result<Option<crate::delegated_keys::DelegatedKeyRow>, AuditError> {
+        self.delegated_keys.delegated_key(tenant, kid)
+    }
+
+    fn delegated_keys_in_force(
+        &self,
+        tenant: &TenantId,
+        now: OffsetDateTime,
+    ) -> Result<Vec<crate::delegated_keys::DelegatedKeyRow>, AuditError> {
+        self.delegated_keys.delegated_keys_in_force(tenant, now)
+    }
+
+    fn withdraw_delegated_keys(
+        &self,
+        tenant: &TenantId,
+        at: OffsetDateTime,
+    ) -> Result<Vec<String>, AuditError> {
+        self.delegated_keys.withdraw_delegated_keys(tenant, at)
+    }
+}
+
 impl crate::key_rows::KeyRowsIn for MemoryLeaseStore {
     fn insert_key_row(
         &self,
@@ -3092,11 +3129,12 @@ impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
         &self,
         login_state: &[u8; 32],
         session: &crate::console::ConsoleSession,
+        rule: Option<&crate::console_accounts::AccountRule<'_>>,
         limits: &crate::console::ConsoleLimits,
         now: i64,
     ) -> Result<crate::console::SessionPut, AuditError> {
         self.console
-            .finish_sign_in(login_state, session, limits, now)
+            .finish_sign_in(login_state, session, rule, limits, now)
     }
 
     fn console_touch_session(
@@ -3126,11 +3164,12 @@ impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
         id_sha256: &[u8; 32],
         login_state: &[u8; 32],
         up: &crate::console::StepUpRequest<'_>,
+        rule: Option<&crate::console_accounts::AccountRule<'_>>,
         limits: &crate::console::ConsoleLimits,
         now: i64,
     ) -> Result<crate::console::StepUp, AuditError> {
         self.console
-            .step_up_session(id_sha256, login_state, up, limits, now)
+            .step_up_session(id_sha256, login_state, up, rule, limits, now)
     }
 
     fn console_undo_step_up(
@@ -3152,6 +3191,23 @@ impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
         self.console.revoke_subject(issuer, subject, limits, now)
     }
 
+    fn console_revoke_all(
+        &self,
+        limits: &crate::console::ConsoleLimits,
+        now: i64,
+    ) -> Result<crate::console::ConsoleRevoke, AuditError> {
+        self.console.revoke_all(limits, now)
+    }
+
+    fn console_apply_join_settings(
+        &self,
+        settings: Option<&crate::console_accounts::JoinSettings>,
+        limits: &crate::console::ConsoleLimits,
+        now: i64,
+    ) -> Result<Option<crate::console::ConsoleRevoke>, AuditError> {
+        self.console.apply_join_settings(settings, limits, now)
+    }
+
     fn console_live_sessions(
         &self,
         limits: &crate::console::ConsoleLimits,
@@ -3169,6 +3225,24 @@ impl crate::console::ConsoleSessionStore for MemoryLeaseStore {
         self.console.prune(limits, now, max_rows)
     }
 }
+
+impl MemoryLeaseStore {
+    fn account_write<R>(
+        &self,
+        f: impl Fn(&mut dyn crate::console_accounts::AccountRows) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.console.account_write(f)
+    }
+
+    fn account_read<R>(
+        &self,
+        f: impl Fn(&mut dyn crate::console_accounts::AccountRows) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        self.console.account_read(f)
+    }
+}
+
+crate::console_accounts::impl_console_account_store!(MemoryLeaseStore);
 
 /// The retention passes of one tenant's part ([`StoreRetention`], which the store forwards).
 impl MemoryTenant {

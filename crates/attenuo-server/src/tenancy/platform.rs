@@ -20,10 +20,19 @@
 //! takeover, after the rollback check and before the DPoP fence and the reloads. Only there is
 //! the platform key made, and only on a file source.
 //!
-//! **Not reachable yet.** The rules run only on a state the test seams start
-//! (`AppState::from_config_accepting_tenancy_for_tests` and its Postgres twin): a real start
-//! refuses `[tenancy] enabled = true`, and opens no store that is pending or enabled, since
-//! the shipped reader version is 1 and the command raised the store's to 2.
+//! **On every start.** Every start of the server and every takeover runs the rules, with
+//! `[tenancy]` on or off. Without tenancy they are one read of the store
+//! ([`check_store`]) and nothing else: no platform key is read, nothing is put on the
+//! platform chain, no step runs and nothing is written. A start still refuses
+//! `[tenancy] enabled = true`, so the rules with tenancy on run in the tests' starts only
+//! (`AppState::from_config_accepting_tenancy_for_tests`). A marked store also needs a reader
+//! of version 2 ([`attenuo_audit::READER_VERSION`]), so a build of version 1 refuses it
+//! before the rules, when it opens the store or checks the versions at a takeover: of its
+//! own refusals only `tenant_rows_without_tenancy` and a failed read can be seen there.
+//!
+//! **What an operator sees** of a server with tenancy on: the gauge `tenancy_store_state` and
+//! `/readyz`'s `checks.platform_chain` ([`PlatformChain::store_state`],
+//! [`PlatformChain::trouble`]).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -46,11 +55,12 @@ pub(crate) const PLATFORM_KEY_MISMATCH: &str = "platform_key_mismatch";
 /// Refused: the platform key is a key of another chain.
 pub(crate) const PLATFORM_KEY_SHARED: &str = "platform_key_shared";
 
-/// The rules a start runs, and a takeover again: set by the test seams only, until the
-/// config that turns tenancy on is accepted.
+/// The rules a start runs, and a takeover again. Every start has them, with tenancy on or
+/// off: whether they are there says nothing about tenancy, [`tenancy_on`](Self::tenancy_on)
+/// does.
 #[derive(Debug, Clone)]
 pub(crate) struct StoreRules {
-    /// `[tenancy] enabled = true`.
+    /// `[tenancy] enabled = true`. Without it only the store's state is read and checked.
     pub(crate) tenancy_on: bool,
     /// The store: the SQLite file's canonical path, or the Postgres schema (the tests' hook
     /// between the steps is kept by it).
@@ -72,9 +82,10 @@ pub(crate) enum PlatformKey {
 /// What a running server holds of the platform chain: its key once installed (the signer of
 /// the platform's sets, D16 of the tenancy design, and the keys a standby checks them with),
 /// and whether the store is enabled for tenancy, which sends the platform's records to the
-/// platform chain ([`crate::state::AppState::platform_records`]). Set by a start through the
-/// test seams, by a takeover and by the rollback check's loader; never by a request. Once
-/// enabled a store never goes back (its markers are immutable), so the flag is never cleared.
+/// platform chain ([`crate::state::AppState::platform_records`]). Set by a start with tenancy
+/// on, by a takeover and by the rollback check's loader; never by a request. Once enabled a
+/// store never goes back (its markers are immutable), so the flag is never cleared. Without
+/// tenancy nothing here is ever set.
 #[derive(Default)]
 pub(crate) struct PlatformChain {
     /// The platform key's signer and checkpoint keys, as last installed on the store.
@@ -98,6 +109,11 @@ pub(crate) struct PlatformChain {
     /// the store was enabled, the only one an `[issuer]` signature vouches for once it is
     /// (D16 of the tenancy design). Set with `enabled`, from the immutable marker.
     pre_enable_in_force: std::sync::OnceLock<Option<attenuo_audit::InForceMark>>,
+    /// The store's state as this node last read it ([`StoreStateSeen`]).
+    seen: Arc<StoreStateSeen>,
+    /// Why this node could not take the platform chain at its last try, by what found it.
+    /// Each is set and cleared by its own finder, so one that passes hides no other.
+    trouble: std::sync::Mutex<Troubles>,
     /// Tests: run once by `GET /admin/platform/audit/verify` right after it took the platform
     /// chain's keys and before it reads the chain, so a test can put other keys in force in
     /// between.
@@ -109,7 +125,138 @@ pub(crate) struct PlatformChain {
     pub(crate) before_settled_keys: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
+/// A store's tenancy state as this node last read it, for the gauge `tenancy_store_state`: at
+/// its start, at each takeover, and when it reads a platform key it started without. A node
+/// that waits as a standby does not read it again meanwhile. Kept apart from the keys, so the
+/// metrics that show it hold no key.
+#[derive(Debug, Default)]
+pub(crate) struct StoreStateSeen {
+    /// One above the state's number; 0 before the first read.
+    number: std::sync::atomic::AtomicU8,
+}
+
+impl StoreStateSeen {
+    /// Keep `state`.
+    fn set(&self, state: &TenancyState) {
+        self.number
+            .store(state.as_number() + 1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The step that finishes turning tenancy on is done.
+    fn set_enabled(&self) {
+        self.number.store(3, std::sync::atomic::Ordering::Release);
+    }
+
+    /// `0` not enabled, `1` pending, `2` enabled; `None` before the first read.
+    pub(crate) fn number(&self) -> Option<u8> {
+        self.number
+            .load(std::sync::atomic::Ordering::Acquire)
+            .checked_sub(1)
+    }
+}
+
+/// Why a node cannot take the platform chain, as `/readyz` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChainTrouble {
+    /// `nokey`: the platform key could not be read or made, was refused, or could not be put on
+    /// the chain.
+    NoKey,
+    /// `unjudged`: the store's rules refused its state, or the chain could not be judged under
+    /// its key.
+    Unjudged,
+}
+
+impl ChainTrouble {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NoKey => "nokey",
+            Self::Unjudged => "unjudged",
+        }
+    }
+}
+
+/// What each finder last found ([`PlatformChain::trouble`]).
+#[derive(Debug, Default)]
+struct Troubles {
+    /// The platform key: a takeover's read of it or its install, or the read of a key the
+    /// node started without. Cleared with `rules`, and by a key installed.
+    key: bool,
+    /// A takeover could not make the platform key a pending store needs. Cleared by a
+    /// takeover that has the key, and by a key installed: a check that finds the store still
+    /// waits for one says nothing of whether this node can make it.
+    make: bool,
+    /// The store's rules, or a takeover's own judgement of the chain under the key it read.
+    /// Cleared by a takeover, or a read of a missing key, whose rules pass.
+    rules: bool,
+    /// The full rollback check. Cleared by a run that judges the chain.
+    check: bool,
+}
+
 impl PlatformChain {
+    /// The store's state as this node last read it, for the metrics.
+    pub(crate) fn store_state(&self) -> Arc<StoreStateSeen> {
+        Arc::clone(&self.seen)
+    }
+
+    /// Why this node could not take the platform chain at its last try; `None` when nothing
+    /// failed since. A node that waits as a standby makes no try of its own: what failed
+    /// stays until the step that found it passes ([`Troubles`]), at the latest at its next
+    /// takeover, or a restart.
+    pub(crate) fn trouble(&self) -> Option<ChainTrouble> {
+        let t = self.troubles();
+        if t.key || t.make {
+            Some(ChainTrouble::NoKey)
+        } else if t.rules || t.check {
+            Some(ChainTrouble::Unjudged)
+        } else {
+            None
+        }
+    }
+
+    fn troubles(&self) -> std::sync::MutexGuard<'_, Troubles> {
+        self.trouble
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The full rollback check judged the platform chain (`Ok`), or could not and why.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn judged_by_the_check(&self, judged: Result<(), ChainTrouble>) {
+        let mut t = self.troubles();
+        match judged {
+            Ok(()) => t.check = false,
+            Err(ChainTrouble::NoKey) => t.key = true,
+            Err(ChainTrouble::Unjudged) => t.check = true,
+        }
+    }
+
+    /// The rules passed, and the platform key was read and accepted, or none is needed yet.
+    fn rules_passed(&self) {
+        let mut t = self.troubles();
+        t.key = false;
+        t.rules = false;
+    }
+
+    /// Keep what a takeover's rules, or the read of a missing key, refused. A read of the
+    /// store that failed there is not kept: it says nothing of the key or the chain, and the
+    /// probe shows the database. (A judgement of the chain that could not end for such a
+    /// fault, of the store or of the sink, is kept: the check's until its next run that
+    /// judges the chain, a takeover's own until the next takeover, or until the read of a
+    /// missing key passes.)
+    fn note_refusal(&self, e: &anyhow::Error) {
+        if is_key_shared(e) {
+            self.troubles().key = true;
+        } else if let Some(r) = e.downcast_ref::<Refusal>() {
+            let mut t = self.troubles();
+            match r.code {
+                PLATFORM_KEY_UNAVAILABLE | PLATFORM_KEY_MISMATCH | PLATFORM_KEY_SHARED => {
+                    t.key = true;
+                }
+                _ => t.rules = true,
+            }
+        }
+    }
+
     /// `keys` were installed on the platform chain.
     pub(crate) fn installed(&self, keys: &IssuerKeys) {
         *self
@@ -118,6 +265,10 @@ impl PlatformChain {
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some((keys.issuer.detached_signer(), keys.checkpoint_keys.clone()));
         self.set_read(BTreeSet::new());
+        let mut t = self.troubles();
+        t.key = false;
+        t.make = false;
+        drop(t);
         *self
             .jwks
             .write()
@@ -192,6 +343,8 @@ impl PlatformChain {
     pub(crate) fn mark_enabled(&self, state: &TenancyState) {
         let mark = state.progress().and_then(|p| p.marker.pre_enable_in_force);
         let _ = self.pre_enable_in_force.set(mark);
+        // Both records are written, also when `state` was read before the step wrote them.
+        self.seen.set_enabled();
         self.enabled
             .store(true, std::sync::atomic::Ordering::Release);
     }
@@ -261,6 +414,7 @@ impl PlatformChain {
     /// Note what the rules found at a start or a takeover: the key installed, and the store
     /// enabled when its state says so.
     pub(crate) fn note(&self, state: &TenancyState, keys: Option<&IssuerKeys>) {
+        self.seen.set(state);
         if let Some(k) = keys {
             self.installed(k);
         }
@@ -270,9 +424,27 @@ impl PlatformChain {
     }
 }
 
+/// A refusal of the rules: `code: detail`.
+#[derive(Debug)]
+struct Refusal {
+    code: &'static str,
+    detail: String,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.detail)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
 /// `code: detail`, the form of every refusal here.
-fn refused(code: &str, detail: impl std::fmt::Display) -> anyhow::Error {
-    anyhow::anyhow!("{code}: {detail}")
+fn refused(code: &'static str, detail: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::Error::new(Refusal {
+        code,
+        detail: detail.to_string(),
+    })
 }
 
 /// A refusal of the store's tenancy state keeps its code in front.
@@ -293,7 +465,16 @@ pub(crate) fn check_store(
     audit: &dyn AuditStore,
     rules: &StoreRules,
 ) -> anyhow::Result<TenancyState> {
-    let state = audit.tenancy_state().map_err(state_error)?;
+    require(read_state(audit)?, rules)
+}
+
+/// The store's state (rule 6a: its marker agrees with its chains).
+fn read_state(audit: &dyn AuditStore) -> anyhow::Result<TenancyState> {
+    audit.tenancy_state().map_err(state_error)
+}
+
+/// Rules 5 and 6: `state`, when a server with `rules` may run on it.
+fn require(state: TenancyState, rules: &StoreRules) -> anyhow::Result<TenancyState> {
     match (&state, rules.tenancy_on) {
         (TenancyState::NotEnabled, true) => Err(refused(
             TENANCY_STORE_NOT_ENABLED,
@@ -302,7 +483,10 @@ pub(crate) fn check_store(
         )),
         (TenancyState::Pending(_) | TenancyState::Enabled(_), false) => Err(refused(
             TENANCY_REQUIRED_BY_STORE,
-            "the store was enabled for tenancy; set [tenancy] enabled = true",
+            "the store was enabled for tenancy (`attenuo store enable-tenancy`), which cannot \
+             be undone: only a server with [tenancy] enabled = true may run on it. This version \
+             does not accept that setting yet: run the version that enabled the store, or \
+             restore the backup made before it was enabled",
         )),
         _ => Ok(state),
     }
@@ -758,7 +942,8 @@ impl TakeoverKey {
 /// compared with the digests in force at the promotion, with every other set, and only then
 /// judged, installed and, on a pending store, the step finished ([`finish_takeover`]). So a
 /// takeover refused for its digests leaves the platform chain as it was. `None` with tenancy
-/// off, and outside a state the test seams started.
+/// off, where the state of the store is all that is read, and refused when it is pending or
+/// enabled (a leader without tenancy would write the platform's records in the default chain).
 ///
 /// # Errors
 ///
@@ -766,6 +951,7 @@ impl TakeoverKey {
 pub(crate) async fn at_takeover(
     state: &Arc<crate::state::AppState>,
 ) -> Result<Option<TakeoverKey>, String> {
+    // `None` only on a state the tests built with no rules at all.
     let Some(rules) = state.store_rules().cloned() else {
         return Ok(None);
     };
@@ -789,7 +975,11 @@ pub(crate) async fn at_takeover(
 ///
 /// Why the takeover may not go on, as text: the node steps down.
 pub(crate) fn finish_takeover(s: &crate::state::AppState, key: &TakeoverKey) -> Result<(), String> {
-    finish_step(s, key).map_err(|e| {
+    let done = finish_step(s, key);
+    if let Err(e) = &done {
+        s.platform_chain().note_refusal(e);
+    }
+    done.map_err(|e| {
         tracing::error!(error = %format!("{e:#}"), "takeover refused by the store's tenancy rules");
         format!("{e:#}")
     })
@@ -821,19 +1011,16 @@ pub(crate) fn others_now(s: &crate::state::AppState, audit: &dyn AuditStore) -> 
 /// store was pending holds no platform key, and another node may have made it and started the
 /// chain since. Read the key, hold it to rules 5 to 7 as a start does, and install it; a
 /// pending store whose platform chain is still empty needs none yet (only the step makes
-/// one). Nothing outside a state the test seams started, with tenancy on.
+/// one). Nothing without tenancy.
 ///
 /// # Errors
 ///
 /// Why the key could not be installed, as text: the check's run fails with it.
 #[cfg(feature = "postgres")]
 pub(crate) fn load_missing_key(s: &crate::state::AppState) -> Result<(), String> {
-    let Some(rules) = s.store_rules() else {
+    let Some(rules) = s.store_rules().filter(|r| r.tenancy_on) else {
         return Ok(());
     };
-    if !rules.tenancy_on {
-        return Ok(());
-    }
     let audit = Arc::clone(s.unscoped_audit());
     // Keyed on the trust, as the check that calls it is: a chain that trusts a key has one.
     let has_key = || {
@@ -845,7 +1032,9 @@ pub(crate) fn load_missing_key(s: &crate::state::AppState) -> Result<(), String>
         return Ok(());
     }
     let load = || -> anyhow::Result<()> {
-        let state = check_store(&*audit, rules)?;
+        let state = read_state(&*audit)?;
+        s.platform_chain().seen.set(&state);
+        let state = require(state, rules)?;
         let tenancy = s
             .tenancy()
             .context("tenancy is on, but the server holds no tenancy")?;
@@ -866,20 +1055,40 @@ pub(crate) fn load_missing_key(s: &crate::state::AppState) -> Result<(), String>
                 "the platform chain's key is installed: it was made after this node started"
             );
         }
+        s.platform_chain().rules_passed();
         Ok(())
     };
-    load().map_err(|e| format!("{e:#}"))
+    load().map_err(|e| {
+        s.platform_chain().note_refusal(&e);
+        format!("{e:#}")
+    })
 }
 
 fn takeover_read(
     s: &crate::state::AppState,
     rules: &StoreRules,
 ) -> anyhow::Result<Option<TakeoverKey>> {
-    let audit = Arc::clone(s.unscoped_audit());
-    let state = check_store(&*audit, rules)?;
     if !rules.tenancy_on {
+        check_store(&**s.unscoped_audit(), rules)?;
         return Ok(None);
     }
+    let read = takeover_key(s, rules);
+    match &read {
+        Ok(_) => {
+            s.platform_chain().rules_passed();
+            s.platform_chain().troubles().make = false;
+        }
+        Err(e) => s.platform_chain().note_refusal(e),
+    }
+    read.map(Some)
+}
+
+/// [`takeover_read`] with tenancy on: the store's state, then the platform key.
+fn takeover_key(s: &crate::state::AppState, rules: &StoreRules) -> anyhow::Result<TakeoverKey> {
+    let audit = Arc::clone(s.unscoped_audit());
+    let state = read_state(&*audit)?;
+    s.platform_chain().seen.set(&state);
+    let state = require(state, rules)?;
     let tenancy = s
         .tenancy()
         .context("tenancy is on, but the server holds no tenancy")?;
@@ -893,15 +1102,16 @@ fn takeover_read(
             tenancy.platform(),
             &s.metrics,
             &others,
-        )?,
+        )
+        .inspect_err(|_| s.platform_chain().troubles().make = true)?,
     };
     // The tenants' keys are read again before this one is installed: held from them till then.
     s.platform_chain().set_read(kids_of(&keys));
-    Ok(Some(TakeoverKey {
+    Ok(TakeoverKey {
         state,
         keys,
         place: rules.place.clone(),
-    }))
+    })
 }
 
 fn finish_step(s: &crate::state::AppState, key: &TakeoverKey) -> anyhow::Result<()> {
@@ -915,10 +1125,13 @@ fn finish_step(s: &crate::state::AppState, key: &TakeoverKey) -> anyhow::Result<
                     s.leadership.found_rollback(&why);
                     anyhow::anyhow!("{}: {why}", crate::rollback::ROLLBACK_DETECTED)
                 }
-                attenuo_audit::RollbackVerdict::Unavailable(why) => refused(
-                    PLATFORM_KEY_UNAVAILABLE,
-                    format!("the platform chain cannot be judged under its key: {why}"),
-                ),
+                attenuo_audit::RollbackVerdict::Unavailable(why) => {
+                    s.platform_chain().troubles().rules = true;
+                    anyhow::anyhow!(
+                        "{PLATFORM_KEY_UNAVAILABLE}: the platform chain cannot be judged under \
+                         its key: {why}"
+                    )
+                }
             })?;
     }
     // Without the keyring lock. No reload of another term runs now (`Leadership::may_change`),

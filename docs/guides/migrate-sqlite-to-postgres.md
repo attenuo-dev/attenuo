@@ -78,7 +78,7 @@ What it does, in order:
 2. Verifies the audit log with your JWKS: the hash chain, every checkpoint and every prune anchor.
 3. Checks the schema: this build's version, every audit trigger on, empty, and owned by the login.
 4. Marks the schema `pending` (the `audit_meta` row `import_from_sqlite`). While the mark is there and not `done`, no server opens the schema, and a node that tries to take the lead refuses. A node already waiting as a standby waits for the copy, and then refuses to lead, as its budget keys are not the imported ones: restart it.
-5. Copies everything in one transaction. Rows are copied as stored; nothing is hashed or signed again. The audit rows pass the same trigger that checks every new entry.
+5. Copies everything in one transaction. Rows are copied as stored; nothing is hashed or signed again. The audit rows pass the same trigger that checks every new entry. The certificates of delegated token keys (`delegated_keys`, a table no server writes yet) are copied too, with the withdrawn and expired ones.
 6. Reads it all back in the same transaction: each table's digest must equal the file's, and the copy must verify with your JWKS just as the file did. Only then is the mark set to `done` and the transaction committed.
 
 Exit 0 means the copy is committed and checked. The file was not changed.
@@ -121,7 +121,7 @@ The older the switch, the more is lost going back. Decide soon after the import.
 - **Leadership.** The leader rows start at epoch 0; the first node to start becomes the first leader.
 - **Rows below the newest prune anchor** that the prune had not deleted yet. They are not part of the retained log, and their archive holds them.
 - **The SQLite file's own lock and schema history.** Postgres keeps its own.
-- **Console sign-ins and sessions** (`console_logins`, `console_sessions`). Operators who use console sign-in sign in again after the import. The import refuses a target whose console tables already hold rows.
+- **Console sign-ins and sessions** (`console_logins`, `console_sessions`). Operators who use console sign-in sign in again after the import. Their accounts and groups (`console_accounts`, `console_groups`, `console_group_members`, `console_scim_state`) are copied, so a person who was blocked stays blocked. The import refuses a target that already has rows in any of these six tables.
 - **Leases that lapse** while the server is stopped. The import prints how many expire within the time the copy took.
 
 ## When the import refuses

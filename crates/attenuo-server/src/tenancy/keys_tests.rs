@@ -86,7 +86,12 @@ impl Fixture {
     fn state_with(&self, before: impl FnOnce(&AppState)) -> Arc<AppState> {
         let mut base = self.config.clone();
         base.tenancy = None;
-        let state = AppState::from_config(&base).unwrap();
+        let state = AppState::without_store_rules_for_tests(
+            &base,
+            attenuo_core::clock::system_clock(),
+            crate::state::Storage::Sqlite(None),
+        )
+        .unwrap();
         before(&state);
         Arc::new(state.with_tenancy_for_tests(&self.config).unwrap())
     }

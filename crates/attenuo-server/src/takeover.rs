@@ -175,9 +175,15 @@ fn install_reconnect_hold(state: &Arc<AppState>) {
 fn install_platform_key_load(state: &Arc<AppState>) {
     #[cfg(feature = "postgres")]
     {
-        let (Some(_), Some(check)) = (state.store_rules(), state.leadership.full_check()) else {
+        // Every server runs the store's rules: only with tenancy on is there a platform key.
+        let (true, Some(check)) = (
+            state.platform_records_required(),
+            state.leadership.full_check(),
+        ) else {
             return;
         };
+        let chain = state.platform_chain_shared();
+        check.tell_platform_judged(Box::new(move |judged| chain.judged_by_the_check(judged)));
         let weak = Arc::downgrade(state);
         check.load_platform_key_with(Box::new(move || {
             let Some(state) = weak.upgrade() else {

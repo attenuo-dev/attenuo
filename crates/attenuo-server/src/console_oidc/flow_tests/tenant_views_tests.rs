@@ -99,10 +99,14 @@ async fn start(alpha_token: &str) -> H {
         ..crate::config::TenancySection::default()
     });
     let state = Arc::new(
-        AppState::from_config_with_clock(&cfg, clock.clone())
-            .unwrap()
-            .with_tenancy_for_tests(&with)
-            .unwrap(),
+        AppState::without_store_rules_for_tests(
+            &cfg,
+            clock.clone(),
+            crate::state::Storage::Sqlite(None),
+        )
+        .unwrap()
+        .with_tenancy_for_tests(&with)
+        .unwrap(),
     );
     let oidc = state.console_oidc().expect("sign-in is on").clone();
     let console = spawn_router_on(listener, crate::admin_ui::router(state.clone(), &cfg))
@@ -975,6 +979,8 @@ async fn tenant_only_sign_ins_stop_at_their_share_of_the_session_table() {
                     created_at: now,
                     last_seen: now,
                     expires_at: now + 3600,
+                    external_id: None,
+                    client_id: None,
                 },
                 now,
                 true,

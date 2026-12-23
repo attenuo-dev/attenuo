@@ -1752,6 +1752,32 @@ async fn the_database_holds_no_secret_of_a_sign_in() {
     }
 }
 
+/// A session names the client id it was signed in with, and no account while accounts are not
+/// configured.
+#[tokio::test]
+async fn a_session_keeps_the_client_id_of_its_sign_in() {
+    use attenuo_audit::ConsoleSessionStore;
+    let h = H::start().await;
+    let session = h.sign_in().await;
+    let id: [u8; 32] = Sha256::digest(URL_SAFE_NO_PAD.decode(&session).unwrap()).into();
+    let limits = attenuo_audit::ConsoleLimits {
+        idle_seconds: 900,
+        touch_every_seconds: 60,
+        clock_step_seconds: 60,
+        max_sessions: 10,
+        max_sessions_per_subject: 5,
+        max_pending_logins: 10,
+        max_pending_logins_per_client: 5,
+    };
+    let store = attenuo_audit::SqliteLeaseStore::open(h.dir.path().join("audit.sqlite")).unwrap();
+    let row = store
+        .console_peek_session(&id, &limits, h.state.now().unix_timestamp())
+        .unwrap()
+        .expect("the session is stored");
+    assert_eq!(row.client_id.as_deref(), Some(CLIENT_ID));
+    assert_eq!(row.external_id, None);
+}
+
 /// Sessions and sign-ins survive a restart on the same database file: a signed-in browser
 /// stays signed in, and a sign-in started before the restart completes after it.
 #[tokio::test]
@@ -2233,10 +2259,14 @@ async fn the_console_checks_the_admin_scope_with_tenancy_on() {
         ..crate::config::TenancySection::default()
     });
     let state = Arc::new(
-        AppState::from_config_with_clock(&cfg, clock.clone())
-            .unwrap()
-            .with_tenancy_for_tests(&with)
-            .unwrap(),
+        AppState::without_store_rules_for_tests(
+            &cfg,
+            clock.clone(),
+            crate::state::Storage::Sqlite(None),
+        )
+        .unwrap()
+        .with_tenancy_for_tests(&with)
+        .unwrap(),
     );
     let oidc = state.console_oidc().expect("sign-in is on").clone();
     let console = spawn_router_on(listener, crate::admin_ui::router(state.clone(), &cfg))

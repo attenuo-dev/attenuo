@@ -101,14 +101,9 @@ fn the_command_marks_the_store_once() {
     }
     drop(log);
     let before = bytes(&path);
-    assert_eq!(
-        enable_tenancy(&path, &ask(false)).unwrap(),
-        EnableReport::Already("pending")
-    );
-    assert_eq!(
-        enable_tenancy(&path, &ask(true)).unwrap(),
-        EnableReport::Already("pending")
-    );
+    let found = EnableReport::Already(Box::new(TenancyState::Pending(p)));
+    assert_eq!(enable_tenancy(&path, &ask(false)).unwrap(), found);
+    assert_eq!(enable_tenancy(&path, &ask(true)).unwrap(), found);
     assert_eq!(bytes(&path), before);
     assert_eq!(meta_of(&path, TENANCY_MARKER_KEY).unwrap(), text);
 }
@@ -322,4 +317,46 @@ fn a_store_errors_text_is_shown_escaped() {
         "{e}"
     );
     assert_eq!(meta_of(&path, "tenancy"), None);
+}
+
+/// A file on a network filesystem is refused before its lock is taken, on a dry run too; one
+/// whose filesystem cannot be told, or is local, is not.
+#[test]
+fn a_file_on_a_network_filesystem_is_refused() {
+    use crate::sqlite::filesystem::Filesystem;
+    let (_dir, path) = store(2);
+    let before = bytes(&path);
+    for dry_run in [true, false] {
+        let e = enable_probed(&path, Some(Filesystem::Network("nfs")), &ask(dry_run)).unwrap_err();
+        assert!(e.to_string().contains("nfs"), "{e}");
+        assert_eq!(refused(e), "network_filesystem");
+    }
+    assert_eq!(bytes(&path), before);
+    assert_eq!(
+        enable_probed(&path, None, &ask(true)).unwrap(),
+        EnableReport::DryRun
+    );
+}
+
+/// A commit that fails is not confirmed: the command run again says what the file holds, and
+/// marks it when the marker is not there.
+#[test]
+fn a_commit_that_fails_is_not_confirmed() {
+    let (_dir, path) = store(2);
+    // A deferred foreign key is checked at the commit, after every statement passed.
+    raw(
+        &path,
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY); \
+         CREATE TABLE child (id INTEGER REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED); \
+         CREATE TRIGGER fail_commit AFTER INSERT ON audit_meta \
+         BEGIN INSERT INTO child (id) VALUES (1); END",
+    );
+    let e = enable_tenancy(&path, &ask(false)).unwrap_err();
+    assert_eq!(e.exit_code(), 4, "{e}");
+    assert_eq!(meta_of(&path, TENANCY_MARKER_KEY), None);
+    raw(&path, "DROP TRIGGER fail_commit");
+    assert!(matches!(
+        enable_tenancy(&path, &ask(false)).unwrap(),
+        EnableReport::Marked(_)
+    ));
 }

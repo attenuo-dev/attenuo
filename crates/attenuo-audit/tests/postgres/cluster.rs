@@ -13,11 +13,12 @@ use attenuo_audit::postgres::lead_for_tests;
 use attenuo_audit::{
     Approval, ApprovalMethod, ApprovalState, ApprovalStore, Approver, AuditError,
     AuditExportCursors, AuditLog, AuditRetention, AuditSink, ChainOptions, ChangeUnit,
-    ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore, EntryFilter, ExportProgress,
-    ExportSinkSpec, ExportStart, Fence, Holder, HopLimit, IssuedLease, LeaderConfig, LeaderLease,
-    LeaderRole, LeaseRegistry, LeaseSelector, LeaseTree, NewNotice, NodeMarker, NoticeOutbox,
-    Order, PendingRecords, PlanBound, PostgresConfig, PostgresLeaseStore, RecordFilter,
-    RecordedChanges, ReplayStore, RunLabel, RunLimits, RunState, StoreRetention, GENESIS_HASH,
+    ConsoleAccountStore, ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore,
+    DelegatedKeysIn, EntryFilter, ExportProgress, ExportSinkSpec, ExportStart, Fence, Holder,
+    HopLimit, IssuedLease, LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry, LeaseSelector,
+    LeaseTree, NewNotice, NodeMarker, NoticeOutbox, Order, PendingRecords, PlanBound,
+    PostgresConfig, PostgresLeaseStore, RecordFilter, RecordedChanges, ReplayStore, RunLabel,
+    RunLimits, RunState, StoreRetention, GENESIS_HASH,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::{
@@ -693,12 +694,15 @@ enum Fenced {
 const WRITE_ONCE: &str = "a record of a lease's issue, written once with the lease: a \
     standby's answer is the leader's (plan PR 7, fenced reads)";
 const NO_DATABASE: &str = "reaches no database";
+const TOKEN_KEYS: &str = "the certificates of the keys that tokens verify under: a standby \
+    reads them too";
 
 /// Every method of the store traits, as `(trait, method, class)`. The test below reads the
 /// trait sources: a method missing here, or here but not there, fails it.
-const CLASSES: &[(&str, &str, Fenced)] = {
-    use Fenced::*;
-    &[
+const CLASSES: &[(&str, &str, Fenced)] =
+    {
+        use Fenced::*;
+        &[
         ("LeaseRegistry", "register", Write),
         ("LeaseRegistry", "register_issued", Write),
         ("LeaseRegistry", "revoke", Write),
@@ -785,8 +789,29 @@ const CLASSES: &[(&str, &str, Fenced)] = {
         ("ConsoleSessionStore", "console_step_up_session", Write),
         ("ConsoleSessionStore", "console_undo_step_up", Write),
         ("ConsoleSessionStore", "console_revoke_subject", Write),
+        ("ConsoleSessionStore", "console_revoke_all", Write),
+        ("ConsoleSessionStore", "console_apply_join_settings", Write),
         ("ConsoleSessionStore", "console_live_sessions", Read),
         ("ConsoleSessionStore", "console_prune", Write),
+        ("ConsoleAccountStore", "console_create_account", Write),
+        ("ConsoleAccountStore", "console_update_account", Write),
+        ("ConsoleAccountStore", "console_delete_account", Write),
+        ("ConsoleAccountStore", "console_account", Read),
+        ("ConsoleAccountStore", "console_account_by_user_name", Read),
+        ("ConsoleAccountStore", "console_account_by_external_id", Read),
+        ("ConsoleAccountStore", "console_list_accounts", Read),
+        ("ConsoleAccountStore", "console_create_group", Write),
+        ("ConsoleAccountStore", "console_change_group", Write),
+        ("ConsoleAccountStore", "console_delete_group", Write),
+        ("ConsoleAccountStore", "console_group", Read),
+        ("ConsoleAccountStore", "console_groups_by_display_name", Read),
+        ("ConsoleAccountStore", "console_group_by_external_id", Read),
+        ("ConsoleAccountStore", "console_list_groups", Read),
+        ("ConsoleAccountStore", "console_groups_of_account", Read),
+        ("DelegatedKeysIn", "insert_delegated_key", Write),
+        ("DelegatedKeysIn", "delegated_key", Plain(TOKEN_KEYS)),
+        ("DelegatedKeysIn", "delegated_keys_in_force", Plain(TOKEN_KEYS)),
+        ("DelegatedKeysIn", "withdraw_delegated_keys", Write),
         ("PendingRecords", "revoke_recorded", Write),
         ("PendingRecords", "revoke_selected_recorded", Write),
         ("PendingRecords", "refund_recorded", Write),
@@ -931,7 +956,7 @@ const CLASSES: &[(&str, &str, Fenced)] = {
         ),
         ("AuditExportCursors", "export_head", Read),
     ]
-};
+    };
 
 /// The traits of the stores, by the file that defines them (as `tests/conformance/coverage.rs`
 /// reads them).
@@ -951,6 +976,8 @@ const TRAITS: &[(&str, &[&str])] = &[
     ),
     ("replay.rs", &["ReplayStore"]),
     ("console.rs", &["ConsoleSessionStore"]),
+    ("console_accounts.rs", &["ConsoleAccountStore"]),
+    ("delegated_keys.rs", &["DelegatedKeysIn"]),
     (
         "pending.rs",
         &["PendingRecords", "RecordedChanges", "ChangeUnit"],
@@ -1073,6 +1100,16 @@ fn console_login() -> ConsoleLogin {
     }
 }
 
+/// The provider of the console's rows.
+const IDP: &str = "https://idp.example";
+
+const ACCOUNT_BOUNDS: attenuo_audit::AccountBounds = attenuo_audit::AccountBounds {
+    sessions: CONSOLE_LIMITS,
+    max_accounts: 10,
+    max_groups: 10,
+    max_members: 10,
+};
+
 fn console_session() -> ConsoleSession {
     ConsoleSession {
         id_sha256: [1; 32],
@@ -1087,6 +1124,8 @@ fn console_session() -> ConsoleSession {
         created_at: 1,
         last_seen: 1,
         expires_at: 3601,
+        external_id: None,
+        client_id: None,
     }
 }
 
@@ -1117,6 +1156,7 @@ fn call(
     let l1 = LeaseId::new("l1");
     let l = &l1;
     let t = now();
+    let tenant = attenuo_core::TenantId::default_tenant();
     let ret = time::Duration::days(1);
     let sel = LeaseSelector::Chain(l1.clone());
     let notice = NewNotice {
@@ -1265,7 +1305,7 @@ fn call(
             unit(s.console_create_session(&console_session(), &CONSOLE_LIMITS, 1))
         }
         ("ConsoleSessionStore", "console_finish_sign_in") => {
-            unit(s.console_finish_sign_in(&[1; 32], &console_session(), &CONSOLE_LIMITS, 1))
+            unit(s.console_finish_sign_in(&[1; 32], &console_session(), None, &CONSOLE_LIMITS, 1))
         }
         ("ConsoleSessionStore", "console_touch_session") => {
             unit(s.console_touch_session(&[1; 32], &CONSOLE_LIMITS, 1))
@@ -1286,6 +1326,7 @@ fn call(
                 acr: None,
                 grant: None,
             },
+            None,
             &CONSOLE_LIMITS,
             1,
         )),
@@ -1316,6 +1357,79 @@ fn call(
             unit(s.console_live_sessions(&CONSOLE_LIMITS, 1))
         }
         ("ConsoleSessionStore", "console_prune") => unit(s.console_prune(&CONSOLE_LIMITS, 1, 10)),
+        ("ConsoleSessionStore", "console_revoke_all") => {
+            unit(s.console_revoke_all(&CONSOLE_LIMITS, 1))
+        }
+        ("ConsoleSessionStore", "console_apply_join_settings") => {
+            unit(s.console_apply_join_settings(None, &CONSOLE_LIMITS, 1))
+        }
+        ("ConsoleAccountStore", "console_create_account") => unit(s.console_create_account(
+            IDP,
+            &attenuo_audit::NewAccount {
+                external_id: "e".into(),
+                user_name: Some("alice".into()),
+                active: true,
+                refused: false,
+            },
+            &ACCOUNT_BOUNDS,
+            1,
+        )),
+        ("ConsoleAccountStore", "console_update_account") => {
+            unit(s.console_update_account(IDP, "a", &Default::default(), &ACCOUNT_BOUNDS, 1))
+        }
+        ("ConsoleAccountStore", "console_delete_account") => {
+            unit(s.console_delete_account(IDP, "a", &ACCOUNT_BOUNDS, 1))
+        }
+        ("ConsoleAccountStore", "console_account") => unit(s.console_account(IDP, "a")),
+        ("ConsoleAccountStore", "console_account_by_user_name") => {
+            unit(s.console_account_by_user_name(IDP, "alice"))
+        }
+        ("ConsoleAccountStore", "console_account_by_external_id") => {
+            unit(s.console_account_by_external_id(IDP, "e"))
+        }
+        ("ConsoleAccountStore", "console_list_accounts") => {
+            unit(s.console_list_accounts(IDP, true, 0, 10))
+        }
+        ("ConsoleAccountStore", "console_create_group") => unit(s.console_create_group(
+            IDP,
+            &attenuo_audit::NewGroup {
+                display_name: "Admins".into(),
+                external_id: None,
+                members: Vec::new(),
+                refused: false,
+                unread_members: false,
+            },
+            &ACCOUNT_BOUNDS,
+            1,
+        )),
+        ("ConsoleAccountStore", "console_change_group") => {
+            unit(s.console_change_group(IDP, "g", &Default::default(), &ACCOUNT_BOUNDS, 1))
+        }
+        ("ConsoleAccountStore", "console_delete_group") => {
+            unit(s.console_delete_group(IDP, "g", &ACCOUNT_BOUNDS, 1))
+        }
+        ("ConsoleAccountStore", "console_group") => unit(s.console_group(IDP, "g")),
+        ("ConsoleAccountStore", "console_groups_by_display_name") => {
+            unit(s.console_groups_by_display_name(IDP, "Admins"))
+        }
+        ("ConsoleAccountStore", "console_group_by_external_id") => {
+            unit(s.console_group_by_external_id(IDP, "e"))
+        }
+        ("ConsoleAccountStore", "console_list_groups") => unit(s.console_list_groups(IDP, 0, 10)),
+        ("ConsoleAccountStore", "console_groups_of_account") => {
+            unit(s.console_groups_of_account(IDP, "a"))
+        }
+        ("DelegatedKeysIn", "insert_delegated_key") => unit(s.insert_delegated_key(
+            &tenant,
+            &crate::common::delegated::row(&issuer(), &tenant, t),
+        )),
+        ("DelegatedKeysIn", "delegated_key") => unit(s.delegated_key(&tenant, "k")),
+        ("DelegatedKeysIn", "delegated_keys_in_force") => {
+            unit(s.delegated_keys_in_force(&tenant, t))
+        }
+        ("DelegatedKeysIn", "withdraw_delegated_keys") => {
+            unit(s.withdraw_delegated_keys(&tenant, t))
+        }
         ("PendingRecords", "revoke_recorded") => {
             unit(log.revoke_recorded(l, "r", t, &|_| record(1)))
         }

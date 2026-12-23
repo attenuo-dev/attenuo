@@ -1,7 +1,7 @@
 //! The `console_logins` and `console_sessions` tables: [`ConsoleSessionStore`] for
-//! [`SqliteLeaseStore`] (schema version 12). Every write is one `BEGIN IMMEDIATE` transaction
-//! under the file's write gate, so the bounds checked in it hold against every other writer of
-//! the file. See [`crate::console`] for what is stored and why, and [`crate::sealed_console`] for
+//! [`SqliteLeaseStore`] (schema version 12, and the columns of version 22). Every write is one
+//! `BEGIN IMMEDIATE` transaction under the file's write gate, so the bounds checked in it hold
+//! against every other writer of the file. See [`crate::console`] for what is stored and why, and [`crate::sealed_console`] for
 //! how an encrypted platform's sessions are sealed, opened and looked up.
 
 use attenuo_core::tenant::PLATFORM;
@@ -10,13 +10,15 @@ use rusqlite::{
     TransactionBehavior,
 };
 
+use super::console_accounts::SqliteRows;
 use super::leases::SqliteLeaseStore;
 use super::usize_to_i64;
 use crate::console::{
-    digest32, raised_auth_time, taken_login_key, ConsoleLimits, ConsoleLogin, ConsolePrune,
-    ConsoleRevoke, ConsoleSession, ConsoleSessionStore, LoginPut, SessionPut, StepUp,
-    StepUpRequest, StepUpUndo, TAKEN_CLIENT,
+    digest32, raised_auth_time, same_account, session_for, taken_login_key, ConsoleLimits,
+    ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession, ConsoleSessionStore, LoginPut,
+    SessionPut, StepUp, StepUpRequest, StepUpUndo, TAKEN_CLIENT,
 };
+use crate::console_accounts::{check_rule, AccountRule, JoinSettings, UnknownAccounts};
 use crate::error::AuditError;
 use crate::sealed_console::{self as sealed, Found, SessionRows, StoredSession};
 use crate::sealed_rows::{Ready, TenantValues};
@@ -54,7 +56,7 @@ CREATE INDEX console_sessions_expiry_idx ON console_sessions(expires_at);";
 const LOGIN_ENDED: &str = "(expires_at <= ?1 OR created_at > ?2)";
 
 const SESSION_COLUMNS: &str = "id_sha256, issuer, subject, display, claims, role, csrf_sha256, \
-    auth_time, acr, created_at, last_seen, expires_at";
+    auth_time, acr, created_at, last_seen, expires_at, external_id, client_id";
 
 fn session_row(r: &Row<'_>) -> Result<StoredSession, AuditError> {
     let id: Vec<u8> = r.get(0)?;
@@ -74,6 +76,8 @@ fn session_row(r: &Row<'_>) -> Result<StoredSession, AuditError> {
         created_at: r.get(9)?,
         last_seen: r.get(10)?,
         expires_at: r.get(11)?,
+        external_id: r.get(12)?,
+        client_id: r.get(13)?,
     })
 }
 
@@ -206,13 +210,42 @@ fn count(tx: &Transaction<'_>, sql: &str, p: impl rusqlite::Params) -> Result<i6
     Ok(tx.query_row(sql, p, |r| r.get(0))?)
 }
 
-/// Delete the sign-in taken from `login_state`; whether it was there.
-fn delete_taken(tx: &Transaction<'_>, login_state: &[u8; 32]) -> Result<bool, AuditError> {
-    let n = tx.execute(
-        "DELETE FROM console_logins WHERE state_sha256 = ?1",
-        params![taken_login_key(login_state).as_slice()],
+/// Delete the sign-in taken from `login_state`; the change counter when it started, or `None`
+/// when it was not there.
+fn delete_taken(tx: &Transaction<'_>, login_state: &[u8; 32]) -> Result<Option<i64>, AuditError> {
+    Ok(tx
+        .query_row(
+            "DELETE FROM console_logins WHERE state_sha256 = ?1 RETURNING started_at_change",
+            params![taken_login_key(login_state).as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Delete every sign-in in progress, mark every group and delete every session; how many
+/// sign-ins and how many live sessions there were.
+fn end_everything(
+    tx: &Transaction<'_>,
+    limits: &ConsoleLimits,
+    now: i64,
+) -> Result<ConsoleRevoke, AuditError> {
+    let (idle, step) = limits.cutoffs(now);
+    let sign_ins = tx.execute("DELETE FROM console_logins", [])?;
+    tx.execute(
+        "UPDATE console_groups SET incomplete = 1 WHERE incomplete = 0",
+        [],
     )?;
-    Ok(n > 0)
+    let live = count(
+        tx,
+        "SELECT count(*) FROM console_sessions WHERE expires_at > ?1 AND last_seen > ?2 \
+         AND last_seen <= ?3",
+        params![now, idle, step],
+    )?;
+    tx.execute("DELETE FROM console_sessions", [])?;
+    Ok(ConsoleRevoke {
+        sessions: usize::try_from(live).unwrap_or(0),
+        sign_ins,
+    })
 }
 
 /// The create of [`ConsoleSessionStore::console_create_session`] in `tx`, not committed.
@@ -243,7 +276,7 @@ fn create_in(
     tx.execute(
         &format!(
             "INSERT INTO console_sessions ({SESSION_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, \
-             ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+             ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
         ),
         params![
             session.id_sha256.as_slice(),
@@ -257,10 +290,33 @@ fn create_in(
             session.acr,
             session.created_at,
             session.last_seen,
-            session.expires_at
+            session.expires_at,
+            session.external_id,
+            session.client_id
         ],
     )?;
     Ok(SessionPut::Created { ended })
+}
+
+/// The stored join settings; a missing row and a row without them are the same.
+fn stored_join_settings(tx: &Transaction<'_>) -> Result<Option<JoinSettings>, AuditError> {
+    let row: Option<(String, String, String, String)> = tx
+        .query_row(
+            "SELECT issuer, client_id, join_claim, unknown_accounts FROM console_scim_state \
+             WHERE issuer IS NOT NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    row.map(|(issuer, client_id, join_claim, unknown)| {
+        Ok(JoinSettings {
+            issuer,
+            client_id,
+            join_claim,
+            unknown_accounts: UnknownAccounts::from_text(&unknown)?,
+        })
+    })
+    .transpose()
 }
 
 impl SessionRows for SqliteLeaseStore {
@@ -284,8 +340,8 @@ impl SessionRows for SqliteLeaseStore {
 }
 
 impl SqliteLeaseStore {
-    /// Run `f`, one transaction that makes `session` ([`create_in`]), and commit it when it was
-    /// made.
+    /// Run `f`, one transaction that makes `session` ([`create_in`]), and commit it unless
+    /// there is no room or no sign-in for it.
     fn create(
         &self,
         session: &ConsoleSession,
@@ -300,8 +356,9 @@ impl SqliteLeaseStore {
                 let mut conn = self.conn.lock()?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let put = f(&tx, cells, subjects)?;
-                // Refused: dropping `tx` rolls back, nothing changed.
-                if matches!(put, SessionPut::Created { .. }) {
+                // Full, or the sign-in is gone: dropping `tx` rolls back, nothing changed. A
+                // sign-in that the account rule refused is used up.
+                if !matches!(put, SessionPut::Full | SessionPut::SignInGone) {
                     tx.commit()?;
                 }
                 Ok(put)
@@ -377,9 +434,11 @@ impl ConsoleSessionStore for SqliteLeaseStore {
             }
             displaced += n;
         }
+        // The change counter of this moment: 0 while nobody was ever signed out by an account.
         tx.execute(
             "INSERT INTO console_logins (state_sha256, binding_sha256, client, created_at, \
-             expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+             expires_at, started_at_change) VALUES (?1, ?2, ?3, ?4, ?5, \
+             COALESCE((SELECT change_counter FROM console_scim_state), 0))",
             params![
                 login.state_sha256.as_slice(),
                 login.binding_sha256.as_slice(),
@@ -462,12 +521,19 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         &self,
         login_state: &[u8; 32],
         session: &ConsoleSession,
+        rule: Option<&AccountRule<'_>>,
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<SessionPut, AuditError> {
+        let session = &session_for(session, rule);
         self.create(session, limits, |tx, cells, subjects| {
-            if !delete_taken(tx, login_state)? {
+            let Some(started) = delete_taken(tx, login_state)? else {
                 return Ok(SessionPut::SignInGone);
+            };
+            if let Some(refusal) =
+                check_rule(&mut SqliteRows(tx), &session.issuer, rule, Some(started))?
+            {
+                return Ok(refusal.into());
             }
             create_in(tx, session, cells, subjects, limits, now)
         })
@@ -534,6 +600,7 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         id_sha256: &[u8; 32],
         login_state: &[u8; 32],
         up: &StepUpRequest<'_>,
+        rule: Option<&AccountRule<'_>>,
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<StepUp, AuditError> {
@@ -541,7 +608,7 @@ impl ConsoleSessionStore for SqliteLeaseStore {
             let _gate = self.gate.hold();
             let mut conn = self.conn.lock()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if !delete_taken(&tx, login_state)? {
+            if delete_taken(&tx, login_state)?.is_none() {
                 return Ok(Some(StepUp::SignInGone));
             }
             // The taken sign-in is used up whatever comes next.
@@ -555,13 +622,23 @@ impl ConsoleSessionStore for SqliteLeaseStore {
                     params![id_sha256.as_slice()],
                 )
             };
-            let outcome = match (known.judge(row, limits, now)?, up.grant, claims) {
+            let found = known.judge(row, limits, now)?;
+            // Of this session only: another account's stays, whatever the rule says.
+            let refusal = match &found {
+                Found::Live(s) if same_account(s, up, rule) => {
+                    check_rule(&mut SqliteRows(&tx), up.issuer, rule, None)?
+                }
+                _ => None,
+            };
+            let outcome = match (found, up.grant, claims) {
                 (Found::Ended, ..) => {
                     delete(&tx)?;
                     StepUp::Gone
                 }
-                (Found::Live(s), ..) if s.issuer != up.issuer || s.subject != up.subject => {
-                    StepUp::OtherAccount
+                (Found::Live(s), ..) if !same_account(&s, up, rule) => StepUp::OtherAccount,
+                (Found::Live(_), ..) if refusal.is_some() => {
+                    delete(&tx)?;
+                    refusal.map_or(StepUp::Gone, StepUp::from)
                 }
                 (Found::Live(_), None, _) => {
                     delete(&tx)?;
@@ -659,6 +736,48 @@ impl ConsoleSessionStore for SqliteLeaseStore {
                 sign_ins,
             })
         })
+    }
+
+    fn console_revoke_all(
+        &self,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<ConsoleRevoke, AuditError> {
+        let _gate = self.gate.hold();
+        let mut conn = self.conn.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let done = end_everything(&tx, limits, now)?;
+        tx.commit()?;
+        Ok(done)
+    }
+
+    fn console_apply_join_settings(
+        &self,
+        settings: Option<&JoinSettings>,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<Option<ConsoleRevoke>, AuditError> {
+        let _gate = self.gate.hold();
+        let mut conn = self.conn.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if stored_join_settings(&tx)?.as_ref() == settings {
+            return Ok(None);
+        }
+        let done = end_everything(&tx, limits, now)?;
+        tx.execute(
+            "INSERT INTO console_scim_state (id, issuer, client_id, join_claim, \
+             unknown_accounts) VALUES (1, ?1, ?2, ?3, ?4) ON CONFLICT (id) DO UPDATE SET \
+             issuer = excluded.issuer, client_id = excluded.client_id, \
+             join_claim = excluded.join_claim, unknown_accounts = excluded.unknown_accounts",
+            params![
+                settings.map(|s| &s.issuer),
+                settings.map(|s| &s.client_id),
+                settings.map(|s| &s.join_claim),
+                settings.map(|s| s.unknown_accounts.as_str())
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Some(done))
     }
 
     fn console_live_sessions(&self, limits: &ConsoleLimits, now: i64) -> Result<usize, AuditError> {
