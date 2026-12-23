@@ -16,9 +16,9 @@ use attenuo_audit::{
 use attenuo_core::TenantId;
 use common::sealed::{
     a_failed_commit_of_a_sealed_record_is_told_apart,
-    a_record_that_cannot_be_sealed_is_not_written, acme, chains_link_under_load, encrypted, globex,
-    records_are_sealed_after_their_keys, revocation, sealing_of,
-    the_key_records_of_a_chain_are_read_back, Sealed, PLAIN, SLACK,
+    a_record_that_cannot_be_sealed_is_not_written, acme, an_entry_gives_its_record,
+    chains_link_under_load, encrypted, globex, records_are_sealed_after_their_keys, revocation,
+    sealing_of, the_key_records_of_a_chain_are_read_back, Sealed, PLAIN, SLACK,
 };
 use common::searching::{
     a_sealed_chain_is_searched_as_a_clear_one, a_search_without_its_keys_fails,
@@ -107,6 +107,11 @@ fn a_sealed_log_is_searched_as_a_clear_one() {
 #[test]
 fn a_search_fails_without_its_keys() {
     on_file(a_search_without_its_keys_fails);
+}
+
+#[test]
+fn a_sealed_entry_gives_its_record() {
+    on_file(an_entry_gives_its_record);
 }
 
 #[test]
