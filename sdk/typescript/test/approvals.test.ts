@@ -443,9 +443,11 @@ describe("approval tokens", () => {
     await expect(
       verifyApprovalToken(await approvalToken(signer, { expDelta: -1 }), signer.jwks),
     ).rejects.toThrow("expired");
-    await expect(
-      verifyApprovalToken(await approvalToken(signer, { typ: "attenuo+jwt" }), signer.jwks),
-    ).rejects.toThrow("typ");
+    for (const typ of ["attenuo+jwt", "attenuo-user+jwt"]) {
+      await expect(
+        verifyApprovalToken(await approvalToken(signer, { typ }), signer.jwks),
+      ).rejects.toThrow("typ");
+    }
     await expect(verifyApprovalToken(token, (await Signer.create()).jwks)).rejects.toBeInstanceOf(
       VerificationError,
     );

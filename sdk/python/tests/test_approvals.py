@@ -367,6 +367,8 @@ def test_verify_approval_token_checks_signature_type_expiry_and_binding() -> Non
         verify_approval_token(approval_token(signer, exp_delta=-1), signer.jwks)
     with pytest.raises(VerificationError, match="typ"):
         verify_approval_token(approval_token(signer, typ="attenuo+jwt"), signer.jwks)
+    with pytest.raises(VerificationError, match="typ"):
+        verify_approval_token(approval_token(signer, typ="attenuo-user+jwt"), signer.jwks)
     with pytest.raises(VerificationError):
         verify_approval_token(token, Signer().jwks)
     head, _, sig = token.split(".")

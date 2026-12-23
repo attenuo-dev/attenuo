@@ -1788,6 +1788,7 @@ impl FakeIdp {
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: None,
             client_ids: Default::default(),
+            user_key_claim: None,
         }
     }
 

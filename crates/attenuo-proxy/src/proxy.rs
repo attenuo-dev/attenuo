@@ -497,6 +497,19 @@ pub fn router_with_clock(
                 .get(&u.name)
                 .filter(|c| c.url() == u.url)
                 .cloned();
+            // Fail closed: a user's own credential is never replaced by a shared one.
+            let per_user = u
+                .credential
+                .as_ref()
+                .is_some_and(|c| c.kind == crate::CredentialKind::UserExchange);
+            if per_user {
+                tracing::error!(
+                    server = ?u.name,
+                    "upstream takes a user's own credential from a broker, which this proxy \
+                     cannot get yet; not mounted"
+                );
+                return None;
+            }
             if u.credential.is_some() && credential.is_none() {
                 // Fail closed: without its credential the upstream would be called without
                 // one, which is not what the configuration says.

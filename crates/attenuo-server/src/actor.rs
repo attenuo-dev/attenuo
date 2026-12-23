@@ -834,6 +834,33 @@ mod tests {
         }
     }
 
+    /// A token of another kind is refused on its `typ`, before the entry is chosen: attenuo's
+    /// own token, and the statement it signs for a token broker (ADR-0046).
+    #[tokio::test]
+    async fn a_token_of_another_kind_is_refused_on_its_typ() {
+        let enc = |v: Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v).unwrap());
+        let reg = ActorTrustRegistry::from_config(&[spiffe_cfg()]).unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
+        for (typ, want) in [
+            ("JWT", "actor_token_untrusted_issuer"),
+            ("attenuo+jwt", "actor_token_typ_mismatch"),
+            ("attenuo-user+jwt", "actor_token_typ_mismatch"),
+            ("application/Attenuo-User+JWT", "actor_token_typ_mismatch"),
+        ] {
+            let token = format!(
+                "{}.{}.{}",
+                enc(serde_json::json!({"alg": "ES256", "kid": "k1", "typ": typ})),
+                enc(
+                    serde_json::json!({"sub": "spiffe://evil.org/a", "aud": "attenuo",
+                                       "exp": 1_000_100})
+                ),
+                enc(serde_json::json!("sig")),
+            );
+            let e = reg.verify(&token, now).await.unwrap_err();
+            assert_eq!(e.description(), want, "{typ}");
+        }
+    }
+
     #[test]
     fn entry_selection_uses_issuer_and_trust_domain() {
         let e = entry(spiffe_cfg());

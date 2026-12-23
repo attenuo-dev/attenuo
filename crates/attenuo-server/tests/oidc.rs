@@ -237,6 +237,7 @@ impl Harness {
             client_ids: ["planner", "coder"]
                 .map(|a| (a.to_string(), CLIENT_AUD.to_string()))
                 .into(),
+            user_key_claim: None,
         }];
         cfg.agents = vec![
             AgentConfig::with_secret_sha256("planner", sha256_hex(PLANNER_SECRET)),
