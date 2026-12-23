@@ -864,6 +864,14 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
         }
     }
 
+    fn seals_records(&self) -> bool {
+        match self.other_chain() {
+            None => self.inner.seals_records(),
+            // The chain is another tenant's than the default, which the only error is about.
+            Some(t) => self.inner.chain_seals_records(t).unwrap_or(false),
+        }
+    }
+
     fn range_filtered(
         &self,
         from_seq: u64,

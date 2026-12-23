@@ -372,6 +372,9 @@ where
     L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,
 {
     let of = |t: &TenantId| TenantScoped::new(t.clone(), s.log.clone());
+    // Each handle says whether its own chain is sealed.
+    let sealed = [dt(), acme(), globex()].map(|t| of(&t).seals_records());
+    assert_eq!(sealed, [true, true, false]);
     let refused = |r: Result<DecisionRecord, AuditError>, kind: SealingFault| match r {
         Err(AuditError::Sealing { kind: k, .. }) => assert_eq!(k, kind),
         r => panic!("{r:?}"),

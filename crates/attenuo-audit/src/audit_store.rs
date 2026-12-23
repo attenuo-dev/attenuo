@@ -335,6 +335,10 @@ pub trait AuditLog: AuditSink {
     /// the entry does not open under them. A store fault, when a key is read from its row.
     fn open_entry(&self, entry: &AuditEntry) -> Result<DecisionRecord, AuditError>;
 
+    /// Whether this log seals the records it writes to its chain, under a key a customer holds:
+    /// whether it was given the keys of the chain's tenant. Answered from memory.
+    fn seals_records(&self) -> bool;
+
     /// Up to `limit` entries with `from_seq <= seq <= to_seq` that match `filter`, in order.
     /// An empty filter is the same as [`AuditSink::range`] bounded by `to_seq`.
     ///

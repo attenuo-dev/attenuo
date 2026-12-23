@@ -1643,6 +1643,10 @@ impl AuditChainsIn for SqliteAudit {
         self.inner.sealing.open(&tenant_chain(tenant)?, entry)
     }
 
+    fn chain_seals_records(&self, tenant: &TenantId) -> Result<bool, AuditError> {
+        Ok(self.inner.sealing.seals(&tenant_chain(tenant)?))
+    }
+
     fn chain_entry_by_record_id(
         &self,
         tenant: &TenantId,

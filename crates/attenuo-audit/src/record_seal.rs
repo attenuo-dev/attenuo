@@ -262,6 +262,11 @@ impl SealingSlot {
         self.sealing.get()?.tenant(&tenant_of(chain))
     }
 
+    /// Whether the records of `chain` are sealed as they are written.
+    pub(crate) fn seals(&self, chain: &ChainRef) -> bool {
+        self.sealer(chain).is_some()
+    }
+
     /// The record of `entry`, an entry of `chain` ([`open_entry`]). It may block, as
     /// [`Self::ready`].
     ///
