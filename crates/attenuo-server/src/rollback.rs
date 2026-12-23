@@ -603,7 +603,11 @@ impl FullCheck {
     /// served with. A checkpoint of the chain in the sink that `keys` do not verify leaves it
     /// unjudged, required reference or not. A rollback found here is kept in the facts; the
     /// caller also has the lease give the lead up (`crate::cluster::Leadership::found_rollback`),
-    /// as a takeover's check does. Blocks: it reads the sink and the database.
+    /// as a takeover's check does. Blocks: it reads the sink and the database, each database
+    /// read as a step of the tenant's keys ([`attenuo_audit::key_step`]). One read is no such
+    /// step: for the platform chain, `platform_in_database` asks on the shared connections
+    /// whether the database holds it. Load on those can refuse a takeover there; it holds no
+    /// tenant.
     ///
     /// # Errors
     ///
@@ -614,9 +618,9 @@ impl FullCheck {
         keys: &CheckpointKeys,
     ) -> Result<(), RollbackVerdict> {
         let chain = ChainRef::of(tenant);
-        let out = self
-            .audit
-            .tenant_chains()
+        // The database reads of this check are key steps: the load of the default tenant and of
+        // the other tenants must not leave the tenant without keys.
+        let out = attenuo_audit::key_step(|| self.audit.tenant_chains())
             .and_then(|mut listed| {
                 if tenant.is_platform() && self.platform_in_database()? {
                     listed.push(TenantId::platform());

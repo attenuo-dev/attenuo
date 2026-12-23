@@ -6,7 +6,10 @@
 //! `checkout_timeout`; past it the call fails with [`PoolExhausted`] instead of queueing
 //! without bound. A connection goes back to the pool only when it is still usable (no I/O
 //! error, no deadline missed, no transaction left open, younger than its lifetime); any other
-//! is dropped, which closes its socket.
+//! is dropped, which closes its socket. A pool may keep one of its connections for the
+//! platform's own work ([`Pool::keep_platform_connection`]): that work
+//! ([`crate::chain_share::platform_work`]) takes only the kept one, one call after another, and
+//! every other call takes only the rest.
 //!
 //! **Connection.** Each connection owns a private current-thread Tokio runtime that drives its
 //! socket only while a call waits on it (the shape of the synchronous `postgres` crate), so the
@@ -97,18 +100,33 @@ pub(crate) trait Manage: Send + Sync {
     fn usable(&self, conn: &Self::Conn) -> bool;
 }
 
-/// No connection came free within the pool's checkout timeout. The pool is full and every
-/// connection is in use: the call failed instead of waiting without bound.
+/// No connection the call may use came free within the pool's checkout timeout: the call failed
+/// instead of waiting without bound. On a pool that keeps none for the platform's own work every
+/// connection is in use then. On one that does, the kept one may be free when another call fails,
+/// and the others may be free when that work does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolExhausted {
     /// The pool's size.
     pub size: usize,
+    /// How many of `size` are kept for the platform's own work on the tenants' chains
+    /// ([`crate::chain_share::PLATFORM_CONNECTIONS`] with tenancy on, else 0).
+    pub kept: usize,
     /// How long the call waited.
     pub waited: Duration,
 }
 
 impl std::fmt::Display for PoolExhausted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.kept > 0 {
+            return write!(
+                f,
+                "no Postgres connection this call may use came free within {} ms: the pool has \
+                 {}, and {} of them is kept for the platform's work on tenant chains",
+                self.waited.as_millis(),
+                self.size,
+                self.kept
+            );
+        }
         write!(
             f,
             "no Postgres connection came free within {} ms: all {} are in use",
@@ -226,12 +244,26 @@ pub(crate) fn breaks(e: &tokio_postgres::Error) -> bool {
 struct State<C> {
     idle: Vec<C>,
     open: usize,
+    /// The connections taken now, by who took them ([`Taker`]).
+    taken: [usize; 2],
+}
+
+/// Who takes a connection of a pool that keeps one for the platform's own work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taker {
+    /// Any call but the platform's own work; every call on a pool that keeps none.
+    Any = 0,
+    /// The platform's own work.
+    Platform = 1,
 }
 
 /// A bounded pool (see the module docs).
 pub(crate) struct Pool<M: Manage> {
     manager: M,
     size: usize,
+    /// How many connections of `size` only the platform's own work may take: 0, or
+    /// [`crate::chain_share::PLATFORM_CONNECTIONS`].
+    kept: usize,
     checkout_timeout: Duration,
     state: Mutex<State<M::Conn>>,
     freed: Condvar,
@@ -252,12 +284,43 @@ impl<M: Manage> Pool<M> {
         Self {
             manager,
             size: size.max(1),
+            kept: 0,
             checkout_timeout,
             state: Mutex::new(State {
                 idle: Vec::new(),
                 open: 0,
+                taken: [0; 2],
             }),
             freed: Condvar::new(),
+        }
+    }
+
+    /// Keep [`crate::chain_share::PLATFORM_CONNECTIONS`] of the pool's connections for the
+    /// platform's own work ([`crate::chain_share::platform_work`]) from now on. Answers how
+    /// many are left to every other call ([`crate::chain_share::shared_connections`]).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] for a pool too small to leave any.
+    pub(crate) fn keep_platform_connection(&mut self) -> Result<usize, AuditError> {
+        let shared = crate::chain_share::shared_connections(self.size).ok_or_else(|| {
+            AuditError::Storage(format!(
+                "a Postgres pool of {} connections is too small to keep one for the platform's \
+                 own work: it needs {} at least",
+                self.size,
+                crate::chain_share::smallest_pool(true)
+            ))
+        })?;
+        self.kept = self.size - shared;
+        Ok(shared)
+    }
+
+    /// Who the calling thread takes a connection for, and how many it may have taken at once.
+    fn taker(&self) -> (Taker, usize) {
+        if self.kept > 0 && crate::chain_share::is_platform_work() {
+            (Taker::Platform, self.kept)
+        } else {
+            (Taker::Any, self.size - self.kept)
         }
     }
 
@@ -267,6 +330,8 @@ impl<M: Manage> Pool<M> {
     }
 
     /// A connection: an idle one, a new one, or one given back within the checkout timeout.
+    /// On a pool that keeps one for the platform's own work, that work waits for the kept one
+    /// alone, and every other call for the rest.
     ///
     /// # Errors
     ///
@@ -280,14 +345,20 @@ impl<M: Manage> Pool<M> {
         // released: dropping one waits for its connection task, which must not hold up the
         // other callers.
         let mut stale = Vec::new();
+        let (taker, most) = self.taker();
         let mut state = self.state.lock()?;
         loop {
-            while let Some(conn) = state.idle.pop() {
+            // Not while this taker has all it may: the idle ones and the room left are the
+            // other's then.
+            let free = state.taken[taker as usize] < most;
+            while let Some(conn) = free.then(|| state.idle.pop()).flatten() {
                 if self.manager.usable(&conn) {
+                    state.taken[taker as usize] += 1;
                     drop(state);
                     drop(stale);
                     return Ok(Pooled {
                         pool: self,
+                        taker,
                         conn: Some(conn),
                     });
                 }
@@ -300,15 +371,17 @@ impl<M: Manage> Pool<M> {
                 state = self.state.lock()?;
                 continue;
             }
-            if state.open < self.size {
+            if free && state.open < self.size {
                 state.open += 1;
+                state.taken[taker as usize] += 1;
                 drop(state);
                 // The slot is given back if `connect` fails or panics.
-                let slot = Slot { pool: self };
+                let slot = Slot { pool: self, taker };
                 let conn = self.manager.connect()?;
                 std::mem::forget(slot);
                 return Ok(Pooled {
                     pool: self,
+                    taker,
                     conn: Some(conn),
                 });
             }
@@ -316,6 +389,7 @@ impl<M: Manage> Pool<M> {
             if now >= deadline {
                 return Err(db_error(PoolExhausted {
                     size: self.size,
+                    kept: self.kept,
                     waited: now - start,
                 }));
             }
@@ -323,11 +397,22 @@ impl<M: Manage> Pool<M> {
         }
     }
 
-    fn give_back(&self, conn: M::Conn) {
+    /// Wake a call that waits for a connection: all of them when the pool keeps one, since the
+    /// one woken could wait for the other kind.
+    fn wake(&self) {
+        if self.kept > 0 {
+            self.freed.notify_all();
+        } else {
+            self.freed.notify_one();
+        }
+    }
+
+    fn give_back(&self, taker: Taker, conn: M::Conn) {
         let keep = self.manager.usable(&conn);
         let Ok(mut state) = self.state.lock() else {
             return;
         };
+        state.taken[taker as usize] -= 1;
         if keep {
             state.idle.push(conn);
         } else {
@@ -335,7 +420,7 @@ impl<M: Manage> Pool<M> {
             drop(state);
             drop(conn);
         }
-        self.freed.notify_one();
+        self.wake();
     }
 }
 
@@ -343,6 +428,7 @@ impl<M: Manage> Pool<M> {
 /// only when the open failed or panicked.
 struct Slot<'a, M: Manage> {
     pool: &'a Pool<M>,
+    taker: Taker,
 }
 
 impl<M: Manage> Drop for Slot<'_, M> {
@@ -353,14 +439,16 @@ impl<M: Manage> Drop for Slot<'_, M> {
             Err(p) => p.into_inner(),
         };
         state.open -= 1;
+        state.taken[self.taker as usize] -= 1;
         drop(state);
-        self.pool.freed.notify_one();
+        self.pool.wake();
     }
 }
 
 /// A connection taken from a [`Pool`], given back when dropped.
 pub(crate) struct Pooled<'a, M: Manage> {
     pool: &'a Pool<M>,
+    taker: Taker,
     conn: Option<M::Conn>,
 }
 
@@ -385,7 +473,7 @@ impl<M: Manage> std::ops::DerefMut for Pooled<'_, M> {
 impl<M: Manage> Drop for Pooled<'_, M> {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            self.pool.give_back(conn);
+            self.pool.give_back(self.taker, conn);
         }
     }
 }
@@ -679,12 +767,93 @@ mod tests {
             panic!("{err:?}")
         };
         let full = db.downcast_ref::<PoolExhausted>().expect("PoolExhausted");
-        assert_eq!(full.size, 1);
+        assert_eq!((full.size, full.kept), (1, 0));
+        let ms = full.waited.as_millis();
+        let text = format!("no Postgres connection came free within {ms} ms: all 1 are in use");
+        assert_eq!(full.to_string(), text);
         assert!(full.waited >= Duration::from_millis(50), "{full:?}");
         drop(held);
         let again = pool.get().unwrap();
         assert_eq!(again.0, 0, "the same connection");
         assert_eq!(m.opened.load(Ordering::SeqCst), 1);
+    }
+
+    /// A pool that keeps a connection for the platform's own work: every other call together
+    /// gets all but that one, also while the kept one is idle, and the platform's work gets
+    /// that one alone, one call after another. A connection given back is taken by whichever
+    /// kind has room, and one that may not be used again frees its place.
+    #[test]
+    fn a_kept_connection_is_the_platforms_alone() {
+        use crate::chain_share::platform_work;
+        let m = Arc::new(Numbers::default());
+        let mut pool = Pool::new(m.clone(), 3, Duration::from_millis(20));
+        assert_eq!(pool.keep_platform_connection().unwrap(), 2);
+        let full = |r: Result<Pooled<'_, Arc<Numbers>>, AuditError>| {
+            let err = r.err().expect("no connection is left");
+            assert!(crate::is_load(&err));
+            let AuditError::Database(db) = &err else {
+                panic!("{err:?}")
+            };
+            let full = db.downcast_ref::<PoolExhausted>().expect("PoolExhausted");
+            assert_eq!((full.size, full.kept), (3, 1));
+            let text = full.to_string();
+            assert!(text.contains("this call may use"), "{text}");
+            assert!(text.contains("has 3, and 1 of them is kept"), "{text}");
+        };
+        for round in 0..2 {
+            // The second time round all three are open and idle.
+            let others = [pool.get().unwrap(), pool.get().unwrap()];
+            full(pool.get());
+            let platform = platform_work(|| pool.get()).unwrap();
+            full(platform_work(|| pool.get()));
+            drop(others);
+            full(platform_work(|| pool.get()));
+            let others = [pool.get().unwrap(), pool.get().unwrap()];
+            full(pool.get());
+            drop(platform);
+            full(pool.get());
+            let mut platform = platform_work(|| pool.get()).unwrap();
+            platform.1 = round == 0;
+            drop((platform, others));
+            assert_eq!(m.opened.load(Ordering::SeqCst), 3, "round {round}");
+        }
+        // The spoiled one was closed: its place is there again, and so after a failed connect.
+        let others = [pool.get().unwrap(), pool.get().unwrap()];
+        m.fail.store(true, Ordering::SeqCst);
+        assert!(platform_work(|| pool.get()).is_err());
+        m.fail.store(false, Ordering::SeqCst);
+        platform_work(|| pool.get()).unwrap();
+        drop(others);
+        // One that keeps none, and one too small to.
+        let pool = Pool::new(m.clone(), 1, Duration::from_millis(20));
+        platform_work(|| pool.get()).unwrap();
+        pool.get().unwrap();
+        let mut pool = Pool::new(m, 1, Duration::from_millis(20));
+        let e = pool.keep_platform_connection().unwrap_err().to_string();
+        assert!(e.contains("it needs 2 at least"), "{e}");
+    }
+
+    /// The connection a call of one kind gives back wakes a call that waits for its own kind,
+    /// also when one of the other kind waits longer.
+    #[test]
+    fn a_connection_given_back_reaches_the_kind_that_may_take_it() {
+        use crate::chain_share::platform_work;
+        let m = Arc::new(Numbers::default());
+        let mut pool = Pool::new(m, 2, Duration::from_secs(30));
+        pool.keep_platform_connection().unwrap();
+        let (other, platform) = (pool.get().unwrap(), platform_work(|| pool.get()).unwrap());
+        std::thread::scope(|s| {
+            let pool = &pool;
+            let first = s.spawn(move || pool.get().map(drop));
+            std::thread::sleep(Duration::from_millis(50));
+            let second = s.spawn(move || platform_work(|| pool.get()).map(drop));
+            std::thread::sleep(Duration::from_millis(50));
+            drop(platform);
+            second.join().unwrap().unwrap();
+            assert!(!first.is_finished());
+            drop(other);
+            first.join().unwrap().unwrap();
+        });
     }
 
     /// A waiting checkout is served by a connection given back while it waits.

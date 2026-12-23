@@ -8,9 +8,11 @@
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::checkpoint::{Anchor, Checkpoint};
 #[cfg(doc)]
-use crate::{audit_store::AuditRetention, error::AuditError};
+use crate::audit_store::AuditRetention;
+use crate::chain::ChainRef;
+use crate::checkpoint::{Anchor, Checkpoint};
+use crate::error::AuditError;
 
 /// Where a prune's batched deletes are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +151,19 @@ pub struct PruneOutcome {
     pub checkpoint_after: Option<Checkpoint>,
     /// The same request was made before; nothing was written now.
     pub already: bool,
+}
+
+/// Why no row is deleted under an anchor whose signature does not verify ([`anchor_refused`]).
+pub(crate) const ANCHOR_UNSIGNED: &str = "its signature does not verify under a trusted key";
+
+/// The refusal of a prune's deletes on the chain of a tenant, `chain`, under its anchor through
+/// `through`, for the reason `why`: the same answer on every store.
+pub(crate) fn anchor_refused(chain: &ChainRef, through: u64, why: &str) -> AuditError {
+    AuditError::Storage(format!(
+        "the prune anchor of {} through seq {through} is not trusted ({why}); nothing was \
+         deleted",
+        chain.describe()
+    ))
 }
 
 /// One batch of a prune's deletes ([`AuditRetention::prune_step`]).

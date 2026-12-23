@@ -7,10 +7,10 @@
 use attenuo_audit::{AuditError, ChainOptions, ChainRef, CheckpointTrust};
 use attenuo_core::TenantId;
 
-use crate::cases::signed_log::{now, signed};
+use crate::cases::signed_log::{limits, now, signed};
 use crate::common::record;
 use crate::factory::Factory;
-use crate::support::{keys, keys_of, switched_issuer};
+use crate::support::{keys, keys_of, prune_record, switched_issuer};
 
 fn tenant(name: &str) -> TenantId {
     TenantId::parse(name).unwrap()
@@ -573,6 +573,75 @@ pub fn the_store_refuses_a_key_shared_with_its_own_chain(f: &dyn Factory) {
     assert_eq!(
         raw.checkpoint_signer_kid(),
         Some(platform.key_id()),
+        "{name}"
+    );
+}
+
+/// An unfinished prune of a tenant's chain deletes nothing while no key the chain trusts
+/// verifies its anchor, and says so; with the key back among the trusted ones it goes on where
+/// it was. A finished prune asks for no key.
+pub fn a_prune_deletes_nothing_under_an_anchor_no_key_verifies(f: &dyn Factory) {
+    let (_switch, _platform, db) = signed(f, 1000);
+    let log = db.raw_audit();
+    let (_old_switch, old) = switched_issuer();
+    let (_new_switch, new) = switched_issuer();
+    let (a, name) = (tenant("keys-a"), f.name());
+    log.chain_set_signer(&a, Some(old.detached_signer()))
+        .unwrap();
+    for i in 0..4 {
+        log.chain_append(&a, record(i), PLAIN).unwrap();
+    }
+    let through = log.chain_checkpoint_signed(&a, now()).unwrap().seq;
+    let retention = log.chain_retention(&a).unwrap();
+    retention
+        .prune_through_expecting(through, None, &Default::default(), &limits(), &prune_record)
+        .unwrap();
+    let rows = || log.chain_range(&a, 1, 100).unwrap();
+    // One row under the key that signed the anchor, so the prune stands half done.
+    let first = retention.prune_step(1).unwrap();
+    assert_eq!((first.deleted, first.done), (1, false), "{name}");
+    let stored = || {
+        retention
+            .anchors_before(u64::MAX, 100)
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.anchor.through_seq, a.state))
+            .collect::<Vec<_>>()
+    };
+
+    // The chain changes its key and trusts the new one alone.
+    log.chain_set_signer(&a, Some(new.detached_signer()))
+        .unwrap();
+    log.chain_apply_trust(&a, CheckpointTrust::of_keys(&keys(&new)))
+        .unwrap();
+    // Read under these keys too: on Postgres reads start only at an anchor they verify.
+    let before = (rows(), stored());
+    for _ in 0..2 {
+        let e = retention.prune_step(100).unwrap_err().to_string();
+        assert!(e.contains("keys-a"), "{name}: {e}");
+        assert!(e.contains("does not verify"), "{name}: {e}");
+        assert!(e.contains("nothing was deleted"), "{name}: {e}");
+        assert_eq!((rows(), stored()), before, "{name}");
+    }
+
+    log.chain_apply_trust(&a, CheckpointTrust::of_keys(&keys_of(&[&new, &old])))
+        .unwrap();
+    // Every other row through the boundary was still there to delete.
+    let mut deleted = first.deleted;
+    loop {
+        let step = retention.prune_step(100).unwrap();
+        deleted += step.deleted;
+        if step.done {
+            break;
+        }
+    }
+    assert_eq!(deleted, through, "{name}");
+    assert_eq!(rows().first().map(|e| e.seq), Some(through + 1), "{name}");
+    log.chain_apply_trust(&a, CheckpointTrust::of_keys(&keys(&new)))
+        .unwrap();
+    assert_eq!(
+        retention.prune_step(100).unwrap(),
+        attenuo_audit::PruneStep::default(),
         "{name}"
     );
 }

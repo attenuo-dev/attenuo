@@ -1,7 +1,7 @@
 //! ADR-0046, through real sockets: an upstream that takes each user's own credential gets, with
 //! every request, the credential made for exactly the user, the agents and the upstream of that
 //! request; nothing without one; and nothing for a run that is refused or revoked. The source
-//! is in memory (`user_source`), and no configuration sets one yet.
+//! is in memory (`user_source`). The one the server sets is tested in `attenuo-server`.
 
 mod user_source;
 
@@ -799,6 +799,29 @@ async fn a_credential_the_upstream_refuses_is_reported_and_not_retried() {
     }
 }
 
+/// The credential that is reported is the one the request carried, also when the source has a
+/// newer one by the time the upstream answers.
+#[tokio::test]
+async fn a_late_refusal_names_the_credential_the_request_carried() {
+    for method in [Method::POST, Method::GET, Method::DELETE] {
+        let s = setup().await;
+        s.initialize().await;
+        let source = s.source.clone();
+        s.upstream.script(move |seen| {
+            source.renew(&source.made_for(seen.token()).unwrap());
+            Some(StatusCode::UNAUTHORIZED.into_response())
+        });
+        let mut request = s.request(method.clone(), Some(SESSION));
+        if method == Method::POST {
+            request = request.json(&call(1, "read_it"));
+        }
+        assert_eq!(Answer::of(request).await.reason(), "upstream_auth_refused");
+        let tokens = s.source.tokens();
+        assert_eq!(tokens.len(), 2, "{method}");
+        assert_eq!(s.source.refused_tokens(), tokens[..1], "{method}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Requests the proxy sends itself
 // ---------------------------------------------------------------------------------------------
@@ -1088,6 +1111,32 @@ async fn a_listen_stream_ends_with_its_credential_and_a_running_answer_does_not(
     assert!(s.denies().is_empty(), "{:?}", s.denies());
 }
 
+/// The end of a listen stream is that of the credential it was opened with, though the source had
+/// a newer one, which lives longer, before the upstream answered.
+#[tokio::test]
+async fn a_listen_stream_does_not_take_the_end_of_a_newer_credential() {
+    let s = setup().await;
+    let now = attenuo_core::Clock::now_utc(&*s.clock);
+    s.source
+        .set_stream_end(Some(now + time::Duration::minutes(10)));
+    let source = s.source.clone();
+    s.upstream.script(move |seen| {
+        source.set_stream_end(Some(now + time::Duration::hours(10)));
+        source.renew(&source.made_for(seen.token()).unwrap());
+        None
+    });
+    let listen = s.request(Method::GET, None).send().await.unwrap();
+    assert_eq!(listen.status(), StatusCode::OK);
+    assert_eq!(s.source.tokens().len(), 2);
+    s.clock.advance(Duration::from_secs(11 * 60));
+    let (text, ended) = read_stream(listen, |_| false).await;
+    assert!(ended && text.is_empty(), "{text}");
+    assert_eq!(
+        s.authorizer.stream_ends(),
+        [StreamEndCause::UpstreamCredentialExpired]
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // The configuration
 // ---------------------------------------------------------------------------------------------
@@ -1144,6 +1193,57 @@ async fn a_source_with_a_shared_credential_or_for_no_upstream_is_an_error() {
         .json(&call(1, "read_it"));
     assert_eq!(Answer::of(request).await.status, StatusCode::NOT_FOUND);
     assert!(upstream.seen().is_empty() && source.asked().is_empty());
+}
+
+/// An entry of `kind = "user_exchange"` is mounted with a source for its name and URL and with
+/// nothing else: not with a shared credential beside the source, not without one, and not at
+/// another URL.
+#[tokio::test]
+async fn an_entry_of_kind_user_exchange_is_mounted_with_its_source_only() {
+    let upstream = Upstream::default();
+    let task = upstream.spawn().await;
+    let url = task.url("/mcp");
+    let source = MemorySource::new(ISSUER);
+    let entry = UpstreamConfig::new(JIRA, &url)
+        .with_credential(CredentialConfig::new(CredentialKind::UserExchange));
+    assert!(entry.takes_user_credentials());
+    assert!(!UpstreamConfig::new(JIRA, &url).takes_user_credentials());
+    let alone = ProxyConfig::new("127.0.0.1:0".parse().unwrap(), vec![entry]);
+    let with_source = alone
+        .clone()
+        .with_user_credential_source(JIRA, source.clone())
+        .unwrap();
+
+    let mut shared = UpstreamCredentials::new();
+    let secret = format!("shared-{}", uuid::Uuid::new_v4().simple());
+    let credential = UpstreamCredential::new(CredentialKind::Bearer, None, &secret, &url).unwrap();
+    shared.insert(JIRA, credential);
+    let mut moved = with_source.clone();
+    moved.upstreams[0].url = task.url("/mcp?other");
+    for (config, status) in [
+        (alone.clone(), StatusCode::NOT_FOUND),
+        (
+            alone.with_credentials(shared.clone()),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            with_source.clone().with_credentials(shared),
+            StatusCode::NOT_FOUND,
+        ),
+        (moved, StatusCode::NOT_FOUND),
+        (with_source, StatusCode::OK),
+    ] {
+        let proxy = spawn_router(router(config, Arc::new(people())))
+            .await
+            .unwrap();
+        let request = reqwest::Client::new()
+            .post(proxy.url(&format!("/mcp/{JIRA}")))
+            .bearer_auth(bearer("alice", "planner"))
+            .json(&call(1, "read_it"));
+        assert_eq!(Answer::of(request).await.status, status);
+    }
+    // Only the last one sent something.
+    assert_eq!((upstream.seen().len(), source.asked().len()), (1, 1));
 }
 
 /// `ProxyConfig`'s fields are public, so an upstream can get another name after its source was

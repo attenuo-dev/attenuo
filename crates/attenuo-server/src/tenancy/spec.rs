@@ -1211,7 +1211,7 @@ fn check_sections(
         check_credential_headers(&c)?;
         // `c` has the platform's own `[issuer]`, so the tenant's names are given beside it.
         c.check_token_brokers_of(Some(id))?;
-        c.refuse_user_credentials_at_start()?;
+        c.refuse_user_credentials_with_tenancy()?;
         // The secret files only: no variable of the platform is read.
         crate::upstream_credentials::resolve(&c, |_| None)?;
         c.approvals.check()?;

@@ -84,8 +84,8 @@ pub use chain::{
 };
 pub use chain_share::{
     is_load, is_tenant_share, key_step, platform_work, BackgroundJob, ChainShare, ChainShares,
-    JobConnections, ShareHold, CHAIN_BUSY, CONNECTIONS_FULL, KEY_STEP_TRIES, QUOTA_BUSY,
-    SHARE_FULL,
+    InKeyPass, JobConnections, KeyPass, ShareHold, CHAIN_BUSY, CONNECTIONS_FULL, KEY_STEP_TRIES,
+    QUOTA_BUSY, SHARE_FULL,
 };
 pub use chains::{tenant_chain, AuditChainsIn, ChainImport};
 pub use checkpoint::{
@@ -102,7 +102,7 @@ pub use console::{
 pub use enable::{
     complete_enable, AuditTenancy, EnableCommand, EnableCommandError, EnableOutcome, EnablePoint,
     EnableReport, ImportRows, InForceMark, TenancyFacts, TenancyMarker, TenancyProgress,
-    TenancyState,
+    TenancyState, UnverifiedAnchor,
 };
 pub use error::{AuditError, DatabaseError, SealingFault};
 pub use export::{

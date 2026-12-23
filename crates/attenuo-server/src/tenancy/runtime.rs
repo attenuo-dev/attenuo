@@ -274,6 +274,9 @@ fn build_checked(
             .as_deref()
             .and_then(crate::tenancy::workers::TenantWorkers::lease_notifier),
         upstream_credentials,
+        // A tenant's file with `kind = "user_exchange"` does not load
+        // (`Config::refuse_user_credentials_with_tenancy`).
+        user_exchange: None,
     }))
 }
 

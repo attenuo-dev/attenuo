@@ -272,6 +272,20 @@ pub struct ImportRows {
     /// trust the read was given. Read only when the oldest own row kept is not the section's
     /// first; `None` then says that no anchor verifies, or that no trust was given.
     pub pruned_through: Option<u64>,
+    /// The chain's newest stored prune anchor, in either state, when it does not verify under
+    /// the trust the read was given. `None` when it verifies, when the chain has no anchor, or
+    /// when no trust was given.
+    pub unverified_anchor: Option<UnverifiedAnchor>,
+}
+
+/// A stored prune anchor that does not verify ([`ImportRows::unverified_anchor`]). Both values
+/// are as stored: nothing vouches for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnverifiedAnchor {
+    /// Its boundary (`through_seq`).
+    pub through_seq: u64,
+    /// The `kid` of the key it names as the one that signed it.
+    pub kid: String,
 }
 
 /// Where a store is on the way to tenancy ([`AuditTenancy::tenancy_state`]).
@@ -545,7 +559,9 @@ pub trait AuditTenancy: Send + Sync {
     /// the chain is about to be given (with, on Postgres, the keys under a ceiling stored for
     /// the chain, which the store adds to it): read after the rows, and an anchor is stored
     /// before the first row it covers is deleted. An anchor that does not verify is no reason
-    /// for a row to be gone. A plain read, made by any node (on Postgres in the platform scope,
+    /// for a row to be gone. With a `trust` given, also the chain's newest stored anchor when
+    /// that one does not verify under it, whether or not the rows it covers are deleted: an
+    /// empty `trust` names that anchor whoever signed it. A plain read, made by any node (on Postgres in the platform scope,
     /// with no fence, so a node that does not lead judges an import as the leader does).
     ///
     /// # Errors

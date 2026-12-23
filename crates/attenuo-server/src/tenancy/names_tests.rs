@@ -436,6 +436,26 @@ async fn a_missing_directory_never_retires_a_name() {
     assert!(s.serves("acme"));
 }
 
+/// A store too busy for the first try of each read of the tenant names is asked again: a tenants
+/// reload goes on, serves the tenants it served, and refuses a retired name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_store_is_asked_again_for_the_tenant_names() {
+    let f = Fixture::new();
+    f.tenant("acme", true);
+    f.tenant("beta", false);
+    let s = f.start();
+    assert_eq!(s.retire("beta").await.0, StatusCode::OK);
+    f.tenant("beta", true);
+    let audit = &**s.state.unscoped_audit();
+    crate::tenancy::names::hooks::start(audit);
+    s.reload().await;
+    // The names, the last act of acme's and of beta's, and the counts of beta's.
+    assert_eq!(crate::tenancy::names::hooks::end(audit), 4);
+    assert!(s.serves("acme") && !s.serves("beta"));
+    let why = s.last_error("beta").expect("beta is refused");
+    assert!(why.contains("tenant_name_retired"), "{why}");
+}
+
 /// A disabled tenant keeps its name: through a reload and a restart its row stays served,
 /// and enabling it again serves it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

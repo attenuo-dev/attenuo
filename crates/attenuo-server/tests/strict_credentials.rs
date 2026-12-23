@@ -190,6 +190,7 @@ impl Harness {
             allowed_algs: vec!["EdDSA".into()],
             jwks_ttl_seconds: 300,
             clock_skew_seconds: 60,
+            token_types: None,
         }];
         let (router, state) = attenuo_server::build(&cfg).unwrap();
         Self {

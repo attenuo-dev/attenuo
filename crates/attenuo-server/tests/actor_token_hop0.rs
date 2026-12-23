@@ -163,6 +163,7 @@ impl Harness {
             allowed_algs: vec!["ES256".into()],
             jwks_ttl_seconds: 300,
             clock_skew_seconds: 0,
+            token_types: None,
         }];
         cfg.root_grants = vec![RootGrant {
             subject: None,

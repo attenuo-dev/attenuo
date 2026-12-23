@@ -143,7 +143,7 @@ pub(crate) fn env_name_ok(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Read the secret of every `[upstreams.credential]` of `config`, with `env` as the
+/// Read the shared secret of every `[upstreams.credential]` of `config`, with `env` as the
 /// environment ([`std::env::var_os`] at start). Call after
 /// [`Config::check_upstream_credentials`].
 ///
@@ -161,7 +161,12 @@ pub fn resolve(
 ) -> anyhow::Result<UpstreamCredentials> {
     let mut out = UpstreamCredentials::new();
     for u in &config.upstreams {
-        let Some(c) = &u.credential else { continue };
+        // A user's own credential has no secret here: a source gives it
+        // ([`crate::user_exchange`]), and the proxy never mounts such an upstream without one.
+        let shared = |c: &&CredentialConfig| c.kind != CredentialKind::UserExchange;
+        let Some(c) = u.credential.as_ref().filter(shared) else {
+            continue;
+        };
         let at = format!("[[upstreams]] `{}` credential", u.name);
         let (source, secret) = read_secret(
             &at,

@@ -2,12 +2,12 @@
 //! with a token of the user, which a token endpoint of the company gives for a statement
 //! attenuo signs (ADR-0046 sections 1 to 3).
 //!
-//! **Refused at start.** The entries, the credential kind and `[[idps]] user_key_claim` are
-//! parsed and checked here, and a server with any of them does not start
-//! ([`Config::refuse_user_credentials_at_start`]) until the exchange itself is built. A tenant
-//! whose file has one does not load. The checks run first, so that a mistake is named as such.
-//! Without them nothing changes, and none of them is serialized when absent, so the section
-//! digests are as before.
+//! **Experimental.** The entries, the credential kind and `[[idps]] user_key_claim` are parsed
+//! and checked here, and a server that has one logs a warning at start. A tenant whose file has
+//! one does not load ([`Config::refuse_user_credentials_with_tenancy`]). The checks run first,
+//! so that a mistake is named as such. Without them nothing changes, and none of them is
+//! serialized when absent, so the section digests are as before. The exchange itself is in
+//! [`crate::user_exchange`].
 //!
 //! **Two spellings of one URL.** A rule that says two values must differ, or must not lead to
 //! the same place, compares their [`normal_form`]. A rule that says a value must be a known one
@@ -23,13 +23,17 @@ use attenuo_proxy::credential::{
 use attenuo_proxy::{CredentialConfig, CredentialKind};
 use attenuo_token::{UserKeyClaim, JWT_TOKEN_TYPE_URN};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use super::Config;
 
 /// The default `max_cache_seconds`.
 pub const DEFAULT_MAX_CACHE_SECONDS: u64 = 300;
-/// The shortest and longest `max_cache_seconds`: ten seconds to one hour.
-pub const MAX_CACHE_SECONDS_RANGE: (u64, u64) = (10, 3_600);
+/// The shortest and longest `max_cache_seconds`: thirty seconds to one hour. A token is kept
+/// from before it was asked for, which can take ten seconds, and a new one is asked for no
+/// sooner than ten seconds after the last request ended. A shorter time could leave a user
+/// without a token between the two.
+pub const MAX_CACHE_SECONDS_RANGE: (u64, u64) = (30, 3_600);
 /// The longest `client_id`, `assertion_audience`, `scope`, `resource`, `audience` or
 /// `subject_token_type`, in bytes.
 const MAX_VALUE_BYTES: usize = 2_048;
@@ -78,8 +82,8 @@ pub struct TokenBroker {
     /// The file that holds the client secret (one trailing newline is dropped). On Unix it
     /// must not be open to others, as the TLS private key file.
     pub client_secret_path: PathBuf,
-    /// The longest a token is kept, in seconds, whatever the broker says. Default
-    /// [`DEFAULT_MAX_CACHE_SECONDS`]; 10 to 3600.
+    /// The longest a token is sent, in seconds, whatever the broker says. Default
+    /// [`DEFAULT_MAX_CACHE_SECONDS`]; 30 to 3600.
     #[serde(default = "default_max_cache_seconds")]
     pub max_cache_seconds: u64,
     /// PEM file of CA certificates this entry's requests trust in addition to the built-in
@@ -129,7 +133,7 @@ impl TokenBroker {
     }
 
     /// How messages name the entry.
-    fn at(&self) -> String {
+    pub(crate) fn at(&self) -> String {
         format!("[[token_brokers]] `{}`", self.name)
     }
 }
@@ -387,24 +391,46 @@ fn has_user_info(url: &reqwest::Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
 }
 
+/// The client secret of each `[[token_brokers]]` entry, in the order of the entries, as the
+/// start checks read and checked it: the exchange uses these and reads no file again. `Debug`
+/// shows how many there are.
+#[derive(Default)]
+pub struct BrokerSecrets(Vec<Zeroizing<String>>);
+
+impl BrokerSecrets {
+    /// One for each entry, in order.
+    pub(crate) fn into_inner(self) -> Vec<Zeroizing<String>> {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for BrokerSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BrokerSecrets({} secrets)", self.0.len())
+    }
+}
+
 impl Config {
     /// Every start check of `[[token_brokers]]`, `[upstreams.credential] kind =
     /// "user_exchange"` and `[[idps]] user_key_claim`, the client secret and CA files
     /// included. Call after [`Config::check_upstream_credentials`]. A broker no upstream uses
-    /// is accepted with a warning.
+    /// is accepted with a warning. Gives the client secrets it read.
     ///
     /// # Errors
     ///
     /// The first rule of ADR-0046 sections 1 to 3 that is broken. The message names the entry
     /// and the key, never the client secret or a URL of the broker.
-    pub fn check_token_brokers(&self) -> anyhow::Result<()> {
+    pub fn check_token_brokers(&self) -> anyhow::Result<BrokerSecrets> {
         self.check_token_brokers_of(None)
     }
 
     /// [`check_token_brokers`](Self::check_token_brokers) for the platform config with the
     /// sections of `tenant` in place: the names of the platform and of the tenant are both
     /// refused where attenuo's own names are.
-    pub(crate) fn check_token_brokers_of(&self, tenant: Option<&TenantId>) -> anyhow::Result<()> {
+    pub(crate) fn check_token_brokers_of(
+        &self,
+        tenant: Option<&TenantId>,
+    ) -> anyhow::Result<BrokerSecrets> {
         for idp in &self.idps {
             let oid = UserKeyClaim::Oid.as_str();
             if idp.user_key_claim == Some(UserKeyClaim::Oid)
@@ -434,10 +460,9 @@ impl Config {
         check_one_idp_per_broker(&self.token_brokers)?;
         self.check_user_exchange_upstreams()?;
         // Last, because they read files.
-        for b in &self.token_brokers {
-            check_broker_files(b)?;
-        }
-        Ok(())
+        let secrets: anyhow::Result<_> =
+            self.token_brokers.iter().map(check_broker_files).collect();
+        Ok(BrokerSecrets(secrets?))
     }
 
     /// The rules of one entry, without its files.
@@ -582,32 +607,50 @@ impl Config {
         Ok(())
     }
 
-    /// The refusal of the whole feature until the exchange is built. Call after every check.
+    /// The first setting of a call with the user's own token that the file has (ADR-0046): a
+    /// `[[token_brokers]]` entry, an upstream with `kind = "user_exchange"`, or an `[[idps]]
+    /// user_key_claim`. `None` when it has none.
+    fn user_credential_setting(&self) -> Option<&'static str> {
+        let upstream = || self.upstreams.iter().any(|u| u.takes_user_credentials());
+        let claim = || self.idps.iter().any(|i| i.user_key_claim.is_some());
+        if !self.token_brokers.is_empty() {
+            Some("[[token_brokers]]")
+        } else if upstream() {
+            Some("[upstreams.credential] kind = \"user_exchange\"")
+        } else if claim() {
+            Some("[[idps]] user_key_claim")
+        } else {
+            None
+        }
+    }
+
+    /// Say in the log that the feature is experimental, when the file uses it.
+    pub(crate) fn warn_of_user_credentials(&self) {
+        if let Some(setting) = self.user_credential_setting() {
+            tracing::warn!(
+                setting,
+                "calling an upstream with the user's own token is experimental: it may change \
+                 in any release (ADR-0046)"
+            );
+        }
+    }
+
+    /// The refusal of the whole feature in a tenant's file, and in the server's own file with
+    /// `[tenancy]` on. Call after every check.
     ///
     /// # Errors
     ///
     /// When there is a `[[token_brokers]]` entry, an upstream with `kind = "user_exchange"`,
     /// or an `[[idps]] user_key_claim`.
-    pub fn refuse_user_credentials_at_start(&self) -> anyhow::Result<()> {
-        let upstream = self.upstreams.iter().any(|u| {
-            u.credential
-                .as_ref()
-                .is_some_and(|c| c.kind == CredentialKind::UserExchange)
-        });
-        let what = if !self.token_brokers.is_empty() {
-            "[[token_brokers]]"
-        } else if upstream {
-            "[upstreams.credential] kind = \"user_exchange\""
-        } else if self.idps.iter().any(|i| i.user_key_claim.is_some()) {
-            "[[idps]] user_key_claim"
-        } else {
-            return Ok(());
-        };
-        anyhow::bail!(
-            "{what} is not available yet: calling an upstream with the user's own token is \
-             being built (ADR-0046), and a server cannot run with it until a later release turns \
-             it on. Remove it"
-        )
+    pub(crate) fn refuse_user_credentials_with_tenancy(&self) -> anyhow::Result<()> {
+        match self.user_credential_setting() {
+            None => Ok(()),
+            Some(setting) => anyhow::bail!(
+                "{setting} is not available yet with tenants: calling an upstream with the \
+                 user's own token works only on a server without [tenancy], and not in a \
+                 tenant's file (ADR-0046). Remove it"
+            ),
+        }
     }
 }
 
@@ -636,8 +679,8 @@ fn check_one_idp_per_broker(brokers: &[TokenBroker]) -> anyhow::Result<()> {
 }
 
 /// The files of one entry: the client secret, by the rules of `[upstreams.credential]
-/// secret_path`, and the CA certificates.
-fn check_broker_files(b: &TokenBroker) -> anyhow::Result<()> {
+/// secret_path`, and the CA certificates. Gives the secret, without its line end.
+fn check_broker_files(b: &TokenBroker) -> anyhow::Result<Zeroizing<String>> {
     let at = b.at();
     let no_file = |p: &Path| p.as_os_str().is_empty();
     if no_file(&b.client_secret_path) {
@@ -650,11 +693,11 @@ fn check_broker_files(b: &TokenBroker) -> anyhow::Result<()> {
         Some(&b.client_secret_path),
         &|_: &str| None,
     )?;
-    let secret = crate::upstream_credentials::strip_one_newline(&secret);
+    let secret = Zeroizing::new(crate::upstream_credentials::strip_one_newline(&secret).to_owned());
     let printable = secret.bytes().all(|b| (0x20..=0x7e).contains(&b));
     if !(MIN_SECRET_BYTES..=MAX_SECRET_BYTES).contains(&secret.len())
         || !printable
-        || secret.trim() != secret
+        || secret.trim() != secret.as_str()
     {
         anyhow::bail!(
             "{at}: {source}: the secret must be {MIN_SECRET_BYTES} to {MAX_SECRET_BYTES} \
@@ -678,7 +721,7 @@ fn check_broker_files(b: &TokenBroker) -> anyhow::Result<()> {
             },
         )?;
     }
-    Ok(())
+    Ok(secret)
 }
 
 #[cfg(test)]

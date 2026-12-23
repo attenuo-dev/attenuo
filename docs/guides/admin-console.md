@@ -154,7 +154,7 @@ A step-up re-checks the sign-in from the provider's new ID token:
 - **Account**: its issuer and `sub` must be the session's; a sign-in as another account changes nothing.
 - **Role**: its claims are mapped with the role entries in force. The session takes the new claims, so if you were moved to a lower group at the provider you go on with the lower role; if you are in no mapped group any more, the step-up is refused with `console_step_up_no_role` and the session ends.
 
-A failed freshness, strength or account check leaves the session as it was. So does a step-up whose audit record cannot be written: the console answers `admin_action_not_audited`, and the session keeps its old sign-in time and role. A sign-in whose record cannot be written makes no session.
+A failed freshness, strength or account check leaves the session as it was. When the audit record of a step-up cannot be written, the console answers `admin_action_not_audited`, and the session gets its old sign-in time and role back, or ends when that cannot be done (it changed since, or the store failed). When the session store itself fails while it writes a step-up (500 `server_error`), the session ends, unless it holds what the step-up wrote. A sign-in whose record cannot be written makes no session.
 
 - `step_up_acr = "<value>"` also asks the provider for that `acr` (a stronger sign-in, say with a hardware key) and refuses a step-up that comes back without it.
 - The provider must send `auth_time` in its ID tokens. One that does not cannot do step-up: these actions are then refused to every console session. Use the CLI with an admin token for them; check with a test sign-in, as `GET /admin/whoami` shows `sso.auth_time`.

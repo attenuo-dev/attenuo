@@ -215,8 +215,8 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
   | What it owes is not paid | `a_keys_reload_of_the_platform_signs_at_once_and_owes_its_slots` |
   | What it may owe comes back at the full rate | `reloads_sent_one_after_another_leave_the_audit_log_its_slots` |
   | The tenants without keys do not count in the warning | `a_tenant_without_its_keys_counts_in_the_warning` |
-  | What it may owe grows with the time in which nobody reloads | `no_more_than_one_self_test_is_owed_after_a_quiet_time` |
-  | What it owes outlives a limit that was taken away | `a_limit_set_anew_begins_with_nothing_owed` |
+  | What the platform's signer may owe grows with the time in which nobody reloads | `no_more_than_one_self_test_is_owed_after_a_quiet_time` |
+  | What the platform's signer owes outlives a limit that was taken away | `a_limit_set_anew_begins_with_nothing_owed` |
   | A failed takeover leaves the parts to the tenants it found | `a_failed_takeover_puts_back_who_shares_the_limit` |
   | The limit is named when it did not change, or is not in the answer or the record when it did | `a_keys_reload_changes_the_limit_for_every_tenant` |
   | What came in before a tenant goes is divided without it | `a_tenant_that_goes_leaves_the_others_no_part_of_its_time` |

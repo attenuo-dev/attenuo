@@ -467,4 +467,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "routes_tests.rs"]
-mod routes_tests;
+pub(super) mod routes_tests;

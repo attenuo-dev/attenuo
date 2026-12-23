@@ -127,6 +127,44 @@ pub(crate) enum NotRecorded {
     Failed(String),
 }
 
+/// Tests: a store that is too busy for the first try of each read of the guard.
+#[cfg(test)]
+pub(crate) mod hooks {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    use attenuo_audit::AuditStore;
+
+    /// How many tries were refused, by the store's address: tests run side by side.
+    static BUSY: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+    fn stores() -> MutexGuard<'static, BTreeMap<usize, usize>> {
+        BUSY.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn key(audit: &dyn AuditStore) -> usize {
+        std::ptr::from_ref(audit).cast::<()>() as usize
+    }
+
+    /// From now on `audit` refuses the first try of each read, until [`end`].
+    pub(crate) fn start(audit: &dyn AuditStore) {
+        stores().insert(key(audit), 0);
+    }
+
+    /// End it. How many tries were refused.
+    pub(crate) fn end(audit: &dyn AuditStore) -> usize {
+        stores().remove(&key(audit)).unwrap_or(0)
+    }
+
+    pub(super) fn is_busy(audit: &dyn AuditStore) -> bool {
+        stores().contains_key(&key(audit))
+    }
+
+    pub(super) fn refused(audit: &dyn AuditStore) {
+        *stores().entry(key(audit)).or_default() += 1;
+    }
+}
+
 /// The guard's inputs.
 pub(crate) struct Guard<'a> {
     pub(crate) audit: &'a dyn AuditStore,
@@ -168,16 +206,31 @@ impl Guard<'_> {
     /// A read or a write of the store that failed: the caller refuses the start or the reload
     /// (fail closed), since a name it could not check might be a retired one. The calls are the
     /// platform's own work ([`attenuo_audit::platform_work`]): a tenant at its bound of
-    /// connections does not refuse everyone the reload.
+    /// connections does not refuse everyone the reload. The names, their last acts and the
+    /// counts of a retired one are plain reads, asked again when the store was only too busy
+    /// ([`attenuo_audit::key_step`]). A write is made once.
     pub(crate) fn run(&self, dirs: &[Dir<'_>]) -> Result<Verdict, String> {
         attenuo_audit::platform_work(|| self.check(dirs))
+    }
+
+    /// A plain read of the guard, asked again when the store was only too busy.
+    fn read<R>(&self, mut f: impl FnMut() -> Result<R, AuditError>) -> Result<R, AuditError> {
+        #[cfg(test)]
+        let mut busy = hooks::is_busy(self.audit);
+        attenuo_audit::key_step(|| {
+            #[cfg(test)]
+            if std::mem::take(&mut busy) {
+                hooks::refused(self.audit);
+                return Err(AuditError::Overloaded("a busy store put in by a test"));
+            }
+            f()
+        })
     }
 
     /// [`run`](Self::run), on the thread as it is.
     fn check(&self, dirs: &[Dir<'_>]) -> Result<Verdict, String> {
         let rows: BTreeMap<String, attenuo_audit::TenantName> = self
-            .audit
-            .tenant_names()
+            .read(|| self.audit.tenant_names())
             .map_err(|e| format!("the tenant names cannot be read: {e}"))?
             .into_iter()
             .map(|r| (r.tenant.as_str().to_owned(), r))
@@ -200,7 +253,7 @@ impl Guard<'_> {
             let last = if self.writes == Writes::None {
                 LastAct::None
             } else {
-                self.last_act(&id).map_err(|e| {
+                self.read(|| self.last_act(&id)).map_err(|e| {
                     format!("the records of tenant `{}` cannot be read: {e}", dir.name)
                 })?
             };
@@ -357,8 +410,7 @@ impl Guard<'_> {
     ) -> Result<Option<String>, String> {
         let entry = self.reuse.iter().find(|e| e.name == dir.name);
         let counts = self
-            .audit
-            .tenant_name_counts(tenant, self.now)
+            .read(|| self.audit.tenant_name_counts(tenant, self.now))
             .map_err(|e| format!("the rows of tenant `{tenant}` cannot be counted: {e}"))?;
         let digest = counts.digest(tenant, binding(dir, retired_by));
         let Some(entry) = entry else {
@@ -474,8 +526,7 @@ impl Guard<'_> {
             Some(c) => c,
             None => {
                 let c = self
-                    .audit
-                    .tenant_name_counts(tenant, self.now)
+                    .read(|| self.audit.tenant_name_counts(tenant, self.now))
                     .map_err(|e| format!("the rows of tenant `{tenant}` cannot be counted: {e}"))?;
                 let d = c.digest(tenant, binding(dir, retired_by));
                 owned = (c, d);
@@ -942,8 +993,9 @@ fn retire_under_lock(
     let platform = crate::routes::platform_audit(s)?;
     // An imported tenant retired before it was ever served: its import records first. One
     // whose import does not agree with its marker, or cannot be judged or read, is not
-    // retired: its chain takes no record. An import whose record was pruned is judged under
-    // the keys of the tenant's directory; a tenant with no directory has none.
+    // retired: its chain takes no record. The import is judged under the keys of the tenant's
+    // directory. A tenant with no directory has none, and then an import with a prune anchor
+    // over its record cannot be judged.
     let own_keys = || {
         let spec = s
             .tenants()

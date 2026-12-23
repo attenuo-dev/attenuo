@@ -394,6 +394,21 @@ mod tests {
         sender
     }
 
+    /// Every value of a header is searched, since every one of them reaches the agent.
+    #[tokio::test]
+    async fn a_secret_in_any_value_of_a_header_is_found() {
+        let sender = sender(&upstream("u", URL, shared(CredentialKind::Bearer, None))).await;
+        for name in FORWARD_RESPONSE_HEADERS {
+            let mut headers = HeaderMap::new();
+            for value in ["one", "two", "three"] {
+                headers.append(*name, HeaderValue::from_static(value));
+            }
+            assert!(!sender.echoes_secret_in_headers(&headers));
+            headers.append(*name, HeaderValue::from_static("x s3cr3t-0123456789"));
+            assert!(sender.echoes_secret_in_headers(&headers), "{name}");
+        }
+    }
+
     /// ADR-0030: the credential is inserted last, replacing every value of its header that
     /// is already there, whatever its case; the other headers stay.
     #[tokio::test]
