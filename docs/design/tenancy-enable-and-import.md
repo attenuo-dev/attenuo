@@ -1185,7 +1185,7 @@ With the proposed form `cluster_in_force` still grows, by about 1 KB for each ch
 
 Measured with the trigger's cap lifted, an optimized build, and the database on the same machine. None of it is changed by the form above.
 
-- **The takeover's own work.** `state::install_chain_keys_on` gives each tenant's chain its keys one after another. Each tenant takes about ten small transactions. For each tenant the store also goes through the keys of every other chain (`check_kids_against`, `capped_elsewhere`), so that part of the work grows with the square of the number of tenants. On a store without the marker a takeover took about 4 seconds with 500 tenants, 12 to 14 with 1,000 and 31 to 34 with 2,000. The limit of a takeover is 60 seconds (`cluster::RELOAD_TIMEOUT`), and a database one network hop away adds its round trips. A start does the same work. This needs a change of its own before a cluster is said to carry thousands of tenants: an index from a key to the chains that hold it, and the chains' rows read for many tenants in one query.
+- **The takeover's own work.** `state::install_chain_keys_on` gives each tenant's chain its keys one after another. Each tenant takes about ten small transactions. For each tenant the store also goes through the keys of every other chain (`check_kids_against`, `capped_elsewhere`), so that part of the work grows with the square of the number of tenants. On a store without the marker a takeover took about 4 seconds with 500 tenants, 12 to 14 with 1,000 and 31 to 34 with 2,000. The limit of a takeover is 60 seconds (`cluster::RELOAD_TIMEOUT`). A start does the same work. With a database one network hop away the limit is reached near 400 tenants. This needs a change of its own before a cluster is said to carry thousands of tenants: section 4.14.
 - **The shares.** With the default `[limits] max_in_flight = 1024` a start with more than 896 tenants is refused, since each tenant needs a place. This is a setting. The operator guide must say which ones to raise.
 
 #### Tests and mutations
@@ -1198,6 +1198,98 @@ Measured with the trigger's cap lifted, an optimized build, and the database on 
 - 2,000 tenants: record, change one tenant (the rows written are counted), compare, report, name one difference among them. A takeover inside its time limit with as many tenants as the takeover's own work allows, and with 2,000 once that has its change.
 - The signed message is under 1,024 bytes at any number of tenants (`tests/signed_message_sizes.rs`, which pins 19 tenants today).
 - Mutations, each failing a test: the rows' digest is not compared; it is computed from the text and not from the rows; a missing `tenants` member is taken as equal; a tenant missing on one side compares equal; the old form is accepted; the rows are written in another transaction than the record; deleted entries stay; the entry limit is not checked on a read; an older record's rows pass.
+
+### 4.14 A start and a takeover with thousands of tenants (schema step of its own)
+
+**Status: proposed, not built.** With section 4.13 the record no longer limits the number of tenants. The time of a takeover does. This section says where the time goes and how the work stops growing with a wait for each tenant. Measured on commit `3d6204df`, an optimized build, Postgres 16.
+
+#### What it takes today
+
+A takeover may run for 60 seconds (`cluster::RELOAD_TIMEOUT`). Past that it fails, the node steps down, and the next node has the same work. A start has no such limit, but does most of the same work.
+
+| Tenants | Setting | Start | Takeover |
+|---|---|---|---|
+| 500 | database on the same machine, no sink, chains empty | 3 to 3.5 s | 3.2 to 4.2 s |
+| 1,000 | same | 7 to 8.4 s | 9 to 14 s |
+| 2,000 | same | 18 to 19 s | 31 to 34 s |
+| 100 | database 1.3 ms away, a sink that answers in 10 ms, every tenant has a chain | 10 s | 15 s |
+| 200 | same | 20 s | 31 s |
+
+**With a database one network hop away, a takeover takes about 0.15 seconds for each tenant, so the 60 seconds are used up near 400 tenants.** The database itself works for less than half a second of the 31. The rest is waiting: 13 transactions and about 80 round trips for each tenant, one after another.
+
+Where the 31 seconds with 200 tenants go:
+
+| Step | Time | Why |
+|---|---|---|
+| Keys on the chains (`state::install_chain_keys_on`), twice: the tenants reload, then the re-read of the keys | 15.4 s | For each tenant and each time: the store's tenancy facts read whole (11 statements), its chain's form and imported keys, its stored ceilings |
+| The full rollback check (`rollback::FullCheck::judge`) | 9.4 s | For each tenant: two reads of the sink (`unverified`, then `judge_chain`), each with a new client and so a new TLS connection, and three transactions. An S3 sink needs two requests for each read |
+| The name guard of the tenants reload (`names::Guard::last_act`) | about 4 s | For each tenant two reads of its own chain, for the record that last retired its name or served it again |
+| Replay shares (`seed_from_store`) | 1.3 s | One transaction for each tenant |
+
+Some of it grows faster than the number of tenants:
+
+- **In memory.** Each change of one chain's keys goes through the keys of every other chain, four times (`check_kids_against` twice, `capped_elsewhere`, `capped_by_another`), and copies them. With 1,000 tenants it is about half of a takeover on a local database.
+- **The deliveries.** `checkpoint_deliveries` has no index that begins with the chain, and its rows are never deleted. With 700,000 rows (2,000 tenants, 350 deliveries each) one tenant's newest delivery takes 58 to 68 ms to read, three times in a takeover: 2,000 tenants would need more than 5 minutes for that alone. With an index it takes 0.15 ms.
+- **The chains themselves.** The name guard looks for two kinds of record that most chains do not have, and no index helps it. So it reads every row a chain keeps, twice. With 1,000,000 rows in memory one read takes 125 to 250 ms; from disk it takes longer. A statement may take 5 seconds. A tenant whose chain is too long for that makes the tenants reload fail, and with it every takeover, whatever the number of tenants. With an index it takes under 1 ms.
+
+#### The form proposed
+
+What is checked does not change, and neither does the order of the takeover's steps. What changes is how the rows are fetched: for many tenants in one statement.
+
+1. **The rollback check.**
+   - The sink's newest checkpoint of a chain is read once and used for both questions. The client is made once for a run and keeps its connections. Up to 16 chains are read from the sink at once, as the tenants' keys are (`KEY_READS_AT_ONCE`).
+   - The rows are read for 256 chains at a time: the newest deliveries before the sink is read, the heads, the rows at the reference and the anchors after it, as today. The functions that judge them (`judge_reference`, `judge_within`, `CheckpointKeys::verify_in`) stay as they are and see one chain at a time.
+   - The outcome does not depend on which answer came first: results are taken in name order.
+   - A tenant with no chain in the database and a checkpoint in the sink is looked up again before the check calls it a rollback, as the platform chain is today (`judge_platform`). The list of chains is read before the sink, and on a node that starts beside a leader a tenant's first record can come in between.
+2. **Keys on the chains.** A new store call gives many chains their keys: `chains_give_keys`, under one hold of `changing`.
+   - The tenancy facts are read once for a pass, as `Imports::read` does already. Only a tenant with an import marker needs reads of its own (`import_rows`).
+   - The chains' forms, imported key names and stored ceilings are read for 256 chains in one snapshot. Whether a key signed a kept row of its chain is asked for all keys under a ceiling together, one newest row each.
+   - Who holds which key is found through one map from key to chains, made once at the beginning of the call from the trust in force and changed with each chain that takes or loses a key. It lives for one call only, under the lock that every change of a chain's keys takes. So no second copy of that state is kept that could become stale. The call for one tenant makes the map too: one pass over the keys in place of four.
+   - The rules of the single call stay: the order of the steps, what is refused, what is taken from another chain, and that a store fault leaves the chain with its signer alone. A fault of a shared read counts for every chain of that read.
+3. **The name guard.** The last such records of all tenants of a page in one statement. The twin in the platform's records is looked up only for a record that is found, as today.
+4. **Replay shares.** One statement, grouped by tenant.
+5. **Two indexes.**
+   - `checkpoint_deliveries (chain, sink, kind, seq, id)`: 95 MB for 700,000 rows, made in about a second.
+   - `tenant_audit (tenant, seq)` for the rows with `kind = 'admin'` and one of the two tool names only. It is nearly empty, and an append of any other record does not touch it. Making it reads the table once.
+
+**A row that does not verify.** Today a read goes on past rows that do not verify under the chain's keys. The shared read takes the newest row (for stored ceilings, up to 64 rows) of each chain. When that does not settle the chain, that chain alone is read as today. So a plant never changes the answer, only the time. A holder of the runtime password who plants a row for every tenant makes a takeover as slow as it is now. It can stop takeovers more simply already (section 4.13).
+
+**Row-level security.** The shared reads run in the platform scope, read only, as the list of chains and the import facts do today. Each row is put with its chain by its `tenant` (or `chain`) column, and its signature names the chain, so a row of one tenant never counts for another. Tested with two tenants whose rows are swapped.
+
+**Memory.** A page has 256 chains and at most 64 ceilings for each, so a read stays under 16,384 rows.
+
+#### Why a schema step
+
+Only for the indexes. Everything else works on the tables as they are. Without the indexes, a cluster that has run for a year would again wait for each tenant, whatever the code does.
+
+It should have a number of its own and not be part of the step of section 4.13. The two have nothing in common, the rollback check does not depend on that work, and a merged step is never changed again: in one step the later pull request would hold up the earlier. Its `compatible_from` is its own number, as for every step so far.
+
+#### Bounds and what is tested
+
+- **Target:** with the database 1 ms away and a sink that answers in 10 ms, a takeover with 2,000 tenants under 10 seconds, and with 5,000 under 25. Both are to be measured before the pull requests say so.
+- **In CI, by count and not by time.** The statements of a start and of a takeover, and the reads of the sink, are counted with 20 and with 300 tenants. Statements may grow by one page's worth only; the sink is read once for each chain. A clock on a shared machine proves little.
+- **In CI, on a long chain:** the name guard and the newest delivery use their index (`EXPLAIN` on a table with rows).
+- **In CI, once:** a start and a takeover with 2,000 tenants, each with a chain, inside the takeover's limit. An unoptimized build is about three times slower than the numbers above.
+- **By hand:** 5,000 tenants with the delay, and the numbers go in this section.
+- **One rule, two ways:** for made-up sets of tenants (shared keys, keys that move between tenants, imported chains, ceilings, faults), giving the keys one by one and all at once ends in the same trust, the same signers and the same refusals.
+- Mutations, each failing a test: the second look before a rollback is left out; a sink answer is used for another chain; the map of keys is not changed after a key is taken; a row that does not verify settles its chain; a fault of a page counts for none of its chains; a chain past 64 ceilings is not read again; the name guard misses a retire in a long chain.
+
+The limit of 60 seconds stays. The supported number of tenants in the operator guide is the one the test runs at: 2,000.
+
+#### Not part of this
+
+- **Background work.** The timer that finds the chains to sign (`chains_checkpoint_if_new`) reads each tenant's newest checkpoint in turn, in one transaction that may last 10 seconds. With the database 1 ms away that is reached at several thousand tenants, and then no tenant's checkpoint is signed by the timer. Read from the code, not measured. The same page read fixes it, so it goes with the second pull request.
+- **Keys in Vault.** They are read 16 at a time and within 20 seconds in all, as today. A tenant whose key is late is held.
+- **SQLite.** A start does the same steps with no network. It gets the facts read once and the map of keys, through the same call.
+
+#### Two pull requests
+
+| Pull request | Scope | Schema | Needs |
+|---|---|---|---|
+| Rollback check and name guard | Points 1, 3 and 5 | one step | the open change of the tenant names (`tenancy/names.rs`); else only `rollback.rs`, `sink/reference.rs`, `postgres/deliveries.rs` and the migration |
+| Keys on the chains | Points 2 and 4, the timer, the 2,000-tenant test | none | the import and key checks, and section 4.13 |
+
+Both need a security review. Both must be in before a cluster is said to carry thousands of tenants.
 
 ## 5. Schema numbers and order
 
