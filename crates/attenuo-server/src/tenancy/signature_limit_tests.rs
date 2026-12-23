@@ -138,9 +138,12 @@ impl Fixture {
     }
 
     fn start(&self) -> Server {
-        let (state, time) = with_manual_time(|| {
+        self.serve(with_manual_time(|| {
             AppState::from_config_accepting_tenancy_for_tests(&self.config).unwrap()
-        });
+        }))
+    }
+
+    fn serve(&self, (state, time): (AppState, Arc<ManualTime>)) -> Server {
         let state = Arc::new(state);
         let app = crate::router(Arc::clone(&state), Vec::new(), &self.config);
         Server { state, app, time }
@@ -477,4 +480,44 @@ async fn a_tenant_without_its_keys_counts_in_the_warning() {
     assert_eq!(s.counted(), ["alpha", "beta", "default"]);
     let crowded = s.state.signature_limiter.crowded().unwrap();
     assert_eq!((crowded.for_tokens, crowded.tenants), (3, 4));
+}
+
+/// A takeover that fails after its tenants reload puts back who shares the limit with the
+/// tenants, not only the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_takeover_puts_back_who_shares_the_limit() {
+    let f = Fixture::new(&["alpha", "beta"], Some(100));
+    // A node that does not serve, as one whose takeover failed.
+    let mut base = f.config.clone();
+    base.tenancy = None;
+    let s = f.serve(with_manual_time(|| {
+        AppState::from_config_with_leadership(
+            &base,
+            attenuo_core::clock::system_clock(),
+            crate::cluster::Leadership::manual(None),
+        )
+        .and_then(|state| state.with_tenancy_for_tests(&f.config))
+        .unwrap()
+    }));
+    assert_eq!(s.counted(), ["alpha", "beta", "default"]);
+    let state = Arc::clone(&s.state);
+    let without_beta = move || {
+        let undo = crate::takeover::undo_for_tests(&state);
+        let mut others = (*state.tenants().others()).clone();
+        let mut keyring = (*state.tenants().keyring()).clone();
+        others.entries.remove("beta");
+        keyring.remove("beta");
+        let changed = state.leadership.put_back_memory(|c| {
+            state.tenants().put_back_others(c, Arc::new(others));
+            state.tenants().replace_keyring(c, Arc::new(keyring));
+        });
+        assert!(changed.is_some());
+        super::forget_unserved(&state);
+        let during = state.signature_limiter.counted();
+        undo(&state);
+        during
+    };
+    let during = tokio::task::spawn_blocking(without_beta).await.unwrap();
+    assert_eq!(during, ["alpha", "default"]);
+    assert_eq!(s.counted(), ["alpha", "beta", "default"]);
 }

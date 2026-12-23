@@ -501,6 +501,13 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
     Ok(())
 }
 
+/// Tests: what puts back what is in force now, as a failed takeover does.
+#[cfg(test)]
+pub(crate) fn undo_for_tests(state: &AppState) -> impl FnOnce(&AppState) {
+    let kept = InForce::take(state);
+    move |state| kept.restore(state)
+}
+
 #[cfg(test)]
 mod tests {
     /// No reload of the takeover waives `config_file_mismatch`: a file that is another
