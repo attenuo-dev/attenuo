@@ -375,7 +375,7 @@ async fn a_real_servers_store_is_imported() {
     assert_eq!(report["verify"]["ok"], true, "{report}");
     assert_eq!(report["pruned_through"], 100);
     let tables = report["tables"].as_array().unwrap();
-    assert_eq!(tables.len(), 22);
+    assert_eq!(tables.len(), 26);
     for t in tables {
         assert!(
             t["rows"].as_u64().unwrap() > 0,
