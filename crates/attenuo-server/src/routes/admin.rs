@@ -2182,7 +2182,9 @@ pub async fn audit_export(
 /// `attenuo-audit-export-v2`, byte for byte as before tenants; the export of any other chain
 /// (a tenant's, or the platform's at `GET /admin/platform/audit/export`) is format
 /// `attenuo-audit-export-v3`, whose header names the chain and its form as the store holds it
-/// (`chain`: `tenant`, `genesis_version`, `base_seq`, `v2_from_seq`), read with the head.
+/// (`chain`: `tenant`, `genesis_version`, `base_seq`, `v2_from_seq`), read with the head. An
+/// export of any chain whose range `from..=to` holds a sealed entry is format
+/// `attenuo-audit-export-v4`, filtered or not.
 pub(crate) async fn audit_export_in(
     state: Arc<AppState>,
     tenant: ChainView,
@@ -2256,19 +2258,25 @@ pub(crate) async fn audit_export_in(
     let exported_at = state.now().format(&Rfc3339).map_err(ApiError::internal)?;
     // From the first retained seq, the header carries the anchor that seq continues from.
     let header_anchor = anchor.filter(|a| from == a.through_seq + 1);
-    let header = attenuo_audit::header_line(
-        &attenuo_audit::ExportHeader::new_in(&chain, from, to, exported_at)
-            .with_filter(filter.clone())
-            .with_anchor(header_anchor),
-    );
+    // The format goes by the stored rows of the range, whatever the filter leaves of them. The
+    // header goes out first, so they are asked before a line is sent.
+    let sealed = tenant
+        .blocking(&state, move |_, tenant| tenant.audit.holds_sealed(from, to))
+        .await?;
+    let header = attenuo_audit::ExportHeader::new_in(&chain, from, to, exported_at)
+        .with_sealed(sealed)
+        .with_filter(filter.clone())
+        .with_anchor(header_anchor);
+    let line = attenuo_audit::header_line(&header);
 
     let floor = header_anchor_floor;
-    let first = stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(header)) });
+    let first = stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(line)) });
     let rest = stream::unfold(
         (state, ExportPhase::Entries { next: from }),
         move |(state, phase)| {
             let filter = filter.clone();
             let tenant = tenant.clone();
+            let header = header.clone();
             async move {
                 match phase {
                     ExportPhase::Done => None,
@@ -2302,6 +2310,11 @@ pub(crate) async fn audit_export_in(
                                     Err(why)
                                 }
                                 _ => Ok(entries),
+                            })
+                            // Never a file whose header does not say what its lines are.
+                            .and_then(|entries| {
+                                header.admits(&entries).map_err(|e| e.to_string())?;
+                                Ok(entries)
                             });
                         match page {
                             Err(e) => {

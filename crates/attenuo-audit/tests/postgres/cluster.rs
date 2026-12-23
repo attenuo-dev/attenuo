@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use attenuo_audit::postgres::lead_for_tests;
 use attenuo_audit::{
-    Approval, ApprovalMethod, ApprovalState, ApprovalStore, Approver, AuditError,
+    Approval, ApprovalMethod, ApprovalState, ApprovalStore, Approver, AuditEntry, AuditError,
     AuditExportCursors, AuditLog, AuditRetention, AuditSink, ChainOptions, ChangeUnit,
     ConsoleAccountStore, ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore,
     EntryFilter, ExportProgress, ExportSinkSpec, ExportStart, Fence, Holder, HopLimit, IssuedLease,
@@ -910,6 +910,8 @@ const CLASSES: &[(&str, &str, Fenced)] =
         ("AuditLog", "checkpoints_before", Read),
         ("AuditLog", "checkpoint_covering", Read),
         ("AuditLog", "verify_chain_signed", Read),
+        ("AuditLog", "open_entry", Plain("reads no row of the log")),
+        ("AuditLog", "holds_sealed", Read),
         ("AuditLog", "range_filtered", Read),
         ("AuditLog", "entries_matching", Read),
         ("AuditLog", "entry_at", Read),
@@ -1507,6 +1509,8 @@ fn call(
         ("AuditLog", "checkpoints_before") => unit(log.checkpoints_before(10, 10)),
         ("AuditLog", "checkpoint_covering") => unit(log.checkpoint_covering(1)),
         ("AuditLog", "verify_chain_signed") => unit(log.verify_chain_signed(keys)),
+        ("AuditLog", "open_entry") => unit(log.open_entry(&AuditEntry::next(None, record(1)))),
+        ("AuditLog", "holds_sealed") => unit(log.holds_sealed(1, 10)),
         ("AuditLog", "range_filtered") => unit(log.range_filtered(1, 10, &rf, 10)),
         ("AuditLog", "entries_matching") => {
             unit(log.entries_matching(1, 10, &EntryFilter::default(), Order::Ascending, 10))

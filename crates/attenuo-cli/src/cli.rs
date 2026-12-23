@@ -1449,6 +1449,7 @@ pub(crate) enum AuditCmd {
     /// as one log: each file must verify, and each must link to the next (contiguous seqs,
     /// the next file's first `prev_hash` is this file's last entry hash, this file ends at a
     /// checkpoint, and a header anchor in the next file, if present, names this file's end).
+    /// The record id of a sealed entry must be on no other entry of any of the files.
     /// It reports where the set starts: from genesis, right after a prune, or at a later seq
     /// whose earlier entries are not covered.
     Verify {

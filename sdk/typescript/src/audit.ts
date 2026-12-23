@@ -26,7 +26,9 @@
  *
  * An export of the default chain has a header of format `attenuo-audit-export-v2`. An export of
  * a tenant's chain or of the platform chain has one of format `attenuo-audit-export-v3`, whose
- * `chain` member names the chain and its form. Say which chain you expect with `tenant` or
+ * `chain` member names the chain and its form. An export of any chain whose range holds a sealed
+ * entry has one of format `attenuo-audit-export-v4`, with a `chain` member when the chain is not
+ * the default one; no released server writes it yet. Say which chain you expect with `tenant` or
  * `platform`: a file of another chain throws `ExportError`. A chain imported from another store
  * starts with a section that store signed, in the version 1 formats, and goes on with the
  * tenant's own rows, in the version 2 formats. Nothing signs the header, so give the source
@@ -36,7 +38,9 @@
  * ciphertext. Its hash, its link, its clear header and the checkpoints over it are checked
  * without the key, and `sealedEntries` counts such entries. What is sealed in them is not
  * checked. After a sealed entry only the few clear records that say nothing of a call may
- * follow; any other clear entry there fails the chain walk.
+ * follow; any other clear entry there fails the chain walk. So does the second entry with the
+ * record id of a sealed one: a sealed record is in a log once. `verifyExports` looks for that in
+ * all its files together, since a server cannot see that an entry is the copy of one it has pruned.
  *
  * A file that fails verification gives a report with `ok: false`; a file that cannot be read as
  * an export at all (no header, the wrong format, a filtered export, a line that is not JSON)
@@ -75,6 +79,12 @@ export const EXPORT_FORMAT = "attenuo-audit-export-v2";
  * chain. Its `chain` member names the chain and its form.
  */
 export const EXPORT_FORMAT_V3 = "attenuo-audit-export-v3";
+/**
+ * Value of the header's `format` member in an export of any chain whose range holds a sealed
+ * entry. It has a `chain` member when the chain is not the default one. No released server writes
+ * it yet.
+ */
+export const EXPORT_FORMAT_V4 = "attenuo-audit-export-v4";
 /** Value of a shipped checkpoint's `format` member. */
 export const SHIPPED_FORMAT = "attenuo-shipped-checkpoint-v1";
 /** The tool of a prune's own audit record. */
@@ -123,22 +133,25 @@ export interface BadAnchor {
   reason: string;
 }
 
-/** Why two files given in a row to `verifyExports` do not form one log. */
+/** Why the files given to `verifyExports` do not form one log. */
 export interface LinkProblem {
   /** Index of the earlier file, from 0, in the order given. */
   earlier: number;
-  /** Index of the later file (`earlier + 1`). */
+  /**
+   * Index of the later file: the next one, but for a record id that is on two entries, which may
+   * be in any two files, or both in one (`later` is `earlier` then).
+   */
   later: number;
   reason: string;
 }
 
 /** The verdict of `verifyExports`. */
 export interface ExportsReport {
-  /** Every file verifies and every pair of neighbours links. */
+  /** Every file verifies and all of them link. */
   ok: boolean;
   /** Each file's own report, in the order given. */
   files: ExportReport[];
-  /** Each pair of neighbouring files that does not link. */
+  /** Each pair of files that does not link. */
   links: LinkProblem[];
   /** The first file starts at seq 1 with the genesis `prev_hash`. */
   fromGenesis: boolean;
@@ -454,10 +467,11 @@ export async function verifyExport(
  * later file's first `prev_hash` is the earlier file's last entry hash, the earlier file has a
  * checkpoint at its last seq naming that hash, and an anchor in the later file's header, if
  * present, names the earlier file's end, and no entry is in the clear after a sealed entry of an
- * earlier file, but the few records that may be. `fromGenesis` and `fromAnchor` say where the set
- * starts: neither is set when the first file starts at a later seq without an anchor, so
- * entries before it are not covered. The options apply to every file, and the files must name one
- * chain in one form.
+ * earlier file, but the few records that may be. Over all the files, the record id of a sealed
+ * entry is on no other entry; the first entry of each file that repeats one is reported.
+ * `fromGenesis` and `fromAnchor` say where the set starts: neither is set when the first file
+ * starts at a later seq without an anchor, so entries before it are not covered. The options apply
+ * to every file, and the files must name one chain in one form.
  *
  * Throws `ExportError` for an empty list, and for a bare string or `Uint8Array` (pass an array
  * of sources).
@@ -591,6 +605,57 @@ async function linkProblems(parsed: Parsed[]): Promise<LinkProblem[]> {
       );
     }
   }
+  out.push(...repeatedIds(parsed.map((p) => p.entries)));
+  return out;
+}
+
+/**
+ * The record ids that are on a sealed entry, each with whether an entry with it was passed. An id
+ * that is only on entries in the clear is not looked at.
+ */
+class SealedIds {
+  readonly #passed = new Map<unknown, boolean>();
+
+  constructor(files: Entry[][]) {
+    for (const entries of files) {
+      for (const e of entries) if (isSealed(e.record)) this.#passed.set(e.record.id, false);
+    }
+  }
+
+  /**
+   * Whether `e` has the record id of an entry passed before, one of all that have the id being
+   * sealed. Asked of every entry once, in order.
+   */
+  repeats(e: Entry): boolean {
+    const passed = this.#passed.get(e.record.id);
+    if (passed === undefined) return false;
+    this.#passed.set(e.record.id, true);
+    return passed;
+  }
+}
+
+/**
+ * The first entry of each file whose record id an entry before it has too, one of all that have
+ * the id being sealed.
+ */
+function repeatedIds(files: Entry[][]): LinkProblem[] {
+  const ids = new SealedIds(files);
+  const out: LinkProblem[] = [];
+  for (const [later, entries] of files.entries()) {
+    // Every entry is asked: the later files need to know which ids were passed.
+    const again = entries.filter((e) => ids.repeats(e))[0];
+    if (again === undefined) continue;
+    const id = again.record.id;
+    const has = (e: Entry): boolean => e.record.id === id;
+    const earlier = files.findIndex((f) => f.some(has));
+    const seq = files[earlier]?.find(has)?.seq;
+    const places =
+      earlier === later
+        ? `seq ${seq} and seq ${again.seq} of the file`
+        : `seq ${seq} of the earlier file and seq ${again.seq} of the later one`;
+    const reason = `the record id ${String(id)} of a sealed entry is on two entries: ${places}`;
+    out.push({ earlier, later, reason });
+  }
   return out;
 }
 
@@ -650,6 +715,7 @@ async function verifyParsed(
   let lastOk: number | undefined;
   let firstBad: number | undefined;
   let sealedCount = 0;
+  const sealedIds = new SealedIds([entries]);
   let expectedSeq = startAnchor === undefined ? 1 : startAnchor.through_seq + 1;
   let expectedPrev = startAnchor === undefined ? genesisHash : startAnchor.through_hash;
   for (const [i, e] of entries.entries()) {
@@ -663,7 +729,8 @@ async function verifyParsed(
       e.prev_hash === expectedPrev &&
       namesItsChain(chain, e) &&
       (await hashMatches(e)) &&
-      (sealedCount === 0 || (await mayFollow(e)));
+      (sealedCount === 0 || (await mayFollow(e))) &&
+      !sealedIds.repeats(e);
     if (!good) {
       firstBad = e.seq;
       break;
@@ -1295,7 +1362,7 @@ function expectedChain(opts: VerifyExportOptions): string | undefined {
 
 const CHAIN_FIELDS = ["tenant", "genesis_version", "base_seq", "v2_from_seq"];
 
-/** The `chain` member of a v3 header, checked: a name and a form a store can hold. */
+/** The `chain` member of a header, checked: a name and a form a store can hold. */
 function headerChain(c: unknown): Chain {
   if (!isObj(c)) throw new ExportError("header: `chain` must be an object");
   for (const member of Object.keys(c)) {
@@ -1354,6 +1421,11 @@ function chainOf(header: Obj, name: string | undefined, keys: Keys): Chain {
           `verified as (verify it as that chain's: ${how})`,
       );
     }
+  } else if (name !== undefined && header.format === EXPORT_FORMAT_V4) {
+    throw new ExportError(
+      `a header of format \`${EXPORT_FORMAT_V4}\` without a \`chain\` member is of the default ` +
+        `chain, not of ${describeChain(chain)} it is to be verified as`,
+    );
   }
   if (keys.importedThrough !== undefined) {
     if (!isImported(chain)) {
@@ -1592,17 +1664,17 @@ function parse(text: string): Parsed {
       "the export has no header line; the header declares the range of entries the file holds",
     );
   }
-  return { header: checkHeader(header), entries, checkpoints };
+  return { header: checkHeader(header, entries), entries, checkpoints };
 }
 
-function checkHeader(h: unknown): Obj {
+function checkHeader(h: unknown, entries: Entry[]): Obj {
   if (!isObj(h)) throw new ExportError("the header must be an object");
   need(h, "header", { format: "str", exported_at: "str", from: "uint", to: "uint" });
   if (h.format === "attenuo-audit-export-v1") {
     throw new ExportError(
       "export format `attenuo-audit-export-v1` was written by an earlier attenuo whose entry " +
-        `hashes were not RFC 8785 canonical; this version verifies only \`${EXPORT_FORMAT}\` ` +
-        `and \`${EXPORT_FORMAT_V3}\` (export the log again with this version)`,
+        `hashes were not RFC 8785 canonical; this version verifies only \`${EXPORT_FORMAT}\`, ` +
+        `\`${EXPORT_FORMAT_V3}\` and \`${EXPORT_FORMAT_V4}\` (export the log again with this version)`,
     );
   }
   const named = h.chain !== undefined && h.chain !== null;
@@ -1621,10 +1693,21 @@ function checkHeader(h: unknown): Obj {
       );
     }
     headerChain(h.chain);
+  } else if (h.format === EXPORT_FORMAT_V4) {
+    // Without one it is the default chain's.
+    if (named) headerChain(h.chain);
   } else {
     throw new ExportError(
-      `unsupported export format \`${String(h.format)}\` (expected \`${EXPORT_FORMAT}\` or ` +
-        `\`${EXPORT_FORMAT_V3}\`)`,
+      `unsupported export format \`${String(h.format)}\` (expected \`${EXPORT_FORMAT}\`, ` +
+        `\`${EXPORT_FORMAT_V3}\` or \`${EXPORT_FORMAT_V4}\`)`,
+    );
+  }
+  const sealed = entries.find((e) => isSealed(e.record));
+  if (sealed !== undefined && h.format !== EXPORT_FORMAT_V4) {
+    throw new ExportError(
+      `the entry at seq ${sealed.seq} is sealed, and a file of format \`${h.format}\` holds no ` +
+        "sealed entry: an export of a range with one is of format " +
+        `\`${EXPORT_FORMAT_V4}\``,
     );
   }
   if (h.filter !== undefined && h.filter !== null) {

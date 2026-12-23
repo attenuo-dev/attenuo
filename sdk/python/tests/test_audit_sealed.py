@@ -29,7 +29,9 @@ from attenuo.audit import (
 
 GOLDEN = Path(__file__).resolve().parents[3] / "testdata" / "sealed-logs"
 # Without the shared files this module fails to load: a skip would hide that nothing was checked.
-CASES: list[dict[str, Any]] = json.loads((GOLDEN / "verdicts.json").read_text())["cases"]
+VERDICTS: dict[str, Any] = json.loads((GOLDEN / "verdicts.json").read_text())
+CASES: list[dict[str, Any]] = VERDICTS["cases"]
+SETS: list[dict[str, Any]] = VERDICTS["sets"]
 RULE: dict[str, Any] = json.loads((GOLDEN / "clear-after-sealed.json").read_text())
 JWKS: dict[str, Any] = json.loads((GOLDEN / "jwks.json").read_text())
 
@@ -45,7 +47,8 @@ def lines(file: str, *replace: tuple[str, str], drop: tuple[int, ...] = ()) -> l
 
 
 def test_the_shared_files_hold_every_case() -> None:
-    assert len(CASES) > 40
+    assert len(CASES) > 60
+    assert len(SETS) > 6
     assert len(RULE["cases"]) > 60
 
 
@@ -69,7 +72,12 @@ def test_each_shared_verdict_is_the_one_of_the_rust_verifier(case: dict[str, Any
         with pytest.raises(ExportError) as e:
             run()
         # A `null` member is refused by its type here, and by its spelling in Rust.
-        for why in ("not a sealed envelope: ", "unknown sealed format"):
+        for why in (
+            "not a sealed envelope: ",
+            "unknown sealed format",
+            "is sealed, and a file of format",
+            "without a `chain` member is of the default chain",
+        ):
             if why in case["error"]:
                 assert str(e.value).endswith(case["error"].removeprefix("invalid audit export: "))
         return
@@ -78,6 +86,19 @@ def test_each_shared_verdict_is_the_one_of_the_rust_verifier(case: dict[str, Any
     want = {"sealed_entries": 0, **case["report"]}
     assert got == want
     assert (chain and chain["tenant"]) == case["chain"]
+
+
+@pytest.mark.parametrize("files", SETS, ids=[s["name"] for s in SETS])
+def test_each_shared_set_of_files_is_judged_as_in_rust(files: dict[str, Any]) -> None:
+    texts = [
+        lines(f["file"], *map(tuple, f["replace"]), drop=tuple(f["drop_lines"]))
+        for f in files["files"]
+    ]
+    got = verify_exports(texts, checkpoint_public_keys=JWKS)
+    reports = [{"ok": f.ok, "first_bad_seq": f.first_bad_seq} for f in got.files]
+    assert reports == files["reports"]
+    assert [asdict(p) for p in got.links] == files["links"]
+    assert got.ok is (all(f["ok"] for f in files["reports"]) and not files["links"])
 
 
 def follows_a_sealed_entry(record: dict[str, Any]) -> bool:

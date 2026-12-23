@@ -292,8 +292,8 @@ pub(crate) trait CheckpointTx: ChainTx {
     /// A store fault.
     fn newest_anchor(&mut self) -> Result<Option<StoredAnchor>, AuditError>;
 
-    /// The first sealed entry in `(after, through]`, if any. Asked through [`first_sealed`],
-    /// which reads the store's reader version first.
+    /// The first sealed entry in `(after, through]`, if any. Asked through [`first_sealed`] or
+    /// [`look_for_sealed`], which read the store's reader version first.
     ///
     /// # Errors
     ///
@@ -317,6 +317,68 @@ pub(crate) fn first_sealed<T: CheckpointTx + ?Sized>(
         return Ok(None);
     }
     tx.first_sealed_row(after, through)
+}
+
+/// The most rows one step of [`holds_sealed`] looks at.
+const SEALED_LOOK_ROWS: u64 = 10_000;
+
+/// What one step of [`holds_sealed`] found ([`look_for_sealed`]).
+pub(crate) enum SealedLook {
+    /// The answer for the whole range.
+    Answer(bool),
+    /// None in the rows after this seq; those through it are still to be looked at.
+    Through(u64),
+}
+
+/// One step of [`holds_sealed`], in one transaction: the newest rows of `from..=through` that
+/// the chain holds, at most [`SEALED_LOOK_ROWS`] of them.
+///
+/// # Errors
+///
+/// A store fault.
+pub(crate) fn look_for_sealed<T: CheckpointTx + ?Sized>(
+    tx: &mut T,
+    from: u64,
+    through: u64,
+) -> Result<SealedLook, AuditError> {
+    if tx.min_reader_version()? < attenuo_core::RECORD_FORMAT_SEALED {
+        return Ok(SealedLook::Answer(false));
+    }
+    let through = through.min(tx.head_link()?.0);
+    let before = from.saturating_sub(1);
+    let after = before.max(through.saturating_sub(SEALED_LOOK_ROWS));
+    if after >= through {
+        return Ok(SealedLook::Answer(false));
+    }
+    Ok(if tx.first_sealed_row(after, through)?.is_some() {
+        SealedLook::Answer(true)
+    } else if after <= before {
+        SealedLook::Answer(false)
+    } else {
+        SealedLook::Through(after)
+    })
+}
+
+/// Whether `from..=through` holds a sealed entry, a step at a time from its end, each `step` in
+/// a transaction of its own ([`look_for_sealed`] with the seq the step gets): a long range in
+/// the clear holds no connection and no snapshot for the whole look. The rows of a chain do not
+/// change, so the steps say one thing together. Past the first sealed entry of a chain nearly
+/// every entry is sealed, so the end of the range answers soonest.
+///
+/// # Errors
+///
+/// Those of `step`.
+pub(crate) fn holds_sealed(
+    through: u64,
+    mut step: impl FnMut(u64) -> Result<SealedLook, AuditError>,
+) -> Result<bool, AuditError> {
+    let mut through = through;
+    loop {
+        match step(through)? {
+            SealedLook::Answer(holds) => return Ok(holds),
+            SealedLook::Through(seq) => through = seq,
+        }
+    }
 }
 
 /// Who answers for the sealed entries under a checkpoint that is owed.
