@@ -28,7 +28,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use attenuo_audit::seal::{Cell, SealError, TagField, ValueEnvelope};
-use attenuo_audit::value_seal::{ReadySealer, TenantSealer, ValueTag};
+use attenuo_audit::value_seal::{IndexTag, ReadySealer, TenantSealer, ValueTag};
 use attenuo_audit::{AuditError, SealingFault};
 use attenuo_core::TenantId;
 use zeroize::Zeroizing;
@@ -189,6 +189,20 @@ impl TenantSealer for RingSealer {
         self.ring
             .lookup_tags(field, value, fresh)
             .map_err(|e| self.fault("a lookup by tag", e))
+    }
+
+    fn lookup_each(&self, field: TagField, value: &str) -> Result<Vec<IndexTag>, AuditError> {
+        let found = self
+            .ring
+            .lookup_each(field, value)
+            .map_err(|e| self.fault("a lookup by tag", e))?;
+        Ok(found
+            .into_iter()
+            .map(|(ix, tag)| IndexTag {
+                tag: tag.map_err(|e| self.fault(format_args!("a tag under index key `{ix}`"), e)),
+                ix,
+            })
+            .collect())
     }
 }
 
