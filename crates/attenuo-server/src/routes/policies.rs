@@ -651,11 +651,18 @@ fn chain_and_call(req: &EvaluationRequest) -> Result<(DelegationChain, ToolCall)
 /// earlier time, so an expired token is accepted only if it was once a good token. The `exp`
 /// read from the unverified payload only picks the time; the signature check then covers it.
 ///
+/// That the token was good once is not enough when a key that signed it is trusted no more: a
+/// delegated key is trusted until a time of its own ([`VerifiedToken::trusted_until`]), and
+/// from then on whoever may have its private half could sign a token of any past time. The keys
+/// are therefore held to `now`, expired token or not.
+///
 /// # Errors
 ///
 /// The [`TokenError`] of the first verification when it fails for any reason other than expiry,
 /// [`TokenError::Expired`] when the payload's `exp` cannot be read, and the error of the second
-/// verification when the token was not a good token at that earlier time either.
+/// verification when the token was not a good token at that earlier time either;
+/// [`TokenError::UnknownKeyId`] when it was, and the key that signed its originating user is no
+/// longer trusted (the first verification says so of the key that signed the token).
 pub fn verify_allowing_expiry(
     verifier: &Verifier,
     token: &str,
@@ -667,9 +674,11 @@ pub fn verify_allowing_expiry(
             let at = unverified_exp(token)
                 .and_then(|exp| OffsetDateTime::from_unix_timestamp(exp - 1).ok())
                 .ok_or(TokenError::Expired)?;
-            verifier
-                .verify_ignoring_resources(token, at)
-                .map(|v| (v, true))
+            let v = verifier.verify_ignoring_resources(token, at)?;
+            if v.trusted_until.is_some_and(|until| now >= until) {
+                return Err(TokenError::UnknownKeyId(v.claims.ou_kid));
+            }
+            Ok((v, true))
         }
         Err(e) => Err(e),
     }
@@ -746,6 +755,62 @@ mod tests {
         let theirs = mint(&issuer(), now - Duration::hours(2));
         assert!(verify_allowing_expiry(&issuer().verifier(), &theirs, now).is_err());
         assert!(verify_allowing_expiry(&issuer().verifier(), "not.a.jwt", now).is_err());
+    }
+
+    /// An expired token is not taken when a key behind it is trusted no more: neither the one
+    /// that signed it nor, for a child a later key signed, the one that signed its user.
+    #[test]
+    fn an_expired_token_of_a_key_past_its_time_is_refused() {
+        let start = OffsetDateTime::from_unix_timestamp(1_780_000_000).unwrap();
+        let minutes = Duration::minutes;
+        let mut iss = issuer().with_delegated_tokens();
+        let mut use_key = |from: OffsetDateTime| {
+            let key = std::sync::Arc::new(attenuo_token::DelegatedKey::generate().unwrap());
+            let (to, until) = (from + minutes(10), from + minutes(30));
+            let certificate = iss
+                .certify(&key, "default", "node", from, to, until)
+                .unwrap();
+            iss.use_delegated_key(key, &certificate, "default", from)
+                .unwrap();
+            iss.issue_root(
+                OriginatingUser {
+                    subject: "alice".into(),
+                    issuer: "https://idp.example".into(),
+                    authenticated_at: from,
+                    attributes: Default::default(),
+                },
+                AgentId::new("planner"),
+                [Capability::new("github", "read_file")]
+                    .into_iter()
+                    .collect::<CapabilitySet>(),
+                Some(minutes(10)),
+                from,
+            )
+            .unwrap()
+        };
+        let root = use_key(start);
+        let _ = use_key(start + minutes(9));
+        let verifier = iss.verifier();
+        let child = iss
+            .exchange(
+                &root.token,
+                AgentId::new("coder"),
+                root.chain.hops[0].capabilities.clone(),
+                None,
+                start + minutes(9),
+            )
+            .unwrap();
+        // The first key is trusted for 30 minutes from the start, the second for 9 more.
+        for token in [&root.token, &child.token] {
+            let at = start + minutes(30);
+            let (_, expired) =
+                verify_allowing_expiry(&verifier, token, at - Duration::seconds(1)).unwrap();
+            assert!(expired);
+            assert!(matches!(
+                verify_allowing_expiry(&verifier, token, at),
+                Err(TokenError::UnknownKeyId(_))
+            ));
+        }
     }
 
     #[test]

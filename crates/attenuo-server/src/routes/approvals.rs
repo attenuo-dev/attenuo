@@ -50,6 +50,7 @@ use attenuo_core::{
     ApprovalInfo, Decision, DecisionRecord, LeaseId, RecordKind, ToolCall,
     REASON_APPROVAL_DECLINED, REASON_APPROVAL_GRANTED,
 };
+use attenuo_token::{IssuedApproval, TokenError};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
@@ -243,7 +244,7 @@ pub fn approval_token(
     a: &Approval,
     now: OffsetDateTime,
 ) -> Option<String> {
-    token_with(a, now, |grant| issuer.issue_approval(grant))
+    token_with(a, now, |grant| issuer.issue_approval_at(grant, now)).map(|t| t.token)
 }
 
 /// As [`approval_token`], with the token of the grant from `sign`, which is asked only for an
@@ -251,8 +252,8 @@ pub fn approval_token(
 fn token_with(
     a: &Approval,
     now: OffsetDateTime,
-    sign: impl FnOnce(&attenuo_token::ApprovalGrant<'_>) -> Result<String, attenuo_token::TokenError>,
-) -> Option<String> {
+    sign: impl FnOnce(&attenuo_token::ApprovalGrant<'_>) -> Result<IssuedApproval, TokenError>,
+) -> Option<IssuedApproval> {
     if a.state != ApprovalState::Granted || a.is_expired(now) {
         return None;
     }
@@ -278,7 +279,10 @@ fn token_with(
     }
 }
 
-/// [`approval_json`] plus `approval_token` while the approval is granted and unexpired.
+/// [`approval_json`] plus `approval_token` while the approval is granted and unexpired. A token
+/// that ends before the approval does (a delegated key signs none that outlives it) brings
+/// `approval_token_expires_at`: the same request then gets a new one, so the approval's own
+/// `expires_at` would mislead.
 fn approval_body(tenant: &TenantState, a: &Approval, now: OffsetDateTime) -> Value {
     let mut v = approval_json(a, now);
     // An approval held after a change to it was not recorded gets no token: no call could
@@ -292,7 +296,11 @@ fn approval_body(tenant: &TenantState, a: &Approval, now: OffsetDateTime) -> Val
         tenant.approval_tokens.get_or_sign(&keys, grant, now)
     });
     if let Some(t) = token {
-        v["approval_token"] = json!(t);
+        v["approval_token"] = json!(t.token);
+        // The token has whole seconds, so only a full one less is an earlier end.
+        if t.expires_at.unix_timestamp() < a.expires_at.unix_timestamp() {
+            v["approval_token_expires_at"] = json!(fmt(t.expires_at));
+        }
     }
     v
 }

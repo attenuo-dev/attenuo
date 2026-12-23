@@ -203,7 +203,11 @@ impl ServerAuthorizer {
                 true,
             ));
         }
-        let VerifiedToken { chain, claims } = verifier
+        let VerifiedToken {
+            chain,
+            claims,
+            trusted_until,
+        } = verifier
             .verify_ignoring_resources(token, now)
             .map_err(|e| {
                 if crate::error::is_expiry(&e) {
@@ -216,7 +220,11 @@ impl ServerAuthorizer {
         // (SR-46). Larger tokens are verified on every call.
         let claims = Arc::new(claims);
         if token.len() <= VERIFIED_TOKEN_MAX_BYTES {
-            self.verified.insert(key, Arc::clone(&claims), now);
+            let kept = KeptToken {
+                claims: Arc::clone(&claims),
+                trusted_until,
+            };
+            self.verified.insert(key, kept, now);
         }
         Ok((
             Verified {
@@ -312,13 +320,31 @@ pub const VERIFIED_TOKEN_MAX_BYTES: usize = 16 * 1024;
 /// and the token's bytes are what was signed. The only
 /// time-dependent checks are expiry, so a cache hit re-runs `validate_at(now)` (every hop's
 /// expiry, which includes the token's `exp`, the last hop's) and nothing is cached for a token
-/// that failed. Lease revocation is unaffected: leases are checked on every call.
+/// that failed. One more time is not the token's: a delegated key is trusted until its
+/// `verify_until` ([`attenuo_token::delegation`]), so an entry is not used from that time of
+/// its keys on, whatever the token's own expiry says ([`KeptToken`]). Lease revocation is
+/// unaffected: leases are checked on every call.
 ///
 /// Bounded: when full, expired chains are dropped, and if that frees nothing the map is
 /// cleared (the next calls simply verify again).
 pub(super) struct VerifiedTokens {
-    pub(super) chains: Mutex<HashMap<[u8; 32], Arc<Claims>>>,
+    pub(super) chains: Mutex<HashMap<[u8; 32], KeptToken>>,
     capacity: usize,
+}
+
+/// A verified token, as [`VerifiedTokens`] keeps it.
+#[derive(Clone)]
+pub(super) struct KeptToken {
+    pub(super) claims: Arc<Claims>,
+    /// [`VerifiedToken::trusted_until`]: from then on the entry is not used.
+    pub(super) trusted_until: Option<OffsetDateTime>,
+}
+
+impl KeptToken {
+    /// Whether the keys that verified the token are trusted at `now`.
+    fn keys_trusted(&self, now: OffsetDateTime) -> bool {
+        self.trusted_until.is_none_or(|until| now < until)
+    }
 }
 
 impl VerifiedTokens {
@@ -343,22 +369,24 @@ impl VerifiedTokens {
     /// The cached claims, if their chain is still valid at `now`.
     fn get(&self, key: &[u8; 32], now: OffsetDateTime, max_depth: usize) -> Option<Arc<Claims>> {
         let chains = self.chains.lock().ok()?;
-        let claims = chains.get(key)?;
-        claims.chain.validate_at(now, max_depth).ok()?;
-        Some(Arc::clone(claims))
+        let kept = chains.get(key).filter(|k| k.keys_trusted(now))?;
+        kept.claims.chain.validate_at(now, max_depth).ok()?;
+        Some(Arc::clone(&kept.claims))
     }
 
-    pub(super) fn insert(&self, key: [u8; 32], claims: Arc<Claims>, now: OffsetDateTime) {
+    pub(super) fn insert(&self, key: [u8; 32], token: KeptToken, now: OffsetDateTime) {
         let Ok(mut chains) = self.chains.lock() else {
             return;
         };
         if chains.len() >= self.capacity {
-            chains.retain(|_, c| c.chain.hops.iter().all(|h| h.expires_at > now));
+            chains.retain(|_, k| {
+                k.keys_trusted(now) && k.claims.chain.hops.iter().all(|h| h.expires_at > now)
+            });
             if chains.len() >= self.capacity {
                 chains.clear();
             }
         }
-        chains.insert(key, claims);
+        chains.insert(key, token);
     }
 }
 
