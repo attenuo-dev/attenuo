@@ -157,15 +157,17 @@ pub enum KeyLoadError {
     /// The tenant's chain could not be judged against the rollback reference under the keys
     /// read, so they are not put in force (`tenant_chain_unjudged`; Postgres).
     Unjudged(Unjudged),
-    /// Keys read for a tenant whose keys this node could not read at its takeover, while the
-    /// digests in force still name the keys the last leader enforced for it: keys of another
+    /// Keys read for a tenant that is held to its last keys: this node could not read them at
+    /// its takeover while the digests in force still name the ones the last leader enforced,
+    /// or the tenant was turned off with keys in force and is on again. Keys of another
     /// digest are not put in force by a reload (`tenant_keys_not_in_force`). Only a takeover
     /// an operator accepts them at puts them in force.
     NotInForce(String),
     /// The tenant was brought in by `attenuo tenant import`, and is held: its keys hold a key
     /// of the store it was imported from (`tenant_key_imported`), or its import records are
-    /// not written or do not agree with its import marker (`tenant_import_pending`,
-    /// `tenant_import_mismatch`, `tenant_import_unrecorded`). The code, then why with the
+    /// not written or do not agree with its import marker, or the platform's config does not
+    /// pin that marker (`tenant_import_pending`, `tenant_import_mismatch`,
+    /// `tenant_import_unrecorded`, `tenant_import_unpinned`). The code, then why with the
     /// digest of the keys read (none for `tenant_key_imported`, whose keys are refused as
     /// another's).
     Import(&'static str, Unjudged),
@@ -434,7 +436,13 @@ impl KeySource {
         generate: bool,
     ) -> Result<Issuer, KeyLoadError> {
         match self.dir_of(tenant) {
-            Some(dir) => self.load_files(&dir, config, generate),
+            Some(dir) => {
+                if generate {
+                    self.make_files(&dir, &config, "tenant")?;
+                }
+                self.read_files(&dir, config)?
+                    .ok_or_else(|| self.no_signing_file(&dir))
+            }
             None => {
                 let section = self.vault_section(tenant)?;
                 crate::state::external_issuer(config, &section, metrics)
@@ -454,52 +462,108 @@ impl KeySource {
         let Some(dir) = self.dir_of(tenant) else {
             return self.load(tenant, config, metrics, false);
         };
-        if dir.join(SIGNING_FILE).exists() {
-            return self.load_files(&dir, config, false);
-        }
-        let file_error = |e: KeyFileError| {
-            let shown = self.scrub(&e.to_string());
-            KeyLoadError::File(e, shown)
+        let Some(opened) = self.open_dir(&dir)? else {
+            return Ok(Issuer::generate(config));
         };
-        let previous = previous_files(&dir.join(PREVIOUS_DIR)).map_err(file_error)?;
+        let signing = read_signing(&opened, &dir).map_err(|e| self.file_error(e))?;
+        let previous = read_previous(&opened, &dir).map_err(|e| self.file_error(e))?;
+        self.same_dir(&dir, &opened)?;
+        if let Some(signing) = signing {
+            return KeyFiles { signing, previous }
+                .issuer(config)
+                .map_err(|e| self.file_error(e));
+        }
         let issuer = Issuer::generate(config);
         let seen = vec![(issuer.key_id(), dir.join(SIGNING_FILE))];
-        crate::issuer_keys::trust_key_files(issuer, seen, &previous).map_err(file_error)
+        crate::issuer_keys::trust_key_pems(issuer, seen, &previous).map_err(|e| self.file_error(e))
     }
 
-    fn load_files(
+    /// `e` with every path under the keys directory shown as `<keys>/...`.
+    fn file_error(&self, e: KeyFileError) -> KeyLoadError {
+        let shown = self.scrub(&e.to_string());
+        KeyLoadError::File(e, shown)
+    }
+
+    /// The refusal of the key directory `dir`, or of a file made in it at `path`, for `why`.
+    fn unreadable(&self, path: &Path, why: String) -> KeyLoadError {
+        self.file_error(KeyFileError::Unreadable {
+            path: path.to_path_buf(),
+            why,
+        })
+    }
+
+    /// What a load says when `dir` holds no signing key file.
+    fn no_signing_file(&self, dir: &Path) -> KeyLoadError {
+        // "No such file", as the system says it.
+        let missing = std::io::Error::from_raw_os_error(2);
+        self.unreadable(&dir.join(SIGNING_FILE), missing.to_string())
+    }
+
+    /// The key directory `dir` of a tenant or of the platform, open and checked
+    /// ([`check_key_dir`]); `None` when there is none.
+    fn open_dir(&self, dir: &Path) -> Result<Option<OpenKeyDir>, KeyLoadError> {
+        if let Err(e) = std::fs::symlink_metadata(dir) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+        }
+        check_key_dir(dir)
+            .map(Some)
+            .map_err(|e| self.unreadable(dir, e.to_string()))
+    }
+
+    /// The path `dir` still names the directory the files were read from.
+    fn same_dir(&self, dir: &Path, opened: &OpenKeyDir) -> Result<(), KeyLoadError> {
+        #[cfg(test)]
+        meanwhile::run();
+        same_key_dir(dir, opened.id()).map_err(|e| self.unreadable(dir, e.to_string()))
+    }
+
+    /// The issuer of the key files in `dir`, a tenant's or the platform's, each read through
+    /// the directory as it was checked ([`check_key_dir`], [`read_signing`],
+    /// [`read_previous`]). `None` when there is no signing key file, or no directory.
+    fn read_files(&self, dir: &Path, config: IssuerConfig) -> Result<Option<Issuer>, KeyLoadError> {
+        let Some(opened) = self.open_dir(dir)? else {
+            return Ok(None);
+        };
+        let Some(signing) = read_signing(&opened, dir).map_err(|e| self.file_error(e))? else {
+            return Ok(None);
+        };
+        let previous = read_previous(&opened, dir).map_err(|e| self.file_error(e))?;
+        self.same_dir(dir, &opened)?;
+        KeyFiles { signing, previous }
+            .issuer(config)
+            .map(Some)
+            .map_err(|e| self.file_error(e))
+    }
+
+    /// Make a signing key in `dir` when it holds none, the directory first ([`make_key_dir`]):
+    /// a new Ed25519 key with mode 0600 that never replaces a file already there
+    /// ([`write_key_file`]). `whose` names it in the log.
+    fn make_files(
         &self,
         dir: &Path,
-        config: IssuerConfig,
-        generate: bool,
-    ) -> Result<Issuer, KeyLoadError> {
-        let file_error = |e: KeyFileError| {
-            let shown = self.scrub(&e.to_string());
-            KeyLoadError::File(e, shown)
-        };
+        config: &IssuerConfig,
+        whose: &str,
+    ) -> Result<(), KeyLoadError> {
         let signing = dir.join(SIGNING_FILE);
-        if generate && !signing.exists() {
-            make_private_dir(dir).map_err(|e| {
-                file_error(KeyFileError::Unreadable {
-                    path: dir.to_path_buf(),
-                    why: e.to_string(),
-                })
-            })?;
-            let issuer = Issuer::generate(config.clone());
-            crate::state::write_private_key(&signing, &issuer.private_key_pem()).map_err(|e| {
-                file_error(KeyFileError::Unreadable {
-                    path: signing.clone(),
-                    why: format!("{e:#}"),
-                })
-            })?;
-            tracing::info!(
+        make_key_dir(dir).map_err(|e| self.unreadable(dir, e.to_string()))?;
+        if signing.exists() {
+            return Ok(());
+        }
+        let issuer = Issuer::generate(config.clone());
+        let pem = zeroize::Zeroizing::new(issuer.private_key_pem());
+        match write_key_file(&signing, &pem) {
+            Ok(()) => tracing::info!(
                 key = %self.scrub(&signing.display().to_string()),
                 kid = %issuer.key_id(),
-                "generated a new tenant signing key"
-            );
+                "made a new signing key: {whose}"
+            ),
+            // Made meanwhile: the key there is the one the caller reads.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(self.unreadable(&signing, e.kind().to_string())),
         }
-        let previous = previous_files(&dir.join(PREVIOUS_DIR)).map_err(file_error)?;
-        crate::issuer_keys::read_key_files_blocking(config, &signing, &previous).map_err(file_error)
+        Ok(())
     }
 }
 
@@ -517,15 +581,10 @@ impl KeySource {
         config: IssuerConfig,
     ) -> Option<Result<Option<IssuerKeys>, KeyLoadError>> {
         let dir = self.dir_of(tenant)?;
-        let signing = dir.join(SIGNING_FILE);
-        if let Err(e) = std::fs::symlink_metadata(&signing) {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                return Some(Ok(None));
-            }
-        }
-        Some(self.load_files(&dir, config, false).and_then(|issuer| {
-            IssuerKeys::new(issuer)
-                .map(Some)
+        Some(self.read_files(&dir, config).and_then(|issuer| {
+            issuer
+                .map(IssuerKeys::new)
+                .transpose()
                 .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
         }))
     }
@@ -569,33 +628,11 @@ impl KeySource {
         metrics: &Arc<Metrics>,
     ) -> Result<Option<IssuerKeys>, KeyLoadError> {
         let platform = TenantId::platform();
-        let dir_error = |dir: &Path, e: std::io::Error| {
-            let e = KeyFileError::Unreadable {
-                path: dir.to_path_buf(),
-                why: e.to_string(),
-            };
-            let shown = self.scrub(&e.to_string());
-            KeyLoadError::File(e, shown)
-        };
         let issuer = match self.dir_of(&platform) {
-            Some(dir) => {
-                if let Err(e) = std::fs::symlink_metadata(&dir) {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        return Ok(None);
-                    }
-                }
-                let opened = check_platform_dir(&dir).map_err(|e| dir_error(&dir, e))?;
-                let file_error = |e: KeyFileError| {
-                    let shown = self.scrub(&e.to_string());
-                    KeyLoadError::File(e, shown)
-                };
-                let Some(read) = read_platform_files(&opened, &dir).map_err(file_error)? else {
-                    return Ok(None);
-                };
-                // The path still names the directory the files were read from.
-                same_platform_dir(&dir, opened.id()).map_err(|e| dir_error(&dir, e))?;
-                read.issuer(config).map_err(file_error)?
-            }
+            Some(dir) => match self.read_files(&dir, config)? {
+                Some(issuer) => issuer,
+                None => return Ok(None),
+            },
             None => self.load(&platform, config, metrics, false)?,
         };
         IssuerKeys::new(issuer)
@@ -625,37 +662,7 @@ impl KeySource {
                     .into(),
             ));
         };
-        let file_error = |path: &Path, e: std::io::Error| {
-            let e = KeyFileError::Unreadable {
-                path: path.to_path_buf(),
-                why: e.kind().to_string(),
-            };
-            let shown = self.scrub(&e.to_string());
-            KeyLoadError::File(e, shown)
-        };
-        make_platform_dir(&dir).map_err(|e| {
-            let e = KeyFileError::Unreadable {
-                path: dir.clone(),
-                why: e.to_string(),
-            };
-            let shown = self.scrub(&e.to_string());
-            KeyLoadError::File(e, shown)
-        })?;
-        let signing = dir.join(SIGNING_FILE);
-        if !signing.exists() {
-            let issuer = Issuer::generate(config.clone());
-            let pem = zeroize::Zeroizing::new(issuer.private_key_pem());
-            match write_key_file(&signing, &pem) {
-                Ok(()) => tracing::info!(
-                    key = %self.scrub(&signing.display().to_string()),
-                    kid = %issuer.key_id(),
-                    "made the platform chain's signing key"
-                ),
-                // Made meanwhile: the key there is the one read below.
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(file_error(&signing, e)),
-            }
-        }
+        self.make_files(&dir, &config, "the platform chain's")?;
         self.read_platform(config, metrics)?.ok_or_else(|| {
             KeyLoadError::Signer("the platform chain's key could not be read back".into())
         })
@@ -694,11 +701,11 @@ fn write_key_file(path: &Path, pem: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The platform key's directory `dir`, made with its missing parents (each with mode 0700)
-/// when it is not there, and checked ([`check_platform_dir`]). Each directory made is synced
-/// into its parent, so the directory that will hold the only copy of the key survives a power
-/// loss once the key is written into it and the first record that names the key is durable.
-fn make_platform_dir(dir: &Path) -> std::io::Result<()> {
+/// The key directory `dir`, a tenant's or the platform's, made with its missing parents (each
+/// with mode 0700) when it is not there, and checked ([`check_key_dir`]). Each directory made is
+/// synced into its parent, so the directory that will hold the only copy of the key survives a
+/// power loss once the key is written into it and the first record that names the key is durable.
+fn make_key_dir(dir: &Path) -> std::io::Result<()> {
     let mut missing = Vec::new();
     let mut at = Some(dir);
     while let Some(d) = at {
@@ -727,7 +734,7 @@ fn make_platform_dir(dir: &Path) -> std::io::Result<()> {
             }
         }
     }
-    check_platform_dir(dir).map(drop)
+    check_key_dir(dir).map(drop)
 }
 
 /// Sync the directory `dir`, so the entries made in it are durable.
@@ -759,27 +766,51 @@ pub(crate) mod synced {
     }
 }
 
-/// The directory a platform key directory check found: its device and inode, read from the
+/// Tests: what this thread does once, after the key files of a directory are read and before
+/// its path is compared again.
+#[cfg(test)]
+pub(crate) mod meanwhile {
+    use std::cell::RefCell;
+
+    type Step = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static STEP: RefCell<Option<Step>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn run() {
+        if let Some(step) = STEP.with(|s| s.borrow_mut().take()) {
+            step();
+        }
+    }
+
+    /// Do `step` at the next read of a key directory.
+    pub(crate) fn set(step: impl FnOnce() + 'static) {
+        STEP.with(|s| *s.borrow_mut() = Some(Box::new(step)));
+    }
+}
+
+/// The directory a key directory check found: its device and inode, read from the
 /// directory as it was opened. Compared again after the key files are read
-/// ([`same_platform_dir`]), so files read through a path that came to name another directory
+/// ([`same_key_dir`]), so files read through a path that came to name another directory
 /// meanwhile are refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PlatformDir {
+pub(crate) struct KeyDirId {
     dev: u64,
     ino: u64,
 }
 
-/// The platform key directory, open and checked ([`check_platform_dir`]): the key files are
-/// read through it, not by path.
+/// A key directory, of a tenant or of the platform, open and checked ([`check_key_dir`]): the
+/// key files are read through it, not by path.
 #[derive(Debug)]
-pub(crate) struct OpenPlatformDir {
+pub(crate) struct OpenKeyDir {
     #[cfg(unix)]
     file: std::fs::File,
-    id: PlatformDir,
+    id: KeyDirId,
 }
 
-impl OpenPlatformDir {
-    pub(crate) fn id(&self) -> PlatformDir {
+impl OpenKeyDir {
+    pub(crate) fn id(&self) -> KeyDirId {
         self.id
     }
 }
@@ -788,17 +819,18 @@ fn dir_refused(why: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::PermissionDenied, why)
 }
 
-/// Check the platform key directory `dir`: the key in it signs the platform chain, so no
-/// account but the server's and root may change what it holds, or what the path names. The
+/// Check the key directory `dir`, a tenant's or the platform's: the key in it signs a chain,
+/// and a tenant's signs its tokens too, so no account but the server's and root may change
+/// what it holds, or what the path names. The
 /// directory that holds `dir` must be one no other account may change ([`parent_refusal`];
 /// for a symbolic link, a mounted secret's layout, [`link_dir_refusal`]). The directory `dir`
 /// names is opened once, with `O_DIRECTORY` and `O_NOFOLLOW` on the resolved path, and the
 /// open directory's owner and mode are checked ([`dir_refusal`]); the path must still name
 /// that directory afterwards. The key files are then read through the open directory
-/// ([`read_platform_files`]). Reading by its group or others is not checked, as for the issuer
-/// key files: the rule is about who may change the key, not who may read it.
+/// ([`read_signing`], [`read_previous`]). Reading by its group or others is not checked, as for the
+/// issuer key files: the rule is about who may change the key, not who may read it.
 #[cfg(unix)]
-fn check_platform_dir(dir: &Path) -> std::io::Result<OpenPlatformDir> {
+fn check_key_dir(dir: &Path) -> std::io::Result<OpenKeyDir> {
     use std::os::unix::fs::MetadataExt as _;
     let euid = rustix::process::geteuid().as_raw();
     let entry = std::fs::symlink_metadata(dir)?;
@@ -829,29 +861,29 @@ fn check_platform_dir(dir: &Path) -> std::io::Result<OpenPlatformDir> {
     if let Some(why) = dir_refusal(meta.is_dir(), meta.uid(), meta.mode(), euid) {
         return Err(dir_refused(why));
     }
-    let id = PlatformDir {
+    let id = KeyDirId {
         dev: meta.dev(),
         ino: meta.ino(),
     };
-    same_platform_dir(dir, id)?;
-    Ok(OpenPlatformDir { file: opened, id })
+    same_key_dir(dir, id)?;
+    Ok(OpenKeyDir { file: opened, id })
 }
 
 /// Off Unix: a directory of its own, not a symbolic link.
 #[cfg(not(unix))]
-fn check_platform_dir(dir: &Path) -> std::io::Result<OpenPlatformDir> {
+fn check_key_dir(dir: &Path) -> std::io::Result<OpenKeyDir> {
     let meta = std::fs::symlink_metadata(dir)?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return Err(dir_refused("is not a directory of its own"));
     }
-    Ok(OpenPlatformDir {
-        id: PlatformDir { dev: 0, ino: 0 },
+    Ok(OpenKeyDir {
+        id: KeyDirId { dev: 0, ino: 0 },
     })
 }
 
 /// Refuse `dir` when it no longer names the directory `found` checked.
 #[cfg(unix)]
-fn same_platform_dir(dir: &Path, found: PlatformDir) -> std::io::Result<()> {
+fn same_key_dir(dir: &Path, found: KeyDirId) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::metadata(dir)?;
     if (meta.dev(), meta.ino()) == (found.dev, found.ino) {
@@ -862,18 +894,20 @@ fn same_platform_dir(dir: &Path, found: PlatformDir) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn same_platform_dir(_dir: &Path, _found: PlatformDir) -> std::io::Result<()> {
+fn same_key_dir(_dir: &Path, _found: KeyDirId) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The platform key files, read: the signing key and the retired keys, each with the path
-/// that names it in errors.
-pub(crate) struct PlatformFiles {
-    signing: (PathBuf, zeroize::Zeroizing<String>),
-    previous: Vec<(PathBuf, zeroize::Zeroizing<String>)>,
+/// A key file as read: the path that names it in errors, and its text.
+type KeyFile = (PathBuf, zeroize::Zeroizing<String>);
+
+/// The key files of a tenant or of the platform, read: the signing key and the retired keys.
+pub(crate) struct KeyFiles {
+    signing: KeyFile,
+    previous: Vec<KeyFile>,
 }
 
-impl PlatformFiles {
+impl KeyFiles {
     /// The issuer of these files, as [`crate::issuer_keys::read_key_files_blocking`] reads it.
     fn issuer(&self, config: IssuerConfig) -> Result<Issuer, KeyFileError> {
         let (path, pem) = &self.signing;
@@ -883,86 +917,86 @@ impl PlatformFiles {
     }
 }
 
-/// Read the platform key files through the open directory `opened` (`dir` names it in
-/// errors): `signing.pem`, and each `*.pem` in `previous/`, as [`previous_files`] lists them.
-/// `previous/` is held to the directory rule ([`dir_refusal`]), each file must be a regular
-/// file owned by the server's account or root that neither its group nor others may write
-/// ([`file_refusal`]), and each is opened relative to the directory that holds it, never by
-/// path. A symbolic link (a mounted secret's files link into its `..data` directory) is
-/// followed when the directory that holds it passes, and the link is the server's account's or
-/// root's ([`link_dir_refusal`]); what it opens is checked as opened. `None` when there is no
-/// signing key file.
+/// Read the signing key file through the open key directory `opened` (`dir` names it in
+/// errors): a regular file owned by the server's account or root that neither its group nor
+/// others may write ([`file_refusal`]), opened relative to the directory, never by path. A
+/// symbolic link (a mounted secret's files link into its `..data` directory) is followed when
+/// the directory that holds it passes, and the link is the server's account's or root's
+/// ([`link_dir_refusal`]); what it opens is checked as opened. `None` when there is none.
 #[cfg(unix)]
-fn read_platform_files(
-    opened: &OpenPlatformDir,
-    dir: &Path,
-) -> Result<Option<PlatformFiles>, KeyFileError> {
-    let signing_path = dir.join(SIGNING_FILE);
-    let Some(file) = open_entry(&opened.file, SIGNING_FILE, false, &signing_path)? else {
+fn read_signing(opened: &OpenKeyDir, dir: &Path) -> Result<Option<KeyFile>, KeyFileError> {
+    let path = dir.join(SIGNING_FILE);
+    let Some(file) = open_entry(&opened.file, SIGNING_FILE, false, &path)? else {
         return Ok(None);
     };
-    let signing = zeroize::Zeroizing::new(crate::issuer_keys::read_key_text(file, &signing_path)?);
+    let pem = zeroize::Zeroizing::new(crate::issuer_keys::read_key_text(file, &path)?);
+    Ok(Some((path, pem)))
+}
+
+/// Read the retired key files through the open key directory `opened`: every `*.pem` in
+/// `previous/`, by name; nothing when there is no `previous/`. A name that starts with `.` is
+/// left alone; any other is refused. `previous/` is held to the directory rule
+/// ([`dir_refusal`]), and each file is opened and checked as in [`read_signing`].
+#[cfg(unix)]
+fn read_previous(opened: &OpenKeyDir, dir: &Path) -> Result<Vec<KeyFile>, KeyFileError> {
     let previous_dir = dir.join(PREVIOUS_DIR);
-    let mut previous = Vec::new();
-    if let Some(held) = open_entry(&opened.file, PREVIOUS_DIR, true, &previous_dir)? {
-        let unreadable = |e: std::io::Error| KeyFileError::Unreadable {
-            path: previous_dir.clone(),
-            why: e.to_string(),
-        };
-        let mut names = Vec::new();
-        for entry in rustix::fs::Dir::read_from(&held).map_err(|e| unreadable(e.into()))? {
-            let entry = entry.map_err(|e| unreadable(e.into()))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            if !name.ends_with(".pem") {
-                return Err(KeyFileError::Invalid {
-                    path: previous_dir.join(&name),
-                    why: "is in the retired keys directory but its name does not end in `.pem`",
-                    cause: None,
-                });
-            }
-            names.push(name);
+    let Some(held) = open_entry(&opened.file, PREVIOUS_DIR, true, &previous_dir)? else {
+        return Ok(Vec::new());
+    };
+    let unreadable = |e: std::io::Error| KeyFileError::Unreadable {
+        path: previous_dir.clone(),
+        why: e.to_string(),
+    };
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(&held).map_err(|e| unreadable(e.into()))? {
+        let entry = entry.map_err(|e| unreadable(e.into()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
         }
-        names.sort();
-        for name in names {
-            let path = previous_dir.join(&name);
-            let Some(file) = open_entry(&held, &name, false, &path)? else {
-                // Gone since it was listed: a retired key file removed meanwhile.
-                continue;
-            };
-            let pem = zeroize::Zeroizing::new(crate::issuer_keys::read_key_text(file, &path)?);
-            previous.push((path, pem));
+        if !name.ends_with(".pem") {
+            return Err(KeyFileError::Invalid {
+                path: previous_dir.join(&name),
+                why: "is in the retired keys directory but its name does not end in `.pem`",
+                cause: None,
+            });
         }
+        names.push(name);
     }
-    Ok(Some(PlatformFiles {
-        signing: (signing_path, signing),
-        previous,
-    }))
+    names.sort();
+    let mut previous = Vec::new();
+    for name in names {
+        let path = previous_dir.join(&name);
+        let Some(file) = open_entry(&held, &name, false, &path)? else {
+            // Gone since it was listed: a retired key file removed meanwhile.
+            continue;
+        };
+        let pem = zeroize::Zeroizing::new(crate::issuer_keys::read_key_text(file, &path)?);
+        previous.push((path, pem));
+    }
+    Ok(previous)
+}
+
+/// Off Unix: the file by path.
+#[cfg(not(unix))]
+fn read_signing(_opened: &OpenKeyDir, dir: &Path) -> Result<Option<KeyFile>, KeyFileError> {
+    let path = dir.join(SIGNING_FILE);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let pem = zeroize::Zeroizing::new(crate::issuer_keys::read_key_file_blocking(&path)?);
+    Ok(Some((path, pem)))
 }
 
 /// Off Unix: the files by path.
 #[cfg(not(unix))]
-fn read_platform_files(
-    _opened: &OpenPlatformDir,
-    dir: &Path,
-) -> Result<Option<PlatformFiles>, KeyFileError> {
-    let signing_path = dir.join(SIGNING_FILE);
-    if !signing_path.exists() {
-        return Ok(None);
-    }
-    let signing =
-        zeroize::Zeroizing::new(crate::issuer_keys::read_key_file_blocking(&signing_path)?);
+fn read_previous(_opened: &OpenKeyDir, dir: &Path) -> Result<Vec<KeyFile>, KeyFileError> {
     let mut previous = Vec::new();
     for path in previous_files(&dir.join(PREVIOUS_DIR))? {
         let pem = zeroize::Zeroizing::new(crate::issuer_keys::read_key_file_blocking(&path)?);
         previous.push((path, pem));
     }
-    Ok(Some(PlatformFiles {
-        signing: (signing_path, signing),
-        previous,
-    }))
+    Ok(previous)
 }
 
 /// The entry `name` of the open directory `held`, opened relative to it and checked as
@@ -1030,7 +1064,7 @@ fn open_entry(
     }
 }
 
-/// Why a platform key directory with these properties (of the directory itself, as opened)
+/// Why a key directory with these properties (of the directory itself, as opened)
 /// is refused, if it is: not a directory, owned by an account that is neither the server's
 /// (`euid`) nor root, or writable by its group or others. Root owns a secret mounted by the
 /// system; the server's account owns one it made. `mode` may carry the file type bits. The
@@ -1048,7 +1082,7 @@ pub(crate) fn dir_refusal(is_dir: bool, uid: u32, mode: u32, euid: u32) -> Optio
     }
 }
 
-/// Why a platform key file with these properties (as opened) is refused, if it is: not a
+/// Why a key file with these properties (as opened) is refused, if it is: not a
 /// regular file, owned by an account that is neither the server's (`euid`) nor root, or
 /// writable by its group or others.
 #[cfg(unix)]
@@ -1065,7 +1099,7 @@ pub(crate) fn file_refusal(is_file: bool, uid: u32, mode: u32, euid: u32) -> Opt
 }
 
 /// Why a symbolic link owned by `link_uid`, in a directory owned by `dir_uid` with `mode`, may
-/// not be followed to the platform key directory or to one of its key files, if it may not:
+/// not be followed to a key directory or to one of its key files, if it may not:
 /// the directory that holds the link must be owned by the server's account or root, and not
 /// writable by its group or others, unless it has the sticky bit and the link is the server's
 /// account's or root's (only they may then replace it, as in a mounted secret's directory).
@@ -1085,7 +1119,7 @@ pub(crate) fn link_dir_refusal(
     })
 }
 
-/// Why the platform key directory, a directory owned by `entry_uid` in a directory owned by
+/// Why a key directory, a directory owned by `entry_uid` in a directory owned by
 /// `dir_uid` with `mode`, is refused for where it is, if it is: as [`link_dir_refusal`], since
 /// whoever may rename entries there may put another directory in its place.
 #[cfg(unix)]
@@ -1118,23 +1152,9 @@ fn holder_refusal(dir_uid: u32, mode: u32, entry_uid: u32, euid: u32) -> Option<
     }
 }
 
-/// `dir` and its missing parents, the last with mode 0700.
-fn make_private_dir(dir: &Path) -> std::io::Result<()> {
-    if dir.is_dir() {
-        return Ok(());
-    }
-    let mut b = std::fs::DirBuilder::new();
-    b.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        b.mode(0o700);
-    }
-    b.create(dir)
-}
-
-/// The retired key files in `dir`, by name: every `*.pem` entry; nothing when `dir` does not
-/// exist. A name that starts with `.` is left alone; any other entry is refused.
+/// Off Unix: the retired key files in `dir`, by name: every `*.pem` entry; nothing when `dir` does
+/// not exist. A name that starts with `.` is left alone; any other entry is refused.
+#[cfg(not(unix))]
 fn previous_files(dir: &Path) -> Result<Vec<PathBuf>, KeyFileError> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
