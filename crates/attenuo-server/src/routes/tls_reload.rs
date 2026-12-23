@@ -95,8 +95,8 @@ pub async fn reload_tls(
     // From here the record and the swap are one task on the blocking pool that owns the locks.
     // Nothing is awaited between the end of the read and its start, and once started it runs
     // to its end even when this handler is dropped: a certificate is never put in force
-    // without its audit record, a recorded one is always put in force, and the locks are never
-    // released half way.
+    // without its audit record, no client that goes away can keep a recorded one from being
+    // put in force, and the locks are never released half way.
     state
         .blocking(move |state| {
             let _reloading = guards;

@@ -729,7 +729,7 @@ pub(crate) struct OnDisk {
     pub(crate) tls_certificate: Option<String>,
     /// What was not read within [`REPORT_READ_LIMIT`], with why: a set (its digest is
     /// [`UNCHECKED`]), [`TENANT_FILES`] (each tenant's digests are) or [`TLS_CERTIFICATE`].
-    /// Without the tenants' key files, whose digests alone say so.
+    /// Without each tenant's key files, whose digests alone say so.
     pub(crate) unread: BTreeMap<&'static str, String>,
     /// Each tenant whose files could not be read, with why (its digest is [`UNREADABLE`]).
     pub(crate) tenant_errors: BTreeMap<String, String>,
@@ -761,6 +761,26 @@ impl OnDisk {
             tenants_read || !(s.starts_with(TENANT_PREFIX) || s.starts_with(TENANT_KEYS_PREFIX))
         });
         drift
+    }
+
+    /// Whether the digests in force verify, from `ok`, their check with the keys of these
+    /// files: not known (`None`) when it failed and the key files were not read in time. The
+    /// check then had the keys in memory, and a standby does not reload: after a rotation on
+    /// the leader they are older than the record.
+    #[cfg(feature = "postgres")]
+    fn verified(&self, ok: bool) -> Option<bool> {
+        let late = self.unread.contains_key("keys") || self.unread.contains_key(PLATFORM_KEYS);
+        (ok || !late).then_some(ok)
+    }
+
+    /// The drift from `in_force`, the digests in force as recorded, `verified` as
+    /// [`verified`](Self::verified) says: every set when they do not verify.
+    #[cfg(feature = "postgres")]
+    fn drift_from(&self, in_force: Option<&Digests>, verified: Option<bool>) -> Vec<String> {
+        match in_force {
+            Some(in_force) if verified != Some(false) => self.drift(in_force),
+            _ => self.digests.all_sets(),
+        }
     }
 
     fn json(&self) -> Value {
@@ -801,7 +821,8 @@ impl OnDisk {
 /// run side by side, and at most two follow each other (the config file, then the files it
 /// names; the tenants' files, then their key files, [`keys_on_disk`]), so all of them end
 /// within twice this: `GET /admin/cluster` answers well inside the time a client or a load
-/// balancer waits, and a node's row in `cluster_nodes` is never much older than its period.
+/// balancer waits, and a node's row in `cluster_nodes` is written at least every 15 seconds
+/// ([`REPORT_EVERY`] and twice this), as far as its files are concerned.
 pub(crate) const REPORT_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What [`OnDisk::unread`] calls the files of the tenants, all read by one read.
@@ -981,7 +1002,9 @@ async fn config_on_disk(
         Some(read.await)
     };
     // Agents and PEPs: as the agents reload checks them (it reads the CA files and CRLs).
-    let what = crate::reload_reads::of_file("agents", &text);
+    // The name is of those files, not of the whole config file, which may change often while
+    // one of them hangs.
+    let what = crate::reload_reads::of_file("agents", &client_files(&file));
     let (reader, rules) = (Arc::clone(state), Arc::clone(tenant));
     let (agents, peps) = (file.agents.clone(), file.peps.clone());
     let read_clients = read_for_report(state, &what, async move {
@@ -1029,6 +1052,26 @@ async fn config_on_disk(
         Err(why) => found.late("agents", &why),
     }
     Ok((found, keys))
+}
+
+/// The paths of the files that the check of the agents and PEPs of `file` reads, as text.
+fn client_files(file: &crate::config::Config) -> String {
+    let paths: std::collections::BTreeSet<String> = file
+        .agents
+        .iter()
+        .chain(&file.peps)
+        .map(|c| {
+            let read = (
+                &c.ca_pem_path,
+                &c.tls_client_ca_pem_path,
+                &c.tls_client_crl_paths,
+                &c.tls_client_crl_issuer_pem_path,
+                &c.tls_client_spiffe_bundle_ca_pem_path,
+            );
+            format!("{read:?}")
+        })
+        .collect();
+    format!("{paths:?}")
 }
 
 /// The certificate of [`on_disk`], `None` without `[server.tls]`: its SHA-256, or why a reload
@@ -1149,6 +1192,11 @@ impl TenancyFound {
                 UNREADABLE.to_owned()
             });
             if name == attenuo_core::tenant::PLATFORM {
+                // With Vault it is never read between takeovers.
+                if digest == UNCHECKED && !self.tenancy.key_source().is_vault() {
+                    let why = "its key files were not read in time".to_owned();
+                    on_disk.unread.insert(PLATFORM_KEYS, why);
+                }
                 d.set(PLATFORM_KEYS, digest);
             } else {
                 d.set(&format!("{TENANT_KEYS_PREFIX}{name}"), digest);
@@ -3209,11 +3257,8 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Vec<String>) {
             .keys
             .as_ref()
             .is_some_and(|k| check_in_force_with(state, row, k, f.platform_keys.as_ref()).is_ok());
-        verified = Some(ok);
-        match Digests::parse(&row.digests) {
-            Some(old) if ok => drift = f.drift(&old),
-            _ => drift = f.digests.all_sets(),
-        }
+        verified = f.verified(ok);
+        drift = f.drift_from(Digests::parse(&row.digests).as_ref(), verified);
     }
     #[cfg(not(feature = "postgres"))]
     let _ = &in_force;
@@ -3280,10 +3325,14 @@ pub async fn report_now(state: &Arc<AppState>) -> Result<(), String> {
             );
         }
         if let Some(unread) = report["files"]["unread"].as_object() {
+            let unread: Vec<String> = unread
+                .iter()
+                .map(|(set, e)| format!("{set}: {}", e["error"].as_str().unwrap_or_default()))
+                .collect();
             tracing::warn!(
-                unread = %unread.keys().map(String::as_str).collect::<Vec<_>>().join(", "),
-                "this node's cluster report does not have these files, whose reads did not end \
-                 in time: a file system may not answer, and a takeover would fail on them"
+                unread = %unread.join(", "),
+                "this node's cluster report does not have these files: a file system may not \
+                 answer, and a takeover, which reads them again, may fail on them"
             );
         }
         let (role, epoch) = role_and_epoch(state);
@@ -3471,9 +3520,10 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
             // The same check as the takeover's and the node's report (D16 of the tenancy
             // design): on an enabled store the platform key, or the `[issuer]` keys for the
             // one record the store's marker names.
-            let verified = keys
+            let ok = keys
                 .as_ref()
                 .is_some_and(|k| check_in_force(&state, row, k).is_ok());
+            let verified = files.as_ref().map_or(Some(ok), |f| f.verified(ok));
             let old = Digests::parse(&row.digests);
             body["in_force"] = json!({
                 "epoch": row.epoch,
@@ -3485,12 +3535,10 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
                 "verified": verified,
                 "accept_value": accept_value(files.as_ref().ok(), leadership, row),
             });
-            body["drift"] = match (&files, &old) {
-                (Ok(f), Some(old)) if verified => json!(f.drift(old)),
-                _ => json!(files
-                    .as_ref()
-                    .map_or_else(|_| memory.all_sets(), |f| f.digests.all_sets())),
-            };
+            body["drift"] = json!(files.as_ref().map_or_else(
+                |_| memory.all_sets(),
+                |f| f.drift_from(old.as_ref(), verified)
+            ));
         }
         body["nodes"] = nodes
             .into_iter()
@@ -3509,6 +3557,12 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
                 })
             })
             .collect();
+        // Not known (null), as the digests in force, with key files not read in time.
+        let keys_late = files.as_ref().is_ok_and(|f| f.unread.contains_key("keys"));
+        let ceiling_verified = |c: &attenuo_audit::KeyCeiling| {
+            let ok = keys.as_ref().is_some_and(|k| c.verify(k).is_ok());
+            (ok || !keys_late).then_some(ok)
+        };
         body["key_ceilings"] = ceilings
             .into_iter()
             .map(|c| {
@@ -3519,7 +3573,7 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
                     "recorded_at": c.recorded_at,
                     // The default chain's ceilings: signed by that chain's signer, the
                     // `[issuer]` key, on an enabled store too (D16).
-                    "verified": keys.as_ref().is_some_and(|k| c.verify(k).is_ok()),
+                    "verified": ceiling_verified(&c),
                 })
             })
             .collect();

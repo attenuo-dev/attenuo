@@ -3687,6 +3687,72 @@ async fn a_report_whose_files_are_late_shows_no_drift() {
     }
 }
 
+/// A standby whose key files, or whose config file, are not read in time after the leader
+/// rotated its key: the record of the digests in force is signed with a key the standby does
+/// not have in memory, so whether it verifies is not known. That is no drift; a set that was
+/// read and differs is still named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_with_late_key_files_after_a_rotation_does_not_show_every_set_as_drift() {
+    let test = "a_report_with_late_key_files_after_a_rotation_does_not_show_every_set_as_drift";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    db.write_tenant("acme", "display_name = \"Acme\"\n");
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let b = db.node_with_key_files("b").await;
+    assert_eq!(b.tick().await, Role::Standby);
+    // The rotation, in the config file both nodes read, then the leader's reload and a record
+    // of the digests in force under the new key.
+    let (config, first) = (
+        db.dir.path().join("attenuo.toml"),
+        db.dir.path().join("k1.pem"),
+    );
+    let second = db.dir.path().join("k2.pem");
+    let key = new_key();
+    std::fs::write(&second, key.private_key_pem()).unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    let old = format!("private_key_pem_path = {:?}", first.display().to_string());
+    assert!(text.contains(&old));
+    let new = format!(
+        "private_key_pem_path = {:?}\nprevious_key_paths = [{:?}]",
+        second.display().to_string(),
+        first.display().to_string()
+    );
+    std::fs::write(&config, text.replace(&old, &new)).unwrap();
+    platform_reload_in_term(&a).await.unwrap();
+    reload_tenants_on(&a).await.unwrap();
+    assert_eq!(newest_in_force(&db).await.kid, key.key_id());
+    let report = db.report_of(&b).await;
+    assert_eq!(report["in_force_verified"], json!(true), "{report}");
+    assert_eq!(report["drift"], json!([]), "{report}");
+
+    let reads = &b.state().reload_reads;
+    for read in ["keys", "config"] {
+        let name = format!("cluster report: {read}");
+        reads.set_limit(&name, Duration::from_millis(100));
+        let held = hold(b.state(), &name);
+        for (acme, drift) in [("Acme", json!([])), ("Other", json!(["tenant:acme"]))] {
+            db.write_tenant("acme", &format!("display_name = \"{acme}\"\n"));
+            let report = ends(db.report_of(&b)).await;
+            assert_eq!(report["in_force_verified"], Value::Null, "{read}: {report}");
+            assert_eq!(report["drift"], drift, "{read}: {report}");
+            let body = ends(route_of(&b)).await;
+            assert_eq!(body["in_force"]["verified"], Value::Null, "{read}: {body}");
+            assert_eq!(body["drift"], drift, "{read}: {body}");
+        }
+        db.write_tenant("acme", "display_name = \"Acme\"\n");
+        drop(held);
+        reads.set_limit("no such read", Duration::ZERO);
+    }
+    // Key files that were read and do not give the record's key: it does not verify.
+    std::fs::write(&config, &text).unwrap();
+    let report = db.report_of(&b).await;
+    assert_eq!(report["in_force_verified"], json!(false), "{report}");
+    assert!(report["drift"].as_array().unwrap().len() >= 5, "{report}");
+}
+
 /// What a report could not read is never taken as equal by a takeover: a standby whose tenant
 /// file differs shows no drift while its reports do not get the files, and its takeover, which
 /// reads them itself, is refused for that tenant.
@@ -4969,6 +5035,24 @@ async fn a_standby_checks_the_digests_in_force_with_the_platform_key_of_its_file
     let report = db.report_of(&b).await;
     assert_eq!(report["in_force_verified"], true, "{report}");
     assert_eq!(report["drift"], json!([]), "{report}");
+
+    // The platform key's files do not answer: whether the record verifies is not known.
+    let tenancy = Arc::clone(b.state().tenancy().unwrap());
+    *tenancy.report_key_reads_deadline.lock().unwrap() = Some(Duration::from_millis(200));
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let hook: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+        if name == attenuo_core::tenant::PLATFORM {
+            let _ = released.lock().unwrap().recv();
+        }
+    });
+    *tenancy.before_report_key_read.lock().unwrap() = Some(hook);
+    let report = db.report_of(&b).await;
+    assert_eq!(report["in_force_verified"], Value::Null, "{report}");
+    assert_eq!(report["drift"], json!([]), "{report}");
+    let unread = &report["files"]["unread"];
+    assert!(unread["platform-keys"].is_object(), "{report}");
+    drop(release);
 }
 
 /// The platform key's files with a rotation made on `node`'s shared keys directory: the

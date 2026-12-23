@@ -97,6 +97,11 @@ const CONSOLE: &str = "console";
 
 impl Server {
     fn start() -> Self {
+        Self::start_with("")
+    }
+
+    /// [`start`](Self::start) with `more` at the end of the config file.
+    fn start_with(more: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name).display().to_string();
         let key = rcgen::KeyPair::generate().unwrap();
@@ -115,7 +120,8 @@ impl Server {
              [admin]\ntoken = \"{admin}\"\n\
              [policy]\npolicies_path = {:?}\n\
              [issuer]\nprivate_key_pem_path = {:?}\n\
-             [[agents]]\nid = \"a\"\njwks_url = \"https://127.0.0.1:1/jwks\"\nca_pem_path = {:?}\n",
+             [[agents]]\nid = \"a\"\njwks_url = \"https://127.0.0.1:1/jwks\"\nca_pem_path = {:?}\n\
+             {more}",
             at("policies.cedar"),
             at("k.pem"),
             at("ca.pem"),
@@ -387,7 +393,10 @@ async fn a_tls_reload_whose_client_leaves_during_the_read_changes_nothing() {
     let held = hold(&server.state, "the files of [server.tls]");
     tokio::select! {
         answer = reload_tls(&server.state) => panic!("{answer:?}"),
-        () = held.began(1) => {}
+        () = async {
+            held.began(1).await;
+            assert!(!server.unlocked(), "the locks are held while the files are read");
+        } => {}
     }
     assert!(server.unlocked(), "the reload's locks went with its client");
     drop(held);
@@ -421,7 +430,8 @@ async fn a_tls_reload_whose_client_leaves_during_the_record_ends_whole() {
         hold.unwrap();
     });
     is_busy.recv().unwrap();
-    let left = tokio::time::timeout(Duration::from_secs(1), reload_tls(&server.state)).await;
+    // Long enough for the read of small files on a busy machine.
+    let left = tokio::time::timeout(Duration::from_secs(3), reload_tls(&server.state)).await;
     assert!(left.is_err(), "the reload waits for its record");
     assert!(!server.unlocked(), "the locks are held until the swap");
     assert_eq!(server.in_force(), old);
@@ -514,6 +524,61 @@ async fn a_set_not_read_in_time_is_unchecked_and_the_others_are_read() {
     }
 }
 
+/// With console sign-in the config file gives `console_roles` too: `unchecked` when that file
+/// is not read in time, not the digest in memory.
+#[tokio::test(start_paused = true)]
+async fn the_console_roles_of_a_late_config_file_are_unchecked() {
+    let secrets = tempfile::tempdir().unwrap();
+    let secret = secrets.path().join("secret");
+    std::fs::write(&secret, uuid::Uuid::new_v4().simple().to_string()).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&secret, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let server = Server::start_with(&format!(
+        "[admin_ui]\nenabled = true\nlisten = \"127.0.0.1:0\"\n\
+         [admin_ui.oidc]\nissuer = \"http://127.0.0.1:9\"\nclient_id = \"console\"\n\
+         client_secret_file = {:?}\nredirect_uri = \"https://localhost:9/admin/ui/callback\"\n\
+         [[admin_ui.oidc.roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nscope = \"platform\"\n\
+         role = \"admin\"\n",
+        secret.display().to_string()
+    ));
+    let whole = cluster(&server.state).await;
+    let digest = |answer: &Value| answer["files"]["digests"]["console_roles"].clone();
+    assert_eq!(
+        digest(&whole),
+        json!(in_memory(&server.state).0["console_roles"])
+    );
+    let _held = hold(&server.state, "cluster report: config");
+    let late = cluster(&server.state).await;
+    assert_eq!(digest(&late), json!(UNCHECKED), "{late}");
+    let unread = late["files"]["unread"].as_object().unwrap();
+    assert!(unread.contains_key("console_roles"), "{late}");
+}
+
+/// A config file that changes while a CA file of an agent hangs gives the reports no new
+/// reads of that file: they are counted by the files they read.
+#[tokio::test(start_paused = true)]
+async fn a_changing_config_file_gives_no_more_reads_of_a_stuck_file() {
+    let server = Server::start();
+    let config = server.path("attenuo.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let held = hold(&server.state, "cluster report: agents");
+    let mut why = Vec::new();
+    for n in 0..=MAX_UNENDED {
+        std::fs::write(&config, format!("{text}\n# {n}\n")).unwrap();
+        let answer = cluster(&server.state).await;
+        why.push(answer["files"]["unread"]["agents"]["error"].clone());
+    }
+    assert_eq!(why[0], json!("not done within 5 s"));
+    assert_eq!(why[MAX_UNENDED], json!("8 earlier reads have not ended"));
+    // Another CA file is another read: a config file that names a good one is read.
+    std::fs::copy(server.path("ca.pem"), server.path("other.pem")).unwrap();
+    drop(held);
+    let _held = hold(&server.state, "no such read");
+    std::fs::write(&config, text.replace("ca.pem", "other.pem")).unwrap();
+    let answer = cluster(&server.state).await;
+    assert!(answer["files"].get("unread").is_none(), "{answer}");
+}
+
 /// The sets are read side by side: a report on a server where nothing answers takes the limit
 /// of one read, and one more for the files the config file names, never one for each set.
 #[tokio::test(start_paused = true)]
@@ -550,17 +615,34 @@ async fn a_report_takes_at_most_two_limits() {
     drop(rest);
 }
 
+/// Gives every reader that waits for a writer of this FIFO its end of file when dropped, so a
+/// test that fails does not wait for their threads.
+#[cfg(unix)]
+struct EndOfFile(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for EndOfFile {
+    fn drop(&mut self) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // An error when none waits.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+            .open(&self.0);
+    }
+}
+
 /// Reports that run again and again behind a file that does not answer (a FIFO with no writer:
 /// each read holds a thread) leave a bounded number of reads, and do not keep a reload of the
 /// same set from reading its file. Once the file answers, a report reads it.
 #[cfg(unix)]
 #[tokio::test]
 async fn reports_behind_a_stuck_file_do_not_pile_up() {
-    use std::os::unix::fs::OpenOptionsExt as _;
     let server = Server::start();
     let policies = server.path("policies.cedar");
     let fifo = server.path("fifo");
     crate::test_mkfifo(&fifo);
+    let _end_of_file = EndOfFile(fifo.clone());
     std::fs::remove_file(&policies).unwrap();
     std::os::unix::fs::symlink(&fifo, &policies).unwrap();
     let reads = &server.state.reload_reads;
@@ -586,12 +668,7 @@ async fn reports_behind_a_stuck_file_do_not_pile_up() {
     let reloaded = crate::routes::admin::reload_policies(state, tenant, who).await;
     assert_eq!(reloaded.map(|_| ()).map_err(|e| e.detail), Ok(()));
 
-    // Every reader that waits gets its end of file.
-    let writer = std::fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
-        .open(&fifo);
-    drop(writer.unwrap());
+    drop(EndOfFile(fifo.clone()));
     reads.set_limit("no such read", Duration::ZERO);
     let end = std::time::Instant::now() + Duration::from_secs(20);
     loop {
