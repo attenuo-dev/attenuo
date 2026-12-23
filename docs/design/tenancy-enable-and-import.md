@@ -1089,6 +1089,116 @@ A tenant that fails (keys, name retired, guard, files) does not refuse the start
 
 The two rules on `base_seq` were removed in Rust too, each one, the limit of the second to the imported section, and the call in each reader (five mutations). `a_file_that_speaks_against_its_base_seq_is_refused_by_both_readers` fails for all but the limit, for which `only_the_honest_files_verify` fails.
 
+### 4.13 The digests in force of thousands of tenants (schema 24)
+
+**Status: proposed, not built.** Today the record of the digests in force has room for about 18 tenants on a Postgres cluster. This section says what limits it, and the form that carries thousands. Measured on commit `3d6204df`, with Postgres 16 on the same machine.
+
+#### What there is today
+
+- **The text.** `Digests` (`cluster_status.rs`) is a map from a name to a digest: the platform's sets (`keys`, `policies`, `operators`, `agents`, `tls`, and `console_roles`, `guard` and `platform-keys` when they apply), then `tenant:<name>` and `tenant-keys:<name>` for each tenant. `Digests::json` writes it as one JSON object in name order. `Digests::parse` reads it back.
+- **The record.** A row of `cluster_in_force`: epoch, seq, node, that text, `kid`, signature. The signature covers all of them (`InForceRecord::signing_payload`, context `attenuo-cluster-in-force-v1`). The platform key signs it on a store enabled for tenancy, the `[issuer]` key otherwise (`in_force_signer`).
+- **Writers.** All of them write the whole text again, under `Leadership::in_force_lock`:
+  - in one transaction with an audit record: a takeover's promotion (`promote_unit`), every platform reload (`record_reload`, `record_reload_with`), a retire (`in_force_unit`, used by `tenancy/names.rs`);
+  - alone: a tenant's keys reload before its swap (`record_ahead`) and again after it, a tenant's policy reload (`record_in_force_now`), a reload that failed after its record (`InForceWrite`'s drop), a defensive reload whose record could not be written, and the report's retry (`record_in_force_again`).
+- **Readers.** All read the newest row (`ClusterStore::newest_in_force`): the takeover's comparison and the digests it keeps for keys it could not read (`promote_on_postgres`, `keep_in_force_keys`), the report every 5 seconds (`own_report`), and `GET /admin/cluster`. `kept_refusal` reads the copy the takeover kept in memory. `attenuo store enable-tenancy` reads only the row's place (epoch and seq). No restore or import reads or copies the table.
+- **The database's part.** A trigger lets a row in only at the leader epoch now and in the name of the node that holds it, and refuses a text over 4,096 characters. Rows are never changed or removed. The runtime role may read and insert. So a holder of its password can insert a row that does not verify, which stops takeovers until an operator accepts the files, and cannot make one that verifies.
+
+| Length in the text, in bytes | Name of 12 characters | Name of 40 (the longest) |
+|---|---|---|
+| A tenant with keys (`tenant:` and `tenant-keys:`) | 183 | 239 |
+| A disabled tenant (`nokey`) | 124 | 180 |
+| A kept digest (`tenant-keys-kept:`) of a disabled or removed tenant, in addition | 99 | 127 |
+
+**Three limits come from this form, not one:**
+
+1. **The trigger.** With 12-character names the 4,096 characters are used up near 19 tenants. Every later change that records digests is refused (`503 cluster_in_force_unrecorded`), and so is a takeover's promotion.
+2. **The signature.** AWS KMS signs at most 4,096 bytes ([ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md), section 2). A larger record cannot be signed there whatever the trigger allows.
+3. **A node's report.** `cluster_node_report` takes at most 16,384 characters, and the report holds the text twice (`files` and `in_memory`). With 50 tenants it was refused. The node then has no fresh row in `cluster_nodes`, and an operator sees that only in its log.
+
+#### The form proposed
+
+- **The signed text** keeps the platform's sets as they are, plus one member, `tenants`: the SHA-256 of the canonical JSON of every tenant entry (each name that holds a `:`), in name order. It is there only when there is at least one entry. So a server without tenancy writes, byte for byte, the record it writes today, under the same context. The text has at most nine members and is under 700 bytes, whatever the number of tenants. The trigger's 4,096 characters stay as they are.
+- **The entries** go in a table of their own, one row per name:
+
+  ```sql
+  CREATE TABLE cluster_in_force_entries (
+      name   TEXT   PRIMARY KEY CHECK (length(name) BETWEEN 1 AND 64),
+      digest TEXT   NOT NULL CHECK (length(digest) BETWEEN 1 AND 64),
+      epoch  BIGINT NOT NULL CHECK (epoch > 0),
+      seq    BIGINT NOT NULL CHECK (seq > 0)
+  );
+  ```
+
+  It holds the entries of the newest record only. `epoch` and `seq` name the record that last wrote the row. They help an operator; no decision reads them.
+- **A write** is one fenced transaction, in `insert_in_force`, which every writer goes through already: insert the record, read the entry rows, then add, change and delete only the rows that differ from the entries being recorded. A change of one tenant writes one record of constant size and one or two small rows. Because the rows are compared as they are in the table, a row somebody changed is put right by the next record. When the seq was taken, nothing of the attempt is kept.
+- **A read** takes the newest record and all the rows in one `REPEATABLE READ` snapshot, so it never sees half a change. One function, `read_in_force`, is the only way from a row to `Digests`. It checks the signature as today (`check_in_force`, D16 unchanged), computes the digest of the rows read, compares it with `tenants` in the signed text (no member: there must be no rows), and joins the two. The result is the same full map as today. So `refused_over`, `keep_in_force_keys`, `drift`, a retire and a kept digest work on what they work on now, and none of their rules changes.
+
+**What protects the rows.** The signed digest covers every name and every digest. A row changed, added or removed gives another digest, and the record then counts as one that does not verify: every set differs, the takeover is refused, the report says `in_force_verified: false`, and the log says that the rows are not the ones the record signs. The proof is the digest, not the snapshot and not `epoch` and `seq`: rows that give the signed digest are the rows that were signed. The canonical JSON of a map from text to text has one reading, so no other set of names and digests gives the same bytes.
+
+**What the runtime role can do.** It gets `SELECT`, `INSERT`, `UPDATE` and `DELETE` on the new table and no `TRUNCATE`. A trigger takes the epoch row's lock on every change, and refuses a row that names another epoch than the leader's now. A holder of the runtime password can change rows and so stop takeovers. It can do that today by inserting a record that does not verify, so it gains nothing. It still cannot make another node's files pass.
+
+**Retire, kept digest, removed tenant.** A retire removes the name's rows in the transaction of its record. A kept digest is a row `tenant-keys-kept:<name>` like any other, and stays until the name is retired. A removed tenant with no kept digest has no row.
+
+**Where this differs from comparing the one digest first and reading the rows only to name what differs.** The takeover needs the rows also when nothing differs: to keep the digest in force of a tenant whose keys it could not read, and to pass over a tenant the last leader could not read. With Vault keys the report needs them too, since the keys on disk are `unchecked`. Reading them always gives one path and one check in place of two, and costs about 5 ms at 5,000 tenants.
+
+**`--accept-cluster-digests`.** The combined digest is the SHA-256 of the text the record signs. It covers every tenant through `tenants`, and is unchanged without tenancy.
+
+#### The report, the route and the log
+
+- **A node's row** holds the signed form (the sets and `tenants`) for `files` and `in_memory`, the number of tenant entries, and the first 16 names of `drift`, `tenant_errors` and `key_errors`, each with the number left out. An error text is cut at 200 characters. The row then stays under 16,384 characters for any number of tenants, tested with the longest names and texts.
+- **`GET /admin/cluster`** still shows this node's own `files`, `in_memory`, `in_force` and `drift` in full. The rows of other nodes show the short form.
+- **Log lines and refusals** that join the names of differing sets give the first 16 and the number left out. The `cluster.promote` record's arguments keep every name (the log stores only their digest).
+
+#### The alternative: only a higher cap
+
+Bytes are of the text, with names of 12 and of 40 characters. "Stored" is what one record takes on disk with 12. Times are of the database, one statement each.
+
+| Tenants | Text, 12 / 40 | Stored per change, never removed | Insert, as today | Read all rows, proposed | Write one row, proposed | First write of all rows, proposed |
+|---|---|---|---|---|---|---|
+| 100 | 18 KB / 24 KB | 53 KB | 1 ms | 0.3 ms | 1 ms | 3 ms |
+| 1,000 | 183 KB / 239 KB | 221 KB | 7 ms | 1 ms | 1 ms | 20 ms |
+| 5,000 | 915 KB / 1.2 MB | 987 KB | 28 ms | 3 ms | 1 ms | 71 ms |
+| 20,000 | 3.7 MB / 4.8 MB | 3.8 MB | 110 ms | 13 ms | 1 ms | 270 ms |
+
+The time is not what rules it out. These do:
+
+- AWS KMS could not sign the record of more than about 18 tenants.
+- At 5,000 tenants each change of one tenant stores about 1 MB for good. A hundred changes a day are about 36 GB a year, in a table nobody may trim: it would need a delete that the triggers refuse today, and a rule for which rows may go.
+- The report's 16,384 characters would have to be raised as well, and every node writes a report every 5 seconds.
+
+With the proposed form `cluster_in_force` still grows, by about 1 KB for each change whatever the number of tenants. It needs no trimming for this change.
+
+#### Compatibility
+
+- **A store written before.** Records without tenancy are read as they are. No release has written a record with tenants in its text: tenancy is refused at start. Such a record, from a build between releases, is refused with a text that says so, and every set differs. Both forms are never accepted side by side.
+- **One old node and one new.** The new build refuses schema 23 (`not migrated`) until `attenuo store migrate` runs. After it, an older build that starts or takes over is refused (`SchemaTooNew`). An older leader that is still running goes on. Without tenancy it writes the same bytes as the new build, so the takeover from it to the new build compares as today.
+- **`compatible_from`** of the new step is its own number, 24, as for every step so far. The start-up check of an older build refuses a table, grant or trigger it does not know, so a lower number would promise what that build does not do. The `compatible_from` of earlier steps, `READER_VERSION` and `min_reader_version` do not change.
+- **SQLite** has no such table. Its step 24 only moves the version.
+- The Postgres store stays experimental, and tenancy stays refused at start.
+
+#### Bounds that remain
+
+- **65,536 entries**, counted before anything is written. It is there so that a holder of the runtime password cannot make every node read an unbounded table every 5 seconds: a read stops at one row past the limit and the record then does not count. At three entries for a tenant at most, it is more than 21,000 tenants. A change past it is refused as today (`cluster_in_force_unrecorded`, nothing changed), and the log names the number and the limit. Tested at the limit and one past it.
+- **64 characters** for a name and for a digest. The longest name is `tenant-keys-kept:` and a tenant name of 40: 57.
+
+#### What else limits the number of tenants
+
+Measured with the trigger's cap lifted, an optimized build, and the database on the same machine. None of it is changed by the form above.
+
+- **The takeover's own work.** `state::install_chain_keys_on` gives each tenant's chain its keys one after another. Each tenant takes about ten small transactions. For each tenant the store also goes through the keys of every other chain (`check_kids_against`, `capped_elsewhere`), so that part of the work grows with the square of the number of tenants. On a store without the marker a takeover took about 4 seconds with 500 tenants, 12 to 14 with 1,000 and 31 to 34 with 2,000. The limit of a takeover is 60 seconds (`cluster::RELOAD_TIMEOUT`), and a database one network hop away adds its round trips. A start does the same work. This needs a change of its own before a cluster is said to carry thousands of tenants: an index from a key to the chains that hold it, and the chains' rows read for many tenants in one query.
+- **The shares.** With the default `[limits] max_in_flight = 1024` a start with more than 896 tenants is refused, since each tenant needs a place. This is a setting. The operator guide must say which ones to raise.
+
+#### Tests and mutations
+
+- On a real Postgres, as the runtime role: a row changed, added, deleted, renamed, and the rows of an earlier record put back. After each, a standby with the leader's files is refused and its report says the record does not verify. The next record of the leader puts the rows right.
+- A record and its rows commit together or not at all: a fault at each statement, and a commit with no answer.
+- A tenant on one side only, a retired name, a kept digest, a tenant the last leader could not read, and one this node cannot read: as the tests of section 4.7 have them, on the new form.
+- Without tenancy: the record's text and signed bytes are compared with fixed ones made before the change, and the table stays empty.
+- A record with tenants in its text is refused. So is one with rows and no `tenants` member.
+- 2,000 tenants: record, change one tenant (the rows written are counted), compare, report, name one difference among them. A takeover inside its time limit with as many tenants as the takeover's own work allows, and with 2,000 once that has its change.
+- The signed message is under 1,024 bytes at any number of tenants (`tests/signed_message_sizes.rs`, which pins 19 tenants today).
+- Mutations, each failing a test: the rows' digest is not compared; it is computed from the text and not from the rows; a missing `tenants` member is taken as equal; a tenant missing on one side compares equal; the old form is accepted; the rows are written in another transaction than the record; deleted entries stay; the entry limit is not checked on a read; an older record's rows pass.
+
 ## 5. Schema numbers and order
 
 Main is at 17. Only one schema-changing pull request is in flight at a time; a number is taken when its pull request starts and is merged in this order. If other work takes a number first, these move up by one each, in the same order.
