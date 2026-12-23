@@ -3643,8 +3643,9 @@ fn migration_22_keeps_sign_ins_and_sessions_and_adds_empty_account_tables() {
     };
     let new = NewAccount {
         external_id: "e".into(),
-        user_name: "s@corp.example".into(),
+        user_name: Some("s@corp.example".into()),
         active: true,
+        refused: false,
     };
     let made = store
         .console_create_account(&session.issuer, &new, &bounds, 1_000)

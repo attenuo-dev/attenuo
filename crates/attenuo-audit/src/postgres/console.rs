@@ -41,7 +41,8 @@
 //! - a write of an account or a group: `console_sessions`, groups, accounts, the state row,
 //!   sessions;
 //! - a change of the join settings: both advisory locks, sign-ins, groups, the state row,
-//!   sessions.
+//!   sessions;
+//! - a take: one sign-in; a touch, a logout, the undo of a step-up: one session.
 //!
 //! A statement that deletes several sessions of a revocation, an account or everyone comes after
 //! a `SELECT ... ORDER BY id_sha256 FOR UPDATE` of the same rows, because a `DELETE` takes its

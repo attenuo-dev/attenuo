@@ -12,7 +12,7 @@ use super::usize_to_i64;
 use crate::console::ConsoleLimits;
 use crate::console_accounts::{
     impl_console_account_store, name_key, AccountRows, AccountState, By, ConsoleAccount,
-    ConsoleGroup, Whom,
+    ConsoleGroup, Text, Whom,
 };
 use crate::error::AuditError;
 
@@ -158,12 +158,15 @@ impl AccountRows for SqliteRows<'_> {
         _lock: bool,
     ) -> Result<Option<ConsoleAccount>, AuditError> {
         let (sql, value) = match by {
-            By::Id(v) => (accounts!("WHERE issuer = ?1 AND id = ?2"), v),
+            By::Id(v) => (accounts!("WHERE issuer = ?1 AND id = ?2"), v.text()),
             By::Name(v) => (
                 accounts!("WHERE issuer = ?1 AND user_name_key = ?2 AND state <> 'deleted'"),
-                v,
+                v.key(),
             ),
-            By::ExternalId(v) => (accounts!("WHERE issuer = ?1 AND external_id = ?2"), v),
+            By::ExternalId(v) => (
+                accounts!("WHERE issuer = ?1 AND external_id = ?2"),
+                v.text(),
+            ),
         };
         Ok(self.all(sql, params![issuer, value], account_row)?.pop())
     }
@@ -175,7 +178,12 @@ impl AccountRows for SqliteRows<'_> {
     ) -> Result<BTreeMap<String, ConsoleAccount>, AuditError> {
         let mut found = BTreeMap::new();
         for id in ids {
-            if let Some(a) = self.find_account(issuer, By::Id(id), true)? {
+            let row = self.all(
+                accounts!("WHERE issuer = ?1 AND id = ?2"),
+                params![issuer, id],
+                account_row,
+            )?;
+            for a in row {
                 found.insert(id.clone(), a);
             }
         }
@@ -271,32 +279,40 @@ impl AccountRows for SqliteRows<'_> {
         _lock: bool,
     ) -> Result<Option<ConsoleGroup>, AuditError> {
         let (sql, value) = match by {
-            By::Id(v) => (groups!("WHERE issuer = ?1 AND id = ?2"), v),
+            By::Id(v) => (groups!("WHERE issuer = ?1 AND id = ?2"), v.text()),
             By::Name(v) => (
                 groups!("WHERE issuer = ?1 AND display_name_key = ?2 AND external_id IS NULL"),
-                v,
+                v.key(),
             ),
-            By::ExternalId(v) => (groups!("WHERE issuer = ?1 AND external_id = ?2"), v),
+            By::ExternalId(v) => (groups!("WHERE issuer = ?1 AND external_id = ?2"), v.text()),
         };
         Ok(self.all(sql, params![issuer, value], group_row)?.pop())
     }
 
-    fn groups_by_name(&mut self, issuer: &str, key: &str) -> Result<Vec<ConsoleGroup>, AuditError> {
+    fn groups_by_name(
+        &mut self,
+        issuer: &str,
+        name: &Text<'_>,
+    ) -> Result<Vec<ConsoleGroup>, AuditError> {
         self.all(
             groups!("WHERE issuer = ?1 AND display_name_key = ?2 ORDER BY created_at, id"),
-            params![issuer, key],
+            params![issuer, name.key()],
             group_row,
         )
     }
 
-    fn groups_of(&mut self, issuer: &str, account: &str) -> Result<Vec<ConsoleGroup>, AuditError> {
+    fn groups_of(
+        &mut self,
+        issuer: &str,
+        account: &Text<'_>,
+    ) -> Result<Vec<ConsoleGroup>, AuditError> {
         self.all(
             groups!(
                 "WHERE issuer = ?1 AND id IN (SELECT m.group_id FROM console_group_members m \
                  JOIN console_accounts a ON a.id = m.account_id WHERE a.id = ?2 \
                  AND a.issuer = ?1 AND a.state <> 'deleted') ORDER BY created_at, id"
             ),
-            params![issuer, account],
+            params![issuer, account.text()],
             group_row,
         )
     }
@@ -362,12 +378,20 @@ impl AccountRows for SqliteRows<'_> {
         Ok(())
     }
 
-    fn delete_group(&mut self, id: &str) -> Result<(), AuditError> {
+    fn delete_group(&mut self, issuer: &str, id: &str) -> Result<(), AuditError> {
         self.execute(
             "DELETE FROM console_group_members WHERE group_id = ?1",
             params![id],
         )?;
-        self.execute("DELETE FROM console_groups WHERE id = ?1", params![id])?;
+        let n = self.execute(
+            "DELETE FROM console_groups WHERE id = ?1 AND issuer = ?2",
+            params![id, issuer],
+        )?;
+        if n != 1 {
+            return Err(AuditError::Storage(
+                "the console group to delete is gone".into(),
+            ));
+        }
         Ok(())
     }
 

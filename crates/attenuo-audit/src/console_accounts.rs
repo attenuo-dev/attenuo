@@ -15,6 +15,15 @@
 //! (RFC 7643 sections 4.1.1 and 4.2), by [`name_key`]; `externalId` is compared exactly
 //! (section 3.1). The name shown keeps its case.
 //!
+//! **Texts that cannot be stored.** A text of a call is stored, or looked up, only when it is not
+//! empty, holds no NUL and has at most [`MAX_ACCOUNT_TEXT_BYTES`] bytes, as given and in lower
+//! case. Postgres refuses any other one with an error, and that error would take back the block
+//! or the sign-out of the same call. So the rules check each text before a store sees it: a
+//! lookup takes a `Text`, and there is no other way to make one. Such a name or `external_id` is
+//! a refused part of its call, such a member id names nobody, a search by such a text finds
+//! nothing, and a sign-in with such an `external_id` is refused, because no later call could end
+//! its session.
+//!
 //! **Signing someone out** is always three things in one transaction: every session with that
 //! issuer and `external_id` is deleted; the one change counter goes up by one (once for each
 //! transaction); and the new value is written on the account (`last_change`), also when the
@@ -60,6 +69,44 @@ use crate::error::AuditError;
 /// worked out in code, not in SQL, because SQLite lowers ASCII letters only.
 pub fn name_key(name: &str) -> String {
     name.to_lowercase()
+}
+
+/// Most bytes of a `userName`, a `displayName`, an `externalId` or an id that is stored or looked
+/// up here, as given and as its [`name_key`] (lower case can be longer). These texts are in
+/// indexes, and Postgres refuses an index row of more than 2704 bytes. The issuer is in the same
+/// index row, so this leaves more than 1600 bytes for it. The limit is the same on every store:
+/// they answer alike, and a SQLite file can be imported into Postgres.
+pub const MAX_ACCOUNT_TEXT_BYTES: usize = 1024;
+
+/// A text of a call that every store can keep: not empty, without a NUL, and at most
+/// [`MAX_ACCOUNT_TEXT_BYTES`] long, itself and its [`name_key`]. [`Text::of`] is the one check of
+/// it and the one way to get a `Text`, and a lookup ([`By`]) takes only a `Text`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Text<'a> {
+    text: &'a str,
+    key: String,
+}
+
+impl<'a> Text<'a> {
+    /// `text`, or `None` when it cannot be stored.
+    pub(crate) fn of(text: &'a str) -> Option<Self> {
+        let fits = |t: &str| !t.is_empty() && t.len() <= MAX_ACCOUNT_TEXT_BYTES;
+        if !fits(text) || text.contains('\0') {
+            return None;
+        }
+        let key = name_key(text);
+        fits(&key).then_some(Self { text, key })
+    }
+
+    /// The text as given.
+    pub(crate) fn text(&self) -> &'a str {
+        self.text
+    }
+
+    /// Its [`name_key`].
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
 }
 
 /// Whether an account may sign in.
@@ -136,7 +183,9 @@ impl UnknownAccounts {
 /// The account a sign-in or a step-up must be allowed for, checked in its transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountRule<'a> {
-    /// The ID token's value of the claim that names the account.
+    /// The ID token's value of the claim that names the account. One that no account can have,
+    /// because it cannot be stored ([`MAX_ACCOUNT_TEXT_BYTES`]), is refused as an unknown account
+    /// under either value of `unknown`: no later call could end a session with it.
     pub external_id: &'a str,
     /// What applies when no row has that `external_id`.
     pub unknown: UnknownAccounts,
@@ -248,12 +297,19 @@ pub struct AccountBounds {
 /// An account to create.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAccount {
-    /// The provider's id of the person.
+    /// The provider's id of the person. A call without one names nobody: give an empty text, which
+    /// cannot be stored.
     pub external_id: String,
-    /// The user name.
-    pub user_name: String,
-    /// Whether it may sign in.
+    /// The user name. `None` when the call has none, or one that cannot be read: the call then
+    /// counts as refused, as with `refused`.
+    pub user_name: Option<String>,
+    /// Whether it may sign in. `false` ends the access also when nothing is stored, so give it
+    /// only when the call says so. For a value that cannot be read give `true` with `refused`,
+    /// which lets nobody in.
     pub active: bool,
+    /// The caller found another part of the call that it cannot accept. Then no account is
+    /// created ([`AccountCreate::Refused`]).
+    pub refused: bool,
 }
 
 /// What [`ConsoleAccountStore::console_create_account`] did.
@@ -269,7 +325,7 @@ pub enum AccountCreate {
         sessions: usize,
     },
     /// An account with this `external_id` that is not deleted is there: nothing of the call was
-    /// stored. When the new one was to be inactive, the account is [`held`](ConsoleAccount::held)
+    /// stored, whether or not a part of it is refused. When the new one was to be inactive, the account is [`held`](ConsoleAccount::held)
     /// and signed out, and otherwise nothing changed.
     Exists {
         /// The account before the call.
@@ -279,16 +335,26 @@ pub enum AccountCreate {
         /// The live sessions that ended.
         sessions: usize,
     },
+    /// A part of the call is refused, and no account that is not deleted has the `external_id`:
+    /// nothing was stored.
+    Refused {
+        /// Why: [`Refused`](AccountProblem::Refused) for [`NewAccount::refused`] or a call
+        /// without a user name, and each text that cannot be stored. Never empty.
+        problems: Vec<AccountProblem>,
+        /// The live sessions that ended: those of the person named by the `external_id`, when
+        /// the new account was to be inactive. None for an `external_id` that cannot be stored,
+        /// because no session has it.
+        sessions: usize,
+    },
     /// Another account that is not deleted has the user name: nothing was stored, and that
     /// account is as it was.
     UserNameTaken {
-        /// The live sessions that ended: those of the person named by the `external_id`, when
-        /// the new account was to be inactive.
+        /// The live sessions that ended, as for [`AccountCreate::Refused`].
         sessions: usize,
     },
     /// The issuer has [`AccountBounds::max_accounts`] rows: nothing was stored.
     Full {
-        /// The live sessions that ended, as for [`AccountCreate::UserNameTaken`].
+        /// The live sessions that ended, as for [`AccountCreate::Refused`].
         sessions: usize,
     },
 }
@@ -314,11 +380,16 @@ pub struct AccountUpdate {
     pub atomic: bool,
 }
 
-/// Why a change to an account was refused.
+/// Why a change to an account, or a create of one, was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountProblem {
-    /// [`AccountUpdate::refused`].
+    /// [`AccountUpdate::refused`] or [`NewAccount::refused`].
     Refused,
+    /// The user name cannot be stored: it is empty, has a NUL, or is longer than
+    /// [`MAX_ACCOUNT_TEXT_BYTES`].
+    UserNameNotStorable,
+    /// The `external_id` cannot be stored, for the same reasons.
+    ExternalIdNotStorable,
     /// The `external_id` is not the stored one.
     ExternalIdChanged,
     /// Another account that is not deleted has the user name.
@@ -397,6 +468,12 @@ pub struct GroupChange {
     /// [`incomplete`](ConsoleGroup::incomplete), and the call counts as refused, as with
     /// `refused`. Leave it `false` when the part can only name people to take out, or names no
     /// member at all.
+    ///
+    /// Give every [`MemberOp::Set`] of such a call with `whole: false`. A list beside a part that
+    /// cannot be read is not known to be the whole one, so it can only say which stored members
+    /// have left. With `whole: true`, a marked group signs out everyone who is not on the list,
+    /// the mark stays because of the unread part, and each repeat of the call signs all of them
+    /// out again.
     pub unread_members: bool,
     /// The call is applied as a whole or not at all (a SCIM `PATCH`, RFC 7644 section 3.5.2).
     /// A refused one stores no member and no name. Whoever it takes out is signed out all the
@@ -409,7 +486,13 @@ pub struct GroupChange {
 pub enum GroupProblem {
     /// [`GroupChange::refused`] or [`GroupChange::unread_members`].
     Refused,
-    /// These ids name no member.
+    /// The name cannot be stored: it is empty, has a NUL, or is longer than
+    /// [`MAX_ACCOUNT_TEXT_BYTES`]. It is not the stored name, so the members are signed out as
+    /// at any other new name that is refused.
+    DisplayNameNotStorable,
+    /// The `external_id` cannot be stored, for the same reasons and with the same effect.
+    ExternalIdNotStorable,
+    /// These ids name no member. An id that cannot be stored is one of them.
     UnknownMembers(Vec<String>),
     /// These members did not fit under [`AccountBounds::max_members`].
     MembersFull(Vec<String>),
@@ -438,7 +521,9 @@ pub struct GroupChanged {
 /// A group to create.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewGroup {
-    /// The name.
+    /// The name. For a call without one, or with one that cannot be read, give an empty text: it
+    /// cannot be stored, so no group is made, and one that is there with the `external_id` signs
+    /// its members out as at another name.
     pub display_name: String,
     /// The provider's id of the group.
     pub external_id: Option<String>,
@@ -478,6 +563,12 @@ pub enum GroupCreate {
         /// The live sessions that ended.
         sessions: usize,
     },
+    /// No group is there, and the name or the `external_id` cannot be stored, so there is nothing
+    /// to keep the members in: nothing was changed.
+    Refused {
+        /// What is refused, one of the two at least.
+        problems: Vec<GroupProblem>,
+    },
     /// The issuer has [`AccountBounds::max_groups`] groups: nothing was changed.
     Full,
 }
@@ -506,8 +597,9 @@ pub trait ConsoleAccountStore: Send + Sync {
     ///
     /// One that is there and not deleted is only held when `new` is not active
     /// ([`AccountCreate::Exists`]). A deleted one is created again with a new id, whatever the
-    /// cap says. Its `last_change` and its memberships stay. A `new` that is not active signs
-    /// out the person with that `external_id` in every case, also when nothing is stored.
+    /// cap says. Its `last_change` and its memberships stay. When a part of the call is refused,
+    /// no account is made ([`AccountCreate::Refused`]). A `new` that is not active signs out the
+    /// person with that `external_id` in every case, also when nothing is stored.
     ///
     /// # Errors
     ///
@@ -712,7 +804,7 @@ pub trait ConsoleAccountStore: Send + Sync {
 /// Why the account rule refuses a sign-in or a step-up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RuleRefusal {
-    /// No row, and [`UnknownAccounts::Refuse`].
+    /// No row, and [`UnknownAccounts::Refuse`], or an `external_id` that no row can have.
     Unknown,
     /// The account is not usable.
     Inactive,
@@ -732,7 +824,11 @@ pub(crate) fn check_rule(
     let Some(rule) = rule else {
         return Ok(None);
     };
-    let signed_out_at = match rows.find_account(issuer, By::ExternalId(rule.external_id), false)? {
+    // Nobody can have it, so a call could never end the session, whatever `unknown` says.
+    let Some(external_id) = Text::of(rule.external_id) else {
+        return Ok(Some(RuleRefusal::Unknown));
+    };
+    let signed_out_at = match rows.find_account(issuer, By::ExternalId(&external_id), false)? {
         Some(a) if !a.usable() => return Ok(Some(RuleRefusal::Inactive)),
         Some(a) => a.last_change,
         None if rule.unknown == UnknownAccounts::Refuse => return Ok(Some(RuleRefusal::Unknown)),
@@ -747,11 +843,12 @@ pub(crate) fn check_rule(
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum By<'a> {
     /// The id.
-    Id(&'a str),
-    /// The [`name_key`]: an account that is not deleted, or a group without an `external_id`.
-    Name(&'a str),
+    Id(&'a Text<'a>),
+    /// The name in any case: an account that is not deleted, or a group without an
+    /// `external_id`.
+    Name(&'a Text<'a>),
     /// The `external_id`.
-    ExternalId(&'a str),
+    ExternalId(&'a Text<'a>),
 }
 
 /// Whom to sign out: accounts by id, with their `external_id`s.
@@ -837,9 +934,17 @@ pub(crate) trait AccountRows {
         by: By<'_>,
         lock: bool,
     ) -> Result<Option<ConsoleGroup>, AuditError>;
-    /// Every group with this [`name_key`], with an `external_id` or without one.
-    fn groups_by_name(&mut self, issuer: &str, key: &str) -> Result<Vec<ConsoleGroup>, AuditError>;
-    fn groups_of(&mut self, issuer: &str, account: &str) -> Result<Vec<ConsoleGroup>, AuditError>;
+    /// Every group with this name in any case, with an `external_id` or without one.
+    fn groups_by_name(
+        &mut self,
+        issuer: &str,
+        name: &Text<'_>,
+    ) -> Result<Vec<ConsoleGroup>, AuditError>;
+    fn groups_of(
+        &mut self,
+        issuer: &str,
+        account: &Text<'_>,
+    ) -> Result<Vec<ConsoleGroup>, AuditError>;
     fn count_groups(&mut self, issuer: &str) -> Result<usize, AuditError>;
     fn list_groups(
         &mut self,
@@ -851,7 +956,7 @@ pub(crate) trait AccountRows {
     /// Write the names, the mark and `updated_at` of the group.
     fn write_group(&mut self, group: &ConsoleGroup) -> Result<(), AuditError>;
     /// Delete the group and its memberships.
-    fn delete_group(&mut self, id: &str) -> Result<(), AuditError>;
+    fn delete_group(&mut self, issuer: &str, id: &str) -> Result<(), AuditError>;
     /// The ids of the group's members, deleted accounts included.
     fn member_ids(&mut self, group: &str) -> Result<BTreeSet<String>, AuditError>;
     /// How many memberships the groups of the issuer have.
@@ -874,6 +979,27 @@ pub(crate) trait AccountRows {
     ) -> Result<(i64, usize), AuditError>;
 }
 
+/// The account `by`, in any state for an id or an `external_id`. `None` for a text that cannot
+/// be stored, with no lookup.
+fn find_account(
+    rows: &mut dyn AccountRows,
+    issuer: &str,
+    by: Option<By<'_>>,
+    lock: bool,
+) -> Result<Option<ConsoleAccount>, AuditError> {
+    by.map_or(Ok(None), |by| rows.find_account(issuer, by, lock))
+}
+
+/// The group `by`, as [`find_account`] finds an account.
+pub(crate) fn find_group(
+    rows: &mut dyn AccountRows,
+    issuer: &str,
+    by: Option<By<'_>>,
+    lock: bool,
+) -> Result<Option<ConsoleGroup>, AuditError> {
+    by.map_or(Ok(None), |by| rows.find_group(issuer, by, lock))
+}
+
 /// Sign out one account; the live sessions that ended.
 fn sign_out_one(
     rows: &mut dyn AccountRows,
@@ -892,6 +1018,31 @@ fn new_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+/// What a create that stores nothing still does, `found` being the deleted row with its
+/// `external_id`: the block cannot be stored, but the access can be taken away. The live
+/// sessions that ended.
+fn end_access_unstored(
+    rows: &mut dyn AccountRows,
+    issuer: &str,
+    new: &NewAccount,
+    found: Option<ConsoleAccount>,
+    bounds: &AccountBounds,
+    now: i64,
+) -> Result<usize, AuditError> {
+    if new.active {
+        return Ok(0);
+    }
+    if let Some(mut old) = found {
+        return sign_out_one(rows, &mut old, bounds, now);
+    }
+    // No session has an `external_id` that cannot be stored: `check_rule` refuses the sign-in.
+    let Some(external_id) = Text::of(&new.external_id) else {
+        return Ok(0);
+    };
+    let whom = Whom::NoRow(external_id.text());
+    Ok(rows.sign_out(issuer, whom, &bounds.sessions, now)?.1)
+}
+
 /// [`ConsoleAccountStore::console_create_account`] on `rows`.
 pub(crate) fn create_account(
     rows: &mut dyn AccountRows,
@@ -900,7 +1051,9 @@ pub(crate) fn create_account(
     bounds: &AccountBounds,
     now: i64,
 ) -> Result<AccountCreate, AuditError> {
-    let found = rows.find_account(issuer, By::ExternalId(&new.external_id), true)?;
+    let external_id = Text::of(&new.external_id);
+    let by = external_id.as_ref().map(By::ExternalId);
+    let found = find_account(rows, issuer, by, true)?;
     if let Some(before) = found
         .as_ref()
         .filter(|a| a.state != AccountState::Deleted)
@@ -922,24 +1075,33 @@ pub(crate) fn create_account(
             sessions,
         });
     }
-    let key = name_key(&new.user_name);
+    let user_name = new.user_name.as_deref().map(Text::of);
+    let mut problems = Vec::new();
+    if new.refused || user_name.is_none() {
+        problems.push(AccountProblem::Refused);
+    }
+    if external_id.is_none() {
+        problems.push(AccountProblem::ExternalIdNotStorable);
+    }
+    if user_name == Some(None) {
+        problems.push(AccountProblem::UserNameNotStorable);
+    }
+    let (Some(_), Some(Some(user_name)), true) = (&external_id, user_name, problems.is_empty())
+    else {
+        let sessions = end_access_unstored(rows, issuer, new, found, bounds, now)?;
+        return Ok(AccountCreate::Refused { problems, sessions });
+    };
     let again = found.is_some();
-    let name_taken = rows.find_account(issuer, By::Name(&key), false)?.is_some();
-    if name_taken || (!again && rows.count_accounts(issuer, true)? >= bounds.max_accounts) {
-        // The block cannot be stored, but the access can be taken away.
-        let sessions = match found {
-            _ if new.active => 0,
-            Some(mut old) => sign_out_one(rows, &mut old, bounds, now)?,
-            None => {
-                rows.sign_out(issuer, Whom::NoRow(&new.external_id), &bounds.sessions, now)?
-                    .1
-            }
-        };
-        return Ok(if name_taken {
-            AccountCreate::UserNameTaken { sessions }
-        } else {
-            AccountCreate::Full { sessions }
-        });
+    if rows
+        .find_account(issuer, By::Name(&user_name), false)?
+        .is_some()
+    {
+        let sessions = end_access_unstored(rows, issuer, new, found, bounds, now)?;
+        return Ok(AccountCreate::UserNameTaken { sessions });
+    }
+    if !again && rows.count_accounts(issuer, true)? >= bounds.max_accounts {
+        let sessions = end_access_unstored(rows, issuer, new, found, bounds, now)?;
+        return Ok(AccountCreate::Full { sessions });
     }
     let last_change = match &found {
         Some(old) => old.last_change,
@@ -951,7 +1113,7 @@ pub(crate) fn create_account(
         id: new_id(),
         issuer: issuer.to_owned(),
         external_id: new.external_id.clone(),
-        user_name: new.user_name.clone(),
+        user_name: user_name.text().to_owned(),
         state: AccountState::of(new.active),
         held: false,
         last_change,
@@ -992,15 +1154,17 @@ fn plan_account_update(
     if update.refused {
         problems.push(AccountProblem::Refused);
     }
-    if update
-        .external_id
-        .as_ref()
-        .is_some_and(|e| *e != before.external_id)
-    {
-        problems.push(AccountProblem::ExternalIdChanged);
+    match &update.external_id {
+        Some(e) if Text::of(e).is_none() => problems.push(AccountProblem::ExternalIdNotStorable),
+        Some(e) if *e != before.external_id => problems.push(AccountProblem::ExternalIdChanged),
+        _ => {}
     }
-    if name_taken {
-        problems.push(AccountProblem::UserNameTaken);
+    match &update.user_name {
+        Some(name) if Text::of(name).is_none() => {
+            problems.push(AccountProblem::UserNameNotStorable);
+        }
+        _ if name_taken => problems.push(AccountProblem::UserNameTaken),
+        _ => {}
     }
     let mut after = before.clone();
     let says_false = update.active.contains(&false);
@@ -1040,18 +1204,15 @@ pub(crate) fn update_account(
     bounds: &AccountBounds,
     now: i64,
 ) -> Result<Option<AccountUpdated>, AuditError> {
-    let Some(before) = rows
-        .find_account(issuer, By::Id(id), true)?
+    let id = Text::of(id);
+    let Some(before) = find_account(rows, issuer, id.as_ref().map(By::Id), true)?
         .filter(|a| a.state != AccountState::Deleted)
     else {
         return Ok(None);
     };
-    let name_taken = match &update.user_name {
-        Some(name) => rows
-            .find_account(issuer, By::Name(&name_key(name)), false)?
-            .is_some_and(|a| a.id != before.id),
-        None => false,
-    };
+    let name = update.user_name.as_deref().and_then(Text::of);
+    let name_taken = find_account(rows, issuer, name.as_ref().map(By::Name), false)?
+        .is_some_and(|a| a.id != before.id);
     let AccountPlan {
         mut after,
         sign_out,
@@ -1084,8 +1245,8 @@ pub(crate) fn delete_account(
     bounds: &AccountBounds,
     now: i64,
 ) -> Result<Option<AccountDeleted>, AuditError> {
-    let Some(before) = rows
-        .find_account(issuer, By::Id(id), true)?
+    let id = Text::of(id);
+    let Some(before) = find_account(rows, issuer, id.as_ref().map(By::Id), true)?
         .filter(|a| a.state != AccountState::Deleted)
     else {
         return Ok(None);
@@ -1215,6 +1376,10 @@ pub(crate) fn plan_group_change(facts: &GroupFacts<'_>, change: &GroupChange) ->
         signed_out.extend(members.iter().cloned());
     }
     let external_id = match new_external_id {
+        Some(new) if Text::of(new).is_none() => {
+            problems.push(GroupProblem::ExternalIdNotStorable);
+            stored.external_id.clone()
+        }
         Some(_) if facts.external_id_taken => {
             problems.push(GroupProblem::ExternalIdTaken);
             stored.external_id.clone()
@@ -1223,6 +1388,10 @@ pub(crate) fn plan_group_change(facts: &GroupFacts<'_>, change: &GroupChange) ->
         None => stored.external_id.clone(),
     };
     let display_name = match new_name {
+        Some(new) if Text::of(new).is_none() => {
+            problems.push(GroupProblem::DisplayNameNotStorable);
+            stored.display_name.clone()
+        }
         // A name is used once among the groups without an `external_id`.
         Some(_) if external_id.is_none() && facts.display_name_taken => {
             problems.push(GroupProblem::DisplayNameTaken);
@@ -1320,20 +1489,16 @@ fn plan_stored(
 > {
     let issuer = group.issuer.as_str();
     let members = rows.member_ids(&group.id)?;
-    let external_id_taken = match &change.external_id {
-        Some(e) => rows
-            .find_group(issuer, By::ExternalId(e), false)?
-            .is_some_and(|g| g.id != group.id),
-        None => false,
-    };
-    let display_name_taken = match &change.display_name {
-        Some(n) => rows
-            .find_group(issuer, By::Name(&name_key(n)), false)?
-            .is_some_and(|g| g.id != group.id),
-        None => false,
-    };
+    let external_id = change.external_id.as_deref().and_then(Text::of);
+    let by = external_id.as_ref().map(By::ExternalId);
+    let external_id_taken = find_group(rows, issuer, by, false)?.is_some_and(|g| g.id != group.id);
+    let name = change.display_name.as_deref().and_then(Text::of);
+    let by = name.as_ref().map(By::Name);
+    let display_name_taken = find_group(rows, issuer, by, false)?.is_some_and(|g| g.id != group.id);
+    // An id that cannot be stored names nobody: it is not looked up, so it stays unknown.
+    let named = change.ops.iter().flat_map(MemberOp::ids);
     let mut ids = members.clone();
-    ids.extend(change.ops.iter().flat_map(MemberOp::ids).cloned());
+    ids.extend(named.filter(|id| Text::of(id).is_some()).cloned());
     let accounts = rows.accounts_by_id(issuer, &ids)?;
     let of_others = rows.count_members(issuer)?.saturating_sub(members.len());
     let plan = plan_group_change(
@@ -1426,7 +1591,8 @@ pub(crate) fn change_group(
     bounds: &AccountBounds,
     now: i64,
 ) -> Result<Option<GroupChanged>, AuditError> {
-    let Some(before) = rows.find_group(issuer, By::Id(id), true)? else {
+    let id = Text::of(id);
+    let Some(before) = find_group(rows, issuer, id.as_ref().map(By::Id), true)? else {
         return Ok(None);
     };
     apply_group_change(rows, before, change, bounds, now).map(Some)
@@ -1458,18 +1624,34 @@ pub(crate) fn create_group(
     bounds: &AccountBounds,
     now: i64,
 ) -> Result<GroupCreate, AuditError> {
-    let key = name_key(&new.display_name);
-    let by = match &new.external_id {
-        Some(e) => By::ExternalId(e),
-        None => By::Name(&key),
+    let name = Text::of(&new.display_name);
+    let external_id = new.external_id.as_deref().map(Text::of);
+    // Another group than the one meant is never found: a call with an `external_id`, also one
+    // that cannot be stored, is not about a group that has none.
+    let by = match &external_id {
+        Some(e) => e.as_ref().map(By::ExternalId),
+        None => name.as_ref().map(By::Name),
     };
-    if let Some(before) = rows.find_group(issuer, by, true)? {
+    if let Some(before) = find_group(rows, issuer, by, true)? {
         let done = apply_group_change(rows, before, &repeated_create(new), bounds, now)?;
         return Ok(GroupCreate::Exists {
             before: done.before,
             after: done.after,
             sessions: done.sessions,
         });
+    }
+    let mut problems = Vec::new();
+    if external_id == Some(None) {
+        problems.push(GroupProblem::ExternalIdNotStorable);
+    }
+    if name.is_none() {
+        problems.push(GroupProblem::DisplayNameNotStorable);
+    }
+    if !problems.is_empty() {
+        if new.refused || new.unread_members {
+            problems.insert(0, GroupProblem::Refused);
+        }
+        return Ok(GroupCreate::Refused { problems });
     }
     if rows.count_groups(issuer)? >= bounds.max_groups {
         return Ok(GroupCreate::Full);
@@ -1511,7 +1693,8 @@ pub(crate) fn delete_group(
     bounds: &AccountBounds,
     now: i64,
 ) -> Result<Option<GroupDeleted>, AuditError> {
-    let Some(before) = rows.find_group(issuer, By::Id(id), true)? else {
+    let id = Text::of(id);
+    let Some(before) = find_group(rows, issuer, id.as_ref().map(By::Id), true)? else {
         return Ok(None);
     };
     let nobody = GroupChange {
@@ -1522,7 +1705,7 @@ pub(crate) fn delete_group(
         ..GroupChange::default()
     };
     let (plan, _, accounts) = plan_stored(rows, &before, &nobody, bounds)?;
-    rows.delete_group(&before.id)?;
+    rows.delete_group(issuer, &before.id)?;
     let sessions = sign_out_planned(rows, issuer, &plan, &accounts, bounds, now)?;
     Ok(Some(GroupDeleted { before, sessions }))
 }
@@ -1531,11 +1714,9 @@ pub(crate) fn delete_group(
 pub(crate) fn read_account(
     rows: &mut dyn AccountRows,
     issuer: &str,
-    by: By<'_>,
+    by: Option<By<'_>>,
 ) -> Result<Option<ConsoleAccount>, AuditError> {
-    Ok(rows
-        .find_account(issuer, by, false)?
-        .filter(|a| a.state != AccountState::Deleted))
+    Ok(find_account(rows, issuer, by, false)?.filter(|a| a.state != AccountState::Deleted))
 }
 
 /// [`ConsoleAccountStore::console_group`] on `rows`.
@@ -1544,7 +1725,8 @@ pub(crate) fn read_group(
     issuer: &str,
     id: &str,
 ) -> Result<Option<ConsoleGroupWithMembers>, AuditError> {
-    let Some(group) = rows.find_group(issuer, By::Id(id), false)? else {
+    let id = Text::of(id);
+    let Some(group) = find_group(rows, issuer, id.as_ref().map(By::Id), false)? else {
         return Ok(None);
     };
     let ids = rows.member_ids(&group.id)?;
@@ -1608,11 +1790,9 @@ macro_rules! impl_console_account_store {
             ) -> Result<Option<crate::console_accounts::ConsoleAccount>, crate::error::AuditError>
             {
                 self.account_read(|rows| {
-                    crate::console_accounts::read_account(
-                        rows,
-                        issuer,
-                        crate::console_accounts::By::Id(id),
-                    )
+                    let id = crate::console_accounts::Text::of(id);
+                    let by = id.as_ref().map(crate::console_accounts::By::Id);
+                    crate::console_accounts::read_account(rows, issuer, by)
                 })
             }
 
@@ -1622,13 +1802,10 @@ macro_rules! impl_console_account_store {
                 user_name: &str,
             ) -> Result<Option<crate::console_accounts::ConsoleAccount>, crate::error::AuditError>
             {
-                let key = crate::console_accounts::name_key(user_name);
                 self.account_read(|rows| {
-                    crate::console_accounts::read_account(
-                        rows,
-                        issuer,
-                        crate::console_accounts::By::Name(&key),
-                    )
+                    let name = crate::console_accounts::Text::of(user_name);
+                    let by = name.as_ref().map(crate::console_accounts::By::Name);
+                    crate::console_accounts::read_account(rows, issuer, by)
                 })
             }
 
@@ -1639,11 +1816,11 @@ macro_rules! impl_console_account_store {
             ) -> Result<Option<crate::console_accounts::ConsoleAccount>, crate::error::AuditError>
             {
                 self.account_read(|rows| {
-                    crate::console_accounts::read_account(
-                        rows,
-                        issuer,
-                        crate::console_accounts::By::ExternalId(external_id),
-                    )
+                    let external_id = crate::console_accounts::Text::of(external_id);
+                    let by = external_id
+                        .as_ref()
+                        .map(crate::console_accounts::By::ExternalId);
+                    crate::console_accounts::read_account(rows, issuer, by)
                 })
             }
 
@@ -1720,8 +1897,12 @@ macro_rules! impl_console_account_store {
                 issuer: &str,
                 display_name: &str,
             ) -> Result<Vec<crate::console_accounts::ConsoleGroup>, crate::error::AuditError> {
-                let key = crate::console_accounts::name_key(display_name);
-                self.account_read(|rows| rows.groups_by_name(issuer, &key))
+                self.account_read(
+                    |rows| match crate::console_accounts::Text::of(display_name) {
+                        Some(name) => rows.groups_by_name(issuer, &name),
+                        None => Ok(Vec::new()),
+                    },
+                )
             }
 
             fn console_group_by_external_id(
@@ -1731,11 +1912,11 @@ macro_rules! impl_console_account_store {
             ) -> Result<Option<crate::console_accounts::ConsoleGroup>, crate::error::AuditError>
             {
                 self.account_read(|rows| {
-                    rows.find_group(
-                        issuer,
-                        crate::console_accounts::By::ExternalId(external_id),
-                        false,
-                    )
+                    let external_id = crate::console_accounts::Text::of(external_id);
+                    let by = external_id
+                        .as_ref()
+                        .map(crate::console_accounts::By::ExternalId);
+                    crate::console_accounts::find_group(rows, issuer, by, false)
                 })
             }
 
@@ -1761,7 +1942,10 @@ macro_rules! impl_console_account_store {
                 issuer: &str,
                 id: &str,
             ) -> Result<Vec<crate::console_accounts::ConsoleGroup>, crate::error::AuditError> {
-                self.account_read(|rows| rows.groups_of(issuer, id))
+                self.account_read(|rows| match crate::console_accounts::Text::of(id) {
+                    Some(id) => rows.groups_of(issuer, &id),
+                    None => Ok(Vec::new()),
+                })
             }
         }
     };
@@ -1826,11 +2010,11 @@ impl AccountRows for MemoryRows<'_> {
             .find(|a| {
                 a.issuer == issuer
                     && match by {
-                        By::Id(id) => a.id == id,
-                        By::Name(key) => {
-                            a.state != AccountState::Deleted && name_key(&a.user_name) == key
+                        By::Id(id) => a.id == id.text(),
+                        By::Name(name) => {
+                            a.state != AccountState::Deleted && name_key(&a.user_name) == name.key()
                         }
-                        By::ExternalId(e) => a.external_id == e,
+                        By::ExternalId(e) => a.external_id == e.text(),
                     }
             })
             .cloned())
@@ -1919,23 +2103,33 @@ impl AccountRows for MemoryRows<'_> {
             .groups_where(|g| {
                 g.issuer == issuer
                     && match by {
-                        By::Id(id) => g.id == id,
-                        By::Name(key) => {
-                            g.external_id.is_none() && name_key(&g.display_name) == key
+                        By::Id(id) => g.id == id.text(),
+                        By::Name(name) => {
+                            g.external_id.is_none() && name_key(&g.display_name) == name.key()
                         }
-                        By::ExternalId(e) => g.external_id.as_deref() == Some(e),
+                        By::ExternalId(e) => g.external_id.as_deref() == Some(e.text()),
                     }
             })
             .first()
             .map(|g| (*g).clone()))
     }
 
-    fn groups_by_name(&mut self, issuer: &str, key: &str) -> Result<Vec<ConsoleGroup>, AuditError> {
-        let rows = self.groups_where(|g| g.issuer == issuer && name_key(&g.display_name) == key);
+    fn groups_by_name(
+        &mut self,
+        issuer: &str,
+        name: &Text<'_>,
+    ) -> Result<Vec<ConsoleGroup>, AuditError> {
+        let rows =
+            self.groups_where(|g| g.issuer == issuer && name_key(&g.display_name) == name.key());
         Ok(page(rows, |g| (g.created_at, &g.id), 0, usize::MAX))
     }
 
-    fn groups_of(&mut self, issuer: &str, account: &str) -> Result<Vec<ConsoleGroup>, AuditError> {
+    fn groups_of(
+        &mut self,
+        issuer: &str,
+        account: &Text<'_>,
+    ) -> Result<Vec<ConsoleGroup>, AuditError> {
+        let account = account.text();
         let shown = self
             .accounts
             .accounts
@@ -1975,7 +2169,12 @@ impl AccountRows for MemoryRows<'_> {
         self.insert_group(group)
     }
 
-    fn delete_group(&mut self, id: &str) -> Result<(), AuditError> {
+    fn delete_group(&mut self, issuer: &str, id: &str) -> Result<(), AuditError> {
+        if self.accounts.groups.get(id).map(|g| g.issuer.as_str()) != Some(issuer) {
+            return Err(AuditError::Storage(
+                "the console group to delete is gone".into(),
+            ));
+        }
         self.accounts.groups.remove(id);
         self.accounts.members.retain(|(g, _)| g != id);
         Ok(())

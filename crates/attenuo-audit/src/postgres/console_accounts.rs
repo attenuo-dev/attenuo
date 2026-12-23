@@ -7,10 +7,13 @@
 //! account rule, one runs after the other. Then rows, in the one order that every console path
 //! keeps: groups by id, accounts by id, the state row, sessions by `id_sha256`. The sessions are
 //! locked in that order by a statement of their own and deleted by the next one, because a
-//! `DELETE` takes its rows in an order of its own choice. Two paths change these rows without
-//! the lock, and they keep the same order: a revocation (sessions) and
+//! `DELETE` takes its rows in an order of its own choice. Two paths that end several sessions do
+//! not take the lock, and they keep the same order: a revocation of one account (sessions) and
 //! [`console_revoke_all`](crate::ConsoleSessionStore::console_revoke_all) (groups, then
-//! sessions). A sign-in in progress is never touched here.
+//! sessions). The other paths without it cannot be part of a circle: a touch, a logout, a
+//! step-up without an account rule and the undo of a step-up lock one session row and wait for
+//! nothing after it, and the cleanup of ended rows skips a locked row. A sign-in in progress is
+//! never touched here.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,7 +23,7 @@ use super::{get, limit, PostgresLeaseStore, Tx};
 use crate::console::ConsoleLimits;
 use crate::console_accounts::{
     impl_console_account_store, name_key, AccountRows, AccountState, By, ConsoleAccount,
-    ConsoleGroup, Whom,
+    ConsoleGroup, Text, Whom,
 };
 use crate::error::AuditError;
 
@@ -106,18 +109,21 @@ impl AccountRows for PgRows<'_, '_> {
         lock: bool,
     ) -> Result<Option<ConsoleAccount>, AuditError> {
         let (sql, value) = match by {
-            By::Id(v) => (locked!(lock, accounts, "WHERE issuer = $1 AND id = $2"), v),
+            By::Id(v) => (
+                locked!(lock, accounts, "WHERE issuer = $1 AND id = $2"),
+                v.text(),
+            ),
             By::Name(v) => (
                 locked!(
                     lock,
                     accounts,
                     "WHERE issuer = $1 AND user_name_key = $2 AND state <> 'deleted'"
                 ),
-                v,
+                v.key(),
             ),
             By::ExternalId(v) => (
                 locked!(lock, accounts, "WHERE issuer = $1 AND external_id = $2"),
-                v,
+                v.text(),
             ),
         };
         self.0
@@ -229,18 +235,21 @@ impl AccountRows for PgRows<'_, '_> {
         lock: bool,
     ) -> Result<Option<ConsoleGroup>, AuditError> {
         let (sql, value) = match by {
-            By::Id(v) => (locked!(lock, groups, "WHERE issuer = $1 AND id = $2"), v),
+            By::Id(v) => (
+                locked!(lock, groups, "WHERE issuer = $1 AND id = $2"),
+                v.text(),
+            ),
             By::Name(v) => (
                 locked!(
                     lock,
                     groups,
                     "WHERE issuer = $1 AND display_name_key = $2 AND external_id IS NULL"
                 ),
-                v,
+                v.key(),
             ),
             By::ExternalId(v) => (
                 locked!(lock, groups, "WHERE issuer = $1 AND external_id = $2"),
-                v,
+                v.text(),
             ),
         };
         self.0
@@ -249,21 +258,29 @@ impl AccountRows for PgRows<'_, '_> {
             .transpose()
     }
 
-    fn groups_by_name(&mut self, issuer: &str, key: &str) -> Result<Vec<ConsoleGroup>, AuditError> {
+    fn groups_by_name(
+        &mut self,
+        issuer: &str,
+        name: &Text<'_>,
+    ) -> Result<Vec<ConsoleGroup>, AuditError> {
         self.0
             .query(
                 groups!(
                     "WHERE issuer = $1 AND display_name_key = $2 \
                      ORDER BY created_at, id COLLATE \"C\""
                 ),
-                &[&issuer, &key],
+                &[&issuer, &name.key()],
             )?
             .iter()
             .map(group_row)
             .collect()
     }
 
-    fn groups_of(&mut self, issuer: &str, account: &str) -> Result<Vec<ConsoleGroup>, AuditError> {
+    fn groups_of(
+        &mut self,
+        issuer: &str,
+        account: &Text<'_>,
+    ) -> Result<Vec<ConsoleGroup>, AuditError> {
         self.0
             .query(
                 groups!(
@@ -272,7 +289,7 @@ impl AccountRows for PgRows<'_, '_> {
                      AND a.issuer = $1 AND a.state <> 'deleted') \
                      ORDER BY created_at, id COLLATE \"C\""
                 ),
-                &[&issuer, &account],
+                &[&issuer, &account.text()],
             )?
             .iter()
             .map(group_row)
@@ -345,13 +362,20 @@ impl AccountRows for PgRows<'_, '_> {
         Ok(())
     }
 
-    fn delete_group(&mut self, id: &str) -> Result<(), AuditError> {
+    fn delete_group(&mut self, issuer: &str, id: &str) -> Result<(), AuditError> {
         self.0.execute(
             "DELETE FROM console_group_members WHERE group_id = $1",
             &[&id],
         )?;
-        self.0
-            .execute("DELETE FROM console_groups WHERE id = $1", &[&id])?;
+        let n = self.0.execute(
+            "DELETE FROM console_groups WHERE id = $1 AND issuer = $2",
+            &[&id, &issuer],
+        )?;
+        if n != 1 {
+            return Err(AuditError::Storage(
+                "the console group to delete is gone".into(),
+            ));
+        }
         Ok(())
     }
 

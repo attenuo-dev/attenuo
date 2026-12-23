@@ -131,8 +131,9 @@ fn fill_accounts(db: &Path) {
     let s = SqliteLeaseStore::open(db).unwrap();
     let blocked = NewAccount {
         external_id: "e-1".into(),
-        user_name: "carol".into(),
+        user_name: Some("carol".into()),
         active: false,
+        refused: false,
     };
     let made = s
         .console_create_account("https://idp.example", &blocked, &bounds, now)

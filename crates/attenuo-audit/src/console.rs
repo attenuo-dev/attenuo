@@ -90,6 +90,7 @@ use serde_json::{Map, Value};
 
 use crate::console_accounts::{
     check_rule, AccountRows, AccountRule, JoinSettings, MemoryAccounts, MemoryRows, RuleRefusal,
+    Text,
 };
 use crate::error::AuditError;
 
@@ -237,8 +238,9 @@ pub enum SessionPut {
     /// revocation deleted every sign-in in progress, or it ended and was pruned). Nothing was
     /// changed.
     SignInGone,
-    /// Only with an [`AccountRule`]: the person has no account, and the rule refuses one. The
-    /// taken sign-in is used up; nothing else was changed. The next two are the same in that.
+    /// Only with an [`AccountRule`]: the person has no account, and the rule refuses that, or no
+    /// account can have the `external_id`. The taken sign-in is used up; nothing else was
+    /// changed. The next two are the same in that.
     AccountUnknown,
     /// Only with an [`AccountRule`]: the account is inactive, deleted or held.
     AccountInactive,
@@ -269,8 +271,8 @@ pub enum StepUp {
     /// The taken sign-in is gone (a revocation deleted every sign-in in progress): nothing was
     /// changed.
     SignInGone,
-    /// Only with an [`AccountRule`]: the person has no account, and the rule refuses one. The
-    /// session was deleted.
+    /// Only with an [`AccountRule`]: the person has no account, and the rule refuses that, or no
+    /// account can have the `external_id`. The session was deleted.
     AccountUnknown,
     /// Only with an [`AccountRule`]: the account is inactive, deleted or held. The session was
     /// deleted.
@@ -403,7 +405,8 @@ pub trait ConsoleSessionStore: Send + Sync {
     ///
     /// With a `rule`, the account of `session.issuer` with the rule's `external_id` is checked
     /// in the same transaction, after the taken sign-in was deleted: no account under
-    /// [`UnknownAccounts::Refuse`](crate::UnknownAccounts::Refuse) is
+    /// [`UnknownAccounts::Refuse`](crate::UnknownAccounts::Refuse), or an `external_id` that
+    /// cannot be stored ([`MAX_ACCOUNT_TEXT_BYTES`](crate::MAX_ACCOUNT_TEXT_BYTES)), is
     /// [`SessionPut::AccountUnknown`], one that is not
     /// [`usable`](crate::ConsoleAccount::usable) is [`SessionPut::AccountInactive`], and one
     /// that was signed out after the sign-in started is [`SessionPut::SignInAgain`] (a person
@@ -468,7 +471,10 @@ pub trait ConsoleSessionStore: Send + Sync {
     ///
     /// With a `rule`, a session with another `external_id` than the rule's belongs to another
     /// account, and the account is checked as at a sign-in: when it is refused, the session is
-    /// deleted ([`StepUp::AccountUnknown`], [`StepUp::AccountInactive`]).
+    /// deleted ([`StepUp::AccountUnknown`], [`StepUp::AccountInactive`]). A rule whose
+    /// `external_id` cannot be stored
+    /// ([`MAX_ACCOUNT_TEXT_BYTES`](crate::MAX_ACCOUNT_TEXT_BYTES)) names no account at all, so it
+    /// is an unknown one.
     ///
     /// # Errors
     ///
@@ -1048,7 +1054,8 @@ pub(crate) fn session_for(
     session
 }
 
-/// Whether the session `s` is the account's that a step-up names.
+/// Whether the session `s` is the account's that a step-up names. An `external_id` that no
+/// account can have is not another account's: `check_rule` refuses it, and the session ends.
 pub(crate) fn same_account(
     s: &ConsoleSession,
     up: &StepUpRequest<'_>,
@@ -1056,7 +1063,9 @@ pub(crate) fn same_account(
 ) -> bool {
     s.issuer == up.issuer
         && s.subject == up.subject
-        && rule.is_none_or(|r| s.external_id.as_deref() == Some(r.external_id))
+        && rule.is_none_or(|r| {
+            s.external_id.as_deref() == Some(r.external_id) || Text::of(r.external_id).is_none()
+        })
 }
 
 impl From<RuleRefusal> for SessionPut {

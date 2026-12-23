@@ -96,8 +96,9 @@ fn callback(store: &PostgresLeaseStore, state: &[u8; 32], id: u8) -> SessionPut 
 fn ann(store: &PostgresLeaseStore) -> (ConsoleAccount, String) {
     let new = NewAccount {
         external_id: ANN.into(),
-        user_name: "ann@corp.example".into(),
+        user_name: Some("ann@corp.example".into()),
         active: true,
+        refused: false,
     };
     let made = store
         .console_create_account(ISSUER, &new, &BOUNDS, NOW)

@@ -1239,8 +1239,9 @@ fn a_compaction_and_a_backup_carry_the_accounts_and_groups() {
             .map(|who| {
                 let new = NewAccount {
                     external_id: format!("ext-{who}"),
-                    user_name: format!("{who}@corp.example"),
+                    user_name: Some(format!("{who}@corp.example")),
                     active: true,
+                    refused: false,
                 };
                 match store
                     .console_create_account(IDP, &new, &bounds, 1_000)

@@ -892,8 +892,9 @@ fn the_role_script_limits_the_runtime_role() {
         }
         let new = NewAccount {
             external_id: "e".into(),
-            user_name: "ann".into(),
+            user_name: Some("ann".into()),
             active: true,
+            refused: false,
         };
         let create = || {
             store

@@ -99,7 +99,7 @@ pub use console_accounts::{
     AccountBounds, AccountCreate, AccountDeleted, AccountProblem, AccountRule, AccountState,
     AccountUpdate, AccountUpdated, ConsoleAccount, ConsoleAccountStore, ConsoleGroup,
     ConsoleGroupWithMembers, GroupChange, GroupChanged, GroupCreate, GroupDeleted, GroupProblem,
-    JoinSettings, MemberOp, NewAccount, NewGroup, Page, UnknownAccounts,
+    JoinSettings, MemberOp, NewAccount, NewGroup, Page, UnknownAccounts, MAX_ACCOUNT_TEXT_BYTES,
 };
 pub use enable::{
     complete_enable, AuditTenancy, EnableCommand, EnableCommandError, EnableOutcome, EnablePoint,

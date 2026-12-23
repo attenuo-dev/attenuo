@@ -19,7 +19,7 @@ use attenuo_audit::{
     AccountUpdated, ConsoleAccount, ConsoleAccountStore, ConsoleGroup, ConsoleLimits, ConsoleLogin,
     ConsoleRevoke, ConsoleSession, ConsoleSessionStore, GroupChange, GroupChanged, GroupCreate,
     GroupProblem, JoinSettings, MemberOp, NewAccount, NewGroup, SessionPut, StepUp, StepUpRequest,
-    UnknownAccounts,
+    UnknownAccounts, MAX_ACCOUNT_TEXT_BYTES,
 };
 use serde_json::Map;
 
@@ -158,8 +158,9 @@ fn live(db: &Db, max: u32) -> Vec<u32> {
 fn new_account(who: &str, active: bool) -> NewAccount {
     NewAccount {
         external_id: ext(who),
-        user_name: format!("{who}@corp.example"),
+        user_name: Some(format!("{who}@corp.example")),
         active,
+        refused: false,
     }
 }
 
@@ -445,7 +446,7 @@ pub fn a_deleted_account_stays_blocked_until_it_is_created_again(f: &dyn Factory
     );
     // Her user name is free, and while another has it she cannot come back with it.
     let cat = NewAccount {
-        user_name: ann.user_name.clone(),
+        user_name: Some(ann.user_name.clone()),
         ..new_account("cat", true)
     };
     assert!(matches!(create(&db, &cat), AccountCreate::Created { .. }));
@@ -474,7 +475,7 @@ pub fn a_deleted_account_stays_blocked_until_it_is_created_again(f: &dyn Factory
         ..BOUNDS
     };
     let back = NewAccount {
-        user_name: "ann.new@corp.example".into(),
+        user_name: Some("ann.new@corp.example".into()),
         ..new_account("ann", true)
     };
     let made = accounts(&db)
@@ -513,7 +514,7 @@ pub fn an_account_is_created_once_and_a_create_can_block(f: &dyn Factory) {
     sign_in(&db, 1, "ann");
     // Sent again with another user name: it is there, and nothing changes.
     let other = NewAccount {
-        user_name: "other@corp.example".into(),
+        user_name: Some("other@corp.example".into()),
         ..new_account("ann", true)
     };
     assert_eq!(
@@ -637,7 +638,7 @@ pub fn a_create_that_is_not_stored_still_ends_the_access(f: &dyn Factory) {
         let make = |active: bool| {
             let mut new = new_account("nora", active);
             if taken {
-                new.user_name.clone_from(&ann.user_name);
+                new.user_name = Some(ann.user_name.clone());
             }
             accounts(&db)
                 .console_create_account(ISSUER, &new, &full, NOW)
@@ -675,6 +676,608 @@ pub fn a_create_that_is_not_stored_still_ends_the_access(f: &dyn Factory) {
             "{name}"
         );
         sign_in(&db, 7, "nora");
+    }
+}
+
+/// A create with a part that is refused, or without a user name that can be read: no account is
+/// made, and one that says a person may not sign in ends the access all the same.
+pub fn a_refused_create_stores_nothing_and_still_ends_the_access(f: &dyn Factory) {
+    let name = f.name();
+    let refused = |who: &str, active: bool, named: bool| {
+        let new = new_account(who, active);
+        if named {
+            NewAccount {
+                refused: true,
+                ..new
+            }
+        } else {
+            NewAccount {
+                user_name: None,
+                ..new
+            }
+        }
+    };
+    let answer = |sessions: usize| AccountCreate::Refused {
+        problems: vec![AccountProblem::Refused],
+        sessions,
+    };
+    for named in [true, false] {
+        let db = f.open();
+        let ann = person(&db, "ann");
+        sign_in(&db, 1, "ann");
+        sign_in(&db, 2, "nora");
+        sign_in(&db, 3, "nora");
+        // An account that is there: as at every create of it, held when the call blocks.
+        let again = create(&db, &refused("ann", true, named));
+        assert_eq!(
+            again,
+            AccountCreate::Exists {
+                before: ann.clone(),
+                after: ann.clone(),
+                sessions: 0
+            },
+            "{name}: named {named}"
+        );
+        let again = create(&db, &refused("ann", false, named));
+        assert!(
+            matches!(&again, AccountCreate::Exists { after, sessions: 1, .. }
+                if after.held && after.state == AccountState::Active),
+            "{name}: named {named}: {again:?}"
+        );
+        assert_eq!(live(&db, 3), [2, 3], "{name}");
+        assert!(stored(&db, &ann.id).held, "{name}");
+        // A person without a row.
+        let old = start(&db, 4, NOW);
+        assert_eq!(create(&db, &refused("nora", true, named)), answer(0));
+        assert_eq!(live(&db, 3), [2, 3], "{name}: she may sign in");
+        assert_eq!(create(&db, &refused("nora", false, named)), answer(2));
+        assert_eq!(live(&db, 3), [] as [u32; 0], "{name}: named {named}");
+        let listed = accounts(&db)
+            .console_list_accounts(ISSUER, true, 0, 10)
+            .unwrap();
+        assert_eq!(listed.total, 1, "{name}: nothing is stored");
+        assert_eq!(
+            finish(&db, &old, 4, "nora", UnknownAccounts::Allow, NOW),
+            SessionPut::SignInAgain,
+            "{name}: started before it"
+        );
+        // A deleted account stays deleted, and is signed out.
+        accounts(&db)
+            .console_delete_account(ISSUER, &ann.id, &BOUNDS, NOW)
+            .unwrap()
+            .unwrap();
+        let row = any_state(&db, "ann");
+        assert_eq!(create(&db, &refused("ann", true, named)), answer(0));
+        assert_eq!(any_state(&db, "ann"), row, "{name}: named {named}");
+        assert_eq!(create(&db, &refused("ann", false, named)), answer(0));
+        let now = any_state(&db, "ann");
+        assert!(now.last_change > row.last_change, "{name}: named {named}");
+        let want = ConsoleAccount {
+            last_change: now.last_change,
+            ..row
+        };
+        assert_eq!(now, want, "{name}: named {named}: and nothing else");
+    }
+    // The refusal is the answer, also for a name in use and in a full table.
+    let db = f.open();
+    person(&db, "ann");
+    let full = AccountBounds {
+        max_accounts: 1,
+        ..BOUNDS
+    };
+    let new = NewAccount {
+        external_id: ext("nora"),
+        ..refused("ann", true, true)
+    };
+    let done = accounts(&db)
+        .console_create_account(ISSUER, &new, &full, NOW)
+        .unwrap();
+    assert_eq!(done, answer(0), "{name}");
+}
+
+/// `len` letters and digits that do not compress, so that an index holds all of them. Another
+/// `seed` gives another text.
+fn noise(seed: u64, len: usize) -> String {
+    const LETTERS: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            char::from(LETTERS[usize::try_from(x >> 59).unwrap()])
+        })
+        .collect()
+}
+
+/// Texts that no store keeps: what each is, and the text.
+fn not_storable() -> Vec<(&'static str, String)> {
+    let max = MAX_ACCOUNT_TEXT_BYTES;
+    // Two bytes, and three in lower case.
+    let grows = "\u{130}".repeat(max / 2);
+    assert_eq!(grows.len(), max);
+    assert!(grows.to_lowercase().len() > max);
+    // Three bytes, and two in lower case.
+    let shrinks = "\u{1e9e}".repeat(max / 3 + 1);
+    assert!(shrinks.len() > max && shrinks.to_lowercase().len() <= max);
+    vec![
+        ("empty", String::new()),
+        ("a NUL alone", "\0".into()),
+        ("a NUL in it", "ann\0@corp.example".into()),
+        ("one byte too long", noise(1, max + 1)),
+        ("too long for an index of Postgres", noise(2, 6_000)),
+        ("too long in lower case", grows),
+        ("too long as given", shrinks),
+    ]
+}
+
+/// A user name or an `externalId` that the database cannot keep is a refused part of the call.
+/// It never undoes the block in the same call.
+pub fn a_text_that_cannot_be_stored_does_not_undo_a_block(f: &dyn Factory) {
+    let name = f.name();
+    let names = |bad: &str| {
+        [
+            (
+                AccountUpdate {
+                    user_name: Some(bad.into()),
+                    ..AccountUpdate::default()
+                },
+                AccountProblem::UserNameNotStorable,
+            ),
+            (
+                AccountUpdate {
+                    external_id: Some(bad.into()),
+                    ..AccountUpdate::default()
+                },
+                AccountProblem::ExternalIdNotStorable,
+            ),
+        ]
+    };
+    let db = f.open();
+    let ann = person(&db, "ann");
+    for (what, bad) in &not_storable() {
+        let what = format!("{name}: {what}");
+        for (u, problem) in names(bad) {
+            for atomic in [true, false] {
+                sign_in(&db, 1, "ann");
+                let u = |values: &[bool]| AccountUpdate {
+                    active: values.to_vec(),
+                    atomic,
+                    ..u.clone()
+                };
+                // Without a block it changes nothing.
+                for values in [&[][..], &[true]] {
+                    let done = update(&db, &ann.id, &u(values));
+                    assert_eq!(done.problems, [problem], "{what}");
+                    assert_eq!((&done.after, done.sessions), (&done.before, 0), "{what}");
+                }
+                assert_eq!(live(&db, 1), [1], "{what}");
+                let done = update(&db, &ann.id, &u(&[false]));
+                assert_eq!(done.problems, [problem], "{what}");
+                assert_eq!((done.sessions, live(&db, 1)), (1, vec![]), "{what}");
+                assert_eq!(done.after.held, atomic, "{what}");
+                assert!(!stored(&db, &ann.id).usable(), "{what}");
+                assert_eq!(stored(&db, &ann.id).user_name, ann.user_name, "{what}");
+                assert!(update(&db, &ann.id, &active(true)).after.usable());
+            }
+        }
+        // A create: of an account that is there, and of a person without one.
+        let with_name = |who: &str, active: bool| NewAccount {
+            user_name: Some(bad.clone()),
+            ..new_account(who, active)
+        };
+        let refused = |sessions: usize| AccountCreate::Refused {
+            problems: vec![AccountProblem::UserNameNotStorable],
+            sessions,
+        };
+        sign_in(&db, 1, "ann");
+        sign_in(&db, 2, "nora");
+        assert_eq!(create(&db, &with_name("nora", true)), refused(0), "{what}");
+        assert_eq!(live(&db, 2), [1, 2], "{what}");
+        assert_eq!(create(&db, &with_name("nora", false)), refused(1), "{what}");
+        assert_eq!(live(&db, 2), [1], "{what}");
+        let again = create(&db, &with_name("ann", false));
+        assert!(
+            matches!(&again, AccountCreate::Exists { after, sessions: 1, .. } if after.held),
+            "{what}: {again:?}"
+        );
+        assert_eq!(live(&db, 2), [] as [u32; 0], "{what}");
+        // Nobody can have such an `externalId`, so no account and no session is meant.
+        for on in [true, false] {
+            let new = NewAccount {
+                external_id: bad.clone(),
+                ..new_account("cat", on)
+            };
+            assert_eq!(
+                create(&db, &new),
+                AccountCreate::Refused {
+                    problems: vec![AccountProblem::ExternalIdNotStorable],
+                    sessions: 0
+                },
+                "{what}"
+            );
+        }
+        let listed = accounts(&db)
+            .console_list_accounts(ISSUER, true, 0, 10)
+            .unwrap();
+        assert_eq!(listed.total, 1, "{what}: nothing is stored");
+        assert!(update(&db, &ann.id, &active(true)).after.usable());
+    }
+}
+
+/// A name, an `externalId` or a member id that the database cannot keep never undoes a removal
+/// from a group. The name counts as a refused new one, and the id names nobody.
+pub fn a_text_that_cannot_be_stored_does_not_undo_a_removal(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    // The sessions: ann 1 and bob 2 are members in each case, cat 3 is not.
+    let all = people(&db, &["ann", "bob", "cat"]);
+    let sign_in_all = || {
+        for (n, who) in [(1, "ann"), (2, "bob"), (3, "cat")] {
+            if !live(&db, 3).contains(&n) {
+                sign_in(&db, n, who);
+            }
+        }
+    };
+    let delete = |g: &ConsoleGroup| {
+        accounts(&db)
+            .console_delete_group(ISSUER, &g.id, &BOUNDS, NOW)
+            .unwrap()
+            .unwrap();
+        sign_in_all();
+    };
+    let plain = NewGroup {
+        external_id: None,
+        ..new_group("plain", &[])
+    };
+    assert!(matches!(
+        create_group(&db, &plain, &BOUNDS),
+        GroupCreate::Created { .. }
+    ));
+    for (what, bad) in &not_storable() {
+        let what = format!("{name}: {what}");
+        let unknown = [GroupProblem::UnknownMembers(vec![bad.clone()])];
+        for atomic in [true, false] {
+            // A member id.
+            let (a, b) = (&all[0], &all[1]);
+            let taken_out = [
+                (
+                    "removed, and the id added",
+                    vec![
+                        MemberOp::Remove { ids: ids(&[a]) },
+                        MemberOp::Add {
+                            ids: vec![bad.clone()],
+                        },
+                    ],
+                    true,
+                ),
+                (
+                    "removed beside the id",
+                    vec![MemberOp::Remove {
+                        ids: vec![bad.clone(), a.id.clone()],
+                    }],
+                    false,
+                ),
+                (
+                    "not on a list with the id",
+                    vec![set(vec![b.id.clone(), bad.clone()])],
+                    true,
+                ),
+            ];
+            for (how, ops_, marks) in taken_out {
+                let g = group(&db, "admins", &[a, b]);
+                let done = change(
+                    &db,
+                    &g.id,
+                    &GroupChange {
+                        atomic,
+                        ..ops(ops_)
+                    },
+                );
+                assert_eq!(done.problems, unknown, "{what}: {how}");
+                assert_eq!((done.sessions, live(&db, 3)), (1, vec![2, 3]), "{what}");
+                assert_eq!(done.after.incomplete, marks, "{what}: {how}");
+                let left = if atomic {
+                    vec!["ann", "bob"]
+                } else {
+                    vec!["bob"]
+                };
+                assert_eq!(members(&db, &g.id), left, "{what}: {how}");
+                delete(&g);
+            }
+            // A new name or `externalId`, alone and with an empty list.
+            for (changed, problem) in [
+                (rename(bad), GroupProblem::DisplayNameNotStorable),
+                (
+                    GroupChange {
+                        external_id: Some(bad.clone()),
+                        ..GroupChange::default()
+                    },
+                    GroupProblem::ExternalIdNotStorable,
+                ),
+            ] {
+                for (list, marked) in [(false, false), (true, false), (false, true)] {
+                    let g = if marked {
+                        marked_group(&db, "admins", &[&all[0], &all[1]])
+                    } else {
+                        group(&db, "admins", &[&all[0], &all[1]])
+                    };
+                    let change_ = GroupChange {
+                        atomic,
+                        ops: list.then(|| set(Vec::new())).into_iter().collect(),
+                        ..changed.clone()
+                    };
+                    let done = change(&db, &g.id, &change_);
+                    assert_eq!(done.problems, std::slice::from_ref(&problem), "{what}");
+                    let left: &[u32] = if marked { &[] } else { &[3] };
+                    assert_eq!(live(&db, 3), left, "{what}: list {list}, marked {marked}");
+                    assert_eq!(
+                        (&done.after.display_name, &done.after.external_id),
+                        (&g.display_name, &g.external_id),
+                        "{what}"
+                    );
+                    assert_eq!(done.after.incomplete, marked, "{what}");
+                    let empty = list && !atomic;
+                    assert_eq!(members(&db, &g.id).is_empty(), empty, "{what}");
+                    delete(&g);
+                }
+            }
+        }
+        // A repeated create with such a name is one with another name.
+        let g = group(&db, "admins", &[&all[0], &all[1]]);
+        let again = NewGroup {
+            display_name: bad.clone(),
+            ..new_group("admins", &[&all[0], &all[1]])
+        };
+        assert_eq!(
+            create_group(&db, &again, &BOUNDS),
+            GroupCreate::Exists {
+                before: g.clone(),
+                after: g.clone(),
+                sessions: 2
+            },
+            "{what}"
+        );
+        assert_eq!(live(&db, 3), [3], "{what}");
+        // A first create has nothing to keep its members in. Without an `externalId`, and with
+        // one that cannot be stored, it is not the group that has the name.
+        for (new, problems) in [
+            (
+                NewGroup {
+                    display_name: bad.clone(),
+                    ..new_group("others", &[&all[2]])
+                },
+                vec![GroupProblem::DisplayNameNotStorable],
+            ),
+            (
+                NewGroup {
+                    display_name: bad.clone(),
+                    external_id: None,
+                    refused: true,
+                    ..new_group("others", &[&all[2]])
+                },
+                vec![GroupProblem::Refused, GroupProblem::DisplayNameNotStorable],
+            ),
+            (
+                NewGroup {
+                    external_id: Some(bad.clone()),
+                    ..new_group("plain", &[&all[2]])
+                },
+                vec![GroupProblem::ExternalIdNotStorable],
+            ),
+        ] {
+            assert_eq!(
+                create_group(&db, &new, &BOUNDS),
+                GroupCreate::Refused { problems },
+                "{what}"
+            );
+        }
+        assert_eq!(live(&db, 3), [3], "{what}");
+        let listed = accounts(&db).console_list_groups(ISSUER, 0, 10).unwrap();
+        assert_eq!(listed.total, 2, "{what}: nothing is stored");
+        delete(&g);
+    }
+}
+
+/// A search, a read, a change or a delete by a text that no row can have finds nothing, and is no
+/// fault of the store.
+pub fn a_text_that_cannot_be_stored_finds_nothing(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let ann = person(&db, "ann");
+    group(&db, "admins", &[&ann]);
+    let db = accounts(&db);
+    for (what, bad) in &not_storable() {
+        let what = format!("{name}: {what}");
+        assert_eq!(db.console_account(ISSUER, bad).unwrap(), None, "{what}");
+        assert_eq!(
+            db.console_account_by_user_name(ISSUER, bad).unwrap(),
+            None,
+            "{what}"
+        );
+        assert_eq!(
+            db.console_account_by_external_id(ISSUER, bad).unwrap(),
+            None,
+            "{what}"
+        );
+        assert_eq!(db.console_group(ISSUER, bad).unwrap(), None, "{what}");
+        assert_eq!(
+            db.console_groups_by_display_name(ISSUER, bad).unwrap(),
+            [],
+            "{what}"
+        );
+        assert_eq!(
+            db.console_group_by_external_id(ISSUER, bad).unwrap(),
+            None,
+            "{what}"
+        );
+        assert_eq!(
+            db.console_groups_of_account(ISSUER, bad).unwrap(),
+            [],
+            "{what}"
+        );
+        assert_eq!(
+            db.console_update_account(ISSUER, bad, &active(false), &BOUNDS, NOW)
+                .unwrap(),
+            None,
+            "{what}"
+        );
+        assert_eq!(
+            db.console_delete_account(ISSUER, bad, &BOUNDS, NOW)
+                .unwrap(),
+            None,
+            "{what}"
+        );
+        assert_eq!(
+            db.console_change_group(ISSUER, bad, &rename("x"), &BOUNDS, NOW)
+                .unwrap(),
+            None,
+            "{what}"
+        );
+        assert_eq!(
+            db.console_delete_group(ISSUER, bad, &BOUNDS, NOW).unwrap(),
+            None,
+            "{what}"
+        );
+    }
+}
+
+/// The longest texts that are allowed are stored, found and compared, also beside a long issuer:
+/// Postgres has both in one index row.
+pub fn the_longest_texts_are_stored_and_found(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let issuer = format!("https://{}", noise(3, 1_592));
+    let text = |seed: u64| noise(seed, MAX_ACCOUNT_TEXT_BYTES);
+    let new = NewAccount {
+        external_id: text(4),
+        user_name: Some(text(5)),
+        active: true,
+        refused: false,
+    };
+    let made = accounts(&db)
+        .console_create_account(&issuer, &new, &BOUNDS, NOW)
+        .unwrap();
+    let AccountCreate::Created { account: ann, .. } = made else {
+        panic!("{name}: {made:?}");
+    };
+    let done = accounts(&db)
+        .console_update_account(
+            &issuer,
+            &ann.id,
+            &AccountUpdate {
+                user_name: Some(text(6)),
+                external_id: Some(text(4)),
+                ..AccountUpdate::default()
+            },
+            &BOUNDS,
+            NOW,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(done.problems.is_empty(), "{name}: {:?}", done.problems);
+    let found = accounts(&db)
+        .console_account_by_user_name(&issuer, &text(6).to_uppercase())
+        .unwrap();
+    assert_eq!(found.as_ref(), Some(&done.after), "{name}");
+    let found = accounts(&db)
+        .console_account_by_external_id(&issuer, &text(4))
+        .unwrap();
+    assert_eq!(found, Some(done.after), "{name}");
+    // A sign-in stores the `externalId` with the session.
+    let state = start(&db, 1, NOW);
+    let put = sessions(&db)
+        .console_finish_sign_in(
+            &state,
+            &session(1, &issuer, "ann", NOW),
+            Some(&rule(&text(4), UnknownAccounts::Refuse)),
+            &LIMITS,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(put, CREATED, "{name}");
+    for (seed, external_id) in [(7, None), (8, Some(text(9)))] {
+        let new = NewGroup {
+            display_name: text(seed),
+            external_id,
+            ..new_group("g", &[&ann])
+        };
+        let made = accounts(&db)
+            .console_create_group(&issuer, &new, &BOUNDS, NOW)
+            .unwrap();
+        let GroupCreate::Created { group, problems } = made else {
+            panic!("{name}: {made:?}");
+        };
+        assert!(problems.is_empty(), "{name}: {problems:?}");
+        let found = accounts(&db)
+            .console_groups_by_display_name(&issuer, &text(seed))
+            .unwrap();
+        assert_eq!(found, [group], "{name}");
+    }
+    assert!(
+        accounts(&db)
+            .console_group_by_external_id(&issuer, &text(9))
+            .unwrap()
+            .is_some(),
+        "{name}"
+    );
+    let done = accounts(&db)
+        .console_update_account(&issuer, &ann.id, &active(false), &BOUNDS, NOW)
+        .unwrap()
+        .unwrap();
+    assert_eq!((done.sessions, live(&db, 1)), (1, vec![]), "{name}");
+}
+
+/// An ID token whose value no account can have: no later call could end the session, so it is
+/// refused as an unknown account, also when unknown ones are let in.
+pub fn an_external_id_that_cannot_be_stored_gets_no_session(f: &dyn Factory) {
+    let name = f.name();
+    let claims = Map::new();
+    let db = f.open();
+    for (what, bad) in &not_storable() {
+        let what = format!("{name}: {what}");
+        for unknown in [UnknownAccounts::Refuse, UnknownAccounts::Allow] {
+            let r = rule(bad, unknown);
+            let state = start(&db, 1, NOW);
+            let finish_ = || {
+                sessions(&db)
+                    .console_finish_sign_in(
+                        &state,
+                        &session(1, ISSUER, "ann", NOW),
+                        Some(&r),
+                        &LIMITS,
+                        NOW,
+                    )
+                    .unwrap()
+            };
+            assert_eq!(finish_(), SessionPut::AccountUnknown, "{what}");
+            assert_eq!(finish_(), SessionPut::SignInGone, "{what}: used up");
+            // A step-up of a session of the person ends it. One of another person does not.
+            sign_in(&db, 2, "ann");
+            let up = |subject: &str| {
+                let state = start(&db, 3, NOW);
+                sessions(&db)
+                    .console_step_up_session(
+                        &key(0x5e, 2),
+                        &state,
+                        &StepUpRequest {
+                            issuer: ISSUER,
+                            subject,
+                            auth_time: NOW + 1,
+                            acr: None,
+                            grant: Some((&claims, "admin")),
+                        },
+                        Some(&r),
+                        &LIMITS,
+                        NOW,
+                    )
+                    .unwrap()
+            };
+            assert_eq!(up("sub-bob"), StepUp::OtherAccount, "{what}");
+            assert_eq!(live(&db, 2), [2], "{what}");
+            assert_eq!(up("sub-ann"), StepUp::AccountUnknown, "{what}");
+            assert_eq!(live(&db, 2), [] as [u32; 0], "{what}");
+        }
     }
 }
 
@@ -1023,8 +1626,9 @@ pub fn names_are_compared_without_case_and_external_ids_are_not(f: &dyn Factory)
             &db,
             &NewAccount {
                 external_id: external_id.into(),
-                user_name: user_name.into(),
+                user_name: Some(user_name.into()),
                 active: true,
+                refused: false,
             },
         )
     };

@@ -1355,8 +1355,9 @@ fn call(
             IDP,
             &attenuo_audit::NewAccount {
                 external_id: "e".into(),
-                user_name: "alice".into(),
+                user_name: Some("alice".into()),
                 active: true,
+                refused: false,
             },
             &ACCOUNT_BOUNDS,
             1,

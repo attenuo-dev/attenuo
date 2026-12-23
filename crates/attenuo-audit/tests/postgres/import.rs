@@ -416,8 +416,9 @@ fn console_rows(path: &Path) {
         .map(|name| {
             let new = NewAccount {
                 external_id: format!("ext-{name}"),
-                user_name: format!("{name}@Example.com"),
+                user_name: Some(format!("{name}@Example.com")),
                 active: true,
+                refused: false,
             };
             match store
                 .console_create_account(CONSOLE_IDP, &new, &CONSOLE_BOUNDS, 1_000)

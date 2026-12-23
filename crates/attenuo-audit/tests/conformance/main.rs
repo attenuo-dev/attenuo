@@ -325,6 +325,12 @@ macro_rules! with_cases {
             console_accounts_an_account_is_created_once_and_a_create_can_block => cases::console_accounts::an_account_is_created_once_and_a_create_can_block, [];
             console_accounts_the_account_cap_refuses_a_create_and_never_a_block => cases::console_accounts::the_account_cap_refuses_a_create_and_never_a_block, [];
             console_accounts_a_create_that_is_not_stored_still_ends_the_access => cases::console_accounts::a_create_that_is_not_stored_still_ends_the_access, [];
+            console_accounts_a_refused_create_stores_nothing_and_still_ends_the_access => cases::console_accounts::a_refused_create_stores_nothing_and_still_ends_the_access, [];
+            console_accounts_a_text_that_cannot_be_stored_does_not_undo_a_block => cases::console_accounts::a_text_that_cannot_be_stored_does_not_undo_a_block, [];
+            console_accounts_a_text_that_cannot_be_stored_does_not_undo_a_removal => cases::console_accounts::a_text_that_cannot_be_stored_does_not_undo_a_removal, [];
+            console_accounts_a_text_that_cannot_be_stored_finds_nothing => cases::console_accounts::a_text_that_cannot_be_stored_finds_nothing, [];
+            console_accounts_the_longest_texts_are_stored_and_found => cases::console_accounts::the_longest_texts_are_stored_and_found, [];
+            console_accounts_an_external_id_that_cannot_be_stored_gets_no_session => cases::console_accounts::an_external_id_that_cannot_be_stored_gets_no_session, [];
             console_accounts_a_false_ends_the_sessions_whatever_comes_after_it => cases::console_accounts::a_false_ends_the_sessions_whatever_comes_after_it, [];
             console_accounts_a_held_account_is_blocked_until_an_accepted_call_says_otherwise => cases::console_accounts::a_held_account_is_blocked_until_an_accepted_call_says_otherwise, [];
             console_accounts_a_mark_alone_does_not_change_the_time_of_the_last_change => cases::console_accounts::a_mark_alone_does_not_change_the_time_of_the_last_change, [];

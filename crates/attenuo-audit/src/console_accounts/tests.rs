@@ -122,6 +122,29 @@ fn remove(list: &[&str]) -> MemberOp {
     MemberOp::Remove { ids: ids(list) }
 }
 
+/// One text for each reason not to store it.
+fn not_storable() -> [String; 4] {
+    [
+        String::new(),
+        "a\0".into(),
+        "x".repeat(MAX_ACCOUNT_TEXT_BYTES + 1),
+        // Two bytes each, three in lower case.
+        "\u{130}".repeat(MAX_ACCOUNT_TEXT_BYTES / 2),
+    ]
+}
+
+#[test]
+fn a_text_is_checked_as_given_and_in_lower_case() {
+    for bad in not_storable() {
+        assert_eq!(Text::of(&bad), None, "{} bytes", bad.len());
+    }
+    let longest = "X".repeat(MAX_ACCOUNT_TEXT_BYTES);
+    for good in ["x", " ", "\u{130}", longest.as_str()] {
+        let t = Text::of(good).unwrap();
+        assert_eq!((t.text(), t.key()), (good, name_key(good).as_str()));
+    }
+}
+
 #[test]
 fn an_empty_change_changes_nothing() {
     for w in [world(), world().marked()] {
@@ -336,6 +359,43 @@ fn a_name_in_use_is_not_stored_and_the_members_are_signed_out() {
     });
     assert!(p.problems.is_empty());
     assert_eq!(p.group.display_name, "Operators");
+}
+
+#[test]
+fn a_name_that_cannot_be_stored_is_a_refused_rename() {
+    for bad in not_storable() {
+        for atomic in [true, false] {
+            for (change, problem) in [
+                (
+                    GroupChange {
+                        display_name: Some(bad.clone()),
+                        atomic,
+                        ..GroupChange::default()
+                    },
+                    GroupProblem::DisplayNameNotStorable,
+                ),
+                (
+                    GroupChange {
+                        external_id: Some(bad.clone()),
+                        atomic,
+                        ..GroupChange::default()
+                    },
+                    GroupProblem::ExternalIdNotStorable,
+                ),
+            ] {
+                let w = world();
+                let p = w.plan(&change);
+                assert_eq!(p.problems, std::slice::from_ref(&problem));
+                assert_eq!((&p.group, &p.members), (&w.group, &w.members));
+                assert_eq!(p.signed_out, set(&["ann", "bob"]));
+                assert_eq!(p.everyone_but, None);
+                let w = world().marked();
+                let p = w.plan(&change);
+                assert_eq!(p.group, w.group);
+                assert_eq!(p.everyone_but, Some(set(&[])), "everyone");
+            }
+        }
+    }
 }
 
 #[test]
@@ -594,4 +654,31 @@ fn a_refused_update_of_an_account() {
         false,
     );
     assert_eq!(p.problems, [AccountProblem::ExternalIdChanged]);
+}
+
+#[test]
+fn a_text_that_cannot_be_stored_blocks_like_any_refused_part() {
+    let before = account("ann", AccountState::Active);
+    for bad in not_storable() {
+        for atomic in [true, false] {
+            let with = |active: &[bool]| AccountUpdate {
+                external_id: Some(bad.clone()),
+                user_name: Some(bad.clone()),
+                ..update(active, false, atomic)
+            };
+            let p = plan_account_update(&before, &with(&[false]), false);
+            assert_eq!(
+                p.problems,
+                [
+                    AccountProblem::ExternalIdNotStorable,
+                    AccountProblem::UserNameNotStorable
+                ]
+            );
+            assert!(p.sign_out && !p.after.usable());
+            assert_eq!(p.after.held, atomic);
+            assert_eq!(p.after.user_name, before.user_name);
+            let p = plan_account_update(&before, &with(&[true]), false);
+            assert!(!p.sign_out && p.after == before && p.problems.len() == 2);
+        }
+    }
 }
