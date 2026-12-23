@@ -374,8 +374,9 @@ pub(crate) enum StoreCmd {
     /// The oldest record format a node must read to run on it (ADR-0037 section 9). Do this only
     /// once every node runs a build that reads that version: a node of an older build refuses the
     /// schema from then on, and the version never goes down. This build reads versions up to its
-    /// own and refuses a higher one. Exits 0 when the version is set (or already was), 1 on an
-    /// error.
+    /// own and refuses a higher one. Version 2 is the one tenancy needs: `store enable-tenancy`
+    /// activates it, together with the marker it writes, and this command refuses it on a schema
+    /// without that marker. Exits 0 when the version is set (or already was), 1 on an error.
     ActivateFormat {
         #[command(flatten)]
         pg: PostgresArgs,
@@ -390,30 +391,109 @@ pub(crate) enum StoreCmd {
     /// store (no server on it, its schema current, no tenant chain, the audit log verifying by
     /// hash), write the tenancy marker and raise the store's `min_reader_version` to 2 in one
     /// transaction, and leave the rest to the first server that starts with
-    /// `[tenancy] enabled = true`.
-    EnableTenancy {
-        /// The stopped server's SQLite file: its `[audit] sqlite_path`.
-        #[arg(
-            long,
-            value_name = "PATH",
-            conflicts_with = "url",
-            required_unless_present = "url"
-        )]
-        db: Option<std::path::PathBuf>,
-        /// The Postgres database URL, without a password, as for `store migrate`.
-        #[arg(long, value_name = "URL")]
-        url: Option<String>,
-        /// The Postgres schema that holds the store.
-        #[arg(long, value_name = "NAME", default_value = "attenuo", requires = "url")]
-        schema: String,
-        /// Who turns tenancy on: 1 to 64 characters of a-z, 0-9, '.', '_' and '-'. Recorded in
-        /// the marker and in the records the first server writes.
-        #[arg(long, value_name = "NAME")]
-        operator: String,
-        /// Make every check and write nothing.
-        #[arg(long)]
-        dry_run: bool,
-    },
+    /// `[tenancy] enabled = true`. There is no way back but a backup made before.
+    EnableTenancy(EnableTenancyArgs),
+}
+
+/// `attenuo store enable-tenancy`.
+#[derive(Debug, Args)]
+pub(crate) struct EnableTenancyArgs {
+    #[command(flatten)]
+    pub store: AnyStoreArgs,
+    /// Who turns tenancy on: 1 to 64 characters of a-z, 0-9, '.', '_' and '-'. Recorded in
+    /// the marker and in the records the first server writes.
+    #[arg(long, value_name = "NAME")]
+    pub operator: String,
+    /// Say that you know tenancy cannot be turned off again for this store. A run that is not a
+    /// dry run is refused without it.
+    #[arg(long)]
+    pub acknowledge_no_way_back: bool,
+    /// Make every check and write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// Where the store is, for a command that works on a SQLite file and on a Postgres schema: one
+/// of `--db` and `--url`, and with `--url` the connection flags of [`PostgresArgs`]. Each of
+/// those names `--db` as a conflict too: `requires = "url"` alone is not held against a flag
+/// given with `--db`, since `--db` rules `--url` out.
+#[derive(Debug, Args)]
+pub(crate) struct AnyStoreArgs {
+    /// The stopped server's SQLite file: its `[audit] sqlite_path`.
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "url",
+        required_unless_present = "url"
+    )]
+    pub db: Option<std::path::PathBuf>,
+    /// The Postgres database URL, without a password, as for `store migrate`. Log in with the
+    /// schema owner's login (`attenuo_migrate`).
+    #[arg(long, value_name = "URL")]
+    pub url: Option<String>,
+    /// The Postgres schema that holds the store.
+    #[arg(
+        long,
+        value_name = "NAME",
+        default_value = "attenuo",
+        requires = "url",
+        conflicts_with = "db"
+    )]
+    pub schema: String,
+    /// A file holding the Postgres password (readable by its owner only).
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "url",
+        conflicts_with_all = ["password_env", "db"]
+    )]
+    pub password_file: Option<std::path::PathBuf>,
+    /// The environment variable that holds the Postgres password.
+    #[arg(long, value_name = "NAME", requires = "url", conflicts_with = "db")]
+    pub password_env: Option<String>,
+    /// PEM file of the CA certificates to verify the Postgres server with (TLS, required for a
+    /// host that is not a socket or loopback address).
+    #[arg(long, value_name = "PATH", requires = "url", conflicts_with = "db")]
+    pub ca_file: Option<std::path::PathBuf>,
+    /// PEM file of a client certificate chain to present (with `--client-key`).
+    #[arg(long, value_name = "PATH", requires_all = ["client_key", "ca_file"], conflicts_with = "db")]
+    pub client_cert: Option<std::path::PathBuf>,
+    /// PEM file of the client certificate's key (readable by its owner only).
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "client_cert",
+        conflicts_with = "db"
+    )]
+    pub client_key: Option<std::path::PathBuf>,
+}
+
+/// The store [`AnyStoreArgs`] names.
+#[derive(Debug)]
+pub(crate) enum AnyStore {
+    /// `--db`.
+    Sqlite(std::path::PathBuf),
+    /// `--url`, with its connection flags.
+    Postgres(PostgresArgs),
+}
+
+impl AnyStoreArgs {
+    /// The store these flags name. `None` for neither `--db` nor `--url`, which the parser
+    /// refuses.
+    pub(crate) fn store(&self) -> Option<AnyStore> {
+        if let Some(db) = &self.db {
+            return Some(AnyStore::Sqlite(db.clone()));
+        }
+        Some(AnyStore::Postgres(PostgresArgs {
+            url: self.url.clone()?,
+            schema: self.schema.clone(),
+            password_file: self.password_file.clone(),
+            password_env: self.password_env.clone(),
+            ca_file: self.ca_file.clone(),
+            client_cert: self.client_cert.clone(),
+            client_key: self.client_key.clone(),
+        }))
+    }
 }
 
 /// Where the Postgres store is, for `attenuo store`. The password never goes in the URL.

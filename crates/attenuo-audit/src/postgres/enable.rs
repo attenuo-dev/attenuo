@@ -29,11 +29,11 @@ use super::log::entry_of;
 use super::migrations::POSTGRES_SCHEMA_VERSION;
 use super::pool::Deadline;
 use super::tenant_chain::Ceilings;
-use super::{get, lock_id, Connector, PostgresConfig, Scope, Tx};
+use super::{get, lock_id, pooler_sign, Connector, PostgresConfig, Scope, Tx};
 use crate::enable::{
     already, AuditTenancy, EnableCommand, EnableCommandError, EnableReport, InForceMark,
     TenancyFacts, TenancyMarker, REFUSED_CHAIN_BROKEN, REFUSED_IMPORT_PENDING, REFUSED_IN_USE,
-    REFUSED_SCHEMA_NOT_CURRENT, REFUSED_SESSION_MOVED, REFUSED_TENANT_ROWS,
+    REFUSED_NOT_OWNER, REFUSED_SCHEMA_NOT_CURRENT, REFUSED_SESSION_MOVED, REFUSED_TENANT_ROWS,
 };
 use crate::error::AuditError;
 use crate::log::AuditEntry;
@@ -464,18 +464,32 @@ impl AuditTenancy for PostgresAudit {
 ///
 /// # Errors
 ///
-/// [`EnableCommandError::Refused`], with nothing written: `schema_not_current`, `in_use`
-/// (a node's lease is in the future by the database's clock, or another session holds the
-/// migration's lock), `import_pending`, `tenant_rows`, `chain_broken`, and the refusals of
+/// [`EnableCommandError::Refused`], with nothing written: `schema_not_current`, `not_owner`
+/// (the login is not a member of the role that owns the tables), `in_use` (a node's lease is
+/// in the future by the database's clock, or another session holds the migration's lock),
+/// `session_moved`, `import_pending`, `tenant_rows`, `chain_broken`, and the refusals of
 /// [`judge`](crate::enable::judge), and `operator_invalid`;
 /// [`EnableCommandError::NotConfirmed`] when the commit's outcome is not known;
 /// [`EnableCommandError::Failed`] for a config this crate refuses, a connection that fails,
-/// and the database's refusal of a login that does not own the schema.
+/// and any other error of the database.
 pub fn enable_tenancy(
     config: &PostgresConfig,
     ask: &EnableCommand,
 ) -> Result<EnableReport, EnableCommandError> {
     crate::enable::check_operator(&ask.operator)?;
+    // A pooler in transaction mode can also answer that a statement the connection prepared is
+    // not there. An error of the commit is never mapped: it is `NotConfirmed`.
+    enable_on_one_session(config, ask).map_err(|e| match e {
+        EnableCommandError::Failed(e) if pooler_sign(&e) => session_moved(),
+        e => e,
+    })
+}
+
+/// [`enable_tenancy`], with a pooler's own errors left as the database's.
+fn enable_on_one_session(
+    config: &PostgresConfig,
+    ask: &EnableCommand,
+) -> Result<EnableReport, EnableCommandError> {
     let mut marker = TenancyMarker::new(&ask.operator, ask.at)?;
     let mut conn = Connector::new(config)?.connect()?;
     let budget = config.io_timeout.max(std::time::Duration::from_secs(60));
@@ -505,6 +519,7 @@ pub fn enable_tenancy(
         return Err(in_use());
     }
     let result = (|| -> Result<EnableReport, EnableCommandError> {
+        check_login(&mut tx)?;
         // A real run locks `cluster_in_force` against inserts (an insert's `ROW EXCLUSIVE`
         // conflicts with `SHARE`) before any statement takes the transaction's snapshot: `SET
         // LOCAL` and `LOCK TABLE` take none, so the snapshot is taken after the lock is
@@ -516,7 +531,13 @@ pub fn enable_tenancy(
         } else {
             " LOCK TABLE cluster_in_force IN SHARE MODE;"
         };
-        let begin = format!("{mode}{}{lock}", Scope::Platform.settings_sql()?);
+        // The search path is set again for this transaction, so on another server session the
+        // lock names the same table and the check of the session below is what refuses.
+        let begin = format!(
+            "{mode} SET LOCAL search_path TO {};{}{lock}",
+            config.schema,
+            Scope::Platform.settings_sql()?
+        );
         tx.batch(&begin)?;
         tx.open = true;
         let out = (|| -> Result<Option<EnableReport>, EnableCommandError> {
@@ -586,16 +607,19 @@ fn finish(
     }
 }
 
-/// The refusal while a node leads or another session holds the migration's lock.
+/// The refusal of a connection whose statements reach more than one server session.
 fn session_moved() -> EnableCommandError {
     EnableCommandError::refused(
         REFUSED_SESSION_MOVED,
-        "the command's transaction ran on another server session than the one that took the \
-         migration's lock (a pooler in transaction mode?): connect directly, or through a \
-         pooler in session mode",
+        "the command's statements ran on more than one server session, and the migration's lock \
+         covers only the one that took it (a pooler in transaction mode?): connect directly, or \
+         through a pooler in session mode. If the next run answers `in_use` with every node \
+         stopped, the pooler still keeps the session that holds the lock: make it close its \
+         server connections (for PgBouncer, `RECONNECT`)",
     )
 }
 
+/// The refusal while a node leads or another session holds the migration's lock.
 fn in_use() -> EnableCommandError {
     EnableCommandError::refused(
         REFUSED_IN_USE,
@@ -619,20 +643,66 @@ fn end(tx: &mut Tx<'_>) {
     tx.open = false;
 }
 
+/// Whether the login may act as the owner of the audit tables (`NULL` when there is no `audit`
+/// table), its name, whether the table the command locks is there, and the search path of the
+/// server session that answers.
+const LOGIN_CHECK: &str = "SELECT pg_catalog.pg_has_role(current_user, \
+     (SELECT c.relowner FROM pg_catalog.pg_class c WHERE c.oid = to_regclass('audit')), \
+     'MEMBER'), current_user::text, to_regclass('cluster_in_force') IS NOT NULL, \
+     current_setting('search_path')";
+
+/// Whether a session's search path is `schema` alone. The server puts a name that is one of its
+/// keywords (`values`) in double quotes; a schema's name holds none of its own.
+fn path_is(path: &str, schema: &str) -> bool {
+    path.strip_prefix('"')
+        .and_then(|p| p.strip_suffix('"'))
+        .unwrap_or(path)
+        == schema
+}
+
+/// Refuse a schema without the tables the command locks and a login that may not act as their
+/// owner, before the command's transaction begins: a dry run would pass where a real run is
+/// refused by the database, and a real run's first statement, the lock on `cluster_in_force`,
+/// would fail in the database's words for either. An answer from a server session
+/// without the search path this connection set when it was made (a pooler in transaction mode)
+/// would be about the tables of another schema: it is `session_moved`.
+fn check_login(tx: &mut Tx<'_>) -> Result<(), EnableCommandError> {
+    let row = tx.query_one(LOGIN_CHECK, &[])?;
+    let (owner, login): (Option<bool>, String) = (get(&row, 0)?, get(&row, 1)?);
+    let (locks, path): (bool, String) = (get(&row, 2)?, get(&row, 3)?);
+    if !path_is(&path, tx.schema) {
+        return Err(session_moved());
+    }
+    match owner {
+        Some(true) if locks => Ok(()),
+        Some(false) => Err(EnableCommandError::refused(
+            REFUSED_NOT_OWNER,
+            format!(
+                "the login {login:?} is not a member of the role that owns the schema's tables: \
+                 turn tenancy on with the migration login (`attenuo_migrate`), as for `attenuo \
+                 store migrate`, never with the runtime login"
+            ),
+        )),
+        _ => Err(not_current(super::migrations::current(tx)?.map(|(v, _)| v))),
+    }
+}
+
+/// The refusal of a schema that is not at this build's version.
+fn not_current(found: Option<u32>) -> EnableCommandError {
+    EnableCommandError::refused(
+        REFUSED_SCHEMA_NOT_CURRENT,
+        format!(
+            "the schema is at version {}, this build's is {POSTGRES_SCHEMA_VERSION}: run \
+             `attenuo store migrate` first",
+            found.map_or_else(|| "none".to_owned(), |v| v.to_string())
+        ),
+    )
+}
+
 /// The schema, the lease and the import: refused unless current, unheld and finished. With
 /// `lock`, the lease's row stays locked to the end of the transaction, so a node's takeover
 /// waits for the marker's commit and then reads the raised `min_reader_version`.
 fn checks(tx: &mut Tx<'_>, lock: bool) -> Result<(), EnableCommandError> {
-    let not_current = |found: Option<u32>| {
-        EnableCommandError::refused(
-            REFUSED_SCHEMA_NOT_CURRENT,
-            format!(
-                "the schema is at version {}, this build's is {POSTGRES_SCHEMA_VERSION}: run \
-                 `attenuo store migrate` first",
-                found.map_or_else(|| "none".to_owned(), |v| v.to_string())
-            ),
-        )
-    };
     let Some((found, _)) = super::migrations::current(tx)? else {
         return Err(not_current(None));
     };
@@ -773,5 +843,20 @@ fn default_chain_verifies(tx: &mut Tx<'_>) -> Result<(), EnableCommandError> {
                     .map_or_else(|| "unknown".to_owned(), |s| s.to_string())
             ),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_is;
+
+    #[test]
+    fn a_search_path_is_the_schema_alone() {
+        for path in ["values", "\"values\""] {
+            assert!(path_is(path, "values"), "{path}");
+        }
+        for path in ["\"$user\", public", "", "\"\"", "values, public", "values2"] {
+            assert!(!path_is(path, "values"), "{path}");
+        }
     }
 }

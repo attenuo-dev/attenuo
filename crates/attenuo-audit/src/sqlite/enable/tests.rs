@@ -101,14 +101,9 @@ fn the_command_marks_the_store_once() {
     }
     drop(log);
     let before = bytes(&path);
-    assert_eq!(
-        enable_tenancy(&path, &ask(false)).unwrap(),
-        EnableReport::Already("pending")
-    );
-    assert_eq!(
-        enable_tenancy(&path, &ask(true)).unwrap(),
-        EnableReport::Already("pending")
-    );
+    let found = EnableReport::Already(Box::new(TenancyState::Pending(p)));
+    assert_eq!(enable_tenancy(&path, &ask(false)).unwrap(), found);
+    assert_eq!(enable_tenancy(&path, &ask(true)).unwrap(), found);
     assert_eq!(bytes(&path), before);
     assert_eq!(meta_of(&path, TENANCY_MARKER_KEY).unwrap(), text);
 }

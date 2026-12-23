@@ -1613,8 +1613,9 @@ impl PostgresLeaseStore {
     /// # Errors
     ///
     /// [`AuditError::Storage`] for a `version` of 0 or above [`READER_VERSION`], one below the
-    /// stored version, a schema this build does not run on or whose format gates refuse it;
-    /// [`AuditError::Database`] for a statement that fails, as for a login that does not own
+    /// stored version, 2 on a schema without the tenancy marker (`attenuo store
+    /// enable-tenancy` activates that format), a schema this build does not run on or whose
+    /// format gates refuse it; [`AuditError::Database`] for a statement that fails, as for a login that does not own
     /// the schema.
     pub fn activate_format(
         config: &PostgresConfig,

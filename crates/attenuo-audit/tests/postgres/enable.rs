@@ -1,8 +1,11 @@
 //! `attenuo store enable-tenancy` on a Postgres schema: the checks, the dry run that writes
 //! nothing, the marker the owner writes in one transaction with `min_reader_version`, the
-//! refusal while a node leads, and the runtime role, which the guard keeps from the marker.
+//! refusal while a node leads, the runtime role, which the guard keeps from the marker and the
+//! command refuses, a commit that fails, and `activate-format`, which leaves the format tenancy
+//! needs to this command.
 
 use attenuo_audit::postgres::enable_tenancy;
+use attenuo_audit::postgres::privileges::check_backend_pid;
 use attenuo_audit::{
     AuditSink as _, AuditTenancy as _, EnableCommand, EnableCommandError, EnableReport, Fence,
     LeaderConfig, LeaderLease, LeaderRole, PostgresAudit, PostgresConfig, PostgresLeaseStore,
@@ -11,6 +14,7 @@ use attenuo_audit::{
 
 use crate::audit::{as_role, roles_ready};
 use crate::common::record;
+use crate::privileges::{the_pooler, PGBOUNCER_ENV, REQUIRE_PGBOUNCER_ENV};
 use crate::{base, drop_schema, fresh, Schema};
 
 fn ask(dry_run: bool) -> EnableCommand {
@@ -269,8 +273,30 @@ fn the_command_refuses_what_it_cannot_enable() {
     };
     let mut missing = base.clone();
     missing.schema = fresh("pgnone");
-    let e = enable_tenancy(&missing, &ask(true)).unwrap_err();
-    assert_eq!(refused(e), "schema_not_current");
+    for dry_run in [true, false] {
+        let e = enable_tenancy(&missing, &ask(dry_run)).unwrap_err();
+        assert_eq!(refused(e), "schema_not_current");
+    }
+
+    // An older schema, which has no table of the cluster's digests yet for the lock to take
+    // (such a one cannot be made by the migration here: it checks the later steps' guards).
+    let old = Stopped::new(&base, 1);
+    old.dropper
+        .execute_batch(&format!(
+            "DROP TABLE {0}.cluster_in_force CASCADE; \
+             DELETE FROM {0}.schema_migrations WHERE version > 1",
+            old.config.schema
+        ))
+        .unwrap();
+    for dry_run in [true, false] {
+        match enable_tenancy(&old.config, &ask(dry_run)).unwrap_err() {
+            EnableCommandError::Refused { code, detail } => {
+                assert_eq!(code, "schema_not_current");
+                assert!(detail.contains("at version 1,"), "{detail}");
+            }
+            other => panic!("not a refusal: {other}"),
+        }
+    }
 
     let db = Stopped::with(&base, 1, true);
     for dry_run in [true, false] {
@@ -332,6 +358,186 @@ fn the_runtime_role_cannot_write_the_marker() {
     let marker = TenancyMarker::new("ops", crate::t0()).unwrap();
     assert!(log.enable_mark(&marker).is_err());
     assert_eq!(log.tenancy_state().unwrap(), TenancyState::NotEnabled);
+}
+
+/// A login that is not a member of the tables' owner is refused by name, on a dry run too,
+/// which would otherwise pass where the real run fails; nothing is written, and the session's
+/// lock is free again.
+#[test]
+fn the_command_refuses_a_login_that_does_not_own_the_schema() {
+    let Some(base) = base("the_command_refuses_a_login_that_does_not_own_the_schema") else {
+        return;
+    };
+    if !roles_ready(
+        "the_command_refuses_a_login_that_does_not_own_the_schema",
+        &base,
+    ) {
+        return;
+    }
+    let db = Stopped::new(&base, 2);
+    let before = db.state();
+    let mut runtime = db.config.clone();
+    runtime.session_role = Some("attenuo_runtime".into());
+    for dry_run in [true, false] {
+        let e = enable_tenancy(&runtime, &ask(dry_run)).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(e.to_string().contains("attenuo_runtime"), "{e}");
+        assert_eq!(refused(e), "not_owner");
+    }
+    assert_eq!(db.state(), before);
+    assert!(matches!(
+        enable_tenancy(&db.config, &ask(false)).unwrap(),
+        EnableReport::Marked(_)
+    ));
+}
+
+/// The commit fails: the command says so (exit code 4) and names no outcome. Run again it
+/// reads what the schema holds, here no marker, and marks it.
+#[test]
+fn a_commit_that_fails_is_not_confirmed() {
+    let Some(base) = base("a_commit_that_fails_is_not_confirmed") else {
+        return;
+    };
+    let db = Stopped::new(&base, 2);
+    let before = db.state();
+    // A deferred trigger runs at the commit, after every statement passed.
+    db.dropper
+        .execute_batch(&format!(
+            "CREATE FUNCTION {0}.fail_commit() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'the commit fails'; END $$; \
+             CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT ON {0}.audit_meta \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {0}.fail_commit()",
+            db.config.schema
+        ))
+        .unwrap();
+    let e = enable_tenancy(&db.config, &ask(false)).unwrap_err();
+    assert_eq!(e.exit_code(), 4, "{e}");
+    assert!(matches!(e, EnableCommandError::NotConfirmed(_)), "{e}");
+    assert_eq!(db.state(), before);
+    db.dropper
+        .execute_batch(&format!(
+            "DROP TRIGGER fail_commit ON {}.audit_meta",
+            db.config.schema
+        ))
+        .unwrap();
+    assert!(matches!(
+        enable_tenancy(&db.config, &ask(false)).unwrap(),
+        EnableReport::Marked(_)
+    ));
+}
+
+/// `activate-format 2` on a schema without the tenancy marker is refused, in a build that
+/// reads format 2, and names the command that activates it; format 1 is no change. Once the
+/// command marked the schema, 2 is no change.
+#[test]
+fn the_format_tenancy_needs_is_activated_by_the_command_alone() {
+    let Some(base) = base("the_format_tenancy_needs_is_activated_by_the_command_alone") else {
+        return;
+    };
+    let db = Stopped::new(&base, 2);
+    // This build does not read format 2: refused before the schema is asked.
+    let e = PostgresLeaseStore::activate_format(&db.config, 2).unwrap_err();
+    assert!(e.to_string().contains("activates a format from 1"), "{e}");
+    attenuo_audit::read_as_tenancy_build_for_tests(&db.config.schema);
+    let before = db.state();
+    let e = PostgresLeaseStore::activate_format(&db.config, 2).unwrap_err();
+    assert!(
+        e.to_string().contains("`attenuo store enable-tenancy`"),
+        "{e}"
+    );
+    assert_eq!(db.state(), before);
+    let same = PostgresLeaseStore::activate_format(&db.config, 1).unwrap();
+    assert_eq!((same.before, same.after), (1, 1));
+    assert_eq!(db.state(), before);
+    // A schema someone raised past this build's command: still refused.
+    db.dropper
+        .execute_batch(&format!(
+            "UPDATE {}.audit_meta SET value = '2' WHERE key = 'min_reader_version'",
+            db.config.schema
+        ))
+        .unwrap();
+    let e = PostgresLeaseStore::activate_format(&db.config, 2).unwrap_err();
+    assert!(e.to_string().contains("no tenancy marker"), "{e}");
+    let EnableReport::Marked(marker) = enable_tenancy(&db.config, &ask(false)).unwrap() else {
+        panic!("not marked");
+    };
+    assert_eq!(marker.reader_before, 2);
+    let same = PostgresLeaseStore::activate_format(&db.config, 2).unwrap();
+    assert_eq!((same.before, same.after), (2, 2));
+}
+
+/// Through a pooler in transaction mode the command's statements reach more than one server
+/// session: it is refused `session_moved` and writes nothing, never judged on what another
+/// session saw. Other clients keep the pooler's sessions changing hands. A run whose
+/// statements all reached one session is an ordinary run, so dry runs are repeated until six are
+/// refused, each on a schema of its own: a refused run can leave its lock with the pooler.
+#[test]
+fn a_pooler_in_transaction_mode_is_refused() {
+    let test = "a_pooler_in_transaction_mode_is_refused";
+    let Some(base) = base(test) else {
+        return;
+    };
+    let Ok(url) = std::env::var(PGBOUNCER_ENV) else {
+        let required = std::env::var(REQUIRE_PGBOUNCER_ENV).is_ok_and(|v| v == "1");
+        assert!(
+            !required,
+            "{REQUIRE_PGBOUNCER_ENV}=1 but {PGBOUNCER_ENV} is not set"
+        );
+        eprintln!("{test}: skipped, {PGBOUNCER_ENV} is not set");
+        return;
+    };
+    let pooled = |config: &PostgresConfig| {
+        let mut c = config.clone();
+        c.url.clone_from(&url);
+        // PgBouncer listens on loopback without TLS here.
+        c.tls = attenuo_audit::TlsSetting::Disable;
+        c
+    };
+    let _pooler = the_pooler();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        // Ends the other clients also when an assertion below fails.
+        let _busy = Busy(&done);
+        for _ in 0..3 {
+            let c = pooled(&base);
+            let done = &done;
+            s.spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    // Whatever it answers, it holds a session of the pooler for a while.
+                    let _ = check_backend_pid(&c);
+                }
+            });
+        }
+        let mut moved = 0;
+        for _ in 0..60 {
+            let db = Stopped::new(&base, 1);
+            let before = db.state();
+            let out = enable_tenancy(&pooled(&db.config), &ask(true));
+            assert_eq!(db.state(), before);
+            match out {
+                Ok(EnableReport::DryRun) => {}
+                Err(EnableCommandError::Refused { code, detail }) => {
+                    assert_eq!(code, "session_moved", "{detail}");
+                    assert!(detail.contains("RECONNECT"), "{detail}");
+                    moved += 1;
+                    if moved == 6 {
+                        return;
+                    }
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        panic!("only {moved} runs of 60 reached a second server session");
+    });
+}
+
+/// Tells the other clients of the pooler to stop, when it is dropped.
+struct Busy<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Another session holds the migration's lock: the command refuses as `in_use`, even to

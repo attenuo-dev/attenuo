@@ -911,15 +911,18 @@ pub enum EnableReport {
     Marked(TenancyMarker),
     /// A dry run whose checks all passed: nothing was written.
     DryRun,
-    /// The store was already pending or enabled ([`TenancyState::as_str`]): nothing was
-    /// written.
-    Already(&'static str),
+    /// The store was already pending or enabled: its state, with the marker and the records
+    /// it holds. Nothing was written.
+    Already(Box<TenancyState>),
 }
 
 /// The command's refusal: another server holds the store.
 pub const REFUSED_IN_USE: &str = "in_use";
 /// The command's refusal: the schema is not this build's.
 pub const REFUSED_SCHEMA_NOT_CURRENT: &str = "schema_not_current";
+/// The command's refusal (Postgres): the login is not a member of the role that owns the
+/// schema's tables.
+pub const REFUSED_NOT_OWNER: &str = "not_owner";
 /// The command's refusal: a `store import` into the Postgres schema did not finish.
 pub const REFUSED_IMPORT_PENDING: &str = "import_pending";
 /// The command's refusal: a single-writer marker is not acknowledged and recorded.
@@ -937,8 +940,9 @@ pub const REFUSED_SESSION_MOVED: &str = "session_moved";
 pub enum EnableCommandError {
     /// A check refused the store; nothing was written. Exit code 2.
     Refused {
-        /// The check's code (`in_use`, `schema_not_current`, `import_pending`, `latched`,
-        /// `tenant_rows`, `chain_broken`, or a code of [`judge`]).
+        /// The check's code (`in_use`, `schema_not_current`, `not_owner`, `import_pending`,
+        /// `latched`, `tenant_rows`, `chain_broken`, `session_moved`, `operator_invalid`, or a
+        /// code of [`judge`]).
         code: &'static str,
         /// What was found, for people.
         detail: String,
@@ -998,7 +1002,7 @@ pub(crate) fn already(facts: &TenancyFacts) -> Result<Option<EnableReport>, Enab
         return Ok(None);
     }
     let state = judge(facts)?;
-    Ok(Some(EnableReport::Already(state.as_str())))
+    Ok(Some(EnableReport::Already(Box::new(state))))
 }
 
 #[cfg(test)]

@@ -2115,8 +2115,11 @@ pub struct FormatActivation {
 /// Raise `min_reader_version` of the schema on `conn` to `version` (ADR-0037 section 9), in
 /// one transaction under the migration's lock: the schema must be one this build runs on,
 /// with its format gates passing ([`super::log`]'s `format_verdict`), and `version` at most
-/// [`super::READER_VERSION`], so a build never activates a format it cannot read. A version
-/// below the stored one is refused (it only grows); the same one changes nothing. Only the
+/// the record format this build reads, so a build never activates a format it cannot read. A
+/// version below the stored one is refused (it only grows); the same one changes nothing.
+/// Format 2 is refused on a schema without the tenancy marker: `attenuo store enable-tenancy`
+/// is what raises a schema to it, together with the marker, and a schema raised alone would
+/// shut out older builds while tenancy is still not turned on. Only the
 /// schema's owner may write it (the `audit_meta` trigger refuses anyone else).
 pub(crate) fn activate_format(
     conn: &mut PgConn,
@@ -2124,7 +2127,7 @@ pub(crate) fn activate_format(
     budget: Duration,
     version: u32,
 ) -> Result<FormatActivation, AuditError> {
-    let reader = super::READER_VERSION;
+    let reader = crate::log::reader_for(schema);
     if version == 0 || version > reader {
         return Err(AuditError::Storage(format!(
             "this build reads records of version {reader}: it activates a format from 1 to \
@@ -2155,6 +2158,23 @@ pub(crate) fn activate_format(
                 "audit_meta min_reader_version is {before}: it only grows, and {version} is \
                  lower"
             )));
+        }
+        if version == attenuo_core::RECORD_FORMAT_TENANCY {
+            let marked: bool = get(
+                &tx.query_one(
+                    "SELECT EXISTS (SELECT 1 FROM audit_meta WHERE key = 'tenancy')",
+                    &[],
+                )?,
+                0,
+            )?;
+            if !marked {
+                return Err(AuditError::Storage(format!(
+                    "record format {version} is the one tenancy needs, and tenancy is not \
+                     turned on for this schema (it holds no tenancy marker): run `attenuo store \
+                     enable-tenancy`, which writes the marker and activates the format in one \
+                     transaction. Nothing was changed"
+                )));
+            }
         }
         if version > before {
             let value = version.to_string();
