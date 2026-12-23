@@ -169,4 +169,4 @@ impl Drop for Keeper {
 }
 
 #[cfg(test)]
-mod tests;
+mod manager_tests;

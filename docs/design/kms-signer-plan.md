@@ -431,7 +431,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
   12. **`/readyz`** has `checks.delegated_key`, which does not change `ready`, as the other checks of the signer. The metrics are `delegated_keys_listed`, `delegated_key_not_after_timestamp_seconds` (a time and not the seconds left, as the one of the TLS certificate, so that a stopped server does not show an old number of seconds) and `delegated_key_failures_total{step}`. `attenuo health` prints the checks of `/readyz` as they are.
   13. **The takeover** needs three things here: the name of the node and its epoch in place of `single` and none, the rows read again on the new leader, and the scope of the term for the thread's writes. The source tests list the thread as one that runs on the only node of a store.
   14. **The key history of PR 4** replaces `Manager::changed_at`, which reads from all rows since when the authority is in use.
-  15. Each mutation was applied, the tests run, and the change reverted. The tests are those of `delegated_keys/tests.rs` and `schedule.rs` unless a file is named; "(HTTP)" are those of `tests/delegated_keys.rs`:
+  15. Each mutation was applied, the tests run, and the change reverted. The tests are those of `delegated_keys/manager_tests.rs` and `schedule.rs` unless a file is named; "(HTTP)" are those of `tests/delegated_keys.rs`:
 
       | Mutation | Tests that fail |
       |---|---|
