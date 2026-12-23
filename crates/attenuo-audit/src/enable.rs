@@ -225,6 +225,11 @@ pub fn check_operator(operator: &str) -> Result<(), AuditError> {
 
 /// What a store holds of tenancy, read in one snapshot ([`AuditTenancy::tenancy_facts`]).
 /// [`judge`] turns it into a [`TenancyState`].
+///
+/// Without a marker `platform_first` and `default_anchor` are not read, and are `None`: a
+/// server without tenancy reads the facts at every start, and a store never enabled must not
+/// fail it for an anchor or a row that only a marked store is judged by. The other reads take
+/// no more than the tables every store has.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TenancyFacts {
     /// The marker's stored text, `None` without one.
@@ -235,7 +240,7 @@ pub struct TenancyFacts {
     pub platform_rows: bool,
     /// The `through_seq` of the platform chain's newest anchor.
     pub platform_anchor: Option<u64>,
-    /// The platform chain's row at seq 1, while it is kept.
+    /// The platform chain's row at seq 1, while it is kept. Not read without a marker.
     pub platform_first: Option<AuditEntry>,
     /// The platform chain's record with the marker's `platform_record_id`.
     pub platform_record: Option<AuditEntry>,
@@ -243,7 +248,7 @@ pub struct TenancyFacts {
     pub default_record: Option<AuditEntry>,
     /// The `through_seq` of the default chain's newest anchor that a prune left (on Postgres,
     /// marked done by the prune role or signed under the store's trust; a planted row is
-    /// passed over).
+    /// passed over). Not read without a marker.
     pub default_anchor: Option<u64>,
     /// The `entry_hash` of the default chain's row at the head seq the platform record names,
     /// while that row is kept. `None` without a platform record, for a head seq of 0, or when
