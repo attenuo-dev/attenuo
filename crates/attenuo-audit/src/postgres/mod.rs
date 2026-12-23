@@ -1504,6 +1504,9 @@ struct TestCounters {
     /// Run once in the next write transaction, after its statements, before its admission
     /// check and its `COMMIT`.
     before_write_commit: Hook,
+    /// The `lock_timeout` and `statement_timeout` of the transactions begun while it is set, in
+    /// place of the config's (`set_transaction_timeouts`).
+    timeouts: std::sync::Mutex<Option<(Duration, Duration)>>,
 }
 
 impl std::fmt::Debug for PostgresLeaseStore {
@@ -1927,6 +1930,14 @@ impl PostgresLeaseStore {
         scope: Scope<'_>,
     ) -> Result<Tx<'c>, AuditError> {
         let c = &self.pool.manager().config;
+        let (lock_timeout, statement_timeout) = (c.lock_timeout, c.statement_timeout);
+        #[cfg(any(test, feature = "testing"))]
+        let (lock_timeout, statement_timeout) = self
+            .counters
+            .timeouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or((lock_timeout, statement_timeout));
         let ms = |d: Duration| d.as_millis().min(i32::MAX as u128);
         // `client_min_messages` so that a role or database set to `error` cannot hide the
         // warning of a commit that was not replicated (`finish`). `synchronous_commit = on`
@@ -1938,8 +1949,8 @@ impl PostgresLeaseStore {
              SET LOCAL synchronous_commit = on; \
              SET LOCAL lock_timeout = {}; SET LOCAL statement_timeout = {}; \
              SET LOCAL idle_in_transaction_session_timeout = {};",
-            ms(c.lock_timeout),
-            ms(c.statement_timeout),
+            ms(lock_timeout),
+            ms(statement_timeout),
             ms(c.idle_in_transaction_timeout)
         );
         if conn.server_version >= 170_000 {
@@ -2536,6 +2547,18 @@ impl PostgresLeaseStore {
             .before_write_commit
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
+    /// Tests: begin every transaction of this handle with these `lock_timeout` and
+    /// `statement_timeout`, in that order, or with the config's again (`None`). So a test can
+    /// open and fill the store under the config's timeouts, and shorten them for one write.
+    #[doc(hidden)]
+    pub fn set_transaction_timeouts(&self, timeouts: Option<(Duration, Duration)>) {
+        *self
+            .counters
+            .timeouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = timeouts;
     }
 
     fn run_before_write_commit(&self) {
