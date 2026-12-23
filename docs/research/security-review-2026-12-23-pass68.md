@@ -8,7 +8,7 @@
 
 Calls to an upstream with a token of the run's own user: the request to the token broker, the memory that keeps the tokens, the search of answers for them, and what happens when there is no token. The feature is experimental, off unless configured, refused with tenants, and in no release yet.
 
-Three independent readings; the readers also ran tests and made changes by hand. Two read the first version side by side: one whose token goes where and what can get out (SR-868 to SR-877), the other the limits, the failures and the HTTP client (SR-878 to SR-887, and again a part of SR-870 and SR-871). Both asked for fixes. The third read the whole change again, found SR-888 to SR-893 and said to merge. The one line of code that changed after it, for SR-888, is the fix that reader proposed and tried; no reader has seen it in place.
+Three independent readings; the readers also ran tests and made changes by hand. Two read the first version side by side: one whose token goes where and what can get out (SR-868 to SR-877), the other the limits, the failures and the HTTP client (SR-878 to SR-887, and again a part of SR-870 and SR-871). Both asked for fixes. The third read the whole change again, found SR-888 to SR-893 and said to merge. The one line of code that changed after it, for SR-888, is the fix that reader proposed and tried; no reader has seen it in place. The project's own review before the merge read the production code and the docs of the final change whole, that line among them, and its tests in part.
 
 No reader found a way to a token of another user, other agents or another upstream, to a shared credential in place of a user's, or to a token or secret in what the server writes.
 
