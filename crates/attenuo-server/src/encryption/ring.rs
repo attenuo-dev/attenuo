@@ -1222,10 +1222,13 @@ impl KeyRing {
     }
 
     /// Wrap `material` for `ctx`. A key-class refusal also drops the tenant's keys from the
-    /// cache, which a wrap does not reach otherwise.
+    /// cache, which a wrap does not reach otherwise. A good wrap shows that the key service
+    /// answers again, so the cache need not wait out its pause: the new key is asked for back
+    /// at once.
     fn wrap(&self, material: &KeyMaterial, ctx: &WrapContext) -> Result<Wrapped, RingError> {
         self.wrapper
             .wrap(material.expose(), ctx, self.deadline())
+            .inspect(|_| self.cache.service_answered(self.tenant.as_str()))
             .map_err(|e| {
                 if e.class().withdraws_keys() {
                     self.cache.forget_tenant(self.tenant.as_str());

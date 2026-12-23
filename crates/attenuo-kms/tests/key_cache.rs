@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use attenuo_kms::testing::{FakeWrapper, ManualClock};
 use attenuo_kms::{
     CacheConfig, CacheConfigError, Clock, ErrorClass, KeyCache, KeyHandle, KeyPurpose, KeyWrapper,
-    UnwrappedKey, WrapContext, WrapError, WrapErrorKind, Wrapped, KEY_LEN,
+    UnwrappedKey, WrapContext, WrapError, WrapErrorKind, Wrapped, KEY_LEN, RETRY_PAUSE,
 };
 use common::assert_no_key_in;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -391,6 +391,7 @@ fn a_good_call_after_an_outage_restores() {
     assert_eq!(f.cache.failing("acme"), Some(WrapErrorKind::Unavailable));
 
     f.kms.fail_all(None);
+    f.clock.advance(RETRY_PAUSE);
     let calls = f.kms.unwraps();
     f.ok(&k);
     assert_eq!(f.kms.unwraps(), calls + 1);
@@ -461,6 +462,7 @@ fn a_key_used_during_an_outage_counts_as_recently_used() {
     f.kms.fail_all(Some(WrapErrorKind::Unavailable));
     f.ok(&a); // served from the cache, and now more recent than b
     f.kms.fail_all(None);
+    f.clock.advance(RETRY_PAUSE);
     f.ok(&c); // drops the least recently used: b
     f.kms.fail_all(Some(WrapErrorKind::Unavailable));
     f.ok(&a);
@@ -1067,6 +1069,7 @@ fn the_time_of_the_last_good_answer_is_given_for_a_current_handle() {
     f.ok(&k);
     assert_eq!(f.cache.answered_at(&h), Some(start));
     f.kms.fail_all(None);
+    f.clock.advance(RETRY_PAUSE);
     let again = f.clock.now();
     f.ok(&k);
     assert_eq!(f.cache.answered_at(&h), Some(again));

@@ -3582,6 +3582,12 @@ mod tests {
             ("telemetry.rs", ".swap(", 1, "the exporter's state"),
         ];
         // (file, interior-mutable fields, what they hold)
+        //
+        // Only this crate and attenuo-proxy are scanned. attenuo-kms is not: its Vault client's
+        // token says which credential attenuo presents to Vault, not what this node allows or
+        // refuses, and every node reads its own token file. Its key cache (`cache.rs`) is not a
+        // set in force either: it drops keys by its own bounds, in any term. No running server
+        // builds one yet; byok plan PR 7, which does, decides again for the cache.
         const FIELDS: &[(&str, usize, &str)] = &[
             ("approval_tokens.rs", 1, "approval tokens already signed, each tied to the keys generation and the grant it was signed from: read only after the approval's state was read from the store"),
             ("routes/authzen.rs", 1, "one request's own state"),
@@ -3641,7 +3647,7 @@ mod tests {
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
             ("external_signer/core.rs", 1, "an external signer's fail-fast state, one per class of signature"),
             ("external_signer/limiter.rs", 2, "the slots of an external signer's rate limit and the tenants that share them: they only refuse a signature or make it wait; and the clock its tests move by hand"),
-            ("external_signer/vault.rs", 1, "the Vault client's token"),
+            ("external_signer/vault.rs", 1, "the last refusal of the Vault token: with which token a signature was refused and how long it may wait for the token file; it decides nothing this node allows"),
             ("cloud/refresh.rs", 2, "a cloud signer's temporary credentials (AWS or Google Cloud) and how their last refresh went, held by the provider and by its refresh thread: what the server signs in with at the key service, never what the node enforces"),
             ("proxy/label.rs", 6, "requests forwarded (calls allowed, list requests and the rest) whose answers may still arrive, the counter that names the POST holding them, and those one body has answered, claimed, or taken and not relayed yet: they pass on the answer of a call decided in its own term, and decide nothing new"),
             ("proxy/listed.rs", 1, "the tool names each upstream listed: they only narrow what is allowed"),
