@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod delegated;
+pub mod sealed;
 
 use std::collections::BTreeMap;
 

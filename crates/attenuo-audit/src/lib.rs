@@ -52,6 +52,7 @@ pub mod postgres;
 mod prune;
 pub mod query;
 pub mod quota;
+pub mod record_seal;
 pub mod replay;
 pub mod scoped;
 pub mod seal;

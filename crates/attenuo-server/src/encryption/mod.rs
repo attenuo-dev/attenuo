@@ -14,18 +14,23 @@
 //!   their limits, drops every key the key service cannot give back past the cache's bound,
 //!   and reads keys back from their rows to open what they sealed, each checked against the
 //!   commitment in the tenant's audit chain.
-//! - [`ring::ChainCommitments`]: where the ring finds a key's commitment in the chain (the
-//!   audit log implements it in plan PR 5).
+//! - [`ring::ChainCommitments`]: where the ring finds a key's commitment in the chain.
 //! - [`ring::KeyRecord`]: the clear key record (`encryption.dek_created`,
-//!   `encryption.index_key_created`) the ring hands out with the first envelope sealed under
-//!   a new key, to be appended before that envelope in the same batch.
+//!   `encryption.index_key_created`) the ring hands out until it is told that the chain holds
+//!   it. It goes into the chain before anything sealed under its key.
+//! - [`chain_keys::ChainKeys`]: both of these over the audit log.
 //! - [`sealer::RingSealer`]: what a store seals, opens and looks up column values with, over
 //!   the tenant's ring. It has the records of the ring's keys written to the chain first,
-//!   through a [`sealer::KeyRecorder`] (the audit writer implements it in plan PR 7).
+//!   through a [`sealer::KeyRecorder`].
+//! - `record_sealer`: the same sealer as the audit log uses it, for whole records.
 
+pub mod chain_keys;
+mod record_sealer;
 pub mod ring;
 pub mod sealer;
 
+#[cfg(test)]
+mod record_sealer_tests;
 #[cfg(test)]
 mod ring_tests;
 #[cfg(test)]

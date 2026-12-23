@@ -659,6 +659,9 @@ impl PostgresAudit {
             .checkpointing
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
+        inner
+            .sealing
+            .refuse_prune(&crate::ChainRef::default_chain())?;
         self.ensure_threads();
         // The appends of this handle wait from here to the commit.
         let gate = inner

@@ -1914,14 +1914,14 @@ fn a_record_that_loses_the_freed_slot_tries_again_until_the_budget() {
     let refusals = Cell::new(10);
     let waits = Cell::new(0);
     let out = crate::chain_engine::append_batch(
-        vec![record(0)],
+        vec![record(0).into()],
         &[false],
         |mut records, _| {
             if refusals.get() > 0 {
                 refusals.set(refusals.get() - 1);
                 Ok((Vec::new(), records))
             } else {
-                Ok((vec![entry(records.remove(0))], records))
+                Ok((vec![entry(records.remove(0).record)], records))
             }
         },
         || {
@@ -1934,7 +1934,7 @@ fn a_record_that_loses_the_freed_slot_tries_again_until_the_budget() {
     // Never taken: it fails with the wait's own error once the wait fails.
     let waits = Cell::new(0);
     let out = crate::chain_engine::append_batch(
-        vec![record(0)],
+        vec![record(0).into()],
         &[false],
         |records, _| Ok((Vec::new(), records)),
         || {

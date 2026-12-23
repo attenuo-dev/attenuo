@@ -549,6 +549,9 @@ impl SqliteAudit {
             .checkpointing
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
+        self.inner
+            .sealing
+            .refuse_prune(&crate::ChainRef::default_chain())?;
         #[cfg(any(test, feature = "testing"))]
         self.run_prune_hook();
         let mut conn = self.inner.conn.lock()?;

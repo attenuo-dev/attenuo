@@ -1938,10 +1938,14 @@ async function verifySigned(
   msg.set(ctx, 4);
   msg.set(payload, 4 + ctx.length);
   try {
-    const pub = await crypto.subtle.importKey("raw", key as BufferSource, "Ed25519", false, [
-      "verify",
-    ]);
-    return (await crypto.subtle.verify("Ed25519", pub, sig as BufferSource, msg))
+    const pub = await crypto.subtle.importKey(
+      "raw",
+      key as Uint8Array<ArrayBuffer>,
+      "Ed25519",
+      false,
+      ["verify"],
+    );
+    return (await crypto.subtle.verify("Ed25519", pub, sig as Uint8Array<ArrayBuffer>, msg))
       ? undefined
       : "signature does not verify";
   } catch {

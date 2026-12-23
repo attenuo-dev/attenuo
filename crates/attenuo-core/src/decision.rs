@@ -389,6 +389,10 @@ pub struct EncryptionInfo {
     pub node: String,
     /// The epoch of that node.
     pub epoch: u64,
+    /// When the key went into use. The record's own time is when it was written, which is later
+    /// for a record written again before a prune takes the first one from the log.
+    #[serde(with = "time::serde::rfc3339")]
+    pub made_at: OffsetDateTime,
 }
 
 /// What a single-writer acknowledgement record says (see [`DecisionRecord::single_writer`]):

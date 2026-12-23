@@ -365,6 +365,7 @@ impl PgTenantRetention<'_> {
             .checkpointing
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
+        inner.sealing.refuse_prune(chain)?;
         audit.ensure_threads();
         // The appends of this handle wait from here to the commit.
         let gate = inner

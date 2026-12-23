@@ -311,6 +311,7 @@ pub fn omit_arguments(record: &DecisionRecord, blind: Option<&Blind>) -> (Value,
         kek_version: _,
         node: _,
         epoch: _,
+        made_at: _,
     }) = encryption
     {}
     let mut v = serde_json::to_value(&r).unwrap_or(Value::Null);

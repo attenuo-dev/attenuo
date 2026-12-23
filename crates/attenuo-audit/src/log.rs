@@ -111,7 +111,11 @@ fn read_as_for_tests(place: &str, version: u32) {
 ///
 /// [`AuditError::FormatGate`], naming both versions. Nothing is written.
 pub fn check_format_gate(record: &DecisionRecord, store_min: u32) -> Result<(), AuditError> {
-    let needed = record.format_version();
+    check_format(record.format_version(), store_min)
+}
+
+/// [`check_format_gate`] for a record that needs readers of the format `needed`.
+pub(crate) fn check_format(needed: u32, store_min: u32) -> Result<(), AuditError> {
     if needed > store_min {
         return Err(AuditError::FormatGate {
             needed,
@@ -312,6 +316,32 @@ impl AuditEntry {
             entry_hash,
             form: Form::Sealed(Box::new(envelope)),
         })
+    }
+
+    /// An entry whose record is stored sealed, with the hash as given; `header` is what
+    /// [`header_record`] makes of the envelope.
+    pub(crate) fn sealed_with(
+        seq: u64,
+        prev_hash: String,
+        header: DecisionRecord,
+        envelope: Box<RecordEnvelope>,
+        entry_hash: String,
+    ) -> Self {
+        Self {
+            seq,
+            prev_hash,
+            record: header,
+            entry_hash,
+            form: Form::Sealed(envelope),
+        }
+    }
+
+    /// The entry's record, and its envelope when it is sealed.
+    pub(crate) fn into_parts(self) -> (DecisionRecord, Option<Box<RecordEnvelope>>) {
+        match self.form {
+            Form::Sealed(e) => (self.record, Some(e)),
+            Form::Clear | Form::NotAsWritten => (self.record, None),
+        }
     }
 
     /// The envelope of a sealed entry, `None` for one in the clear.
