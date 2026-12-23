@@ -173,11 +173,12 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
   6. **Approvals.** `issue_approval` has no time to hold a delegated key to, so it is refused in delegated mode. 3c calls `issue_approval_at`.
   7. **A signature outside the time**, or after the key was withdrawn, is `TokenError::Signer` of the kind `Unavailable` and the backend `delegated`, which the server answers with `503 signer_unavailable` as it is.
   8. **Withdrawing the key that signs** leaves the issuer without one. The authority does not take its place.
-  9. **A change from direct to delegated signing** with the same key service key refuses the direct tokens still in use, since the authority leaves the token set. PR 8 or PR 10 has to decide whether that switch needs an overlap; with AWS it cannot arise.
-  10. **The private key.** The 32 random bytes are wiped as soon as the key is made, and `ring`'s form of them is overwritten when it is dropped. Copies that `ring` leaves on the stack are not. `jsonwebtoken` never gets the key.
-  11. **Size.** The statement is 237 bytes with the names of a small deployment and 325 with the longest tenant and node name (`tests/signing_input_sizes.rs`), so it is not always under the 256 bytes of PR 1.
-  12. The certificate is checked again before `certify` returns it. No test fails without that check: for an external signer the check of every signature comes first, and a file key does not sign wrongly.
-  13. Each mutation was applied, the tests run, and the change reverted. The tests are the unit tests of `delegation.rs`, and `delegation_contexts_are_reserved` in `detached.rs`:
+  9. **A change from direct to delegated signing** with the same key service key refuses the direct tokens still in use, since the authority leaves the token set. 3c adds the overlap to the issuer: the authority stays trusted for tokens until a time the server gives, the first delegated key's `not_before` plus the longest token or approval lifetime, and only when the store says that the same key signed tokens directly before. The time is kept in the store, so a restart does not make it longer. With AWS the case cannot arise.
+  10. **A retired authority** in `previous_key_paths` is trusted for tokens too, because that setting serves both sets. The audit-only list of PR 4 (`previous_audit_key_paths`) is where a delegated deployment puts it; `token_signing = "delegated"` is not accepted by a backend before that setting exists.
+  11. **The private key.** The 32 random bytes are wiped as soon as the key is made, and `ring`'s form of them is overwritten when it is dropped. Copies that `ring` leaves on the stack are not. `jsonwebtoken` never gets the key.
+  12. **Size.** The statement is 237 bytes with the names of a small deployment and 325 with the longest tenant and node name (`tests/signing_input_sizes.rs`), so it is not always under the 256 bytes of PR 1.
+  13. The certificate is checked again before `certify` returns it. No test fails without that check: for an external signer the check of every signature comes first, and a file key does not sign wrongly.
+  14. Each mutation was applied, the tests run, and the change reverted. The tests are the unit tests of `delegation.rs`, and `delegation_contexts_are_reserved` in `detached.rs`:
 
       | Mutation | Tests that fail |
       |---|---|

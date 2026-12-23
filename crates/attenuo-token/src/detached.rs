@@ -9,8 +9,9 @@
 //! caller of the issuer key can produce one. The contexts that start with `attenuo-signer-`
 //! are reserved the same way, for the self-test and the secret material of an external signer
 //! ([`crate::signer`]), and those that start with `attenuo-delegation-` for the certificates of
-//! delegated token keys ([`crate::delegation`]). The key is the issuer's own Ed25519 key (in a file or held by an
-//! external signer), so a verifier needs nothing beyond the JWKS the server already publishes.
+//! delegated token keys ([`crate::delegation`]). The key is the issuer's own Ed25519 key (in a
+//! file or held by an external signer), so a verifier needs nothing beyond the JWKS the server
+//! already publishes.
 
 use std::sync::Arc;
 use std::time::Instant;

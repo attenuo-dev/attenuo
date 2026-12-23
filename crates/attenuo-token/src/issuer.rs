@@ -361,9 +361,9 @@ impl Issuer {
         })
     }
 
-    /// The compact JWS of `claims` under `header`, signed with the issuer key: by `jsonwebtoken` with a file key, as
-    /// before external signers, or put together here the way `jsonwebtoken` does it (base64url
-    /// of the JSON of each, joined by `.`) and signed by the external signer.
+    /// The compact JWS of `claims` under `header`, signed with the issuer key: by `jsonwebtoken`
+    /// with a file key, as before external signers, or put together here the way `jsonwebtoken`
+    /// does it (base64url of the JSON of each, joined by `.`) and signed by the external signer.
     fn sign_jws<T: serde::Serialize>(
         &self,
         header: &Header,
