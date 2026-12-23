@@ -18,7 +18,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 
-use reqwest::header::HeaderValue;
+use reqwest::header::{HeaderMap, HeaderValue};
 use zeroize::Zeroizing;
 
 /// The base URL of one service, checked ([`Endpoint::parse`]).
@@ -101,7 +101,8 @@ impl Endpoint {
         origin_of(&self.url)
     }
 
-    fn is_plain(&self) -> bool {
+    /// Whether requests to it are in cleartext.
+    pub(crate) fn is_plain(&self) -> bool {
         self.url.scheme() == "http"
     }
 }
@@ -157,11 +158,13 @@ impl HttpError {
     }
 }
 
-/// A complete answer. The body may hold credentials: `Debug` shows its length only, and it is
-/// zeroed when dropped.
+/// A complete answer. The body may hold credentials: `Debug` shows its length only (and no
+/// header), and it is zeroed when dropped.
 pub struct Answer {
     /// The status code: any but a redirect's.
     pub status: u16,
+    /// The headers.
+    pub headers: HeaderMap,
     /// The body, at most the size asked for.
     pub body: Zeroizing<Vec<u8>>,
 }
@@ -286,6 +289,7 @@ impl Client {
                 to,
             });
         }
+        let headers = std::mem::take(resp.headers_mut());
         // Room for all of it at once, so that growing leaves no copy of a secret behind.
         let mut body = Zeroizing::new(Vec::with_capacity(max_body));
         while let Some(chunk) = resp.chunk().await.map_err(failed)? {
@@ -296,6 +300,7 @@ impl Client {
         }
         Ok(Answer {
             status: status.as_u16(),
+            headers,
             body,
         })
     }
@@ -416,6 +421,10 @@ mod tests {
         assert!(!format!("{e} {e:?}").contains("marker"));
         let a = Answer {
             status: 200,
+            headers: HeaderMap::from_iter([(
+                reqwest::header::SERVER,
+                HeaderValue::from_static("header-marker"),
+            )]),
             body: Zeroizing::new(b"body-marker".to_vec()),
         };
         assert!(!format!("{a:?}").contains("marker"));

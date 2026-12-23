@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use attenuo_server::cloud::gcp::token::{TokenProvider, TokenSettings};
 use attenuo_server::cloud::http::{secret_header, Client, Endpoint};
 
 /// A server that answers 200 to everything, and how many requests it had.
@@ -78,4 +79,17 @@ fn requests_in_plain_http_or_to_loopback_do_not_use_the_environments_proxy() {
     // The environment is in effect for `https://` too: a name goes through the proxy.
     send(format!("https://localhost:{port}"));
     assert_eq!(count(), (2, 2));
+
+    // The access token of Google Cloud, over plain `http://`. The fake's empty answer holds
+    // none; it is the metadata server that was asked.
+    let settings = TokenSettings {
+        section: "[test]",
+        timeout: Duration::from_secs(5),
+    };
+    let e = TokenProvider::connect_at_for_tests(&settings, &url).unwrap_err();
+    assert!(
+        e.to_string().contains("the metadata server answered"),
+        "{e}"
+    );
+    assert_eq!(count(), (2, 3));
 }

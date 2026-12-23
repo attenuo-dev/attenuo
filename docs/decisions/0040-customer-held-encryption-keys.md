@@ -176,7 +176,7 @@ KEK per tenant --wraps--> DEK rows and index key rows --unwrap--> key cache (zer
 Once a tenant's keys are dropped (the bound above, or a refusal):
 
 - **Writes that seal** are refused. Every decision of that tenant is denied, and **the denial is still recorded**: as a header-only record (section 2, exception 2) with the record id, time, kind, `decision = deny`, `reason = encryption_key_unavailable`, the chain id, lease ids and tenant, and nothing else. It carries no subject, agent, server or tool, not even as tags (the index key is gone too). The answer to the caller is the same as today's audit refusal, with `reason` `encryption_key_unavailable`. Token requests answer `503 encryption_key_unavailable`.
-- **Revocations** still take effect (they need only clear state). Their record is a header-only `lease_revoke` record with the lease ids and the operator's subject.
+- **Revocations** by lease, chain or session still take effect (they need only clear state); one by user needs the index keys (amendment of 2026-12-22 below). Their record is a header-only `lease_revoke` record with the lease ids and the operator's subject.
 - **Reads that need content** answer `503 encryption_key_unavailable`. `GET /admin/audit` lists entries with their clear header and `"content": "key_unavailable"`. `attenuo audit verify` without `--open` is unaffected.
 - **Checkpoints** of sealed entries wait (section 2), so a long outage stops that tenant's chain at the tamper bound, as with a signer outage. Header-only and key records do not need opening and are signed.
 - Other tenants are not affected.
@@ -425,6 +425,16 @@ The second step (plan PR 2, `crates/attenuo-kms`) fixed these details of section
 8. **A hit must match the wrapped key** (backend, KEK reference and version, bytes) as well as the tenant, id and purpose, so a key row replaced under the same id is unwrapped again. A cached key knows up to four wrapped rows. After a rewrap, the first good call with the new row that gives the same key bytes adds the row to the cached key, which keeps its time and its handles. The rewrap command tells the cache of the node that runs it (`KeyCache::adopt`), so there the new row is a hit at once. A node that was not told finds the new row a miss and makes one call; during an outage it refuses the key for the new row until the key service answers, though the old row's key is still in its cache.
 9. **No single flight.** Concurrent requests that find a key due at once each call the KMS; plan PR 9 adds one call per key and a pause between tries during an outage (built: amendment of 2026-12-22).
 10. **Marking the process not dumpable** is the program's choice, made once at start, not a side effect of building a cache or a key file wrapper.
+
+### Amendment (2026-12-22): sealed values, the parts before the stores
+
+The first part of plan PR 6 (`crates/attenuo-audit/src/value_seal.rs`, `crates/attenuo-server/src/encryption/sealer.rs`) fixed these details of sections 1, 4 and 6. No store uses it yet.
+
+1. **The sealer sits in the stores**, SQLite and Postgres, not in the handle that names a tenant for them. The stores compare values and build records inside their transactions, where the handle cannot reach. The keys are got ready before the store takes its lock or opens its transaction, because the key rows are in the same store; inside, sealing works from memory only.
+2. **Which revocations need only clear state** (section 4). A revocation by lease, by chain or by session does. It never fails for a key; with no key to seal the operator's reason with, the lease row is written with no reason, and the audit record has it as far as that record can hold content. A revocation by user looks leases up by the tag of the subject, so it needs every index key of the tenant. When one of them cannot be used it fails and changes nothing, rather than revoke some of the user's leases and report that it revoked all.
+3. **Row keys in the associated data** (section 5). They are the primary key of the table, except `id` for `approvals` and `event_id` for `notice_outbox`. The primary keys of those two (on SQLite for `approvals`, on both stores for `notice_outbox`) are numbers the database gives at the insert, when the value is already sealed. The columns used are unique and never change.
+4. **What a tagged column holds** (section 1). Only the tag. The value and the id of the index key the tag was made under are in the envelope of a sibling cell of the row: `call_hash` in `approvals.arguments`, `subject` in `lease_subjects.issuer`, `subject` in `console_sessions.display`. A read makes the tag again from them and refuses the row when it differs, so a tag cannot be changed on its own.
+5. **A lookup covers every index key the tenant's audit chain vouches for**, also the lookup of an identical approval. The chain, not the key rows, says which keys those are: a vouched key that cannot be used fails the lookup, and a key row the chain does not know is ignored.
 
 ### Amendment (2026-12-22): the Vault backend as built
 

@@ -58,6 +58,17 @@ impl ChainCommitments for Chain {
         let key = (tenant.as_str().to_owned(), purpose, id.to_owned());
         Ok(self.0.lock().unwrap().get(&key).cloned())
     }
+
+    fn index_keys(&self, tenant: &TenantId) -> Result<Vec<String>, AuditError> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(t, p, _)| t == tenant.as_str() && *p == KeyRowPurpose::Index)
+            .map(|(_, _, id)| id.clone())
+            .collect())
+    }
 }
 
 struct Fx {

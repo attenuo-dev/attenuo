@@ -1,7 +1,8 @@
 //! The key rows of customer-held encryption keys (`KeyRowsIn`, schema 21's `encryption_keys`,
 //! ADR-0040 plan PR 4): a row is inserted once per tenant and id, a spare moves to `active`
 //! only for the node and epoch that claimed it, a row is retired once, and every method keeps
-//! to the tenant it names. The wrapped bytes and commitments here are made at run time; they
+//! to the tenant it names. So does the time a tenant's values were all sealed
+//! (`encryption_state`). The wrapped bytes and commitments here are made at run time; they
 //! are no real key's.
 
 use attenuo_audit::{AuditError, KeyRow, KeyRowPurpose, KeyRowState};
@@ -343,7 +344,8 @@ pub fn each_tenant_keeps_its_rows(f: &dyn Factory) {
 }
 
 /// A second handle on the database (the next process, another pool connection) reads the
-/// rows the first wrote, and its claim and retire reach the first.
+/// rows the first wrote, and its claim and retire reach the first; so it is with the time the
+/// tenant's values were all sealed.
 pub fn a_second_handle_sees_them(f: &dyn Factory) {
     let name = f.name();
     let db = f.open();
@@ -375,6 +377,13 @@ pub fn a_second_handle_sees_them(f: &dyn Factory) {
         KeyRowState::Active,
         "{name}"
     );
+
+    // Since when the tenant's values are sealed: set through the first after the second read
+    // it unset.
+    assert_eq!(second.raw.values_sealed_at(&t).unwrap(), None, "{name}");
+    let at = datetime!(2026-12-10 12:00:00 UTC);
+    db.raw.set_values_sealed_at_for_tests(&t, Some(at)).unwrap();
+    assert_eq!(second.raw.values_sealed_at(&t).unwrap(), Some(at), "{name}");
 }
 
 /// A row changed behind the store into a form its own checks refuse (on SQLite a commitment
@@ -392,4 +401,39 @@ pub fn a_row_not_of_the_stored_form_is_a_store_error(f: &dyn Factory) {
     assert!(db.raw.key_row(&t, "dek-b").is_err(), "{name}");
     assert!(db.raw.key_rows(&t).is_err(), "{name}");
     assert_eq!(db.raw.key_row(&t, "dek-g").unwrap(), Some(good), "{name}");
+}
+
+/// When the values of a tenant were all sealed: unset with no row and with a row that holds no
+/// time, read as set once it is, by the store that read it unset before; another tenant's time
+/// (and the platform's) is never seen.
+pub fn the_sealing_time_of_values_is_each_tenants_own(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let mine = db.tenant.clone();
+    let theirs = if mine.is_default() {
+        tenant("tenant-x")
+    } else {
+        TenantId::default_tenant()
+    };
+    let platform = TenantId::platform();
+    let at = datetime!(2026-12-10 12:00:00.5 UTC);
+    let set = |t: &TenantId, at| db.raw.set_values_sealed_at_for_tests(t, at).unwrap();
+    let read = |t: &TenantId| db.raw.values_sealed_at(t).unwrap();
+    for t in [&mine, &theirs, &platform] {
+        assert_eq!(read(t), None, "{name}: {t}");
+    }
+    set(&theirs, Some(at));
+    set(&mine, None);
+    assert_eq!(read(&theirs), Some(at), "{name}");
+    assert_eq!(read(&mine), None, "{name}");
+    assert_eq!(read(&platform), None, "{name}");
+
+    let later = at + time::Duration::hours(1);
+    set(&mine, Some(later));
+    // Twice: a set time may be answered from memory.
+    for _ in 0..2 {
+        assert_eq!(read(&mine), Some(later), "{name}");
+        assert_eq!(read(&theirs), Some(at), "{name}");
+        assert_eq!(read(&platform), None, "{name}");
+    }
 }
