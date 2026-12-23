@@ -214,8 +214,8 @@ pub(crate) struct ServerTls {
     /// Held by `POST /admin/tls/reload` from reading the files to the swap and its audit
     /// record, so two reloads cannot cross (the one that read the older files swapping last).
     /// Waited on in async code, so a waiting reload holds no thread and is dropped with its
-    /// request; the owned guard then moves into the blocking task that runs the reload, so a
-    /// reload that has started keeps it to its end.
+    /// request, also while its files are read; the owned guard then moves into the blocking
+    /// task that records and swaps, which keeps it to its end.
     pub(crate) reloading: Arc<tokio::sync::Mutex<()>>,
 }
 

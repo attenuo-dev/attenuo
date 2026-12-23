@@ -453,11 +453,13 @@ fn the_command_reports_a_store_it_finds_marked() {
     assert_eq!(already(&TenancyFacts::default()).unwrap(), None);
     assert_eq!(
         already(&w.marked()).unwrap(),
-        Some(EnableReport::Already("pending"))
+        Some(EnableReport::Already(Box::new(judge(&w.marked()).unwrap())))
     );
     assert_eq!(
         already(&w.enabled()).unwrap(),
-        Some(EnableReport::Already("enabled"))
+        Some(EnableReport::Already(Box::new(
+            judge(&w.enabled()).unwrap()
+        )))
     );
     let bad = TenancyFacts {
         marker: Some("x".into()),
