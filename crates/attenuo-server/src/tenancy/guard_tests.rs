@@ -1023,6 +1023,7 @@ fn every_engine_is_built_with_the_guard() {
         for way in [
             "build_engine(",
             "build_engine_for(",
+            "PolicyInputs::read(",
             "with_policies_reloaded(",
             "guard: None",
             "PolicyBounds {",
@@ -1057,27 +1058,29 @@ fn every_engine_is_built_with_the_guard() {
         (("state.rs".to_owned(), "build_engine_for("), 3),
         // A tenant's build: `PolicyBounds::tenancy` with the registry's guard.
         (("tenancy/runtime.rs".to_owned(), "build_engine_for("), 1),
-        // A tenant's load and its policy reload: the guard in force (counted above).
-        (("tenancy/spec.rs".to_owned(), "build_engine_for("), 1),
+        // A tenant's policy reload: the guard in force (counted above).
         (
             ("tenancy/policy_reload.rs".to_owned(), "build_engine_for("),
             1,
         ),
-        // `check_tenant`: the engine built only to check a new guard against (counted above).
-        (("tenancy/guard.rs".to_owned(), "build_engine_for("), 1),
+        // The two checks that build an engine and drop it: a tenant's load, with the guard in
+        // force, and `check_tenant`, with the guard about to be put in force.
+        (("tenancy/spec.rs".to_owned(), "PolicyInputs::read("), 1),
+        (("tenancy/guard.rs".to_owned(), "PolicyInputs::read("), 1),
+        // `build_engine_for` itself.
+        (("state.rs".to_owned(), "PolicyInputs::read("), 1),
         // The default tenant's policy reload: it compiles from the engine in force, which
         // keeps its guard and its reservation.
         (("routes/admin.rs".to_owned(), "with_policies_reloaded("), 1),
-        // The struct, its impl, and `install_tenancy` (the guard loaded at start).
-        (("state.rs".to_owned(), "PolicyBounds {"), 3),
+        // The struct, its impl, `prepare` (the guard loaded at start), and `PolicyInputs::key`,
+        // which takes one apart.
+        (("state.rs".to_owned(), "PolicyBounds {"), 4),
         // A tenant's load: the guard of the load's context (the guard in force).
         (("tenancy/spec.rs".to_owned(), "PolicyBounds {"), 1),
         // A tenant's policy reload: the guard in force.
         (("tenancy/policy_reload.rs".to_owned(), "PolicyBounds {"), 1),
-        // `check_tenant`: an engine built only to check a new guard against it
-        // (`check_guard`), never put in force.
+        // `check_tenant`: the guard about to be put in force.
         (("tenancy/guard.rs".to_owned(), "PolicyBounds {"), 1),
-        (("tenancy/guard.rs".to_owned(), "guard: None"), 1),
     ]
     .into_iter()
     .collect();
@@ -1848,4 +1851,258 @@ async fn a_policy_reload_answers_an_egress_refusal_with_the_fixed_text() {
     );
     assert!(!err.detail.contains("own listeners"), "{}", err.detail);
     assert!(Arc::ptr_eq(&alpha, &tenant(&state, "alpha").await));
+}
+
+/// Builds begun by every check of `state`'s tenants so far.
+fn builds(state: &AppState) -> usize {
+    let checks = &state.tenancy().unwrap().policy_checks;
+    checks.builds.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Forget what `state` knows of its tenants' policies: the next pass builds them all.
+fn forget(state: &AppState) {
+    state.tenancy().unwrap().policy_checks.keep_only(|_| false);
+}
+
+/// `v` without what differs between two servers on the same files: times and record ids.
+fn without_times_and_ids(mut v: Value) -> Value {
+    fn clean(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                m.retain(|k, _| !k.ends_with("_at") && k != "audit_id");
+                m.values_mut().for_each(clean);
+            }
+            Value::Array(a) => a.iter_mut().for_each(clean),
+            _ => {}
+        }
+    }
+    clean(&mut v);
+    v
+}
+
+/// Tenants whose files did not change are not built again, at a tenants reload, a guard reload
+/// or a takeover: the first pass with a guard builds them, and the next one with the same
+/// guard only what changed since. A refused tenant is built, and refused, each time.
+#[tokio::test]
+async fn a_tenant_that_did_not_change_is_not_built_again() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    assert_eq!(builds(&state), 2, "the start builds both");
+    reload_tenants(&state).await;
+    reload_guard(&state).await.unwrap();
+    crate::takeover::reload_files(&state).await.unwrap();
+    assert_eq!(builds(&state), 2);
+
+    // One tenant changes: it alone is built.
+    std::fs::write(
+        f.policy_file("alpha"),
+        format!("{}// changed\n", policy("alpha")),
+    )
+    .unwrap();
+    reload_tenants(&state).await;
+    assert_eq!(builds(&state), 3);
+
+    // Another guard: every tenant once in the takeover's two passes, not twice.
+    std::fs::write(f.guard_file(), format!("{GUARD}// changed\n")).unwrap();
+    crate::takeover::reload_files(&state).await.unwrap();
+    assert_eq!(builds(&state), 5);
+
+    // Policies that do not build are built, and refused, at every reload.
+    std::fs::write(f.policy_file("beta"), "this is not a policy").unwrap();
+    for n in 1..=2 {
+        let answer = reload_tenants(&state).await;
+        assert_eq!(refused(&answer), ["beta"], "{answer}");
+        assert_eq!(builds(&state), 5 + n);
+    }
+
+    // Nothing is known of a refused tenant, and none of one that is gone.
+    let known = |state: &AppState| state.tenancy().unwrap().policy_checks.known();
+    assert_eq!(known(&state), ["alpha"]);
+    std::fs::write(f.policy_file("beta"), policy("beta")).unwrap();
+    reload_tenants(&state).await;
+    assert_eq!(known(&state), ["alpha", "beta"]);
+    std::fs::remove_dir_all(f.policy_file("beta").parent().unwrap()).unwrap();
+    reload_tenants(&state).await;
+    assert_eq!(known(&state), ["alpha"]);
+    // Refused for a cause that is not its policies: forgotten too.
+    let file = f.tenant_file("alpha");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{text}\n[server]\n")).unwrap();
+    let answer = reload_tenants(&state).await;
+    assert_eq!(refused(&answer), ["alpha"], "{answer}");
+    assert!(known(&state).is_empty());
+}
+
+/// What a pass knows of a tenant's policies never puts a file in force: a policy file changed
+/// after the last tenants reload checked it is not built from, whether the tenant's state is
+/// built at its first request or a guard reload checks the tenant again.
+#[tokio::test]
+async fn a_file_changed_after_its_check_is_not_put_in_force() {
+    let f = Fixture::new(Some(GUARD));
+    let (app, state) = f.server();
+    reload_tenants(&state).await;
+    assert_eq!(
+        builds(&state),
+        2,
+        "the reload checked alpha without a build"
+    );
+    let open = "permit (principal, action, resource);";
+    std::fs::write(f.policy_file("alpha"), open).unwrap();
+    assert!(built(&state, "alpha").await.is_none());
+    let answer = reload_guard(&state).await.unwrap();
+    assert_eq!(answer["stopped"][0]["tenant"], "alpha", "{answer}");
+    assert!(built(&state, "alpha").await.is_none());
+
+    // The files that were checked are served again (a reload has a failed build tried at once),
+    // and the new ones once a reload checked them, which builds them.
+    std::fs::write(f.policy_file("alpha"), policy("alpha")).unwrap();
+    reload_tenants(&state).await;
+    let alpha = tenant(&state, "alpha").await;
+    let token = mint_root(&state, &alpha);
+    assert!(!allows(&decide(&app, "alpha", &token, "delete_repo").await));
+    std::fs::write(f.policy_file("alpha"), open).unwrap();
+    let before = builds(&state);
+    assert_eq!(refused(&reload_tenants(&state).await), [] as [&str; 0]);
+    assert_eq!(builds(&state), before + 1);
+    assert!(built(&state, "alpha").await.is_some());
+}
+
+/// A reload that nobody waits for any more (a takeover that ran out of time) still checks its
+/// tenants, and the next one does not build them again.
+#[tokio::test]
+async fn a_reload_that_ran_out_of_time_leaves_its_checks_to_the_next() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    for name in ["alpha", "beta"] {
+        std::fs::write(f.policy_file(name), format!("{}// changed\n", policy(name))).unwrap();
+    }
+    forget(&state);
+    let cut = tokio::time::timeout(std::time::Duration::ZERO, reload_tenants(&state)).await;
+    assert!(cut.is_err(), "the reload is cut off");
+    let checks = &state.tenancy().unwrap().policy_checks;
+    for _ in 0..1_000 {
+        if checks.known().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(checks.known(), ["alpha", "beta"]);
+    assert_eq!(builds(&state), 4);
+    let answer = reload_tenants(&state).await;
+    assert_eq!(answer["changes"]["changed"], json!(["alpha", "beta"]));
+    assert_eq!(builds(&state), 4);
+}
+
+/// Two servers on the same files, one that builds every tenant's policies at every pass and
+/// one that does not: after any sequence of changed, broken, removed and added tenants and
+/// guards they answer the same, refuse the same tenants for the same reasons, write the same
+/// records, hold the same files in force, and decide the same.
+#[tokio::test]
+async fn reuse_and_a_build_of_everything_end_in_the_same_state() {
+    const NAMES: [&str; 4] = ["alpha", "beta", "delta", "gamma"];
+    /// What the records of the platform's reloads say.
+    fn said(state: &AppState) -> Vec<(String, String, String)> {
+        records(state.tenants().default_tenant())
+            .into_iter()
+            .filter(|r| r.tool.starts_with("admin."))
+            .map(|r| (r.tool, r.arguments_digest, format!("{:?}", r.decision)))
+            .collect()
+    }
+    let (mut reused, mut everything) = (0, 0);
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in 1..=4_u64 {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut pick = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            usize::try_from(x % n as u64).unwrap()
+        };
+        let f = Fixture::new(Some(GUARD));
+        let (app_a, a) = f.server();
+        let (app_b, b) = f.server();
+        for step in 0..12 {
+            for _ in 0..=pick(2) {
+                let name = NAMES[pick(4)];
+                let dir = f.policy_file(name).parent().unwrap().to_owned();
+                match pick(8) {
+                    0 => drop(std::fs::remove_dir_all(&dir)),
+                    1 => std::fs::write(f.guard_file(), GUARD).unwrap(),
+                    2 => std::fs::write(f.guard_file(), GUARD_NAMES_ACTION).unwrap(),
+                    kind => {
+                        std::fs::create_dir_all(&dir).unwrap();
+                        let text = match kind {
+                            3 => "this is not a policy".to_owned(),
+                            4 => format!("{}// {step}\n", policy(name)),
+                            5 => "permit (principal, action, resource);".to_owned(),
+                            _ => policy(name),
+                        };
+                        std::fs::write(f.policy_file(name), text).unwrap();
+                        let file = sections(name, "policies.cedar", pick(3) > 0);
+                        std::fs::write(f.tenant_file(name), file).unwrap();
+                    }
+                }
+            }
+            let what = pick(3);
+            let mut answers = Vec::new();
+            for state in [&a, &b] {
+                if Arc::ptr_eq(state, &b) {
+                    forget(state);
+                }
+                let mut said = Vec::new();
+                if what != 0 {
+                    let answer = reload_guard(state).await.unwrap();
+                    for s in answer["stopped"].as_array().unwrap() {
+                        seen.insert(("stopped", s["tenant"].as_str().unwrap().to_owned()));
+                    }
+                    said.push(without_times_and_ids(answer));
+                    if Arc::ptr_eq(state, &b) {
+                        forget(state);
+                    }
+                }
+                if what != 1 {
+                    let answer = reload_tenants(state).await;
+                    for name in refused(&answer) {
+                        seen.insert(("refused", name));
+                    }
+                    said.push(without_times_and_ids(answer));
+                }
+                answers.push(said);
+            }
+            assert_eq!(answers[0], answers[1], "seed {seed}, step {step}");
+            for name in NAMES {
+                let mut decided = Vec::new();
+                for (state, app) in [(&a, &app_a), (&b, &app_b)] {
+                    let Some(t) = built(state, name).await else {
+                        decided.push(None);
+                        continue;
+                    };
+                    let token = mint_root(state, &t);
+                    let mut all = Vec::new();
+                    for tool in ["push", "read_file", "delete_repo"] {
+                        let answer = decide(app, name, &token, tool).await;
+                        all.push((
+                            answer["decision"].clone(),
+                            answer["context"]["policy_ids"].clone(),
+                        ));
+                    }
+                    let spec = state.tenants().others().entries[name].spec.clone();
+                    decided.push(Some((spec.unwrap().digest.clone(), all)));
+                }
+                assert_eq!(decided[0], decided[1], "seed {seed}, step {step}, {name}");
+                seen.insert(("served", decided[0].is_some().to_string()));
+            }
+        }
+        assert_eq!(said(&a), said(&b), "seed {seed}");
+        reused += builds(&a);
+        everything += builds(&b);
+    }
+    // The sequences had what they are for.
+    for what in ["refused", "stopped", "served"] {
+        assert!(seen.iter().any(|(w, _)| *w == what), "{what}: {seen:?}");
+    }
+    assert!(
+        reused * 2 < everything,
+        "{reused} builds against {everything}"
+    );
 }

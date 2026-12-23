@@ -307,6 +307,8 @@ pub struct LoadContext<'a> {
     /// a tenant whose schema the guard does not validate against is refused and keeps what it
     /// had.
     pub guard: Option<std::sync::Arc<attenuo_policy::Guard>>,
+    /// Which tenants' policies are known to build, so that unchanged ones are not built again.
+    pub(crate) policies: crate::tenancy::policy_checks::PolicyPass<'a>,
 }
 
 /// Load the tenant `id` from its directory under `parent` (canonical).
@@ -316,7 +318,10 @@ pub struct LoadContext<'a> {
 /// Why the tenant is refused, as text that starts with ``tenant `<name>`:`` and names the
 /// section and the rule; never a file's contents.
 pub fn load(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<TenantSpec, String> {
-    load_inner(parent, id, cx, &LoadMode::default()).map_err(|e| format!("tenant `{id}`: {e}"))
+    load_inner(parent, id, cx, &LoadMode::default()).map_err(|e| {
+        cx.policies.forget(id.as_str());
+        format!("tenant `{id}`: {e}")
+    })
 }
 
 /// Why a load for a tenant's own route ([`load_for_tenant_route`]) refused the tenant.
@@ -366,6 +371,7 @@ pub(crate) fn load_for_tenant_route(
         ..LoadMode::default()
     };
     load_inner(parent, id, cx, &mode).map_err(|e| {
+        cx.policies.forget(id.as_str());
         if mode.files_changed.get() {
             RouteLoadError::FilesChanged
         } else {
@@ -1170,7 +1176,7 @@ fn check_sections(
             tenant_notify_secret(n.section(), n.secret_path.as_deref())?;
         }
         crate::audit_export::config::check(&c.audit.export)?;
-        crate::state::build_engine_for(
+        let policies = crate::state::PolicyInputs::read(
             &c,
             id.as_str(),
             &crate::state::PolicyBounds {
@@ -1179,6 +1185,7 @@ fn check_sections(
                 reserve_platform_ids: true,
             },
         )?;
+        cx.policies.check(policies)?;
         let idps = crate::idp::IdpRegistry::from_config(&c.idps, &c.issuer.issuer)?;
         let actor_trust = crate::actor::ActorTrustRegistry::from_config(&c.actor_trust)?;
         #[cfg(test)]
