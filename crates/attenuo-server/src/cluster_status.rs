@@ -3473,10 +3473,10 @@ fn accept_value(
 /// `GET /admin/cluster` (role `admin`, every node): this node's role, epoch, term and clock
 /// gap; the lease's holder and expiry; the digests of this node's files and of what it holds
 /// in memory; the newest record of the digests in force and whether it verifies under this
-/// node's keys (null when that is not known, `OnDisk::verified`); the sets whose files differ from it (`drift`); each node's row (last
-/// seen, digests, drift, clock gap); and the stored ceilings of dropped audit keys, each with
-/// whether it verifies here. Reads only: a standby serves it. On SQLite, the one node: no
-/// lease, no record, no other node.
+/// node's keys (null when that is not known, `OnDisk::verified`); the sets whose files differ
+/// from it (`drift`); each node's row (last seen, digests, drift, clock gap); and the stored
+/// ceilings of dropped audit keys, each with whether it verifies here. Reads only: a standby
+/// serves it. On SQLite, the one node: no lease, no record, no other node.
 ///
 /// # Errors
 ///
