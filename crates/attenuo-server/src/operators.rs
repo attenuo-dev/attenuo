@@ -291,8 +291,8 @@ impl AdminIdentity {
     /// for `[admin] token` (as before operators existed, so old and new records of it read
     /// the same), `urn:attenuo:admin:<name>` for a named operator, and
     /// `urn:attenuo:admin:oidc:<digest>` for a console sign-in ([`SsoOperator::digest`]), with
-    /// `unknown` for the digest when its account is not known
-    /// ([`unknown_sso`](Self::unknown_sso)), which no digest is. All
+    /// `unknown` for the digest, which no digest is, in the record of a logout whose session
+    /// could not be opened. All
     /// are under the reserved `urn:attenuo:` prefix, which no user can have (SR-34). An
     /// operator name cannot hold `:`, so no named operator has an SSO operator's subject.
     /// An operator of a tenant other than the default (the `[[operators]]` of its

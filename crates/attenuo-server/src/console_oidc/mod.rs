@@ -1705,8 +1705,8 @@ async fn end_unrecorded(oidc: &ConsoleOidc, session: [u8; 32]) {
 
 /// `POST /admin/ui/logout`: the CSRF rules of [`console_auth`], then the session is deleted
 /// and the cookie cleared. A session that cannot be opened on an encrypted platform is deleted
-/// too, by the digest of its id, with no key ([`Refused::unopened`]): its record then names no
-/// account ([`AdminIdentity::unknown_sso`]). Answers `{"end_session_url": <url> | null}`: the
+/// too, by the digest of its id, with no key: its record then names no account
+/// ([`AdminIdentity::subject`]). Answers `{"end_session_url": <url> | null}`: the
 /// provider's `end_session_endpoint` with `client_id` and `post_logout_redirect_uri` (the
 /// console's page), when the provider advertises one.
 pub async fn logout(State(ctx): State<Ctx>, req: Request) -> Response {
