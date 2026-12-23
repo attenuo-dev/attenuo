@@ -46,7 +46,8 @@ pub use tenancy::{
 };
 pub(crate) use token_brokers::check_exchange_keys;
 pub use token_brokers::{
-    BrokerClientAuth, BrokerGrant, TokenBroker, DEFAULT_MAX_CACHE_SECONDS, MAX_CACHE_SECONDS_RANGE,
+    BrokerClientAuth, BrokerGrant, BrokerSecrets, TokenBroker, DEFAULT_MAX_CACHE_SECONDS,
+    MAX_CACHE_SECONDS_RANGE,
 };
 
 /// Environment variable that names the config file when `--config` is not given.
@@ -195,9 +196,8 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wag_issuers: Vec<WagIssuerConfig>,
     /// `[[token_brokers]]`: token endpoints of the company that give a user's own token for an
-    /// upstream (ADR-0046). See [`TokenBroker`]. Checked, and then refused at start until a
-    /// later release accepts them ([`Config::refuse_user_credentials_at_start`]). Never
-    /// serialized when empty, so the section digests of a config without it are as before.
+    /// upstream (experimental, ADR-0046). See [`TokenBroker`]. Never serialized when empty, so
+    /// the section digests of a config without it are as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub token_brokers: Vec<TokenBroker>,
     /// Agents (OAuth clients) that may present user credentials at `POST /token`. When empty,

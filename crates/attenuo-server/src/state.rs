@@ -477,10 +477,10 @@ impl AppState {
         config.check_server_names()?;
         config.check_ext_authz()?;
         config.check_upstream_credentials()?;
-        // `[[token_brokers]]` and what goes with it (ADR-0046): checked, so that a mistake is
-        // named, and then refused until the exchange is built.
-        config.check_token_brokers()?;
-        config.refuse_user_credentials_at_start()?;
+        // `[[token_brokers]]` and what goes with it (experimental, ADR-0046). The secrets are
+        // read once, here, and those very ones are used.
+        let broker_secrets = config.check_token_brokers()?;
+        config.warn_of_user_credentials();
         // Read once, here, so a secret that cannot be used stops the server before anything
         // starts; no message names the value.
         let upstream_credentials =
@@ -830,6 +830,20 @@ impl AppState {
             crate::console_oidc::ConsoleOidc::from_config(config, metrics.clone(), console_store)?
                 .map(Arc::new);
 
+        let user_exchange = crate::user_exchange::UserExchange::from_config(
+            config,
+            broker_secrets,
+            keys.clone(),
+            clock.clone(),
+            metrics.user_tokens(
+                config
+                    .upstreams
+                    .iter()
+                    .filter(|u| u.takes_user_credentials())
+                    .map(|u| u.name.as_str()),
+            ),
+        )?;
+
         let default_tenant = TenantState::new(TenantParts {
             stores,
             keys,
@@ -855,6 +869,7 @@ impl AppState {
             approval_notifier: approval_notifier.map(Arc::new),
             lease_notifier: lease_notifier.map(Arc::new),
             upstream_credentials,
+            user_exchange,
         });
 
         let state = Self {
@@ -1026,6 +1041,7 @@ impl AppState {
         at_start: TenancyAtStart,
     ) -> anyhow::Result<Self> {
         same_tenancy_predicate(self.store_rules.as_ref())?;
+        config.refuse_user_credentials_with_tenancy()?;
         let installed = at_start
             .keyring
             .lock()

@@ -72,7 +72,7 @@ idp = "https://idp.example.com"                  # whose users: the issuer of on
 client_id = "attenuo-proxy"
 client_auth = "client_secret_basic"              # or "client_secret_post"
 client_secret_path = "/run/secrets/attenuo-broker-secret"
-# max_cache_seconds = 300                        # 10 to 3600
+# max_cache_seconds = 300                        # 30 to 3600
 # ca_pem_path = "/etc/attenuo/broker-ca.pem"
 # subject_token_type = "..."                     # with "token_exchange" only
 
@@ -151,9 +151,9 @@ The setting exists because of `sub` at Entra ID. There, `sub` is different for e
 
 **One token for one upstream.** The upstream sees the token and could send it somewhere else. So each upstream must name at least one of `audience`, `resource` and `scope`, and two upstreams whose brokers have the same `token_url` must not name the same three values, with `scope` compared as a set and `resource` with its query: the server refuses to start otherwise. attenuo cannot check that the broker really made the token narrow. It treats the token as opaque. When the answer has a `scope` with more than was asked for, a warning names the broker and the upstream.
 
-**The answer** is read strictly: status 200, JSON of at most 64 KiB, `access_token`, `token_type` `Bearer` (any case), and for the token exchange `issued_token_type` equal to the access token type. A `DPoP` or other token type is refused. The token must be 16 to 16,384 bytes of printable ASCII with no space. An `expires_in` below 30 seconds is refused: it would mean a request to the broker for almost every call. A `refresh_token` in the answer is dropped at once and never used.
+**The answer** is read strictly: status 200, JSON of at most 64 KiB, `access_token`, `token_type` `Bearer` (any case), and for the token exchange `issued_token_type` equal to the access token type. A `DPoP` or other token type is refused. The token must have 16 to 16,384 characters, and only those of a bearer token (`b64token`, RFC 6750 section 2.1): letters, digits and `-._~+/`, with `=` only at the end. JSON has to escape none of them, so the search of section 6 finds such a token in an ordinary JSON answer. An `expires_in` below 30 seconds is refused: it would mean a request to the broker for almost every call. A `refresh_token` in the answer is dropped at once and never used.
 
-**Fetch rules.** As for the JWKS fetches: `https://`, or `http://` to a loopback host only; no redirects; no environment proxy for a loopback host; `localhost` pinned; an optional `ca_pem_path` per entry. A tenant's broker goes through the tenant's egress rule, and its secret can only come from a file in the tenant's directory ([ADR-0039](0039-multi-tenancy-and-console-sso.md)).
+**Fetch rules.** As for the JWKS fetches: `https://`, or `http://` to a loopback host only; no redirects; `localhost` pinned; an optional `ca_pem_path` per entry. One rule is of this client alone: it takes no environment proxy for a loopback host, because the request carries the client secret. A tenant's broker goes through the tenant's egress rule, and its secret can only come from a file in the tenant's directory ([ADR-0039](0039-multi-tenancy-and-console-sso.md)).
 
 ### 4. When the token is fetched
 
@@ -178,7 +178,10 @@ An allowed call whose token cannot be had was still decided and recorded as allo
 - One request at a time for one key; others wait for it. The fetch belongs to no single request: it goes on when the client that caused it goes away.
 - At most one fetch in 10 seconds for one key, counted from the end of the last one, whatever came of it. A refusal, a failure, or a `401` from the upstream for a token that new, is answered from memory until then, and nothing is sent. The rule does not hold for a token that was dropped only to make room.
 - **One user's failure stops only that user.** An answer from the broker, whatever it says (`5xx` and `429` included), counts for the key that asked.
-- When the broker gave no answer at all (no connection, or none within the 10 seconds a sent request has), it is not asked again for 5 seconds, for anyone in that tenant. After a time-out the pause starts only when no other request to the broker was answered since that one was sent, so a broker that hangs for one user does not stop the others.
+- When the broker gave no answer, it can be paused: it is not asked again for 5 seconds, for anyone in that tenant. Which case it is decides:
+  - **No connection.** The pause starts at once.
+  - **No answer within the 10 seconds a sent request has.** The pause starts only when requests of two different users got no answer since the broker last answered one. A request that was sent before that last answer does not count. So a broker that hangs for one user does not stop the others, also when nobody else calls. Until the broker answers again, each further time-out pauses it.
+  - **A connection that the broker closes after the request was sent and before a status line.** No pause. The request may be what the broker closed it for, so it counts for the key that asked, as an answer does, and the agent gets the `503` of section 5. It is not an answer: it does not end the count of users above.
 - At most 64 fetches at once per broker, and at most 4 of them for one user, so one user's agents cannot take all the places. One more waits up to 5 seconds for a place, and then gets `503`. That wait is not a failure of the broker and starts no pause.
 
 ### 5. When it fails
@@ -201,7 +204,7 @@ ADR-0030 searches every answer of an upstream for the one secret it was sent. He
 
 So there are two lists. One holds the tokens to send (section 4). The other holds the tokens to **search for**: every token attenuo got for this tenant, user and upstream, through any of the user's agents, until the token itself expires (an hour, if the broker did not say). A token leaves the first list early, after `max_cache_seconds` or a `401`, and stays in the second. Every answer of the upstream to this user is searched for all of them, in headers, bodies and each event of a stream, with the list as it is at that moment.
 
-The token a request carried, and every token still in the first list, are always searched for. The second list has a limit only for older ones: 64 per user and upstream, and 50,000 tokens or 64 MiB in all for each tenant. When one is reached the oldest of them goes, is no longer searched for, and a warning says so, at most once a minute. An answer is searched for all tokens in one pass. After a restart or a takeover both lists are empty, so an answer is no longer searched for the tokens from before. The limits ADR-0030 states stay too: a copy in another encoding passes.
+The token a request carried, and every token still in the first list, are always searched for. The second list has a limit only for older ones: 64 per user and upstream, and 50,000 tokens or 64 MiB in all for each tenant. When one is reached the oldest of them goes, is no longer searched for, and a warning says so, at most once a minute. An answer is searched for all tokens in one pass, however many there are. (A list of up to four is searched for one after the other, which is as quick. A list of tokens that end with one short text over and over, as no signed or random token does, may be searched for that way too, which takes longer.) After a restart or a takeover both lists are empty, so an answer is no longer searched for the tokens from before. The limits ADR-0030 states stay too: a copy in another encoding passes.
 
 An upstream that gives one user's token to another user is not caught. It is the same as an upstream that shows one user another's data.
 

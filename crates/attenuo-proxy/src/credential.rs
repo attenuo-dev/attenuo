@@ -85,8 +85,8 @@ pub enum CredentialKind {
     Header,
     /// A token of the user of each request, got from a broker (ADR-0046). It has no secret in
     /// the configuration, so no [`UpstreamCredential`] can be made from it
-    /// ([`CredentialError::NotShared`]), and an upstream with it is not mounted. The server
-    /// does not accept it yet.
+    /// ([`CredentialError::NotShared`]). An upstream with it is mounted only with a source
+    /// ([`crate::ProxyConfig::with_user_credential_source`]).
     UserExchange,
 }
 
@@ -394,7 +394,7 @@ impl UpstreamCredential {
     }
 
     /// The secret itself: the value, without `Bearer ` for a bearer.
-    fn secret(&self) -> &[u8] {
+    pub(crate) fn secret(&self) -> &[u8] {
         let value = self.value.as_bytes();
         match self.kind {
             CredentialKind::Bearer | CredentialKind::UserExchange => {

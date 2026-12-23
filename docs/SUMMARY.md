@@ -56,7 +56,7 @@
 - [Removing a tenant's data plan (proposed, not built)](design/tenant-removal-plan.md)
 - [Usage counts per tenant plan (proposed, not built)](design/usage-counts-plan.md)
 - [SAML and SCIM for console operators plan (proposed, not built)](design/saml-scim-plan.md)
-- [Per-user upstream credentials plan (proposed, not built)](design/per-user-credentials-plan.md)
+- [Per-user upstream credentials plan (step 1 built, experimental)](design/per-user-credentials-plan.md)
 - [OpenTelemetry export (built, off by default)](design/otel-export.md)
 - [Run limits phase 3 (proposed, step 1 built)](design/run-limits-phase3.md)
 - [Read-side exfiltration (proposed, steps 1 and 2 built)](design/read-side-exfiltration.md)
@@ -72,6 +72,7 @@
 
 - [Deploying](guides/deploying.md)
 - [Identity providers](guides/identity-providers.md)
+- [Calling an MCP server as the user (experimental)](guides/per-user-credentials.md)
 - [Production checklist](guides/production-checklist.md)
   - [Backup and restore](guides/backup-restore.md)
   - [High availability on Postgres](guides/high-availability.md)
@@ -140,7 +141,7 @@
   - [ADR-0043: Removing a tenant's data (proposed, not built)](decisions/0043-removing-a-tenants-data.md)
   - [ADR-0044: Usage counts per tenant (proposed, not built)](decisions/0044-usage-counts-per-tenant.md)
   - [ADR-0045: SAML and SCIM for console operators (proposed, not built)](decisions/0045-saml-and-scim-for-console-operators.md)
-  - [ADR-0046: Per-user upstream credentials (proposed, not built)](decisions/0046-per-user-upstream-credentials.md)
+  - [ADR-0046: Per-user upstream credentials (proposed, step 1 built)](decisions/0046-per-user-upstream-credentials.md)
   - [ADR-0047: Tokens signed with ES256 (proposed, not built)](decisions/0047-tokens-signed-with-es256.md)
 
 # Research

@@ -25,8 +25,9 @@ pub struct UpstreamConfig {
     pub url: String,
     /// Where the credential the proxy adds to every request to this upstream is, and how it is
     /// sent (`[upstreams.credential]`, ADR-0030). `None` (the default): none is added. The
-    /// secret itself is resolved by the caller into [`ProxyConfig::credentials`]; an upstream
-    /// that names a credential without a resolved one there is not mounted.
+    /// secret itself is resolved by the caller into [`ProxyConfig::credentials`], or for
+    /// `user_exchange` a source is set ([`ProxyConfig::with_user_credential_source`]); an
+    /// upstream that names a credential and has neither is not mounted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<CredentialConfig>,
     /// Relay the `sampling/*` requests this upstream sends to the client on its own (the
@@ -60,6 +61,15 @@ impl UpstreamConfig {
     pub fn with_credential(mut self, credential: CredentialConfig) -> Self {
         self.credential = Some(credential);
         self
+    }
+
+    /// Is the entry of kind [`CredentialKind::UserExchange`](crate::CredentialKind::UserExchange),
+    /// so that its requests carry the credential of their user, from a source
+    /// ([`ProxyConfig::with_user_credential_source`])?
+    pub fn takes_user_credentials(&self) -> bool {
+        self.credential
+            .as_ref()
+            .is_some_and(|c| c.kind == crate::CredentialKind::UserExchange)
     }
 
     /// Set [`UpstreamConfig::allow_sampling`].
@@ -187,11 +197,12 @@ pub struct ProxyConfig {
     pub credentials: UpstreamCredentials,
     /// The sources of the upstreams that take the user's own credential, by upstream name
     /// (ADR-0046, [`crate::user_credential`]). Set through
-    /// [`ProxyConfig::with_user_credential_source`]; no configuration key sets one. An upstream
-    /// has a shared credential or a source, never both: one with both is not mounted. A source
-    /// counts only for the name and URL its upstream had when it was set. When no upstream has
-    /// them any more, no upstream without a credential of its own is mounted. Never serialized.
-    /// Default: none.
+    /// [`ProxyConfig::with_user_credential_source`]. The server sets one for each upstream with
+    /// `[upstreams.credential] kind = "user_exchange"`; one of that kind without a source is not
+    /// mounted. An upstream has a shared credential or a source, never both: one with both is
+    /// not mounted. A source counts only for the name and URL its upstream had when it was set.
+    /// When no upstream has them any more, no upstream without a credential of its own is
+    /// mounted. Never serialized. Default: none.
     #[serde(skip)]
     pub user_credentials: UserCredentialSources,
     /// The URL of the OAuth 2.0 Protected Resource Metadata document (RFC 9728) of each
@@ -406,7 +417,7 @@ impl ProxyConfig {
                 upstream.to_owned(),
             ));
         }
-        if entry.credential.is_some()
+        if (entry.credential.is_some() && !entry.takes_user_credentials())
             || self.credentials.get(upstream).is_some()
             || self.user_credentials.get(upstream).is_some()
         {
