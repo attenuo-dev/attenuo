@@ -56,4 +56,4 @@
 28
 
 [delegated key certificate] usual longest_names
-237 325
+263 351

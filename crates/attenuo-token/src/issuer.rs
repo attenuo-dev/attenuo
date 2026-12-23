@@ -112,12 +112,12 @@ pub struct IssuedToken {
 /// enforced by the same code that verifiers run.
 ///
 /// The tokens are signed with the issuer key, or with a short-lived key in memory that the
-/// issuer key certified ([`Issuer::use_delegated_key`], [`crate::delegation`]).
+/// issuer key certified ([`Issuer::with_delegated_tokens`], [`crate::delegation`]).
 pub struct Issuer {
     pub(crate) key: Arc<IssuerKey>,
     /// Retired public keys that still verify (rotation overlap); never used to sign.
     pub(crate) previous: Vec<PublicKey>,
-    /// The delegated keys: the one that signs the tokens, if any, and those trusted besides.
+    /// Which key signs the tokens, and the delegated keys that are trusted.
     pub(crate) delegation: Delegation,
     /// The `jsonwebtoken` key of a file key; `None` for an external signer, whose tokens are
     /// put together here ([`Issuer::sign_jws`]).
@@ -272,7 +272,7 @@ impl Issuer {
     /// # Errors
     ///
     /// [`TokenError::Key`] when the key is weak ([`crate::is_weak_ed25519_key`]) or is a
-    /// delegated key this issuer trusts.
+    /// delegated key this issuer trusts or withdrew.
     pub fn trust_previous_public_key(&mut self, raw: [u8; 32]) -> Result<(), TokenError> {
         self.add_previous(PublicKey::from_raw(raw)?)
     }
@@ -280,7 +280,7 @@ impl Issuer {
     /// A retired key verifies the audit chain too ([`Issuer::trusted_public_keys`]), which a
     /// delegated key must not.
     fn add_previous(&mut self, key: PublicKey) -> Result<(), TokenError> {
-        if self.delegation.lists(&key) {
+        if self.delegation.knows(&key) {
             return Err(TokenError::Key(format!(
                 "{} is a delegated token key; it cannot be trusted as a retired issuer key",
                 key.kid()
@@ -306,7 +306,7 @@ impl Issuer {
     ///
     /// [`TokenError::Key`] when `pem` is neither a parseable Ed25519 `PRIVATE KEY` nor a
     /// `PUBLIC KEY` block holding an Ed25519 SubjectPublicKeyInfo, and when it holds a
-    /// delegated key this issuer trusts.
+    /// delegated key this issuer trusts or withdrew.
     pub fn trust_previous_key(&mut self, pem: &str) -> Result<(), TokenError> {
         self.add_previous(previous_public_key(pem)?)
     }
@@ -356,7 +356,7 @@ impl Issuer {
         now: Option<OffsetDateTime>,
     ) -> Result<TokenKey<'_>, TokenError> {
         Ok(match self.delegation.signing_key(now)? {
-            Some(key) => TokenKey::Delegated(key),
+            Some((key, verify_until)) => TokenKey::Delegated { key, verify_until },
             None => TokenKey::Authority(self),
         })
     }
@@ -419,8 +419,8 @@ impl Issuer {
 
     /// A verifier of this issuer's tokens, holding only public keys (the current one, any
     /// retired ones added with [`Issuer::trust_previous_key`] and the delegated ones, each until
-    /// its `listed_until`) and this issuer's `iss`/`aud`/`max_depth`. With a delegated key in
-    /// use the issuer key is not one of them.
+    /// its `verify_until`) and this issuer's `iss`/`aud`/`max_depth`. When delegated keys sign the
+    /// tokens the issuer key is not one of them.
     pub fn verifier(&self) -> Verifier {
         Verifier::new(
             self.token_keys(),
@@ -431,7 +431,8 @@ impl Issuer {
     }
 
     /// Mint the root token: `agent` acts for `user` with `capabilities` for `ttl`
-    /// (default: `config.default_ttl`), starting at `now`.
+    /// (default: `config.default_ttl`), starting at `now`. A delegated key signs no token that
+    /// expires after its `verify_until`: the lifetime is cut to it, here and in an exchange.
     ///
     /// This is the only place the originating-user block is signed (`ou_sig`, bound to `iss`
     /// and this root hop, see [`crate::claims::ou_sig_payload`]); exchanges copy that
@@ -462,15 +463,31 @@ impl Issuer {
     ///
     /// # Errors
     ///
-    /// [`TokenError::NoLifetimeLeft`] when `options.not_after` is less than a second after
-    /// `now`; [`TokenError::Chain`] when [`DelegationChain::root`] refuses the hop (empty
+    /// [`TokenError::NoLifetimeLeft`] when `options.not_after`, or the `verify_until` of the
+    /// delegated key in use, is less than a second after `now`; [`TokenError::Chain`] when [`DelegationChain::root`] refuses the hop (empty
     /// subject, agent or capabilities, an invalid capability, an unrepresentable expiry);
     /// [`TokenError::Malformed`] when a time in the chain has no RFC 3339 form or `options.cnf`
-    /// is not a SHA-256 thumbprint; [`TokenError::Signer`] when an external signer holds the key and gives no
-    /// usable signature, or `now` is outside the times of the delegated key in use, or it was
-    /// withdrawn (nothing is minted).
+    /// is not a SHA-256 thumbprint; [`TokenError::Signer`] when an external signer holds the key
+    /// and gives no usable signature, or when delegated keys sign the tokens and none is in use
+    /// or `now` is outside its times (nothing is minted).
     pub fn issue_root_with(
         &self,
+        user: OriginatingUser,
+        agent: AgentId,
+        capabilities: CapabilitySet,
+        ttl: Option<Duration>,
+        now: OffsetDateTime,
+        options: &IssueOptions,
+    ) -> Result<IssuedToken, TokenError> {
+        let key = self.token_key(Some(now))?;
+        self.sign_root(&key, user, agent, capabilities, ttl, now, options)
+    }
+
+    /// [`Issuer::issue_root_with`], signed with `key`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sign_root(
+        &self,
+        key: &TokenKey<'_>,
         user: OriginatingUser,
         agent: AgentId,
         capabilities: CapabilitySet,
@@ -484,7 +501,7 @@ impl Issuer {
             agent,
             capabilities,
             now,
-            options.ttl(ttl, self.config.default_ttl, now)?,
+            key.ttl(options.ttl(ttl, self.config.default_ttl, now)?, now)?,
             lease.clone(),
         )?;
         // RFC 3339 has no form for a year outside 0..=9999, which `OffsetDateTime` can hold
@@ -493,7 +510,6 @@ impl Issuer {
         serde_json::to_vec(&chain).map_err(|e| {
             TokenError::Malformed(format!("chain has no JSON form (time out of range?): {e}"))
         })?;
-        let key = self.token_key(Some(now))?;
         let ou = OuSig {
             sig: key.sign_detached(&ou_sig_message(
                 &self.config.issuer,
@@ -502,7 +518,7 @@ impl Issuer {
             ))?,
             kid: key.kid(),
         };
-        self.mint(chain, ou, lease, options, now)
+        self.mint(key, chain, ou, lease, options, now)
     }
 
     /// RFC 8693 token exchange: verify `parent_token`, then mint a child token for `actor` whose
@@ -548,11 +564,12 @@ impl Issuer {
     ///
     /// Any error of [`Verifier::verify`] for `parent_token` at `now`;
     /// [`TokenError::ActorNotPermitted`]; [`TokenError::BindingRequired`];
-    /// [`TokenError::BindingMismatch`]; [`TokenError::NoLifetimeLeft`] when `options.not_after` leaves under a second;
+    /// [`TokenError::BindingMismatch`]; [`TokenError::NoLifetimeLeft`] when `options.not_after`
+    /// or the `verify_until` of the delegated key in use leaves under a second;
     /// [`TokenError::Chain`] from [`DelegationChain::extend`] (not covered, too deep, a duplicate
     /// agent, an empty actor); [`TokenError::Malformed`] for an ill-formed `options.cnf`; and
-    /// [`TokenError::Signer`] when an external signer gives no usable signature, or `now` is
-    /// outside the times of the delegated key in use, or it was withdrawn.
+    /// [`TokenError::Signer`] when an external signer gives no usable signature, or when
+    /// delegated keys sign the tokens and none is in use or `now` is outside its times.
     pub fn exchange_with(
         &self,
         parent_token: &str,
@@ -572,16 +589,18 @@ impl Issuer {
         }
         check_child_binding(parent.claims.cnf.as_ref(), options.cnf.as_ref())?;
         let resources = child_resources(&parent.claims.resources, &options.resources)?;
+        let key = self.token_key(Some(now))?;
         let lease = new_lease();
         let chain = parent.chain.extend(
             actor,
             requested,
             now,
-            options.ttl(ttl, self.config.default_ttl, now)?,
+            key.ttl(options.ttl(ttl, self.config.default_ttl, now)?, now)?,
             lease.clone(),
             self.config.max_depth,
         )?;
         self.mint(
+            &key,
             chain,
             OuSig {
                 sig: parent.claims.ou_sig,
@@ -598,6 +617,7 @@ impl Issuer {
 
     fn mint(
         &self,
+        key: &TokenKey<'_>,
         chain: DelegationChain,
         ou: OuSig,
         lease: LeaseId,
@@ -640,7 +660,6 @@ impl Issuer {
         };
         let mut header = Header::new(Algorithm::EdDSA);
         header.typ = Some(TOKEN_TYPE.to_owned());
-        let key = self.token_key(Some(now))?;
         header.kid = Some(key.kid());
         let token = key.sign_jws(&header, &claims)?;
         Ok(IssuedToken {
@@ -654,12 +673,15 @@ impl Issuer {
     }
 }
 
-/// The key that signs a token: the only way to a token's signature outside this file.
+/// The key that signs a token. Everything that signs one asks [`Issuer::token_key`] for it.
 pub(crate) enum TokenKey<'a> {
     /// The issuer key.
     Authority(&'a Issuer),
     /// A delegated key, within its time.
-    Delegated(&'a DelegatedKey),
+    Delegated {
+        key: &'a DelegatedKey,
+        verify_until: OffsetDateTime,
+    },
 }
 
 impl TokenKey<'_> {
@@ -667,8 +689,34 @@ impl TokenKey<'_> {
     pub(crate) fn kid(&self) -> String {
         match self {
             Self::Authority(issuer) => issuer.key_id(),
-            Self::Delegated(key) => key.kid(),
+            Self::Delegated { key, .. } => key.kid(),
         }
+    }
+
+    /// `expires_at`, or the time from which the key is not trusted if that is earlier.
+    pub(crate) fn expiry(&self, expires_at: OffsetDateTime) -> OffsetDateTime {
+        match self {
+            Self::Authority(_) => expires_at,
+            Self::Delegated { verify_until, .. } => expires_at.min(*verify_until),
+        }
+    }
+
+    /// The lifetime `ttl` from `now` on, cut to the time the key is trusted.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::NoLifetimeLeft`] when that is under a second.
+    fn ttl(&self, ttl: Duration, now: OffsetDateTime) -> Result<Duration, TokenError> {
+        let Self::Delegated { verify_until, .. } = self else {
+            return Ok(ttl);
+        };
+        let left = *verify_until - now;
+        if left < Duration::SECOND {
+            return Err(TokenError::NoLifetimeLeft(format!(
+                "the delegated token key is trusted until {verify_until}"
+            )));
+        }
+        Ok(ttl.min(left))
     }
 
     /// The compact JWS of `claims` under `header`.
@@ -679,7 +727,7 @@ impl TokenKey<'_> {
     ) -> Result<String, TokenError> {
         match self {
             Self::Authority(issuer) => issuer.sign_jws(header, claims),
-            Self::Delegated(key) => compact_jws(header, claims, |m| Ok(key.sign_raw(m))),
+            Self::Delegated { key, .. } => compact_jws(header, claims, |m| Ok(key.sign_raw(m))),
         }
     }
 
@@ -687,7 +735,7 @@ impl TokenKey<'_> {
     fn sign_detached(&self, message: &[u8]) -> Result<String, TokenError> {
         match self {
             Self::Authority(issuer) => issuer.key.sign_detached(message, None),
-            Self::Delegated(key) => Ok(URL_SAFE_NO_PAD.encode(key.sign_raw(message))),
+            Self::Delegated { key, .. } => Ok(URL_SAFE_NO_PAD.encode(key.sign_raw(message))),
         }
     }
 }

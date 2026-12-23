@@ -196,7 +196,12 @@ mod tests {
     #[should_panic(expected = "reserved for the certificates of delegated keys")]
     fn delegation_contexts_are_reserved() {
         let (s, _) = signer();
-        let _ = s.sign(crate::delegation::DELEGATION_CONTEXT, b"payload");
+        // The next version of the context, so that the prefix is what counts.
+        assert_eq!(
+            crate::delegation::DELEGATION_CONTEXT,
+            "attenuo-delegation-v1"
+        );
+        let _ = s.sign("attenuo-delegation-v2", b"payload");
     }
 
     /// An external key signs the same bytes as the file key it holds, and a wrong answer is an

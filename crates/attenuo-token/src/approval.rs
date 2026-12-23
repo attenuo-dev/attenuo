@@ -13,7 +13,7 @@
 //! | `lease` | the lease of the hop that made the gated call |
 //! | `ch` | the call hash (`ToolCall::call_hash`) |
 //! | `iat` | when the approval was granted |
-//! | `exp` | the approval's `expires_at` |
+//! | `exp` | the approval's `expires_at`, or the `verify_until` of the delegated key that signs if that is earlier |
 //! | `jti` | the approval id |
 //! | `cnf.jkt` | the calling hop's key thumbprint, when the request that asked for the approval proved possession of that hop's DPoP key |
 //! | `cnf.x5t#S256` | the calling hop's certificate thumbprint, when the request that asked for the approval showed that hop's TLS client certificate |
@@ -171,8 +171,8 @@ impl Issuer {
     /// # Errors
     ///
     /// [`TokenError::Key`] when the issuer signs with a delegated key
-    /// ([`Issuer::use_delegated_key`]): the key may be past its time, and nothing here says
-    /// what time it is; [`TokenError::Signer`] when that key was withdrawn;
+    /// ([`Issuer::with_delegated_tokens`]): the key may be past its time, and nothing here says
+    /// what time it is; [`TokenError::Signer`] when it has no such key;
     /// [`TokenError::Key`] or [`TokenError::Malformed`] if `jsonwebtoken` cannot encode or sign
     /// the claims, which does not happen with the issuer's Ed25519 key;
     /// [`TokenError::Malformed`] for a grant with both `jkt` and `x5t_s256`;
@@ -197,7 +197,7 @@ impl Issuer {
         self.sign_approval(grant, &self.token_key(Some(now))?)
     }
 
-    fn sign_approval(
+    pub(crate) fn sign_approval(
         &self,
         grant: &ApprovalGrant<'_>,
         key: &TokenKey<'_>,
@@ -221,7 +221,7 @@ impl Issuer {
             lease: grant.lease.to_owned(),
             ch: grant.call_hash.to_owned(),
             iat: grant.granted_at.unix_timestamp(),
-            exp: grant.expires_at.unix_timestamp(),
+            exp: key.expiry(grant.expires_at).unix_timestamp(),
             jti: grant.approval_id.to_owned(),
             cnf,
         };

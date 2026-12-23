@@ -28,7 +28,7 @@ pub struct VerifiedToken {
 /// by a newer key. Both lookups pick one key, so a miss costs the same however many keys are
 /// trusted; nearly all of it is the two Ed25519 verifications (`benches/verify.rs`).
 ///
-/// A delegated token key ([`crate::delegation`]) is trusted until its `listed_until` only.
+/// A delegated token key ([`crate::delegation`]) is trusted until its `verify_until` only.
 /// From then on the verifier treats it as a key it does not know, by the `now` of each call.
 #[derive(Clone)]
 pub struct Verifier {

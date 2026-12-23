@@ -462,8 +462,8 @@ fn measure() -> String {
     // The names of a small deployment, and the longest the server takes for a tenant and a node.
     let key = DelegatedKey::generate().expect("a key");
     let certificate = |tenant: &str, node: &str| {
-        let until = now(3600);
-        let certificate = bench.issuer.certify(&key, tenant, node, now(0), until);
+        let (to, until) = (now(3600), now(7200));
+        let certificate = bench.issuer.certify(&key, tenant, node, now(0), to, until);
         let statement = certificate.expect("a certificate").statement().len();
         assert_eq!(bench.lengths(), [statement]);
         statement
