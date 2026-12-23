@@ -475,8 +475,11 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
         "attenuo-audit/src/postgres/enable.rs",
         "Scope::Platform",
         1,
-        "the enable command's transaction, which checks that no tenant chain of any tenant \
-         exists and writes the marker in `audit_meta`; it writes no tenant table",
+        "the one transaction of an offline command. `store enable-tenancy`: it checks that no \
+         tenant chain of any tenant exists and writes the marker in `audit_meta`; it writes no \
+         tenant table. `tenant import`: it checks that no tenant's row holds the new tenant's \
+         name, a key id or an id of the copy, every tenant's rows; it writes the new tenant's \
+         rows under that tenant's setting, which platform scope does not replace",
     ),
     (
         "attenuo-audit/src/postgres/enable.rs",
@@ -597,14 +600,6 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
          tenant chains (`chain_meta`, `tenant_audit_heads`), read with no fence by the full \
          rollback check, which a standby and a node taking over run; each chain is then read \
          in a transaction of its own tenant",
-    ),
-    (
-        "attenuo-audit/src/postgres/tenant_import.rs",
-        "Scope::Platform",
-        1,
-        "`attenuo tenant import`: its transaction checks that no tenant's row holds the new \
-         tenant's name, a key id or an id of the copy, every tenant's rows; it writes the new \
-         tenant's rows under that tenant's setting, which platform scope does not replace",
     ),
 ];
 

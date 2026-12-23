@@ -693,21 +693,8 @@ fn a_pooler_in_transaction_mode_is_refused() {
     let Some(base) = base(test) else {
         return;
     };
-    let Ok(url) = std::env::var(PGBOUNCER_ENV) else {
-        let required = std::env::var(REQUIRE_PGBOUNCER_ENV).is_ok_and(|v| v == "1");
-        assert!(
-            !required,
-            "{REQUIRE_PGBOUNCER_ENV}=1 but {PGBOUNCER_ENV} is not set"
-        );
-        eprintln!("{test}: skipped, {PGBOUNCER_ENV} is not set");
+    let Some(pooled) = pooled_in_transaction_mode(test) else {
         return;
-    };
-    let pooled = |config: &PostgresConfig| {
-        let mut c = config.clone();
-        c.url.clone_from(&url);
-        // PgBouncer listens on loopback without TLS here.
-        c.tls = attenuo_audit::TlsSetting::Disable;
-        c
     };
     let _pooler = the_pooler();
     let done = std::sync::atomic::AtomicBool::new(false);
@@ -758,8 +745,31 @@ fn a_pooler_in_transaction_mode_is_refused() {
     });
 }
 
+/// A config through the pooler in transaction mode, from the config of a direct connection.
+/// `None`, and said, when no pooler is given and none is required.
+pub(crate) fn pooled_in_transaction_mode(
+    test: &str,
+) -> Option<impl Fn(&PostgresConfig) -> PostgresConfig> {
+    let Ok(url) = std::env::var(PGBOUNCER_ENV) else {
+        let required = std::env::var(REQUIRE_PGBOUNCER_ENV).is_ok_and(|v| v == "1");
+        assert!(
+            !required,
+            "{REQUIRE_PGBOUNCER_ENV}=1 but {PGBOUNCER_ENV} is not set"
+        );
+        eprintln!("{test}: skipped, {PGBOUNCER_ENV} is not set");
+        return None;
+    };
+    Some(move |config: &PostgresConfig| {
+        let mut c = config.clone();
+        c.url.clone_from(&url);
+        // PgBouncer listens on loopback without TLS here.
+        c.tls = attenuo_audit::TlsSetting::Disable;
+        c
+    })
+}
+
 /// Tells the other clients of the pooler to stop, when it is dropped.
-struct Busy<'a>(&'a std::sync::atomic::AtomicBool);
+pub(crate) struct Busy<'a>(pub(crate) &'a std::sync::atomic::AtomicBool);
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
@@ -807,6 +817,39 @@ fn the_command_refuses_while_the_migration_lock_is_held() {
         .text("SELECT value FROM audit_meta WHERE key = 'tenancy'")
         .unwrap();
     assert_eq!(TenancyMarker::parse(&text).unwrap().reader_before, 1);
+}
+
+/// Another session keeps the leader lease's row locked past `lock_timeout` (a node taking
+/// over): a real run refuses as `in_use`, not with an error of the database, and writes nothing.
+/// A dry run takes no lock and reads the lease as it is.
+#[test]
+fn the_command_refuses_while_the_leases_row_is_locked() {
+    let Some(base) = base("the_command_refuses_while_the_leases_row_is_locked") else {
+        return;
+    };
+    let db = Stopped::new(&base, 2);
+    let before = db.state();
+    let mut config = db.config.clone();
+    config.lock_timeout = std::time::Duration::from_millis(300);
+    let (real, dry) = db
+        .dropper
+        .with_raw_tx(|tx| {
+            tx.value_text("SELECT id::text FROM cluster_lease WHERE id = 1 FOR UPDATE")?;
+            Ok((
+                enable_tenancy(&config, &ask(false)),
+                enable_tenancy(&config, &ask(true)),
+            ))
+        })
+        .unwrap();
+    let e = real.unwrap_err();
+    assert_eq!(e.exit_code(), 2, "{e}");
+    assert_eq!(refused(e), "in_use");
+    assert_eq!(dry.unwrap(), EnableReport::DryRun);
+    assert_eq!(db.state(), before);
+    assert!(matches!(
+        enable_tenancy(&config, &ask(false)).unwrap(),
+        EnableReport::Marked(_)
+    ));
 }
 
 /// On a pending schema the runtime role can append the platform chain's first record before

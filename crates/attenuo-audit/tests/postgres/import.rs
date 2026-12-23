@@ -72,6 +72,16 @@ impl Target {
             .expect("read the target")
     }
 
+    /// Run `f` while another session holds what `sql` locks in an open transaction.
+    pub(crate) fn while_held<T>(&self, sql: &str, f: impl FnOnce() -> T) -> T {
+        self.dropper
+            .with_raw_tx(|tx| {
+                tx.value_text(sql)?;
+                Ok(f())
+            })
+            .expect("hold the lock")
+    }
+
     pub(crate) fn batch(&self, sql: &str) -> Result<(), attenuo_audit::AuditError> {
         self.dropper.execute_batch(sql)
     }
