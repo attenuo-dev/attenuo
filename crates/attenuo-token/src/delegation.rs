@@ -516,6 +516,39 @@ impl Issuer {
         tenant: &str,
         now: OffsetDateTime,
     ) -> Result<(), TokenError> {
+        self.sign_with(key, certificate, tenant, &[], now)
+    }
+
+    /// [`Issuer::use_delegated_key`] for a key that signed already before the issuer key was
+    /// changed: `certificate` may be signed by one of `earlier_authorities` too, raw public keys
+    /// that were the issuer key before. So the key in use goes on until the first key the new
+    /// authority certified has been published for long enough to take over. The caller has to
+    /// see to it that an earlier authority is still one to be believed; a key that is made
+    /// after the change is certified by the new one, and is for [`Issuer::use_delegated_key`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Issuer::use_delegated_key`]; [`TokenError::Key`] also when the certificate names an
+    /// authority that is neither this issuer's key nor one of `earlier_authorities`.
+    pub fn keep_delegated_key(
+        &mut self,
+        key: Arc<DelegatedKey>,
+        certificate: &KeyCertificate,
+        tenant: &str,
+        earlier_authorities: &[[u8; 32]],
+        now: OffsetDateTime,
+    ) -> Result<(), TokenError> {
+        self.sign_with(key, certificate, tenant, earlier_authorities, now)
+    }
+
+    fn sign_with(
+        &mut self,
+        key: Arc<DelegatedKey>,
+        certificate: &KeyCertificate,
+        tenant: &str,
+        earlier_authorities: &[[u8; 32]],
+        now: OffsetDateTime,
+    ) -> Result<(), TokenError> {
         if self.delegation.authority_signs() {
             return Err(TokenError::Key(
                 "this issuer signs its tokens with the issuer key, not with a delegated one \
@@ -523,7 +556,7 @@ impl Issuer {
                     .into(),
             ));
         }
-        let certified = self.accept(certificate, tenant, &[])?;
+        let certified = self.accept(certificate, tenant, earlier_authorities)?;
         if certified.key != key.public {
             return Err(refused("it is for another key"));
         }
@@ -1783,6 +1816,48 @@ mod tests {
             kids(&issuer.token_public_keys(FROM)),
             [key.kid(), retired.kid(), key_b.kid()]
         );
+    }
+
+    /// A key in use goes on under a new authority only when the caller names the one that
+    /// certified it, within its own times, and no key can be used that way for another.
+    #[test]
+    fn a_key_in_use_is_kept_only_under_a_named_authority() {
+        let (old, old_signer) = authority();
+        let (key, certificate) = certified(&old);
+        let stranger = LocalSigner::new();
+        let mut issuer = authority().0.with_delegated_tokens();
+        for named in [vec![], vec![raw(&stranger)]] {
+            assert_refused(
+                issuer.keep_delegated_key(key.clone(), &certificate, TENANT, &named, FROM),
+                "not trusted",
+            );
+        }
+        let named = [raw(&stranger), raw(&old_signer)];
+        for (key, tenant, now, why) in [
+            (new_key(), TENANT, FROM, "another key"),
+            (key.clone(), "other", FROM, "tenant"),
+        ] {
+            assert_refused(
+                issuer.keep_delegated_key(key, &certificate, tenant, &named, now),
+                why,
+            );
+        }
+        assert!(issuer
+            .keep_delegated_key(key.clone(), &certificate, TENANT, &named, TO)
+            .is_err());
+        assert_eq!(issuer.token_key_id(), None);
+        issuer
+            .keep_delegated_key(key.clone(), &certificate, TENANT, &named, FROM)
+            .unwrap();
+        assert_eq!(issuer.token_key_id(), Some(key.kid()));
+        assert_eq!(kids(&issuer.token_public_keys(FROM)), [key.kid()]);
+        // The old authority itself stays trusted for nothing.
+        assert_eq!(kids(&issuer.trusted_public_keys()), [issuer.key_id()]);
+        // Nor does an issuer that signs with its own key take one.
+        assert!(authority()
+            .0
+            .keep_delegated_key(key, &certificate, TENANT, &named, FROM)
+            .is_err());
     }
 
     /// After a change of the authority, the keys the old one certified are trusted only when
