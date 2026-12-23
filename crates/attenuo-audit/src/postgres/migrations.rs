@@ -28,7 +28,7 @@ use crate::error::AuditError;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 22;
+pub const POSTGRES_SCHEMA_VERSION: u32 = crate::delegated_keys::DELEGATED_KEYS_SCHEMA;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -1735,6 +1735,87 @@ CREATE TABLE console_scim_state (
         AND (issuer IS NULL) = (unknown_accounts IS NULL))
 );";
 
+/// Version 23: the delegated token keys (ADR-0041 section 2), as SQLite's version 23. One new
+/// table, empty, which no server writes yet.
+///
+/// `delegated_keys` holds the certificate of each delegated token key, one row per
+/// `(tenant, kid)`, for every tenant but the platform, which signs no tokens. It has row-level
+/// security as the other tenant tables. The forms are those of `DelegatedKeyRow::check`
+/// (`crate::delegated_keys`); that the certificate says the same as the columns is checked
+/// there only. `delegated_keys_guard` casts the times to `timestamptz` and reads the
+/// certificate as a JSON object, on an insert and an update alike.
+///
+/// A row is written once. The guard refuses every change but `withdrawn_at` from null to a
+/// time, and every delete, for the schema's owner too; a truncate is refused as for the audit
+/// tables. The runtime role may insert a row and change `withdrawn_at`, and has no `DELETE`.
+/// A row may be inserted with `withdrawn_at` set, as the import of a SQLite store does.
+///
+/// The platform scope is set first (the rule of version 13); no other table is read or
+/// changed.
+const V23: &str = concat!(
+    r#"
+SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);
+CREATE TABLE delegated_keys (
+    tenant       TEXT   NOT NULL CHECK (tenant ~ '^[a-z][a-z0-9-]{0,39}$'
+                                        AND tenant <> 'platform'),
+    kid          TEXT   NOT NULL CHECK (kid ~ '^[A-Za-z0-9_-]{1,64}$'),
+    node         TEXT   NOT NULL CHECK (node ~ '^[!-~]{1,97}$'),
+    epoch        BIGINT NULL CHECK (epoch >= 0),
+    certified_by TEXT   NOT NULL CHECK (certified_by ~ '^[A-Za-z0-9_-]{1,64}$'),
+    not_before   BIGINT NOT NULL CHECK (not_before >= 0),
+    not_after    BIGINT NOT NULL,
+    verify_until BIGINT NOT NULL CHECK (verify_until <= 253402300799),
+    certificate  TEXT   NOT NULL CHECK (octet_length(certificate) <= 4096),
+    created_at   TEXT   NOT NULL CHECK (created_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$'),
+    withdrawn_at TEXT   NULL CHECK (withdrawn_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$'),
+    PRIMARY KEY (tenant, kid),
+    CONSTRAINT delegated_keys_signs CHECK (not_after > not_before),
+    CONSTRAINT delegated_keys_verifies CHECK (verify_until >= not_after)
+);
+CREATE INDEX delegated_keys_in_force_idx ON delegated_keys (tenant, verify_until);
+CREATE FUNCTION delegated_keys_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'attenuo: delegated_keys rows are never deleted';
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+        IF (NEW.tenant, NEW.kid, NEW.node, NEW.epoch, NEW.certified_by, NEW.not_before,
+            NEW.not_after, NEW.verify_until, NEW.certificate, NEW.created_at)
+           IS DISTINCT FROM
+           (OLD.tenant, OLD.kid, OLD.node, OLD.epoch, OLD.certified_by, OLD.not_before,
+            OLD.not_after, OLD.verify_until, OLD.certificate, OLD.created_at) THEN
+            RAISE EXCEPTION 'attenuo: only withdrawn_at of a delegated key changes';
+        END IF;
+        IF OLD.withdrawn_at IS NOT NULL
+           AND NEW.withdrawn_at IS DISTINCT FROM OLD.withdrawn_at THEN
+            RAISE EXCEPTION 'attenuo: a delegated key is withdrawn; withdrawn_at never changes';
+        END IF;
+    END IF;
+    BEGIN
+        PERFORM NEW.created_at::timestamptz, NEW.withdrawn_at::timestamptz;
+    EXCEPTION WHEN data_exception THEN
+        RAISE EXCEPTION 'attenuo: a delegated key of tenant % holds a time that is not a time',
+            NEW.tenant;
+    END;
+    BEGIN
+        IF pg_catalog.json_typeof(NEW.certificate::json) = 'object' THEN
+            RETURN NEW;
+        END IF;
+    EXCEPTION WHEN data_exception THEN
+        NULL;
+    END;
+    RAISE EXCEPTION 'attenuo: the certificate of a delegated key of tenant % is not a JSON object',
+        NEW.tenant;
+END $$;
+CREATE TRIGGER delegated_keys_changes BEFORE INSERT OR UPDATE OR DELETE ON delegated_keys
+    FOR EACH ROW EXECUTE FUNCTION delegated_keys_guard();
+CREATE TRIGGER delegated_keys_no_truncate BEFORE TRUNCATE ON delegated_keys
+    FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();
+"#,
+    delegation_tenant_tables!(row_security)
+);
+
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1992,6 +2073,18 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         // start; marking the step incompatible makes the refusal plain (`SchemaTooNew`).
         compatible_from: 22,
         sql: V22,
+    },
+    Migration {
+        version: crate::delegated_keys::DELEGATED_KEYS_SCHEMA,
+        description: "delegated token keys (ADR-0041 section 2): `delegated_keys`, empty, with \
+                      row-level security and the index `delegated_keys_in_force_idx`; a row is \
+                      kept as written but for `withdrawn_at`, which is set once, and is never \
+                      deleted (`delegated_keys_guard`); no other table is read or changed",
+        // The start-up check of a build of version 22 refuses a login with grants it does not
+        // know, and the runtime role gets those of the new table; marking the step
+        // incompatible makes the refusal plain (`SchemaTooNew`).
+        compatible_from: crate::delegated_keys::DELEGATED_KEYS_SCHEMA,
+        sql: V23,
     },
 ];
 
@@ -2475,11 +2568,18 @@ const ENCRYPTION_TRIGGERS: &[(&str, &str, &str)] = &[
     ("encryption_forget_no_truncate", "encryption_forget", "audit_refuse"),
 ];
 
+/// The triggers of the delegated token keys.
+#[rustfmt::skip]
+const DELEGATION_TRIGGERS: &[(&str, &str, &str)] = &[
+    ("delegated_keys_changes", "delegated_keys", "delegated_keys_guard"),
+    ("delegated_keys_no_truncate", "delegated_keys", "audit_refuse"),
+];
+
 /// The triggers a schema at `version` has: those of the tenants' chains from version 14 on,
 /// with their prune guards from version 15 on, the guard of the tenants' export cursors from
 /// version 17 on, the guards of `tenant_names` from version 18 on, the guard of an imported
-/// chain's `chain_meta` row from version 19 on, and the guards of the encryption tables from
-/// version 21 on.
+/// chain's `chain_meta` row from version 19 on, the guards of the encryption tables from
+/// version 21 on, and the guard of the delegated token keys from the version that adds them.
 fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
     let mut all = AUDIT_TRIGGERS.to_vec();
     match version {
@@ -2499,13 +2599,16 @@ fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static 
     if version >= 21 {
         all.extend_from_slice(ENCRYPTION_TRIGGERS);
     }
+    if version >= crate::delegated_keys::DELEGATED_KEYS_SCHEMA {
+        all.extend_from_slice(DELEGATION_TRIGGERS);
+    }
     all
 }
 
 /// The tables with row-level security in a schema at `version`: the lease-store tables from
 /// version 13, the tables of the tenants' chains from version 14, the pending records from
 /// version 15, the notices and the tenants' export cursors from version 17, the tables of
-/// encryption keys from version 21.
+/// encryption keys from version 21, then the delegated token keys.
 pub(super) fn tenant_tables_at(version: u32) -> Vec<&'static str> {
     match version {
         ..=12 => Vec::new(),
@@ -2513,6 +2616,7 @@ pub(super) fn tenant_tables_at(version: u32) -> Vec<&'static str> {
         14 => super::TENANT_TABLES_14.to_vec(),
         15 | 16 => super::TENANT_TABLES_15.to_vec(),
         17..=20 => super::TENANT_TABLES_17.to_vec(),
+        21 | 22 => super::TENANT_TABLES_21.to_vec(),
         _ => super::TENANT_TABLES.to_vec(),
     }
 }
@@ -2652,6 +2756,10 @@ const V21_GUARDS: &[(&str, &str)] = &[
     ("encryption_forget_guard", "encryption_forget"),
 ];
 
+/// The trigger function of `delegated_keys` the start-up check compares with the migration's, as
+/// [`V18_GUARDS`]: it keeps a row as written, its withdrawal included.
+const DELEGATION_GUARDS: &[(&str, &str)] = &[("delegated_keys_guard", "delegated_keys")];
+
 /// The guards [`guard_bodies_ready`] checks at `version`, each with its table and the SQL of
 /// the migration that made it last (a later entry of a name takes the place of an earlier).
 fn guards_at(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
@@ -2671,6 +2779,9 @@ fn guards_at(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
     }
     if version >= 21 {
         add(V21_GUARDS, V21);
+    }
+    if version >= crate::delegated_keys::DELEGATED_KEYS_SCHEMA {
+        add(DELEGATION_GUARDS, V23);
     }
     all
 }
@@ -3160,6 +3271,21 @@ fn grant_runtime(tx: &mut Tx<'_>, schema: &str) -> Result<(), AuditError> {
                  GRANT EXECUTE ON FUNCTION encryption_shred(TEXT) TO attenuo_runtime;",
             )?;
         }
+        // The delegated token keys: a row is inserted, then only withdrawn, and never deleted.
+        let delegated: bool = get(
+            &tx.query_one(
+                "SELECT to_regclass(quote_ident($1) || '.delegated_keys') IS NOT NULL",
+                &[&schema],
+            )?,
+            0,
+        )?;
+        if delegated {
+            tx.batch(
+                "REVOKE UPDATE, DELETE, TRUNCATE ON delegated_keys FROM attenuo_runtime;
+                 GRANT SELECT, INSERT ON delegated_keys TO attenuo_runtime;
+                 GRANT UPDATE (withdrawn_at) ON delegated_keys TO attenuo_runtime;",
+            )?;
+        }
     }
     if role_exists(tx, "attenuo_prune")? {
         tx.batch(&format!(
@@ -3445,6 +3571,7 @@ mod tests {
         all.extend(super::super::PENDING_TENANT_TABLES);
         all.extend(super::super::NOTIFY_TENANT_TABLES);
         all.extend(super::super::ENCRYPTION_TENANT_TABLES);
+        all.extend(super::super::DELEGATION_TENANT_TABLES);
         all.sort_unstable();
         let mut tenant_tables = super::super::TENANT_TABLES.to_vec();
         tenant_tables.sort_unstable();
@@ -3486,7 +3613,9 @@ mod tests {
             "SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);"
         );
         assert_eq!(tenant_tables_at(20), super::super::TENANT_TABLES_17);
-        assert_eq!(tenant_tables_at(21), super::super::TENANT_TABLES);
+        assert_eq!(tenant_tables_at(21), super::super::TENANT_TABLES_21);
+        assert_eq!(tenant_tables_at(22), super::super::TENANT_TABLES_21);
+        assert_eq!(tenant_tables_at(23), super::super::TENANT_TABLES);
         let guards = guards_at(21);
         for (name, _) in V21_GUARDS {
             let found: Vec<_> = guards.iter().filter(|(n, _, _)| n == name).collect();
@@ -3504,6 +3633,60 @@ mod tests {
             .iter()
             .any(|(n, _, sql)| *n == "audit_meta_guard" && *sql == V18));
         assert!(!at_20.iter().any(|(n, _, _)| *n == "encryption_state_guard"));
+    }
+
+    /// The migration of the delegated token keys gives row-level security to its one table and
+    /// to nothing else, sets the platform scope before any statement, adds its guard and its
+    /// triggers to the start-up check, and leaves the check of the version before as it was. A
+    /// build of the version before does not run on it.
+    #[test]
+    fn the_delegated_keys_migration_covers_its_table_and_nothing_more() {
+        assert_eq!(super::super::DELEGATION_TENANT_TABLES, ["delegated_keys"]);
+        for line in [
+            "CREATE TABLE delegated_keys (",
+            "ALTER TABLE delegated_keys ENABLE ROW LEVEL SECURITY;",
+            "ALTER TABLE delegated_keys FORCE ROW LEVEL SECURITY;",
+            "CREATE POLICY tenant_rows ON delegated_keys AS PERMISSIVE FOR ALL TO PUBLIC ",
+            "CREATE POLICY platform_read ON delegated_keys AS PERMISSIVE FOR SELECT TO PUBLIC ",
+        ] {
+            assert_eq!(V23.matches(line).count(), 1, "{line}");
+        }
+        assert_eq!(V23.matches("CREATE TABLE").count(), 1);
+        assert_eq!(V23.matches("ENABLE ROW LEVEL SECURITY").count(), 1);
+        assert_eq!(V23.matches("CREATE POLICY").count(), 2);
+        let first = V23.lines().find(|l| !l.trim().is_empty()).unwrap();
+        assert_eq!(
+            first,
+            "SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);"
+        );
+
+        let at = crate::delegated_keys::DELEGATED_KEYS_SCHEMA;
+        let before = at - 1;
+        assert!(tenant_tables_at(at).contains(&"delegated_keys"));
+        assert!(!tenant_tables_at(before).contains(&"delegated_keys"));
+        let guard = |v| {
+            guards_at(v)
+                .into_iter()
+                .find(|(_, t, _)| *t == "delegated_keys")
+        };
+        assert_eq!(
+            guard(at),
+            Some(("delegated_keys_guard", "delegated_keys", V23))
+        );
+        assert_eq!(guard(before), None);
+        assert!(function_body(V23, "delegated_keys_guard", "s").is_some());
+        assert!(function_search_path(V23, "delegated_keys_guard", "s").is_some());
+        let triggers = |v| {
+            expected_triggers(v)
+                .iter()
+                .filter(|(_, t, _)| *t == "delegated_keys")
+                .count()
+        };
+        assert_eq!((triggers(before), triggers(at)), (0, 2));
+
+        let step = MIGRATIONS.iter().find(|m| m.version == at).unwrap();
+        assert!(!runs_on(before, step.version, step.compatible_from));
+        assert!(runs_on(at, step.version, step.compatible_from));
     }
 
     /// Version 15 gives `audit_pending` its tenant and row-level security, and nothing else

@@ -148,14 +148,7 @@ pub async fn reload_keys(
                 return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
             }
         };
-    let tenants_use_vault = state.tenancy().is_some_and(|t| t.key_source().is_vault());
-    let limit = crate::config::check_signature_limit(tenants_use_vault, file.issuer.vault.as_ref());
-    let tenancy =
-        crate::external_signer::pkcs11::check_tenancy(&file.issuer, state.tenancy().is_some());
-    if let Err(e) = crate::state::check_key_source(&file.issuer)
-        .and(limit)
-        .and(tenancy)
-    {
+    if let Err(e) = check_source(&state, &file.issuer) {
         let refusal = ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "keys_config_invalid",
@@ -654,6 +647,25 @@ pub(crate) fn platform_tenant_only(tenant: &attenuo_core::TenantId) -> Result<()
     ))
 }
 
+/// What `[issuer]` of the config file may not say on this server, found before a key is read
+/// or a signer is asked: by a keys reload, and by a report of this node's files
+/// ([`crate::cluster_status::on_disk`]), which reads no key of an external signer and must not
+/// pass over a file that a takeover would refuse.
+///
+/// # Errors
+///
+/// Two sources of the signing key; a signature limit the tenants do not share; an HSM's key
+/// with tenancy on.
+pub(crate) fn check_source(
+    state: &AppState,
+    issuer: &crate::config::IssuerSection,
+) -> anyhow::Result<()> {
+    let tenants_use_vault = state.tenancy().is_some_and(|t| t.key_source().is_vault());
+    crate::state::check_key_source(issuer)?;
+    crate::config::check_signature_limit(tenants_use_vault, issuer.vault.as_ref())?;
+    crate::external_signer::pkcs11::check_tenancy(issuer, state.tenancy().is_some())
+}
+
 /// Where a reload takes the signing key from.
 enum Source {
     /// `[issuer.vault]` or `[issuer.pkcs11]`.
@@ -686,7 +698,9 @@ mod tests {
     use tower::ServiceExt as _;
 
     /// With tenants whose keys Vault holds, a reload that would put `max_signatures_per_second`
-    /// in force is refused before Vault is asked: each key would get the whole limit.
+    /// in force is refused before Vault is asked: each key would get the whole limit. So is an
+    /// HSM's key with tenancy on. The report of the node's files says the same of such a file,
+    /// since a takeover would refuse it.
     #[tokio::test]
     async fn a_limit_the_tenants_do_not_share_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
@@ -711,7 +725,7 @@ mod tests {
             ..TenancySection::default()
         });
         let state = Arc::new(AppState::from_config_with_tenancy_for_tests(&config).unwrap());
-        let app = crate::router(state, config.upstreams.clone(), &config);
+        let app = crate::router(Arc::clone(&state), config.upstreams.clone(), &config);
         // Nothing listens there, and the token file is missing: neither is read.
         let vault = "[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\n\
                      key_version = 1\nexpected_kids = []\ntoken_path = \"missing\"\n";
@@ -746,6 +760,14 @@ mod tests {
             let body = String::from_utf8(body.to_vec()).unwrap();
             assert!(body.contains(want), "{body}");
             assert_eq!(body.contains("keys_config_invalid"), in_config);
+            match crate::cluster_status::on_disk(&state).await {
+                Ok(read) => {
+                    assert!(!in_config, "{section}");
+                    let keys = &read.digests.0["keys"];
+                    assert_eq!(keys, crate::cluster_status::UNCHECKED);
+                }
+                Err(e) => assert!(in_config && e.contains(want), "{e}"),
+            }
         }
     }
 

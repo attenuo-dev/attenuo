@@ -553,6 +553,10 @@ fn a_tenant_file_naming_a_key_location_is_refused() {
             "[issuer.vault]\naddress = \"https://vault.example\"\nkey = \"k\"\nkey_version = 1\nexpected_kids = []\n",
             "cannot say where its signing key is",
         ),
+        (
+            "[issuer.pkcs11]\nmodule_path = \"/usr/lib/hsm.so\"\nslot_label = \"a\"\n",
+            "cannot say where its signing key is",
+        ),
         ("[issuer]\nissuer = \"https://other\"\n", "derived from its name"),
         ("[issuer]\naudience = \"x\"\n", "derived from its name"),
         ("[issuer]\nmax_depth = 3\n", "holds lifetimes only"),
@@ -1255,8 +1259,9 @@ async fn without_tenancy_the_routes_are_absent() {
     plain.tenancy = None;
     let (app, state) = crate::build(&plain).unwrap();
     assert!(state.tenancy().is_none());
-    // No store rules run, and the platform chain has no key.
-    assert!(state.store_rules().is_none());
+    // The store's rules run with tenancy off, and the platform chain has no key.
+    assert!(state.store_rules().is_some_and(|r| !r.tenancy_on));
+    assert!(!state.platform_records_required());
     assert_eq!(
         state
             .unscoped_audit()

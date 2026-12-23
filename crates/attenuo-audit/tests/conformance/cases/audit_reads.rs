@@ -88,6 +88,8 @@ pub fn filtered_and_indexed_reads(f: &dyn Factory) {
         let e = log.entry_at(seq).unwrap().unwrap();
         let got = log.entry_by_record_id(&e.record.id.to_string()).unwrap();
         assert_eq!(got.map(|g| g.seq), Some(seq), "{name}");
+        // An entry in the clear gives its record as it is, and needs no key.
+        assert_eq!(log.open_entry(&e).unwrap(), e.record, "{name}");
     }
     assert_eq!(
         log.entry_by_record_id("00000000-0000-4000-8000-000000000000")

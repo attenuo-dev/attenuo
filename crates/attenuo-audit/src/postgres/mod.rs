@@ -122,6 +122,15 @@ macro_rules! encryption_tenant_tables {
     };
 }
 
+/// Calls the macro `$then` with the name of the table of delegated token keys (ADR-0041
+/// section 2), so that the one list makes both [`DELEGATION_TENANT_TABLES`] and the row-level
+/// security statements of its migration.
+macro_rules! delegation_tenant_tables {
+    ($then:ident) => {
+        $then!("delegated_keys")
+    };
+}
+
 /// The names given, as a slice.
 macro_rules! table_names {
     ($($table:literal),* $(,)?) => {
@@ -134,6 +143,7 @@ mod budgets;
 mod cluster;
 mod console;
 mod console_accounts;
+mod delegated_keys;
 mod deliveries;
 pub(crate) mod digest;
 mod enable;
@@ -209,7 +219,7 @@ pub use migrations::undo_key_ceilings_per_chain_sql;
 pub use migrations::{FormatActivation, SchemaVersion, POSTGRES_SCHEMA_VERSION};
 pub use nodes::{
     CeilingWrite, ClusterStore, InForceRecord, KeyCeiling, LeaseView, NodeRow, IN_FORCE_CONTEXT,
-    KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
+    IN_FORCE_DIGESTS_MAX, KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
 };
 pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 #[cfg(any(test, feature = "testing"))]
@@ -229,6 +239,20 @@ pub use replication::{
 /// first migration; passwords are set afterwards, outside the script. [`roles_sql`] gives it
 /// for another schema.
 pub const ROLES_SQL: &str = include_str!("roles.sql");
+
+/// Tests: run `sql` (simple protocol, no parameters) on a connection of its own to the database
+/// of `config`, whose schema need not exist: for the role script, which runs before the first
+/// migration.
+///
+/// # Errors
+///
+/// [`AuditError::Storage`] for a config this crate refuses; the database's error.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn run_sql_for_tests(config: &PostgresConfig, sql: &str) -> Result<(), AuditError> {
+    let mut conn = Connector::new(config)?.connect()?;
+    conn.batch(sql, Deadline::after(config.io_timeout))
+}
 
 /// The line of [`ROLES_SQL`] that names the schema.
 const ROLES_SCHEMA_LINE: &str = "schema_name text := 'attenuo';";
@@ -816,13 +840,23 @@ pub(crate) const TENANT_TABLES_17: &[&str] = &TABLES_17;
 /// wrapped keys, the state of each tenant's values and the forget markers.
 pub(crate) const ENCRYPTION_TENANT_TABLES: &[&str] = encryption_tenant_tables!(table_names);
 
-const ALL_TENANT_TABLES: [&str; TENANT_TABLES_17.len() + ENCRYPTION_TENANT_TABLES.len()] =
+const TABLES_21: [&str; TENANT_TABLES_17.len() + ENCRYPTION_TENANT_TABLES.len()] =
     joined(TENANT_TABLES_17, ENCRYPTION_TENANT_TABLES);
+
+/// The tenant tables of schema 21: those of schemas 17 to 20 and the tables of encryption keys.
+pub(crate) const TENANT_TABLES_21: &[&str] = &TABLES_21;
+
+/// The table of delegated token keys, with a `tenant` column.
+pub(crate) const DELEGATION_TENANT_TABLES: &[&str] = delegation_tenant_tables!(table_names);
+
+const ALL_TENANT_TABLES: [&str; TENANT_TABLES_21.len() + DELEGATION_TENANT_TABLES.len()] =
+    joined(TENANT_TABLES_21, DELEGATION_TENANT_TABLES);
 
 /// The tables with a `tenant` column: row-level security is enabled and forced on each, with
 /// the policies of [`ROW_POLICIES`] (the lease-store tables from schema 13, the tables of the
 /// tenants' audit chains from schema 14, the pending records from schema 15, the notices and
-/// the tenants' export cursors from schema 17, the tables of encryption keys from schema 21).
+/// the tenants' export cursors from schema 17, the tables of encryption keys from schema 21,
+/// then the delegated token keys).
 /// The start-up check refuses a schema where one of them differs.
 pub(crate) const TENANT_TABLES: &[&str] = &ALL_TENANT_TABLES;
 
