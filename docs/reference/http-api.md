@@ -64,7 +64,7 @@ The table is generated from `attenuo_core::error_codes::ERROR_CODES`, the one pl
 | `actor_token_not_accepted` | 400 `invalid_request` |  |  | `[token] actor_auth` does not accept actor tokens, or a Workload Authorization Grant came with one. |
 | `actor_token_not_yet_valid` | 400 `invalid_request` |  |  | The actor token is not valid yet. |
 | `actor_token_required` | 401 `invalid_client` |  |  | `[token] actor_auth` requires an actor token. |
-| `actor_token_typ_mismatch` | 400 `invalid_request` |  |  | The actor token's `typ` header is not accepted. |
+| `actor_token_typ_mismatch` | 400 `invalid_request` |  |  | The actor token's `typ` header is not a string, names another kind of token, or is neither `JWT`, `JOSE` nor one of its `[[actor_trust]]` entry's `token_types`. |
 | `actor_token_type_unsupported` | 400 `invalid_request` |  |  | `actor_token_type` is not `urn:ietf:params:oauth:token-type:jwt`. |
 | `actor_token_unknown_kid` | 400 `invalid_request` |  |  | The actor token's `kid` is not in its issuer's keys. |
 | `actor_token_unmapped_subject` | 400 `invalid_request` |  |  | The actor token's subject maps to no agent, or to an agent id under the `subject_prefix` of a `[[wag_issuers]]` entry, which only that entry's Workload Authorization Grants may name. |
@@ -669,7 +669,7 @@ A JWT names its kind in the header `typ`, and one kind is not taken as another (
 
 | JWT | Header `typ` | Refused | `code` |
 | --- | --- | --- | --- |
-| `actor_token` | any other value, or none | the five, `oauth-id-jag+jwt`, `at+jwt`, `oauth-wag+jwt` | `actor_token_typ_mismatch` |
+| `actor_token` | `JWT`, `JOSE`, none, or a type that its issuer's [`[[actor_trust]]`](config.md#actortrust) entry lists in `token_types` (a SPIFFE entry lists none) | everything else, and a `typ` that is not a string | `actor_token_typ_mismatch`; `actor_token_untrusted_issuer` for a token of an issuer with no entry, unless its `typ` is one of the five, `oauth-id-jag+jwt`, `at+jwt`, `oauth-wag+jwt` or not a string |
 | client assertion, of an agent or a PEP | `client-authentication+jwt`, any other value, or none | the other four of the five, `oauth-id-jag+jwt`, `at+jwt`, `oauth-wag+jwt` | `client_assertion_malformed` |
 | ID token, at `POST /token` and at `GET` and `POST /approvals/{id}` | any other value, or none | every value that ends in `+jwt`, so the five too | `typ_mismatch`; at the approval routes `agent_token_refused` for a token that names this server as its `iss` |
 | ID token of a [console sign-in](#console-sign-in) | any other value, or none | every value that ends in `+jwt`, so the five too | `console_login_id_token_invalid`, `detail` `typ_mismatch` |

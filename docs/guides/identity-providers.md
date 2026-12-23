@@ -871,7 +871,7 @@ spire-agent api fetch jwt -audience https://attenuo.example.com \
 
 Tested: `sed -n 2p` gives the token; `attenuo token exchange --actor-token -` with it gives a child token. The Python SDK's `Client.exchange(parent, "reviewer", ["github:read_file"], actor_token=svid)` was run too (followed by `inspect` with verification).
 
-What attenuo checks: no `crit` in the header (`actor_token_malformed`), the entry (by `iss` when the entry has `issuer`, by the trust domain of `sub`), `alg` in `allowed_algs`, the key by `kid`, the signature, `aud` contains `audience`, `exp` is present and not past, `nbf` and `iat` are not in the future, and `sub` is a well-formed SPIFFE ID in the trust domain. Then `subject_to_agent` must give the exchange's `actor`. Tested against real SVIDs: one fetched for another audience is `actor_token_audience_mismatch`; a SPIFFE ID mapped to another agent than `--actor` (the reviewer's SVID, or the planner's, for `--actor coder`) is `actor_mismatch`; a SPIFFE ID of the trust domain that `subject_to_agent` does not list is `actor_token_unmapped_subject`. The SVIDs SPIRE 1.16.0 issues carry `aud` (an array), `exp`, `iat`, `sub` and, with `jwt_issuer`, `iss`; no `jti` and no `nbf`.
+What attenuo checks: no `crit` in the header (`actor_token_malformed`), the entry (by `iss` when the entry has `issuer`, by the trust domain of `sub`), the header `typ` (`JWT`, `JOSE` or none; anything else is `actor_token_typ_mismatch`), `alg` in `allowed_algs`, the key by `kid`, the signature, `aud` contains `audience`, `exp` is present and not past, `nbf` and `iat` are not in the future, and `sub` is a well-formed SPIFFE ID in the trust domain. Then `subject_to_agent` must give the exchange's `actor`. Tested against real SVIDs: one fetched for another audience is `actor_token_audience_mismatch`; a SPIFFE ID mapped to another agent than `--actor` (the reviewer's SVID, or the planner's, for `--actor coder`) is `actor_mismatch`; a SPIFFE ID of the trust domain that `subject_to_agent` does not list is `actor_token_unmapped_subject`. The SVIDs SPIRE 1.16.0 issues carry `aud` (an array), `exp`, `iat`, `sub` and, with `jwt_issuer`, `iss`; no `jti` and no `nbf`.
 
 Each actor token authenticates one exchange: a second use is `invalid_grant` / `replayed`. Tested, through both key sources, with the second use under another parent token (an exchange of one parent token to one actor is single use in its own right: a second exchange of the same parent to the same actor is `replayed` too, whatever SVID it carries). The SPIRE agent caches JWT-SVIDs and may hand out the same one until it is half expired, so fetch a new one per exchange; asking with an extra, unique audience next to attenuo's URL gets a fresh token, and attenuo accepts an `aud` array that contains its own value. Tested: the same audience twice gave the same token; an extra audience gave a new one, which attenuo accepted. The child token never outlives the actor token, so with SPIRE's default five-minute JWT-SVIDs a child lives at most five minutes. Use leases and renewals for longer work. Tested: the SVIDs lived 300 seconds, and the child's and the root token's `exp` were not later than their SVID's.
 
@@ -913,6 +913,8 @@ subject_to_agent = { "system:serviceaccount:agents:coder" = "coder" }
 ```
 
 Pick an `audience` that only attenuo accepts. A token minted for some other service must not double as an actor token.
+
+attenuo accepts a token whose header `typ` is `JWT`, `JOSE` or absent. If your issuer sets another one, list it in the entry, for example `token_types = ["vendor+jwt"]` ([config](../reference/config.md#actortrust)); without that line its tokens are refused with `actor_token_typ_mismatch`. List only the type the issuer gives its workload tokens. A token of another kind that has a `typ` of its own, such as `logout+jwt`, then stays refused; one with `JWT` or no `typ` is told apart only by its `aud`.
 
 ### `may_act`: who may exchange a token next
 
@@ -996,6 +998,7 @@ Errors carry a stable `code` (the same value as `error_description`, which older
 | `400 invalid_grant` / `client_id_mismatch` | ID-JAG `client_id` is not the authenticated agent |
 | `400 invalid_grant` / `missing_claim` | A required claim is missing: `sub`, `exp`, `iat`; for an ID-JAG also `client_id` and `jti`, and `tenant` when `[[idps]] tenant` is set |
 | `400 invalid_grant` / `typ_mismatch` | Wrong credential type for the `subject_token_type` you sent |
+| `400 invalid_request` / `actor_token_typ_mismatch` | The actor token's header `typ` is not `JWT`, `JOSE` or absent, and its issuer's `[[actor_trust]]` entry does not list it in `token_types` |
 | `400 invalid_scope` / `no_root_grant` | No `[[root_grants]]` entry for this issuer and agent |
 | `400 invalid_scope` / `scope_exceeds_grant` | The request asks for more than the entry allows |
 | `400 invalid_scope` / `limit_split_at_root` | Two requested capabilities fall under the same limited capability of the entry or of the ID-JAG's claims; ask for one capability covering both (`one_of`, a wider constraint or tool pattern) |

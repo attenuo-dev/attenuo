@@ -135,7 +135,7 @@ pub const ERROR_CODES: &[ErrorCode] = &[
     e("actor_token_not_accepted", BAD_REQUEST, NO_RPC, "`[token] actor_auth` does not accept actor tokens, or a Workload Authorization Grant came with one."),
     e("actor_token_not_yet_valid", BAD_REQUEST, NO_RPC, "The actor token is not valid yet."),
     e("actor_token_required", BAD_CLIENT, NO_RPC, "`[token] actor_auth` requires an actor token."),
-    e("actor_token_typ_mismatch", BAD_REQUEST, NO_RPC, "The actor token's `typ` header is not accepted."),
+    e("actor_token_typ_mismatch", BAD_REQUEST, NO_RPC, "The actor token's `typ` header is not a string, names another kind of token, or is neither `JWT`, `JOSE` nor one of its `[[actor_trust]]` entry's `token_types`."),
     e("actor_token_type_unsupported", BAD_REQUEST, NO_RPC, "`actor_token_type` is not `urn:ietf:params:oauth:token-type:jwt`."),
     e("actor_token_unknown_kid", BAD_REQUEST, NO_RPC, "The actor token's `kid` is not in its issuer's keys."),
     e("actor_token_unmapped_subject", BAD_REQUEST, NO_RPC, "The actor token's subject maps to no agent, or to an agent id under the `subject_prefix` of a `[[wag_issuers]]` entry, which only that entry's Workload Authorization Grants may name."),

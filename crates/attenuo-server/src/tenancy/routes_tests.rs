@@ -1857,6 +1857,81 @@ async fn a_tenants_idp_key_fetch_reaches_only_what_egress_allows() {
     );
 }
 
+/// A tenant's entry takes the header `typ` values of its own `token_types`, not those another
+/// tenant lists for the same issuer, and a tenants reload changes them.
+#[tokio::test]
+async fn a_tenants_actor_tokens_have_the_types_its_own_entry_lists() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const WORKLOAD: &str = "https://workload.test";
+    let key = attenuo_token::dpop::DpopKey::generate().unwrap();
+    let mut jwk = key.public_jwk().clone();
+    jwk["kid"] = json!("k1");
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&fetches);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jwks_url = format!("http://{}/jwks", listener.local_addr().unwrap());
+    let keys = axum::Router::new().fallback(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let keys = json!({ "keys": [jwk] });
+        async { axum::Json(keys) }
+    });
+    tokio::spawn(async move { axum::serve(listener, keys).await });
+
+    let mut f = Fixture::new();
+    if let Some(t) = f.config.tenancy.as_mut() {
+        t.egress_allow.push("127.0.0.1/32".into());
+    }
+    let entry = format!(
+        "[[actor_trust]]\nissuer = \"{WORKLOAD}\"\njwks_url = \"{jwks_url}\"\n\
+         audience = \"attenuo\"\nallowed_algs = [\"EdDSA\", \"ES256\"]\n"
+    );
+    let listed = "token_types = [\"vendor+jwt\"]\n";
+    f.edit_tenant("alpha", |t| format!("{t}{entry}{listed}"));
+    f.edit_tenant("beta", |t| format!("{t}{entry}"));
+    let (app, state) = f.server();
+    // The code of an exchange at `name` with an actor token of the type `typ`; empty when it
+    // is accepted.
+    let code = |name: &'static str, typ: &'static str| {
+        let (app, state, key) = (&app, &state, &key);
+        async move {
+            let (root, _) = mint_root(state, &*tenant(state, name).await);
+            let now = state.now().unix_timestamp();
+            let token = key.sign_jws(
+                &json!({"alg": key.alg(), "typ": typ, "kid": "k1"}),
+                &json!({"iss": WORKLOAD, "sub": "coder", "aud": "attenuo",
+                        "jti": uuid::Uuid::new_v4().to_string(), "iat": now, "exp": now + 300}),
+            );
+            let mut body = exchange_body(&root, "");
+            let fields = body.as_object_mut().unwrap();
+            fields.remove("client_id");
+            fields.remove("client_secret");
+            fields.insert("actor_token".into(), token.into());
+            fields.insert(
+                "actor_token_type".into(),
+                fields["subject_token_type"].clone(),
+            );
+            let a = send(app, "POST", &format!("/t/{name}/token"), &[], Some(body)).await;
+            if a.status == StatusCode::OK {
+                String::new()
+            } else {
+                a.code()
+            }
+        }
+    };
+    let mismatch = "actor_token_typ_mismatch";
+    assert_eq!(code("beta", "vendor+jwt").await, mismatch);
+    assert_eq!(code("alpha", "logout+jwt").await, mismatch);
+    assert_eq!(fetches.load(Ordering::SeqCst), 0, "a key was fetched");
+    assert_eq!(code("alpha", "vendor+jwt").await, "");
+    assert_eq!(code("beta", "JWT").await, "");
+
+    f.edit_tenant("alpha", |t| t.replace(listed, ""));
+    f.edit_tenant("beta", |t| format!("{t}{listed}"));
+    reload(&state).await;
+    assert_eq!(code("alpha", "vendor+jwt").await, mismatch);
+    assert_eq!(code("beta", "vendor+jwt").await, "");
+}
+
 /// A tenant whose file names no policy file denies every call (no policy is loaded), even one
 /// the other tenants' policy would permit there.
 #[tokio::test]

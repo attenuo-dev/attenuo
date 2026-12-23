@@ -86,6 +86,7 @@ impl Harness {
             allowed_algs: algs.clone(),
             jwks_ttl_seconds: 300,
             clock_skew_seconds: 0,
+            token_types: None,
         }];
         cfg.idps = vec![IdpConfig {
             issuer: IDP.into(),
@@ -241,7 +242,7 @@ async fn no_type_attenuo_signs_is_an_actor_token() {
             let token = h.second.retyped(&token, Some(&typ));
             assert_eq!(h.as_actor(&token).await, want, "{typ}");
         }
-        // An issuer may send another `typ`, or none. Each token is used once.
+        // `JWT`, or no `typ`, is accepted. Each token is used once.
         let ok = h.second.retyped(&token, Some("JWT"));
         assert_eq!(h.as_actor(&ok).await, accepted());
     }

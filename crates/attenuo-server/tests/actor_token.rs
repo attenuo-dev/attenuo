@@ -8,6 +8,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use attenuo_proxy::testing::{spawn_router, Spawned};
@@ -15,11 +16,12 @@ use attenuo_server::config::{
     ActorAuth, ActorTrustConfig, AgentConfig, SubjectToAgent, DEFAULT_IDP_ALGS,
 };
 use attenuo_server::{AppState, Config};
+use attenuo_token::jose::SIGNED_TYPES;
 use axum::routing::get;
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use jsonwebtoken::{Algorithm, EncodingKey};
 use reqwest::StatusCode;
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, Ed25519KeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
@@ -33,6 +35,8 @@ const TRUST_DOMAIN: &str = "example.org";
 /// The `aud` actor tokens must carry.
 const ACTOR_AUD: &str = "https://attenuo.test";
 const WL_ISSUER: &str = "https://workload.test";
+/// A second issuer, for the tests of `token_types`, which signs with the same key.
+const OTHER_ISSUER: &str = "https://other-workload.test";
 const JWT: &str = "urn:ietf:params:oauth:token-type:jwt";
 const EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const CODER_ID: &str = "spiffe://example.org/ns/agents/sa/coder";
@@ -85,10 +89,19 @@ impl Key {
     }
 
     fn sign(&self, claims: &Value) -> String {
-        let mut header = Header::new(self.alg);
-        header.kid = Some(self.kid.clone());
-        header.typ = Some("JWT".into());
-        jsonwebtoken::encode(&header, claims, &self.encoding).unwrap()
+        self.sign_typed(Some(json!("JWT")), claims)
+    }
+
+    /// `claims` signed under the header `typ`, which may be any JSON value, or under none.
+    fn sign_typed(&self, typ: Option<Value>, claims: &Value) -> String {
+        let mut header = json!({"alg": self.alg, "kid": self.kid});
+        if let Some(typ) = typ {
+            header["typ"] = typ;
+        }
+        let part = |v: &Value| URL_SAFE_NO_PAD.encode(v.to_string());
+        let input = format!("{}.{}", part(&header), part(claims));
+        let sig = jsonwebtoken::crypto::sign(input.as_bytes(), &self.encoding, self.alg).unwrap();
+        format!("{input}.{sig}")
     }
 }
 
@@ -97,6 +110,8 @@ struct KeyServer {
     svid: Key,
     workload: Key,
     server: Spawned,
+    /// How many times the bundle and the JWKS were fetched, together.
+    fetches: Arc<AtomicUsize>,
 }
 
 impl KeyServer {
@@ -110,26 +125,28 @@ impl KeyServer {
             "keys": [x509.jwk, svid.jwk],
         });
         let jwks = json!({ "keys": [workload.jwk] });
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let serve = |keys: Value| {
+            let fetches = fetches.clone();
+            get(move || {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                let keys = keys.clone();
+                async move { Json(keys) }
+            })
+        };
         let app = Router::new()
-            .route(
-                "/bundle",
-                get(move || {
-                    let b = bundle.clone();
-                    async move { Json(b) }
-                }),
-            )
-            .route(
-                "/jwks",
-                get(move || {
-                    let j = jwks.clone();
-                    async move { Json(j) }
-                }),
-            );
+            .route("/bundle", serve(bundle))
+            .route("/jwks", serve(jwks));
         Self {
             svid,
             workload,
             server: spawn_router(app).await.unwrap(),
+            fetches,
         }
+    }
+
+    fn fetches(&self) -> usize {
+        self.fetches.load(Ordering::SeqCst)
     }
 
     /// A JWT-SVID for `spiffe_id` (no `iss`, as SPIRE issues them by default).
@@ -145,10 +162,14 @@ impl KeyServer {
     }
 
     fn workload_token(&self, sub: &str) -> String {
-        self.workload.sign(&json!({
+        self.workload.sign(&self.workload_claims(sub))
+    }
+
+    fn workload_claims(&self, sub: &str) -> Value {
+        json!({
             "iss": WL_ISSUER, "sub": sub, "aud": ACTOR_AUD, "exp": now() + 300, "iat": now(),
             "jti": uuid::Uuid::new_v4().to_string(),
-        }))
+        })
     }
 }
 
@@ -189,6 +210,7 @@ impl Harness {
                 allowed_algs: vec!["ES256".into()],
                 jwks_ttl_seconds: 300,
                 clock_skew_seconds: 0,
+                token_types: None,
             },
             ActorTrustConfig {
                 issuer: Some(WL_ISSUER.into()),
@@ -201,6 +223,7 @@ impl Harness {
                 allowed_algs: DEFAULT_IDP_ALGS.iter().map(|s| s.to_string()).collect(),
                 jwks_ttl_seconds: 300,
                 clock_skew_seconds: 0,
+                token_types: None,
             },
         ];
         tweak(&mut cfg);
@@ -835,5 +858,268 @@ async fn exchange_without_any_credential_is_invalid_client_in_every_mode() {
             answers[2], answers[3],
             "{mode:?}: known and unknown client_id differ"
         );
+    }
+}
+
+/// Entries whose `[[actor_trust]]` issuers set a `typ` of their own: [`WL_ISSUER`] and
+/// [`OTHER_ISSUER`], each with its own `token_types`, next to the SPIFFE trust domain.
+fn two_issuers_with_types(cfg: &mut Config) {
+    let mut other = cfg.actor_trust[1].clone();
+    other.issuer = Some(OTHER_ISSUER.into());
+    other.token_types = Some(vec!["other+jwt".into(), "ticket+jwt".into()]);
+    cfg.actor_trust[1].token_types = Some(vec!["Vendor+jwt".into(), "vendor-id".into()]);
+    cfg.actor_trust.push(other);
+}
+
+/// Where an actor token of a `typ` test comes from.
+#[derive(Debug, Clone, Copy)]
+enum From {
+    /// [`WL_ISSUER`], [`OTHER_ISSUER`] or an issuer with no entry.
+    Issuer(&'static str),
+    /// The SPIFFE trust domain.
+    Spiffe,
+}
+
+impl Harness {
+    /// A good actor token but for its header `typ`, sent on an exchange: the answer's status
+    /// and `error_description`.
+    async fn typed(&self, from: From, typ: Option<Value>) -> (StatusCode, String) {
+        let (actor, token) = match from {
+            From::Issuer(iss) => {
+                let mut claims = self.keys.workload_claims("wl:reviewer");
+                claims["iss"] = iss.into();
+                ("wl:reviewer", self.keys.workload.sign_typed(typ, &claims))
+            }
+            From::Spiffe => {
+                let claims = self.keys.svid_claims(CODER_ID);
+                ("coder", self.keys.svid.sign_typed(typ, &claims))
+            }
+        };
+        let root = self.root_token().await;
+        let (status, v) = self.with_actor_token(&root, actor, &token).await;
+        (status, code(&v).1.to_owned())
+    }
+
+    async fn takes(&self, from: From, typ: Option<Value>) {
+        let got = self.typed(from, typ.clone()).await;
+        assert_eq!(got, (StatusCode::OK, String::new()), "{from:?} {typ:?}");
+    }
+
+    async fn refuses(&self, from: From, typ: Value, want: &str) {
+        let got = self.typed(from, Some(typ.clone())).await;
+        assert_eq!(
+            got,
+            (StatusCode::BAD_REQUEST, want.to_owned()),
+            "{from:?} {typ}"
+        );
+    }
+}
+
+const MISMATCH: &str = "actor_token_typ_mismatch";
+
+/// Header `typ` values that are there and are no string.
+fn not_strings() -> [Value; 6] {
+    [
+        Value::Null,
+        json!(1),
+        json!(true),
+        json!([]),
+        json!(["JWT"]),
+        json!({"typ": "JWT"}),
+    ]
+}
+
+/// An entry takes a token with no `typ`, with `JWT` or `JOSE`, and with one of its own
+/// `token_types`, each in every spelling of RFC 7515 section 4.1.9.
+#[tokio::test]
+async fn an_entry_takes_no_typ_jwt_jose_and_its_own_token_types() {
+    let h = Harness::start(two_issuers_with_types).await;
+    let wl = From::Issuer(WL_ISSUER);
+    let other = From::Issuer(OTHER_ISSUER);
+    let plain = [
+        "JWT",
+        "jwt",
+        "application/jwt",
+        "APPLICATION/JWT",
+        "JOSE",
+        "jose",
+        "application/jose",
+    ];
+    for from in [wl, other, From::Spiffe] {
+        h.takes(from, None).await;
+        for typ in plain {
+            h.takes(from, Some(typ.into())).await;
+        }
+    }
+    for typ in [
+        "Vendor+jwt",
+        "vendor+jwt",
+        "VENDOR+JWT",
+        "application/vendor+jwt",
+        "Application/Vendor+Jwt",
+        "vendor-id",
+        "application/vendor-id",
+    ] {
+        h.takes(wl, Some(typ.into())).await;
+    }
+    h.takes(other, Some("other+jwt".into())).await;
+}
+
+/// Any other `typ` is `actor_token_typ_mismatch`, before a key is fetched: one no entry lists,
+/// with `+jwt` or not, one that only another entry lists, and a value that is not a string.
+#[tokio::test]
+async fn any_other_typ_is_refused_before_a_key_is_fetched() {
+    let h = Harness::start(two_issuers_with_types).await;
+    let wl = From::Issuer(WL_ISSUER);
+    let other = From::Issuer(OTHER_ISSUER);
+    for from in [wl, other, From::Spiffe] {
+        for typ in [
+            "",
+            " ",
+            "JWT ",
+            "unlisted",
+            "unlisted+jwt",
+            "logout+jwt",
+            "secevent+jwt",
+            "wit+jwt",
+            "application/",
+            "text/jwt",
+            "text/vendor+jwt",
+            "application/application/jwt",
+            "vendor",
+            "vendor+jwt+jwt",
+            "jose+json",
+            "application/jwt; x=1",
+            "vendor+jwt;v=1",
+        ] {
+            h.refuses(from, typ.into(), MISMATCH).await;
+        }
+        for typ in not_strings() {
+            h.refuses(from, typ, MISMATCH).await;
+        }
+    }
+    // Letter case is that of ASCII: in Unicode, U+212A is a capital `k`.
+    h.refuses(other, "tic\u{212a}et+jwt".into(), MISMATCH).await;
+    for typ in ["vendor+jwt", "vendor-id", "application/vendor-id"] {
+        h.refuses(other, typ.into(), MISMATCH).await;
+        h.refuses(From::Spiffe, typ.into(), MISMATCH).await;
+    }
+    for typ in ["other+jwt", "application/other+jwt"] {
+        h.refuses(wl, typ.into(), MISMATCH).await;
+        h.refuses(From::Spiffe, typ.into(), MISMATCH).await;
+    }
+    assert_eq!(h.keys.fetches(), 0, "a key was fetched for a refused token");
+    // The same tokens with a `typ` that fits do fetch: each entry has its own key cache.
+    for from in [wl, other, From::Spiffe] {
+        h.takes(from, Some("JWT".into())).await;
+    }
+    assert_eq!(h.keys.fetches(), 3);
+}
+
+/// An entry without `token_types` takes none beyond the plain ones.
+#[tokio::test]
+async fn an_entry_without_token_types_takes_no_other_typ() {
+    let h = Harness::start(|_| {}).await;
+    let wl = From::Issuer(WL_ISSUER);
+    for typ in ["vendor-id", "vendor+jwt", "logout+jwt", "wit+jwt"] {
+        h.refuses(wl, typ.into(), MISMATCH).await;
+    }
+    assert_eq!(h.keys.fetches(), 0);
+    h.takes(wl, None).await;
+}
+
+/// A token of an issuer with no entry has a stable code whatever its `typ`:
+/// `actor_token_typ_mismatch` for a kind of token that is never an actor token and for a value
+/// that is not a string, which no entry could change, and `actor_token_untrusted_issuer` for
+/// every other, also one that some entry lists.
+#[tokio::test]
+async fn the_typ_of_a_token_of_an_unknown_issuer_has_a_stable_code() {
+    let h = Harness::start(two_issuers_with_types).await;
+    let unknown = From::Issuer("https://unknown.test");
+    for typ in SIGNED_TYPES
+        .iter()
+        .chain(&["at+jwt", "oauth-id-jag+jwt", "oauth-wag+jwt"])
+    {
+        h.refuses(unknown, (*typ).into(), MISMATCH).await;
+    }
+    for typ in not_strings() {
+        h.refuses(unknown, typ, MISMATCH).await;
+    }
+    for typ in ["JWT", "", "unlisted", "logout+jwt", "vendor+jwt"] {
+        h.refuses(unknown, typ.into(), "actor_token_untrusted_issuer")
+            .await;
+    }
+    assert_eq!(h.keys.fetches(), 0);
+}
+
+/// The server does not start with a `token_types` that names a kind of token that is never an
+/// actor token (each type attenuo signs, so also one added later), that lists what every entry
+/// takes, that is malformed, or that stands on a SPIFFE entry.
+#[test]
+fn token_types_are_checked_at_start() {
+    let issuer = "issuer = \"https://workload.test\"\njwks_url = \"https://workload.test/jwks\"\n";
+    let spiffe = "spiffe_trust_domain = \"example.org\"\n\
+                  spiffe_bundle_url = \"https://spire.example.org/bundle\"\n";
+    let start = |source: &str, types: &str| -> Result<(), String> {
+        let toml = format!(
+            "[admin]\ntoken = \"{ADMIN}\"\n[[actor_trust]]\n{source}audience = \"attenuo\"\n\
+             token_types = {types}\n"
+        );
+        let cfg = Config::from_toml(&toml).map_err(|e| format!("{e:#}"))?;
+        attenuo_server::build(&cfg)
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"))
+    };
+    let refused = |source: &str, types: &str, why: &str| {
+        let e = start(source, types).expect_err(types);
+        assert!(e.contains("token_types") && e.contains(why), "{types}: {e}");
+    };
+    let long = |n: usize| format!("[\"{}\"]", "a".repeat(n));
+    start(issuer, r#"["vendor+jwt", "Vendor-Id", "x"]"#).unwrap();
+    start(issuer, &long(127)).unwrap();
+    start(issuer, r#"["vnd.example.id+jwt", "a!#$&-^_.+b"]"#).unwrap();
+
+    let never = "never an actor token";
+    let foreign = ["oauth-id-jag+jwt", "at+jwt", "oauth-wag+jwt"];
+    for kind in SIGNED_TYPES.iter().chain(&foreign) {
+        for typ in common::second_issuer::spellings(kind) {
+            refused(issuer, &format!("[{typ:?}]"), never);
+            refused(issuer, &format!("[\"vendor+jwt\", {typ:?}]"), never);
+        }
+    }
+    for typ in ["JWT", "jwt", "application/jwt", "JOSE", "application/JOSE"] {
+        refused(issuer, &format!("[{typ:?}]"), "every entry accepts");
+    }
+    refused(issuer, "[]", "is empty");
+    for typ in [
+        "",
+        " ",
+        " vendor+jwt",
+        "vendor jwt",
+        "vendor\tjwt",
+        "application/vendor+jwt",
+        "text/vendor",
+        "application/",
+        "+jwt",
+        "vendor;v=1",
+        "a,b",
+        "a%b",
+        "a=b",
+        "*",
+        "vend\u{f6}r",
+    ] {
+        refused(issuer, &format!("[{typ:?}]"), "not a media type name");
+    }
+    refused(issuer, &long(128), "not a media type name");
+    refused(issuer, r#"["vendor", "x", "vendor"]"#, "twice");
+    refused(issuer, r#"["vendor", "VENDOR"]"#, "twice");
+    for not_a_list in [r#""vendor+jwt""#, "[1]", "true"] {
+        assert!(start(issuer, not_a_list).is_err(), "{not_a_list}");
+    }
+
+    for types in [r#"["vendor+jwt"]"#, r#"["wit+jwt"]"#, "[]", r#"["JWT"]"#] {
+        refused(spiffe, types, "spiffe_trust_domain");
+        let with_iss = format!("issuer = \"https://spire.example.org\"\n{spiffe}");
+        refused(&with_iss, types, "spiffe_trust_domain");
     }
 }
