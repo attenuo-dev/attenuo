@@ -220,14 +220,20 @@ impl Issuer {
         let IssuerKey::External { signer, .. } = self.key.as_ref() else {
             return Ok(());
         };
-        let message =
-            crate::detached::frame(crate::signer::SELF_TEST_CONTEXT, self.key_id().as_bytes());
+        let message = Self::self_test_message(&self.key_id());
         let first = self.key.sign_raw(&message)?;
         let second = self.key.sign_raw(&message)?;
         if !signer.is_deterministic() {
             return Ok(());
         }
         deterministic(signer.backend(), &first, &second)
+    }
+
+    /// The message that [`Issuer::self_test`] has the key `kid` sign. Its context is reserved,
+    /// so its signature is of no use for anything else, and an external signer may have its
+    /// backend sign it too, to see whether it still does.
+    pub fn self_test_message(kid: &str) -> Vec<u8> {
+        crate::detached::frame(crate::signer::SELF_TEST_CONTEXT, kid.as_bytes())
     }
 
     /// Whether the key gives the same signature for the same message every time: always for a
