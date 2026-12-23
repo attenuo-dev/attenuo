@@ -1,6 +1,6 @@
 # Per-user upstream credentials: plan
 
-- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0, PR 1, PR 2a and PR 2b are done: step 1 works on a server without tenants, as experimental ([guide](../guides/per-user-credentials.md)). A tenant's file with these settings is still refused.
+- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0, PR 1, PR 2a, PR 2b and PR 4 are done: step 1 works on a server without tenants, as experimental ([guide](../guides/per-user-credentials.md)). A tenant's file with these settings is still refused.
 - Date: 2026-12-22. Base: `main` at c3649a6, schema 21.
 - Shape: the proxy asks a credential source for each request instead of reading one secret per upstream. The first source exchanges a statement signed by attenuo at the company's broker and stores nothing. The second uses a refresh token that the user gave by signing in once, stored sealed.
 - Builds on: [ADR-0030](../decisions/0030-upstream-credentials.md) (upstream credentials), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) section 11 (the lease check before a send), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) (tenants, egress, the OIDC code), [ADR-0040](../decisions/0040-customer-held-encryption-keys.md) (sealed values, step 2 only).
@@ -499,6 +499,14 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
 
 - **Scope.** A script in the style of `scripts/live-keycloak-smoke.sh`, with a local container: one realm signs the user in for attenuo, another is the broker, set up with the JWT authorization grant and a user linked to attenuo's issuer. A real server, a test MCP server that checks the token against the broker realm's keys, and two users. It builds on the script of PR 0. Not in CI, because it needs Docker.
 - **Tests.** Each user is seen as that user at the upstream. A user who is not linked gets `upstream_user_refused`. A user disabled in the broker realm is refused within `max_cache_seconds`.
+- **As built (2026-12-23, Keycloak 26.8.2).** `scripts/live-keycloak-user-exchange-smoke.sh`. It sets the broker realm up by the steps of the guide, and takes attenuo's configuration out of the guide itself. This run used the release archive of Keycloak and not the pinned image. The server needed no change. The script also checks:
+  - two users at two MCP servers at the same time, with one fetch for each user and server, and one `aud` in each token;
+  - a token of one MCP server is refused at the other;
+  - an answer with the token in it is withheld, and the metrics count that and the refusals;
+  - a run that began before its user was disabled is still decided by the policy. The broker realm decides about the token, and the realm of the sign-in only about new runs;
+  - every allowed call has `user_exchange` in its audit record, and no token, statement or client secret is in the log at level `debug`, in the audit export, or in what the agent gets.
+
+  Broken on purpose, the script failed each time: the audience mapper of one scope names another client (`upstream_auth_refused`); a user is not linked (`upstream_user_refused`); two users are linked the wrong way round (each is seen as the other); `assertion_audience` is another realm (`upstream_user_refused` for all); the client keeps `roles` and "Full scope allowed" (more names in `aud`, and roles).
 
 ### PR 5. The table for connections. Security-marked.
 
