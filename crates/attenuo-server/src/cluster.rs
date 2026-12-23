@@ -345,7 +345,8 @@ pub struct Leadership {
     reload_timeout: std::sync::Mutex<Duration>,
     /// Held by a leader's reload from the record of the digests in force to its swap, so
     /// that two reloads of different sets never record each other's sets out of date
-    /// ([`crate::cluster_status`]).
+    /// ([`crate::cluster_status`]). A leader's cluster report takes it for two short reads when
+    /// the record or a key ceiling does not verify and it did not read its keys.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) in_force_lock: std::sync::Mutex<()>,
     /// Digests a leader's change records in force before it puts them in force, by digest
