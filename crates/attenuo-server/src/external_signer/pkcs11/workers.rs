@@ -411,6 +411,11 @@ impl<S: Send + 'static> Pool<S> {
 
 #[cfg(test)]
 impl<S: Send + 'static> Pool<S> {
+    /// How many threads it has that are not lost.
+    pub(super) fn threads(&self) -> usize {
+        self.0.state().live
+    }
+
     /// How many calls wait for a session.
     pub(super) fn waiting(&self) -> usize {
         let state = self.0.state();
@@ -1336,6 +1341,7 @@ mod tests {
             p.ask(Went::Well).unwrap();
         }
         assert_eq!(p.fake.made(), 2);
+        assert!(p.live() <= 2, "the threads that are free are used");
         let all = [(); 3].map(|()| p.hang().unwrap());
         let (ticket, answer, go) = p.submit(Audit, TIMEOUT).unwrap();
         go.send(Went::Well).unwrap();
@@ -1459,6 +1465,7 @@ mod tests {
         drop(hanging);
         until("all are back", || lost.count() == 0);
         until("one session is left", || p.fake.is_open() == 1);
+        assert!(p.live() <= 1 + MAX_OPENING, "the others have ended");
     }
 
     /// The calls that wait when the last thread is lost are told, and not left waiting; and
@@ -1659,9 +1666,15 @@ mod tests {
         drop(_signs.0);
         assert!(matches!(given(&waits.1), Err(Refused::AllLost)));
         assert!(matches!(p.submit(Token, TIMEOUT), Err(Refused::AllLost)));
-        // It opens one when none is left.
+        // It opens one when none is left, and no second one while that one could sign.
         p.ask(Went::Well).unwrap();
         p.fake.hold(true);
+        {
+            let mut state = p.pool.0.state();
+            while state.sessions.good_and_idle() > 1 {
+                drop(state.sessions.any());
+            }
+        }
         for _ in 0..20 {
             p.ask(Went::Well).unwrap();
         }
@@ -1717,6 +1730,31 @@ mod tests {
         let (_ticket, started) = p.start(Duration::ZERO).unwrap();
         started.recv_timeout(Duration::from_secs(10)).unwrap();
         p.quiet(1);
+    }
+
+    /// Its session was there when the call came and is gone when a thread looks: it waited.
+    #[test]
+    fn a_call_that_a_thread_could_not_take_waited() {
+        let p = empty_pool(1, TIMEOUT, &Arc::default());
+        let shared = &p.pool.0;
+        let mut state = shared.state();
+        state.sessions.first(p.fake.new_session());
+        let since = Instant::now();
+        state.first.push_back(Waiting {
+            id: 0,
+            since,
+            waited: false,
+            without: false,
+            by: since + TIMEOUT,
+            job: Job::Sign(Audit, Box::new(|_| (Went::Well, Box::new(|| ())))),
+        });
+        shared.note_who_waits(&mut state);
+        assert!(!state.first[0].waited);
+        let taken = state.sessions.pick(false).unwrap();
+        let taken = state.sessions.take(taken);
+        assert!(matches!(shared.next(&mut state), Next::Wait(_)));
+        assert!(state.first[0].waited && !state.first[0].without);
+        state.sessions.signed(taken, Went::Well);
     }
 
     /// A call waits when there are more than sessions that are free, or than tokens may have, or
@@ -1995,6 +2033,44 @@ mod tests {
         assert_eq!(p.ask(Went::Well).unwrap(), 2);
         until("the other one is replaced too", || p.fake.made() == 4);
         until("the old ones are closed", || p.fake.is_open() == 2);
+    }
+
+    /// Two pools number what they do alike, and what hangs in both counts twice.
+    #[test]
+    fn what_hangs_in_one_pool_is_counted_apart_from_another() {
+        let lost = Arc::default();
+        // The same is done in both, so that what they do has the same numbers there.
+        let both = [pool(2, &lost), pool(2, &lost)];
+        for p in &both {
+            p.fake.hold(true);
+            p.ask(Went::MayPass).unwrap();
+            until("it is tested", || p.fake.state().holding == 1);
+        }
+        for p in &both {
+            p.chores_are_late();
+        }
+        assert_eq!(lost.count(), 2);
+        both[0].fake.hold(false);
+        until("one is back", || lost.count() == 1);
+        both[1].fake.hold(false);
+        until("both are", || lost.count() == 0);
+    }
+
+    /// A test hangs, and the thread that is left is the audit log's: a token's call that waits
+    /// is told so at once.
+    #[test]
+    fn a_test_that_hangs_strands_no_call() {
+        let p = pool(2, &Arc::default());
+        let _hanging = p.shrink_to(2);
+        p.ask(Went::Well).unwrap();
+        p.fake.hold(true);
+        p.ask(Went::MayPass).unwrap();
+        until("it is tested", || p.fake.state().holding == 1);
+        let (_ticket, answer, _go) = p.submit(Token, TIMEOUT).unwrap();
+        falls_asleep();
+        p.chores_are_late();
+        assert!(matches!(given(&answer), Err(Refused::AllLost)));
+        p.fake.hold(false);
     }
 
     /// Opening a session and testing one have a time of their own. After it their thread counts

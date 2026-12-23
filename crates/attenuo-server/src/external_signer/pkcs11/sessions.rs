@@ -867,6 +867,13 @@ mod tests {
         b.test(|_| false);
         assert_eq!(b.0.for_tokens(true), 1, "none works");
 
+        let mut b = Books::with(4, 4);
+        for n in [0, 1] {
+            b.sign(n, Went::ForGood);
+            b.test(|_| false);
+        }
+        assert_eq!(b.0.for_tokens(true), 1, "of the two that work");
+
         let mut b = Books::with(4, 2);
         let hangs = b.take(0);
         b.0.lost(hangs.nth(), false);

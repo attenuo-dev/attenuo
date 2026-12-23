@@ -100,6 +100,8 @@ pub(super) struct State {
     /// A signature that failed leaves its session in the middle of an operation, against the
     /// standard.
     pub(super) sticks: bool,
+    /// Test signatures are of something else.
+    pub(super) garbage: bool,
     /// How long one call of the module takes, and opening a session on top of its calls.
     pub(super) call_takes: Duration,
     pub(super) open_takes: Duration,
@@ -481,7 +483,11 @@ impl FakeSession {
         if let Some(rv) = state.poison.filter(|_| message == FakeHsm::POISON) {
             return failed(rv);
         }
-        let next = if test { None } else { state.signs.pop_front() };
+        let next = if test {
+            state.garbage.then_some(Sign::Garbage)
+        } else {
+            state.signs.pop_front()
+        };
         match next {
             Some(Sign::Fails(rv)) => failed(rv),
             Some(Sign::LosesAll) => {

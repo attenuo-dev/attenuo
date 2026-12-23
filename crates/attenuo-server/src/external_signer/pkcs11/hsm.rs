@@ -1183,17 +1183,82 @@ mod tests {
         assert!(out.contains("took longer than timeout_ms"), "{out}");
         // What only the first session does, for the public key, is not counted: that alone is
         // more than half of its calls.
-        setup.section.timeout_ms = 1_000;
         setup.hsm.state().open_takes = Duration::ZERO;
-        setup.hsm.state().call_takes = ms(20);
-        let mut took = Duration::ZERO;
-        let out = crate::logging::logged_for_tests(|| {
-            let began = Instant::now();
-            drop(setup.connect().unwrap());
-            took = began.elapsed();
+        setup.hsm.state().call_takes = ms(40);
+        let hsm = setup.open();
+        setup.hsm.lose_sessions();
+        let by = Instant::now() + Duration::from_secs(60);
+        let began = Instant::now();
+        let (_, first) = hsm
+            .access
+            .ready(by, true)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let whole = began.elapsed();
+        let took = first.unwrap().took;
+        assert!(took < whole / 2, "{took:?} of {whole:?}");
+    }
+
+    /// The answer to a test must be a signature of the key, and not only an answer.
+    #[test]
+    fn a_test_signature_must_verify() {
+        let setup = Setup::new();
+        let hsm = setup.open();
+        let by = Instant::now() + Duration::from_secs(60);
+        let (mut open, _) = hsm
+            .access
+            .ready(by, false)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        hsm.access.test(&mut open).unwrap();
+        setup.hsm.state().garbage = true;
+        let e = hsm.access.test(&mut open).unwrap_err();
+        assert_eq!(e.error.kind, SignerErrorKind::BadSignature);
+    }
+
+    /// A key that is gone is no lost login: the user was logged in just now, and closing every
+    /// session would change nothing.
+    #[test]
+    fn a_key_that_is_gone_is_no_lost_login() {
+        let setup = Setup::new();
+        let hsm = setup.open();
+        let by = Instant::now() + Duration::from_secs(60);
+        setup.hsm.private(|key| key.label = "another".into());
+        let why = hsm.access.ready(by, false).err().unwrap();
+        assert!(why.login_lost, "it cannot be told while there is a session");
+        setup.hsm.lose_sessions();
+        let why = hsm.access.ready(by, false).err().unwrap();
+        assert!(!why.login_lost, "{why:?}");
+    }
+
+    /// Closing holds as many threads as opening may, and no more are started for the calls that
+    /// wait then.
+    #[test]
+    fn a_pool_has_two_threads_more_than_sessions() {
+        let mut setup = Setup::new();
+        setup.section.max_sessions = 2;
+        setup.section.timeout_ms = 2_400;
+        let signer = setup.connect().unwrap();
+        sign_at_once(&setup, &signer, 2, || ());
+        setup.hsm.hold(Call::Close);
+        setup.hsm.restart(RvError::DeviceError);
+        sign(&signer).unwrap_err();
+        setup.hsm.until("the old ones close", |s| s.hanging == 2);
+        setup.hsm.hold(Call::Sign);
+        std::thread::scope(|all| {
+            let ask = || signer.sign_class(SignatureClass::Audit, b"m", None);
+            let asked = [(); 3].map(|()| all.spawn(ask));
+            let pool = &signer.backend_for_tests().pool;
+            setup
+                .hsm
+                .until("two sign", |s| s.hanging == 4 && pool.waiting() == 1);
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(pool.threads(), 2 + MAX_OPENING);
+            setup.hsm.release(Call::Sign);
+            for one in asked {
+                one.join().unwrap().unwrap();
+            }
         });
-        assert!(took > ms(1_000), "{took:?}");
-        assert!(!out.contains("WARN"), "{out}");
+        setup.hsm.release(Call::Close);
+        setup.hsm.until("they are closed", |s| s.sessions == 2);
     }
 
     /// An attempt ends before the core stops waiting for it, so that its own words are the
