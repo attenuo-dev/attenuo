@@ -800,3 +800,42 @@ async fn a_keys_directory_with_a_private_key_is_refused() {
         .await
         .unwrap();
 }
+
+/// A file with customer-held encryption keys is refused by the shipped command (exit 2, the
+/// code `encryption`), a dry run too, and the schema is still as the migration made it: the
+/// same file without the row goes in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_with_encryption_keys_is_refused() {
+    let Some(pg) = postgres("a_file_with_encryption_keys_is_refused") else {
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, jwks) = signed_file(dir.path());
+    let hack = |sql: &str| {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(sql).unwrap();
+    };
+    hack(
+        "INSERT INTO encryption_keys (tenant, dek_id, purpose, kek_backend, kek_ref, \
+         kek_version, wrapped, commitment, state, created_at) VALUES ('default', 'd1', 'dek', \
+         'file', 'r', 1, x'00', printf('%064d', 0), 'active', '2026-01-01T00:00:00Z')",
+    );
+    assert_exit(&store(&pg, false, "migrate", &[]).await, 0);
+    let (db_arg, jwks_arg) = (db.to_str().unwrap(), jwks.to_str().unwrap());
+    let args = ["--from", db_arg, "--jwks", jwks_arg];
+    for more in [&["--dry-run"][..], &[]] {
+        let out = store(&pg, true, "import", &[&args[..], more].concat()).await;
+        let t = assert_exit(&out, 2);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["refused"]["code"], "encryption", "{t}");
+        assert!(t.contains("this version does not import"), "{t}");
+    }
+    hack("DELETE FROM encryption_keys");
+    assert_exit(&store(&pg, true, "import", &args).await, 0);
+    let h = handle(&pg).await;
+    let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", pg.schema);
+    tokio::task::spawn_blocking(move || h.execute_batch(&sql).unwrap())
+        .await
+        .unwrap();
+}

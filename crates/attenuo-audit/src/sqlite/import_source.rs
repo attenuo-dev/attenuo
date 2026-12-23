@@ -35,6 +35,9 @@
 //!    have been made without them): two rows of one key of a tenant table, a tenant compared
 //!    under another collation than the bytes, and a row or checkpoint of a chain at or below
 //!    its newest anchor's boundary (which nothing verifies or copies) are refused.
+//! 7. A file with rows of customer-held encryption keys (ADR-0040) is refused, except by
+//!    [`Source::open_with_keys`], and there only in a build that reads sealed records. The
+//!    caller then checks the keys before it copies anything (`postgres/import/keys.rs`).
 //!
 //! No size or count is taken from the file: rows are streamed and counted as they are read,
 //! and one value larger than [`MAX_VALUE_BYTES`] is refused: by [`Source::rows`] as it reads
@@ -65,8 +68,9 @@ use crate::error::AuditError;
 use crate::log::{entry_from_columns, AuditEntry, EntryColumns, ENTRY_HASH_VERSION, GENESIS_HASH};
 use crate::postgres::digest::Value;
 use crate::postgres::import::{
-    ImportError, TableSpec, Ty, ANCHORS, AUDIT, CHAIN_META, CHECKPOINTS, TABLES, TENANT_ANCHORS,
-    TENANT_AUDIT, TENANT_CHECKPOINTS, TENANT_EXPORT_CURSORS, TENANT_NAMES, TENANT_SPECS,
+    ImportError, TableSpec, Ty, ANCHORS, AUDIT, CHAIN_META, CHECKPOINTS, ENCRYPTION_SPECS, TABLES,
+    TENANT_ANCHORS, TENANT_AUDIT, TENANT_CHECKPOINTS, TENANT_EXPORT_CURSORS, TENANT_NAMES,
+    TENANT_SPECS,
 };
 use crate::prune::{AnchorState, StoredAnchor};
 
@@ -161,6 +165,14 @@ fn chain_tenant(name: &str) -> Result<TenantId, String> {
     TenantId::parse(name).map_err(|e| e.to_string())
 }
 
+/// The tenant a row of the encryption tables is kept under: `default` too.
+pub(crate) fn key_tenant(name: &str) -> Result<TenantId, String> {
+    if name == attenuo_core::tenant::DEFAULT_TENANT {
+        return Ok(TenantId::default_tenant());
+    }
+    chain_tenant(name)
+}
+
 /// Whether `name` is the name of a chain other than the default ([`chain_tenant`]), without
 /// making its tenant.
 pub(crate) fn is_chain_name(name: &str) -> Result<(), String> {
@@ -201,6 +213,11 @@ pub(crate) struct Source {
     /// The record format this build reads: a file whose `min_reader_version` is higher is
     /// refused.
     reader: u32,
+    /// The caller copies the rows of customer-held encryption keys and checks the keys
+    /// itself ([`Source::open_with_keys`]); without it a file that holds any is refused.
+    takes_keys: bool,
+    /// A table of the encryption keys holds a row: only with `takes_keys`.
+    pub(crate) encryption_rows: bool,
     /// The highest `approvals.position` SQLite ever gave (`sqlite_sequence`), when it has one.
     pub(crate) approvals_sequence: Option<i64>,
     /// The file's size and its `-wal`'s, in bytes, for the report.
@@ -357,9 +374,17 @@ const TENANT_KEYS: &[(&TableSpec, &[&str])] = &[
     (&TENANT_NAMES, &["tenant"]),
 ];
 
-/// Refuse two rows of one key of a tenant table ([`TENANT_KEYS`]), compared byte for byte.
-fn refuse_duplicates(conn: &Connection) -> Result<(), ImportError> {
-    for (spec, key) in TENANT_KEYS {
+/// The same for the tables of the encryption keys.
+const ENCRYPTION_KEYS_OF: &[(&TableSpec, &[&str])] = &[
+    (&ENCRYPTION_SPECS[0], &["tenant", "dek_id"]),
+    (&ENCRYPTION_SPECS[1], &["tenant"]),
+    (&ENCRYPTION_SPECS[2], &["tenant"]),
+];
+
+/// Refuse two rows of one key of the tables of `keys` ([`TENANT_KEYS`],
+/// [`ENCRYPTION_KEYS_OF`]), compared byte for byte.
+fn refuse_duplicates(conn: &Connection, keys: &[(&TableSpec, &[&str])]) -> Result<(), ImportError> {
+    for (spec, key) in keys {
         let by: Vec<String> = key
             .iter()
             .map(|c| format!("{} COLLATE BINARY", quoted(c)))
@@ -431,8 +456,21 @@ fn refuse_oversized_in(
 
 impl Source {
     /// Open and check `path` (see the module docs), for a build that reads records up to the
-    /// format `reader` ([`READER_VERSION`](crate::READER_VERSION) outside the tests).
+    /// format `reader` ([`READER_VERSION`](crate::READER_VERSION) outside the tests). A file
+    /// with customer-held encryption keys is refused.
     pub(crate) fn open(path: &Path, reader: u32) -> Result<Self, ImportError> {
+        Self::open_as(path, reader, false)
+    }
+
+    /// As [`Source::open`], for a caller that copies the rows of customer-held encryption keys
+    /// and checks the keys before it writes anything. A build that does not read sealed
+    /// records (every shipped one until encryption can be turned on) refuses such a file all
+    /// the same: it could not verify what is sealed, nor serve the copy.
+    pub(crate) fn open_with_keys(path: &Path, reader: u32) -> Result<Self, ImportError> {
+        Self::open_as(path, reader, reader >= attenuo_core::RECORD_FORMAT_SEALED)
+    }
+
+    fn open_as(path: &Path, reader: u32, takes_keys: bool) -> Result<Self, ImportError> {
         let path = super::fence::resolve(path);
         match std::fs::metadata(&path) {
             Ok(m) if m.is_file() => {}
@@ -517,6 +555,8 @@ impl Source {
             dpop_max_iat: None,
             min_reader_version: 0,
             reader,
+            takes_keys,
+            encryption_rows: false,
             approvals_sequence: None,
             file_bytes,
             tenancy_marker: None,
@@ -615,6 +655,7 @@ impl Source {
             .iter()
             .chain([&AUDIT, &CHECKPOINTS, &ANCHORS])
             .chain(TENANT_SPECS.iter().copied())
+            .chain(ENCRYPTION_SPECS.iter().filter(|_| self.takes_keys))
         {
             let mut have: Vec<String> = conn
                 .prepare("SELECT name FROM pragma_table_info(?1)")
@@ -682,9 +723,10 @@ impl Source {
                 ),
             ));
         }
-        // Customer-held encryption keys (schema 21) are not imported by this version: a file
-        // that holds a key row, a sealing time or a forget marker, or an export cursor whose
-        // blind key is wrapped, is refused, never imported without them.
+        // Customer-held encryption keys (schema 21): a file that holds a key row, a sealing
+        // time or a forget marker is refused, never imported without them, unless the caller
+        // takes them. An export cursor whose blind key is wrapped is always refused: nothing
+        // writes one yet, so there is no form of it to check.
         for table in crate::postgres::import::ENCRYPTION_TABLES
             .iter()
             .copied()
@@ -702,7 +744,9 @@ impl Source {
                     |r| r.get(0),
                 )
                 .map_err(sql)?;
-            if rows != 0 {
+            if rows != 0 && filter.is_empty() && self.takes_keys {
+                self.encryption_rows = true;
+            } else if rows != 0 {
                 return Err(refuse(
                     "encryption",
                     format!(
@@ -716,6 +760,9 @@ impl Source {
                     ),
                 ));
             }
+        }
+        if self.encryption_rows {
+            refuse_duplicates(conn, ENCRYPTION_KEYS_OF)?;
         }
         let meta: Vec<(String, String)> = conn
             .prepare("SELECT key, value FROM audit_meta ORDER BY key")
@@ -1004,7 +1051,7 @@ impl Source {
             refuse_oversized_in(&self.conn, spec, &["tenant"])?;
         }
         // No two rows of one key in a tenant table, which Postgres holds unique.
-        refuse_duplicates(&self.conn)?;
+        refuse_duplicates(&self.conn, TENANT_KEYS)?;
         // Every row, checkpoint and anchor of the tenant tables is of a chain listed there, the
         // tenants compared byte for byte whatever collation the file's columns declare.
         for table in [
@@ -1597,6 +1644,12 @@ impl Source {
             ));
         }
         Ok(())
+    }
+
+    /// Whether the file may hold anything sealed: it has rows of encryption keys, or its
+    /// `min_reader_version` lets it hold sealed records.
+    pub(crate) fn is_encrypted(&self) -> bool {
+        self.encryption_rows || self.min_reader_version >= attenuo_core::RECORD_FORMAT_SEALED
     }
 
     /// The path, resolved.

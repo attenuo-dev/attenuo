@@ -1007,7 +1007,7 @@ fn rfc3339(t: OffsetDateTime) -> String {
 
 /// Every page of the file's write-ahead log moved into the file, so that a copy of the file
 /// alone holds every row.
-fn checkpoint_wal(path: &Path) {
+pub(crate) fn checkpoint_wal(path: &Path) {
     let c = rusqlite::Connection::open(path).unwrap();
     c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
         .unwrap();

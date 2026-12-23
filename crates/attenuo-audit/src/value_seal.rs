@@ -420,6 +420,48 @@ fn is_tag(text: &str) -> bool {
         })
 }
 
+/// The data key each sealed value of one stored row of `table` is under, with its column, by
+/// the read rules of the module and with nothing opened: for a command that moves rows as they
+/// are stored. `cell` gives the bytes of a column, or `None` for a `NULL`; `values_sealed` is
+/// whether the row's tenant has its `values_sealed_at`. A tag column names no key: the index
+/// key of a tag is inside the envelope of its carrier.
+///
+/// # Errors
+///
+/// [`AuditError::Sealing`] of kind `Refused` for a broken envelope: the key it needs cannot be
+/// told.
+#[cfg(feature = "postgres")]
+pub(crate) fn data_keys_of_row<'c>(
+    table: &str,
+    cell: impl Fn(&str) -> Option<&'c [u8]>,
+    values_sealed: bool,
+) -> Result<Vec<(SealedColumn, String)>, AuditError> {
+    let mut keys = Vec::new();
+    for column in SEALED_COLUMNS.iter().filter(|c| c.table == table) {
+        let Some(stored) = cell(column.column) else {
+            continue;
+        };
+        // As `ValueReader::approval`: beside a call hash that is no tag the arguments are
+        // clear, whatever they look like.
+        let clear = *column == ARGUMENTS
+            && !values_sealed
+            && !cell(CALL_HASH.column)
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .is_some_and(is_tag);
+        if clear || column.holds == Holds::Tag {
+            continue;
+        }
+        match shape_of(stored) {
+            Shape::Clear => {}
+            Shape::Envelope(e) => keys.push((*column, e.dek().to_owned())),
+            Shape::Broken(e) => {
+                return Err(refused(column, format_args!("a broken envelope ({e})")))
+            }
+        }
+    }
+    Ok(keys)
+}
+
 /// A tag column beside a clear carrier: it must be clear too.
 fn clear_beside_clear(column: &SealedColumn, text: &str) -> Result<(), AuditError> {
     if is_tag(text) {

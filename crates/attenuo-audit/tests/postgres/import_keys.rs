@@ -1,0 +1,448 @@
+//! `attenuo store import` of a store with customer-held encryption keys (ADR-0040, plan PR 8):
+//! what the copy does with the three tables of the keys and with a tenant's keys. The keys are
+//! the test sealer's and the check of the KEK is a list of what it was asked; the import with
+//! real key rings and a real key file is in the server crate (`encryption/import_tests.rs`).
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use attenuo_audit::postgres::{
+    import_sqlite, lead_for_tests, ChainKeys, ImportError, ImportOptions, ImportReport, ImportStep,
+};
+use attenuo_audit::record_seal::testing::TestRecordSealing;
+use attenuo_audit::record_seal::ChainKeyRecords;
+use attenuo_audit::sealed_log::key_record;
+use attenuo_audit::{
+    AuditChainsIn, AuditEntry, AuditLog, AuditSink, ChainOptions, KeyCheck, KeyRefusal, KeyRow,
+    KeyRowsIn, PostgresAudit, PostgresConfig, PostgresLeaseStore, SetValuesSealed, SqliteAudit,
+    SqliteLeaseStore, SEALED_READER_VERSION,
+};
+use attenuo_core::{EncryptionInfo, TenantId};
+
+use crate::audit::{keys, now};
+use crate::common::record;
+use crate::import::{populated, refused, setup, Target};
+use crate::import_chains::{changed, enabled_store, unconstrained, Keys};
+use crate::tenant_import::checkpoint_wal;
+
+/// Asked for every key row, it notes the tenant and the key, and refuses the one named.
+#[derive(Default)]
+struct Asked {
+    of: Mutex<Vec<String>>,
+    refuse: Option<&'static str>,
+}
+
+impl KeyCheck for Asked {
+    fn check(&self, tenant: &TenantId, row: &KeyRow) -> Result<(), KeyRefusal> {
+        let key = format!("{tenant}/{}", row.id);
+        let refuse = self.refuse == Some(key.as_str());
+        self.of.lock().unwrap().push(key);
+        if refuse {
+            Err(KeyRefusal::NotUnwrapped)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn acme() -> TenantId {
+    TenantId::parse("acme").unwrap()
+}
+
+/// The store of [`enabled_store`], whose default chain and whose tenant `acme`'s go on with
+/// sealed records, and which holds a row in each table of the keys.
+struct Sealed {
+    path: PathBuf,
+    k: Keys,
+    sealing: Arc<TestRecordSealing>,
+    _dir: tempfile::TempDir,
+}
+
+fn sealed_store(dir: tempfile::TempDir) -> Sealed {
+    let k = Keys::new();
+    let clear = enabled_store(dir.path(), &k);
+    // Without the triggers a file keeps to: a forget marker past 1 is what a second shred
+    // leaves.
+    let path = changed(
+        &clear,
+        "sealed.db",
+        "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'; \
+         INSERT INTO encryption_forget (tenant, generation) VALUES ('beta', 1), ('gone', 3)",
+    );
+    attenuo_audit::read_as_sealed_build_for_tests(&path.to_string_lossy());
+    let log = SqliteAudit::open(&path)
+        .unwrap()
+        .with_checkpointing(k.default.detached_signer(), 0);
+    let log = Arc::new(log);
+    log.chain_set_signer(&acme(), Some(k.acme.detached_signer()))
+        .unwrap();
+    let rows = SqliteLeaseStore::open(&path).unwrap();
+    let of: Arc<dyn ChainKeyRecords> = log.clone();
+    let tenants = [TenantId::default_tenant(), acme()];
+    let sealing = TestRecordSealing::new(&tenants, &rows, Arc::downgrade(&of));
+    log.set_record_sealing(sealing.clone()).unwrap();
+    let plain = ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    for i in 0..3 {
+        assert!(log.append(record(800 + i)).unwrap().is_sealed());
+        let e = log.chain_append(&acme(), record(900 + i), plain).unwrap();
+        assert!(e.is_sealed());
+    }
+    rows.set_values_sealed_at_for_tests(&acme(), None).unwrap();
+    log.checkpoint_signed(now()).unwrap();
+    log.chain_checkpoint_signed(&acme(), now()).unwrap();
+    log.settle_checkpoints().unwrap();
+    drop((log, rows));
+    checkpoint_wal(&path);
+    Sealed {
+        path,
+        k,
+        sealing,
+        _dir: dir,
+    }
+}
+
+impl Sealed {
+    fn import(
+        &self,
+        from: &Path,
+        target: &PostgresConfig,
+        kek: Arc<Asked>,
+        options: ImportOptions,
+    ) -> Result<ImportReport, ImportError> {
+        let dir = from.parent().unwrap();
+        let options = options
+            .reading_for_tests(SEALED_READER_VERSION)
+            .chain_keys(ChainKeys::from_dir(&self.k.dir(dir)).unwrap())
+            .key_check(kek);
+        import_sqlite(from, target, &keys(&self.k.default), options)
+    }
+}
+
+/// A tenant with keys of its own goes over with the default tenant's: each key is asked for
+/// under its tenant, the entries are the source's and open under the same keys, and the forget
+/// markers keep their numbers, with their trigger on again.
+#[test]
+fn the_keys_of_every_tenant_go_over_with_the_chains() {
+    copy_every_tenant("the_keys_of_every_tenant_go_over_with_the_chains", None);
+}
+
+/// The same by a login that row-level security holds, as it does the migration login: a key
+/// row, and the lock the chain triggers take on it, are in the scope of the key's tenant only.
+#[test]
+fn the_keys_go_over_under_row_level_security() {
+    let test = "the_keys_go_over_under_row_level_security";
+    let Some((config, _, _dir)) = setup(test) else {
+        return;
+    };
+    if std::env::var("ATTENUO_TEST_POSTGRES_THROWAWAY").as_deref() != Ok("1") {
+        eprintln!("{test}: skipped, it makes a role; set ATTENUO_TEST_POSTGRES_THROWAWAY=1");
+        return;
+    }
+    let probe = Target::new(&config);
+    copy_every_tenant(
+        test,
+        Some(crate::row_security::owner_member_role(&probe.dropper)),
+    );
+}
+
+fn copy_every_tenant(test: &str, role: Option<&str>) {
+    let Some((config, _, dir)) = setup(test) else {
+        return;
+    };
+    let source = sealed_store(dir);
+    let target = Target::new(&config);
+    let mut login = target.config.clone();
+    login.session_role = role.map(str::to_owned);
+    let kek = Arc::new(Asked::default());
+    let report = source
+        .import(
+            &source.path,
+            &login,
+            kek.clone(),
+            ImportOptions::default().batch_rows(4),
+        )
+        .expect("the import");
+    assert_eq!(
+        *kek.of.lock().unwrap(),
+        ["acme/dek-1", "acme/ix-1", "default/dek-1", "default/ix-1"]
+    );
+    let last: Vec<(&str, u64)> = report
+        .tables
+        .iter()
+        .rev()
+        .take(3)
+        .map(|t| (t.table.as_str(), t.rows))
+        .collect();
+    let want = [
+        ("encryption_forget", 2),
+        ("encryption_state", 1),
+        ("encryption_keys", 4),
+    ];
+    assert_eq!(last, want);
+    assert_eq!(
+        target.text(
+            "SELECT string_agg(tenant || ' ' || generation, ',' ORDER BY tenant) \
+             FROM encryption_forget"
+        ),
+        "beta 1,gone 3"
+    );
+    assert_eq!(target.triggers_off(), 0, "a trigger is off");
+    let past_one = target.batch(
+        "SELECT set_config('attenuo.tenant', 'other', true); \
+         INSERT INTO encryption_forget (tenant, generation) VALUES ('other', 2)",
+    );
+    let past_one = past_one
+        .expect_err("a marker that starts past 1")
+        .to_string();
+    assert!(past_one.contains("starts at 1"), "{past_one}");
+
+    attenuo_audit::read_as_sealed_build_for_tests(&target.config.schema);
+    let fence = lead_for_tests(&login).unwrap();
+    let pg = PostgresAudit::open(&login, &fence).unwrap();
+    let rows = PostgresLeaseStore::open(&login, &fence).unwrap();
+    let sqlite = SqliteAudit::open(&source.path).unwrap();
+    let from = SqliteLeaseStore::open(&source.path).unwrap();
+    for t in [TenantId::default_tenant(), acme()] {
+        let read = |log: &dyn AuditLog, chains: &dyn AuditChainsIn| -> Vec<AuditEntry> {
+            if t.is_default() {
+                log.range(1, 10_000).unwrap()
+            } else {
+                chains.chain_range(&t, 1, 10_000).unwrap()
+            }
+        };
+        let copied = read(&pg, &pg);
+        assert_eq!(copied, read(&sqlite, &sqlite), "{t}");
+        let keys = source.sealing.sealer(&t).keys();
+        let sealed: Vec<_> = copied.iter().filter_map(AuditEntry::envelope).collect();
+        assert_eq!(sealed.len(), 3, "{t}");
+        for envelope in sealed {
+            keys.dek.open_record(&keys.index, envelope).unwrap();
+        }
+        assert_eq!(rows.key_rows(&t).unwrap(), from.key_rows(&t).unwrap());
+    }
+}
+
+/// What is wrong with a tenant's keys is refused with the tenant's name, before a write.
+#[test]
+fn a_tenants_keys_are_checked_against_its_own_chain() {
+    let Some((config, _, dir)) = setup("a_tenants_keys_are_checked_against_its_own_chain") else {
+        return;
+    };
+    let source = sealed_store(dir);
+    let target = Target::new(&config);
+    let good = || Arc::new(Asked::default());
+    let try_copy = |sql: &str, code: &str| -> String {
+        let path = changed(&source.path, "changed.db", sql);
+        let r = source.import(&path, &target.config, good(), ImportOptions::default());
+        let why = refused(r, code);
+        assert_eq!((target.marker().as_str(), target.rows()), ("none", 0));
+        why
+    };
+    // The rows of `acme` are gone, and the default tenant's, under the same ids, are there.
+    let why = try_copy(
+        "DELETE FROM encryption_keys WHERE tenant = 'acme' AND purpose = 'dek'",
+        "key_row_missing",
+    );
+    assert!(why.contains("`dek-1` of tenant acme"), "{why}");
+    // The two tenants' rows changed places: each is a key of its id, and not of its chain.
+    let why = try_copy(
+        "UPDATE encryption_keys SET tenant = 'x' || tenant; \
+         UPDATE encryption_keys SET tenant = 'acme' WHERE tenant = 'xdefault'; \
+         UPDATE encryption_keys SET tenant = 'default' WHERE tenant = 'xacme'",
+        "key_commitment_mismatch",
+    );
+    assert!(why.contains("of tenant acme"), "{why}");
+    // Files made by hand, whose tables hold what SQLite would have refused.
+    let loose = |table: &str, then: &str| format!("{} {then}", unconstrained(table));
+    for (table, then, says) in [
+        (
+            "encryption_forget",
+            "UPDATE encryption_forget SET generation = 0",
+            "a generation below 1",
+        ),
+        (
+            "encryption_state",
+            "UPDATE encryption_state SET values_sealed_at = 'today'",
+            "values_sealed_at",
+        ),
+        (
+            "encryption_keys",
+            "INSERT INTO encryption_keys SELECT * FROM encryption_keys WHERE purpose = 'dek'",
+            "encryption_keys",
+        ),
+        (
+            "encryption_keys",
+            "UPDATE encryption_keys SET state = 'destroyed'",
+            "encryption_keys",
+        ),
+    ] {
+        let why = try_copy(&loose(table, then), "bad_value");
+        assert!(why.contains(table) && why.contains(says), "{why}");
+    }
+    // Key records that no row, or not the first record of the key, agrees with. Each is a clear
+    // record of the chain, and what it names is under no sealed record.
+    let try_record = |change: &dyn Fn(&mut EncryptionInfo), code: &str| -> String {
+        let at = time::OffsetDateTime::now_utc();
+        let path = changed(&source.path, "recorded.db", "");
+        attenuo_audit::read_as_sealed_build_for_tests(&path.to_string_lossy());
+        let log = SqliteAudit::open(&path).unwrap();
+        let [first, _] = source.sealing.sealer(&acme()).key_records(at);
+        let mut info = first.encryption.unwrap();
+        change(&mut info);
+        let subject = &first.originating_subject;
+        let record = key_record(&first.tool, info, subject, uuid::Uuid::new_v4(), at);
+        log.append_key_record(&acme(), record).unwrap();
+        drop(log);
+        let r = source.import(&path, &target.config, good(), ImportOptions::default());
+        let why = refused(r, code);
+        assert_eq!((target.marker().as_str(), target.rows()), ("none", 0));
+        why
+    };
+    let why = try_record(&|i| i.key_id = "ix-9".into(), "key_row_missing");
+    assert!(why.contains("index key `ix-9`"), "{why}");
+    assert!(why.contains("tenant acme has a record"), "{why}");
+    let why = try_record(&|i| i.commitment = "0".repeat(64), "key_record_mismatch");
+    assert!(why.contains("`ix-1` of tenant acme has two"), "{why}");
+    let refusing = Asked {
+        refuse: Some("acme/ix-1"),
+        ..Asked::default()
+    };
+    let r = source.import(
+        &source.path,
+        &target.config,
+        Arc::new(refusing),
+        ImportOptions::default(),
+    );
+    let why = refused(r, "key_not_unwrapped");
+    assert!(why.contains("index key `ix-1` of tenant acme"), "{why}");
+    assert_eq!(target.marker(), "none");
+}
+
+/// Each table of the keys is digested on both sides: a row another connection commits into it
+/// during the copy is `copy_differs`, and nothing of the copy is kept.
+#[test]
+fn a_row_more_in_a_table_of_the_keys_fails_the_copy() {
+    let Some((config, _, dir)) = setup("a_row_more_in_a_table_of_the_keys_fails_the_copy") else {
+        return;
+    };
+    let source = sealed_store(dir);
+    let target = Arc::new(Target::new(&config));
+    for (table, row) in [
+        (
+            "encryption_keys",
+            "(tenant, dek_id, purpose, kek_backend, kek_ref, kek_version, wrapped, commitment, \
+             state, created_at) VALUES ('planted', 'd', 'dek', 'file', 'r', 1, '\\x00', \
+             repeat('0', 64), 'active', '2026-01-01T00:00:00Z')",
+        ),
+        ("encryption_state", "(tenant) VALUES ('planted')"),
+        (
+            "encryption_forget",
+            "(tenant, generation) VALUES ('planted', 1)",
+        ),
+    ] {
+        let t = Arc::clone(&target);
+        let sql = format!(
+            "SELECT set_config('attenuo.tenant', 'planted', true); INSERT INTO {table} {row}"
+        );
+        // The trigger of `encryption_forget` was off for a moment, so the copy holds that
+        // table until it ends: its row is planted before the copy reaches it.
+        let at = if table == "encryption_forget" {
+            ImportStep::BudgetKeys
+        } else {
+            ImportStep::LeaseTables
+        };
+        let options = ImportOptions::default().on_step(move |step, _| {
+            if step == at {
+                t.batch(&sql).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        });
+        let err = source
+            .import(
+                &source.path,
+                &target.config,
+                Arc::new(Asked::default()),
+                options,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ImportError::Unfinished(_)), "{err:?}");
+        assert_eq!(err.code(), Some("copy_differs"), "{err}");
+        assert!(err.to_string().contains(table), "{err}");
+        assert_eq!((target.marker().as_str(), target.rows()), ("pending", 0));
+        // The planted row is the other connection's: it is taken away by hand.
+        target
+            .batch(&format!(
+                "ALTER TABLE {table} DISABLE TRIGGER USER; \
+                 SELECT set_config('attenuo.tenant', 'planted', true); DELETE FROM {table}; \
+                 ALTER TABLE {table} ENABLE TRIGGER USER"
+            ))
+            .unwrap();
+    }
+    source
+        .import(
+            &source.path,
+            &target.config,
+            Arc::new(Asked::default()),
+            ImportOptions::default(),
+        )
+        .expect("a run again finishes");
+    assert_eq!(target.marker(), "done");
+}
+
+/// A store without keys is copied by a build that reads sealed records as by one that does
+/// not: the same report, but for the time it took, and no word of the tables of the keys.
+#[test]
+fn a_store_without_keys_is_copied_as_before() {
+    let Some((config, issuer, dir)) = setup("a_store_without_keys_is_copied_as_before") else {
+        return;
+    };
+    let path = populated(dir.path(), &issuer, 40, 20);
+    let copy = |options: ImportOptions| {
+        let target = Target::new(&config);
+        let report = import_sqlite(&path, &target.config, &keys(&issuer), options).unwrap();
+        let mut report = serde_json::to_value(&report).unwrap();
+        report["schema"] = "".into();
+        report["copy_millis"] = 0.into();
+        report["leases"]["expire_within_estimate"] = 0.into();
+        let marker = target.text(
+            "SELECT value::json ->> 'tables_sha256' FROM audit_meta \
+             WHERE key = 'import_from_sqlite'",
+        );
+        assert_eq!(
+            target.text("SELECT value FROM audit_meta WHERE key = 'min_reader_version'"),
+            "1"
+        );
+        (report, marker)
+    };
+    let shipped = copy(ImportOptions::default());
+    let sealed = copy(ImportOptions::default().reading_for_tests(SEALED_READER_VERSION));
+    assert_eq!(shipped, sealed);
+    let members: Vec<&String> = shipped.0.as_object().unwrap().keys().collect();
+    assert_eq!(
+        members,
+        [
+            "bytes_copied",
+            "chains",
+            "copy_millis",
+            "dpop_max_iat",
+            "dry_run",
+            "head",
+            "leases",
+            "markers",
+            "not_copied",
+            "pruned_through",
+            "schema",
+            "schema_version",
+            "source",
+            "source_bytes",
+            "tables",
+            "tenancy",
+            "verify"
+        ]
+    );
+    let text = shipped.0.to_string();
+    assert!(!text.contains("encryption"), "{text}");
+}

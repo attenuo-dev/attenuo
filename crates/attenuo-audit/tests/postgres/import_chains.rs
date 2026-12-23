@@ -247,7 +247,7 @@ pub(crate) fn changed(path: &Path, name: &str, sql: &str) -> PathBuf {
 /// SQL that makes `table` again without any constraint of its own (no key, no `CHECK`, no
 /// collation), its rows kept: a file made by hand, whose tables hold what SQLite would have
 /// refused.
-fn unconstrained(table: &str) -> String {
+pub(crate) fn unconstrained(table: &str) -> String {
     format!(
         "CREATE TABLE loose AS SELECT * FROM {table}; DROP TABLE {table}; \
          ALTER TABLE loose RENAME TO {table};"

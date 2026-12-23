@@ -5,8 +5,8 @@
 //! **Who runs it.** The schema's owner (the migration login, a member of `attenuo_migrate`),
 //! as `attenuo store migrate` does, never the runtime login: the copy writes rows the runtime
 //! role may not write (the budget keys, `min_reader_version`'s neighbour the import marker,
-//! the identity sequences), and it turns one trigger off inside its transaction (below), which
-//! only the owner can. A login that is not a member of the owner of the audit tables is
+//! the identity sequences), and it turns a trigger off for a moment inside its transaction
+//! (below), which only the owner can. A login that is not a member of the owner of the audit tables is
 //! refused before anything is written.
 //!
 //! **The steps.**
@@ -14,7 +14,10 @@
 //! 1. The source: opened read-only under the single-writer fence and checked
 //!    ([`Source::open`]); then verified with the keys given (the server's JWKS, retired keys
 //!    too): the hash chain from genesis or from the newest anchor, every checkpoint and every
-//!    anchor. A source that does not verify is refused, and nothing is written.
+//!    anchor. A source that does not verify is refused, and nothing is written. The keys of a
+//!    source with customer-held encryption keys are checked here too, against its chains and
+//!    the KEK of the target's config (`import/keys.rs`). A build that does not read sealed
+//!    records, as every shipped one today, refuses such a source instead.
 //! 2. The target: the schema is at this build's version exactly, its triggers are all there
 //!    and enabled, its record format is this build's, and it is empty: no row in any table but
 //!    those the migration made, no leader ever (epoch 0), the generated budget keys. A table
@@ -24,14 +27,15 @@
 //!    takes it over (`format_verdict`), so a failed or interrupted import cannot be mistaken
 //!    for an empty store. A dry run writes no marker.
 //! 4. The copy, in one transaction, so it commits whole or not at all: the budget keys; the
-//!    audit head moved to the newest anchor's boundary (a pruned log); the checkpoint there;
+//!    encryption keys, when the source has any, since a sealed row goes in only under its key;
+//!    the audit head moved to the newest anchor's boundary (a pruned log); the checkpoint there;
 //!    the retained audit rows in seq order, a batch at a time, the head moved after each batch
 //!    and the deferred head checks run at once, so their queue stays small; the other
 //!    checkpoints; the anchors; the lease-store tables; the DPoP liveness marker; the export
 //!    cursors. Then, for a store tenancy was turned on for, each chain other than the default
 //!    with its export cursors and names, and the tenancy markers (`import/chains.rs`, which
 //!    also verifies each chain under its own keys before anything is written). Rows are
-//!    copied as stored: nothing is hashed or signed again, times and JSON stay text, BLOBs
+//!    copied as stored: nothing is hashed, signed, opened or sealed again, times and JSON stay text, BLOBs
 //!    become `bytea`. The audit rows go through the chain trigger, which checks each link and
 //!    hash again; the rows' epoch is 0 (no leader yet).
 //! 5. The check, in the same transaction: a digest of every copied table read back from
@@ -49,9 +53,11 @@
 //! that are there. So the copy turns that trigger off (`ALTER TABLE ... DISABLE TRIGGER`)
 //! for the anchors' insert only, and on again right after, in [`with_trigger_off`], the one
 //! place that does it; the same for the anchors of each tenant's own chain
-//! (`tenant_audit_anchors_insert`, one chain's insert at a time). `ALTER TABLE` is transactional in Postgres: if anything fails
-//! before the commit, the rollback undoes the `DISABLE` too, and the commit is reached only
-//! after every trigger was checked enabled again. The anchors were verified on the source
+//! (`tenant_audit_anchors_insert`, one chain's insert at a time), and the same for forget
+//! markers past 1 (`encryption_forget_changes`; `import/keys.rs` says why). `ALTER TABLE` is
+//! transactional in Postgres: if anything fails before the commit, the rollback undoes the
+//! `DISABLE` too, and the commit is reached only after every trigger was checked enabled
+//! again. The anchors were verified on the source
 //! (signatures, the chain of `previous_through_seq`, the newest one's checkpoint and prune
 //! record) and are verified again on the copy before the commit. No other trigger is touched
 //! (the anchors of a tenant's imported section go through their guard), and
@@ -65,7 +71,7 @@
 //! first node to start is the first leader. Rows below the newest anchor that a prune had not
 //! deleted yet are not retained and not copied. The schema version history is Postgres's own.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -77,11 +83,13 @@ use super::pool::{Deadline, PgConn};
 use super::{get, Connector, PostgresConfig, Tx};
 use crate::checkpoint::{verify_with_checkpoints, Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
+use crate::key_check::KeyCheck;
 use crate::log::{entry_from_columns, AuditEntry, EntryColumns, GENESIS_HASH};
 use crate::prune::StoredAnchor;
 use crate::sqlite::import_source::Source;
 
 mod chains;
+mod keys;
 
 pub use chains::{ChainKeys, ChainReport};
 
@@ -718,12 +726,52 @@ pub(crate) const CHAIN_TABLES: &[&str] = &[
 /// new store. The target must hold none, as every other table.
 pub(crate) const NOT_COPIED_TABLES: &[&str] = &["console_logins", "console_sessions"];
 
-/// The tables of customer-held encryption keys that both stores have (schema 21). The import
-/// copies none of them: a source file that holds a row of one, or an export cursor whose
-/// blind key is wrapped, is refused (`encryption`), and the target must hold none, as every
-/// other table.
+/// The tables of customer-held encryption keys that both stores have (schema 21). The target
+/// must hold no row of them, as of every other table. A build that does not read sealed
+/// records refuses a source that holds one (`encryption`); one that does copies them by
+/// [`ENCRYPTION_SPECS`], after the check of `import/keys.rs`.
 pub(crate) const ENCRYPTION_TABLES: &[&str] =
     &["encryption_keys", "encryption_state", "encryption_forget"];
+
+/// The columns of [`ENCRYPTION_TABLES`], in that order. Copied as stored: a wrapped key is
+/// never wrapped again on the way, and a time stays the text it is.
+pub(crate) const ENCRYPTION_SPECS: &[TableSpec] = &[
+    TableSpec {
+        name: "encryption_keys",
+        columns: &[
+            ("tenant", Text),
+            ("dek_id", Text),
+            ("purpose", Text),
+            ("kek_backend", Text),
+            ("kek_ref", Text),
+            ("kek_version", Int),
+            ("wrapped", Blob),
+            ("commitment", Text),
+            ("state", Text),
+            ("claimed_by", OptText),
+            ("claimed_epoch", OptInt),
+            ("created_at", Text),
+            ("retired_at", OptText),
+        ],
+        sqlite_order: "tenant, dek_id",
+        pg_order: "tenant COLLATE \"C\", dek_id COLLATE \"C\"",
+        overriding: false,
+    },
+    TableSpec {
+        name: "encryption_state",
+        columns: &[("tenant", Text), ("values_sealed_at", OptText)],
+        sqlite_order: "tenant",
+        pg_order: "tenant COLLATE \"C\"",
+        overriding: false,
+    },
+    TableSpec {
+        name: "encryption_forget",
+        columns: &[("tenant", Text), ("generation", Int)],
+        sqlite_order: "tenant",
+        pg_order: "tenant COLLATE \"C\"",
+        overriding: false,
+    },
+];
 
 /// Why an import did not happen.
 #[derive(Debug, thiserror::Error)]
@@ -835,6 +883,7 @@ pub struct ImportOptions {
     dry_run: bool,
     batch_rows: usize,
     chain_keys: ChainKeys,
+    key_check: Option<Arc<dyn KeyCheck>>,
     #[cfg(any(test, feature = "testing"))]
     hook: Option<StepHook>,
     /// Tests: the fault the copy's `COMMIT` meets.
@@ -858,6 +907,7 @@ impl Default for ImportOptions {
             dry_run: false,
             batch_rows: DEFAULT_BATCH_ROWS,
             chain_keys: ChainKeys::new(),
+            key_check: None,
             #[cfg(any(test, feature = "testing"))]
             hook: None,
             #[cfg(any(test, feature = "testing"))]
@@ -918,6 +968,15 @@ impl ImportOptions {
     /// source with such a chain and no keys for it is refused (`keys_missing`).
     pub fn chain_keys(mut self, keys: ChainKeys) -> Self {
         self.chain_keys = keys;
+        self
+    }
+
+    /// The check of the source's encryption keys against the KEK of the target's
+    /// `[encryption]` section; leave it out when the target's config has no such section. A
+    /// source that holds keys is then refused (`encryption_not_configured`). A build that does
+    /// not read sealed records refuses such a source in any case (`encryption`).
+    pub fn key_check(mut self, check: Arc<dyn KeyCheck>) -> Self {
+        self.key_check = Some(check);
         self
     }
 
@@ -1036,6 +1095,18 @@ const NOT_COPIED: &[&str] = &[
      operators sign in to the console again after the import",
 ];
 
+/// What a store without keys of its own leaves open when the target's config has
+/// `[encryption]`: the copy is as clear as the source, which the section does not change.
+const NOT_SEALED: &str = "encryption: the source holds no encryption keys, so everything was \
+     copied in the clear and stays clear until `attenuo store enable-encryption` is run on the \
+     target";
+
+fn not_copied(source: &Source, options: &ImportOptions) -> Vec<&'static str> {
+    let clear = options.key_check.is_some() && !source.encryption_rows;
+    let more = clear.then_some(NOT_SEALED);
+    NOT_COPIED.iter().copied().chain(more).collect()
+}
+
 /// The SQL of the inserts and the digest reads of [`TABLES`], made once.
 /// Each table's statements are its own text: the connection caches a prepared statement by
 /// its text, and a `FETCH` prepared for one table's columns does not read another's.
@@ -1055,6 +1126,7 @@ fn all_table_sql() -> &'static [(&'static str, String, Option<(String, String)>)
                 &TENANT_ANCHORS,
                 &TENANT_EXPORT_CURSORS,
             ])
+            .chain(ENCRYPTION_SPECS)
             .map(|t| {
                 let cols: Vec<String> = t.columns.iter().map(|(c, _)| format!("\"{c}\"")).collect();
                 let arrays: Vec<String> = t
@@ -1587,7 +1659,7 @@ pub fn import_sqlite(
     keys: &CheckpointKeys,
     mut options: ImportOptions,
 ) -> Result<ImportReport, ImportError> {
-    let source = Source::open(source, options.reader())?;
+    let source = Source::open_with_keys(source, options.reader())?;
     let report = source.verify(keys)?;
     if !report.ok {
         let mut why = Vec::new();
@@ -1621,6 +1693,8 @@ pub fn import_sqlite(
         now,
     )?;
     chains::prescan(&source, &plans, now)?;
+    // Before the target is connected to, so before the marker, and in a dry run too.
+    keys::check(&source, options.key_check.as_deref())?;
     let connector = Connector::new(target)?;
     let mut conn = connector.connect()?;
     let budget = target.io_timeout.max(Duration::from_secs(60));
@@ -2018,6 +2092,16 @@ fn copy(
             .partition(|c| c.seq <= source.floor);
         insert_checkpoints(&mut tx, &early, budget)?;
 
+        // The keys of what is sealed, before anything sealed under them; then the default
+        // chain's rows in the scope of `default`, as the store writes them: the chain trigger
+        // locks the key row of each sealed one, and no other scope can.
+        let encrypted = source.is_encrypted();
+        let mut key_digests = Vec::new();
+        if encrypted {
+            key_digests = keys::copy(source, &mut tx, rows, &mut bytes, budget)?;
+            tx.batch("SET LOCAL attenuo.tenant = 'default'")?;
+        }
+
         // The retained audit rows, a batch at a time, the head moved over each batch.
         let mut digest = Digester::new(AUDIT.name);
         let mut batch = Batch::new(&AUDIT);
@@ -2074,6 +2158,9 @@ fn copy(
         source.rows(&AUDIT, &mut audit_rows)?;
         flush(&mut tx, &mut batch, &last, &mut copied_rows, &mut bytes)?;
         options.step(ImportStep::AuditBatch(copied_rows), pid)?;
+        if encrypted {
+            tx.batch("SET LOCAL attenuo.tenant = ''")?;
+        }
         digests.push(digest.finish());
         match (&last, head) {
             (Some((s, h)), Some((hs, hh))) if u64::try_from(*s).ok() == Some(*hs) && h == hh => {}
@@ -2180,6 +2267,7 @@ fn copy(
             &mut digests,
         )?;
         let markers = chains::copy_markers(source, &mut tx)?;
+        digests.append(&mut key_digests);
 
         // Step 5: the check, read back from Postgres in the same transaction.
         let copy_report = check_copy(
@@ -2228,7 +2316,7 @@ fn copy(
             dpop_max_iat: source.dpop_max_iat.clone(),
             copy_millis: 0,
             leases,
-            not_copied: NOT_COPIED.to_vec(),
+            not_copied: not_copied(source, options),
             chains: chain_reports,
             tenancy: source.tenancy.as_ref().map(|t| t.as_str().to_owned()),
             markers,
@@ -2333,48 +2421,57 @@ fn with_anchor_trigger_off(
     budget: Duration,
     f: impl FnOnce(&mut Tx<'_>) -> Result<(), ImportError>,
 ) -> Result<(), ImportError> {
-    with_trigger_off(tx, budget, AnchorTrigger::Default, f)
+    with_trigger_off(tx, budget, GuardOff::Anchors, f)
 }
 
-/// The anchor insert triggers the copy turns off, each only around the insert of its anchors.
+/// The triggers the copy turns off, each only around the insert of the rows it would refuse.
 #[derive(Clone, Copy)]
-enum AnchorTrigger {
+enum GuardOff {
     /// `audit_anchors_insert`, for the anchors of the default chain.
-    Default,
+    Anchors,
     /// `tenant_audit_anchors_insert`, for the anchors of the chains of the tenants.
-    Tenant,
+    TenantAnchors,
+    /// `encryption_forget_changes`, for the forget markers past 1 (`import/keys.rs`).
+    Forget,
 }
 
-impl AnchorTrigger {
+impl GuardOff {
     /// The statements that turn it off and on, and the query that says it is on: each
     /// written out whole, so no table or trigger name is built at run time.
     fn statements(self) -> [&'static str; 3] {
         match self {
-            Self::Default => [
+            Self::Anchors => [
                 "ALTER TABLE audit_anchors DISABLE TRIGGER audit_anchors_insert",
                 "ALTER TABLE audit_anchors ENABLE TRIGGER audit_anchors_insert",
                 "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t \
                  WHERE t.tgrelid = to_regclass('audit_anchors') \
                  AND t.tgname = 'audit_anchors_insert' AND t.tgenabled IN ('O', 'A'))",
             ],
-            Self::Tenant => [
+            Self::TenantAnchors => [
                 "ALTER TABLE tenant_audit_anchors DISABLE TRIGGER tenant_audit_anchors_insert",
                 "ALTER TABLE tenant_audit_anchors ENABLE TRIGGER tenant_audit_anchors_insert",
                 "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t \
                  WHERE t.tgrelid = to_regclass('tenant_audit_anchors') \
                  AND t.tgname = 'tenant_audit_anchors_insert' AND t.tgenabled IN ('O', 'A'))",
             ],
+            Self::Forget => [
+                "ALTER TABLE encryption_forget DISABLE TRIGGER encryption_forget_changes",
+                "ALTER TABLE encryption_forget ENABLE TRIGGER encryption_forget_changes",
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t \
+                 WHERE t.tgrelid = to_regclass('encryption_forget') \
+                 AND t.tgname = 'encryption_forget_changes' AND t.tgenabled IN ('O', 'A'))",
+            ],
         }
     }
 }
 
-/// Turn the anchor insert trigger `trigger` off for `f` only, inside the copy's transaction.
+/// Turn the trigger `trigger` off for `f` only, inside the copy's transaction.
 /// The trigger is turned on again right after `f`, and checked on; when `f` or that fails, the
 /// error ends the copy and its rollback undoes the `DISABLE` with everything else.
 fn with_trigger_off(
     tx: &mut Tx<'_>,
     budget: Duration,
-    trigger: AnchorTrigger,
+    trigger: GuardOff,
     f: impl FnOnce(&mut Tx<'_>) -> Result<(), ImportError>,
 ) -> Result<(), ImportError> {
     let [off, on_again, is_on] = trigger.statements();
@@ -2386,7 +2483,7 @@ fn with_trigger_off(
     let on: bool = get(&tx.query_one(is_on, &[])?, 0)?;
     if !on {
         return Err(AuditError::Storage(
-            "the anchor insert trigger is not on again after the anchors' insert".into(),
+            "a trigger the import turned off is not on again after its insert".into(),
         )
         .into());
     }
@@ -2687,7 +2784,8 @@ fn check_copy(
             format!("the copy read back from Postgres differs from the source: {what}"),
         )
     };
-    for spec in TABLES.iter().chain([&AUDIT]) {
+    let encryption = ENCRYPTION_SPECS.iter().filter(|_| source.is_encrypted());
+    for spec in TABLES.iter().chain([&AUDIT]).chain(encryption) {
         let pg = pg_digest(tx, spec, budget)?;
         let src = digests
             .iter()
@@ -2824,6 +2922,17 @@ mod tests {
             &super::TENANT_EXPORT_CURSORS,
         ]) {
             assert!(reader_sql(spec).is_some(), "{}", spec.name);
+        }
+    }
+
+    /// Each table of the encryption keys has its columns, in the order `import/keys.rs` takes
+    /// them by, and its digest is read.
+    #[test]
+    fn every_table_of_the_encryption_keys_is_copied() {
+        let specs: Vec<_> = super::ENCRYPTION_SPECS.iter().map(|s| s.name).collect();
+        assert_eq!(specs, super::ENCRYPTION_TABLES);
+        for spec in super::ENCRYPTION_SPECS {
+            assert!(super::reader_sql(spec).is_some(), "{}", spec.name);
         }
     }
 

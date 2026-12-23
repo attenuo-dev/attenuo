@@ -41,6 +41,7 @@ pub mod enable;
 pub mod error;
 pub mod export;
 pub mod fsutil;
+pub mod key_check;
 pub mod key_rows;
 pub mod lease;
 pub mod log;
@@ -118,6 +119,7 @@ pub use export::{
     verify_export_with, Export, ExportChain, ExportFileReport, ExportHeader, ExportReport,
     LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3,
 };
+pub use key_check::{KeyCheck, KeyRefusal};
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use key_rows::SetValuesSealed;

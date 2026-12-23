@@ -48,7 +48,7 @@ const AFTER: usize = 15;
 /// opens it until the import finishes).
 pub(crate) struct Target {
     pub(crate) config: PostgresConfig,
-    dropper: PostgresLeaseStore,
+    pub(crate) dropper: PostgresLeaseStore,
 }
 
 impl Target {
