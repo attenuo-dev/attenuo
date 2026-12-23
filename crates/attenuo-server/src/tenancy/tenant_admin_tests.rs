@@ -1,6 +1,7 @@
 //! Every admin route of a tenant (`/t/{tenant}/admin/...`), each with real objects behind it: a
-//! lease, a decision that charged a run limit, a pending approval, records, a checkpoint and an
-//! export sink, the same in `alpha` and in `beta`. For each route of [`TENANT_ROUTES`]:
+//! lease, a decision that charged a run limit, a pending approval, records and a checkpoint, the
+//! same in `alpha` and in `beta`. Only `beta` has an export sink, and `alpha` has one record
+//! more. For each route of [`TENANT_ROUTES`]:
 //!
 //! - `alpha`'s admin on `beta`'s path gets the answer of a tenant that does not exist, and no
 //!   row of the store changes;
@@ -141,6 +142,15 @@ fn rows(file: &str, tenant: Option<&str>) -> BTreeMap<String, Vec<String>> {
     out
 }
 
+/// Whether the checkpoint `t`'s chain owes by now is stored: one at each multiple of the
+/// fixture's `checkpoint_every`, signed on a thread of its own.
+fn signed(t: &TenantState) -> bool {
+    let audit = &t.stores.audit;
+    let head = audit.head().unwrap().expect("records").seq;
+    let newest = audit.checkpoints_before(head + 1, 1).unwrap();
+    newest.first().is_some_and(|c| c.seq >= head - head % 4)
+}
+
 /// What `route`, asked by `beta`'s own admin for `beta`'s objects, must answer: whether the
 /// text `body` is it. `beta`'s chain, and no other, has `entries` records.
 fn is_betas_answer(method: &str, route: &str, body: &str, beta: &Objects, entries: u64) -> bool {
@@ -203,12 +213,7 @@ async fn each_admin_route_answers_its_own_tenant_and_nothing_of_it_to_another() 
     // The checkpoints that are due are signed, every record of `beta` is at its sink and the
     // cursor is stored: nothing writes on its own.
     until("the checkpoints", || {
-        let signed = &rows(&file, None)["tenant_checkpoints"];
-        ["alpha", "beta"].iter().all(|t| {
-            signed
-                .iter()
-                .any(|row| row.contains(&format!("Text(\"{t}\")")))
-        })
+        signed(&alpha_state) && signed(&beta_state)
     })
     .await;
     let head = beta_state
@@ -313,6 +318,7 @@ async fn each_admin_route_answers_its_own_tenant_and_nothing_of_it_to_another() 
         alpha.decision.clone(),
         alpha.approval.clone(),
     ];
+    until("alpha's checkpoint", || signed(&alpha_state)).await;
     let before = rows(&file, Some("alpha"));
     let mut wrong = Vec::new();
     for (method, route) in &routes {

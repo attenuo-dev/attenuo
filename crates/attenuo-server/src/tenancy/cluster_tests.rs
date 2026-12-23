@@ -1720,7 +1720,8 @@ async fn one_tenant_chain_behind_the_sink_refuses_the_takeover_and_the_start() {
     let chains = &["acme", "beta", "default"];
     for (t, signed) in chains.iter().zip(three_records_in(&a, chains).await) {
         let signed = signed.unwrap();
-        assert_eq!(signed.seq, 3);
+        // The enable wrote a record in the default chain too.
+        assert_eq!(signed.seq, if *t == "default" { 4 } else { 3 });
         reference.took(t, signed.seq).await;
     }
     // The sink holds a checkpoint of acme's chain that its database does not: acme's chain
