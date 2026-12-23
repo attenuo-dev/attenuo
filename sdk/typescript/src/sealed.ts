@@ -113,7 +113,7 @@ function isKeyInfo(v: JsonValue | undefined, uintAt: UintAt): v is Obj {
   const text = (x: JsonValue | undefined, form: RegExp): boolean => isStr(x) && form.test(x);
   const ref = v.kek_ref;
   return (
-    Object.keys(v).length === 7 &&
+    Object.keys(v).length === 8 &&
     text(v.key_id, KEY_ID) &&
     text(v.commitment, HEX_64) &&
     text(v.kek_backend, BACKEND) &&
@@ -125,7 +125,9 @@ function isKeyInfo(v: JsonValue | undefined, uintAt: UintAt): v is Obj {
     (v.kek_version as number) >= 1 &&
     (v.kek_version as number) < 2 ** 32 &&
     text(v.node, NODE) &&
-    uintAt(v, "epoch")
+    uintAt(v, "epoch") &&
+    isStr(v.made_at) &&
+    isTime(v.made_at)
   );
 }
 

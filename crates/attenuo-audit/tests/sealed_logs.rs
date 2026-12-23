@@ -138,7 +138,7 @@ impl Keys {
     }
 }
 
-fn info(key_id: &str, commitment: String) -> EncryptionInfo {
+fn info(key_id: &str, commitment: String, made_at: OffsetDateTime) -> EncryptionInfo {
     EncryptionInfo {
         key_id: key_id.to_owned(),
         commitment,
@@ -147,12 +147,13 @@ fn info(key_id: &str, commitment: String) -> EncryptionInfo {
         kek_version: 1,
         node: NODE.into(),
         epoch: 1,
+        made_at,
     }
 }
 
 /// The record of `dek` taken into use, as entry `n`.
 fn dek_record(dek: &SealingDek, n: u64) -> DecisionRecord {
-    let info = info(dek.id(), dek.commitment().to_string());
+    let info = info(dek.id(), dek.commitment().to_string(), at(n));
     key_record(
         DEK_CREATED_TOOL,
         info,
@@ -163,7 +164,7 @@ fn dek_record(dek: &SealingDek, n: u64) -> DecisionRecord {
 }
 
 fn index_record(index: &IndexKey, n: u64) -> DecisionRecord {
-    let info = info(index.id(), index.commitment().to_string());
+    let info = info(index.id(), index.commitment().to_string(), at(n));
     key_record(
         INDEX_KEY_CREATED_TOOL,
         info,
@@ -609,6 +610,11 @@ fn clear_records() -> Vec<(String, Value, bool)> {
         true,
     );
     push(
+        "a key record written again after its key went into use",
+        key(&[("/encryption/made_at", json!("2026-11-01T09:00:00.25Z"))]),
+        true,
+    );
+    push(
         "a denied exchange with no key",
         edit(&denied, &[("/kind", json!("exchange"))]),
         true,
@@ -736,6 +742,26 @@ fn clear_records() -> Vec<(String, Value, bool)> {
             "an epoch past what every reader holds",
             "/encryption/epoch",
             json!(9_007_199_254_740_992_u64),
+        ),
+        (
+            "no time its key was made",
+            "/encryption/made_at",
+            Value::Null,
+        ),
+        (
+            "a time its key was made in another spelling",
+            "/encryption/made_at",
+            json!("2026-11-01T09:00:00+00:00"),
+        ),
+        (
+            "a day no month has as the time its key was made",
+            "/encryption/made_at",
+            json!("2026-11-31T09:00:00Z"),
+        ),
+        (
+            "a number as the time its key was made",
+            "/encryption/made_at",
+            json!(1),
         ),
     ] {
         push(
@@ -973,12 +999,14 @@ fn a_clear_record_after_a_sealed_one_is_of_a_fixed_form() {
         .map(|e| serde_json::to_value(e).unwrap())
         .collect();
     let mut seen = (0, 0);
+    let mut undecoded = Vec::new();
     for (name, record, may) in clear_records() {
         let mut entries = sealed.clone();
         entries.push(entry(4, log.hash(3), &record));
-        // A key record without a member does not decode at all.
+        // A key record without a member, or with one that is no such value, does not decode
+        // at all.
         let Ok(r) = run(&entries) else {
-            assert_eq!(name, "a key record with no node");
+            undecoded.push(name);
             continue;
         };
         assert_eq!(r.report.ok, may, "{name}");
@@ -996,6 +1024,15 @@ fn a_clear_record_after_a_sealed_one_is_of_a_fixed_form() {
         }
     }
     assert!(seen.0 >= 9 && seen.1 >= 50, "{seen:?}");
+    assert_eq!(
+        undecoded,
+        [
+            "a key record with no node",
+            "a key record with no time its key was made",
+            "a key record with a day no month has as the time its key was made",
+            "a key record with a number as the time its key was made",
+        ]
+    );
 }
 
 /// The rule holds over a whole log, not for the entry right after a sealed one only.

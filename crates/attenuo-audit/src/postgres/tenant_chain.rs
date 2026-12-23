@@ -43,7 +43,7 @@ use super::trust::{self, Trust};
 use super::{big, get, limit, PostgresLeaseStore, Tx};
 use crate::chain::{ChainMeta, ChainRef, CHAIN_GENESIS_VERSION};
 use crate::chain_engine::{
-    self, ChainTx, CheckpointTx, CommitFailure, Committed, ImportedBy, Uncertain,
+    self, ChainTx, CheckpointTx, CommitFailure, Committed, ImportedBy, Item, Uncertain,
 };
 use crate::chains::{
     check_import, signed_floor, stamped, tenant_chain, AuditChainsIn, ChainImport,
@@ -441,7 +441,7 @@ impl Inner {
         &self,
         chain: &ChainRef,
         tenant: &TenantId,
-        records: Vec<DecisionRecord>,
+        records: Vec<Item>,
         slack: bool,
     ) -> Committed {
         let inner = self;
@@ -492,13 +492,13 @@ impl Inner {
         let mut records = Some(records);
         let body =
             (|| -> Result<(super::pending::Drained, chain_engine::Appended), CommitFailure> {
-                let not = |e: AuditError, r: &mut Option<Vec<DecisionRecord>>| {
+                let not = |e: AuditError, r: &mut Option<Vec<Item>>| {
                     CommitFailure::NotCommitted(e, r.take().unwrap_or_default())
                 };
                 // The lock of the chain's head not granted in time (held by another node, or
                 // by a slack batch) is the chain being busy: `Overloaded`, a 503. Any other
                 // lock timeout (the fence's epoch row, during a takeover) stays a store fault.
-                let busy = |e: AuditError, r: &mut Option<Vec<DecisionRecord>>| {
+                let busy = |e: AuditError, r: &mut Option<Vec<Item>>| {
                     not(super::busy_if_lock_timeout(e), r)
                 };
                 store
@@ -519,8 +519,9 @@ impl Inner {
                     .check_head_chain(tenant, (head.0, &head.1))
                     .map_err(|e| not(e, &mut records))?;
                 // The tenant's pending records first, into its own chain only (schema 15).
-                let drained =
-                    super::pending::drain_in(&mut ctx, every).map_err(|e| not(e, &mut records))?;
+                let sealed = inner.sealing.sealer(chain).is_some();
+                let drained = super::pending::drain_in(&mut ctx, every, sealed)
+                    .map_err(|e| not(e, &mut records))?;
                 let appended = chain_engine::append_in(
                     &mut ctx,
                     records.take().unwrap_or_default(),
@@ -528,23 +529,17 @@ impl Inner {
                     slack,
                 )
                 .map_err(CommitFailure::from)?;
-                let back = |appended: chain_engine::Appended| {
-                    let mut r: Vec<DecisionRecord> =
-                        appended.entries.into_iter().map(|e| e.record).collect();
-                    r.extend(appended.rest);
-                    r
-                };
                 if let Err(e) = ctx.flush() {
-                    return Err(CommitFailure::NotCommitted(e, back(appended)));
+                    return Err(CommitFailure::NotCommitted(e, appended.into_items()));
                 }
                 if let Err(e) = super::pending::delete_drained(&mut ctx, &drained.ids) {
-                    return Err(CommitFailure::NotCommitted(e, back(appended)));
+                    return Err(CommitFailure::NotCommitted(e, appended.into_items()));
                 }
                 if !store.leader_fence().admitted_here() {
                     let e = AuditError::LeaderFenced {
                         epoch: store.leader_fence().held_epoch(),
                     };
-                    return Err(CommitFailure::NotCommitted(e, back(appended)));
+                    return Err(CommitFailure::NotCommitted(e, appended.into_items()));
                 }
                 Ok((drained, appended))
             })();
@@ -559,7 +554,11 @@ impl Inner {
             let _ = PostgresLeaseStore::finish(&mut tx, "ROLLBACK");
             return Ok((appended.entries, appended.rest));
         }
-        let (left_open, error) = match inner.send_commit(&mut tx, None) {
+        #[cfg(any(test, feature = "testing"))]
+        let fault = inner.tenant_commit_fault(&mut tx, tenant);
+        #[cfg(not(any(test, feature = "testing")))]
+        let fault = None;
+        let (left_open, error) = match inner.send_commit(&mut tx, fault) {
             Ok(()) => {
                 drop(tx);
                 drop(conn);
@@ -1398,6 +1397,9 @@ impl AuditChainsIn for PostgresAudit {
         // (`commit_tenant`), so the appends of one chain that wait on its head hold at most
         // that bound of the pool.
         let _held = self.inner.shares.hold(&chain, opts.slack)?;
+        // Sealed before the chain's turn, a place or a connection is taken, as an append to the
+        // default chain.
+        let record = self.inner.sealing.item(&chain, record)?;
         let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
         let mut out = chain_engine::append_batch(
             vec![record],

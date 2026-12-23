@@ -2,7 +2,8 @@
 //! rows of the golden sealed logs (`testdata/sealed-logs/`), in the default chain and in a
 //! tenant's. They read, verify and export as the files say; a column that is not its
 //! envelope's header is a corrupt entry; and the signer signs over no sealed entry, which
-//! nothing opens yet, nor is a chain that holds one pruned. The rows are put in with plain SQL, as no store writes a sealed row yet.
+//! nothing opens yet, nor is a chain that holds one pruned. The rows are put in with plain SQL:
+//! the files hold rows that no store would write.
 
 mod common;
 
@@ -606,6 +607,7 @@ fn full_record() -> DecisionRecord {
             kek_version: 1,
             node: text(),
             epoch: 1,
+            made_at: t0(),
         }),
     }
 }
@@ -676,6 +678,7 @@ const RECORD_MEMBERS: &[&str] = &[
     "encryption.kek_ref",
     "encryption.kek_version",
     "encryption.key_id",
+    "encryption.made_at",
     "encryption.node",
     "id",
     "id_jag_ceiling",
