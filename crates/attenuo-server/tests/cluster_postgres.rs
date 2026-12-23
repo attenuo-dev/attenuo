@@ -3623,6 +3623,7 @@ async fn a_node_whose_files_are_in_error_reports_every_set_as_drift() {
     };
     let (config, policies) = (db.path("attenuo.toml"), db.path("policies.cedar"));
     let good = std::fs::read_to_string(&config).unwrap();
+    let sets = attenuo_server::cluster_status::SETS;
     std::fs::write(&config, "not a config").unwrap();
     assert_eq!(shows(&b, true, &[]).await, Value::Null);
     std::fs::write(&config, &good).unwrap();
@@ -3633,15 +3634,28 @@ async fn a_node_whose_files_are_in_error_reports_every_set_as_drift() {
         assert_eq!(shows(node, false, &[]).await, true);
         // A file that a reload would refuse, then one that is gone.
         std::fs::write(&config, "not a config").unwrap();
-        let sets = &attenuo_server::cluster_status::SETS;
-        assert_eq!(shows(node, true, sets).await, false);
+        assert_eq!(shows(node, true, &sets).await, false);
         std::fs::write(&config, &good).unwrap();
         let text = std::fs::read_to_string(&policies).unwrap();
         std::fs::remove_file(&policies).unwrap();
-        assert_eq!(shows(node, true, sets).await, false);
+        assert_eq!(shows(node, true, &sets).await, false);
         std::fs::write(&policies, text).unwrap();
         assert_eq!(shows(node, false, &[]).await, true);
     }
+    // The digests in force cannot be read: what differs is not known, so the gauges stay.
+    let rename = |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        db.admin.execute_batch(&sql).unwrap();
+    };
+    std::fs::write(&config, "not a config").unwrap();
+    assert_eq!(shows(&b, true, &sets).await, false);
+    std::fs::write(&config, &good).unwrap();
+    rename("cluster_in_force", "cluster_in_force_away");
+    let state = b.state.as_ref().unwrap();
+    let _ = attenuo_server::cluster_status::report_now(state).await;
+    assert_eq!(drift_gauges(&b), sets.len());
+    rename("cluster_in_force_away", "cluster_in_force");
+    assert_eq!(shows(&b, false, &[]).await, true);
 }
 
 /// With the key in Vault (`[issuer.vault]`) a node does not read its keys for a report: the

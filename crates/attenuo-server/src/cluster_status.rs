@@ -3334,8 +3334,9 @@ fn as_leader(
     issuer: Option<attenuo_audit::CheckpointKeys>,
     platform: Option<&attenuo_audit::CheckpointKeys>,
 ) -> Result<Option<(Judged, attenuo_audit::CheckpointKeys)>, attenuo_audit::AuditError> {
-    // A takeover not finished has the keys it had as a standby.
-    if state.leadership.serving().is_none() {
+    // `None` too while a takeover is not finished: it has the keys it had as a standby.
+    let serving = state.leadership.serving();
+    if serving.is_none() {
         return Ok(None);
     }
     let Some(store) = state.leadership.cluster_store() else {
@@ -3356,7 +3357,7 @@ fn as_leader(
         .as_ref()
         .map(|row| check_in_force_with(state, row, &issuer, platform).is_ok());
     // Asked again after the reads: a later leader may have written what they found.
-    if state.leadership.serving().is_none() {
+    if state.leadership.serving() != serving {
         return Ok(None);
     }
     let judged = Judged {
@@ -3371,9 +3372,10 @@ fn as_leader(
 /// What this node says of itself in `cluster_nodes`, and the drift it found: the digests of
 /// its files and of what it holds in memory, the sets whose files differ from the digests in
 /// force (every set it has in memory when its files cannot be read or a reload would refuse
-/// them: it would not take over), and its clock gap.
+/// them: it would not take over), and its clock gap. No drift found (`None`) when the store did
+/// not give the digests in force: it is not known.
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-async fn own_report(state: &Arc<AppState>) -> (Value, Vec<String>) {
+async fn own_report(state: &Arc<AppState>) -> (Value, Option<Vec<String>>) {
     #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
     let mut files = on_disk(state).await;
     let memory = in_memory(state);
@@ -3386,35 +3388,39 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Vec<String>) {
                 .transpose()
         })
         .await
-        .ok()
-        .flatten()
-        .flatten();
+        .map(Option::flatten);
     #[cfg(not(feature = "postgres"))]
     let in_force: Option<()> = None;
     #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
-    let mut drift = Vec::new();
+    let mut drift = Some(Vec::new());
     #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
     let mut verified: Option<bool> = None;
     #[cfg(feature = "postgres")]
-    match (&mut files, in_force) {
-        (_, None) => {}
-        (Err(_), Some(_)) => {
+    let judged = match (&mut files, in_force) {
+        (_, Ok(None)) => Ok(()),
+        (_, Err(e)) => Err(e),
+        (Err(_), Ok(Some(_))) => {
             verified = Some(false);
-            drift = memory.all_sets();
+            drift = Some(memory.all_sets());
+            Ok(())
         }
         // Under the keys the files hold now, the platform key's too: a standby does not
         // reload, and a leader's rotation signs the record with the new key.
-        (Ok(f), in_force) => {
-            if let Ok(Judged {
-                in_force: Some(row),
-                verified: judged,
-                ..
-            }) = judge(state, f, in_force, Vec::new()).await
-            {
-                verified = judged;
-                drift = f.drift_from(Digests::parse(&row.digests).as_ref(), verified);
+        (Ok(f), Ok(in_force)) => judge(state, f, in_force, Vec::new()).await.map(|judged| {
+            verified = judged.verified;
+            if let Some(row) = judged.in_force {
+                drift = Some(f.drift_from(Digests::parse(&row.digests).as_ref(), verified));
             }
-        }
+        }),
+    };
+    #[cfg(feature = "postgres")]
+    if let Err(e) = judged {
+        tracing::warn!(
+            error = %e,
+            "the digests in force could not be read: whether this node's files differ from them \
+             is not known"
+        );
+        drift = None;
     }
     #[cfg(not(feature = "postgres"))]
     let _ = &in_force;
@@ -3428,7 +3434,7 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Vec<String>) {
             "combined": memory.combined(),
             "tls_certificate": own_certificate(state),
         },
-        "drift": drift,
+        "drift": drift.as_deref().unwrap_or_default(),
         "in_force_verified": verified,
         "in_force_unrecorded": state
             .leadership
@@ -3473,13 +3479,22 @@ pub async fn report_now(state: &Arc<AppState>) -> Result<(), String> {
         }
         record_in_force_again(state).await;
         let (report, drift) = own_report(state).await;
-        set_drift(&state.leadership.counters(), &drift);
+        // Not known: the gauges stay as they were.
+        if let Some(drift) = &drift {
+            set_drift(&state.leadership.counters(), drift);
+        }
+        let drift = drift.unwrap_or_default();
         if let (Some(error), false) = (report["files"]["error"].as_str(), drift.is_empty()) {
             tracing::warn!(
                 error,
                 differing = %drift.join(", "),
                 "this node's files cannot be read, or a reload would refuse them: every set \
                  counts as different from the digests in force, and it would not take over"
+            );
+        } else if report["in_force_verified"] == json!(false) {
+            tracing::warn!(
+                "the newest record of the digests in force does not verify under this node's \
+                 keys: every set counts as different, and it would not take over"
             );
         } else if !drift.is_empty() {
             tracing::warn!(
