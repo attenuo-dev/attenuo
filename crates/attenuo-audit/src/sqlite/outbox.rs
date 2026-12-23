@@ -32,6 +32,7 @@ use time::OffsetDateTime;
 
 use super::SqliteLeaseStore;
 use crate::error::AuditError;
+use crate::sealed_rows::open_notices;
 use attenuo_core::TenantId;
 
 /// Part of schema version 1 (migration 1, see `migrations.rs`).
@@ -99,6 +100,21 @@ fn outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxNotice> {
     })
 }
 
+/// The tenant a stored row names.
+fn stored_tenant(name: &str) -> Result<TenantId, AuditError> {
+    let default = TenantId::default_tenant();
+    if default.as_str() == name {
+        return Ok(default);
+    }
+    TenantId::parse(name)
+        .map_err(|e| AuditError::Storage(format!("a notice names the tenant `{name}`: {e}")))
+}
+
+/// The same with the row's `tenant` after it.
+fn outbox_row_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, OutboxNotice)> {
+    Ok((r.get(6)?, outbox_row(r)?))
+}
+
 const OPEN: &str = "delivered_at IS NULL AND given_up_at IS NULL";
 
 /// Rows whose `kind` starts with the bound parameter `?N` (an empty prefix matches every row).
@@ -114,22 +130,25 @@ impl crate::store::NoticeOutboxIn for SqliteLeaseStore {
         n: NewNotice<'_>,
         now: OffsetDateTime,
     ) -> Result<Option<i64>, AuditError> {
-        let _gate = self.gate.hold();
-        let conn = self.conn.lock()?;
-        let added = conn.execute(
-            "INSERT OR IGNORE INTO notice_outbox \
-             (event_id, kind, approval_id, body, created_at, tenant) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                n.event_id,
-                n.kind,
-                n.approval_id,
-                n.body,
-                ms(now),
-                tenant.as_str()
-            ],
-        )?;
-        Ok((added == 1).then(|| conn.last_insert_rowid()))
+        self.sealing_write(tenant, |w| {
+            let body = w.notice_body(n.event_id, n.body)?;
+            let _gate = self.gate.hold();
+            let conn = self.conn.lock()?;
+            let added = conn.execute(
+                "INSERT OR IGNORE INTO notice_outbox \
+                 (event_id, kind, approval_id, body, created_at, tenant) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    n.event_id,
+                    n.kind,
+                    n.approval_id,
+                    body,
+                    ms(now),
+                    tenant.as_str()
+                ],
+            )?;
+            Ok((added == 1).then(|| conn.last_insert_rowid()))
+        })
     }
 
     fn outbox_open_between_of(
@@ -140,19 +159,22 @@ impl crate::store::NoticeOutboxIn for SqliteLeaseStore {
         through: i64,
         limit: usize,
     ) -> Result<Vec<OutboxNotice>, AuditError> {
-        let conn = self.conn.lock()?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT id, event_id, kind, approval_id, body, attempts FROM notice_outbox \
-             WHERE {OPEN} AND id > ?1 AND id <= ?2 AND {} AND tenant = ?5 \
-             ORDER BY id LIMIT ?3",
-            of_kind(4)
-        ))?;
-        let rows = stmt.query_map(
-            params![after, through, limit, prefix, tenant.as_str()],
-            outbox_row,
-        )?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let rows: Vec<OutboxNotice> = {
+            let conn = self.conn.lock()?;
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT id, event_id, kind, approval_id, body, attempts FROM notice_outbox \
+                 WHERE {OPEN} AND id > ?1 AND id <= ?2 AND {} AND tenant = ?5 \
+                 ORDER BY id LIMIT ?3",
+                of_kind(4)
+            ))?;
+            let rows = stmt.query_map(
+                params![after, through, limit, prefix, tenant.as_str()],
+                outbox_row,
+            )?;
+            rows.collect::<Result<_, _>>()?
+        };
+        open_notices(rows, || self.values(tenant))
     }
 
     fn outbox_last_open_id_of(
@@ -253,11 +275,14 @@ impl SqliteLeaseStore {
         let conn = self.conn.lock()?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT id, event_id, kind, approval_id, body, attempts FROM notice_outbox \
+            "SELECT id, event_id, kind, approval_id, body, attempts, tenant FROM notice_outbox \
              WHERE {OPEN} ORDER BY id LIMIT ?1"
         ))?;
-        let rows = stmt.query_map([limit], outbox_row)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let rows = stmt.query_map([limit], outbox_row_of)?;
+        let rows = rows.collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        drop(conn);
+        self.open_each_tenants(rows)
     }
 
     /// The row id of the newest open notice, or `None` when none is open. An open row is
@@ -312,11 +337,27 @@ impl SqliteLeaseStore {
         let conn = self.conn.lock()?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT id, event_id, kind, approval_id, body, attempts FROM notice_outbox \
+            "SELECT id, event_id, kind, approval_id, body, attempts, tenant FROM notice_outbox \
              WHERE {OPEN} AND id > ?1 AND id <= ?2 ORDER BY id LIMIT ?3"
         ))?;
-        let rows = stmt.query_map(params![after, through, limit], outbox_row)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let rows = stmt.query_map(params![after, through, limit], outbox_row_of)?;
+        let rows = rows.collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        drop(conn);
+        self.open_each_tenants(rows)
+    }
+
+    /// Open the bodies of `rows`, each with the keys of its own tenant.
+    fn open_each_tenants(
+        &self,
+        rows: Vec<(String, OutboxNotice)>,
+    ) -> Result<Vec<OutboxNotice>, AuditError> {
+        let mut out = Vec::with_capacity(rows.len());
+        for (tenant, row) in rows {
+            let tenant = stored_tenant(&tenant)?;
+            out.extend(open_notices(vec![row], || self.values(&tenant))?);
+        }
+        Ok(out)
     }
 
     fn outbox_settle(

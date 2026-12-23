@@ -29,6 +29,8 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../logs/mod.rs"]
+mod logs;
 
 mod cases;
 mod coverage;
@@ -36,6 +38,7 @@ mod differences;
 mod factory;
 mod harness;
 mod postgres;
+mod sealing;
 mod skips;
 mod support;
 
@@ -52,6 +55,7 @@ pub struct Case {
 /// lacks must be listed there for `f`; a listed case whose needs `f` meets fails, so the list
 /// cannot go stale.
 pub fn run(f: &dyn Factory, case: &Case) {
+    factory::RUNNING.set(case.name);
     let missing: Vec<Cap> = case.needs.iter().copied().filter(|c| !f.has(*c)).collect();
     if missing.is_empty() && f.tenant_run() {
         if let Some(reason) = skips::tenant_reason(f.name(), case.name) {
@@ -391,6 +395,12 @@ with_cases!(backend_tests sqlite_memory, factory::SqliteMemory);
 with_cases!(backend_tests memory_other_tenant, factory::OtherTenant(factory::Memory));
 with_cases!(backend_tests sqlite_other_tenant, factory::OtherTenant(factory::Sqlite));
 with_cases!(backend_tests sqlite_memory_other_tenant, factory::OtherTenant(factory::SqliteMemory));
+// And again, both runs, with every value of both tenants sealed under customer-held keys
+// (ADR-0040 section 6). The Postgres backend makes the same runs.
+with_cases!(backend_tests sqlite_sealed, factory::Sealed(factory::Sqlite));
+with_cases!(backend_tests sqlite_memory_sealed, factory::Sealed(factory::SqliteMemory));
+with_cases!(backend_tests sqlite_sealed_other_tenant, factory::OtherTenant(factory::Sealed(factory::Sqlite)));
+with_cases!(backend_tests sqlite_memory_sealed_other_tenant, factory::OtherTenant(factory::Sealed(factory::SqliteMemory)));
 with_cases!(case_table);
 
 /// `run` runs the case it is given: a case that fails fails through `run`, on every backend

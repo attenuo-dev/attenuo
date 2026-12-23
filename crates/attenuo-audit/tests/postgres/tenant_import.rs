@@ -1219,6 +1219,43 @@ fn a_source_that_served_tenants_is_refused() {
     }
 }
 
+/// A source with a row of customer-held encryption keys is refused, before a value of it is
+/// copied: its values can be sealed under keys the target does not have.
+#[test]
+fn a_source_with_encryption_keys_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let key = crate::import_chains::changed(
+        &source,
+        "key.db",
+        "INSERT INTO encryption_keys (tenant, dek_id, purpose, kek_backend, kek_ref, \
+         kek_version, wrapped, commitment, state, created_at) VALUES ('default', 'd1', \
+         'dek', 'file', 'r', 1, x'00', printf('%064d', 0), 'active', \
+         '2026-01-01T00:00:00Z')",
+    );
+    let sealed = crate::import_chains::changed(
+        &source,
+        "sealed.db",
+        "INSERT INTO encryption_state (tenant, values_sealed_at) \
+         VALUES ('default', '2026-01-01T00:00:00Z')",
+    );
+    for side in sides("a_source_with_encryption_keys_is_refused", dir.path(), &k) {
+        let before = side.state();
+        for (file, table) in [(&key, "encryption_keys"), (&sealed, "encryption_state")] {
+            let why = refused_clean(
+                &side,
+                &before,
+                file,
+                tenant_import(side.target(), &ask("gamma", file, &[&src_key])),
+                "encryption",
+            );
+            assert!(why.contains(table), "{why}");
+        }
+    }
+}
+
 /// The keys given must name every key that signed a retained checkpoint or anchor, and hold
 /// public keys only; the chain must verify under them.
 #[test]

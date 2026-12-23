@@ -28,7 +28,7 @@ fn id(s: &str) -> LeaseId {
     LeaseId::new(s)
 }
 
-fn approval(n: u32) -> Approval {
+pub(crate) fn approval(n: u32) -> Approval {
     Approval {
         id: format!("00000000-0000-4000-8000-{n:012}"),
         chain_id: id("l1"),
@@ -52,7 +52,7 @@ fn approval(n: u32) -> Approval {
     }
 }
 
-fn approver() -> Approver {
+pub(crate) fn approver() -> Approver {
     Approver {
         subject: "alice".into(),
         method: ApprovalMethod::IdToken,

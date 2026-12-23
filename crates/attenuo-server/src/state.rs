@@ -3226,7 +3226,7 @@ fn open_storage(
         }
         watch_append_shedding(&wal_metrics, &audit);
         watch_db_size(&wal_metrics, &audit);
-        let leases: Arc<dyn ServerStore> = Arc::new(SqliteLeaseStore::open_in_memory()?);
+        let leases = server_store(SqliteLeaseStore::open_in_memory()?);
         let audit: Arc<dyn AuditStore> = audit;
         let recorded = two_step(&audit, &leases);
         return Ok((audit, leases, recorded, StoreRelease::new(None), leadership));
@@ -3319,10 +3319,31 @@ fn open_storage(
         schema_version = schema.version,
         "audit store opened (WAL)"
     );
-    let leases: Arc<dyn ServerStore> = Arc::new(leases);
+    let leases = server_store(leases);
     let audit: Arc<dyn AuditStore> = audit;
     let recorded = two_step(&audit, &leases);
     Ok((audit, leases, recorded, release, leadership))
+}
+
+/// The SQLite lease store as the server shares it.
+fn server_store(leases: SqliteLeaseStore) -> Arc<dyn ServerStore> {
+    #[cfg(test)]
+    if let Some(share) = SHARE_FOR_TESTS.take() {
+        return share(leases);
+    }
+    Arc::new(leases)
+}
+
+/// Tests: how a store is shared, given the store as it was opened.
+#[cfg(test)]
+pub(crate) type ShareStore = Box<dyn FnOnce(SqliteLeaseStore) -> Arc<dyn ServerStore>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how the next lease store opened on this thread is shared, so that a test can
+    /// seal its values: `[encryption]` is refused at start (`crate::encryption::store_tests`).
+    pub(crate) static SHARE_FOR_TESTS: std::cell::Cell<Option<ShareStore>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The Postgres stores of a node with a leader lease of `leader` (ADR-0037 section 2): the

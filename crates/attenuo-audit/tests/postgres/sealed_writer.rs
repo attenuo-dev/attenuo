@@ -7,10 +7,12 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use attenuo_audit::record_seal::testing::unavailable;
+use attenuo_audit::seal::SEALED_VALUE_V1;
+use attenuo_audit::value_seal::testing::{unavailable as value_unavailable, TestSealing};
 use attenuo_audit::{
-    canonical_record_json, ordinary_tail_limit, slack_tail_limit, AuditChainsIn, AuditError,
-    AuditSink, KeyRowsIn, LeaseRegistryIn, PendingRecordsIn, PostgresAudit, RecordedChangesIn,
-    SealingFault,
+    canonical_record_json, ordinary_tail_limit, slack_tail_limit, ApprovalState, ApprovalStoreIn,
+    AuditChainsIn, AuditError, AuditSink, KeyRowsIn, LeaseRegistryIn, PendingRecordsIn,
+    PostgresAudit, PostgresLeaseStore, RecordedChangesIn, SealingFault,
 };
 use attenuo_core::{LeaseId, TenantId};
 use time::Duration;
@@ -27,6 +29,8 @@ use crate::common::searching::{
     a_sealed_chain_is_searched_as_a_clear_one, a_search_without_its_keys_fails,
 };
 use crate::common::{record, t0};
+use crate::logs::logged;
+use crate::recorded::{approval, approver};
 use crate::tenant_chain::ready;
 use crate::Schema;
 
@@ -208,6 +212,110 @@ fn a_change_units_records_are_sealed() {
 fn pending(schema: &Schema, t: &TenantId) -> i64 {
     let count = format!("SELECT count(*) FROM audit_pending WHERE tenant = '{t}'");
     schema.admin.with_raw_tx(|tx| tx.value_i64(&count)).unwrap()
+}
+
+/// With the tenant's values sealed as well, a change unit and a write with a pending record
+/// seal both what they store and their records. The unit asks for the keys of each before its
+/// transaction begins, so one connection and one place of the tenant's share are enough. A
+/// revocation whose record cannot be sealed applies nothing, and is not refused when it is made
+/// alone: only the text of its reason is then missing.
+#[test]
+fn values_and_records_are_sealed_together() {
+    let test = "values_and_records_are_sealed_together";
+    let Some(schema) = ready(test) else {
+        return;
+    };
+    raise_gate(&schema);
+    let mut config = schema.config.clone();
+    config.pool_size = 1;
+    let values = Arc::new(TestSealing::default());
+    let log = PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_value_sealing(values.clone())
+        .with_drain_interval(StdDuration::from_secs(3600));
+    log.chain_shares().set(&acme(), 1);
+    let s = sealed(&schema, log);
+    let store = PostgresLeaseStore::open(&config, &schema.fence)
+        .unwrap()
+        .with_value_sealing(values.clone());
+    let stored = |id: &LeaseId| {
+        let of = format!("FROM leases WHERE id = '{}'", id.0);
+        let is = |what: &str| {
+            let query = format!("SELECT count(*) {of} AND revoke_reason {what}");
+            schema.admin.with_raw_tx(|tx| tx.value_i64(&query)).unwrap() == 1
+        };
+        let sealed = is(&format!("LIKE '%{SEALED_VALUE_V1}%'"));
+        assert!(sealed || is("IS NULL"), "a clear reason");
+        sealed
+    };
+    for (n, t) in (1..).zip(encrypted()) {
+        let [unit_made, pending_made, alone] =
+            ["unit", "pending", "alone"].map(|n| lease(&schema, &t, n));
+
+        let records = [revocation(1), revocation(2)];
+        let unit = s.log.begin_change(&t);
+        unit.revoke(&unit_made, "left", t0()).unwrap();
+        unit.chain(vec![records[0].clone()], SLACK).unwrap();
+        unit.commit().unwrap();
+        assert!(stored(&unit_made), "{t}");
+
+        let sealer = s.sealing.sealer(&t);
+        let revoke = |id: &LeaseId| {
+            s.log
+                .revoke_recorded(&t, id, "left", t0(), &|_| records[1].clone())
+        };
+        // A key of the record is not taken for one of the reason: that one is not asked for
+        // again, and the reason is not left out.
+        sealer.fail_prepare(unavailable());
+        let before = values.calls();
+        assert!(is_unavailable(&revoke(&pending_made).unwrap_err()));
+        assert_eq!(values.calls(), before + 1, "{t}");
+        let done = revoke(&pending_made).unwrap();
+        let wait = StdDuration::from_secs(10);
+        let entry = s.log.wait_recorded(&t, &done.record_id, wait).unwrap();
+        assert!(entry.expect("drained").is_sealed());
+        assert!(stored(&pending_made), "{t}");
+        let want = records.clone().map(|r| stamped(&t, r));
+        assert_eq!(s.opened(&t, 2), want, "{t}");
+
+        // Nor is it for a key of a decided approval.
+        let hop = lease(&schema, &t, "hop");
+        let mut asked = approval(n);
+        (asked.chain_id, asked.lease) = (hop.clone(), hop);
+        let id = store.create_approval(&t, &asked).unwrap().0.id;
+        let grant = || {
+            s.log
+                .grant_approval_recorded(&t, &id, &approver(), t0(), &|_| record(3))
+        };
+        sealer.fail_prepare(unavailable());
+        assert!(is_unavailable(&grant().unwrap_err()));
+        let done = grant().unwrap();
+        assert_eq!(done.value.state, ApprovalState::Granted, "{t}");
+        let entry = s.log.wait_recorded(&t, &done.record_id, wait).unwrap();
+        assert!(entry.expect("drained").is_sealed());
+
+        // The key service is out of reach for the records and for the values.
+        values.on_call(|_, _| Err(value_unavailable("no answer")));
+        sealer.fail_prepare(unavailable());
+        const LEFT_OUT: &str = "they are revoked without it";
+        let ((), log) = logged(|| {
+            let unit = s.log.begin_change(&t);
+            let e = unit.revoke(&alone, "left", t0()).unwrap_err();
+            assert!(is_unavailable(&e), "{e}");
+            unit.abandon(e);
+            sealer.fail_prepare(unavailable());
+            assert!(is_unavailable(&revoke(&alone).unwrap_err()));
+        });
+        assert!(is_active(&schema, &t, &alone), "{t}: nothing was applied");
+        assert!(!log.contains(LEFT_OUT), "{t}: {log}");
+        let (revoked, log) = logged(|| store.revoke(&t, &alone, "left", t0()));
+        assert_eq!(revoked.unwrap(), 1);
+        assert!(log.contains(LEFT_OUT), "{t}: {log}");
+        assert!(!stored(&alone), "{t}: the reason is left out");
+        assert_eq!(s.entries(&t).len(), 5, "{t}");
+        values.no_hook();
+        s.verifies(&t);
+    }
 }
 
 /// A pending record is sealed when it is written, and its row leaves for the entry that holds

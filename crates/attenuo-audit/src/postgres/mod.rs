@@ -181,7 +181,9 @@ use attenuo_core::TenantId;
 use crate::budget::ValueKey;
 use crate::chain_share::BackgroundJob;
 use crate::error::AuditError;
+use crate::sealed_rows::{with_ready, Ready, StoreSealing, TenantValues, Wanted};
 use crate::spans::SpanKey;
+use crate::value_seal::ValueWriter;
 use crate::window::UserKey;
 #[cfg(any(test, feature = "testing"))]
 pub use cluster::lead_for_tests;
@@ -1154,6 +1156,39 @@ pub(crate) trait Writer {
 
     /// The quotas the writes are held to ([`crate::quota`]).
     fn quotas(&self) -> &crate::TenantQuotas;
+
+    /// Whether a write is committed when it returns, so that what follows it may use the key
+    /// service. In a unit it is not.
+    fn commits(&self) -> bool;
+
+    /// A unit that revoked by user reads the tenant's index keys again once it has committed,
+    /// and fails when that finds a lease `wanted` did not name.
+    fn reread_at_commit(&self, wanted: &Wanted<'_>);
+
+    /// Whether `tenant` is encrypted.
+    fn seals(&self, tenant: &TenantId) -> bool;
+
+    /// How `tenant`'s values are read and looked up; refused while a transaction is open.
+    fn values(&self, tenant: &TenantId) -> Result<TenantValues, AuditError>;
+
+    /// The keys a write of `tenant` seals with, got ready with no transaction open: `again`
+    /// when those of the last call were dropped. A unit keeps them to its end, for the writes
+    /// it makes once its transaction is open.
+    fn ready(&self, tenant: &TenantId, again: bool) -> Result<Ready, AuditError>;
+
+    /// Run `op`, one or more [`run`](Self::run) of `tenant`'s rows, with the tenant's keys
+    /// ready ([`with_ready`]).
+    fn sealing_write<R>(
+        &self,
+        tenant: &TenantId,
+        op: impl FnMut(&ValueWriter<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        let mut again = false;
+        with_ready(
+            || self.ready(tenant, std::mem::replace(&mut again, true)),
+            op,
+        )
+    }
 }
 
 impl Writer for PostgresLeaseStore {
@@ -1175,6 +1210,24 @@ impl Writer for PostgresLeaseStore {
 
     fn quotas(&self) -> &crate::TenantQuotas {
         &self.quotas
+    }
+
+    fn commits(&self) -> bool {
+        true
+    }
+
+    fn reread_at_commit(&self, _: &Wanted<'_>) {}
+
+    fn seals(&self, tenant: &TenantId) -> bool {
+        self.sealing.seals(tenant)
+    }
+
+    fn values(&self, tenant: &TenantId) -> Result<TenantValues, AuditError> {
+        Self::values(self, tenant)
+    }
+
+    fn ready(&self, tenant: &TenantId, _again: bool) -> Result<Ready, AuditError> {
+        Ready::prepare(tenant, self.sealing.tenant(tenant))
     }
 }
 
@@ -1417,6 +1470,8 @@ pub struct PostgresLeaseStore {
     run_state_cursor: Mutex<HashMap<String, (u8, i64)>>,
     /// The tenants whose values are all sealed ([`crate::KeyRowsIn::values_sealed_at`]).
     sealed_since: crate::key_rows::SealedSince,
+    /// What seals the values of the encrypted tenants ([`crate::value_seal`]).
+    sealing: StoreSealing,
     /// The node's leader fence: the epoch every write and fenced read is checked with.
     fence: Fence,
     /// The budget keys read from `budget_meta` at open, as [`budget_keys_text`] writes them
@@ -1742,6 +1797,7 @@ impl PostgresLeaseStore {
             session_cursor: Mutex::default(),
             run_state_cursor: Mutex::default(),
             sealed_since: crate::key_rows::SealedSince::default(),
+            sealing: StoreSealing::default(),
             fence: fence.clone(),
             budget_keys: None,
             quotas: crate::TenantQuotas::new(),
@@ -1750,6 +1806,23 @@ impl PostgresLeaseStore {
         };
         store.check_session()?;
         Ok(store)
+    }
+
+    /// Seal the values of the tenants `sealing` has a sealer for. Test only until a server can
+    /// be configured with customer keys (plan PR 7).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn with_value_sealing(mut self, sealing: Arc<dyn crate::value_seal::ValueSealing>) -> Self {
+        self.sealing = StoreSealing::new(sealing);
+        self
+    }
+
+    /// How an operation reads the values of `tenant`. It can read the store on a connection
+    /// of its own: call it with no transaction open.
+    pub(crate) fn values(&self, tenant: &TenantId) -> Result<TenantValues, AuditError> {
+        TenantValues::new(tenant, self.sealing.tenant(tenant), || {
+            Ok(crate::KeyRowsIn::values_sealed_at(self, tenant)?.is_some())
+        })
     }
 
     fn io_timeout(&self) -> Duration {
