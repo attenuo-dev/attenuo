@@ -611,6 +611,38 @@ async fn a_sink_waits_for_a_key_that_cannot_be_had() {
     }
 }
 
+/// A log that has no keys refuses every sealed entry. A sink does not take that for the answer
+/// about the entry: the record waits, and goes out opened once the log has its keys. Nor does a
+/// record in the clear that comes later go out before it.
+#[tokio::test]
+async fn a_record_waits_while_the_log_has_no_keys() {
+    let (hook, rx) = Hook::new().await;
+    for t in [dt(), acme()] {
+        hook.accepted.lock().unwrap().clear();
+        let mut bed = Bed::new();
+        bed.append(&t, [record(0), denial(), record(1)]);
+        // The same file, opened by a process that has not given the log its keys. The first
+        // log stays: the test keys read their records through it.
+        let without = SqliteAudit::open(&bed.dir.path().join("audit.sqlite")).unwrap();
+        let _first = std::mem::replace(&mut bed.log, Arc::new(without));
+        let running = bed.start(&t, &[sink(&rx, "siem", ExportContent::Opened)]);
+        until("the sink is degraded", || running.status()[0].degraded).await;
+        assert_eq!(
+            running.status()[0].last_error.as_deref(),
+            Some("the record at seq 3 cannot be opened: the keys are not available")
+        );
+        assert_eq!(seqs(&hook.lines("siem")), [1, 2]);
+        assert_eq!(bed.delivered(&t, "siem"), 2);
+
+        bed.log.set_record_sealing(bed.sealing.clone()).unwrap();
+        until("the rest", || bed.delivered(&t, "siem") == 5).await;
+        let lines = hook.lines("siem");
+        assert_eq!(seqs(&lines), [1, 2, 3, 4, 5]);
+        assert_eq!(lines[2]["stream"]["content"], "opened");
+        assert!(bed.unopened().is_empty(), "{:?}", bed.unopened());
+    }
+}
+
 /// An error that names no kind of its own, such as a failed read of a key's row, is the
 /// store's: the record waits too.
 #[tokio::test]

@@ -1332,8 +1332,14 @@ fn open(
     audit: &dyn TenantAuditStore,
     entry: &AuditEntry,
 ) -> Result<Result<DecisionRecord, Unopened>, Wait> {
+    // Asked first: a log that gets its keys between the two answers for them, not for their
+    // absence.
+    let has_keys = audit.seals_records();
     match audit.open_entry(entry) {
         Ok(record) => Ok(Ok(record)),
+        // A log refuses every sealed entry while it has no keys. That says nothing of the entry,
+        // which may open once the log has them.
+        Err(AuditError::Sealing { detail, .. }) if !has_keys => Err(Wait::Keys(entry.seq, detail)),
         Err(AuditError::Sealing { kind, detail }) => match kind {
             SealingFault::Withdrawn => Ok(Err(Unopened::KeyWithdrawn)),
             SealingFault::Refused => Ok(Err(Unopened::NotOpened)),
