@@ -56,6 +56,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 - A signer's thread that cannot be started refuses the start or the keys reload with an error.
 - The error for a CA file (`ca_pem_path`) over 1 MiB says to keep only the CA certificates the setting needs, whether the setting also trusts the built-in roots or not.
 - SQLite with the single-writer latch ([ADR-0038](docs/decisions/0038-single-writer-latch.md)): the record of an acknowledgement is handed to the checkpoint signer like any other append, and `audit_unsigned_tail` counts from the newest checkpoint once it is written, not from the start of the log.
+- Console sign-in works on the leader of a cluster (`[admin_ui.oidc]` on the experimental Postgres store): the session store calls and the audit records of a sign-in, a step-up, a logout and a revocation, and the maintenance pass that deletes ended sessions, run in the term their request or pass was admitted in. Before, the store refused them and a sign-in answered 500 `server_error`.
 
 ### Security
 

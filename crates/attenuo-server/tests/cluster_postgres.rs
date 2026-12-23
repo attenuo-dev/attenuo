@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use attenuo_audit::{Fence, LeaderConfig, PasswordSource, PostgresConfig, PostgresLeaseStore};
 use attenuo_proxy::testing::{spawn_router, FakeMcpServer, Spawned};
 use attenuo_server::cluster::{ClusterCounters, Role, LEADER_ONLY_ROUTES};
+use attenuo_server::console_oidc::{CSRF_HEADER, LOGIN_COOKIE, SESSION_COOKIE, STEP_UP_PATH};
 use attenuo_server::operators::token_sha256_hex;
 use attenuo_server::{AppState, Config};
 use reqwest::StatusCode;
@@ -3386,6 +3387,202 @@ fn console_section_with(db: &Db, roles: &[(&str, &str)], more: &str) -> String {
         ));
     }
     t
+}
+
+/// A provider on loopback for one operator, `carol` of the group `ops`: discovery, its JWKS and
+/// a token endpoint, whose ID token has the nonce the test read from the sign-in it started.
+struct Provider {
+    served: Spawned,
+    nonce: Arc<std::sync::Mutex<String>>,
+}
+
+impl Provider {
+    async fn start() -> Self {
+        use axum::routing::{get, post};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let key = Arc::new(common::second_issuer::SecondIssuer::new());
+        let nonce = Arc::new(std::sync::Mutex::new(String::new()));
+        let discovery = json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/authorize"),
+            "token_endpoint": format!("{issuer}/token"),
+            "jwks_uri": format!("{issuer}/jwks"),
+        });
+        let jwks = json!({ "keys": [key.jwk()] });
+        let token = {
+            let nonce = nonce.clone();
+            move || {
+                let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                let id_token = key.sign(
+                    None,
+                    &json!({
+                        "iss": issuer, "aud": "console", "sub": "carol-0001",
+                        "iat": now, "exp": now + 300, "auth_time": now,
+                        "nonce": *nonce.lock().unwrap(), "groups": ["ops"],
+                    }),
+                );
+                let answer = json!({
+                    "access_token": "opaque", "token_type": "Bearer", "id_token": id_token,
+                });
+                async move { axum::Json(answer) }
+            }
+        };
+        let app = axum::Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(move || async move { axum::Json(discovery) }),
+            )
+            .route("/jwks", get(move || async move { axum::Json(jwks) }))
+            .route("/token", post(token));
+        Self {
+            served: attenuo_proxy::testing::spawn_router_on(listener, app)
+                .await
+                .unwrap(),
+            nonce,
+        }
+    }
+}
+
+/// The value a `Set-Cookie` of `answer` gives the cookie `name`.
+fn cookie_set(answer: &reqwest::Response, name: &str) -> String {
+    answer
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .find_map(|c| {
+            let (k, rest) = c.to_str().unwrap().split_once('=')?;
+            (k == name).then(|| rest.split(';').next().unwrap().to_owned())
+        })
+        .unwrap_or_else(|| panic!("no cookie {name}"))
+}
+
+/// Console sign-in on the leader of a cluster: the sign-in, the session it makes, the use of
+/// the session, a step-up, the logout and the maintenance pass each reach the store and the
+/// audit log inside the scope they were admitted in, which the fence asks for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_signs_an_operator_in_to_the_console() {
+    let Some(db) = Db::new("a_leader_signs_an_operator_in_to_the_console").await else {
+        return;
+    };
+    let provider = Provider::start().await;
+    let section = console_section(&db, &[("ops", "admin")]).replace(
+        "issuer = \"http://127.0.0.1:9\"",
+        &format!("issuer = \"{}\"", provider.served.url("")),
+    );
+    db.write_config(&Files {
+        extra: &section,
+        ..Files::default()
+    });
+    let a = db.node("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let head = head_of(&a).await;
+    let cfg = Config::load(&db.path("attenuo.toml")).unwrap();
+    let console = spawn_router(attenuo_server::admin_ui::router(
+        a.state.clone().unwrap(),
+        &cfg,
+    ))
+    .await
+    .unwrap();
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    // The way back from the provider, of the sign-in or step-up that sent the browser to
+    // `location` with the cookie `login`.
+    let back = |location: &str, login: String| {
+        let url = reqwest::Url::parse(location).unwrap();
+        let of = |name: &str| {
+            let found = url.query_pairs().find(|(k, _)| k == name);
+            found.unwrap().1.into_owned()
+        };
+        *provider.nonce.lock().unwrap() = of("nonce");
+        browser
+            .get(console.url("/admin/ui/callback"))
+            .query(&[("code", "granted"), ("state", &of("state"))])
+            .header("cookie", format!("{LOGIN_COOKIE}={login}"))
+            .send()
+    };
+
+    let started = browser
+        .get(console.url("/admin/ui/login"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status(), StatusCode::SEE_OTHER);
+    let signed_in = back(
+        started.headers()["location"].to_str().unwrap(),
+        cookie_set(&started, LOGIN_COOKIE),
+    )
+    .await
+    .unwrap();
+    assert_eq!(signed_in.status(), StatusCode::SEE_OTHER);
+    let session = format!(
+        "{SESSION_COOKIE}={}",
+        cookie_set(&signed_in, SESSION_COOKIE)
+    );
+    let whoami = || async {
+        let r = browser
+            .get(console.url("/admin/whoami"))
+            .header("cookie", &session)
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.json::<Value>().await.unwrap())
+    };
+    let (status, who) = whoami().await;
+    assert_eq!(status, StatusCode::OK, "{who}");
+    assert_eq!(who["role"], "admin", "{who}");
+    let post = |path: &str| {
+        browser
+            .post(console.url(path))
+            .header("cookie", &session)
+            .header("origin", "http://localhost:9")
+            .header(CSRF_HEADER, who["csrf_token"].as_str().unwrap())
+            .json(&json!({}))
+            .send()
+    };
+
+    let started = post(STEP_UP_PATH).await.unwrap();
+    assert_eq!(started.status(), StatusCode::OK);
+    let login = cookie_set(&started, LOGIN_COOKIE);
+    let v: Value = started.json().await.unwrap();
+    let raised = back(v["authorization_url"].as_str().unwrap(), login)
+        .await
+        .unwrap();
+    assert_eq!(raised.status(), StatusCode::SEE_OTHER);
+
+    // A sign-in nobody came back for: a maintenance pass of this term deletes its row.
+    let started = browser.get(console.url("/admin/ui/login")).send();
+    assert_eq!(started.await.unwrap().status(), StatusCode::SEE_OTHER);
+    db.admin
+        .execute_batch("UPDATE console_logins SET expires_at = 0")
+        .unwrap();
+    let state = a.state.clone().unwrap();
+    let pass = attenuo_server::cluster::Scope::Term { term: 1, epoch: 1 };
+    let pruned = attenuo_server::cluster::scoped(Some(pass), async {
+        attenuo_server::prune_console_sessions(&state).await
+    });
+    assert_eq!(pruned.await, 1);
+
+    let ended = post("/admin/ui/logout").await.unwrap();
+    assert_eq!(ended.status(), StatusCode::OK);
+    let (status, v) = whoami().await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{v}");
+    let records = records_after(&a, head).await;
+    let of = |tool: &str| {
+        let of_tool = records.iter().filter(|(t, _, d)| t == tool && d == "allow");
+        of_tool.count()
+    };
+    for tool in [
+        "admin.console.login",
+        "admin.console.step_up",
+        "admin.console.logout",
+    ] {
+        assert_eq!(of(tool), 1, "{tool}: {records:?}");
+    }
+    drop(state);
 }
 
 /// Finding C of the outside audit: the console's role mappings (`[[admin_ui.oidc.roles]]`) are
