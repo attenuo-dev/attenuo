@@ -4100,3 +4100,74 @@ async fn the_platform_verify_checks_again_with_the_keys_after_a_rotation() {
         .unwrap()
         .is_none());
 }
+
+/// A tenant's own keys reload has a limit per tenant (`[limits]
+/// tenant_keys_reloads_per_minute`), one for the admin API and the console together. Only a
+/// request let in as an admin of the tenant counts. Over it the answer is `429` with
+/// `Retry-After` and nothing is recorded; another tenant's reload, the keys reload of the
+/// default tenant and the tenants reload go on.
+#[tokio::test]
+async fn a_tenants_keys_reload_has_a_limit_that_only_its_admins_use_up() {
+    let mut f = Fixture::new();
+    f.config.limits.tenant_keys_reloads_per_minute = 4;
+    let (app, state) = f.server();
+    let mut config = f.config.clone();
+    config.admin_ui.allow_write = true;
+    let console = crate::admin_ui::router(Arc::clone(&state), &config);
+    let alpha = tenant(&state, "alpha").await;
+    let path = "/t/alpha/admin/keys/reload";
+    let admin = tenant_op("alpha", "admin");
+
+    // Not let in: more than the limit of each, on both listeners.
+    let operator = tenant_op("alpha", "operator");
+    let other = tenant_op("beta", "admin");
+    for (listener, name) in [(&app, "admin API"), (&console, "console")] {
+        for _ in 0..5 {
+            for (token, status) in [
+                (None, StatusCode::UNAUTHORIZED),
+                (Some("wrong"), StatusCode::NOT_FOUND),
+                (Some(operator.as_str()), StatusCode::FORBIDDEN),
+                (Some(other.as_str()), StatusCode::NOT_FOUND),
+            ] {
+                let (got, body) = send(listener, "POST", path, token, Some(json!({}))).await;
+                assert_eq!(got, status, "{name}, {token:?}: {body}");
+            }
+        }
+    }
+    for listener in [&app, &console, &app, &console] {
+        let (status, body) = post(listener, path, &admin, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let tool = "admin.keys.reload";
+    let recorded = records_of(&alpha, tool).len();
+    assert_eq!(recorded, 4);
+    for listener in [&app, &console] {
+        let request = Request::post(path)
+            .header("authorization", format!("Bearer {admin}"))
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let answer = listener.clone().oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry = answer.headers()["retry-after"].to_str().unwrap().to_owned();
+        assert!((1..=60).contains(&retry.parse::<u64>().unwrap()), "{retry}");
+        let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await;
+        let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        assert_eq!(body["code"], "rate_limited", "{body}");
+    }
+    assert_eq!(records_of(&alpha, tool).len(), recorded);
+
+    let (status, body) = post(&app, "/t/beta/admin/keys/reload", &other, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for _ in 0..6 {
+        let (status, body) = post(&app, "/admin/tenants/reload", &legacy(), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // There is no config file to reload keys from, which the reload says itself.
+        let (status, body) = post(&app, "/admin/keys/reload", &legacy(), json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "reload_unavailable", "{body}");
+    }
+    // A tenants reload gives the tenant no new count.
+    let (status, _) = post(&app, path, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
