@@ -62,42 +62,55 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
 - **Must not break.** Nothing calls it yet. Sessions made before the migration keep working while SCIM is off.
 - **As built.** `crates/attenuo-audit/src/console_accounts.rs` has the types, the trait `ConsoleAccountStore`, the rules and the memory store; `sqlite/console_accounts.rs` and `postgres/console_accounts.rs` have the statements. What is not in the scope above, or differs from it:
   1. **The rules are in one place.** A store gives rows in one transaction and decides nothing. `plan_group_change` is the one function that works out who is taken out of a group, for a change, a repeated create and a delete.
-  2. **Names.** `userName` and `displayName` are compared in lower case (ADR section 5). The lower-case form is a column of its own, worked out in Rust, because SQLite lowers ASCII letters only.
-  3. **Three points wait for a decision in the ADR**, and each is in one place in the code. A refused `PATCH` of an account that says `active: false` sets a mark, `held`, beside the state (`plan_account_update`): the account is blocked, and the state stays as it was. A refused `PATCH` of a group stores no member and no name, still signs out whom it takes out, and marks the group (`plan_group_change`). A repeated create of a group answers that the group exists, stores nothing, signs out the members who are not on its list, and marks the group (`repeated_create`).
-  4. **People without a row.** When everyone but a list is signed out, the counter's value is also kept in `console_scim_state` as `unknown_change`. Under `"allow"`, a person without a row whose sign-in started before that has to start again. A new row starts with that value as its `last_change`, so a row made in between does not let such a sign-in through.
-  5. **Every write that leaves an account not usable signs it out**, also a repeated one.
-  6. **Caps.** A stored member keeps its place when a cap is lowered. New ones get the places left in the order in which the call names them. A deleted account that is created again needs no place.
-  7. **A create that is refused does nothing.** For a person with no row and `active: false`, when the user name is in use or the table is full, no session is ended. Under `"refuse"` such a person has none.
-  8. **`console_revoke_all` and `console_apply_join_settings`** are here for PR 3. New join settings mark every group, not only those of the issuer in force.
-  9. **`console_sessions.client_id`** is written at each sign-in from now on. The [removal plan](tenant-removal-plan.md) and the [plan for customer-held keys](byok-plan.md) need it.
-  10. **Postgres.** An account or group write, a callback and a step-up with an account rule take the lock `console_sessions` first. Every path takes rows in one order: sign-ins, groups, accounts, the state row, sessions by `id_sha256`. `console_revoke_subject` locks its sessions in that order now too. The order is written down in `postgres/console.rs`.
-  11. **An older build** refuses the store on SQLite and on Postgres (`SchemaTooNew`). **`store import`** copies the four tables. It refuses a file of the version before and leaves it as it is; once a server of this version has opened the file, it copies.
+  2. **Names.** The lower-case form (ADR section 5) is a column of its own, worked out in Rust, because SQLite lowers ASCII letters only.
+  3. **An update of an account** takes every value of `active` in the order of the call. The caller turns two different values in one object into one `false`. The rule is in `plan_account_update`.
+  4. **A part that the caller cannot read** and that may name a member to add or to keep is a field of its own on a group change and a group create, `unread_members`. It marks the group and refuses the call. A list of which a part cannot be read is not whole (`MemberOp::Set`).
+  5. **A whole list that a refused `PUT` stores in full** ends the sessions of everyone who is not on it, and clears the mark. When the same call also names someone who is not stored, those sessions still end, and the mark stays.
+  6. **A repeated create of a group** is a refused `PATCH` with the name and the list of the call (`repeated_create`), so there is no second set of rules for it.
+  7. **People without a row.** `unknown_change` (ADR section 3) goes up when everyone but a list is signed out, and when a create with `active: false` finds no place for its row. That is so for a full table and for a user name in use, where the ADR's rule is that nobody is blocked: no account is, and the sessions of the person named by the `externalId` end. The answer has their number.
+  8. **Every write that leaves an account not usable signs it out**, also a repeated one.
+  9. **Caps.** A stored member keeps its place when a cap is lowered. New ones get the places left in the order in which the call names them. A deleted account that is created again needs no place.
+  10. **`console_revoke_all` and `console_apply_join_settings`** are here for PR 3.
+  11. **`console_sessions.client_id`** is written at each sign-in from now on. The [removal plan](tenant-removal-plan.md) and the [plan for customer-held keys](byok-plan.md) need it.
+  12. **Postgres.** An account or group write, a callback and a step-up with an account rule take the lock `console_sessions` first. Every path takes rows in one order: sign-ins, groups, accounts, the state row, sessions by `id_sha256`. `console_revoke_subject` locks its sessions in that order now too. The order is written down in `postgres/console.rs`.
+  13. **An older build** refuses the store on SQLite and on Postgres (`SchemaTooNew`). **`store import`** copies the four tables. It refuses a file of the version before and leaves it as it is; once a server of this version has opened the file, it copies.
 
-  Mutations, each applied by hand, seen to fail, and taken back. Cases with no other note are conformance cases (`console_accounts_...`), run on memory and SQLite here; "Postgres test" is a test in `tests/postgres/console_accounts.rs`:
+  Mutations, each applied by hand, seen to fail, and taken back. Cases with no other note are conformance cases (`console_accounts_...`), run on memory and SQLite here, and on Postgres where the row names it; "Postgres test" is a test in `tests/postgres/console_accounts.rs`:
 
   | Mutation | What failed |
   |---|---|
-  | Set the state without ending the sessions | `a_block_ends_every_session_of_the_account_and_no_other` and 8 more |
-  | End the sessions in a second transaction (Postgres) | Postgres tests `a_step_up_and_a_change_leave_no_session`, `two_writes_that_end_the_same_sessions_do_not_deadlock` (it counts the transactions) |
+  | Set the state without ending the sessions | `a_block_ends_every_session_of_the_account_and_no_other` and 10 more |
+  | End the sessions in a second transaction (Postgres) | Postgres test `two_writes_that_end_the_same_sessions_do_not_deadlock` (it counts the transactions), and in some runs `a_step_up_and_a_change_leave_no_session` |
   | Skip the lock (Postgres) | Postgres tests `a_callback_waits_for_a_change_and_makes_no_session`, `a_change_waits_for_a_callback_and_ends_its_session` |
   | Leave out the issuer in the delete of the sessions (each store by itself) | `an_account_of_another_issuer_keeps_its_sessions` |
-  | Remove the row on delete | `a_deleted_account_stays_blocked_until_it_is_created_again` and 3 more |
-  | Skip the account check in the callback | `a_sign_in_and_a_step_up_check_the_account` and 6 more |
-  | Skip it in the step-up | `a_sign_in_and_a_step_up_check_the_account` |
-  | Read the counter at the callback (SQLite) | `a_sign_in_started_before_a_change_makes_no_session` and 2 more |
+  | Remove the row on delete | `a_deleted_account_stays_blocked_until_it_is_created_again` and 4 more |
+  | Skip the account check in the callback | `a_sign_in_and_a_step_up_check_the_account` and 9 more |
+  | Skip it in the step-up | `a_sign_in_and_a_step_up_check_the_account`, `a_held_account_is_blocked_until_an_accepted_call_says_otherwise` |
+  | Read the counter at the callback (SQLite) | `a_sign_in_started_before_a_change_makes_no_session` and 4 more |
   | Read the counter at the callback (Postgres) | Postgres tests `a_callback_waits_for_a_change_and_makes_no_session`, `migration_22_adds_the_accounts_and_groups` |
-  | Take the removed members from the request | `a_change_of_a_group_ends_the_sessions_of_whoever_is_taken_out` and 3 more; 4 unit tests |
-  | End sessions at an add | `a_change_of_a_group_ends_the_sessions_of_whoever_is_taken_out` and 2 more; 3 unit tests |
+  | Take the removed members from the request | `a_change_of_a_group_ends_the_sessions_of_whoever_is_taken_out` and 7 more; 6 unit tests |
+  | End sessions at an add | `a_change_of_a_group_ends_the_sessions_of_whoever_is_taken_out` and 3 more; 3 unit tests |
   | Write `last_change` only for stored members | `a_sign_in_started_before_a_change_makes_no_session`, `an_incomplete_group_signs_everyone_out_when_it_cannot_say_who_left` |
-  | Leave `held` out of the sign-in check | `a_refused_update_blocks_and_gives_nothing` |
-  | Store the members of a refused `PATCH` | `a_refused_patch_of_a_group_stores_nothing_and_signs_out`, `a_group_created_again_signs_out_who_is_not_on_its_list`; 1 unit test |
-  | Compare names with regard to case | `names_are_compared_without_case_and_external_ids_are_not` and 2 more |
-  | Leave `unknown_change` out of the sign-in check | `a_sign_in_started_before_a_change_makes_no_session` |
-  | Leave it out of a new row | `a_sign_in_started_before_a_change_makes_no_session` |
+  | Leave `held` out of the check at sign-in | `a_held_account_is_blocked_until_an_accepted_call_says_otherwise`, `a_refused_update_blocks_and_gives_nothing` |
+  | Leave `held` out of the check at step-up | `a_held_account_is_blocked_until_an_accepted_call_says_otherwise` |
+  | Clear `held` in a refused call | `a_held_account_is_blocked_until_an_accepted_call_says_otherwise`, `a_refused_update_blocks_and_gives_nothing`; unit test `a_refused_update_of_an_account` |
+  | Let a later `true` keep the sessions | `a_false_ends_the_sessions_whatever_comes_after_it`, `a_sign_in_started_before_a_change_makes_no_session`; 2 unit tests |
+  | Make an account inactive, in place of `held`, at a create of one that is there | `an_account_is_created_once_and_a_create_can_block`, `a_mark_alone_does_not_change_the_time_of_the_last_change` |
+  | End nothing at a create with `active: false` that finds no place | `a_create_that_is_not_stored_still_ends_the_access`, `a_deleted_account_stays_blocked_until_it_is_created_again` |
+  | Leave `unknown_change` as it is there | `a_create_that_is_not_stored_still_ends_the_access` |
+  | Leave `unknown_change` out of the sign-in check, or out of a new row | `a_sign_in_started_before_a_change_makes_no_session`, `a_create_that_is_not_stored_still_ends_the_access` |
+  | Store the members of a refused `PATCH` | `a_refused_patch_of_a_group_stores_nothing_and_signs_out` and 3 more; 6 unit tests |
+  | Apply "everyone who is not on it" to the list of a refused `PATCH` | `a_whole_list_in_a_refused_call_counts_for_what_it_stores`, `a_group_created_again_signs_out_who_is_not_on_its_list`; 2 unit tests |
+  | Keep the mark at a list that a refused `PUT` stores in full | `a_whole_list_in_a_refused_call_counts_for_what_it_stores`; 2 unit tests |
+  | Mark a group for any id that is only taken out, or for an unknown one | `a_refused_call_marks_a_group_only_for_a_missing_member`; 2 unit tests |
+  | Do not mark a group for a member who is not stored | `unknown_members_do_not_hide_the_known_ones` and 10 more; 5 unit tests |
+  | Leave `unread_members` out of the mark | `a_refused_call_marks_a_group_only_for_a_missing_member`, `a_group_created_again_signs_out_who_is_not_on_its_list`; 4 unit tests |
+  | Leave the name out of a repeated create | `a_group_created_again_signs_out_who_is_not_on_its_list`; 1 unit test |
+  | Take a change of case for no rename | `a_change_of_a_group_ends_the_sessions_of_whoever_is_taken_out` and 2 more; 2 unit tests |
+  | Change `updated_at` with a mark (an update, a create and a group change, each by itself; a revoke of everything on SQLite and on Postgres) | `a_mark_alone_does_not_change_the_time_of_the_last_change` |
+  | Compare names with regard to case | `names_are_compared_without_case_and_external_ids_are_not` and 3 more |
   | Lock the sessions in no order, in an account write or in the revoke (Postgres) | Postgres test `two_writes_that_end_the_same_sessions_do_not_deadlock` |
-  | Do not mark a group whose list had an unknown id | `unknown_members_do_not_hide_the_known_ones`; unit tests `a_list_that_is_not_known_to_be_whole_marks_the_group`, `an_unknown_id_is_a_problem_and_the_others_count` |
-  | Take a change of case for no rename | `a_change_of_a_group_ends_the_sessions_of_whoever_is_taken_out`; 1 unit test |
-  | Do not mark the groups when everything is ended (memory) | `revoking_everyone_ends_everything_and_marks_every_group`, `new_join_settings_end_every_session_and_mark_every_group` |
+  | Do not mark the groups when everything is ended (memory) | `revoking_everyone_ends_everything_and_marks_every_group`, `new_join_settings_end_every_session_and_mark_every_group` and 1 more |
   | Leave `console_scim_state` out of `store import` | `import::a_pruned_store_round_trips` and 3 more |
 
 ### PR 3. Config and the login rule. Security-marked.
