@@ -1172,7 +1172,12 @@ impl AppState {
                     &tenants,
                     read,
                 );
-                let refused = install_chain_keys(&self, &keyring, &none);
+                let refused = install_chain_keys_on(
+                    &**self.unscoped_audit(),
+                    tenancy.import_pins(),
+                    &keyring,
+                    &none,
+                );
                 crate::tenancy::imports::hold_in(&mut keyring, refused);
                 Arc::new(keyring)
             }
@@ -2025,15 +2030,21 @@ impl TenancyAtStart {
     /// keys of the directory that holds its name now. `writes` is what this start may write:
     /// nothing on Postgres, whose leader writes at its takeover's tenants reload.
     ///
+    /// Before it, the pins of `[tenancy.imports]`: one for a name the store holds no import
+    /// for refuses the start, before the start writes anything. Every node reads that, the
+    /// leader or not.
+    ///
     /// # Errors
     ///
-    /// The guard's: a store that cannot be read or written refuses the start.
+    /// The guard's: a store that cannot be read or written refuses the start. A pin with no
+    /// import, which names the tenant.
     fn guard_names(
         &self,
         audit: &dyn AuditStore,
         writes: crate::tenancy::names::Writes,
         records: crate::tenancy::names::PlatformRecords,
     ) -> anyhow::Result<()> {
+        crate::tenancy::imports::check_pins(audit, self.tenancy.import_pins())?;
         let reuse = self
             .tenancy
             .platform()
@@ -2108,7 +2119,7 @@ impl TenancyAtStart {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             read,
         );
-        let refused = install_chain_keys_on(audit, &keyring, &none);
+        let refused = install_chain_keys_on(audit, self.tenancy.import_pins(), &keyring, &none);
         crate::tenancy::imports::hold_in(&mut keyring, refused);
         *self
             .keyring
@@ -2174,7 +2185,7 @@ impl TenancyAtStart {
         now: OffsetDateTime,
     ) -> Result<(), attenuo_audit::AuditError> {
         use crate::tenancy::imports::{Imports, Unwritten};
-        let imports = Imports::read(audit)?;
+        let imports = Imports::read(audit, self.tenancy.import_pins())?;
         let unwritten = if writes {
             Unwritten::Write(now, &self.tenancy.import_writes)
         } else {
@@ -2198,6 +2209,14 @@ impl TenancyAtStart {
     }
 }
 
+/// The import markers the config of `state` pins; none without tenancy, so nothing an import
+/// left in the store is taken as one.
+pub(crate) fn import_pins_of(state: &AppState) -> &attenuo_audit::tenant_import::ImportPins {
+    static NONE: attenuo_audit::tenant_import::ImportPins =
+        attenuo_audit::tenant_import::ImportPins::none();
+    state.tenancy().map_or(&NONE, |t| t.import_pins())
+}
+
 /// [`install_chain_keys_on`] the state's own audit log.
 #[must_use = "a tenant refused its keys must be held"]
 pub(crate) fn install_chain_keys(
@@ -2205,7 +2224,12 @@ pub(crate) fn install_chain_keys(
     next: &crate::tenancy::keys::Keyring,
     previous: &crate::tenancy::keys::Keyring,
 ) -> std::collections::BTreeMap<String, crate::tenancy::imports::Refused> {
-    install_chain_keys_on(&**state.unscoped_audit(), next, previous)
+    install_chain_keys_on(
+        &**state.unscoped_audit(),
+        import_pins_of(state),
+        next,
+        previous,
+    )
 }
 
 /// [`close_chain_on`] the state's own audit log.
@@ -2259,6 +2283,7 @@ pub(crate) fn install_chain_keys_on<
     A: attenuo_audit::AuditChainsIn + attenuo_audit::AuditTenancy + ?Sized,
 >(
     audit: &A,
+    pins: &attenuo_audit::tenant_import::ImportPins,
     next: &crate::tenancy::keys::Keyring,
     previous: &crate::tenancy::keys::Keyring,
 ) -> std::collections::BTreeMap<String, crate::tenancy::imports::Refused> {
@@ -2279,9 +2304,9 @@ pub(crate) fn install_chain_keys_on<
         pending.retain(|(name, entry, keys)| {
             let kept = previous.get(*name).is_some_and(|p| Arc::ptr_eq(p, entry));
             let given = if kept {
-                give_chain_key(audit, name, keys, true)
+                give_chain_key(audit, pins, name, keys, true)
             } else {
-                give_chain_key_or_close(audit, name, keys)
+                give_chain_key_or_close(audit, pins, name, keys)
             };
             let Err(refusal) = given else {
                 return false;
@@ -2321,9 +2346,9 @@ pub(crate) fn close_chain_on<A: attenuo_audit::AuditChainsIn + ?Sized>(audit: &A
 }
 
 /// The trust of the chain of `tenant` under `keys`: its own keys and, for a tenant brought in
-/// by `attenuo tenant import`, the keys of its source again, from its import marker, marked as
-/// a source's: they vouch for its imported section only ([`crate::tenancy::imports`]). Reads
-/// the store and changes nothing.
+/// by `attenuo tenant import`, the keys of its source again, from its import marker, which must
+/// be the one `pins` names, marked as a source's: they vouch for its imported section only
+/// ([`crate::tenancy::imports`]). Reads the store and changes nothing.
 ///
 /// # Errors
 ///
@@ -2331,11 +2356,12 @@ pub(crate) fn close_chain_on<A: attenuo_audit::AuditChainsIn + ?Sized>(audit: &A
 /// or cannot be read, or the keys hold one of its source's keys.
 pub(crate) fn chain_trust_of<A: attenuo_audit::AuditTenancy + ?Sized>(
     audit: &A,
+    pins: &attenuo_audit::tenant_import::ImportPins,
     tenant: &TenantId,
     keys: &crate::issuer_keys::IssuerKeys,
 ) -> Result<attenuo_audit::CheckpointTrust, crate::tenancy::keys::KeyLoadError> {
     use crate::tenancy::imports::{held_for, own_source_key, source_keys};
-    let source = source_keys(audit, tenant, &keys.checkpoint_keys).map_err(|e| {
+    let source = source_keys(audit, pins, tenant, &keys.checkpoint_keys).map_err(|e| {
         tracing::error!(
             tenant = %tenant,
             error = %e,
@@ -2380,6 +2406,7 @@ pub(crate) fn give_chain_key<
     A: attenuo_audit::AuditChainsIn + attenuo_audit::AuditTenancy + ?Sized,
 >(
     audit: &A,
+    pins: &attenuo_audit::tenant_import::ImportPins,
     name: &str,
     keys: &Arc<crate::issuer_keys::IssuerKeys>,
     kept: bool,
@@ -2394,8 +2421,8 @@ pub(crate) fn give_chain_key<
         keys: Arc::clone(keys),
         why,
     };
-    let trust =
-        chain_trust_of(audit, &tenant, keys).map_err(|w| ChainRefusal::Refused(refused(w)))?;
+    let trust = chain_trust_of(audit, pins, &tenant, keys)
+        .map_err(|w| ChainRefusal::Refused(refused(w)))?;
     // The signer first: a chain first given keys trusts its signer from the start, so it
     // never has an entry with no signer (which would read as a chain with no key).
     let signed = kept && audit.chain_signer_kid(&tenant).as_deref() == Some(&keys.issuer.key_id());
@@ -2425,10 +2452,11 @@ pub(crate) fn give_chain_key_or_close<
     A: attenuo_audit::AuditChainsIn + attenuo_audit::AuditTenancy + ?Sized,
 >(
     audit: &A,
+    pins: &attenuo_audit::tenant_import::ImportPins,
     name: &str,
     keys: &Arc<crate::issuer_keys::IssuerKeys>,
 ) -> Result<(), ChainRefusal> {
-    give_chain_key(audit, name, keys, false).inspect_err(|_| close_chain_on(audit, name))
+    give_chain_key(audit, pins, name, keys, false).inspect_err(|_| close_chain_on(audit, name))
 }
 
 pub(crate) fn write_private_key(path: &Path, pem: &str) -> anyhow::Result<()> {

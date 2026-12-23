@@ -1,6 +1,6 @@
 //! What the full rollback check reads of the tenants' chains, read for many of them at once
 //! (`PostgresAudit::delivered_through_each`, `PostgresAudit::rollback_view_each`; tenancy
-//! design section 4.14): the answers are those of the reads of one chain, for every form of a
+//! design section 4.15): the answers are those of the reads of one chain, for every form of a
 //! chain, planted rows and rows of another tenant included; the statements do not grow with
 //! the number of chains of a page; and the reads use the indexes of schema 24.
 

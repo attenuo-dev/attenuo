@@ -411,6 +411,11 @@ mod imp {
         for n in &r.not_copied {
             out.push(format!("  - {n}"));
         }
+        out.extend(
+            r.pin_lines()
+                .iter()
+                .map(|line| render::escape_controls(line)),
+        );
         out
     }
 
@@ -505,6 +510,7 @@ mod imp {
                 chains: Vec::new(),
                 tenancy: None,
                 markers: Vec::new(),
+                import_markers: Default::default(),
             };
             let warned = |tail| {
                 report_lines(&report(tail))
@@ -542,6 +548,19 @@ mod imp {
                 "{lines:?}"
             );
             assert!(!with_chain(0).iter().any(|l| l.starts_with("warning:")));
+            // It ends with the config lines that pin the import markers copied, each as the
+            // config takes it.
+            assert!(!report_lines(&report(0))
+                .join("\n")
+                .contains("tenancy.imports"));
+            let mut r = report(0);
+            r.import_markers = [("acme".to_owned(), "ab".repeat(32))].into();
+            let lines = report_lines(&r);
+            let pin = format!("marker = \"sha256:{}\"", "ab".repeat(32));
+            assert_eq!(
+                lines[lines.len() - 2..],
+                ["[tenancy.imports.acme]".to_owned(), pin]
+            );
         }
 
         /// What the report quotes from outside the CLI is escaped: the source's path, a
@@ -572,6 +591,7 @@ mod imp {
                 chains: Vec::new(),
                 tenancy: Some("enabled".into()),
                 markers: vec![format!("tenant_import:{hostile}")],
+                import_markers: [(hostile.to_owned(), "ab".repeat(32))].into(),
             };
             r.chains.push(attenuo_audit::postgres::ChainReport {
                 tenant: hostile.into(),

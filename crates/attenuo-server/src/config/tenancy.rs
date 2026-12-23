@@ -143,6 +143,22 @@ pub struct TenancySection {
     /// about an entry whose name is not retired.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reuse_names: Vec<ReuseName>,
+    /// `[tenancy.imports.<tenant>]`: for each tenant brought in by `attenuo tenant import`, the
+    /// digest of the import marker the command printed. The store alone cannot say which marker
+    /// is the one the import wrote, so a tenant whose marker is not pinned here, or is not the
+    /// one pinned, is held with no keys (`crate::tenancy::imports`). Never read from a tenant's
+    /// own files.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub imports: std::collections::BTreeMap<String, PinnedImport>,
+}
+
+/// `[tenancy.imports.<tenant>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedImport {
+    /// The SHA-256 of the tenant's import marker: `sha256:` and 64 lower-case hex digits, as
+    /// the import printed it.
+    pub marker: String,
 }
 
 /// One entry of `[tenancy] reuse_names`: `{name = "...", confirm = "<digest>"}`.
@@ -216,6 +232,7 @@ impl Default for TenancySection {
             max_sessions: None,
             overrides: std::collections::BTreeMap::new(),
             reuse_names: Vec::new(),
+            imports: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -1011,7 +1028,29 @@ impl TenancySection {
             }
         }
         self.check_reuse_names()?;
+        self.import_pins()?;
         Ok(dir)
+    }
+
+    /// The import markers `[tenancy.imports]` pins: each key a tenant name (not `default` or
+    /// `platform`), each `marker` a digest.
+    ///
+    /// # Errors
+    ///
+    /// The first entry refused; the message names it.
+    pub fn import_pins(&self) -> anyhow::Result<attenuo_audit::tenant_import::ImportPins> {
+        let mut pins = attenuo_audit::tenant_import::ImportPins::default();
+        for (name, import) in &self.imports {
+            let tenant = attenuo_core::TenantId::parse(name)
+                .map_err(|e| anyhow::anyhow!("[tenancy.imports.{name:?}] names no tenant: {e}"))?;
+            pins.pin(tenant, &import.marker).map_err(|why| {
+                anyhow::anyhow!(
+                    "[tenancy.imports.{name}] marker: {why}; copy it from the output of \
+                     `attenuo tenant import`"
+                )
+            })?;
+        }
+        Ok(pins)
     }
 
     /// `[tenancy] reuse_names`: each `name` a tenant name (not `default` or `platform`), at
@@ -1825,5 +1864,48 @@ mod tests {
             default_shares_fit(&small, &[by_hand, by_hand, by_hand]),
             Ok(())
         );
+    }
+
+    /// `[tenancy.imports.<tenant>]` is read as the import prints it. A name that is no tenant's,
+    /// a marker that is not a digest in the printed form, a missing or an unknown key refuse the
+    /// config, and the message names the entry.
+    #[test]
+    fn an_import_pin_is_checked_at_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let hex = "ab".repeat(32);
+        let parse = |name: &str, marker: &str| {
+            let text = format!("[imports.{name}]\nmarker = \"{marker}\"\n");
+            let pins: TenancySection = toml::from_str(&text).unwrap();
+            let s = TenancySection {
+                imports: pins.imports,
+                ..section(dir.path())
+            };
+            s.check_enabled(&platform())
+                .map(|_| s.import_pins().unwrap())
+                .map_err(|e| format!("{e:#}"))
+        };
+        let pins = parse("acme", &format!("sha256:{hex}")).expect("the printed form");
+        let names: Vec<&str> = pins.tenants().map(attenuo_core::TenantId::as_str).collect();
+        assert_eq!(names, ["acme"]);
+        for (name, marker) in [
+            ("acme", hex.clone()),
+            ("acme", String::new()),
+            ("acme", format!("sha256:{}", &hex[2..])),
+            ("acme", format!("sha256:{}", hex.to_uppercase())),
+            ("acme", format!("sha512:{hex}")),
+            ("Acme", format!("sha256:{hex}")),
+            ("default", format!("sha256:{hex}")),
+            ("platform", format!("sha256:{hex}")),
+        ] {
+            let e = parse(name, &marker).expect_err(name);
+            assert!(e.contains("[tenancy.imports."), "{e}");
+            assert!(e.contains(name), "{e}");
+        }
+        for text in [
+            "[imports.acme]\n",
+            "[imports.acme]\nmarker = \"x\"\nkids = []\n",
+        ] {
+            assert!(toml::from_str::<TenancySection>(text).is_err(), "{text}");
+        }
     }
 }

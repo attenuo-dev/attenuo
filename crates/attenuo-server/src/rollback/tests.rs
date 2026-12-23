@@ -1,4 +1,4 @@
-//! The full rollback check of many tenants, on a Postgres store (tenancy design section 4.14):
+//! The full rollback check of many tenants, on a Postgres store (tenancy design section 4.15):
 //! the sink is asked once for each chain, the statements grow by the page and not by the
 //! tenant, and the outcome is that of each chain judged alone.
 //!
