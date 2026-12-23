@@ -198,6 +198,29 @@ mod tests {
         assert!(ExternalKey::of(&IssuerSection::default()).is_none());
     }
 
+    /// `[issuer.pkcs11]` is a key source, as `[issuer.vault]` is: a keys reload applies it, so it
+    /// is left out of the digests that name the sections that need a restart, and it is one of
+    /// the key sources that an agents reload compares.
+    #[test]
+    fn a_change_of_the_section_is_for_a_keys_reload() {
+        let hsm = Config::from_toml(SECTION_TOML).unwrap();
+        let mut none = hsm.clone();
+        none.issuer.pkcs11 = None;
+        let differing = |a: &Config, b: &Config| {
+            let b = b.section_digests().unwrap();
+            a.section_digests().unwrap().differing(&b)
+        };
+        assert!(differing(&none, &hsm).is_empty());
+        let mut other = hsm.clone();
+        other.issuer.audience = "elsewhere".into();
+        assert_eq!(differing(&none, &other), ["[issuer]"]);
+
+        let paths = |config: &Config| crate::issuer_keys::KeyPaths::of(&config.issuer);
+        assert_eq!(paths(&hsm).pkcs11, hsm.issuer.pkcs11);
+        assert!(paths(&hsm).pkcs11.is_some());
+        assert_ne!(paths(&hsm), paths(&none));
+    }
+
     /// A build without the feature knows the section and says what to build.
     #[cfg(not(feature = "pkcs11"))]
     #[test]

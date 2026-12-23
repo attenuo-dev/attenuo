@@ -20,7 +20,8 @@
 //! its own fail-fast window and probe, so that no failure of a token signature stops the audit
 //! log from being signed, or the reverse. A signature passes, in this order: the backend's
 //! message limit, the window of its class, the limiter ([`super::limiter`]) when there is one.
-//! What one of these refuses was never asked of the backend, so it opens no window.
+//! What one of these refuses was never asked of the backend, so it opens no window; nor does
+//! what a backend dropped from a queue of its own ([`Backend::OWN_QUEUE`]).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -62,6 +63,11 @@ pub(crate) trait Backend: Send + Sync + 'static {
     /// Whether the service signs one message twice with the same bytes
     /// ([`ExternalSigner::is_deterministic`]).
     const DETERMINISTIC: bool;
+    /// Whether the backend has a queue of its own, so that [`SignerErrorKind::Throttled`] from
+    /// [`Backend::sign_once`] says that the request was dropped there and never reached the
+    /// service. Such an answer is treated as the limiter's: it is no failure of the service
+    /// and opens no window. Without a queue it is the service's own answer (a `429`).
+    const OWN_QUEUE: bool;
     /// What names a version of the key.
     type Version: Clone + Eq + std::fmt::Debug + tracing::Value + Send + Sync + 'static;
 
@@ -73,9 +79,12 @@ pub(crate) trait Backend: Send + Sync + 'static {
         by: Instant,
     ) -> impl Future<Output = Result<Listing<Self::Version>, SignerError>> + Send;
 
-    /// One signature of `message` by `version`, asked once. [`Signer`] checks it.
+    /// One signature of `message` by `version`, asked once. [`Signer`] checks it. A backend
+    /// whose calls wait for each other must not let the tokens' hold up the audit log's: that
+    /// is what `class` is for.
     fn sign_once(
         &self,
+        class: SignatureClass,
         version: &Self::Version,
         message: &[u8],
         by: Instant,
@@ -287,8 +296,9 @@ impl<B: Backend> Link<B> {
     /// [`SignerErrorKind::Unavailable`] or [`SignerErrorKind::Timeout`], with a short jittered
     /// pause between attempts, and once more after [`Backend::refresh_credential`] when the
     /// backend refuses the credential. A backend that says it is asked too often
-    /// ([`SignerErrorKind::Throttled`]) is not asked again. Every attempt but the first is made
-    /// only when `again` allows it (the limiter's slot; the first one's is the caller's
+    /// ([`SignerErrorKind::Throttled`]) is not asked again; when that came from the backend's own
+    /// queue ([`Backend::OWN_QUEUE`]) after an attempt that failed, the failure is the answer.
+    /// Every attempt but the first is made only when `again` allows it (the limiter's slot; the first one's is the caller's
     /// business), and the last error stands when it does not. Everything ends by `deadline`: an
     /// attempt that would start after it is not made, and the wait for one is cut at it. That
     /// `deadline` is at most `max_wait` from now is the caller's business; the budget of an
@@ -305,6 +315,8 @@ impl<B: Backend> Link<B> {
         let started = self.time.now();
         let mut refresh = true;
         let mut tries = 0;
+        // How the last attempt failed.
+        let mut failed = None;
         loop {
             tries += 1;
             let left = deadline.saturating_duration_since(self.time.now());
@@ -343,14 +355,19 @@ impl<B: Backend> Link<B> {
                     if !again() {
                         return Err(e);
                     }
+                    failed = Some(e);
                     continue;
                 }
                 Err(e) if e.kind == SignerErrorKind::Denied && refresh => {
                     refresh = false;
                     if self.backend.refresh_credential() && again() {
+                        failed = Some(e);
                         continue;
                     }
                     return Err(e);
+                }
+                Err(e) if B::OWN_QUEUE && e.kind == SignerErrorKind::Throttled => {
+                    return Err(failed.unwrap_or(e));
                 }
                 other => return other,
             }
@@ -533,8 +550,8 @@ impl<B: Backend> Signer<B> {
             .map_or(Some(Duration::ZERO), |s| s.take(class, deadline))
     }
 
-    /// The error of a signature of `class` that the limiter held back, counted. The backend is
-    /// not known to have failed, so the caller opens no window for it.
+    /// The error of a signature of `class` that the limiter, or the backend's own queue, held
+    /// back, counted. The backend is not known to have failed, so the caller opens no window for it.
     fn held_back(&self, class: SignatureClass, detail: impl Into<String>) -> SignerError {
         if let Some(m) = &self.link.metrics {
             m.signer_rate_limited(class);
@@ -555,7 +572,10 @@ impl<B: Backend> Signer<B> {
             .call_by(
                 |link, by| {
                     let (version, input) = (version.clone(), Arc::clone(&input));
-                    async move { link.backend.sign_once(&version, &input, by).await }
+                    async move {
+                        let backend = &link.backend;
+                        backend.sign_once(class, &version, &input, by).await
+                    }
                 },
                 deadline,
                 || self.slot(class, deadline).is_some(),
@@ -672,6 +692,13 @@ impl<B: Backend> ExternalSigner for Signer<B> {
         };
         let started = time.now();
         let result = self.sign_now(class, message, deadline);
+        if B::OWN_QUEUE {
+            if let Err(e) = &result {
+                if e.kind == SignerErrorKind::Throttled {
+                    return Err(self.held_back(class, e.detail.clone()));
+                }
+            }
+        }
         if !waited.is_zero() {
             // The limiter's wait can leave the backend less than one attempt's time. An answer
             // that did not come in what was left says nothing about the backend.
@@ -822,6 +849,7 @@ mod tests {
             window_closed: "signing again",
         };
         const DETERMINISTIC: bool = true;
+        const OWN_QUEUE: bool = false;
         type Version = u64;
 
         async fn read_listing(
@@ -834,6 +862,7 @@ mod tests {
 
         async fn sign_once(
             &self,
+            _: SignatureClass,
             _: &u64,
             message: &[u8],
             by: Instant,

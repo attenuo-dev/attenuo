@@ -17,6 +17,8 @@ pub(super) enum Call {
     Slots,
     Login,
     Sign,
+    /// A signature of [`FakeHsm::TOKEN`].
+    SignToken,
     Close,
 }
 
@@ -54,6 +56,10 @@ pub(super) struct State {
     pub(super) logins: Vec<String>,
     /// What the next logins answer, in place of checking the PIN.
     pub(super) login_answers: VecDeque<RvError>,
+    /// The next login panics.
+    pub(super) login_panics: bool,
+    /// No session can be opened, for this reason.
+    pub(super) open_fails: Option<RvError>,
     /// How the next signatures go.
     pub(super) signs: VecDeque<Sign>,
     /// Signatures asked for.
@@ -84,6 +90,9 @@ pub(super) struct FakeSession {
 }
 
 impl FakeHsm {
+    /// A message whose signatures are held back apart from the others'.
+    pub(super) const TOKEN: &'static [u8] = b"token";
+
     /// One token, `attenuo`, with one good key pair, `issuer` with the id 01.
     pub(super) fn new() -> Self {
         let rng = ring::rand::SystemRandom::new();
@@ -216,6 +225,9 @@ impl Token for FakeHsm {
     fn open(&self, slot: u64) -> Result<FakeSession, Fault> {
         let mut state = self.state();
         assert_eq!(state.tokens[0].0, slot, "a session with another token");
+        if let Some(rv) = state.open_fails {
+            return Err(Fault::new(rv, Function::OpenSession));
+        }
         state.sessions += 1;
         state.opened += 1;
         Ok(FakeSession {
@@ -261,6 +273,10 @@ impl Session for FakeSession {
     fn login(&self, pin: &str) -> Result<(), Fault> {
         self.hsm.state().logins.push(pin.to_owned());
         let mut state = self.enter(Call::Login, Function::Login)?;
+        if std::mem::take(&mut state.login_panics) {
+            drop(state);
+            panic!("the module lied");
+        }
         let answer = match state.login_answers.pop_front() {
             Some(rv) => Err(rv),
             None if state.logged_in => Err(RvError::UserAlreadyLoggedIn),
@@ -309,7 +325,12 @@ impl Session for FakeSession {
 
     fn sign(&self, _key: usize, message: &[u8]) -> Result<Vec<u8>, Fault> {
         self.hsm.state().signed += 1;
-        let mut state = self.enter(Call::Sign, Function::SignInit)?;
+        let call = if message == FakeHsm::TOKEN {
+            Call::SignToken
+        } else {
+            Call::Sign
+        };
+        let mut state = self.enter(call, Function::SignInit)?;
         let failed = |rv| Err(Fault::new(rv, Function::Sign));
         match state.signs.pop_front() {
             Some(Sign::Fails(rv)) => failed(rv),

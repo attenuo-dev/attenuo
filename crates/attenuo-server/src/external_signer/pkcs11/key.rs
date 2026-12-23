@@ -340,8 +340,10 @@ fn hex_of(bytes: &[u8]) -> String {
 mod tests {
     use super::super::fake::{facts, FakeHsm};
     use super::*;
+    use crate::external_signer::limiter::SystemTime;
     use crate::external_signer::pkcs11::login::Pin;
     use cryptoki::error::RvError;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     fn name() -> KeyName {
@@ -355,7 +357,8 @@ mod tests {
     fn session(hsm: &FakeHsm) -> <FakeHsm as Token>::Session {
         let session = hsm.open(7).unwrap();
         let pin = hsm.state().pin.clone();
-        super::super::login::TokenLogin::default()
+        super::super::login::Logins::new(Arc::new(SystemTime))
+            .of(&facts("attenuo", "s1"))
             .ensure(
                 &session,
                 &Pin::new(&pin),

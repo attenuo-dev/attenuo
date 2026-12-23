@@ -13,13 +13,14 @@
 //! library, with state of the whole process behind it. So there is one [`Registry`] for the
 //! process: it loads one module, keeps its descriptor open and never unloads or finalizes it,
 //! and gives the same one to every signer that names the same digest. Another digest needs a
-//! restart.
+//! restart. ([`library`] names the one case where a file that is no PKCS#11 module, or a broken
+//! one, is unloaded again.)
 
 use std::fs::File;
 use std::io::Read as _;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -32,6 +33,7 @@ use super::fault::Fault;
 use super::login::Logins;
 use super::workers::Lost;
 use super::SECTION;
+use crate::external_signer::limiter::{SystemTime, Time};
 
 /// The longest a start or a keys reload waits for the module to be opened, hashed, loaded and
 /// initialized.
@@ -54,9 +56,14 @@ pub(super) struct Module<T> {
 
 impl<T> Module<T> {
     pub(super) fn new(token: T) -> Self {
+        Self::at(token, Arc::new(SystemTime))
+    }
+
+    /// [`Self::new`], with a clock of the caller's.
+    pub(super) fn at(token: T, time: Arc<dyn Time>) -> Self {
         Self {
             token,
-            logins: Logins::default(),
+            logins: Logins::new(time),
             lost: Arc::default(),
         }
     }
@@ -71,8 +78,9 @@ struct State<T> {
     /// The digest of the module that a load was tried of.
     digest: Option<[u8; 32]>,
     module: Option<Arc<Module<T>>>,
-    /// The descriptors the loads were made through: kept open as long as the process lives.
-    kept: Vec<File>,
+    /// The descriptors of the loads that began, one for each try: kept open as long as the
+    /// process lives.
+    kept: Vec<Arc<File>>,
 }
 
 /// Why there is no module.
@@ -158,6 +166,7 @@ impl<T: Send + Sync + 'static> Registry<T> {
         load: impl FnOnce(&File) -> Result<T, String>,
     ) -> Result<Arc<Module<T>>, Refusal> {
         let checked = CheckedModule::open(path, want)?;
+        let file = Arc::new(checked.file);
         {
             let mut state = self.state();
             match (state.digest, &state.module) {
@@ -180,15 +189,14 @@ impl<T: Send + Sync + 'static> Registry<T> {
                 _ => {}
             }
             // From here on this is the module of the process, also when it does not load: the
-            // dynamic loader may keep a library that says no.
+            // dynamic loader may keep a library that says no. The descriptor is kept, and the
+            // try counted, before the module's code runs: it may never come back, or panic.
             state.digest = Some(want);
+            state.kept.push(Arc::clone(&file));
         }
-        checked.between();
-        let loaded = load(&checked.file);
-        let mut state = self.state();
-        state.kept.push(checked.file);
-        let module = Arc::new(Module::new(loaded?));
-        state.module = Some(Arc::clone(&module));
+        between(path);
+        let module = Arc::new(Module::new(load(&file)?));
+        self.state().module = Some(Arc::clone(&module));
         Ok(module)
     }
 }
@@ -197,8 +205,6 @@ impl<T: Send + Sync + 'static> Registry<T> {
 #[derive(Debug)]
 struct CheckedModule {
     file: File,
-    #[cfg_attr(not(test), allow(dead_code))]
-    path: PathBuf,
 }
 
 impl CheckedModule {
@@ -232,23 +238,21 @@ impl CheckedModule {
                 hex::encode(digest)
             ));
         }
-        Ok(Self {
-            file,
-            path: path.to_owned(),
-        })
+        Ok(Self { file })
     }
+}
 
-    /// Between the check and the load: nothing, but for the test that puts another file at the
-    /// path there.
-    #[cfg_attr(not(test), allow(clippy::unused_self))]
-    fn between(&self) {
-        #[cfg(test)]
-        tests::BETWEEN.with_borrow_mut(|swap| {
-            if let Some(swap) = swap.take() {
-                swap(&self.path);
-            }
-        });
-    }
+/// Between the check of the file at `path` and the load: nothing, but for the test that puts
+/// another file there.
+fn between(path: &Path) {
+    #[cfg(not(test))]
+    let _ = path;
+    #[cfg(test)]
+    tests::BETWEEN.with_borrow_mut(|swap| {
+        if let Some(swap) = swap.take() {
+            swap(path);
+        }
+    });
 }
 
 /// The rule for a module's file: owned by root or by the server's effective user, and not
@@ -271,7 +275,16 @@ fn module_mode_ok(uid: u32, mode: u32, euid: u32) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Load the module that `file` holds, through its descriptor. It is never unloaded.
+/// Load the module that `file` holds, through its descriptor. One that loads is never unloaded.
+///
+/// A library that gives no list of functions is: `C_GetInterface` or `C_GetFunctionList` is
+/// missing or fails, `Pkcs11::new` returns the error alone, and the library's last handle goes
+/// with it, after its code ran. Nothing here can hold it: every way to open a library
+/// (`libloading`, `cryptoki-sys`) is `unsafe`, which this workspace does not allow. A module
+/// that started threads before it said no takes their code away from them, which can end the
+/// process. At a start the process ends anyway; a keys reload is at risk only when it is the
+/// first to name an HSM, with a file whose digest the operator gave and that is not a working
+/// PKCS#11 module.
 fn library(file: &File) -> Result<Pkcs11, String> {
     let name = format!("/proc/self/fd/{}", file.as_raw_fd());
     let module = Pkcs11::new(&name).map_err(|e| {
@@ -392,8 +405,7 @@ mod tests {
         let (path, other) = (dir.path().join("hsm.so"), dir.path().join("other.so"));
         write(&path, b"checked", 0o644);
         write(&other, b"swapped in", 0o644);
-        let checked = CheckedModule::open(&path, sha(b"checked")).unwrap();
-        drop(checked);
+        CheckedModule::open(&path, sha(b"checked")).unwrap();
         BETWEEN.set(Some(Box::new(move |at| {
             std::fs::rename(&other, at).unwrap();
         })));
@@ -493,11 +505,28 @@ mod tests {
         let never = |_: &File| Err("loaded again".to_owned());
         let module = registry.get(&path, sha(b"slow"), LIMIT, never).unwrap();
         assert_eq!(module.token, b"slow");
-        // A load that panics is an error, and the registry can be used again.
-        let other = self::registry();
-        let e = other.get(&path, sha(b"slow"), LIMIT, |_| panic!("odd"));
-        assert!(e.err().unwrap().to_string().contains("made no sense"));
-        other.get(&path, sha(b"slow"), LIMIT, read).unwrap();
+    }
+
+    /// A load that panics is an error, and the registry can be used again. It was a try like any
+    /// other, and its descriptor stays open: the library may be loaded.
+    #[test]
+    fn a_load_that_panics_is_a_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.so");
+        write(&path, b"odd", 0o644);
+        let odd = |_: &File| -> Result<Vec<u8>, String> { panic!("odd") };
+        let registry = registry();
+        let e = registry.get(&path, sha(b"odd"), LIMIT, odd).err().unwrap();
+        assert!(e.to_string().contains("made no sense"), "{e}");
+        assert_eq!(registry.state().kept.len(), 1);
+        registry.get(&path, sha(b"odd"), LIMIT, read).unwrap();
+        let registry = self::registry();
+        for _ in 0..MAX_TRIES {
+            registry.get(&path, sha(b"odd"), LIMIT, odd).err().unwrap();
+        }
+        let e = registry.get(&path, sha(b"odd"), LIMIT, read).err().unwrap();
+        assert!(e.to_string().contains("did not load 8 times"), "{e}");
+        assert_eq!(registry.state().kept.len(), MAX_TRIES);
     }
 
     /// The real dynamic loader, with copies of SoftHSM's library that differ in a byte at the
@@ -537,7 +566,9 @@ mod tests {
         let open = std::fs::read_dir("/proc/self/fd").unwrap();
         let mut open = open.filter_map(|e| std::fs::read_link(e.ok()?.path()).ok());
         assert!(open.any(|p| p == Path::new(&deleted)), "it stays open");
-        leaked().load(&b, sha_b, library).unwrap();
+        // The second library is initialized too, twice: a try before this one may have done it.
+        let twice = |file: &File| load_pkcs11(file).and_then(|_| load_pkcs11(file));
+        leaked().load(&b, sha_b, twice).unwrap();
         let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
         assert!(maps.contains(&deleted) && maps.contains(&*b.to_string_lossy()));
         // Something that is no library is an error with the loader's words, on one line.

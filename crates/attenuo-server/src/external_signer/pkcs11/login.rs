@@ -8,8 +8,11 @@
 //!   a login that never comes back is never followed by another;
 //! - remembers, by a keyed digest and never as text, each PIN the token refused, and does not
 //!   try it again: only another PIN in the file is;
-//! - treats an answer that does not say whether the PIN was looked at as a refusal, unless the
-//!   token took this PIN before;
+//! - treats an answer that does not say whether the PIN was looked at as a refusal. For the PIN
+//!   the token took last it is not one yet: the HSM may be in trouble. It may also be that the
+//!   PIN was changed at the HSM and the module says so in a code of its own, so such a PIN is
+//!   tried again only [`UNCLEAR_PAUSE`] later, and after [`MAX_UNCLEAR`] such answers in a row
+//!   it counts as refused;
 //! - stops for good when the token says that its PIN is locked, and does not make the last try
 //!   that the token has left.
 //!
@@ -18,8 +21,10 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use attenuo_token::{SignerError, SignerErrorKind};
 use cryptoki::error::RvError;
@@ -30,7 +35,13 @@ use super::fault::{clean, error, Fault};
 use super::token::{Facts, Session};
 use super::SECTION;
 use crate::external_signer::core::LOG_TARGET;
+use crate::external_signer::limiter::Time;
 
+/// So many logins in a row may end with an answer that does not say whether the token looked at
+/// the PIN, when the token took that PIN before. Tokens lock after three wrong PINs or more.
+const MAX_UNCLEAR: u32 = 3;
+/// The time between such a login and the next.
+pub(super) const UNCLEAR_PAUSE: Duration = Duration::from_secs(30);
 /// The longest PIN, in bytes. PKCS#11 sets no limit; AWS CloudHSM's holds a user name too.
 const MAX_PIN_BYTES: usize = 256;
 
@@ -86,16 +97,79 @@ impl Pin {
     }
 }
 
+type Reads = dyn Fn() -> anyhow::Result<Pin> + Send + Sync;
+
+/// The PIN's file, to be read again while the server signs. A read can hang (a network file
+/// system), so it runs on a thread of its own.
+pub(super) struct PinFile {
+    read: Arc<Reads>,
+    /// It is being read. It stays so when the read never ends, so that there is one such thread
+    /// at most.
+    reading: Arc<AtomicBool>,
+}
+
+impl PinFile {
+    pub(super) fn at(path: &Path) -> Self {
+        let path = path.to_owned();
+        Self::reads(move || Pin::read(&path))
+    }
+
+    fn reads(read: impl Fn() -> anyhow::Result<Pin> + Send + Sync + 'static) -> Self {
+        Self {
+            read: Arc::new(read),
+            reading: Arc::default(),
+        }
+    }
+
+    /// The PIN the file holds now, waited for until `by`. `None` when it is being read already.
+    pub(super) fn read_again(&self, by: Instant) -> Option<anyhow::Result<Pin>> {
+        if self.reading.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        let (send, pin) = sync_channel(1);
+        let (read, reading) = (Arc::clone(&self.read), Arc::clone(&self.reading));
+        let started = std::thread::Builder::new()
+            .name("attenuo-pkcs11-pin".into())
+            .spawn(move || {
+                let pin = read();
+                reading.store(false, Ordering::SeqCst);
+                let _ = send.send(pin);
+            });
+        if let Err(e) = started {
+            self.reading.store(false, Ordering::SeqCst);
+            return Some(Err(e.into()));
+        }
+        let left = by.saturating_duration_since(Instant::now());
+        Some(pin.recv_timeout(left).unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "pin_path has not been read within the signature's time"
+            ))
+        }))
+    }
+}
+
 /// The logins of one module's tokens.
-#[derive(Default)]
-pub(super) struct Logins(Mutex<HashMap<(String, String), Arc<TokenLogin>>>);
+pub(super) struct Logins {
+    tokens: Mutex<HashMap<(String, String), Arc<TokenLogin>>>,
+    time: Arc<dyn Time>,
+}
 
 impl Logins {
+    pub(super) fn new(time: Arc<dyn Time>) -> Self {
+        Self {
+            tokens: Mutex::default(),
+            time,
+        }
+    }
+
     /// The login of the token that says `facts` of itself, the same one each time.
     pub(super) fn of(&self, facts: &Facts) -> Arc<TokenLogin> {
-        let mut tokens = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
         let name = (facts.serial.clone(), facts.label.clone());
-        Arc::clone(tokens.entry(name).or_default())
+        let login = tokens
+            .entry(name)
+            .or_insert_with(|| Arc::new(TokenLogin::new(Arc::clone(&self.time))));
+        Arc::clone(login)
     }
 }
 
@@ -107,6 +181,8 @@ pub(super) struct TokenLogin {
     state: Mutex<State>,
     /// A login ended.
     ended: Condvar,
+    /// What [`UNCLEAR_PAUSE`] is measured with.
+    time: Arc<dyn Time>,
 }
 
 type PinDigest = [u8; 32];
@@ -119,12 +195,22 @@ struct State {
     refused: Vec<PinDigest>,
     /// The PIN the token took last.
     taken: Option<PinDigest>,
+    /// The logins with `taken`, since the last good one, whose answer was unclear.
+    unclear: Option<Unclear>,
     /// The token said that its PIN is locked.
     locked: bool,
 }
 
-impl Default for TokenLogin {
-    fn default() -> Self {
+/// Logins in a row whose answers did not say whether the token looked at the PIN.
+#[derive(Clone, Copy)]
+struct Unclear {
+    times: u32,
+    /// When the last of them ended.
+    at: Instant,
+}
+
+impl TokenLogin {
+    pub(super) fn new(time: Arc<dyn Time>) -> Self {
         let rng = ring::rand::SystemRandom::new();
         // Only when the system has no randomness. A key of zeroes still keeps the rules, and
         // the digests never leave the process.
@@ -134,6 +220,7 @@ impl Default for TokenLogin {
             key,
             state: Mutex::default(),
             ended: Condvar::new(),
+            time,
         }
     }
 }
@@ -199,11 +286,22 @@ impl Drop for Trying<'_> {
         let mut state = self.login.state();
         state.trying = false;
         match self.outcome {
-            Outcome::LoggedIn => state.taken = Some(self.digest),
+            Outcome::LoggedIn => {
+                state.taken = Some(self.digest);
+                state.unclear = None;
+            }
             Outcome::Already | Outcome::NotLookedAt => {}
-            Outcome::Unknown if state.taken == Some(self.digest) => {}
+            Outcome::Unknown
+                if state.taken == Some(self.digest) && state.unclear_so_far() + 1 < MAX_UNCLEAR =>
+            {
+                state.unclear = Some(Unclear {
+                    times: state.unclear_so_far() + 1,
+                    at: self.login.time.now(),
+                });
+            }
             Outcome::Refused | Outcome::Unknown => {
                 state.taken = None;
+                state.unclear = None;
                 state.refused.push(self.digest);
             }
             Outcome::Locked => {
@@ -213,6 +311,12 @@ impl Drop for Trying<'_> {
         }
         drop(state);
         self.login.ended.notify_all();
+    }
+}
+
+impl State {
+    fn unclear_so_far(&self) -> u32 {
+        self.unclear.map_or(0, |unclear| unclear.times)
     }
 }
 
@@ -272,10 +376,25 @@ impl TokenLogin {
             }
             if state.refused.contains(&digest) {
                 return Err(denied(
-                    "the HSM refused the PIN in pin_path before; it is not tried again until \
-                     the file holds another one, since a few wrong PINs lock the token"
+                    "the HSM refused the PIN in pin_path before, or did not say whether it \
+                     looked at it; it is not tried again until the file holds another one, since \
+                     a few wrong PINs lock the token"
                         .into(),
                 ));
+            }
+            if let Some(unclear) = state.unclear.filter(|_| state.taken == Some(digest)) {
+                let since = self.time.now().saturating_duration_since(unclear.at);
+                let left = UNCLEAR_PAUSE.saturating_sub(since);
+                if !left.is_zero() {
+                    return Err(denied(format!(
+                        "the last login failed and the HSM did not say whether it looked at the \
+                         PIN in pin_path ({} of at most {MAX_UNCLEAR} such answers in a row). A \
+                         few wrong PINs lock the token, so the next login is tried in {} s, or \
+                         when the file holds another PIN",
+                        unclear.times,
+                        left.as_millis().div_ceil(1000)
+                    )));
+                }
             }
             state.trying = true;
             break Trying {
@@ -316,8 +435,9 @@ impl TokenLogin {
         let answer = session.login(&pin.0);
         trying.outcome = Outcome::of(&answer);
         let outcome = trying.outcome;
-        let taken_before = self.state().taken == Some(digest);
         drop(trying);
+        // An unclear answer: whether this PIN may be tried again.
+        let again = self.state().unclear;
         match (outcome, answer) {
             (Outcome::Already, _) | (_, Ok(())) => Ok(()),
             (Outcome::Locked, Err(fault)) => Err(denied(format!(
@@ -328,11 +448,20 @@ impl TokenLogin {
                 "{fault}: the HSM refused the PIN in pin_path. It is not tried again until the \
                  file holds another one, since a few wrong PINs lock the token"
             ))),
-            (Outcome::Unknown, Err(fault)) if !taken_before => Err(denied(format!(
-                "{fault}, which does not say whether the HSM looked at the PIN in pin_path. It \
-                 is not tried again until the file holds another one or the server is started \
-                 again, since a few wrong PINs lock the token"
-            ))),
+            (Outcome::Unknown, Err(fault)) => Err(denied(match again {
+                Some(unclear) => format!(
+                    "{fault}, which does not say whether the HSM looked at the PIN in pin_path. \
+                     The token took this PIN before, so it is tried again, in {} s at the \
+                     earliest ({} of at most {MAX_UNCLEAR} such answers in a row)",
+                    UNCLEAR_PAUSE.as_secs(),
+                    unclear.times
+                ),
+                None => format!(
+                    "{fault}, which does not say whether the HSM looked at the PIN in pin_path. \
+                     It is not tried again until the file holds another one or the server is \
+                     started again, since a few wrong PINs lock the token"
+                ),
+            })),
             (_, Err(fault)) => Err(fault.signer_error()),
         }
     }
@@ -343,20 +472,23 @@ mod tests {
     use super::super::fake::{Call, FakeHsm};
     use super::super::token::Token as _;
     use super::*;
-    use std::time::Duration;
+    use crate::external_signer::limiter::ManualTime;
 
     const SOON: Duration = Duration::from_millis(100);
 
     struct Hsm {
         hsm: FakeHsm,
         login: Arc<TokenLogin>,
+        time: Arc<ManualTime>,
     }
 
     impl Hsm {
         fn new() -> Self {
+            let time = ManualTime::new();
             Self {
                 hsm: FakeHsm::new(),
-                login: Arc::default(),
+                login: Arc::new(TokenLogin::new(time.clone())),
+                time,
             }
         }
 
@@ -479,14 +611,6 @@ mod tests {
         let e = t.login(&t.right()).unwrap_err();
         assert!(e.contains("not tried again"), "{e}");
         assert_eq!(t.tried(), 2);
-        let t = Hsm::new();
-        t.login(&t.right()).unwrap();
-        t.hsm.lose_sessions();
-        t.hsm.state().login_answers.push_back(RvError::DeviceError);
-        let e = t.login(&t.right()).unwrap_err();
-        assert!(e.starts_with("Unavailable"), "{e}");
-        t.login(&t.right()).unwrap();
-        assert_eq!(t.tried(), 3);
         // Somebody else of this process logged in: good, but not a word on this PIN.
         let t = Hsm::new();
         let answers = [RvError::UserAlreadyLoggedIn, RvError::DeviceError];
@@ -495,6 +619,149 @@ mod tests {
         t.hsm.lose_sessions();
         let e = t.login(&t.right()).unwrap_err();
         assert!(e.starts_with("Denied") && e.contains("does not say"), "{e}");
+    }
+
+    /// A PIN that the token took is tried again after an unclear answer, a while later and a few
+    /// times only: a PIN that was changed at the HSM can look like that. Another PIN need not
+    /// wait. A good login sets the count back.
+    #[test]
+    fn unclear_answers_for_a_good_pin_are_bounded() {
+        let t = Hsm::new();
+        let right = t.right();
+        let unclear = || {
+            t.hsm.lose_sessions();
+            let odd = RvError::VendorDefined(0x8000_0001);
+            t.hsm.state().login_answers.push_back(odd);
+            let before = t.tried();
+            let e = t.login(&right).unwrap_err();
+            assert_eq!(t.tried(), before + 1);
+            assert!(e.starts_with("Denied") && e.contains("does not say"), "{e}");
+            assert!(e.contains("0x80000001"), "{e}");
+            e
+        };
+        let waits = |n: u32| {
+            let before = t.tried();
+            let almost = UNCLEAR_PAUSE - Duration::from_millis(1);
+            for pass in [Duration::ZERO, Duration::ZERO, almost] {
+                t.time.advance(pass);
+                let e = t.login(&right).unwrap_err();
+                let count = format!("{n} of at most 3 such answers in a row");
+                assert!(e.starts_with("Denied") && e.contains(&count), "{e}");
+                assert!(e.contains("the next login is tried in "), "{e}");
+            }
+            assert_eq!(t.tried(), before);
+            t.time.advance(UNCLEAR_PAUSE - almost);
+        };
+        t.login(&right).unwrap();
+        // Two, and then a good one, as often as it happens.
+        for _ in 0..3 {
+            for n in [1, 2] {
+                assert!(unclear().contains("in 30 s at the earliest"));
+                waits(n);
+            }
+            t.login(&right).unwrap();
+        }
+        // Three: that is all, however long one waits, and also when the HSM is well again.
+        for n in [1, 2] {
+            unclear();
+            waits(n);
+        }
+        assert!(unclear().contains("not tried again until the file holds another one"));
+        let tried = t.tried();
+        for _ in 0..3 {
+            t.time.advance(UNCLEAR_PAUSE * 100);
+            let e = t.login(&right).unwrap_err();
+            assert!(e.contains("not tried again"), "{e}");
+        }
+        assert_eq!(t.tried(), tried);
+        // Another PIN is tried at once, and does not bring the first one back.
+        t.hsm.state().pin = "another".into();
+        t.login("another").unwrap();
+        t.hsm.lose_sessions();
+        t.login(&right).unwrap_err();
+        assert_eq!(t.tried(), tried + 1);
+    }
+
+    /// During the pause another PIN is tried at once.
+    #[test]
+    fn a_new_pin_does_not_wait_for_the_old_one() {
+        let t = Hsm::new();
+        t.login(&t.right()).unwrap();
+        t.hsm.lose_sessions();
+        t.hsm.state().login_answers.push_back(RvError::DeviceError);
+        t.login(&t.right()).unwrap_err();
+        t.hsm.state().pin = "another".into();
+        t.login("another").unwrap();
+        assert_eq!(t.tried(), 3);
+    }
+
+    /// A PIN that expired was looked at: it is a refusal, also of a PIN that worked.
+    #[test]
+    fn an_expired_pin_is_a_refused_one() {
+        let t = Hsm::new();
+        t.login(&t.right()).unwrap();
+        t.hsm.lose_sessions();
+        t.hsm.state().login_answers.push_back(RvError::PinExpired);
+        let e = t.login(&t.right()).unwrap_err();
+        assert!(e.contains("CKR_PIN_EXPIRED: the HSM refused"), "{e}");
+        t.time.advance(UNCLEAR_PAUSE * 2);
+        t.login(&t.right()).unwrap_err();
+        assert_eq!(t.tried(), 2);
+    }
+
+    /// A login that panics may have reached the token: it counts as an unclear answer, and the
+    /// next login does not wait for it.
+    #[test]
+    fn a_login_that_panics_is_an_unclear_answer() {
+        let panics = |t: &Hsm| {
+            t.hsm.state().login_panics = true;
+            let login = std::panic::AssertUnwindSafe(|| t.login(&t.right()));
+            assert!(std::panic::catch_unwind(login).is_err());
+        };
+        let t = Hsm::new();
+        panics(&t);
+        let e = t.login(&t.right()).unwrap_err();
+        assert!(
+            e.starts_with("Denied") && e.contains("not tried again"),
+            "{e}"
+        );
+        assert_eq!(t.tried(), 1);
+        // Of a PIN that worked.
+        let t = Hsm::new();
+        t.login(&t.right()).unwrap();
+        t.hsm.lose_sessions();
+        panics(&t);
+        let e = t.login(&t.right()).unwrap_err();
+        assert!(e.contains("1 of at most 3"), "{e}");
+        assert_eq!(t.tried(), 2);
+    }
+
+    /// A read of the PIN's file that hangs holds nobody past the time given, and is not
+    /// followed by a second one.
+    #[test]
+    fn a_pin_file_that_hangs_is_read_once() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (wait, reads) = (Mutex::new(wait), Arc::new(Mutex::new(0)));
+        let count = Arc::clone(&reads);
+        let file = PinFile::reads(move || {
+            *count.lock().unwrap() += 1;
+            let _ = wait.lock().unwrap().recv();
+            Ok(Pin::new("right"))
+        });
+        let within = |d| file.read_again(Instant::now() + d);
+        let e = within(SOON).unwrap().unwrap_err().to_string();
+        assert!(e.contains("not been read within"), "{e}");
+        for _ in 0..3 {
+            assert!(within(Duration::from_secs(10)).is_none(), "a second read");
+        }
+        assert_eq!(*reads.lock().unwrap(), 1);
+        go.send(()).unwrap();
+        while file.reading.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        go.send(()).unwrap();
+        let pin = within(Duration::from_secs(10)).unwrap().unwrap();
+        assert_eq!(pin.text(), "right");
     }
 
     /// While a login hangs there is no second one, and the sessions that wait for it go on
@@ -534,7 +801,7 @@ mod tests {
     /// Two tokens have a login each; the same token has one, whoever asks.
     #[test]
     fn each_token_has_its_own_login() {
-        let logins = Logins::default();
+        let logins = Logins::new(ManualTime::new());
         let facts = super::super::fake::facts;
         let one = logins.of(&facts("a", "1"));
         assert!(Arc::ptr_eq(&one, &logins.of(&facts("a", "1"))));
@@ -566,7 +833,7 @@ mod tests {
             (b"secret\n\n", 0o600, "the PIN alone"),
             (b"secret\xff", 0o600, "not UTF-8"),
             (&[b's'; 257], 0o600, "of 1 to 256 bytes"),
-            (&[b's'; 300], 0o600, "larger than"),
+            (&[b's'; 300], 0o600, "larger than 258 bytes"),
         ] {
             let e = read(text, mode).unwrap_err();
             assert!(

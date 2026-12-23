@@ -2206,7 +2206,9 @@ impl Metrics {
             "signer_rate_limited_total",
             "Signatures the external signer's limit ([issuer.vault] or [issuer.pkcs11] \
              max_signatures_per_second) held back, by class: token (refused at once) and audit \
-             (no slot came before the signature's deadline, or too late for the answer). Always zero without the limit.",
+             (no slot came before the signature's deadline, or too late for the answer). With \
+             [issuer.pkcs11] also those dropped because the HSM was behind. Otherwise always \
+             zero without the limit.",
             "counter",
         );
         for class in attenuo_token::SignatureClass::ALL {
