@@ -178,6 +178,29 @@ pub enum TenantImportReport {
     Already(Box<TenantImportMarker>),
 }
 
+/// The line a dry run prints in place of the config lines.
+pub const DRY_RUN_PIN_NOTE: &str =
+    "the [tenancy.imports.<TENANT>] lines are known only after the import: its marker holds the \
+     time of the import and the ids of the records to come";
+
+/// The line before the config lines of an import.
+pub const PIN_NOTE: &str =
+    "add these lines to the platform's config on every node before it starts: without them the \
+     tenant is not served";
+
+impl TenantImportReport {
+    /// What the output ends with, for the import into `tenant`: [`PIN_NOTE`] and the exact
+    /// config lines that pin the marker, or [`DRY_RUN_PIN_NOTE`] after a dry run.
+    pub fn pin_lines(&self, tenant: &TenantId) -> Vec<String> {
+        match self {
+            Self::Imported(marker) | Self::Already(marker) => std::iter::once(PIN_NOTE.to_owned())
+                .chain(marker.config_lines(tenant))
+                .collect(),
+            Self::DryRun(_) => vec![DRY_RUN_PIN_NOTE.to_owned()],
+        }
+    }
+}
+
 /// Why the import did not happen.
 #[derive(Debug)]
 pub enum TenantImportError {
@@ -1032,20 +1055,25 @@ impl Prepared {
     }
 
     /// What to answer when the target holds the marker `text` for this tenant: the same
-    /// source imported already, or `tenant_exists`.
+    /// source imported already, under the same keys, or `tenant_exists`. The keys count, since
+    /// the answer ends with the lines that pin the marker found: one that names other keys is
+    /// not this source's.
     pub(crate) fn already(&self, text: &str) -> Result<TenantImportReport, TenantImportError> {
         match TenantImportMarker::parse(text) {
             Ok(m)
                 if m.source_digest == self.marker.source_digest
                     && m.source_head_seq == self.marker.source_head_seq
-                    && m.source_head_hash == self.marker.source_head_hash =>
+                    && m.source_head_hash == self.marker.source_head_hash
+                    && m.source_kids == self.marker.source_kids
+                    && m.source_jwks == self.marker.source_jwks =>
             {
                 Ok(TenantImportReport::Already(Box::new(m)))
             }
             _ => Err(TenantImportError::refused(
                 codes::TENANT_EXISTS,
                 format!(
-                    "the target holds an import marker of another source for tenant {}",
+                    "the target holds an import marker of another source, or one that names \
+                     other keys, for tenant {}",
                     self.tenant
                 ),
             )),

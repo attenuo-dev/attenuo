@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 
 use attenuo_audit::postgres::{import_sqlite, lead_for_tests};
 use attenuo_audit::tenant_import::{
-    codes, complete_import, import_in_facts, import_progress, import_record, imports_named,
-    tenant_import, ImportPoint, ImportProgress, ImportRecord, TenantImport, TenantImportError,
+    self as import, codes, import_in_facts, import_record, imports_named, tenant_import,
+    ImportPins, ImportPoint, ImportProgress, ImportRecord, TenantImport, TenantImportError,
     TenantImportMarker, TenantImportReport, TenantImportTarget, IMPORT_TOOL,
     TENANT_IMPORT_MISMATCH, TENANT_IMPORT_PENDING, TENANT_IMPORT_UNJUDGED,
     TENANT_IMPORT_UNRECORDED,
@@ -51,6 +51,30 @@ const PLAIN: ChainOptions = ChainOptions {
 
 fn tenant(name: &str) -> TenantId {
     TenantId::parse(name).unwrap()
+}
+
+/// [`import::import_progress`] with every marker of the store pinned as it is, as the config of
+/// an operator who copied the lines of each import has it. The pin itself is
+/// `an_import_is_judged_under_its_pin`.
+fn import_progress(
+    store: &dyn AuditStore,
+    tenant: &TenantId,
+    own: Option<&CheckpointTrust>,
+) -> Result<ImportProgress, AuditError> {
+    let facts = store.tenancy_facts()?;
+    import::progress_in(store, &facts, &ImportPins::of_store(&facts), tenant, own)
+}
+
+/// [`import::complete_import`] with the pins of [`import_progress`].
+fn complete_import(
+    store: &dyn AuditStore,
+    tenant: &TenantId,
+    own: Option<&CheckpointTrust>,
+    now: OffsetDateTime,
+    hook: &mut dyn FnMut(ImportPoint) -> Result<(), AuditError>,
+) -> Result<ImportProgress, AuditError> {
+    let pins = ImportPins::of_store(&store.tenancy_facts()?);
+    import::complete_import(store, &pins, tenant, own, now, hook)
 }
 
 fn id(s: &str) -> LeaseId {
@@ -1753,19 +1777,23 @@ fn the_facts_alone_tell_an_import_that_does_not_agree() {
             "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:acme', '{\"state\":\"done\"}')",
         );
         let facts = store.tenancy_facts().unwrap();
-        let code = |t: &str| match import_in_facts(&facts, &tenant(t)) {
+        let pins = ImportPins::of_store(&facts);
+        let code = |t: &str| match import_in_facts(&facts, &pins, &tenant(t)) {
             Err(AuditError::Tenancy { code, .. }) => code,
             other => panic!("{}: {t}: {other:?}", side.name()),
         };
         assert_eq!(code("planted"), TENANT_IMPORT_UNRECORDED);
         assert_eq!(code("acme"), TENANT_IMPORT_MISMATCH);
         assert_eq!(
-            import_in_facts(&facts, &tenant("gamma")).unwrap(),
+            import_in_facts(&facts, &pins, &tenant("gamma")).unwrap(),
             Some(marker.clone())
         );
-        assert_eq!(import_in_facts(&facts, &tenant("delta")).unwrap(), None);
         assert_eq!(
-            imports_named(&facts).into_iter().collect::<Vec<_>>(),
+            import_in_facts(&facts, &pins, &tenant("delta")).unwrap(),
+            None
+        );
+        assert_eq!(
+            imports_named(&facts, &pins).into_iter().collect::<Vec<_>>(),
             vec!["acme", "beta", "gamma", "planted"],
             "{}",
             side.name()
@@ -1774,13 +1802,129 @@ fn the_facts_alone_tell_an_import_that_does_not_agree() {
         moved.source_head_seq += 1;
         side.rewrite_marker("gamma", &moved);
         let facts = store.tenancy_facts().unwrap();
+        let pins = ImportPins::of_store(&facts);
         assert!(matches!(
-            import_in_facts(&facts, &tenant("gamma")),
+            import_in_facts(&facts, &pins, &tenant("gamma")),
             Err(AuditError::Tenancy {
                 code: TENANT_IMPORT_MISMATCH,
                 ..
             })
         ));
+    }
+}
+
+/// The pins an operator's config holds decide which marker of a tenant counts, on each store:
+/// the one the import printed is taken; with no pin the import is `tenant_import_unpinned`; a
+/// marker put in its place is `tenant_import_mismatch`, also one with the source's real keys
+/// and head that differs in the operator alone; and a pin whose marker is gone, or that names
+/// a tenant never imported, is too. The lines the import prints pin the marker as stored.
+#[test]
+fn an_import_is_judged_under_its_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    for side in sides("an_import_is_judged_under_its_pin", dir.path(), &k) {
+        let at = side.name();
+        let g = tenant("gamma");
+        let ask = ask("gamma", &source, &[&src_key]);
+        let mut dry = ask.clone();
+        dry.dry_run = true;
+        let dry = tenant_import(side.target(), &dry).unwrap();
+        assert_eq!(dry.pin_lines(&g), [import::DRY_RUN_PIN_NOTE], "{at}");
+        let done = tenant_import(side.target(), &ask).unwrap();
+        let lines = done.pin_lines(&g);
+        let marker = imported(Ok(done));
+        assert_eq!(lines[0], import::PIN_NOTE, "{at}");
+        assert_eq!(lines[1], "[tenancy.imports.gamma]", "{at}");
+        let stored = side.text("SELECT value FROM audit_meta WHERE key = 'tenant_import:gamma'");
+        let digest = attenuo_core::digest::sha256_bytes(stored.as_bytes());
+        assert_eq!(lines[2], format!("marker = \"sha256:{digest}\""), "{at}");
+        // An import again of the same source prints the same lines.
+        let again = tenant_import(side.target(), &ask).unwrap();
+        assert_eq!(again.pin_lines(&g), lines, "{at}");
+
+        let mut pins = ImportPins::default();
+        pins.pin(g.clone(), &format!("sha256:{digest}")).unwrap();
+        let store = side.open(&k);
+        let judged = |pins: &ImportPins, t: &TenantId| {
+            let facts = store.tenancy_facts().unwrap();
+            match import_in_facts(&facts, pins, t) {
+                Ok(found) => {
+                    // The other readers of an import answer under the same pins.
+                    let read = import::import_progress(&*store, pins, t, None).unwrap();
+                    assert_eq!(read.marker(), found.as_ref());
+                    found.map(|_| "taken").ok_or("not imported")
+                }
+                Err(AuditError::Tenancy { code, detail }) => {
+                    let read = import::import_progress(&*store, pins, t, None).unwrap_err();
+                    assert!(read.to_string().contains(code), "{read}");
+                    let done =
+                        import::complete_import(&*store, pins, t, None, now(), &mut |_| Ok(()));
+                    assert!(done.unwrap_err().to_string().contains(code));
+                    let none = CheckpointTrust::default();
+                    let drops = import::drops_anchor_key(&*store, &facts, pins, t, &none, &none);
+                    assert!(drops.unwrap_err().to_string().contains(code));
+                    assert!(
+                        !detail.contains(&digest),
+                        "a refusal gives no digest to copy"
+                    );
+                    Err(code)
+                }
+                Err(e) => panic!("{at}: {e}"),
+            }
+        };
+        assert_eq!(judged(&pins, &g), Ok("taken"), "{at}");
+        let unpinned = import::TENANT_IMPORT_UNPINNED;
+        assert_eq!(judged(&ImportPins::none(), &g), Err(unpinned), "{at}");
+        assert_eq!(judged(&pins, &tenant("delta")), Err("not imported"), "{at}");
+        // Every member counts, not only the keys.
+        let mut other = marker.clone();
+        other.operator = "someone-else".into();
+        side.rewrite_marker("gamma", &other);
+        assert_eq!(judged(&pins, &g), Err(TENANT_IMPORT_MISMATCH), "{at}");
+        side.hack("DELETE FROM audit_meta WHERE key = 'tenant_import:gamma'");
+        assert_eq!(judged(&pins, &g), Err(TENANT_IMPORT_MISMATCH), "{at}");
+        let facts = store.tenancy_facts().unwrap();
+        assert_eq!(pins.without_marker(&facts), Some(&g), "{at}");
+        // A pin alone, for a tenant with no imported chain.
+        let mut typo = ImportPins::default();
+        typo.pin(tenant("delta"), &format!("sha256:{digest}"))
+            .unwrap();
+        assert_eq!(
+            judged(&typo, &tenant("delta")),
+            Err(TENANT_IMPORT_MISMATCH),
+            "{at}"
+        );
+        assert!(imports_named(&facts, &typo).contains("delta"), "{at}");
+        let own = side.int("SELECT count(*) FROM tenant_audit WHERE tenant = 'gamma' AND seq > 13");
+        assert_eq!(own, 0, "{at}: nothing was written");
+    }
+}
+
+/// An import again of a source whose marker in the target was changed is not done already: its
+/// answer ends with the lines that pin the marker found, so one that names other keys, or
+/// another head, is another source's.
+#[test]
+fn an_import_again_does_not_pin_a_marker_with_other_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let test = "an_import_again_does_not_pin_a_marker_with_other_keys";
+    for side in sides(test, dir.path(), &k) {
+        let ask = ask("gamma", &source, &[&src_key]);
+        let marker = imported(tenant_import(side.target(), &ask));
+        let mut other = marker.clone();
+        let planted = issuer();
+        other.source_kids = vec![planted.key_id()];
+        other.source_jwks = jwks_of(&[&planted]);
+        TenantImportMarker::parse(&other.to_text()).expect("a marker of the form written");
+        side.rewrite_marker("gamma", &other);
+        match tenant_import(side.target(), &ask) {
+            Err(e) => assert_eq!(e.code(), Some(codes::TENANT_EXISTS), "{e:?}"),
+            other => panic!("{}: {other:?}", side.name()),
+        }
     }
 }
 

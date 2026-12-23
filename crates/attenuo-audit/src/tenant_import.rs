@@ -12,12 +12,23 @@
 //! here: no key file adds one. Every start and every keys reload gives them to the chain
 //! again, marked as a source's ([`crate::CheckpointTrust::with_source_keys`]).
 //!
+//! **The pin.** Nothing in the store says that a marker is the one the import wrote, and on
+//! SQLite whoever can write the file can put another in its place. So the platform's config
+//! names, for each imported tenant, the SHA-256 of its marker as stored ([`ImportPins`],
+//! [`TenantImportMarker::digest`]), and every judging of an import takes the pins: a marker
+//! with no pin, or with another digest, proves nothing, and a pin whose marker is gone is an
+//! import that does not agree. The digest covers every member, since the stored text is the
+//! marker's canonical JSON and [`TenantImportMarker::parse`] takes no other text; both stores
+//! hold that text, and `attenuo store import` copies it byte for byte.
+//!
 //! **The records.** Once the tenant loads, before any other append of its chain, the leader
 //! appends `tenant.import` at `v2_from_seq` of the tenant's chain, then its twin in the
 //! platform chain ([`complete_import`]). Both carry the marker's subject, the record ids it
 //! minted, and an arguments digest that binds the source's head, digest and keys. Until both
 //! are written the tenant is held. Every start reads them back against the marker
 //! ([`import_progress`]).
+
+use std::collections::BTreeMap;
 
 use attenuo_core::{Decision, DecisionRecord, RecordKind, TenantId, ToolCall};
 use serde::{Deserialize, Serialize};
@@ -39,7 +50,7 @@ pub(crate) mod command;
 #[cfg(feature = "postgres")]
 pub use command::{
     codes, tenant_import, TenantImport, TenantImportError, TenantImportReport, TenantImportTarget,
-    DEFAULT_MAX_ROWS, FUTURE_SLACK, TOKENS_NOTE,
+    DEFAULT_MAX_ROWS, DRY_RUN_PIN_NOTE, FUTURE_SLACK, PIN_NOTE, TOKENS_NOTE,
 };
 
 /// The prefix of the `audit_meta` key of a tenant's import marker.
@@ -73,6 +84,95 @@ pub const TENANT_IMPORT_UNJUDGED: &str = "tenant_chain_unjudged";
 /// Refusal at a keys load: the tenant's signing key is one of the keys of its imported
 /// section.
 pub const TENANT_KEY_IMPORTED: &str = "tenant_key_imported";
+
+/// Refusal: the store holds an import marker for a tenant, and the platform's config does not
+/// pin it ([`ImportPins`]).
+pub const TENANT_IMPORT_UNPINNED: &str = "tenant_import_unpinned";
+
+/// What a pinned digest starts with in the config.
+pub const PIN_PREFIX: &str = "sha256:";
+
+/// The import markers the platform's config pins (`[tenancy.imports.<tenant>] marker`): for
+/// each imported tenant, the SHA-256 of its marker as stored. The store cannot say which
+/// marker is the right one, so every function that judges an import takes these.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportPins(BTreeMap<TenantId, String>);
+
+impl ImportPins {
+    /// No pin: every import marker is one nothing names.
+    pub const fn none() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    /// Pin the marker of `tenant` to `marker`, as the config writes it: `sha256:` and 64
+    /// lower-case hex digits.
+    ///
+    /// # Errors
+    ///
+    /// Why `marker` is not a digest.
+    pub fn pin(&mut self, tenant: TenantId, marker: &str) -> Result<(), String> {
+        let hex = marker
+            .strip_prefix(PIN_PREFIX)
+            .filter(|hex| is_hex64(hex))
+            .ok_or_else(|| {
+                format!("a marker's digest is `{PIN_PREFIX}` and 64 lower-case hex digits")
+            })?;
+        self.0.insert(tenant, hex.to_owned());
+        Ok(())
+    }
+
+    /// Whether `text`, the marker of `tenant` as stored, is the one pinned; `None` when no
+    /// marker of the tenant is pinned.
+    pub fn matches(&self, tenant: &TenantId, text: &str) -> Option<bool> {
+        self.0.get(tenant).map(|pin| *pin == marker_digest(text))
+    }
+
+    /// Whether a marker of `tenant` is pinned.
+    pub fn names(&self, tenant: &TenantId) -> bool {
+        self.0.contains_key(tenant)
+    }
+
+    /// The tenants with a pin, in order.
+    pub fn tenants(&self) -> impl Iterator<Item = &TenantId> {
+        self.0.keys()
+    }
+
+    /// The first tenant with a pin that `facts` hold no import marker for.
+    pub fn without_marker(&self, facts: &crate::TenancyFacts) -> Option<&TenantId> {
+        self.tenants()
+            .find(|t| marker_in(&facts.import_markers, t).is_none())
+    }
+
+    /// Tests: a pin of every marker `facts` hold, as they hold it.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn of_store(facts: &crate::TenancyFacts) -> Self {
+        Self(
+            facts
+                .import_markers
+                .iter()
+                .filter_map(|(key, text)| {
+                    let name = key.strip_prefix(IMPORT_MARKER_PREFIX)?;
+                    Some((TenantId::parse(name).ok()?, marker_digest(text)))
+                })
+                .collect(),
+        )
+    }
+}
+
+/// The SHA-256 (hex) of a marker's text as stored.
+fn marker_digest(text: &str) -> String {
+    attenuo_core::digest::sha256_bytes(text.as_bytes())
+}
+
+/// The lines of the platform's config that pin the marker of `tenant` whose stored text has
+/// the SHA-256 `digest` (hex).
+pub(crate) fn pin_lines(tenant: &str, digest: &str) -> Vec<String> {
+    vec![
+        format!("[tenancy.imports.{tenant}]"),
+        format!("marker = \"{PIN_PREFIX}{digest}\""),
+    ]
+}
 
 /// The `audit_meta` key of the marker of `tenant`.
 pub fn marker_key(tenant: &TenantId) -> String {
@@ -118,6 +218,16 @@ impl TenantImportMarker {
     /// The marker as stored: its canonical JSON (RFC 8785).
     pub fn to_text(&self) -> String {
         attenuo_core::jcs::to_string(self).expect("a marker has a canonical JSON form")
+    }
+
+    /// The SHA-256 (hex) of the marker as stored: what the platform's config pins.
+    pub fn digest(&self) -> String {
+        marker_digest(&self.to_text())
+    }
+
+    /// The lines of the platform's config that pin this marker for `tenant`.
+    pub fn config_lines(&self, tenant: &TenantId) -> Vec<String> {
+        pin_lines(tenant.as_str(), &self.digest())
     }
 
     /// `text` read back as a marker: canonical JSON, state `done`, an operator the import
@@ -445,17 +555,19 @@ pub fn marker_in<'a>(markers: &'a [(String, String)], tenant: &TenantId) -> Opti
 }
 
 /// What `facts` alone say of the import into `tenant`: a read any node may make, the leader or
-/// not. `Ok(None)` for a tenant with no imported chain and no marker, else its marker, which
-/// agrees with the chain's form. Whether the two records are written is not in the facts
-/// ([`import_progress`] reads it).
+/// not. `Ok(None)` for a tenant with no imported chain, no marker and no pin, else its marker,
+/// which is the one `pins` names and agrees with the chain's form. Whether the two records are
+/// written is not in the facts ([`import_progress`] reads it).
 ///
 /// # Errors
 ///
 /// [`AuditError::Tenancy`]: [`TENANT_IMPORT_UNRECORDED`] for an imported chain with no marker,
-/// [`TENANT_IMPORT_MISMATCH`] for a marker that does not parse, names no imported chain, or
-/// names another head than the last seq of the chain's imported section.
+/// [`TENANT_IMPORT_UNPINNED`] for a marker `pins` do not name, [`TENANT_IMPORT_MISMATCH`] for
+/// one that is not the marker pinned, does not parse, names no imported chain, or names another
+/// head than the last seq of the chain's imported section, and for a pin with no marker.
 pub fn import_in_facts(
     facts: &crate::TenancyFacts,
+    pins: &ImportPins,
     tenant: &TenantId,
 ) -> Result<Option<TenantImportMarker>, AuditError> {
     let first_own = facts
@@ -463,12 +575,21 @@ pub fn import_in_facts(
         .iter()
         .find(|(t, _)| t == tenant.as_str())
         .map(|(_, first)| *first);
-    judge_marker(tenant, first_own, marker_in(&facts.import_markers, tenant))
+    judge_marker(
+        tenant,
+        first_own,
+        marker_in(&facts.import_markers, tenant),
+        pins,
+    )
 }
 
-/// Every name `facts` hold an imported chain or an import marker for, in order, as stored: a
-/// start and a takeover look at each of them, whatever tenants the files name.
-pub fn imports_named(facts: &crate::TenancyFacts) -> std::collections::BTreeSet<&str> {
+/// Every name `facts` hold an imported chain or an import marker for, as stored, and every
+/// name `pins` hold, in order: a start and a takeover look at each of them, whatever tenants
+/// the files name.
+pub fn imports_named<'a>(
+    facts: &'a crate::TenancyFacts,
+    pins: &'a ImportPins,
+) -> std::collections::BTreeSet<&'a str> {
     facts
         .imported_chains
         .iter()
@@ -479,16 +600,48 @@ pub fn imports_named(facts: &crate::TenancyFacts) -> std::collections::BTreeSet<
                 .iter()
                 .map(|(k, _)| k.strip_prefix(IMPORT_MARKER_PREFIX).unwrap_or(k)),
         )
+        .chain(pins.tenants().map(TenantId::as_str))
         .collect()
 }
 
-/// The marker's text against the form of the chain: `first_own` is the first seq of an
-/// imported chain's own section, `None` for a chain that is not imported.
+/// The marker's text against `pins` and the form of the chain: `first_own` is the first seq of
+/// an imported chain's own section, `None` for a chain that is not imported. The pin comes
+/// first: nothing is read out of a marker that is not the one pinned.
 fn judge_marker(
     tenant: &TenantId,
     first_own: Option<u64>,
     text: Option<&str>,
+    pins: &ImportPins,
 ) -> Result<Option<TenantImportMarker>, AuditError> {
+    match text {
+        None if pins.names(tenant) => {
+            return Err(mismatch(format!(
+                "[tenancy.imports.{tenant}] pins an import marker, but the store has no import \
+                 for that name: remove the lines if the name is a mistake, or bring back the \
+                 store the tenant was imported into"
+            )))
+        }
+        None => {}
+        Some(text) => match pins.matches(tenant, text) {
+            Some(true) => {}
+            Some(false) => {
+                return Err(mismatch(format!(
+                    "the store's import marker of tenant `{tenant}` is not the one \
+                     [tenancy.imports.{tenant}] pins: its digest is another"
+                )))
+            }
+            None => {
+                return Err(AuditError::Tenancy {
+                    code: TENANT_IMPORT_UNPINNED,
+                    detail: format!(
+                        "the store holds an import marker for tenant `{tenant}`, and the \
+                         platform's config does not pin it: add the [tenancy.imports.{tenant}] \
+                         lines `attenuo tenant import` printed, and restart"
+                    ),
+                })
+            }
+        },
+    }
     let (first_own, text) = match (first_own, text) {
         (None, None) => return Ok(None),
         (Some(_), None) => {
@@ -519,14 +672,14 @@ fn judge_marker(
     Ok(Some(marker))
 }
 
-/// The import into `tenant` as the store holds it: its chain's form, its marker and the two
-/// records. A chain of the imported form needs its marker, and a marker needs a chain of the
-/// imported form; a record found must be the marker's, member for member, the tenant's at
-/// `v2_from_seq` exactly. When the oldest own row kept is a later one, the record is taken as
-/// written only if a prune anchor of the chain that verifies covers every row that is missing
-/// (the store prunes only past what the tenant wrote itself); rows gone with no such anchor
-/// were not pruned. The anchor must verify under `own`, the tenant's own keys as its chain is
-/// about to trust them, with the source's keys added from the marker (which vouch for the
+/// The import into `tenant` as the store holds it: its chain's form, its marker, which must be
+/// the one `pins` names, and the two records. A chain of the imported form needs its marker, and a
+/// marker needs a chain of the imported form; a record found must be the marker's, member for
+/// member, the tenant's at `v2_from_seq` exactly. When the oldest own row kept is a later one, the
+/// record is taken as written only if a prune anchor of the chain that verifies covers every row
+/// that is missing (the store prunes only past what the tenant wrote itself); rows gone with no
+/// such anchor were not pruned. The anchor must verify under `own`, the tenant's own keys as its
+/// chain is about to trust them, with the source's keys added from the marker (which vouch for the
 /// imported section only). With no `own` such an import is not judged.
 ///
 /// The newest anchor stored over the record must verify under the same keys, whether its prune
@@ -536,17 +689,19 @@ fn judge_marker(
 /// # Errors
 ///
 /// [`AuditError::Tenancy`]: [`TENANT_IMPORT_UNRECORDED`] for an imported chain with no marker,
-/// [`TENANT_IMPORT_MISMATCH`] for a marker that does not parse, names no imported chain, or
-/// whose records are not the ones the server writes for it, and for a record of the tenant's
-/// chain that is missing with no anchor over it that verifies, or over which the newest anchor
-/// does not verify under `own`; [`TENANT_IMPORT_UNJUDGED`] for
-/// one that is missing when `own` is `None`; a store fault.
+/// [`TENANT_IMPORT_UNPINNED`] for a marker `pins` do not name, [`TENANT_IMPORT_MISMATCH`] for a
+/// marker that is not the one pinned, does not parse, names no imported chain, or whose records
+/// are not the ones the server writes for it, for a pin with no marker, and for a record of the
+/// tenant's chain that is missing with no anchor over it that verifies, or over which the newest
+/// anchor does not verify under `own`; [`TENANT_IMPORT_UNJUDGED`] for one that is missing when
+/// `own` is `None`; a store fault.
 pub fn import_progress<S: AuditTenancy + ?Sized>(
     store: &S,
+    pins: &ImportPins,
     tenant: &TenantId,
     own: Option<&CheckpointTrust>,
 ) -> Result<ImportProgress, AuditError> {
-    progress_in(store, &store.tenancy_facts()?, tenant, own)
+    progress_in(store, &store.tenancy_facts()?, pins, tenant, own)
 }
 
 /// [`import_progress`] with the store's facts already read. On Postgres a plain read, made by
@@ -558,10 +713,11 @@ pub fn import_progress<S: AuditTenancy + ?Sized>(
 pub fn progress_in<S: AuditTenancy + ?Sized>(
     store: &S,
     facts: &crate::TenancyFacts,
+    pins: &ImportPins,
     tenant: &TenantId,
     own: Option<&CheckpointTrust>,
 ) -> Result<ImportProgress, AuditError> {
-    let Some(marker) = import_in_facts(facts, tenant)? else {
+    let Some(marker) = import_in_facts(facts, pins, tenant)? else {
         return Ok(ImportProgress::NotImported);
     };
     // The facts' check: the chain's own section starts one past the source's head.
@@ -692,11 +848,12 @@ const KID_SHOWN: usize = 64;
 pub fn drops_anchor_key<S: AuditTenancy + ?Sized>(
     store: &S,
     facts: &crate::TenancyFacts,
+    pins: &ImportPins,
     tenant: &TenantId,
     in_force: &CheckpointTrust,
     new: &CheckpointTrust,
 ) -> Result<bool, AuditError> {
-    let Some(marker) = import_in_facts(facts, tenant)? else {
+    let Some(marker) = import_in_facts(facts, pins, tenant)? else {
         return Ok(false);
     };
     let first_own = marker.source_head_seq.saturating_add(1);
@@ -738,12 +895,13 @@ pub enum ImportPoint {
 /// comes second fails.
 pub fn complete_import(
     store: &dyn AuditStore,
+    pins: &ImportPins,
     tenant: &TenantId,
     own: Option<&CheckpointTrust>,
     now: OffsetDateTime,
     hook: &mut dyn FnMut(ImportPoint) -> Result<(), AuditError>,
 ) -> Result<ImportProgress, AuditError> {
-    let (marker, tenant_done, platform_done) = match import_progress(store, tenant, own)? {
+    let (marker, tenant_done, platform_done) = match import_progress(store, pins, tenant, own)? {
         p @ (ImportProgress::NotImported | ImportProgress::Done(_)) => return Ok(p),
         ImportProgress::Pending {
             marker,
@@ -766,7 +924,7 @@ pub fn complete_import(
         if let Err(e) = store.chain_append(tenant, record, opts) {
             let there = matches!(&e, AuditError::Tenancy { .. })
                 && matches!(
-                    import_progress(store, tenant, own)?,
+                    import_progress(store, pins, tenant, own)?,
                     ImportProgress::Done(_)
                         | ImportProgress::Pending {
                             tenant_done: true,
@@ -785,7 +943,7 @@ pub fn complete_import(
             .chain_append(&TenantId::platform(), record, opts)
             .map_err(unknown)?;
     }
-    match import_progress(store, tenant, own)? {
+    match import_progress(store, pins, tenant, own)? {
         done @ ImportProgress::Done(_) => Ok(done),
         _ => Err(mismatch(format!(
             "the `tenant.import` records of tenant `{tenant}` cannot be read back"

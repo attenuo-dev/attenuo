@@ -57,6 +57,10 @@ const KEY_CEILING_V2_TAG: &str = "attenuo-key-ceiling-v2";
 /// login can so make a chain's retired keys count for nothing, never for more.
 const CEILING_ROWS_MAX: i64 = 4096;
 
+/// The most characters the store takes for the digests of one record of the digests in force
+/// ([`ClusterStore::record_in_force`]): the bound of the trigger on `cluster_in_force`.
+pub const IN_FORCE_DIGESTS_MAX: usize = 4096;
+
 /// Node rows a listing returns, newest report first.
 const NODE_ROWS_MAX: i64 = 64;
 
@@ -717,8 +721,8 @@ impl ClusterStore {
     ///
     /// # Errors
     ///
-    /// [`AuditError::LeaderFenced`] when the node does not act at `epoch`; a signer that gave
-    /// no signature; a store fault.
+    /// [`AuditError::LeaderFenced`] when the node does not act at `epoch`; digests longer than
+    /// [`IN_FORCE_DIGESTS_MAX`]; a signer that gave no signature; a store fault.
     pub fn record_in_force(
         &self,
         epoch: u64,
@@ -865,6 +869,13 @@ pub(super) fn signed_in_force(
     digests: &str,
     signer: &DetachedSigner,
 ) -> Result<InForceRecord, AuditError> {
+    let chars = digests.chars().count();
+    if chars > IN_FORCE_DIGESTS_MAX {
+        return Err(AuditError::Storage(format!(
+            "the record of the digests in force would be {chars} characters long, and the store \
+             takes at most {IN_FORCE_DIGESTS_MAX}: there are too many tenants for it"
+        )));
+    }
     let mut record = InForceRecord {
         epoch,
         seq: u64::try_from(seq).unwrap_or(0),
