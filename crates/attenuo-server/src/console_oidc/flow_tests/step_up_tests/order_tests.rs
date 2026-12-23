@@ -335,7 +335,7 @@ async fn dropped_after_its_write(
 /// client goes away before the answer.
 #[tokio::test]
 async fn what_the_console_writes_is_recorded_when_the_client_goes_away() {
-    use super::super::super as console;
+    use crate::console_oidc as console;
     use axum::extract::{Extension, State};
 
     use crate::routes::extract::Query;
