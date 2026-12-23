@@ -100,6 +100,8 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
   - The rule that a user's credential goes only to an `https` or loopback URL is a start check of PR 2a.
   - When the credential for a `DELETE` cannot be had, the session stays bound, so the client can try again.
   - The new cause of `proxy_streams_ended_total` is `upstream_credential_expired`.
+  - Two `[[upstreams]]` of one name are refused at server start and when a tenant's file is loaded (a change after PR 1), so no operator's config gives the router two upstreams of one name.
+  - The proxy benchmark is still to be run.
 
   Mutations, each applied by hand, seen to fail and taken back. The number is that of section 2.
 

@@ -23,8 +23,9 @@
 //! The router finds the source of an upstream by the name and URL the upstream had when the
 //! source was set. The fields of [`crate::ProxyConfig`] are public, so both can change later,
 //! and another entry can get the same name. An entry with the name but another URL is not
-//! mounted. When no upstream has the name and URL a source was set for, the router mounts no upstream that has no credential
-//! of its own, because any of them may be the one the source was set for.
+//! mounted. When no upstream has the name and URL a source was set for, the router mounts no
+//! upstream that has no credential of its own, because any of them may be the one the source
+//! was set for.
 //!
 //! When the source is asked, and what happens to its failures, is in `proxy.rs`: for a `POST`
 //! after every message was decided and before the last lease check, for a `GET` or `DELETE`
