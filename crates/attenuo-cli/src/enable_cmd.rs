@@ -6,14 +6,15 @@
 //!
 //! Exit status: 0 when the store was marked, when it was pending or enabled already, or when a
 //! dry run passed; 2 when a check refused and nothing was written; 4 when the commit was not
-//! confirmed (Postgres: run it again, it reads the marker); 1 on any other error. A refusal's
+//! confirmed (run it again, it reads the marker); 1 on any other error. A refusal's
 //! text and a stored key id come from the store: they are escaped and cut before they are
 //! printed.
 
 use anyhow::{Context, Result};
 use attenuo_audit::enable::{
     marker_digest, REFUSED_CHAIN_BROKEN, REFUSED_IMPORT_PENDING, REFUSED_IN_USE, REFUSED_LATCHED,
-    REFUSED_NOT_OWNER, REFUSED_SCHEMA_NOT_CURRENT, REFUSED_TENANT_ROWS,
+    REFUSED_NETWORK_FILESYSTEM, REFUSED_NOT_OWNER, REFUSED_PRUNE_UNFINISHED,
+    REFUSED_SCHEMA_NOT_CURRENT, REFUSED_TENANT_ROWS,
 };
 use attenuo_audit::{
     AuditError, EnableCommand, EnableCommandError, EnableReport, TenancyMarker, TenancyProgress,
@@ -86,7 +87,7 @@ fn answer(args: &EnableTenancyArgs, now: OffsetDateTime) -> Result<Answer> {
         AnyStore::Postgres(pg) => on_postgres(pg, &ask)?,
     };
     match result {
-        Ok(report) => Ok(reported(&store, &report)),
+        Ok(report) => Ok(reported(&store, &report, args.dry_run)),
         Err(e) => failed(&store, e),
     }
 }
@@ -173,7 +174,11 @@ fn name(store: &AnyStore) -> String {
 fn checks_passed(store: &AnyStore, marked_before: bool) -> Vec<&'static str> {
     let (first, rest): (&[&str], &[&str]) = match store {
         AnyStore::Sqlite(_) => (
-            &[REFUSED_IN_USE, REFUSED_SCHEMA_NOT_CURRENT],
+            &[
+                REFUSED_NETWORK_FILESYSTEM,
+                REFUSED_IN_USE,
+                REFUSED_SCHEMA_NOT_CURRENT,
+            ],
             &[REFUSED_LATCHED, REFUSED_TENANT_ROWS, REFUSED_CHAIN_BROKEN],
         ),
         AnyStore::Postgres(_) => (
@@ -183,7 +188,11 @@ fn checks_passed(store: &AnyStore, marked_before: bool) -> Vec<&'static str> {
                 REFUSED_SCHEMA_NOT_CURRENT,
                 REFUSED_IMPORT_PENDING,
             ],
-            &[REFUSED_TENANT_ROWS, REFUSED_CHAIN_BROKEN],
+            &[
+                REFUSED_TENANT_ROWS,
+                REFUSED_PRUNE_UNFINISHED,
+                REFUSED_CHAIN_BROKEN,
+            ],
         ),
     };
     let rest = if marked_before { &[] } else { rest };
@@ -191,21 +200,27 @@ fn checks_passed(store: &AnyStore, marked_before: bool) -> Vec<&'static str> {
 }
 
 /// What a check that passed says, in words.
-fn check_in_words(code: &str) -> &str {
+fn check_in_words<'a>(store: &AnyStore, code: &'a str) -> &'a str {
     match code {
+        // A standby holds nothing a check could see.
+        REFUSED_IN_USE if matches!(store, AnyStore::Postgres(_)) => {
+            "no node leads it, and no other store command runs on it"
+        }
         REFUSED_IN_USE => "no server runs on it",
+        REFUSED_NETWORK_FILESYSTEM => "it is not known to be on a network filesystem",
+        REFUSED_PRUNE_UNFINISHED => "no prune of it stopped halfway",
         REFUSED_SCHEMA_NOT_CURRENT => "its schema is this build's",
-        REFUSED_NOT_OWNER => "the login owns it",
+        REFUSED_NOT_OWNER => "the login has its owner's rights",
         REFUSED_IMPORT_PENDING => "no import into it is unfinished",
         REFUSED_LATCHED => "its single-writer latch is open",
         REFUSED_TENANT_ROWS => "it holds no tenant chain",
-        REFUSED_CHAIN_BROKEN => "its audit log verifies by hash",
+        REFUSED_CHAIN_BROKEN => "its audit log verifies by hash from the last prune on",
         other => other,
     }
 }
 
 /// The report of a run that was not refused. Exit status 0.
-fn reported(store: &AnyStore, report: &EnableReport) -> Answer {
+fn reported(store: &AnyStore, report: &EnableReport, dry_run: bool) -> Answer {
     let place = name(store);
     // A marker just written has none of its records yet.
     let fresh;
@@ -232,7 +247,7 @@ fn reported(store: &AnyStore, report: &EnableReport) -> Answer {
             AnyStore::Sqlite(db) => json!({"kind": "sqlite", "path": db.display().to_string()}),
             AnyStore::Postgres(pg) => json!({"kind": "postgres", "schema": pg.schema}),
         },
-        "dry_run": matches!(report, EnableReport::DryRun),
+        "dry_run": dry_run,
         "written": written,
         "state": state,
         "checks_passed": checks,
@@ -261,7 +276,7 @@ fn reported(store: &AnyStore, report: &EnableReport) -> Answer {
         "checked:         {}",
         checks
             .iter()
-            .map(|c| check_in_words(c))
+            .map(|c| check_in_words(store, c))
             .collect::<Vec<_>>()
             .join("; ")
     ));
@@ -357,27 +372,42 @@ fn marked_lines(p: &TenancyProgress) -> Vec<String> {
 
 /// What the operator does next, in order.
 fn next_steps(store: &AnyStore, report: &EnableReport) -> Vec<String> {
-    let backup = "back up the platform key once a server wrote the platform chain's first record \
-                  (with [tenancy] keys_directory: <keys_directory>/platform/signing.pem): no \
-                  server starts on this store without it"
+    let postgres = matches!(store, AnyStore::Postgres(_));
+    let backup = "back up the platform key at once: no server starts on this store without it. \
+                  With [tenancy] keys_directory the first server made it, in \
+                  <keys_directory>/platform/signing.pem"
         .to_owned();
+    let config = "[server] public_url and the [tenancy] section with its directory, egress_allow \
+                  and the place of the keys, and a scope or a tenant on every \
+                  [[admin.operators]] entry";
+    let vault = "with [tenancy.vault], make the platform chain's key in Vault and pin it in the \
+                 config of every server before the first start: a server never makes a key there";
     let finish = || {
-        let mut out = Vec::new();
-        if matches!(store, AnyStore::Postgres(_)) {
+        let mut out = vec![
+            format!(
+                "set [tenancy] enabled = true in the config of every server of this store, \
+                 with what a start then asks for: {config}. A server without it, or a build \
+                 that does not read record format 2, refuses this store from now on"
+            ),
+            vault.to_owned(),
+        ];
+        if postgres {
             out.push(
-                "give every node the same platform key: share [tenancy] keys_directory between \
-                 them, or copy <keys_directory>/platform/signing.pem to each before its first \
-                 start (with [tenancy.vault], make the key in Vault and pin it in every config)"
+                "start one node and wait until it leads and is ready: it finishes turning \
+                 tenancy on"
                     .to_owned(),
             );
-        }
-        out.push(
-            "set [tenancy] enabled = true in the config of every server of this store, and \
-             start them with a build that reads record format 2: any other server refuses this \
-             store from now on"
+            out.push(backup.clone());
+            out.push(
+                "give every other node the same platform key, then start it: share \
+                 keys_directory between the nodes, or copy platform/signing.pem from the first \
+                 one"
                 .to_owned(),
-        );
-        out.push(backup.clone());
+            );
+        } else {
+            out.push("start the server: it finishes turning tenancy on".to_owned());
+            out.push(backup.clone());
+        }
         out.push(
             "keep the backup made before this step: it is the only way back to a store without \
              tenancy"
@@ -388,7 +418,16 @@ fn next_steps(store: &AnyStore, report: &EnableReport) -> Vec<String> {
     match report {
         EnableReport::DryRun => vec![
             "keep every server stopped, and back the store up: it is the only way back".to_owned(),
-            "run this again without --dry-run and with --acknowledge-no-way-back".to_owned(),
+            format!("have the config ready that the first start will ask for: {config}"),
+            format!(
+                "run this again with --acknowledge-no-way-back in place of --dry-run. It reads \
+                 the whole audit log again{}",
+                if postgres {
+                    ", and until it ends no node can take the lead"
+                } else {
+                    ""
+                }
+            ),
         ],
         EnableReport::Marked(_) => finish(),
         EnableReport::Already(state) => match **state {

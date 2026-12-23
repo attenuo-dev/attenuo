@@ -162,6 +162,7 @@ fn a_schema_is_checked_marked_once_and_reported() {
         assert_eq!(again.outcome, Outcome::Ok);
         report_shape(&again.json, true);
         assert_eq!(again.json["written"], false);
+        assert_eq!(again.json["dry_run"], more == DRY);
         assert_eq!(again.json["marker"], real.json["marker"]);
         assert_eq!(
             again.json["checks_passed"],

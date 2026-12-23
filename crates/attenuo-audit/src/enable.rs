@@ -925,6 +925,11 @@ pub const REFUSED_SCHEMA_NOT_CURRENT: &str = "schema_not_current";
 pub const REFUSED_NOT_OWNER: &str = "not_owner";
 /// The command's refusal: a `store import` into the Postgres schema did not finish.
 pub const REFUSED_IMPORT_PENDING: &str = "import_pending";
+/// The command's refusal (SQLite): the file is on a network filesystem.
+pub const REFUSED_NETWORK_FILESYSTEM: &str = "network_filesystem";
+/// The command's refusal (Postgres): a prune of the default chain began to delete rows and did
+/// not finish.
+pub const REFUSED_PRUNE_UNFINISHED: &str = "prune_unfinished";
 /// The command's refusal: a single-writer marker is not acknowledged and recorded.
 pub const REFUSED_LATCHED: &str = "latched";
 /// The command's refusal: the store holds a tenant chain.
@@ -941,13 +946,13 @@ pub enum EnableCommandError {
     /// A check refused the store; nothing was written. Exit code 2.
     Refused {
         /// The check's code (`in_use`, `schema_not_current`, `not_owner`, `import_pending`,
-        /// `latched`, `tenant_rows`, `chain_broken`, `session_moved`, `operator_invalid`, or a
+        /// `network_filesystem`, `prune_unfinished`, `latched`, `tenant_rows`, `chain_broken`, `session_moved`, `operator_invalid`, or a
         /// code of [`judge`]).
         code: &'static str,
         /// What was found, for people.
         detail: String,
     },
-    /// Postgres: the commit's outcome is not known. Run the command again: it reads the
+    /// The commit failed or its answer was lost: its outcome is not known. Run the command again: it reads the
     /// marker. Exit code 4.
     NotConfirmed(String),
     /// Any other error. Exit code 1.

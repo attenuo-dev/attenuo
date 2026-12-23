@@ -406,7 +406,7 @@ pub(crate) struct EnableTenancyArgs {
     pub operator: String,
     /// Say that you know tenancy cannot be turned off again for this store. A run that is not a
     /// dry run is refused without it.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "dry_run")]
     pub acknowledge_no_way_back: bool,
     /// Make every check and write nothing.
     #[arg(long)]

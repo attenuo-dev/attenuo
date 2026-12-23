@@ -4,8 +4,8 @@
 //! command refuses, a commit that fails, and `activate-format`, which leaves the format tenancy
 //! needs to this command.
 
-use attenuo_audit::postgres::enable_tenancy;
 use attenuo_audit::postgres::privileges::check_backend_pid;
+use attenuo_audit::postgres::{enable_tenancy, enable_tenancy_between_for_tests};
 use attenuo_audit::{
     AuditSink as _, AuditTenancy as _, EnableCommand, EnableCommandError, EnableReport, Fence,
     LeaderConfig, LeaderLease, LeaderRole, PostgresAudit, PostgresConfig, PostgresLeaseStore,
@@ -391,6 +391,52 @@ fn the_command_refuses_a_login_that_does_not_own_the_schema() {
     ));
 }
 
+/// A login that may become the owner but does not have its rights as it is (a member that does
+/// not inherit them), and one that may not use the schema and so finds no table in it, are both
+/// `not_owner`: neither passes a dry run whose real run the database refuses, and neither is
+/// told to migrate a schema that is current.
+#[test]
+fn the_command_refuses_a_login_without_the_owners_rights() {
+    let test = "the_command_refuses_a_login_without_the_owners_rights";
+    let Some(base) = base(test) else {
+        return;
+    };
+    if std::env::var("ATTENUO_TEST_POSTGRES_THROWAWAY").as_deref() != Ok("1") {
+        eprintln!("{test}: skipped, it makes roles; set ATTENUO_TEST_POSTGRES_THROWAWAY=1");
+        return;
+    }
+    let db = Stopped::new(&base, 1);
+    let before = db.state();
+    let schema = &db.config.schema;
+    let [member, stranger] = [fresh("member"), fresh("stranger")];
+    db.dropper
+        .execute_batch(&format!(
+            "CREATE ROLE {member} NOINHERIT; CREATE ROLE {stranger}; \
+             GRANT USAGE ON SCHEMA {schema} TO {member}; \
+             DO $$ BEGIN EXECUTE format('GRANT %I TO {member}', current_user); END $$"
+        ))
+        .unwrap();
+    let mut out = Vec::new();
+    for role in [&member, &stranger] {
+        let mut config = db.config.clone();
+        config.session_role = Some(role.clone());
+        for dry_run in [true, false] {
+            out.push((role, enable_tenancy(&config, &ask(dry_run))));
+        }
+    }
+    db.dropper
+        .execute_batch(&format!(
+            "REVOKE USAGE ON SCHEMA {schema} FROM {member}; DROP ROLE {member}, {stranger}"
+        ))
+        .unwrap();
+    for (role, e) in out {
+        let e = e.unwrap_err();
+        assert!(e.to_string().contains(role.as_str()), "{e}");
+        assert_eq!(refused(e), "not_owner");
+    }
+    assert_eq!(db.state(), before);
+}
+
 /// The commit fails: the command says so (exit code 4) and names no outcome. Run again it
 /// reads what the schema holds, here no marker, and marks it.
 #[test]
@@ -466,11 +512,114 @@ fn the_format_tenancy_needs_is_activated_by_the_command_alone() {
     assert_eq!((same.before, same.after), (2, 2));
 }
 
+/// What a pooler that changes or resets the server session leaves the command with, without a
+/// pooler: the session's lock is gone when the transaction begins, so it is refused, even when
+/// the lock is free; the session's search path is gone, and the transaction still reads and
+/// marks this schema.
+#[test]
+fn a_session_changed_before_the_transaction_is_told() {
+    let Some(base) = base("a_session_changed_before_the_transaction_is_told") else {
+        return;
+    };
+    let db = Stopped::new(&base, 2);
+    let before = db.state();
+    for dry_run in [true, false] {
+        let e = enable_tenancy_between_for_tests(
+            &db.config,
+            &ask(dry_run),
+            "SELECT pg_advisory_unlock_all()",
+        );
+        assert_eq!(refused(e.unwrap_err()), "session_moved");
+        assert_eq!(db.state(), before);
+    }
+    let path = "SET search_path TO pg_catalog";
+    assert_eq!(
+        enable_tenancy_between_for_tests(&db.config, &ask(true), path).unwrap(),
+        EnableReport::DryRun
+    );
+    assert!(matches!(
+        enable_tenancy_between_for_tests(&db.config, &ask(false), path).unwrap(),
+        EnableReport::Marked(_)
+    ));
+    assert!(db.state().contains("tenancy="));
+}
+
+/// The default chain is walked from the anchor of the newest finished prune. A newer anchor
+/// that is still deleting hides no row: while its rows are there they are walked, so a broken
+/// row below it is found; once some are gone, the refusal says that a prune did not finish.
+/// Rows gone with no such anchor are a broken chain.
+#[test]
+fn an_unfinished_prune_neither_hides_a_row_nor_reads_as_a_broken_chain() {
+    let Some(base) = base("an_unfinished_prune_neither_hides_a_row_nor_reads_as_a_broken_chain")
+    else {
+        return;
+    };
+    let db = Stopped::new(&base, 7);
+    let sql = |text: &str| {
+        db.dropper
+            .execute_batch(&format!(
+                "SET session_replication_role = replica; {}; \
+                 SET session_replication_role = origin",
+                text.replace("{s}", &db.config.schema)
+            ))
+            .unwrap();
+    };
+    let both = |want: Option<&str>| {
+        // The dry run first: once a real run marks the store, nothing is checked again.
+        for dry_run in [true, false] {
+            match (enable_tenancy(&db.config, &ask(dry_run)), want) {
+                (Err(e), Some(code)) => assert_eq!(refused(e), code),
+                (Ok(EnableReport::DryRun), None) if dry_run => return,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let anchor = |through: u64, state: &str| {
+        sql(&format!(
+            "INSERT INTO {{s}}.audit_anchors (through_seq, through_hash, prune_seq, \
+             prune_entry_hash, previous_through_seq, archive_sha256, at, kid, signature, state, \
+             shipped_at) SELECT {through}, a.entry_hash, {0}, b.entry_hash, NULL, NULL, \
+             '2026-01-01T00:00:00Z', 'some-kid', 'some', '{state}', NULL \
+             FROM {{s}}.audit a, {{s}}.audit b WHERE a.seq = {through} AND b.seq = {0}",
+            through + 2
+        ));
+    };
+    // Written, nothing deleted yet: every row is walked.
+    anchor(4, "deleting");
+    both(None);
+    // A broken row below it is found.
+    sql("CREATE TABLE {s}.kept AS SELECT * FROM {s}.audit; \
+         UPDATE {s}.audit SET prev_hash = entry_hash WHERE seq = 2");
+    both(Some("chain_broken"));
+    sql("UPDATE {s}.audit a SET prev_hash = k.prev_hash FROM {s}.kept k WHERE k.seq = a.seq");
+    both(None);
+    // Some of its rows are gone, then all of them.
+    for gone in [2, 4] {
+        sql(&format!("DELETE FROM {{s}}.audit WHERE seq <= {gone}"));
+        both(Some("prune_unfinished"));
+    }
+    // One row more than it covers: no prune did that.
+    sql("DELETE FROM {s}.audit WHERE seq = 5");
+    both(Some("chain_broken"));
+    sql("INSERT INTO {s}.audit SELECT * FROM {s}.kept WHERE seq = 5");
+    // Finished: the walk starts after it. A newer one that is not finished moves nothing.
+    sql("UPDATE {s}.audit_anchors SET state = 'done'");
+    both(None);
+    anchor(5, "deleting");
+    both(None);
+    sql("UPDATE {s}.audit SET prev_hash = entry_hash WHERE seq = 5");
+    both(Some("chain_broken"));
+    // The same gap with no anchor at all.
+    sql("DELETE FROM {s}.audit_anchors");
+    both(Some("chain_broken"));
+}
+
 /// Through a pooler in transaction mode the command's statements reach more than one server
 /// session: it is refused `session_moved` and writes nothing, never judged on what another
 /// session saw. Other clients keep the pooler's sessions changing hands. A run whose
 /// statements all reached one session is an ordinary run, so dry runs are repeated until six are
-/// refused, each on a schema of its own: a refused run can leave its lock with the pooler.
+/// refused, each on a schema of its own: a refused run can leave its lock with the pooler. A
+/// real run follows each: it marks the schema or writes nothing.
 #[test]
 fn a_pooler_in_transaction_mode_is_refused() {
     let test = "a_pooler_in_transaction_mode_is_refused";
@@ -509,22 +658,33 @@ fn a_pooler_in_transaction_mode_is_refused() {
             });
         }
         let mut moved = 0;
+        let refused = |e: EnableCommandError| match e {
+            EnableCommandError::Refused { code, detail } => (code, detail),
+            other => panic!("not a refusal: {other}"),
+        };
         for _ in 0..60 {
             let db = Stopped::new(&base, 1);
             let before = db.state();
             let out = enable_tenancy(&pooled(&db.config), &ask(true));
             assert_eq!(db.state(), before);
-            match out {
-                Ok(EnableReport::DryRun) => {}
-                Err(EnableCommandError::Refused { code, detail }) => {
-                    assert_eq!(code, "session_moved", "{detail}");
-                    assert!(detail.contains("RECONNECT"), "{detail}");
-                    moved += 1;
-                    if moved == 6 {
-                        return;
-                    }
+            if let Err(e) = out {
+                let (code, detail) = refused(e);
+                assert_eq!(code, "session_moved", "{detail}");
+                assert!(detail.contains("RECONNECT"), "{detail}");
+                moved += 1;
+            }
+            match enable_tenancy(&pooled(&db.config), &ask(false)) {
+                Ok(EnableReport::Marked(_)) => assert!(db.state().contains("tenancy=")),
+                Ok(other) => panic!("{other:?}"),
+                Err(e) => {
+                    let (code, detail) = refused(e);
+                    // `in_use`: the dry run left its lock with the pooler.
+                    assert!(["session_moved", "in_use"].contains(&code), "{detail}");
+                    assert_eq!(db.state(), before);
                 }
-                other => panic!("{other:?}"),
+            }
+            if moved == 6 {
+                return;
             }
         }
         panic!("only {moved} runs of 60 reached a second server session");
@@ -559,7 +719,10 @@ fn the_command_refuses_while_the_migration_lock_is_held() {
         })
         .unwrap();
     for e in refusals {
-        assert_eq!(refused(e.unwrap_err()), "in_use");
+        let e = e.unwrap_err();
+        // Not only a node to stop: another command, or a pooler that kept the lock.
+        assert!(e.to_string().contains("RECONNECT"), "{e}");
+        assert_eq!(refused(e), "in_use");
     }
     assert_eq!(db.state(), before, "nothing written while the lock is held");
     let EnableReport::Marked(marker) = enable_tenancy(&db.config, &ask(false)).unwrap() else {

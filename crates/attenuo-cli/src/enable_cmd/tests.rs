@@ -158,6 +158,7 @@ fn a_file_is_checked_marked_once_and_reported() {
         json!({"kind": "sqlite", "path": db.to_str().unwrap()})
     );
     let every_check = json!([
+        "network_filesystem",
         "in_use",
         "schema_not_current",
         "latched",
@@ -170,7 +171,10 @@ fn a_file_is_checked_marked_once_and_reported() {
         t.starts_with("dry run: every check passed; nothing was written"),
         "{t}"
     );
-    assert!(t.contains("its audit log verifies by hash"), "{t}");
+    assert!(
+        t.contains("its audit log verifies by hash from the last prune on"),
+        "{t}"
+    );
     assert!(t.contains("--acknowledge-no-way-back"), "{t}");
 
     let real = answer(&on(&db, REAL), NOW).unwrap();
@@ -233,8 +237,9 @@ fn a_file_is_checked_marked_once_and_reported() {
         assert_eq!(again.json["records"], *records);
         assert_eq!(
             again.json["checks_passed"],
-            json!(["in_use", "schema_not_current"])
+            json!(["network_filesystem", "in_use", "schema_not_current"])
         );
+        assert_eq!(again.json["dry_run"], more == DRY);
         let t = text(&again);
         assert!(t.contains("was marked for tenancy already"), "{t}");
         assert!(t.contains("nothing was written"), "{t}");
@@ -383,12 +388,13 @@ fn text_of_the_store_is_printed_escaped_and_cut() {
     check(&format!("{:#}", failed(&sqlite(), e).unwrap_err()));
 
     let named = AnyStore::Sqlite("x\u{1b}[2Ky.sqlite".into());
-    let t = text(&reported(&named, &EnableReport::DryRun));
+    let t = text(&reported(&named, &EnableReport::DryRun, true));
     assert!(!t.contains(raw) && t.contains("x\\u{1b}[2Ky.sqlite"), "{t}");
 
     let a = reported(
         &sqlite(),
         &EnableReport::Already(Box::new(enabled(&hostile))),
+        false,
     );
     check(a.json["records"]["platform"]["kid"].as_str().unwrap());
     assert!(!text(&a).contains(raw));
@@ -427,6 +433,7 @@ fn an_enabled_store_is_reported_with_its_platform_key() {
     let a = reported(
         &sqlite(),
         &EnableReport::Already(Box::new(enabled("key-1"))),
+        false,
     );
     assert_eq!(a.outcome, Outcome::Ok);
     report_shape(&a.json, true);
@@ -461,7 +468,7 @@ fn a_schema_is_reported_with_its_digests_in_force() {
     let store = a.store.store().unwrap();
     let mut marker = TenancyMarker::new("ops", NOW).unwrap();
     marker.pre_enable_in_force = Some(attenuo_audit::InForceMark { epoch: 4, seq: 2 });
-    let a = reported(&store, &EnableReport::Marked(marker));
+    let a = reported(&store, &EnableReport::Marked(marker), false);
     report_shape(&a.json, true);
     assert_eq!(a.json["store"], json!({"kind": "postgres", "schema": "s1"}));
     assert_eq!(
@@ -476,13 +483,83 @@ fn a_schema_is_reported_with_its_digests_in_force() {
             "schema_not_current",
             "import_pending",
             "tenant_rows",
+            "prune_unfinished",
             "chain_broken"
         ])
     );
     let t = text(&a);
     assert!(t.starts_with("the schema s1 is marked for tenancy"), "{t}");
     assert!(t.contains("digests of epoch 4, seq 2"), "{t}");
-    assert!(t.contains("give every node the same platform key"), "{t}");
+    // Only a lease shows that a node runs.
+    assert!(t.contains("no node leads it"), "{t}");
+    assert!(!t.contains("no server runs"), "{t}");
+}
+
+/// The next steps in an order that can be followed: the config and a key in Vault come before
+/// the first start, which makes a key kept in files; that key is saved next, and only then
+/// given to the other nodes of a cluster.
+#[test]
+fn the_next_steps_can_be_done_in_their_order() {
+    let schema = args(&["--url", "postgres://u@h/d", "--operator", "ops"]);
+    let marker = || EnableReport::Marked(TenancyMarker::new("ops", NOW).unwrap());
+    let order = |store: &AnyStore, parts: &[&str]| {
+        let steps = next_steps(store, &marker());
+        assert_eq!(steps.len(), parts.len(), "{steps:#?}");
+        for (step, part) in steps.iter().zip(parts) {
+            assert!(step.contains(part), "{part}: {steps:#?}");
+        }
+    };
+    order(
+        &sqlite(),
+        &[
+            "[tenancy] enabled = true",
+            "make the platform chain's key in Vault",
+            "start the server",
+            "back up the platform key",
+            "keep the backup made before",
+        ],
+    );
+    order(
+        &schema.store.store().unwrap(),
+        &[
+            "[tenancy] enabled = true",
+            "make the platform chain's key in Vault",
+            "start one node and wait until it leads",
+            "back up the platform key",
+            "give every other node the same platform key, then start it",
+            "keep the backup made before",
+        ],
+    );
+    // What the start will ask for is said while there is still a way back.
+    for store in [sqlite(), schema.store.store().unwrap()] {
+        let dry = next_steps(&store, &EnableReport::DryRun).join("\n");
+        for part in ["back the store up", "egress_allow", "public_url"] {
+            assert!(dry.contains(part), "{part}: {dry}");
+        }
+        assert_eq!(
+            dry.contains("no node can take the lead"),
+            matches!(store, AnyStore::Postgres(_))
+        );
+    }
+}
+
+/// Flags that say two different things are a usage error.
+#[test]
+fn flags_that_disagree_are_refused() {
+    let parses = |more: &[&str]| {
+        let base = ["attenuo", "store", "enable-tenancy", "--operator", "ops"];
+        Cli::try_parse_from(base.iter().chain(more)).is_ok()
+    };
+    assert!(parses(&["--db", "a", "--dry-run"]));
+    assert!(!parses(&[
+        "--db",
+        "a",
+        "--dry-run",
+        "--acknowledge-no-way-back"
+    ]));
+    let url = ["--url", "postgres://u@h/d", "--password-file", "x"];
+    assert!(parses(&url));
+    assert!(!parses(&[&url[..], &["--password-env", "X"]].concat()));
 }
 
 /// Every connection flag of `--url` reaches the store's config; the flags are refused
