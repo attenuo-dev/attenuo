@@ -395,13 +395,13 @@ pub trait SetValuesSealed {
 /// never changes, so it is read once. An unset one is never kept. The lock is held for the
 /// map only, never across a statement.
 #[derive(Debug, Default)]
-pub(crate) struct SealedSince(Mutex<BTreeMap<TenantId, OffsetDateTime>>);
+pub(crate) struct SealedSince(Mutex<BTreeMap<String, OffsetDateTime>>);
 
 impl SealedSince {
-    /// The kept time of `tenant`, or what `read` gives, kept when it is set.
+    /// The kept time of the tenant called `tenant`, or what `read` gives, kept when it is set.
     pub(crate) fn get_or(
         &self,
-        tenant: &TenantId,
+        tenant: &str,
         read: impl FnOnce() -> Result<Option<OffsetDateTime>, AuditError>,
     ) -> Result<Option<OffsetDateTime>, AuditError> {
         let kept = self.0.lock()?.get(tenant).copied();
@@ -410,7 +410,7 @@ impl SealedSince {
         }
         let read = read()?;
         if let Some(at) = read {
-            self.0.lock()?.insert(tenant.clone(), at);
+            self.0.lock()?.insert(tenant.to_owned(), at);
         }
         Ok(read)
     }

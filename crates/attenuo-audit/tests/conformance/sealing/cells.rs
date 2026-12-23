@@ -1,10 +1,10 @@
 //! Every sealed column as it is stored: read back, moved, changed, in clear, and with no keys.
 
-use attenuo_audit::seal::{SEALED_VALUE_V1, TAG_PREFIX};
-use attenuo_audit::value_seal::{Holds, SealedColumn, SEALED_COLUMNS};
+use attenuo_audit::seal::{Cell, KeyPart, SEALED_VALUE_V1, TAG_PREFIX};
+use attenuo_audit::value_seal::{Holds, SealedColumn, TenantSealer, SEALED_COLUMNS};
 use attenuo_audit::{AuditError, LeaseSelector};
 
-use super::{is_refused, Bed, Mark};
+use super::{is_refused, sessions, Bed, Mark, LIMITS, NOW};
 use crate::common::t0;
 use crate::factory::{Db, Factory, OTHER_TENANT};
 
@@ -20,18 +20,15 @@ fn row_of(table: &str, m: Mark) -> (&'static str, String) {
         "notice_outbox" => ("event_id", m.event()),
         "lease_subjects" | "leases" => ("id", m.root().0),
         "hop_limits" => ("lease", m.root().0),
+        "console_sessions" => ("issuer", m.session().issuer),
         other => panic!("no row of {other} is written here"),
     }
 }
 
-/// The columns of the lease store and the outbox. The console's are its own.
+/// Every sealed column. A table with no row or no read here fails its test ([`row_of`],
+/// [`read`]).
 fn columns() -> Vec<SealedColumn> {
-    let out: Vec<_> = SEALED_COLUMNS
-        .into_iter()
-        .filter(|c| c.table != "console_sessions")
-        .collect();
-    assert_eq!(out.len(), SEALED_COLUMNS.len() - 3);
-    out
+    SEALED_COLUMNS.to_vec()
 }
 
 fn cell(bed: &Bed<'_>, c: &SealedColumn, m: Mark) -> Option<String> {
@@ -102,6 +99,19 @@ fn read(db: &Db, c: &SealedColumn, m: Mark) -> Result<String, AuditError> {
             let row = db.tree().get(&m.root())?.expect("the lease");
             row.revoke_reason.expect("a reason")
         }
+        "console_sessions" => {
+            let id = m.session().id_sha256;
+            let s = sessions(db).console_peek_session(&id, &LIMITS, NOW)?;
+            let touched = sessions(db).console_touch_session(&id, &LIMITS, NOW)?;
+            assert_eq!(s, touched);
+            let s = s.expect("the session");
+            match c.column {
+                "display" => s.display,
+                "claims" => s.claims["groups"][0].as_str().unwrap().to_owned(),
+                "subject" => s.subject,
+                other => panic!("no read of console_sessions.{other}"),
+            }
+        }
         other => panic!("no read of {other}"),
     })
 }
@@ -114,6 +124,7 @@ fn what(c: &SealedColumn) -> &'static str {
         ("approvals", "approver_subject") => "approver",
         ("hop_limits", _) => "limits",
         ("leases", _) => "reason",
+        ("console_sessions", "subject") => "console-subject",
         (_, column) => column,
     }
 }
@@ -125,6 +136,40 @@ fn written<'a>(f: &'a dyn Factory) -> Bed<'a> {
     B.write_all(&bed.db);
     C.write_all(&bed.db.in_tenant(OTHER_TENANT));
     bed
+}
+
+/// What `c` holds in a row of another tenant. The platform's tables have no such row: there it
+/// is the value of the mark's own cell sealed for the default tenant, with its keys.
+fn of_another_tenant(bed: &Bed<'_>, c: &SealedColumn, m: Mark) -> String {
+    if c.table != "console_sessions" {
+        return cell(bed, c, C).expect("a value");
+    }
+    let keys = bed.keys.sealer("default");
+    let ready = keys.prepare().unwrap();
+    let id: String = m
+        .session()
+        .id_sha256
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let (field, subject) = (attenuo_audit::seal::TagField::Subject, m.session().subject);
+    let tag = ready.tag(field, &subject).unwrap();
+    let content = match c.column {
+        "subject" => return tag.tag,
+        "claims" => serde_json::to_string(&m.claims()).unwrap(),
+        "display" => serde_json::json!({
+            "display": m.session().display, "ix": tag.ix, "subject": subject,
+        })
+        .to_string(),
+        other => panic!("no value of console_sessions.{other}"),
+    };
+    let cell = Cell {
+        tenant: keys.tenant(),
+        table: c.table,
+        column: c.column,
+        row_key: &[KeyPart::Text(&id)],
+    };
+    ready.seal(&cell, content.as_bytes()).unwrap()
 }
 
 on_both!(
@@ -160,11 +205,11 @@ fn a_value_opens_in_its_own_cell_only(f: &dyn Factory) {
             .find(|o| (o.holds == Holds::Tag) == (c.holds == Holds::Tag))
             .unwrap();
         for (from, moved) in [
-            ("another row", cell(&bed, c, B)),
-            ("another column", cell(&bed, other, A)),
-            ("another tenant", cell(&bed, c, C)),
+            ("another row", cell(&bed, c, B).expect("a value")),
+            ("another column", cell(&bed, other, A).expect("a value")),
+            ("another tenant", of_another_tenant(&bed, c, A)),
         ] {
-            set(&bed, c, A, &moved.expect("a value"));
+            set(&bed, c, A, &moved);
             let got = read(&bed.db, c, A);
             assert!(is_refused(&got), "{c} from {from}: {got:?}");
         }
@@ -435,8 +480,13 @@ fn a_sealed_looking_text_is_stored_nowhere_without_keys(f: &dyn Factory) {
     let notice = Mark::notice("e-1", looks.as_bytes());
     assert!(is_refused(&db.outbox().outbox_insert(notice, t0())));
     let count = |table: &str| f.value(&db, &format!("SELECT CAST(count(*) AS TEXT) FROM {table}"));
+    let mut session = A.session();
+    session.display.clone_from(&looks);
+    let got = sessions(&db).console_create_session(&session, &LIMITS, NOW);
+    assert!(is_refused(&got), "{got:?}");
     assert_eq!(count("approvals").as_deref(), Some("0"));
     assert_eq!(count("notice_outbox").as_deref(), Some("0"));
+    assert_eq!(count("console_sessions").as_deref(), Some("0"));
     assert_eq!(db.leases.revoke(&A.root(), &looks, t0()).unwrap(), 2);
     let row = db.tree().get(&A.root()).unwrap().unwrap();
     assert!(row.revoked_at.is_some());
