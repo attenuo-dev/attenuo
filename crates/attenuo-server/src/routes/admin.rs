@@ -27,7 +27,7 @@ use time::OffsetDateTime;
 use super::extract::{param, Body, Path, Query};
 use super::page;
 use super::{audit_admin, bearer_of, record_revocation, Slack, REASON_ADMIN_ACTION};
-use crate::error::{revocation_by_user_failed, ApiError};
+use crate::error::{revocation_failed, ApiError};
 use crate::metrics::{AdminAuthFailure, RefundSource};
 use crate::notify::LeaseRevocation;
 use crate::operators::{
@@ -757,10 +757,7 @@ pub async fn revoke_by_selector(
     tenant
         .blocking(&state, move |state, tenant| {
             resolve_shown(tenant, &selector, &mut shown)?;
-            let failed = |e: AuditError| match selector {
-                LeaseSelector::Subject(_) => revocation_by_user_failed(e),
-                LeaseSelector::Chain(_) | LeaseSelector::Session(_) => e.into(),
-            };
+            let failed = |e| revocation_failed(&selector, e);
             if q.preview {
                 let leases = &tenant.stores.leases;
                 let out = leases.preview_selected(&selector).map_err(failed)?;

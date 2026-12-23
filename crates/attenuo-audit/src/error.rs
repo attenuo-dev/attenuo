@@ -352,8 +352,9 @@ pub enum AuditError {
     },
     /// A value sealed under a customer-held key (ADR-0040) could not be written, read or
     /// looked up. The call changed nothing, but for a change unit that says it was applied
-    /// ([`ChangeFailed::applied`](crate::ChangeFailed::applied)). No server reaches this yet:
-    /// `[encryption]` is refused at start.
+    /// ([`ChangeFailed::applied`](crate::ChangeFailed::applied)). Without
+    /// customer-held keys only [`SealingFault::Refused`] is met, for a clear value that has the
+    /// form of a sealed one; with them no server runs yet: `[encryption]` is refused at start.
     #[error("sealed value: {kind}: {detail}")]
     Sealing {
         /// Why.

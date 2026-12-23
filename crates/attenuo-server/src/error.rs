@@ -564,9 +564,9 @@ impl From<attenuo_audit::AuditError> for ApiError {
 pub const ENCRYPTION_KEY_UNAVAILABLE: &str = "encryption_key_unavailable";
 
 /// The `Retry-After` of `503 encryption_key_unavailable`. After a failed call the key service is
-/// left alone for five seconds, and what needs a key is refused in that time without asking, so a
-/// client that waits this long finds the pause over.
-pub const KEY_RETRY_AFTER_SECONDS: u64 = 5;
+/// left alone for [`attenuo_kms::RETRY_PAUSE`], and what needs a key is refused in that time
+/// without asking, so a client that waits this long finds the pause over.
+pub const KEY_RETRY_AFTER_SECONDS: u64 = attenuo_kms::RETRY_PAUSE.as_secs();
 
 /// The `detail` of the `503` sent while the keys of sealed values cannot be had: fixed. It does
 /// not say that nothing was changed: a token request has spent its single-use credential by
@@ -588,10 +588,14 @@ pub const REVOKED_IN_PART_DETAIL: &str = "some of the user's leases may have bee
      by cannot be used; send the same call again once it can (see the server log and the audit \
      log for the leases revoked). A revocation by lease, chain or session needs no key";
 
-/// The answer to a revocation by user that failed with `e`. For a key it says whether leases may
-/// have been revoked, whatever the status is.
-pub(crate) fn revocation_by_user_failed(e: attenuo_audit::AuditError) -> ApiError {
-    let nothing = matches!(e, attenuo_audit::AuditError::Sealing { .. });
+/// The answer to a revocation by `selector` that failed with `e`. By user, for a key, it says
+/// whether leases may have been revoked, whatever the status is.
+pub(crate) fn revocation_failed(
+    selector: &attenuo_audit::LeaseSelector,
+    e: attenuo_audit::AuditError,
+) -> ApiError {
+    let by_user = matches!(selector, attenuo_audit::LeaseSelector::Subject(_));
+    let nothing = by_user && matches!(e, attenuo_audit::AuditError::Sealing { .. });
     let mut answer = ApiError::from(e);
     if nothing {
         answer.detail = REVOKED_NOTHING_DETAIL.into();
@@ -1313,7 +1317,9 @@ mod tests {
     /// the status of its kind. The cause stays in the log. Any other error is answered as ever.
     #[test]
     fn a_revocation_by_user_that_fails_for_a_key_says_what_was_revoked() {
-        use attenuo_audit::{AuditError as E, SealingFault as F};
+        use attenuo_audit::{AuditError as E, LeaseSelector, SealingFault as F};
+        let user = LeaseSelector::Subject("alice".into());
+        let run = LeaseSelector::Chain(attenuo_core::LeaseId("run".into()));
         for (kind, status, code) in [
             (
                 F::Unavailable,
@@ -1339,16 +1345,17 @@ mod tests {
                 (e(), REVOKED_NOTHING_DETAIL),
                 (e().after_a_revocation(), REVOKED_IN_PART_DETAIL),
             ] {
-                let got = revocation_by_user_failed(e);
+                let got = revocation_failed(&user, e);
                 got.debug_check();
                 assert_eq!((got.status, got.stable_code()), (status, code), "{kind:?}");
                 assert_eq!(got.detail, detail, "{kind:?}");
                 assert!(got.detail.contains("send the same call again"));
             }
+            assert_ne!(revocation_failed(&run, e()).detail, REVOKED_NOTHING_DETAIL);
         }
         let other = || E::Storage("the disk is full".into());
         for e in [other(), other().after_a_revocation()] {
-            assert_eq!(revocation_by_user_failed(e).detail, INTERNAL_DETAIL);
+            assert_eq!(revocation_failed(&user, e).detail, INTERNAL_DETAIL);
         }
     }
 

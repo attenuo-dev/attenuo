@@ -1,6 +1,7 @@
 //! Lookups by a value whose tags were made under several index keys, and the revocation of a
 //! user whose leases are issued while an index key is made.
 
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
@@ -224,10 +225,37 @@ fn a_lease_issued_under_a_new_key_during_a_revocation_is_revoked(f: &dyn Factory
     };
     A.issue(&bed.db);
     issue_at_read(&bed, 2);
+    let made = RefCell::new(Vec::new());
     let out = pending
-        .revoke_selected_recorded(&by_user(A), "left", t0(), &|_| revocation(1))
+        .revoke_selected_recorded(&by_user(A), "left", t0(), &|r| {
+            let record = revocation(1 + r.revoked.len());
+            made.borrow_mut()
+                .push((record.id.to_string(), r.revoked.len()));
+            record
+        })
         .unwrap();
     all_three(&out.value, &bed);
+    // Each pass that revoked has a record of its own, and the answer names the first.
+    let made = made.into_inner();
+    let revoked: Vec<usize> = made.iter().map(|(_, n)| *n).collect();
+    assert_eq!(revoked, [2, 1]);
+    assert_eq!(out.record_id, made[0].0);
+
+    // A new key under which nothing of the user was issued needs no record.
+    let bed = Bed::new(f);
+    A.issue(&bed.db);
+    let sealer = bed.keys.sealer(DEFAULT_TENANT);
+    bed.keys.after_next_lookup(move || sealer.rotate_index());
+    let written = Cell::new(0);
+    let out = bed
+        .db
+        .pending()
+        .revoke_selected_recorded(&by_user(A), "left", t0(), &|r| {
+            written.set(written.get() + 1);
+            revocation(r.revoked.len())
+        })
+        .unwrap();
+    assert_eq!((out.value.revoked.len(), written.get()), (2, 1));
 }
 
 /// When the other process commits its lease, seen from the revocation that read the keys.

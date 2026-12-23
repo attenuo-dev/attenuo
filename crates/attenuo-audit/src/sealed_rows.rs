@@ -140,7 +140,7 @@ impl TenantValues {
 // ------------------------------------------------------------------------------------------
 
 /// The stored forms of one user's subject.
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 pub(crate) struct Subjects {
     /// What the column can hold: the subject itself, or its tag under each index key of the
     /// tenant (and the subject itself while clear rows are still read).
@@ -329,8 +329,14 @@ enum Keys {
     /// Not asked for yet.
     NotAsked,
     Ready(Ready),
-    /// The reason is left out.
-    LeftOut,
+    /// The reason is left out, for this error until it was logged.
+    LeftOut(Option<AuditError>),
+}
+
+impl Keys {
+    fn of(ready: Result<Ready, AuditError>) -> Self {
+        ready.map_or_else(|e| Self::LeftOut(Some(e)), Self::Ready)
+    }
 }
 
 impl<'a, P: FnMut(bool) -> Result<Ready, AuditError>> Reason<'a, P> {
@@ -348,13 +354,21 @@ impl<'a, P: FnMut(bool) -> Result<Ready, AuditError>> Reason<'a, P> {
     /// Run `op`, one whole transaction that stores the reason, with no lock held and no
     /// transaction open. When a key the reason is sealed with was dropped it has rolled back and
     /// runs again, once with keys got ready again, then without the reason. Any other fault is
-    /// the caller's, that of a key for the audit record `op` writes among them.
+    /// the caller's, that of a key for the audit record `op` writes among them; the warning that
+    /// the reason is left out is logged only once `op` has done its work.
     pub(crate) fn run<R>(
         &mut self,
         mut op: impl FnMut(&StoredReason<'_>) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {
         if matches!(self.ready, Keys::NotAsked) {
-            self.ready = or_left_out((self.prepare)(false));
+            self.ready = Keys::of((self.prepare)(false).and_then(|ready| {
+                let writer = ready.writer();
+                if !writer.seals() {
+                    // With no sealer the text alone says whether it can be stored.
+                    writer.revoke_reason("", self.text)?;
+                }
+                Ok(ready)
+            }));
         }
         for last in [false, true] {
             let Keys::Ready(ready) = &self.ready else {
@@ -363,29 +377,25 @@ impl<'a, P: FnMut(bool) -> Result<Ready, AuditError>> Reason<'a, P> {
             match op(&StoredReason(Some((ready.writer(), self.text)))) {
                 Err(e @ AuditError::Sealing { .. }) if ready.refused() => {
                     self.ready = if key_unavailable(&e) && !last {
-                        or_left_out((self.prepare)(true))
+                        Keys::of((self.prepare)(true))
                     } else {
-                        or_left_out(Err(e))
+                        Keys::LeftOut(Some(e))
                     };
                 }
                 done => return done,
             }
         }
-        op(&StoredReason(None))
-    }
-}
-
-fn or_left_out(ready: Result<Ready, AuditError>) -> Keys {
-    match ready {
-        Ok(ready) => Keys::Ready(ready),
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "the reason of a revocation cannot be stored beside the leases: they are revoked \
-                 without it"
-            );
-            Keys::LeftOut
+        let done = op(&StoredReason(None))?;
+        if let Keys::LeftOut(why) = &mut self.ready {
+            if let Some(e) = why.take() {
+                tracing::warn!(
+                    error = %e,
+                    "the reason of a revocation cannot be stored beside the leases: they are \
+                     revoked without it"
+                );
+            }
         }
+        Ok(done)
     }
 }
 

@@ -17,6 +17,7 @@ const B: Mark = Mark("b");
 on_both!(
     a_revoked_lease_is_shown_while_its_reason_cannot_be_opened,
     a_reason_that_may_not_be_read_fails_the_views_and_no_check,
+    a_clear_reason_is_refused_once_every_value_is_sealed,
 );
 
 /// No reason of a lease opens, for `kind`.
@@ -104,6 +105,25 @@ fn a_revoked_lease_is_shown_while_its_reason_cannot_be_opened(f: &dyn Factory) {
     assert_eq!(reason(&got.nodes[0].row).as_deref(), Some("left"));
     let row = tree.get(&A.hop()).unwrap().unwrap();
     assert_eq!(reason(&row).as_deref(), Some("left"));
+}
+
+/// Once every value of the tenant is sealed, a clear reason in the row is not shown, also while
+/// no key can be had.
+fn a_clear_reason_is_refused_once_every_value_is_sealed(f: &dyn Factory) {
+    let bed = Bed::new(f);
+    A.issue(&bed.db);
+    let clear = f.open_unsealed(&bed.db);
+    clear.leases.revoke(&A.root(), "rotated", t0()).unwrap();
+    let shown = |db: &crate::factory::Db| db.tree().get(&A.root());
+    let row = shown(&bed.db).unwrap().unwrap();
+    assert_eq!(row.revoke_reason.as_deref(), Some("rotated"));
+    bed.all_sealed();
+    let sealed = f.open_second(&bed.db);
+    for keys in ["with the keys", "without the keys"] {
+        assert!(is_refused(&shown(&sealed)), "{keys}");
+        assert!(is_refused(&sealed.tree().subtree(&A.root(), 10)), "{keys}");
+        reasons_do_not_open(&bed, SealingFault::Unavailable);
+    }
 }
 
 /// A stored reason that is broken, or was moved from another lease, is an error of the views;

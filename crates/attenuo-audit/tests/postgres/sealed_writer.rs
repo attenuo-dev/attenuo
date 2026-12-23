@@ -26,6 +26,7 @@ use crate::common::sealed::{
     the_key_records_of_a_chain_are_read_back, Sealed, PLAIN, SLACK,
 };
 use crate::common::{record, t0};
+use crate::logs::logged;
 use crate::recorded::{approval, approver};
 use crate::tenant_chain::ready;
 use crate::Schema;
@@ -290,14 +291,20 @@ fn values_and_records_are_sealed_together() {
         // The key service is out of reach for the records and for the values.
         values.on_call(|_, _| Err(value_unavailable("no answer")));
         sealer.fail_prepare(unavailable());
-        let unit = s.log.begin_change(&t);
-        let e = unit.revoke(&alone, "left", t0()).unwrap_err();
-        assert!(is_unavailable(&e), "{e}");
-        unit.abandon(e);
-        sealer.fail_prepare(unavailable());
-        assert!(is_unavailable(&revoke(&alone).unwrap_err()));
+        const LEFT_OUT: &str = "they are revoked without it";
+        let ((), log) = logged(|| {
+            let unit = s.log.begin_change(&t);
+            let e = unit.revoke(&alone, "left", t0()).unwrap_err();
+            assert!(is_unavailable(&e), "{e}");
+            unit.abandon(e);
+            sealer.fail_prepare(unavailable());
+            assert!(is_unavailable(&revoke(&alone).unwrap_err()));
+        });
         assert!(is_active(&schema, &t, &alone), "{t}: nothing was applied");
-        assert_eq!(store.revoke(&t, &alone, "left", t0()).unwrap(), 1);
+        assert!(!log.contains(LEFT_OUT), "{t}: {log}");
+        let (revoked, log) = logged(|| store.revoke(&t, &alone, "left", t0()));
+        assert_eq!(revoked.unwrap(), 1);
+        assert!(log.contains(LEFT_OUT), "{t}: {log}");
         assert!(!stored(&alone), "{t}: the reason is left out");
         assert_eq!(s.entries(&t).len(), 5, "{t}");
         values.no_hook();

@@ -17,7 +17,7 @@ use attenuo_audit::{
     AuditError, KeyRow, KeyRowsIn, NewNotice, ServerStore, SetValuesSealed, SqliteLeaseStore,
 };
 use attenuo_core::{ManualClock, TenantId};
-use attenuo_kms::{CacheConfig, KeyCache, WrapErrorKind};
+use attenuo_kms::{CacheConfig, KeyCache, WrapErrorKind, RETRY_PAUSE};
 use attenuo_proxy::testing::{spawn_router, FakeMcpServer, Spawned};
 use attenuo_proxy::UpstreamConfig;
 use axum::body::Bytes;
@@ -615,6 +615,7 @@ async fn what_an_outage_stops(fault: WrapErrorKind, refused: (StatusCode, &str))
     assert_eq!(v["active"], true, "{v}");
     assert_eq!(s.stored(records), before, "a refused change has a record");
     // The tree is shown without what is sealed in it, also when no reason is.
+    d.clock.advance(RETRY_PAUSE);
     let asked = d.kek.calls();
     let (status, v) = s.admin(&format!("/admin/leases/{lease}/tree"), None).await;
     assert_eq!(status, StatusCode::OK, "{v}");
@@ -656,6 +657,7 @@ async fn revoked_leases_are_shown(fault: WrapErrorKind) {
 
     let shown = async |reason: &str, asked: u64| {
         for path in [&one, &tree, &entry] {
+            d.clock.advance(RETRY_PAUSE);
             let before = d.kek.calls();
             let (status, v) = s.admin(path, None).await;
             assert_eq!(status, StatusCode::OK, "{path}: {v}");
@@ -693,8 +695,7 @@ async fn revoked_leases_are_shown(fault: WrapErrorKind) {
 
     d.kek.fail_all(None);
     // The key service is left alone for a while after a failed call.
-    let pause = Duration::from_secs(crate::error::KEY_RETRY_AFTER_SECONDS);
-    d.clock.advance(pause);
+    d.clock.advance(RETRY_PAUSE);
     s.admin(&tree, None).await;
     shown("laptop stolen", 0).await;
 
@@ -804,5 +805,32 @@ async fn clear_arguments_of_the_form_of_a_sealed_value_are_read_once_there_are_k
     let left = vec![asked[1].clone(), asked[3].clone()];
     assert_eq!(told("approval.expired"), sorted(left));
     assert_eq!(told("approval.pending"), sorted(asked));
+    s.stop().await;
+}
+
+/// With no keys a revocation is not refused for the text of its reason: a text of the form of a
+/// sealed value is left out of the store.
+#[tokio::test]
+async fn a_revocation_without_keys_is_not_refused_for_its_reason() {
+    let d = Deployment {
+        values: Values::Clear,
+        ..Deployment::default()
+    };
+    let s = Server::start(&d, tempfile::tempdir().unwrap(), None).await;
+    let looks = json!({ "sealed": SEALED_VALUE_V1 }).to_string();
+    for by_lease in [true, false] {
+        let (_, lease) = s.root("alice").await;
+        let (path, body) = if by_lease {
+            let path = format!("/admin/leases/{lease}/revoke");
+            (path, json!({ "reason": looks }))
+        } else {
+            let path = "/admin/leases/revoke".to_owned();
+            (path, json!({ "user": "alice", "reason": looks }))
+        };
+        let (status, v) = s.admin(&path, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let (_, v) = s.admin(&format!("/admin/leases/{lease}"), None).await;
+        assert_eq!(v["active"], false, "{v}");
+    }
     s.stop().await;
 }

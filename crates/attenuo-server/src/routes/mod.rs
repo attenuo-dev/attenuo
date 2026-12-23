@@ -763,9 +763,10 @@ pub(crate) fn record_revocation<T>(
         }
         Err(e) => {
             tracing::error!(error = %e, "the revocation with a pending record failed too");
-            let may_have_revoked = failed.applied
-                || e.may_be_in_log()
-                || matches!(e, attenuo_audit::AuditError::RevokedInPart(_));
+            // Only a key's fault is sure to have changed nothing: another one can be that of a
+            // commit which the store made and could not confirm.
+            let may_have_revoked =
+                failed.applied || !matches!(e, attenuo_audit::AuditError::Sealing { .. });
             let later = plain().map_err(|e| {
                 if may_have_revoked {
                     e.after_a_revocation()
@@ -1218,5 +1219,7 @@ mod revocation_tests {
         assert!(in_part(false, no_key().after_a_revocation()), "the second");
         let unknown = AuditError::OutcomeUnknown { found: false };
         assert!(in_part(false, unknown), "the second may have");
+        let lost = AuditError::Storage("the connection was lost at COMMIT".into());
+        assert!(in_part(false, lost), "the second may have");
     }
 }
