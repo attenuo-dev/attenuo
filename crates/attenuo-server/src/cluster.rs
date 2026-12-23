@@ -3474,7 +3474,7 @@ mod tests {
                                        chains have them";
         const INSTALL: &str = "AppState::install_tenancy, on the only handle to a state that \
                                does not serve yet (Changing::unshared from &mut AppState), at \
-                               a start with tenancy on and in the test-only constructor";
+                               a start with tenancy on";
         // The mutators of the sets in force, as they read with no blanks. The sets in an
         // `InForce` cell take the `Changing` proof that only `change_memory` and
         // `put_back_memory` make, so the compiler checks them first; the audit log's signer
@@ -3563,7 +3563,7 @@ mod tests {
             (
                 "state.rs",
                 "chain_set_signer(",
-                3,
+                2,
                 "give_chain_key (a tenant's signer) and close_chain_on (the signer set to none, \
                  which only takes a key away): run only after change_memory passed for the \
                  change that gives the keys (a tenants or tenant keys reload, which return \
@@ -3573,9 +3573,7 @@ mod tests {
                  back just before, after the stores' admission was withdrawn), hold_memory (a \
                  reconnect's hold, which installs no key: the held chains' signer and trust \
                  taken away), or \
-                 AppState::install_tenancy before the state serves; \
-                 open_postgres: the tests' chain keys, given before the store starts and before \
-                 the node can lead",
+                 AppState::install_tenancy before the state serves",
             ),
             (
                 "state.rs",

@@ -674,7 +674,7 @@ fn backquoted(kids: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, TenancySection, TenancyVaultSection};
+    use crate::config::{Config, TenancySection};
     use crate::state::AppState;
     use tower::ServiceExt as _;
 
@@ -693,14 +693,14 @@ mod tests {
         let path = tmp.path().join("attenuo.toml");
         std::fs::write(&path, &base).unwrap();
         let mut config = Config::load(&path).unwrap();
+        // The platform's own keys and the platform chain's are in Vault, as the tenants' are.
+        let in_vault = crate::vault_for_tests::TestVault::start();
+        config.issuer.vault = Some(in_vault.issuer());
         config.tenancy = Some(TenancySection {
             enabled: true,
             directory: Some(tenants),
             egress_allow: vec!["10.0.0.0/8".into()],
-            vault: Some(TenancyVaultSection {
-                key_prefix: "tenant-".into(),
-                ..TenancyVaultSection::default()
-            }),
+            vault: Some(in_vault.tenancy(&[])),
             ..TenancySection::default()
         });
         let state = Arc::new(AppState::from_config_with_tenancy_for_tests(&config).unwrap());

@@ -9,8 +9,9 @@
 //!     --config console-tenants.toml
 //! ```
 //!
-//! It reads the config file as `attenuo-server` does (no environment overrides), builds the
-//! server with its `[tenancy]` on, and serves every listener the file names (the main one, the
+//! It reads the config file as `attenuo-server` does (no environment overrides), marks the
+//! config's store for tenancy (a store in memory becomes a file beside the tenants directory),
+//! builds the server with its `[tenancy]` on, and serves every listener the file names (the main one, the
 //! console and the others) as `attenuo-server` does, until SIGINT or SIGTERM. It prints
 //! `listening` once the main listener is bound.
 
