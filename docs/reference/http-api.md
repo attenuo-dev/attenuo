@@ -676,7 +676,7 @@ A JWT names its kind in the header `typ`, and one kind is not taken as another (
 | ID-JAG | `oauth-id-jag+jwt` | everything else, and none (in a JWT bearer grant, `oauth-wag+jwt` is read as the next row when `[[wag_issuers]]` is set) | `typ_mismatch` |
 | Workload Authorization Grant | `oauth-wag+jwt` | everything else, and none (it is then read as an ID-JAG) | `typ_mismatch`, or `client_auth_missing` when the request has no client credentials |
 
-In this table a `typ` is compared as RFC 7515 section 4.1.9 says: letter case does not matter, and `application/` may stand in front. A delegation token, an approval token and a DPoP proof are checked where they are used, against exactly the `typ` above. No place in attenuo takes a statement of who the user is.
+In this table a `typ` is compared as RFC 7515 section 4.1.9 says: letter case does not matter, and `application/` may stand in front. A delegation token, an approval token and a DPoP proof are checked where they are used, against exactly the `typ` above. The SDKs' offline checks do the same: `verify_token` / `verifyToken` for a delegation token and `verify_approval_token` / `verifyApprovalToken` for an approval token. No place in attenuo takes a statement of who the user is.
 
 ## Decision
 

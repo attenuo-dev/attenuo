@@ -23,6 +23,7 @@ from .capability import Capability
 from .errors import AttenuoError, VerificationError
 
 TOKEN_TYPE = "attenuo+jwt"
+"""Header and claim ``typ`` of a delegation token."""
 
 _FRACTION = re.compile(r"\.(\d+)")
 
@@ -307,7 +308,10 @@ def verify_token(
 
     Checks: ``alg`` is ``EdDSA``, the Ed25519 signature (key chosen by ``kid`` when the header
     has one, else the first Ed25519 key), ``typ``, ``exp``, ``iss``/``aud`` (see below), and
-    that ``sub`` and ``act`` agree with ``chain``.
+    that ``sub`` and ``act`` agree with ``chain``. ``typ`` must be exactly ``attenuo+jwt`` both in
+    the header and in the claims, so another kind of JWT signed with the same key is refused.
+    Raises :class:`VerificationError` for a token that fails a check or cannot be read as a
+    delegation token.
     A token bound to MCP endpoints has a list ``aud``: the audience first, then its
     :attr:`Token.resources`; ``audience`` pins the first member.
 
@@ -321,9 +325,14 @@ def verify_token(
     each hop narrows the one before it), and the header's ``crit``. The server checks all of them
     on every request. Needs the ``verify`` extra (``cryptography``).
     """
-    tok = decode_token(jwt)
+    try:
+        tok = decode_token(jwt)
+    except AttenuoError as e:
+        raise VerificationError(str(e)) from e
     _check_ed25519_signature(jwt.strip(), tok.header, jwks)
 
+    if tok.header.get("typ") != TOKEN_TYPE:
+        raise VerificationError(f"header typ is {tok.header.get('typ')!r}, expected {TOKEN_TYPE!r}")
     c = tok.claims
     if c.get("typ") != TOKEN_TYPE:
         raise VerificationError(f"unexpected token type {c.get('typ')!r}")
