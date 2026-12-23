@@ -1348,7 +1348,7 @@ impl Inner {
         let mut groups = groups.into_iter();
         let mut failed = None;
         for g in groups.by_ref() {
-            // What goes before an acknowledgement is held to no bound, as it is not itself.
+            // What goes before an acknowledgement is held to no bound, and neither is it.
             let bound = if self.single.ack_pending(g.chain.tenant()) {
                 Bound::Unbounded
             } else {
