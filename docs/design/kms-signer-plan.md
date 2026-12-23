@@ -405,6 +405,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
      | There is no bound for lost threads | `a_module_that_hangs_takes_a_bounded_number_of_threads`, `a_module_that_hangs_is_given_up_and_bounded` |
      | Each signer counts its own lost threads | `a_module_that_hangs_is_given_up_and_bounded`, `closing_sessions_holds_nobody` |
      | No new thread is started after a call was given up | `a_call_that_is_given_up_leaves_its_place_to_those_that_wait` |
+     | Only one is started when there is room for several again | `room_for_threads_is_used_at_once` |
      | Another pool is not told when the eighth thread is lost, or when one is back | `the_calls_of_every_pool_hear_of_a_lost_thread`, for each |
      | A thread that is free is not woken after a call was given up | `a_thread_is_kept_for_the_audit_log`, `the_calls_of_every_pool_hear_of_a_lost_thread` |
      | A refused call takes the oldest one out of the queue, or a call given up while no thread is left for it says "behind" | `a_refused_call_leaves_the_others_in_the_line`, for each |

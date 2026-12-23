@@ -502,7 +502,7 @@ impl<B: Backend> Signer<B> {
         &self.label
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "pkcs11", target_os = "linux"))]
     pub(super) fn backend_for_tests(&self) -> &B {
         &self.link.backend
     }

@@ -11,6 +11,31 @@ use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use super::fault::Fault;
 use super::token::{Class, Facts, Field, Flag, KeyName, Session, Token};
 
+/// The codes that may pass, two of nobody's standard among them.
+pub(super) const PASSING: [RvError; 21] = [
+    RvError::DeviceError,
+    RvError::DeviceMemory,
+    RvError::DeviceRemoved,
+    RvError::HostMemory,
+    RvError::TokenNotPresent,
+    RvError::SlotIdInvalid,
+    RvError::SessionClosed,
+    RvError::SessionHandleInvalid,
+    RvError::UserNotLoggedIn,
+    RvError::KeyHandleInvalid,
+    RvError::ObjectHandleInvalid,
+    RvError::OperationActive,
+    RvError::OperationNotInitialized,
+    RvError::FunctionCanceled,
+    RvError::Cancel,
+    RvError::CryptokiNotInitialized,
+    RvError::SessionCount,
+    RvError::GeneralError,
+    RvError::FunctionFailed,
+    RvError::VendorDefined(0x8000_0123),
+    RvError::UnknownErrorCode(0x777),
+];
+
 /// The calls that can be held back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Call {

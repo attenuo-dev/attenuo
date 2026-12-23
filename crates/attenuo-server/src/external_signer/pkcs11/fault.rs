@@ -187,33 +187,9 @@ pub(super) fn clean(text: &str) -> String {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
+    use super::super::fake::PASSING;
     use super::*;
-
-    /// The codes that may pass, two of nobody's standard among them.
-    pub(in super::super) const PASSING: [RvError; 21] = [
-        RvError::DeviceError,
-        RvError::DeviceMemory,
-        RvError::DeviceRemoved,
-        RvError::HostMemory,
-        RvError::TokenNotPresent,
-        RvError::SlotIdInvalid,
-        RvError::SessionClosed,
-        RvError::SessionHandleInvalid,
-        RvError::UserNotLoggedIn,
-        RvError::KeyHandleInvalid,
-        RvError::ObjectHandleInvalid,
-        RvError::OperationActive,
-        RvError::OperationNotInitialized,
-        RvError::FunctionCanceled,
-        RvError::Cancel,
-        RvError::CryptokiNotInitialized,
-        RvError::SessionCount,
-        RvError::GeneralError,
-        RvError::FunctionFailed,
-        RvError::VendorDefined(0x8000_0123),
-        RvError::UnknownErrorCode(0x777),
-    ];
 
     fn sign(rv: RvError) -> SignerError {
         Fault::new(rv, Function::Sign).signer_error()

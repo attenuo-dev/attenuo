@@ -583,8 +583,7 @@ fn pin_key(
 
 #[cfg(test)]
 mod tests {
-    use super::super::fake::{Call, FakeHsm, Sign};
-    use super::super::fault::tests::PASSING;
+    use super::super::fake::{Call, FakeHsm, Sign, PASSING};
     use super::super::login::UNCLEAR_PAUSE;
     use super::*;
     use crate::config::Config;
