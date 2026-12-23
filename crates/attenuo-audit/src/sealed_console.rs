@@ -280,7 +280,9 @@ pub(crate) fn step_up(
 ///
 /// A sealed cell is another text at each write, so what the step-up wrote cannot be compared in
 /// SQL: the stored claims are opened and compared here, and the statement then holds only for
-/// the very text that was compared.
+/// the very text that was compared. When the row changed after each look, it is not known whether
+/// what the step-up wrote still stands: that is an error, and never `false`, which says that it
+/// does not.
 pub(crate) fn undo_step_up(
     store: &impl SessionRows,
     id_sha256: &[u8; 32],
@@ -318,7 +320,8 @@ pub(crate) fn undo_step_up(
             return Ok(true);
         }
     }
-    Ok(false)
+    // Each look found what the step-up wrote, so it cannot be said that the session changed.
+    Err(kept_changing())
 }
 
 /// The forms of one account's subject in the rows, as far as the platform's index keys were

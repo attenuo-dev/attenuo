@@ -158,6 +158,7 @@ on_both!(
     a_touch_raced_by_a_step_up_answers_the_step_up,
     an_undo_puts_back_only_what_the_step_up_wrote,
     an_undo_raced_by_a_step_up_leaves_it,
+    an_undo_that_cannot_tell_whether_the_step_up_stands_is_an_error,
     a_dropped_key_of_the_platform_is_got_ready_again_once,
     the_console_uses_the_platforms_keys_only,
 );
@@ -654,6 +655,37 @@ fn an_undo_raced_by_a_step_up_leaves_it(f: &dyn Factory) {
         };
         assert_eq!(live(s, A).unwrap().claims, want, "{theirs}");
     }
+}
+
+/// When the same claims are written again after each look, the undo has put nothing back and the
+/// raised claims stand. It says so with an error: `false` would say that they do not.
+fn an_undo_that_cannot_tell_whether_the_step_up_stands_is_an_error(f: &dyn Factory) {
+    let bed = Bed::new(f);
+    let s = sessions(&bed.db);
+    A.sign_in(&bed.db);
+    let ours = Raise::new(A, claims(A, "ours"));
+    let undo = raised(ours.raise(s, 20));
+    let looks = Arc::new(AtomicUsize::new(0));
+    {
+        let looks = looks.clone();
+        beside(
+            &bed,
+            |call| *call == Call::Prepare,
+            usize::MAX,
+            move |s, i| {
+                looks.fetch_add(1, Ordering::SeqCst);
+                let n = 30 + u8::try_from(i).unwrap();
+                raised(Raise::new(A, claims(A, "ours")).raise(s, n));
+            },
+        );
+    }
+    let got = ours.undo(s, &undo);
+    assert!(matches!(got, Err(AuditError::Storage(_))), "{got:?}");
+    assert_eq!(looks.load(Ordering::SeqCst), 2, "it looks once more, once");
+    bed.keys.no_hook();
+    assert_eq!(live(s, A).unwrap().claims, ours.claims);
+    assert!(ours.undo(s, &undo).unwrap(), "a later try undoes it");
+    assert_eq!(live(s, A).unwrap(), A.session());
 }
 
 /// A key dropped after it was got ready is got ready again, once.

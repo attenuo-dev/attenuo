@@ -464,7 +464,8 @@ pub trait ConsoleSessionStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// A store fault (see [`ConsoleSessionStore`]).
+    /// A store fault (see [`ConsoleSessionStore`]). The session may then still hold what the
+    /// step-up wrote, so the caller must end it.
     fn console_undo_step_up(
         &self,
         id_sha256: &[u8; 32],

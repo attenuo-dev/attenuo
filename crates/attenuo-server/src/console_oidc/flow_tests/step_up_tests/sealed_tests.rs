@@ -225,6 +225,36 @@ async fn an_outage_of_the_key_service_refuses_the_console_sessions() {
     assert_gone(&h, &session).await;
 }
 
+/// When a step-up has no record and its undo cannot tell whether what it wrote still stands,
+/// the session ends: it never keeps the raised role.
+#[tokio::test]
+async fn a_step_up_whose_undo_keeps_losing_ends_the_session() {
+    let d = Deployment::default();
+    let h = sealed(&d).await;
+    h.idp.claims(|c| {
+        c.insert("groups".into(), json!([VIEWERS]));
+    });
+    let session = h.sign_in().await;
+    h.clock.advance(Duration::from_secs(301));
+    h.idp.claims(|c| {
+        c.insert("groups".into(), json!([ADMINS]));
+    });
+    // The record of the step-up fails. The statement of its undo, which alone sets an earlier
+    // time, changes no row, as when the row was written again after each look.
+    let db = rusqlite::Connection::open(h.dir.path().join("audit.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER test_fault BEFORE INSERT ON audit \
+         WHEN NEW.tool = 'admin.console.step_up' BEGIN SELECT RAISE(ABORT, 'a test fault'); END; \
+         CREATE TRIGGER test_race BEFORE UPDATE ON console_sessions \
+         WHEN NEW.auth_time < OLD.auth_time BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    let (_, code) = refused_step_up(&h, &session).await;
+    assert_eq!(code, "admin_action_not_audited");
+    assert_gone(&h, &session).await;
+    assert_eq!(h.live().await, 0);
+}
+
 /// A session whose stored text was changed is refused as a fault of the server, and is not
 /// used in part.
 #[tokio::test]
