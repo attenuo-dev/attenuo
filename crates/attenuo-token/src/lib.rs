@@ -24,6 +24,10 @@
 //!    its parent's resources and never adds one. Enforcing the binding where a token is used
 //!    is the resource server's job ([`Claims::is_bound_to`]).
 //!
+//! An issuer may sign its tokens with a short-lived key made in memory that the issuer key
+//! certified, so that a key service signs only the audit log and one certificate for each such
+//! key ([`delegation`], ADR-0041).
+//!
 //! [`ExchangeRequest`] and [`ExchangeResponse`] give the JSON shapes for an HTTP token-exchange
 //! endpoint.
 //!
@@ -82,6 +86,7 @@
 pub mod approval;
 pub mod claims;
 pub mod client_assertion;
+pub mod delegation;
 pub mod detached;
 pub mod dpop;
 pub mod error;
@@ -99,6 +104,7 @@ pub use claims::{
     normalize_resources, ActClaim, Claims, MayAct, JWT_TOKEN_TYPE_URN, MAX_RESOURCES,
     MAX_RESOURCE_BYTES, OU_SIG_CONTEXT, OU_SIG_VERSION, TOKEN_TYPE,
 };
+pub use delegation::{DelegatedKey, KeyCertificate, DELEGATION_CONTEXT};
 pub use detached::{verify_detached, DetachedSigner};
 pub use dpop::{constant_time_eq, Confirmation, DpopError, DpopKey};
 pub use error::TokenError;

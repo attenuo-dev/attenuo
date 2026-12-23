@@ -1,7 +1,7 @@
 //! Signed approval tokens (output labelling, design section 3.7, ADR-0009).
 //!
 //! When a gated call's approval is granted, the server hands out a JWT signed with the same
-//! issuer key as its delegation tokens (same `kid`, same JWKS), with header
+//! key as its delegation tokens (same `kid`, same JWKS), with header
 //! `typ: attenuo-approval+jwt` and these claims:
 //!
 //! | Claim | Value |
@@ -32,7 +32,7 @@ use time::OffsetDateTime;
 
 use crate::dpop::Confirmation;
 use crate::error::TokenError;
-use crate::issuer::Issuer;
+use crate::issuer::{Issuer, TokenKey};
 use crate::verifier::Verifier;
 
 /// Header `typ` of an approval token.
@@ -165,16 +165,43 @@ impl ApprovalClaims {
 
 impl Issuer {
     /// Sign an approval token for a granted approval (see the module docs), with the current
-    /// key and its `kid`.
+    /// key and its `kid`. For an issuer that signs with the issuer key; one that signs with a
+    /// delegated key needs the time, so use [`Issuer::issue_approval_at`] when it may be one.
     ///
     /// # Errors
     ///
+    /// [`TokenError::Key`] when the issuer signs with a delegated key
+    /// ([`Issuer::use_delegated_key`]): the key may be past its time, and nothing here says
+    /// what time it is; [`TokenError::Signer`] when that key was withdrawn;
     /// [`TokenError::Key`] or [`TokenError::Malformed`] if `jsonwebtoken` cannot encode or sign
     /// the claims, which does not happen with the issuer's Ed25519 key;
     /// [`TokenError::Malformed`] for a grant with both `jkt` and `x5t_s256`;
     /// [`TokenError::Signer`] when an external signer holds the key and gives no usable
     /// signature.
     pub fn issue_approval(&self, grant: &ApprovalGrant<'_>) -> Result<String, TokenError> {
+        self.sign_approval(grant, &self.token_key(None)?)
+    }
+
+    /// [`Issuer::issue_approval`] at `now`, for any issuer: a delegated key signs only within
+    /// the times of its certificate. With the issuer key `now` changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Issuer::issue_approval`], and [`TokenError::Signer`] when `now` is outside the
+    /// times of the delegated key in use, in place of the error for a missing time.
+    pub fn issue_approval_at(
+        &self,
+        grant: &ApprovalGrant<'_>,
+        now: OffsetDateTime,
+    ) -> Result<String, TokenError> {
+        self.sign_approval(grant, &self.token_key(Some(now))?)
+    }
+
+    fn sign_approval(
+        &self,
+        grant: &ApprovalGrant<'_>,
+        key: &TokenKey<'_>,
+    ) -> Result<String, TokenError> {
         let cnf = match (grant.jkt, grant.x5t_s256) {
             (Some(_), Some(_)) => {
                 return Err(TokenError::Malformed(
@@ -200,8 +227,8 @@ impl Issuer {
         };
         let mut header = Header::new(Algorithm::EdDSA);
         header.typ = Some(APPROVAL_TOKEN_TYPE.to_owned());
-        header.kid = Some(self.key_id());
-        self.sign_jws(&header, &claims)
+        header.kid = Some(key.kid());
+        key.sign_jws(&header, &claims)
     }
 }
 
@@ -226,7 +253,7 @@ impl Verifier {
         token: &str,
         now: OffsetDateTime,
     ) -> Result<ApprovalClaims, TokenError> {
-        let (header, claims) = self.decode_signed::<ApprovalClaims>(token)?;
+        let (header, claims) = self.decode_signed::<ApprovalClaims>(token, now)?;
         if header.typ.as_deref() != Some(APPROVAL_TOKEN_TYPE) {
             return Err(TokenError::WrongType);
         }

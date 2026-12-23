@@ -396,6 +396,7 @@ dependencies = [
  "thiserror",
  "time",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

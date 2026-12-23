@@ -11,6 +11,7 @@ use time::{Duration, OffsetDateTime};
 use crate::claims::{
     normalize_resources, ou_sig_message, ActClaim, Claims, MayAct, OU_SIG_VERSION, TOKEN_TYPE,
 };
+use crate::delegation::{DelegatedKey, Delegation};
 use crate::detached::DetachedSigner;
 use crate::dpop::Confirmation;
 use crate::error::TokenError;
@@ -109,10 +110,15 @@ pub struct IssuedToken {
 /// Every token an `Issuer` produces embeds a `DelegationChain` built with `DelegationChain::root`
 /// or `DelegationChain::extend` from `attenuo-core`, so attenuation and expiry monotonicity are
 /// enforced by the same code that verifiers run.
+///
+/// The tokens are signed with the issuer key, or with a short-lived key in memory that the
+/// issuer key certified ([`Issuer::use_delegated_key`], [`crate::delegation`]).
 pub struct Issuer {
-    key: Arc<IssuerKey>,
+    pub(crate) key: Arc<IssuerKey>,
     /// Retired public keys that still verify (rotation overlap); never used to sign.
-    previous: Vec<PublicKey>,
+    pub(crate) previous: Vec<PublicKey>,
+    /// The delegated keys: the one that signs the tokens, if any, and those trusted besides.
+    pub(crate) delegation: Delegation,
     /// The `jsonwebtoken` key of a file key; `None` for an external signer, whose tokens are
     /// put together here ([`Issuer::sign_jws`]).
     encoding_key: Option<EncodingKey>,
@@ -163,6 +169,7 @@ impl Issuer {
         Self {
             key: Arc::new(IssuerKey::File(key)),
             previous: Vec::new(),
+            delegation: Delegation::default(),
             encoding_key: Some(encoding_key),
             config,
         }
@@ -186,6 +193,7 @@ impl Issuer {
         Ok(Self {
             key: Arc::new(IssuerKey::external(signer)?),
             previous: Vec::new(),
+            delegation: Delegation::default(),
             encoding_key: None,
             config,
         })
@@ -263,9 +271,21 @@ impl Issuer {
     ///
     /// # Errors
     ///
-    /// [`TokenError::Key`] when the key is weak ([`crate::is_weak_ed25519_key`]).
+    /// [`TokenError::Key`] when the key is weak ([`crate::is_weak_ed25519_key`]) or is a
+    /// delegated key this issuer trusts.
     pub fn trust_previous_public_key(&mut self, raw: [u8; 32]) -> Result<(), TokenError> {
-        let key = PublicKey::from_raw(raw)?;
+        self.add_previous(PublicKey::from_raw(raw)?)
+    }
+
+    /// A retired key verifies the audit chain too ([`Issuer::trusted_public_keys`]), which a
+    /// delegated key must not.
+    fn add_previous(&mut self, key: PublicKey) -> Result<(), TokenError> {
+        if self.delegation.lists(&key) {
+            return Err(TokenError::Key(format!(
+                "{} is a delegated token key; it cannot be trusted as a retired issuer key",
+                key.kid()
+            )));
+        }
         if key != self.key.public_key() && !self.previous.contains(&key) {
             self.previous.push(key);
         }
@@ -285,13 +305,10 @@ impl Issuer {
     /// # Errors
     ///
     /// [`TokenError::Key`] when `pem` is neither a parseable Ed25519 `PRIVATE KEY` nor a
-    /// `PUBLIC KEY` block holding an Ed25519 SubjectPublicKeyInfo.
+    /// `PUBLIC KEY` block holding an Ed25519 SubjectPublicKeyInfo, and when it holds a
+    /// delegated key this issuer trusts.
     pub fn trust_previous_key(&mut self, pem: &str) -> Result<(), TokenError> {
-        let key = previous_public_key(pem)?;
-        if key != self.key.public_key() && !self.previous.contains(&key) {
-            self.previous.push(key);
-        }
-        Ok(())
+        self.add_previous(previous_public_key(pem)?)
     }
 
     /// The `kid` a key given to [`Issuer::trust_previous_key`] (a `PUBLIC KEY` or `PRIVATE
@@ -304,13 +321,18 @@ impl Issuer {
         Ok(previous_public_key(pem)?.kid())
     }
 
-    /// `kid` of the current signing key, as put in every token's header.
+    /// `kid` of the issuer key. Every token's header has it, unless a delegated key signs the
+    /// tokens ([`Issuer::token_key_id`]).
     pub fn key_id(&self) -> String {
         self.key.public_key().kid()
     }
 
-    /// The `kid` and `PUBLIC KEY` PEM of every trusted key: the signing key first, then the
-    /// retired ones. This is what a JWKS endpoint publishes.
+    /// The `kid` and `PUBLIC KEY` PEM of the issuer key and then of every retired one: the keys
+    /// that verify the audit chain. While the issuer key signs the tokens and no delegated key
+    /// is trusted, this is also what a JWKS endpoint publishes.
+    ///
+    /// A delegated key is never among them. The keys for tokens are
+    /// [`Issuer::token_public_keys`].
     pub fn trusted_public_keys(&self) -> Vec<(String, String)> {
         std::iter::once(self.key.public_key())
             .chain(self.previous.iter().cloned())
@@ -318,16 +340,31 @@ impl Issuer {
             .collect()
     }
 
-    /// A cloneable handle that signs non-token payloads (audit checkpoints) with the current
-    /// key, domain-separated by a context string. See [`crate::detached`].
+    /// A cloneable handle that signs non-token payloads (audit checkpoints) with the issuer
+    /// key, never a delegated one, domain-separated by a context string. See [`crate::detached`].
     pub fn detached_signer(&self) -> DetachedSigner {
         DetachedSigner::new(Arc::clone(&self.key))
     }
 
-    /// The compact JWS of `claims` under `header`: by `jsonwebtoken` with a file key, as
+    /// The key that signs tokens at `now`. Without a time only the issuer key is given.
+    ///
+    /// # Errors
+    ///
+    /// When a delegated key signs the tokens and may not do so now ([`Delegation::signing_key`]).
+    pub(crate) fn token_key(
+        &self,
+        now: Option<OffsetDateTime>,
+    ) -> Result<TokenKey<'_>, TokenError> {
+        Ok(match self.delegation.signing_key(now)? {
+            Some(key) => TokenKey::Delegated(key),
+            None => TokenKey::Authority(self),
+        })
+    }
+
+    /// The compact JWS of `claims` under `header`, signed with the issuer key: by `jsonwebtoken` with a file key, as
     /// before external signers, or put together here the way `jsonwebtoken` does it (base64url
     /// of the JSON of each, joined by `.`) and signed by the external signer.
-    pub(crate) fn sign_jws<T: serde::Serialize>(
+    fn sign_jws<T: serde::Serialize>(
         &self,
         header: &Header,
         claims: &T,
@@ -335,12 +372,10 @@ impl Issuer {
         if let Some(key) = &self.encoding_key {
             return Ok(jsonwebtoken::encode(header, claims, key)?);
         }
-        let message = format!("{}.{}", jws_part(header)?, jws_part(claims)?);
-        let signature = self.key.sign_raw(message.as_bytes())?;
-        Ok(format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature)))
+        compact_jws(header, claims, |message| self.key.sign_raw(message))
     }
 
-    /// `token` signed again by this issuer's key with its header changed by `edit`, for tests
+    /// `token` signed again by the issuer key with its header changed by `edit`, for tests
     /// of what a verifier does with a header the issuer never writes.
     #[cfg(test)]
     pub(crate) fn resign_with_header(
@@ -361,12 +396,12 @@ impl Issuer {
         &self.config
     }
 
-    /// The issuer's public key as a `PUBLIC KEY` PEM, for distribution to verifiers.
+    /// The public half of the issuer key as a `PUBLIC KEY` PEM, for distribution to verifiers.
     pub fn public_key_pem(&self) -> String {
         self.key.public_key().to_pem()
     }
 
-    /// The issuer's private key as a PKCS#8 `PRIVATE KEY` PEM, for persistence. Secret.
+    /// The private half of the issuer key as a PKCS#8 `PRIVATE KEY` PEM, for persistence. Secret.
     ///
     /// # Panics
     ///
@@ -382,19 +417,17 @@ impl Issuer {
         self.key.file().map(SigningKey::private_pem)
     }
 
-    /// A verifier holding only public keys (the current one and any retired ones added with
-    /// [`Issuer::trust_previous_key`]) and this issuer's `iss`/`aud`/`max_depth`.
+    /// A verifier of this issuer's tokens, holding only public keys (the current one, any
+    /// retired ones added with [`Issuer::trust_previous_key`] and the delegated ones, each until
+    /// its `listed_until`) and this issuer's `iss`/`aud`/`max_depth`. With a delegated key in
+    /// use the issuer key is not one of them.
     pub fn verifier(&self) -> Verifier {
-        let mut v = Verifier::new(
-            self.key.public_key(),
+        Verifier::new(
+            self.token_keys(),
             self.config.issuer.clone(),
             self.config.audience.clone(),
             self.config.max_depth,
-        );
-        for k in &self.previous {
-            v.add_key(k.clone());
-        }
-        v
+        )
     }
 
     /// Mint the root token: `agent` acts for `user` with `capabilities` for `ttl`
@@ -434,7 +467,8 @@ impl Issuer {
     /// subject, agent or capabilities, an invalid capability, an unrepresentable expiry);
     /// [`TokenError::Malformed`] when a time in the chain has no RFC 3339 form or `options.cnf`
     /// is not a SHA-256 thumbprint; [`TokenError::Signer`] when an external signer holds the key and gives no
-    /// usable signature (nothing is minted).
+    /// usable signature, or `now` is outside the times of the delegated key in use, or it was
+    /// withdrawn (nothing is minted).
     pub fn issue_root_with(
         &self,
         user: OriginatingUser,
@@ -459,12 +493,14 @@ impl Issuer {
         serde_json::to_vec(&chain).map_err(|e| {
             TokenError::Malformed(format!("chain has no JSON form (time out of range?): {e}"))
         })?;
+        let key = self.token_key(Some(now))?;
         let ou = OuSig {
-            sig: self.key.sign_detached(
-                &ou_sig_message(&self.config.issuer, &chain.originating_user, &chain.hops[0]),
-                None,
-            )?,
-            kid: self.key.public_key().kid(),
+            sig: key.sign_detached(&ou_sig_message(
+                &self.config.issuer,
+                &chain.originating_user,
+                &chain.hops[0],
+            ))?,
+            kid: key.kid(),
         };
         self.mint(chain, ou, lease, options, now)
     }
@@ -515,7 +551,8 @@ impl Issuer {
     /// [`TokenError::BindingMismatch`]; [`TokenError::NoLifetimeLeft`] when `options.not_after` leaves under a second;
     /// [`TokenError::Chain`] from [`DelegationChain::extend`] (not covered, too deep, a duplicate
     /// agent, an empty actor); [`TokenError::Malformed`] for an ill-formed `options.cnf`; and
-    /// [`TokenError::Signer`] when an external signer gives no usable signature.
+    /// [`TokenError::Signer`] when an external signer gives no usable signature, or `now` is
+    /// outside the times of the delegated key in use, or it was withdrawn.
     pub fn exchange_with(
         &self,
         parent_token: &str,
@@ -603,8 +640,9 @@ impl Issuer {
         };
         let mut header = Header::new(Algorithm::EdDSA);
         header.typ = Some(TOKEN_TYPE.to_owned());
-        header.kid = Some(self.key.public_key().kid());
-        let token = self.sign_jws(&header, &claims)?;
+        let key = self.token_key(Some(now))?;
+        header.kid = Some(key.kid());
+        let token = key.sign_jws(&header, &claims)?;
         Ok(IssuedToken {
             token,
             chain,
@@ -614,6 +652,56 @@ impl Issuer {
             resources,
         })
     }
+}
+
+/// The key that signs a token: the only way to a token's signature outside this file.
+pub(crate) enum TokenKey<'a> {
+    /// The issuer key.
+    Authority(&'a Issuer),
+    /// A delegated key, within its time.
+    Delegated(&'a DelegatedKey),
+}
+
+impl TokenKey<'_> {
+    /// The key's `kid`, for the header or `ou_kid`.
+    pub(crate) fn kid(&self) -> String {
+        match self {
+            Self::Authority(issuer) => issuer.key_id(),
+            Self::Delegated(key) => key.kid(),
+        }
+    }
+
+    /// The compact JWS of `claims` under `header`.
+    pub(crate) fn sign_jws<T: serde::Serialize>(
+        &self,
+        header: &Header,
+        claims: &T,
+    ) -> Result<String, TokenError> {
+        match self {
+            Self::Authority(issuer) => issuer.sign_jws(header, claims),
+            Self::Delegated(key) => compact_jws(header, claims, |m| Ok(key.sign_raw(m))),
+        }
+    }
+
+    /// The signature over `message` alone, base64url (no padding), for `ou_sig`.
+    fn sign_detached(&self, message: &[u8]) -> Result<String, TokenError> {
+        match self {
+            Self::Authority(issuer) => issuer.key.sign_detached(message, None),
+            Self::Delegated(key) => Ok(URL_SAFE_NO_PAD.encode(key.sign_raw(message))),
+        }
+    }
+}
+
+/// The compact JWS of `claims` under `header`, put together the way `jsonwebtoken` does it
+/// (base64url of the JSON of each, joined by `.`) and signed by `sign`.
+fn compact_jws<T: serde::Serialize>(
+    header: &Header,
+    claims: &T,
+    sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, TokenError>,
+) -> Result<String, TokenError> {
+    let message = format!("{}.{}", jws_part(header)?, jws_part(claims)?);
+    let signature = sign(message.as_bytes())?;
+    Ok(format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature)))
 }
 
 /// The resources of an exchange's child: the parent's when the exchange names none, else the

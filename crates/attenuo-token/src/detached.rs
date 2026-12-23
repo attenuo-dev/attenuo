@@ -8,7 +8,8 @@
 //! [`crate::claims::OU_SIG_CONTEXT`], which [`DetachedSigner::sign`] refuses, so no other
 //! caller of the issuer key can produce one. The contexts that start with `attenuo-signer-`
 //! are reserved the same way, for the self-test and the secret material of an external signer
-//! ([`crate::signer`]). The key is the issuer's own Ed25519 key (in a file or held by an
+//! ([`crate::signer`]), and those that start with `attenuo-delegation-` for the certificates of
+//! delegated token keys ([`crate::delegation`]). The key is the issuer's own Ed25519 key (in a file or held by an
 //! external signer), so a verifier needs nothing beyond the JWKS the server already publishes.
 
 use std::sync::Arc;
@@ -26,6 +27,10 @@ const RESERVED_PREFIX: &str = "attenuo-ou-";
 
 /// Context prefix reserved for the external signer's own signatures (see [`crate::signer`]).
 const SIGNER_PREFIX: &str = "attenuo-signer-";
+
+/// Context prefix reserved for the certificates of delegated keys (see
+/// [`crate::delegation::DELEGATION_CONTEXT`]).
+const DELEGATION_PREFIX: &str = "attenuo-delegation-";
 
 pub(crate) fn frame(context: &str, payload: &[u8]) -> Vec<u8> {
     let mut msg = Vec::with_capacity(4 + context.len() + payload.len());
@@ -103,7 +108,8 @@ impl DetachedSigner {
     /// Panics if `context` starts with `attenuo-ou-`: those contexts are reserved for the
     /// originating-user signature, which only [`crate::Issuer::issue_root`] makes. Panics too
     /// if it starts with `attenuo-signer-`, the contexts of the issuer's own self-test and
-    /// secret material ([`crate::Issuer::self_test`], [`crate::Issuer::secret_material`]).
+    /// secret material ([`crate::Issuer::self_test`], [`crate::Issuer::secret_material`]), or
+    /// with `attenuo-delegation-`, the context of what [`crate::Issuer::certify`] signs.
     pub fn sign(&self, context: &str, payload: &[u8]) -> Result<String, TokenError> {
         assert!(
             !context.starts_with(RESERVED_PREFIX),
@@ -112,6 +118,11 @@ impl DetachedSigner {
         assert!(
             !context.starts_with(SIGNER_PREFIX),
             "detached signature context `{context}` is reserved for the issuer's signer"
+        );
+        assert!(
+            !context.starts_with(DELEGATION_PREFIX),
+            "detached signature context `{context}` is reserved for the certificates of \
+             delegated keys"
         );
         self.key.sign_detached_as(
             SignatureClass::Audit,
@@ -178,6 +189,13 @@ mod tests {
     fn signer_contexts_are_reserved() {
         let (s, _) = signer();
         let _ = s.sign(crate::signer::SECRET_CONTEXT, b"");
+    }
+
+    #[test]
+    #[should_panic(expected = "reserved for the certificates of delegated keys")]
+    fn delegation_contexts_are_reserved() {
+        let (s, _) = signer();
+        let _ = s.sign(crate::delegation::DELEGATION_CONTEXT, b"payload");
     }
 
     /// An external key signs the same bytes as the file key it holds, and a wrong answer is an

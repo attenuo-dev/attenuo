@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 
 use attenuo_core::{AgentId, ArgConstraint, Capability, CapabilitySet, OriginatingUser, ToolCall};
 use attenuo_token::{
-    ApprovalGrant, Confirmation, ExternalSigner, IssueOptions, IssuedToken, Issuer, IssuerConfig,
-    SignerError,
+    ApprovalGrant, Confirmation, DelegatedKey, ExternalSigner, IssueOptions, IssuedToken, Issuer,
+    IssuerConfig, SignerError,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -458,6 +458,25 @@ fn measure() -> String {
     assert!(self_test[0] < SMALL && secret[0] < SMALL);
     writeln!(out, "\n[self-test]\n{}", self_test[0]).expect("a line");
     writeln!(out, "\n[secret material]\n{}", secret[0]).expect("a line");
+
+    // The names of a small deployment, and the longest the server takes for a tenant and a node.
+    let key = DelegatedKey::generate().expect("a key");
+    let certificate = |tenant: &str, node: &str| {
+        let until = now(3600);
+        let certificate = bench.issuer.certify(&key, tenant, node, now(0), until);
+        let statement = certificate.expect("a certificate").statement().len();
+        assert_eq!(bench.lengths(), [statement]);
+        statement
+    };
+    let (usual, longest) = (
+        certificate("default", "attenuo-0"),
+        certificate(&"t".repeat(40), &"n".repeat(64)),
+    );
+    writeln!(
+        out,
+        "\n[delegated key certificate] usual longest_names\n{usual} {longest}"
+    )
+    .expect("a line");
     out
 }
 

@@ -189,6 +189,11 @@ impl PublicKey {
         &self.raw
     }
 
+    /// [`PublicKey::raw`], as an array.
+    pub(crate) fn to_raw(&self) -> [u8; 32] {
+        self.raw
+    }
+
     /// Verify a detached signature produced by [`SigningKey::sign_detached`].
     pub(crate) fn verify_detached(&self, message: &[u8], signature_b64: &str) -> bool {
         let Ok(sig) = URL_SAFE_NO_PAD.decode(signature_b64) else {
