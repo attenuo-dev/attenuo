@@ -1699,7 +1699,8 @@ async fn held_on_every_path(f: &Fixture, state: &std::sync::Arc<AppState>, code:
 
 /// An imported tenant whose marker the platform's config does not pin is held
 /// (`tenant_import_unpinned`), on every path, and the other tenants are served; with the lines
-/// the import printed, the next start serves it.
+/// the import printed, the next start serves it. `GET /admin/cluster` shows the pins, and no
+/// leader to compare them with: this node is the only one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_import_with_no_pin_is_held_and_its_printed_lines_serve_it() {
     let (mut f, _) = Fixture::new().pending();
@@ -1711,11 +1712,24 @@ async fn an_import_with_no_pin_is_held_and_its_printed_lines_serve_it() {
     tenant_with_key(&f, "beta", &f.new_key_pem());
     let state = std::sync::Arc::new(tokio::task::block_in_place(|| f.start()).unwrap());
     held_on_every_path(&f, &state, "tenant_import_unpinned").await;
+    let shows = async |state: &std::sync::Arc<AppState>, pins: serde_json::Value| {
+        let state = axum::extract::State(std::sync::Arc::clone(state));
+        let body = crate::cluster_status::cluster_status(state)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(body["import_pins"], pins, "{body}");
+        let differing = body.get("import_pins_differing");
+        assert_eq!(differing, Some(&serde_json::Value::Null), "{body}");
+    };
+    shows(&state, serde_json::json!({})).await;
     drop(state);
     pin(&mut f, "gamma", &marker);
     gamma_with_key(&f, &f.new_key_pem());
-    let state = tokio::task::block_in_place(|| f.start()).unwrap();
+    let state = std::sync::Arc::new(tokio::task::block_in_place(|| f.start()).unwrap());
     served_with_its_records(&state, &marker);
+    let pinned = format!("sha256:{}", marker.digest());
+    shows(&state, serde_json::json!({ "gamma": pinned })).await;
 }
 
 /// Whoever can write a SQLite file can put another import in the place of the one the command

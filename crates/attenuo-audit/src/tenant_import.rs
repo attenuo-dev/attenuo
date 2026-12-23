@@ -137,6 +137,13 @@ impl ImportPins {
         self.0.keys()
     }
 
+    /// The pins by tenant, in order, each as the config writes it.
+    pub fn as_written(&self) -> impl Iterator<Item = (&TenantId, String)> {
+        self.0
+            .iter()
+            .map(|(t, hex)| (t, format!("{PIN_PREFIX}{hex}")))
+    }
+
     /// The first tenant with a pin that `facts` hold no import marker for.
     pub fn without_marker(&self, facts: &crate::TenancyFacts) -> Option<&TenantId> {
         self.tenants()

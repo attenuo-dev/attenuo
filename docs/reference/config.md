@@ -1324,7 +1324,7 @@ marker = "sha256:<the 64 hex characters the import printed>"
 
 - A tenant whose marker is not pinned is held with no keys (`tenant_import_unpinned`), and so is one whose marker is not the one pinned (`tenant_import_mismatch`). The other tenants are served.
 - A pin for a tenant the store has no import marker for stops the start, and the message names the tenant. If the marker goes while the server runs, the next tenants reload, keys reload, takeover, retire or reuse of the name finds it, and the tenant is held (`tenant_import_mismatch`): deleting a marker does not lift its pin.
-- The pins are read at start. **On a cluster, every node needs the same lines.** They are not part of the digests the nodes compare: a node without a pin holds that tenant when it leads, and the others serve it when they lead.
+- The pins are read at start. **On a cluster, every node needs the same lines.** They are not part of the digests the nodes compare: a node without a pin holds that tenant when it leads, and the others serve it when they lead. `import_pins_differing` in [`GET /admin/cluster`](http-api.md#import-pins-of-the-nodes) and the gauge `cluster_import_pins_differing` show such a node before it leads.
 - `attenuo store import` copies the marker byte for byte, so the pin stays the same on Postgres. It prints the lines too: compare them with the ones you have. If they differ, the marker in the file was changed.
 - Take the digest from the output of the import, never from the store. A dry run cannot give it: the marker holds the time of the import and new record ids.
 - A tenant's own files cannot hold a pin.

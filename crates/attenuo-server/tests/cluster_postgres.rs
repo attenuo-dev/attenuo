@@ -3218,6 +3218,23 @@ async fn the_first_leader_records_the_digests_in_force_and_each_reload_updates_t
         mine["in_memory"]["digests"].get("console_roles").is_none(),
         "{mine}"
     );
+    // Without tenancy no import pins are shown, by the route or in a node's row.
+    let state = Arc::clone(a.state.as_ref().unwrap());
+    attenuo_server::cluster_status::report_now(&state)
+        .await
+        .unwrap();
+    let rows = tokio::task::spawn_blocking(move || {
+        let store = state.leadership.cluster_store().unwrap();
+        store.nodes().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(rows[0].report["files"].is_object(), "{rows:?}");
+    assert_eq!(rows[0].report.get("import_pins"), None);
+    assert_eq!(rows[0].report.get("import_pins_differing"), None);
+    let mine = cluster(&a).await;
+    assert!(mine["nodes"][0].is_object(), "{mine}");
+    assert!(!mine.to_string().contains("import_pins"), "{mine}");
 
     // A reload records the digests again, the policy's new digest in them.
     let text = "permit(principal, action, resource) when { context has nothing };";

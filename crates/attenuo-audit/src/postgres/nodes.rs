@@ -75,6 +75,20 @@ macro_rules! utc {
     };
 }
 
+/// The columns [`node_row`] reads, from `cluster_nodes`.
+macro_rules! node_columns {
+    () => {
+        concat!(
+            "SELECT node_id, ",
+            utc!("first_seen"),
+            ", ",
+            utc!("last_seen"),
+            ", (extract(epoch FROM clock_timestamp() - last_seen) * 1000)::bigint, \
+             role, epoch, report FROM cluster_nodes"
+        )
+    };
+}
+
 /// One node's row, as it reported itself.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeRow {
@@ -90,8 +104,23 @@ pub struct NodeRow {
     pub role: String,
     /// The epoch it last saw.
     pub epoch: u64,
-    /// What it reported (its digests, drift and clock skew), as it wrote it.
+    /// What it reported (its digests, drift, clock skew and, with tenancy on, import pins), as
+    /// it wrote it.
     pub report: serde_json::Value,
+}
+
+/// The row of [`node_columns`]. A report that is not JSON reads as null.
+fn node_row(r: &tokio_postgres::Row) -> Result<NodeRow, AuditError> {
+    let report: String = get(r, 6)?;
+    Ok(NodeRow {
+        node_id: get(r, 0)?,
+        first_seen: get(r, 1)?,
+        last_seen: get(r, 2)?,
+        seen_ms_ago: get(r, 3)?,
+        role: get(r, 4)?,
+        epoch: u64::try_from(get::<i64>(r, 5)?).unwrap_or(0),
+        report: serde_json::from_str(&report).unwrap_or(serde_json::Value::Null),
+    })
 }
 
 /// The leader lease as a plain read finds it.
@@ -616,30 +645,29 @@ impl ClusterStore {
     pub fn nodes(&self) -> Result<Vec<NodeRow>, AuditError> {
         self.store.snapshot(|tx| {
             let rows = tx.query(
-                concat!(
-                    "SELECT node_id, ",
-                    utc!("first_seen"),
-                    ", ",
-                    utc!("last_seen"),
-                    ", (extract(epoch FROM clock_timestamp() - last_seen) * 1000)::bigint, \
-                     role, epoch, report FROM cluster_nodes ORDER BY last_seen DESC LIMIT $1"
-                ),
+                concat!(node_columns!(), " ORDER BY last_seen DESC LIMIT $1"),
                 &[&NODE_ROWS_MAX],
             )?;
-            rows.iter()
-                .map(|r| {
-                    let report: String = get(r, 6)?;
-                    Ok(NodeRow {
-                        node_id: get(r, 0)?,
-                        first_seen: get(r, 1)?,
-                        last_seen: get(r, 2)?,
-                        seen_ms_ago: get(r, 3)?,
-                        role: get(r, 4)?,
-                        epoch: u64::try_from(get::<i64>(r, 5)?).unwrap_or(0),
-                        report: serde_json::from_str(&report).unwrap_or(serde_json::Value::Null),
-                    })
-                })
-                .collect()
+            rows.iter().map(node_row).collect()
+        })
+    }
+
+    /// The row of the node the leader lease names (also when the lease has run out), however
+    /// many rows there are; `None` when it names none or that node has no row. A plain read.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub fn lease_holder_node(&self) -> Result<Option<NodeRow>, AuditError> {
+        self.store.snapshot(|tx| {
+            let row = tx.query_opt(
+                concat!(
+                    node_columns!(),
+                    " WHERE node_id = (SELECT l.node_id FROM cluster_lease l WHERE l.id = 1)"
+                ),
+                &[],
+            )?;
+            row.as_ref().map(node_row).transpose()
         })
     }
 
