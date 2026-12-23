@@ -1,0 +1,655 @@
+//! Opening the sealed entries a checkpoint is about to cover (ADR-0040 section 2, plan PR 5): a
+//! checkpoint of an encrypted chain says that the server opened every sealed entry under it.
+//!
+//! The signer and a prune call [`open_through`] between the read that says what they sign and
+//! the signature. It reads the chain a page at a time, each page in a read of its own, from the
+//! place this process opened last (or from the newest checkpoint that verifies, or from the
+//! start of what the store keeps) up to the entry to sign, and opens each sealed entry with **no
+//! lock of the store held and no transaction open**: a key may have to come from a key service.
+//! A prune, which keeps the appends out from its first read to its commit, opens the few entries
+//! that came since from memory, in its transaction ([`Within`]).
+//!
+//! Every entry of that run must hash and link, name the chain's tenant, and hold a record id no
+//! other entry has; a clear one after a sealed one must be one such a chain takes
+//! ([`crate::sealed_log::clear_after_sealed`]); and the key records of one key must agree. The
+//! run ends at the entry to sign, by its hash.
+//!
+//! An entry that this server cannot have written there ([`NotOpened::Refused`]) latches the
+//! signer. A key that cannot be had, or an entry that does not hash or link, fails the pass, and
+//! the next pass tries again from the last page that passed.
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
+
+use attenuo_core::{DecisionRecord, EncryptionInfo};
+use attenuo_token::DetachedSigner;
+use uuid::Uuid;
+
+use crate::chain::ChainRef;
+use crate::chain_engine::{fault, CheckpointTx};
+use crate::checkpoint::{Checkpoint, CheckpointKeys, CheckpointTrust};
+use crate::error::{AuditError, SealingFault};
+use crate::log::AuditEntry;
+use crate::seal::RecordEnvelope;
+use crate::sealed_log::{clear_after_sealed, AfterSealed, KEY_RECORD_TOOLS};
+
+/// Entries one page holds.
+const PAGE: usize = 256;
+
+/// The fixed texts of why an entry is one this server cannot have written there.
+pub(crate) mod refusal {
+    pub(crate) const OPENS: &str = "the sealed entry does not open";
+    pub(crate) const TWICE: &str = "another entry holds the same record id";
+    pub(crate) const CLEAR: &str = "a record in the clear follows a sealed one";
+    pub(crate) const KEYS: &str = "two records of one key do not agree";
+}
+
+/// Why a run was not opened to its end.
+#[derive(Debug)]
+pub(crate) enum NotOpened {
+    /// The entry at `seq` is one this server cannot have written there ([`refusal`]).
+    Refused { seq: u64, why: &'static str },
+    /// Anything else: a store fault, keys that cannot be had, an entry that does not hash or
+    /// link ([`AuditError::Corrupt`] with a text of [`fault`]).
+    Failed(AuditError),
+}
+
+impl From<AuditError> for NotOpened {
+    fn from(e: AuditError) -> Self {
+        Self::Failed(e)
+    }
+}
+
+/// What the opening reads of one chain, in one transaction.
+pub(crate) trait OpenTx: CheckpointTx {
+    /// The entries with `after < seq <= through`, by seq, at most `limit`.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Corrupt`] for a row that does not decode; a store fault.
+    fn entries_after(
+        &mut self,
+        after: u64,
+        through: u64,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>, AuditError>;
+
+    /// The seqs of the entries of the chain that hold the record id `id`, sealed or clear, by
+    /// the store's index of the record ids.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    fn seqs_of_record(&mut self, id: Uuid) -> Result<Vec<u64>, AuditError>;
+
+    /// Every entry of the chain that names `tool` ([`KEY_RECORD_TOOLS`]) in the clear.
+    ///
+    /// # Errors
+    ///
+    /// As [`entries_after`](Self::entries_after).
+    fn key_entries(&mut self, tool: &str) -> Result<Vec<AuditEntry>, AuditError>;
+
+    /// The chain's newest checkpoint that verifies under a key of `own`, those this server
+    /// signs the chain's checkpoints with, or under another one the store trusts for it.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    fn verified_checkpoint(
+        &mut self,
+        own: &CheckpointKeys,
+    ) -> Result<Option<Checkpoint>, AuditError>;
+}
+
+/// The reads of one chain, each a transaction of its own.
+pub(crate) trait Reads {
+    /// Run `f` in one read transaction.
+    ///
+    /// # Errors
+    ///
+    /// What `f` answers; a store fault.
+    fn read<R>(
+        &mut self,
+        f: impl FnOnce(&mut dyn OpenTx) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError>;
+}
+
+/// The reads of a chain in a transaction that is open already.
+pub(crate) struct Within<'a>(pub(crate) &'a mut dyn OpenTx);
+
+impl Reads for Within<'_> {
+    fn read<R>(
+        &mut self,
+        f: impl FnOnce(&mut dyn OpenTx) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        f(self.0)
+    }
+}
+
+/// How far a chain was opened: through the entry at `seq`, whose hash is `hash`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Mark {
+    seq: u64,
+    hash: String,
+    sealed: AfterSealed,
+}
+
+/// How far this process opened each chain. In memory only: a restart goes by the newest
+/// checkpoint that verifies.
+#[derive(Debug, Default)]
+pub(crate) struct Marks(Mutex<BTreeMap<ChainRef, Mark>>);
+
+impl Marks {
+    /// The mark of `chain`, when it is not past `through`.
+    fn at_or_below(&self, chain: &ChainRef, through: u64) -> Option<Mark> {
+        let marks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        marks.get(chain).filter(|m| m.seq <= through).cloned()
+    }
+
+    /// Whether `chain` was opened to within a page of `through`.
+    pub(crate) fn near(&self, chain: &ChainRef, through: u64) -> bool {
+        self.at_or_below(chain, through)
+            .is_some_and(|m| through - m.seq <= PAGE as u64)
+    }
+
+    fn set(&self, chain: &ChainRef, mark: Mark) {
+        let mut marks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        marks.insert(chain.clone(), mark);
+    }
+}
+
+/// How one sealed entry is opened: [`crate::record_seal::RecordSealer::open`], or that of keys
+/// got ready.
+pub(crate) type Open<'a> = &'a dyn Fn(&RecordEnvelope) -> Result<DecisionRecord, AuditError>;
+
+/// Open every sealed entry of `chain`, with `open`, up to the one at `target`, `(seq, hash)`,
+/// which a checkpoint is about to name. `stop` is asked before each entry: `true` gives up.
+///
+/// # Errors
+///
+/// [`NotOpened`]; [`SealingFault::Unavailable`] when `stop` said so.
+pub(crate) fn open_through<S: Reads>(
+    open: Open<'_>,
+    signer: &DetachedSigner,
+    chain: &ChainRef,
+    marks: &Marks,
+    target: (u64, &str),
+    reads: &mut S,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), NotOpened> {
+    let (through, hash) = target;
+    let own = CheckpointTrust::default()
+        .with_key(signer.kid(), signer.public_key())
+        .uncapped_keys();
+    let mark = marks.at_or_below(chain, through);
+    let Some(mut at) = reads.read(|tx| resume(tx, chain, &own, through, mark))? else {
+        return Ok(());
+    };
+    marks.set(chain, at.clone());
+    while at.seq < through {
+        let page = reads.read(|tx| page(tx, at.seq, through))?;
+        if page.is_empty() {
+            return Err(corrupt(at.seq + 1, fault::MISSING).into());
+        }
+        for Read { entry, refused } in page {
+            if stop() {
+                return Err(AuditError::Sealing {
+                    kind: SealingFault::Unavailable,
+                    detail: "the entries under a checkpoint were not opened in time".into(),
+                }
+                .into());
+            }
+            at = opened(open, chain, &at, &entry, refused)?;
+        }
+        marks.set(chain, at.clone());
+    }
+    if at.hash == hash {
+        Ok(())
+    } else {
+        Err(corrupt(through, fault::CHANGED).into())
+    }
+}
+
+fn corrupt(seq: u64, detail: &str) -> AuditError {
+    AuditError::Corrupt {
+        seq,
+        detail: detail.into(),
+    }
+}
+
+/// Where the run to `through` starts: at `mark`, the place this process stopped last. Another
+/// handle of the store can have pruned past it since, and signed what it pruned: then as with no
+/// mark ([`start`]), and never at an anchor alone, which a changed file can make up.
+fn resume(
+    tx: &mut dyn OpenTx,
+    chain: &ChainRef,
+    keys: &CheckpointKeys,
+    through: u64,
+    mark: Option<Mark>,
+) -> Result<Option<Mark>, AuditError> {
+    let Some(mark) = mark else {
+        return start(tx, chain, keys, through);
+    };
+    let anchor = tx.newest_anchor()?;
+    if anchor.is_none_or(|a| a.anchor.through_seq <= mark.seq) {
+        return Ok(Some(mark));
+    }
+    match tx.verified_checkpoint(keys)? {
+        Some(cp) if cp.seq > mark.seq => start(tx, chain, keys, through),
+        _ => Ok(Some(mark)),
+    }
+}
+
+/// Where the run to `through` starts, with no mark: at the newest checkpoint that verifies, else
+/// where what the store keeps starts, past what a prune took and past an imported section, which
+/// is the source's to have signed. `None` when a checkpoint that verifies is past `through`.
+fn start(
+    tx: &mut dyn OpenTx,
+    chain: &ChainRef,
+    keys: &CheckpointKeys,
+    through: u64,
+) -> Result<Option<Mark>, AuditError> {
+    let own = tx.first_signed_seq()?;
+    let checkpoint = tx.verified_checkpoint(keys)?.filter(|cp| cp.seq >= own);
+    // Whether what names `seq` is an anchor, which nothing here verified.
+    let mut anchor = false;
+    let (seq, hash) = if let Some(cp) = checkpoint {
+        if cp.seq > through {
+            return Ok(None);
+        }
+        (cp.seq, cp.head_hash)
+    } else {
+        let pruned = tx.newest_anchor()?.map(|a| a.anchor);
+        let imported = own.saturating_sub(1);
+        match pruned.filter(|a| a.through_seq >= imported) {
+            Some(a) => {
+                anchor = true;
+                (a.through_seq, a.through_hash)
+            }
+            None if imported == 0 => (0, chain.genesis_hash()),
+            None => {
+                let last = tx.entry(imported)?;
+                let last = last.ok_or_else(|| corrupt(own, fault::PREDECESSOR_MISSING))?;
+                (imported, last.entry_hash)
+            }
+        }
+    };
+    let mut sealed = AfterSealed::default();
+    let before = if anchor {
+        // A sound store holds nothing there, or what a prune is still deleting.
+        tx.first_sealed_row(0, seq)?.is_some()
+    } else {
+        sealed_by(tx, seq, &hash)?
+    };
+    if before {
+        sealed.seen();
+    }
+    Ok(Some(Mark { seq, hash, sealed }))
+}
+
+/// Whether the entry at `seq`, whose hash is `hash`, or one before it is sealed. It looks back to
+/// the newest entry that tells: a sealed one, or a clear one that no sealed one can come before
+/// ([`clear_after_sealed`]). So it reads no more than the clear entries since, however long the
+/// chain is, and does not ask the store's reader version, which a changed file can lower. Where
+/// an entry is missing, or does not decode, hash or link, the entries tell nothing: then every
+/// row that is left is searched ([`first_sealed_row`](CheckpointTx::first_sealed_row)).
+fn sealed_by(tx: &mut dyn OpenTx, seq: u64, hash: &str) -> Result<bool, AuditError> {
+    let (mut at, mut hash) = (seq, hash.to_owned());
+    let mut limit = 1;
+    while at > 0 {
+        let entries = match tx.entries_after(at.saturating_sub(limit), at, PAGE) {
+            // A column of another type than the store's is the database's error in SQLite. Any
+            // other fault of the database fails the search too.
+            Err(AuditError::Corrupt { .. } | AuditError::Database(_)) => Vec::new(),
+            read => read?,
+        };
+        if entries.is_empty() {
+            return Ok(tx.first_sealed_row(0, at)?.is_some());
+        }
+        for entry in entries.into_iter().rev() {
+            if entry.seq != at || entry.entry_hash != hash || !entry.hash_matches() {
+                return Ok(tx.first_sealed_row(0, at)?.is_some());
+            }
+            if entry.is_sealed() {
+                return Ok(true);
+            }
+            if !clear_after_sealed(&entry.record) {
+                return Ok(false);
+            }
+            at -= 1;
+            hash = entry.prev_hash;
+        }
+        limit = PAGE as u64;
+    }
+    Ok(false)
+}
+
+/// An entry of a page, and what is wrong with it beside the others of its chain.
+struct Read {
+    entry: AuditEntry,
+    refused: Option<&'static str>,
+}
+
+/// The next entries past `after`.
+fn page(tx: &mut dyn OpenTx, after: u64, through: u64) -> Result<Vec<Read>, AuditError> {
+    let entries = tx.entries_after(after, through, PAGE)?;
+    let mut keys = None;
+    let mut page = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let refused = if tx.seqs_of_record(entry.record.id)? != [entry.seq] {
+            Some(refusal::TWICE)
+        } else if let Some(info) = &entry.record.encryption {
+            let known: &Vec<EncryptionInfo> = match &mut keys {
+                Some(known) => known,
+                None => keys.insert(recorded_keys(tx)?),
+            };
+            let agree = known
+                .iter()
+                .all(|other| other.key_id != info.key_id || other == info);
+            (!agree).then_some(refusal::KEYS)
+        } else {
+            None
+        };
+        page.push(Read { entry, refused });
+    }
+    Ok(page)
+}
+
+/// What the chain's key records say of each key.
+fn recorded_keys(tx: &mut dyn OpenTx) -> Result<Vec<EncryptionInfo>, AuditError> {
+    let mut keys = Vec::new();
+    for tool in KEY_RECORD_TOOLS {
+        let entries = tx.key_entries(tool)?;
+        keys.extend(entries.into_iter().filter_map(|e| e.record.encryption));
+    }
+    Ok(keys)
+}
+
+/// `entry` checked as the one after `at`, and opened.
+fn opened(
+    open: Open<'_>,
+    chain: &ChainRef,
+    at: &Mark,
+    entry: &AuditEntry,
+    refused: Option<&'static str>,
+) -> Result<Mark, NotOpened> {
+    let seq = entry.seq;
+    if seq != at.seq + 1 {
+        return Err(corrupt(at.seq + 1, fault::MISSING).into());
+    }
+    if !entry.hash_matches() {
+        return Err(corrupt(seq, fault::HASH).into());
+    }
+    if entry.prev_hash != at.hash {
+        return Err(corrupt(seq, fault::LINK).into());
+    }
+    if chain.check_record_at(seq, &entry.record).is_err() {
+        return Err(corrupt(seq, fault::TENANT).into());
+    }
+    if let Some(why) = refused {
+        return Err(NotOpened::Refused { seq, why });
+    }
+    if !at.sealed.allows(entry) {
+        let why = refusal::CLEAR;
+        return Err(NotOpened::Refused { seq, why });
+    }
+    if let Some(envelope) = entry.envelope() {
+        match open(envelope) {
+            Ok(_) => {}
+            Err(AuditError::Sealing {
+                kind: SealingFault::Refused,
+                ..
+            }) => {
+                let why = refusal::OPENS;
+                return Err(NotOpened::Refused { seq, why });
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut sealed = at.sealed;
+    sealed.passed(entry);
+    Ok(Mark {
+        seq,
+        hash: entry.entry_hash.clone(),
+        sealed,
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use attenuo_core::TenantId;
+
+    use super::*;
+    use crate::chain_engine::memory::MemoryChain;
+
+    impl OpenTx for MemoryChain {
+        fn entries_after(
+            &mut self,
+            after: u64,
+            through: u64,
+            limit: usize,
+        ) -> Result<Vec<AuditEntry>, AuditError> {
+            let entries = self.entries.range(after + 1..=through);
+            Ok(entries.take(limit).map(|(_, (e, _))| e.clone()).collect())
+        }
+
+        /// As an index that knows one entry of each id.
+        fn seqs_of_record(&mut self, id: Uuid) -> Result<Vec<u64>, AuditError> {
+            let mut holds = self.entries.values().filter(|(e, _)| e.record.id == id);
+            Ok(holds.next().map(|(e, _)| e.seq).into_iter().collect())
+        }
+
+        fn key_entries(&mut self, tool: &str) -> Result<Vec<AuditEntry>, AuditError> {
+            let entries = self.entries.values().map(|(e, _)| e.clone());
+            Ok(entries.filter(|e| e.record.tool == tool).collect())
+        }
+
+        fn verified_checkpoint(
+            &mut self,
+            own: &CheckpointKeys,
+        ) -> Result<Option<Checkpoint>, AuditError> {
+            let newest = self.checkpoints.values().next_back().cloned();
+            Ok(newest.filter(|cp| own.verify_in(&ChainRef::default_chain(), cp).is_ok()))
+        }
+    }
+
+    pub(crate) fn signer() -> DetachedSigner {
+        let issuer = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.test".into(),
+            audience: "attenuo".into(),
+            max_depth: 4,
+            default_ttl: time::Duration::minutes(5),
+        });
+        issuer.detached_signer()
+    }
+
+    fn denial(id: Uuid) -> DecisionRecord {
+        crate::sealed_log::header_only_denial(
+            attenuo_core::RecordKind::Decision,
+            None,
+            Vec::new(),
+            id,
+            time::OffsetDateTime::now_utc(),
+        )
+    }
+
+    /// The default chain with a clear entry for each of `ids`.
+    fn chain_of(ids: &[Uuid]) -> MemoryChain {
+        let mut held = MemoryChain::default();
+        let mut prev = None;
+        for id in ids {
+            let e = AuditEntry::next(prev.as_ref(), denial(*id));
+            held.entries.insert(e.seq, (e.clone(), e.stored_json()));
+            prev = Some(e);
+        }
+        held
+    }
+
+    /// Append `n` clear entries: `plain` ones, which no sealed entry can come before, or not.
+    pub(crate) fn append_clear(held: &mut MemoryChain, n: usize, plain: bool) {
+        for _ in 0..n {
+            let mut r = denial(Uuid::new_v4());
+            r.session_id = plain.then(|| "s".into());
+            let prev = held.entries.values().next_back().map(|(e, _)| e.clone());
+            let e = AuditEntry::next(prev.as_ref(), r);
+            held.entries.insert(e.seq, (e.clone(), e.stored_json()));
+        }
+    }
+
+    pub(crate) fn sealed_by_head(held: &mut MemoryChain) -> bool {
+        let (seq, hash) = crate::chain_engine::ChainTx::head_link(held).unwrap();
+        sealed_by(held, seq, &hash).unwrap()
+    }
+
+    /// Open `held` up to its newest entry; `stop` as in [`open_through`].
+    fn run(
+        held: &mut MemoryChain,
+        marks: &Marks,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), NotOpened> {
+        let (seq, hash) = crate::chain_engine::ChainTx::head_link(held).unwrap();
+        let open: Open<'_> = &|_| panic!("no sealed entry");
+        let chain = ChainRef::default_chain();
+        let reads = &mut Within(held);
+        open_through(open, &signer(), &chain, marks, (seq, &hash), reads, stop)
+    }
+
+    /// A run gives up between two entries when it is told to, and opens the rest later.
+    #[test]
+    fn a_run_stops_when_it_is_told_to() {
+        let mut held = chain_of(&[1, 2, 3].map(Uuid::from_u128));
+        let marks = Marks::default();
+        let asked = std::cell::Cell::new(0);
+        let stop = || asked.replace(asked.get() + 1) == 1;
+        let stopped = run(&mut held, &marks, &stop);
+        assert!(
+            matches!(
+                stopped,
+                Err(NotOpened::Failed(AuditError::Sealing {
+                    kind: SealingFault::Unavailable,
+                    ..
+                }))
+            ),
+            "{stopped:?}"
+        );
+        assert_eq!(asked.get(), 2);
+        run(&mut held, &marks, &|| false).unwrap();
+    }
+
+    /// The entry itself is the one that holds its record id: an index that knows only the
+    /// first of two hides no copy.
+    #[test]
+    fn a_copy_that_the_index_does_not_know_is_refused() {
+        let mut held = chain_of(&[1, 2, 1].map(Uuid::from_u128));
+        let found = run(&mut held, &Marks::default(), &|| false);
+        assert!(
+            matches!(found, Err(NotOpened::Refused { seq: 3, why }) if why == refusal::TWICE),
+            "{found:?}"
+        );
+    }
+
+    /// An anchor moves the place this process stopped at only with a checkpoint past that
+    /// place: a file can be given an anchor.
+    #[test]
+    fn an_anchor_alone_does_not_move_a_run() {
+        // The second entry is a copy, which no run passes.
+        let mut held = chain_of(&[1, 1, 3].map(Uuid::from_u128));
+        let mut first = held.clone();
+        first.entries.split_off(&2);
+        let marks = Marks::default();
+        run(&mut first, &marks, &|| false).unwrap();
+        let hash = held.entries[&2].0.entry_hash.clone();
+        held.anchors.insert(
+            2,
+            crate::prune::StoredAnchor {
+                anchor: crate::checkpoint::Anchor {
+                    through_seq: 2,
+                    through_hash: hash,
+                    prune_seq: 3,
+                    prune_entry_hash: "ab".repeat(32),
+                    previous_through_seq: None,
+                    archive_sha256: None,
+                    at: "2026-12-10T09:00:00Z".into(),
+                    kid: "k".into(),
+                    signature: "s".into(),
+                    tenant: None,
+                },
+                state: crate::prune::AnchorState::Done,
+                shipped_at: None,
+            },
+        );
+        let found = run(&mut held, &marks, &|| false);
+        assert!(
+            matches!(found, Err(NotOpened::Refused { seq: 2, .. })),
+            "{found:?}"
+        );
+        run(&mut held, &Marks::default(), &|| false).unwrap();
+    }
+
+    fn corrupt_at(r: Result<impl std::fmt::Debug, NotOpened>) -> (u64, String) {
+        match r {
+            Err(NotOpened::Failed(AuditError::Corrupt { seq, detail })) => (seq, detail),
+            r => panic!("{r:?}"),
+        }
+    }
+
+    /// An entry of the run is the next one of its chain, hashes, and links to the one before.
+    #[test]
+    fn a_run_takes_the_next_entry_of_its_chain_only() {
+        let acme = TenantId::parse("acme").unwrap();
+        let chain = ChainRef::of(&acme);
+        let next = |prev: Option<&AuditEntry>, tenant: &str| {
+            let mut r = denial(Uuid::new_v4());
+            r.tenant = Some(tenant.into());
+            AuditEntry::next_in(&chain, prev, r)
+        };
+        let first = next(None, "acme");
+        let second = next(Some(&first), "acme");
+        let at = |e: &AuditEntry| Mark {
+            seq: e.seq,
+            hash: e.entry_hash.clone(),
+            sealed: AfterSealed::default(),
+        };
+        let run = |mark: &Mark, e: &AuditEntry| {
+            opened(&|_| panic!("no sealed entry"), &chain, mark, e, None)
+        };
+        assert_eq!(run(&at(&first), &second).unwrap(), at(&second));
+
+        let other = next(None, "acme");
+        let unlinked = next(Some(&other), "acme");
+        let e = corrupt_at(run(&at(&first), &unlinked));
+        assert_eq!(e, (2, fault::LINK.into()));
+        let mut changed = second.clone();
+        changed.record.reason = "policy_allow".into();
+        assert_eq!(
+            corrupt_at(run(&at(&first), &changed)),
+            (2, fault::HASH.into())
+        );
+        let gap = next(Some(&second), "acme");
+        assert_eq!(
+            corrupt_at(run(&at(&first), &gap)),
+            (2, fault::MISSING.into())
+        );
+        let foreign = next(Some(&first), "globex");
+        assert_eq!(
+            corrupt_at(run(&at(&first), &foreign)),
+            (2, fault::TENANT.into())
+        );
+    }
+
+    /// The run ends at the entry to sign, by its hash: another entry in its place is not it.
+    #[test]
+    fn a_run_ends_at_the_entry_to_sign() {
+        let mut held = chain_of(&[1, 2, 3].map(Uuid::from_u128));
+        let hash = held.entries[&3].0.entry_hash.clone();
+        let (chain, marks) = (ChainRef::default_chain(), Marks::default());
+        let mut to = |hash: &str| {
+            let open: Open<'_> = &|_| panic!("no sealed entry");
+            let reads = &mut Within(&mut held);
+            let stop = &|| false;
+            open_through(open, &signer(), &chain, &marks, (3, hash), reads, stop)
+        };
+        to(&hash).unwrap();
+        assert_eq!(corrupt_at(to(&"cd".repeat(32))), (3, fault::CHANGED.into()));
+    }
+}

@@ -1771,7 +1771,7 @@ pub(super) fn revocation(i: i64) -> DecisionRecord {
 #[test]
 fn a_batch_owes_one_checkpoint_at_its_last_boundary_or_its_head_after_a_gap() {
     use crate::chain_engine::memory::MemoryChain;
-    use crate::chain_engine::{append_in, owed_in, ChainTx};
+    use crate::chain_engine::{append_in, owed_in, ChainTx, SealedRun};
     // (observed, head, newest checkpoint, every) -> owed
     for (observed, head, last, every, owed) in [
         (0, 1, 0, 0, None),
@@ -1823,7 +1823,7 @@ fn a_batch_owes_one_checkpoint_at_its_last_boundary_or_its_head_after_a_gap() {
                 .unwrap());
         }
         let observed = (observed != u64::MAX).then_some(observed);
-        let (h, targets) = owed_in(&mut chain, every, observed, None).unwrap();
+        let (h, targets) = owed_in(&mut chain, every, observed, None, SealedRun::Refuse).unwrap();
         assert_eq!(h, head);
         assert!(targets.len() <= 1);
         assert_eq!(

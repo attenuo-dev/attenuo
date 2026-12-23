@@ -15,7 +15,7 @@ use attenuo_audit::{
 };
 use attenuo_core::TenantId;
 use common::sealed::{
-    a_chain_with_a_sealer_is_not_pruned, a_failed_commit_of_a_sealed_record_is_told_apart,
+    a_failed_commit_of_a_sealed_record_is_told_apart,
     a_record_that_cannot_be_sealed_is_not_written, acme, chains_link_under_load, encrypted, globex,
     records_are_sealed_after_their_keys, revocation, sealing_of,
     the_key_records_of_a_chain_are_read_back, Sealed, PLAIN, SLACK,
@@ -83,29 +83,6 @@ fn a_failed_commit_is_told_apart() {
             |_| s.log.fail_next_commit(CommitFault::ErrorAfterCommit, true),
         );
     });
-}
-
-#[test]
-fn a_prune_is_refused_where_records_are_sealed() {
-    let issuer = attenuo_token::Issuer::generate(issuer_config());
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("audit.sqlite");
-    let s = sealed_as(&path, |log| {
-        let log = log.with_checkpointing(issuer.detached_signer(), 2);
-        for i in 0..6 {
-            log.append(record(i)).unwrap();
-            for t in [acme(), globex()] {
-                log.chain_append(&t, record(i), PLAIN).unwrap();
-            }
-        }
-        log
-    });
-    let limits = attenuo_audit::PruneLimits {
-        min_age: time::Duration::days(1),
-        sink: None,
-        now: time::OffsetDateTime::now_utc(),
-    };
-    a_chain_with_a_sealer_is_not_pruned(&s, &limits);
 }
 
 /// An acknowledgement that accepts more rows than the bound of unsigned entries is written,
