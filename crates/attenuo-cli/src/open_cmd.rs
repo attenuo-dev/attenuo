@@ -189,3 +189,29 @@ fn why(class: NotOpened) -> &'static str {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// The mark is on the process before the KEK is read: here the key file is not even there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_process_is_marked_before_the_first_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let golden = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/sealed-logs/sealed.jsonl");
+        let export = attenuo_audit::parse_export(&std::fs::read_to_string(golden).unwrap());
+        let export = export.unwrap();
+        let default = TenantId::default_tenant();
+        let at = time::OffsetDateTime::UNIX_EPOCH;
+        let key_path = dir.path().join("none");
+        let section = format!("backend = \"file\"\nkey_path = {key_path:?}");
+        let opening = Opening {
+            bundle: KeyBundle::new(default.clone(), at, Vec::new()).unwrap(),
+            section: toml::from_str(&section).unwrap(),
+        };
+        let e = opening.run(&default, &[&export]).unwrap_err();
+        assert!(format!("{e:#}").contains("key_path"), "{e:#}");
+        assert_eq!(attenuo_kms::process::is_dumpable(), Some(false));
+    }
+}
