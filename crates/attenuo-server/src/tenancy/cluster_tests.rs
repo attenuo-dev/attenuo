@@ -4654,6 +4654,16 @@ async fn the_record_made_before_the_enable_is_checked_under_the_issuer_key_once(
     let body = route_of(&b).await;
     assert_eq!(body["in_force"]["verified"], false, "{body}");
     assert_eq!(db.report_of(&b).await["in_force_verified"], false);
+    // Nor is it called not known while the `[issuer]` key files do not answer: the record is
+    // the platform key's to sign, and that one was read.
+    let _held = hold(b.state(), "cluster report: keys");
+    let reads = &b.state().reload_reads;
+    reads.set_limit("cluster report: keys", Duration::from_millis(100));
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["files"]["digests"]["keys"], "unchecked", "{body}");
+    assert_eq!(body["in_force"]["verified"], false, "{body}");
+    let report = ends(db.report_of(&b)).await;
+    assert_eq!(report["in_force_verified"], false, "{report}");
 }
 
 /// `GET /admin/cluster` on `node`, its body.
@@ -5047,12 +5057,12 @@ async fn a_standby_checks_the_digests_in_force_with_the_platform_key_of_its_file
         }
     });
     *tenancy.before_report_key_read.lock().unwrap() = Some(hook);
-    let report = db.report_of(&b).await;
+    let report = ends(db.report_of(&b)).await;
     assert_eq!(report["in_force_verified"], Value::Null, "{report}");
     assert_eq!(report["drift"], json!([]), "{report}");
     let unread = &report["files"]["unread"];
     assert!(unread["platform-keys"].is_object(), "{report}");
-    let body = route_of(&b).await;
+    let body = ends(route_of(&b)).await;
     assert_eq!(body["in_force"]["verified"], Value::Null, "{body}");
     assert_eq!(body["drift"], json!([]), "{body}");
     // Once they answer, the route verifies the record as the report does, and the `[issuer]`
@@ -5067,10 +5077,10 @@ async fn a_standby_checks_the_digests_in_force_with_the_platform_key_of_its_file
     let _held = hold(b.state(), "cluster report: keys");
     let reads = &b.state().reload_reads;
     reads.set_limit("cluster report: keys", Duration::from_millis(100));
-    let body = route_of(&b).await;
+    let body = ends(route_of(&b)).await;
     assert_eq!(body["in_force"]["verified"], true, "{body}");
     assert_eq!(body["drift"], json!([]), "{body}");
-    let report = db.report_of(&b).await;
+    let report = ends(db.report_of(&b)).await;
     assert_eq!(report["in_force_verified"], true, "{report}");
 }
 

@@ -742,7 +742,7 @@ pub(crate) struct OnDisk {
     /// only: no path, no `kid`, no key.
     pub(crate) key_errors: BTreeMap<String, &'static str>,
     /// The public keys of the platform key as its files hold them now (signing and retired),
-    /// what a record of the digests in force is checked with in this node's report: a standby
+    /// what a record of the digests in force is checked with in every report: a standby
     /// does not reload, so the key in its memory is the one it started with. `None` when they
     /// were not read (tenancy off, a Vault key, a read not ended in time) or cannot be.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
@@ -2956,7 +2956,7 @@ fn keys_of(state: &AppState, row: &attenuo_audit::InForceRecord) -> &'static [&'
 }
 
 /// [`check_in_force`] under `platform`, the platform key's public keys as its files hold them
-/// now, in place of the key in memory (the node's report); the key in memory when `None`.
+/// now, in place of the key in memory (the reports); the key in memory when `None`.
 #[cfg(feature = "postgres")]
 fn check_in_force_with(
     state: &AppState,
