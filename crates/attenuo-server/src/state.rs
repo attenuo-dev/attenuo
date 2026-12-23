@@ -3468,6 +3468,10 @@ fn open_storage(
         "audit store opened (WAL)"
     );
     let leases = server_store(leases);
+    #[cfg(test)]
+    if let Some(see) = AUDIT_FOR_TESTS.take() {
+        see(&audit);
+    }
     let audit: Arc<dyn AuditStore> = audit;
     let recorded = two_step(&audit, &leases);
     Ok((audit, leases, recorded, release, leadership))
@@ -3488,11 +3492,20 @@ fn server_store(leases: SqliteLeaseStore) -> Arc<dyn ServerStore> {
 pub(crate) type ShareStore =
     Box<dyn FnOnce(SqliteLeaseStore, attenuo_core::TenantId) -> Arc<dyn ServerStore>>;
 
+/// Tests: see [`AUDIT_FOR_TESTS`].
+#[cfg(test)]
+pub(crate) type SeeAudit = Box<dyn FnOnce(&Arc<SqliteAudit>)>;
+
 #[cfg(test)]
 thread_local! {
     /// Tests: how the next lease store opened on this thread is shared, so that a test can
     /// seal its values: `[encryption]` is refused at start (`crate::encryption::store_tests`).
     pub(crate) static SHARE_FOR_TESTS: std::cell::Cell<Option<ShareStore>> =
+        const { std::cell::Cell::new(None) };
+
+    /// Tests: given the next SQLite audit log this thread opens for a server, so that a test
+    /// can seal its records.
+    pub(crate) static AUDIT_FOR_TESTS: std::cell::Cell<Option<SeeAudit>> =
         const { std::cell::Cell::new(None) };
 }
 

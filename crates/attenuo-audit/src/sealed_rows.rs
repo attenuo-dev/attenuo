@@ -22,8 +22,8 @@ use crate::lease::{LeaseRow, LeaseSelector, LeaseSubtree, SelectorRevocation};
 use crate::seal::{Cell, TagField};
 use crate::sqlite::OutboxNotice;
 use crate::value_seal::{
-    LeaseUser, LeaseUserCells, ReadySealer, TenantSealer, ValueReader, ValueSealing, ValueTag,
-    ValueWriter, REASON_KEY_UNAVAILABLE,
+    IndexTag, LeaseUser, LeaseUserCells, ReadySealer, TenantSealer, ValueReader, ValueSealing,
+    ValueTag, ValueWriter, REASON_KEY_UNAVAILABLE,
 };
 
 /// The sealing a store was given, or none: every value is then clear, as without customer
@@ -124,6 +124,15 @@ impl TenantValues {
         fresh: bool,
     ) -> Result<Vec<String>, AuditError> {
         self.reader()?.lookup(field, value, fresh)
+    }
+
+    /// [`lookup`](Self::lookup) with `fresh`, key by key ([`ValueReader::lookup_each`]).
+    pub(crate) fn lookup_each(
+        &self,
+        field: TagField,
+        value: &str,
+    ) -> Result<(Option<String>, Vec<IndexTag>), AuditError> {
+        self.reader()?.lookup_each(field, value)
     }
 
     /// What `lease_subjects.subject` can hold in the rows of `subject`: see [`Subjects`].

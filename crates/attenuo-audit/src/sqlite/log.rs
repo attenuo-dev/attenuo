@@ -2566,6 +2566,10 @@ impl AuditLog for SqliteAudit {
         self.verify_signed_from(again.0, &again.1, &again.2, keys)
     }
 
+    fn open_entry(&self, entry: &AuditEntry) -> Result<DecisionRecord, AuditError> {
+        self.inner.sealing.open(&ChainRef::default_chain(), entry)
+    }
+
     fn range_filtered(
         &self,
         from_seq: u64,

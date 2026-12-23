@@ -316,6 +316,27 @@ pub trait AuditLog: AuditSink {
     /// [`SignedVerifyReport`], not as errors.
     fn verify_chain_signed(&self, keys: &CheckpointKeys) -> Result<SignedVerifyReport, AuditError>;
 
+    /// The record of `entry`, an entry read from this log: as it is when the entry is in the
+    /// clear, and opened when it is sealed ([`AuditEntry::is_sealed`]), checked against the
+    /// entry's clear header. A read that is to show what a sealed entry
+    /// holds goes through here.
+    ///
+    /// It says what the envelope holds, not that the entry is where it belongs in the chain:
+    /// that is for the signer and the verifiers.
+    ///
+    /// It may ask a key service and wait for it, so no lock of the caller's may be held. The
+    /// store holds none of its own and has no transaction open.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Sealing`] for a sealed entry: of kind
+    /// [`Unavailable`](crate::SealingFault::Unavailable) when its keys cannot be had now, of
+    /// kind [`Withdrawn`](crate::SealingFault::Withdrawn) when the tenant's key was refused, of
+    /// kind [`Refused`](crate::SealingFault::Refused) when the log has no keys for the chain or
+    /// the entry does not open under them. A store fault or [`AuditError::Corrupt`], when a key's
+    /// row, or its record in the chain, is read.
+    fn open_entry(&self, entry: &AuditEntry) -> Result<DecisionRecord, AuditError>;
+
     /// Up to `limit` entries with `from_seq <= seq <= to_seq` that match `filter`, in order.
     /// An empty filter is the same as [`AuditSink::range`] bounded by `to_seq`.
     ///

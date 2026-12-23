@@ -224,7 +224,7 @@ const KNOWN: &[(&str, &str, Kind, &str)] = &[
     // holds them, in the one transaction of the copy, and checks the digest of both
     // (`tests/postgres/import.rs`).
     (
-        "attenuo-audit/src/postgres/import.rs",
+        "attenuo-audit/src/store_copy.rs",
         "run_spans",
         Kind::Writer,
         "the import's copy (a table name in its list of tables)",

@@ -17,12 +17,12 @@ use std::sync::{Mutex, OnceLock};
 
 use tokio_postgres::types::ToSql;
 
-use super::digest::{Digester, TableDigest, Value};
-use super::import::Ty;
 use super::pool::Deadline;
 use super::{get, lock_id, Connector, PostgresConfig, Scope, Tx};
 use crate::checkpoint::{verify_with_checkpoints_in, SignedVerifyReport, Start};
 use crate::error::AuditError;
+use crate::store_copy::digest::{Digester, TableDigest, Value};
+use crate::store_copy::Ty;
 use crate::tenant_import::command::{
     codes, copied, Prepared, TenantImportError, TenantImportReport,
 };
@@ -349,9 +349,9 @@ fn write(tx: &mut Tx<'_>, p: &Prepared, budget: std::time::Duration) -> Result<(
                 tx.deadline = Deadline::after(budget);
                 if let Err(e) = tx.execute(insert, &refs) {
                     fault = Some(e);
-                    return Err(crate::postgres::import::ImportError::Failed(
-                        AuditError::Storage(format!("table {}", c.target)),
-                    ));
+                    return Err(crate::store_copy::ImportError::Failed(AuditError::Storage(
+                        format!("table {}", c.target),
+                    )));
                 }
                 Ok(())
             })

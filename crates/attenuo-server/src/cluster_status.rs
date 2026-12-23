@@ -3178,10 +3178,21 @@ pub(crate) fn check_in_force(
 #[cfg(feature = "postgres")]
 fn keys_of(state: &AppState, row: &attenuo_audit::InForceRecord) -> &'static [&'static str] {
     let chain = state.platform_chain();
-    let marked = |m: attenuo_audit::InForceMark| (m.epoch, m.seq) == (row.epoch, row.seq);
-    if !chain.is_enabled() {
+    if chain.is_enabled() {
+        keys_on_enabled(row, chain.pre_enable_in_force())
+    } else {
         &["keys"]
-    } else if chain.pre_enable_in_force().is_some_and(marked) {
+    }
+}
+
+/// The sets of the keys [`check_enabled`] takes for `row`, `marked` the record the store's
+/// marker names.
+#[cfg(feature = "postgres")]
+fn keys_on_enabled(
+    row: &attenuo_audit::InForceRecord,
+    marked: Option<attenuo_audit::InForceMark>,
+) -> &'static [&'static str] {
+    if marked.is_some_and(|m| (m.epoch, m.seq) == (row.epoch, row.seq)) {
         &["keys", PLATFORM_KEYS]
     } else {
         &[PLATFORM_KEYS]
@@ -3508,21 +3519,114 @@ struct Judged {
     leads: bool,
 }
 
-/// Judge `in_force` and `ceilings`, as read from the store, with the keys of `files`. When a
-/// check fails with keys this node did not read, and it leads, both are read and checked again
-/// with the keys in memory ([`as_leader`]).
+/// What [`read_for_report`] calls the read of the store's tenancy state.
+#[cfg(feature = "postgres")]
+pub(crate) const STORE_STATE: &str = "the store's tenancy state";
+
+/// By what a report judges the record of the digests in force ([`judged_by`]).
+#[cfg(feature = "postgres")]
+enum JudgedBy {
+    /// What this node knows of the store ([`check_in_force_with`]).
+    Memory,
+    /// The store is marked for tenancy, and this node started before a leader finished that
+    /// step. The record is judged as this node's takeover would judge it, on a store that still
+    /// waits for the step too ([`check_in_force_at_takeover`]): under the platform key of its
+    /// files, or for the one record the marker names (held here), under the `[issuer]` keys.
+    Marker(Option<attenuo_audit::InForceMark>),
+    /// The store's state is not known: nothing is said of the record.
+    Unknown,
+}
+
+/// By what the report that asks judges the record of the digests in force. A node that waits as
+/// a standby reads the store's tenancy state at its start and its takeover only, so one that
+/// started before a leader finished turning tenancy on reads it here, in each report, within
+/// [`REPORT_READ_LIMIT`]. Only the report learns it: nothing is kept, and the platform chain in
+/// this node's memory stays as it is until the node takes over.
+///
+/// # Errors
+///
+/// The store could not be read.
+#[cfg(feature = "postgres")]
+async fn judged_by(state: &Arc<AppState>) -> Result<JudgedBy, attenuo_audit::AuditError> {
+    if state.leadership.cluster_store().is_none()
+        || !state.store_rules().is_some_and(|r| r.tenancy_on)
+        || state.platform_chain().is_enabled()
+    {
+        return Ok(JudgedBy::Memory);
+    }
+    let reader = Arc::clone(state);
+    let read = read_for_report(state, STORE_STATE, async move {
+        reader
+            .blocking(crate::tenancy::platform::marked_in_force)
+            .await
+    });
+    let why = match read.await {
+        Ok(Ok(marked)) => return Ok(marked.map_or(JudgedBy::Memory, JudgedBy::Marker)),
+        // The store answered, and its marker does not agree with its chains.
+        Ok(Err(e @ attenuo_audit::AuditError::Tenancy { .. })) => e.to_string(),
+        Ok(Err(e)) => return Err(e),
+        Err(why) => why,
+    };
+    tracing::warn!(
+        why,
+        "the store's tenancy state is not known: whether the digests in force verify is not \
+         known either"
+    );
+    Ok(JudgedBy::Unknown)
+}
+
+#[cfg(feature = "postgres")]
+impl JudgedBy {
+    /// Whether `row` counts under the keys of `files`; `None` when that cannot be told.
+    fn check(
+        &self,
+        state: &AppState,
+        files: &OnDisk,
+        row: &attenuo_audit::InForceRecord,
+    ) -> Option<bool> {
+        let checked = match self {
+            Self::Memory => {
+                check_in_force_with(state, row, &files.keys, files.platform_keys.as_ref())
+            }
+            Self::Marker(marked) => {
+                let memory = state.platform_chain().checkpoint_keys();
+                // With no platform key here yet, the marker's record still counts.
+                let platform = files.platform_keys.clone().or(memory).unwrap_or_default();
+                check_enabled(row, &files.keys, Some(&platform), *marked)
+            }
+            Self::Unknown => return None,
+        };
+        Some(checked.is_ok())
+    }
+
+    /// The sets of the keys [`check`](Self::check) takes for `row`.
+    fn needs(
+        &self,
+        state: &AppState,
+        row: &attenuo_audit::InForceRecord,
+    ) -> &'static [&'static str] {
+        match self {
+            Self::Memory => keys_of(state, row),
+            Self::Marker(marked) => keys_on_enabled(row, *marked),
+            Self::Unknown => &[],
+        }
+    }
+}
+
+/// Judge `in_force` and `ceilings`, as read from the store, with the keys of `files` and the
+/// record as `by` says. When a check fails with keys this node did not read, or cannot be made,
+/// and it leads, both are read and checked again with the keys in memory ([`as_leader`]).
 #[cfg(feature = "postgres")]
 async fn judge(
     state: &Arc<AppState>,
     files: &mut OnDisk,
+    by: &JudgedBy,
     in_force: Option<attenuo_audit::InForceRecord>,
     ceilings: Vec<attenuo_audit::KeyCeiling>,
 ) -> Result<Judged, attenuo_audit::AuditError> {
-    let check = |files: &OnDisk, row: &attenuo_audit::InForceRecord| {
-        check_in_force_with(state, row, &files.keys, files.platform_keys.as_ref()).is_ok()
-    };
     let open = in_force.as_ref().is_some_and(|row| {
-        !check(files, row) && keys_of(state, row).iter().any(|set| files.unchecked(set))
+        by.check(state, files, row)
+            .is_none_or(|ok| !ok && by.needs(state, row).iter().any(|set| files.unchecked(set)))
     }) || ceilings
         .iter()
         .any(|c| files.ceiling_verified(c, false).is_none());
@@ -3537,9 +3641,10 @@ async fn judge(
             return Ok(judged);
         }
     }
-    let verified = in_force
-        .as_ref()
-        .and_then(|row| files.verified(check(files, row), keys_of(state, row), false));
+    let verified = in_force.as_ref().and_then(|row| {
+        let ok = by.check(state, files, row)?;
+        files.verified(ok, by.needs(state, row), false)
+    });
     Ok(Judged {
         in_force,
         ceilings,
@@ -3601,8 +3706,10 @@ fn as_leader(
 /// not give the digests in force: it is not known.
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 async fn own_report(state: &Arc<AppState>) -> (Value, Option<Vec<String>>) {
-    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
-    let mut files = on_disk(state).await;
+    #[cfg(feature = "postgres")]
+    let (mut files, by) = tokio::join!(on_disk(state), judged_by(state));
+    #[cfg(not(feature = "postgres"))]
+    let files = on_disk(state).await;
     let mut memory = in_memory(state);
     // The last keys of a tenant that is off are the record's, not what this node enforces.
     memory.drop_kept();
@@ -3623,29 +3730,34 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Option<Vec<String>>) {
     #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
     let mut verified: Option<bool> = None;
     #[cfg(feature = "postgres")]
-    let judged = match (&mut files, in_force) {
-        (_, Ok(None)) => Ok(()),
-        (_, Err(e)) => Err(e),
-        (Err(_), Ok(Some(_))) => {
+    let judged = match (&mut files, in_force, by) {
+        (_, Ok(None), _) => Ok(()),
+        (_, Err(e), _) => Err(e),
+        (Err(_), Ok(Some(_)), _) => {
             verified = Some(false);
             drift = Some(memory.all_sets());
             Ok(())
         }
         // Under the keys the files hold now, the platform key's too: a standby does not
         // reload, and a leader's rotation signs the record with the new key.
-        (Ok(f), Ok(in_force)) => judge(state, f, in_force, Vec::new()).await.map(|judged| {
-            verified = judged.verified;
-            if let Some(row) = judged.in_force {
-                drift = Some(f.drift_from(Digests::parse(&row.digests).as_ref(), verified));
-            }
-        }),
+        (Ok(f), Ok(in_force), Ok(by)) => {
+            judge(state, f, &by, in_force, Vec::new())
+                .await
+                .map(|judged| {
+                    verified = judged.verified;
+                    if let Some(row) = judged.in_force {
+                        drift = Some(f.drift_from(Digests::parse(&row.digests).as_ref(), verified));
+                    }
+                })
+        }
+        (Ok(_), Ok(Some(_)), Err(e)) => Err(e),
     };
     #[cfg(feature = "postgres")]
     if let Err(e) = judged {
         tracing::warn!(
             error = %e,
-            "the digests in force could not be read: whether this node's files differ from them \
-             is not known"
+            "the digests in force, or the store's tenancy state they are checked by, could not \
+             be read: whether this node's files differ from them is not known"
         );
         drift = None;
     }
@@ -3852,8 +3964,10 @@ fn accept_value(
 ///
 /// 500 `server_error` when the cluster tables cannot be read.
 pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
-    #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
-    let mut files = on_disk(&state).await;
+    #[cfg(feature = "postgres")]
+    let (mut files, by) = tokio::join!(on_disk(&state), judged_by(&state));
+    #[cfg(not(feature = "postgres"))]
+    let files = on_disk(&state).await;
     let mut memory = in_memory(&state);
     memory.drop_kept();
     let leadership = &state.leadership;
@@ -3925,8 +4039,18 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
         // The same check as the takeover's and the node's report (D16 of the tenancy design):
         // on an enabled store the platform key, or the `[issuer]` keys for the one record the
         // store's marker names. Files in error verify nothing, as they would not take over.
+        // A store fault in the read of the tenancy state alone does not take the rest of the
+        // answer away.
+        let by = by.unwrap_or_else(|e| {
+            tracing::warn!(
+                error = %e,
+                "the store's tenancy state could not be read: whether the digests in force \
+                 verify is not known"
+            );
+            JudgedBy::Unknown
+        });
         let judged = match &mut files {
-            Ok(f) => judge(&state, f, in_force, ceilings).await?,
+            Ok(f) => judge(&state, f, &by, in_force, ceilings).await?,
             Err(_) => Judged {
                 in_force,
                 ceilings,

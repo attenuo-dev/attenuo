@@ -317,7 +317,7 @@ fn a_refusal_detail_is_escaped_and_bounded() {
     };
     let store = || AuditError::Storage(hostile.clone());
     // A refusal of the source's reader is bounded the same way.
-    let read = crate::postgres::import::ImportError::Refused {
+    let read = crate::store_copy::ImportError::Refused {
         code: "bad_value",
         detail: hostile.clone(),
     };
