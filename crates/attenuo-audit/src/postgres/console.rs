@@ -98,8 +98,8 @@ fn end_everything(
         &[],
     )?;
     tx.execute(
-        "UPDATE console_groups SET incomplete = true, updated_at = $1 WHERE NOT incomplete",
-        &[&now],
+        "UPDATE console_groups SET incomplete = true WHERE NOT incomplete",
+        &[],
     )?;
     tx.query(
         "SELECT 1 FROM console_sessions ORDER BY id_sha256 FOR UPDATE",

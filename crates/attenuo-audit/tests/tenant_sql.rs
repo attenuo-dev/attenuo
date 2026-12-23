@@ -130,13 +130,13 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
     (
         "attenuo-audit/src/sqlite/compact.rs",
         "SELECT * FROM {} ORDER BY {}",
-        "`attenuo store compact`: the copy of every table, row for row, into the new file. It \
+        "`attenuo audit compact`: the copy of every table, row for row, into the new file. It \
          copies the whole file, every tenant's rows with their `tenant`",
     ),
     (
         "attenuo-audit/src/sqlite/compact.rs",
         "SELECT {alias}, * FROM {} ORDER BY {alias}",
-        "`attenuo store compact`: the same copy, for a table read with its rowid",
+        "`attenuo audit compact`: the same copy, for a table read with its rowid",
     ),
     (
         "attenuo-audit/src/sqlite/import_source.rs",

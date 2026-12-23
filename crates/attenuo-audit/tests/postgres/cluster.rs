@@ -1384,6 +1384,7 @@ fn call(
                 external_id: None,
                 members: Vec::new(),
                 refused: false,
+                unread_members: false,
             },
             &ACCOUNT_BOUNDS,
             1,

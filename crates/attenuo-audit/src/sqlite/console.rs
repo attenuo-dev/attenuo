@@ -131,8 +131,8 @@ fn end_everything(
     let (idle, step) = limits.cutoffs(now);
     let sign_ins = tx.execute("DELETE FROM console_logins", [])?;
     tx.execute(
-        "UPDATE console_groups SET incomplete = 1, updated_at = ?1 WHERE incomplete = 0",
-        params![now],
+        "UPDATE console_groups SET incomplete = 1 WHERE incomplete = 0",
+        [],
     )?;
     let live = count(
         tx,

@@ -437,6 +437,7 @@ fn console_rows(path: &Path) {
             external_id: external_id.map(Into::into),
             members,
             refused: false,
+            unread_members: false,
         };
         let made = store
             .console_create_group(CONSOLE_IDP, &new, &CONSOLE_BOUNDS, 1_000)
@@ -445,7 +446,7 @@ fn console_rows(path: &Path) {
     }
     for (id, refused) in [(&ids[1], false), (&ids[2], true)] {
         let update = AccountUpdate {
-            active: Some(false),
+            active: vec![false],
             refused,
             atomic: refused,
             ..Default::default()
@@ -728,7 +729,7 @@ fn console_accounts_came_over(store: &PostgresLeaseStore, source: &SqliteLeaseSt
             CONSOLE_IDP,
             &ann.id,
             &AccountUpdate {
-                active: Some(false),
+                active: vec![false],
                 ..Default::default()
             },
             &CONSOLE_BOUNDS,

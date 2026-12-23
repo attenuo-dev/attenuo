@@ -110,6 +110,7 @@ fn ann(store: &PostgresLeaseStore) -> (ConsoleAccount, String) {
         external_id: None,
         members: vec![account.id.clone()],
         refused: false,
+        unread_members: false,
     };
     let made = store
         .console_create_group(ISSUER, &new, &BOUNDS, NOW)
@@ -136,7 +137,7 @@ fn run(cut: Cut, store: &PostgresLeaseStore, account: &str, group: &str) -> usiz
     match cut {
         Cut::Block => {
             let off = AccountUpdate {
-                active: Some(false),
+                active: vec![false],
                 ..AccountUpdate::default()
             };
             store

@@ -404,17 +404,15 @@ impl AccountRows for PgRows<'_, '_> {
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<(i64, usize), AuditError> {
-        let (list, everyone) = match whom {
-            Whom::Only(list) => (list, false),
-            Whom::AllBut(list) => (list, true),
-        };
-        let ids: Vec<&str> = list.keys().map(String::as_str).collect();
-        let external_ids: Vec<&str> = list.values().map(String::as_str).collect();
+        let parts = whom.parts();
+        let ids: Vec<&str> = parts.ids.into_iter().collect();
+        let external_ids: Vec<&str> = parts.external_ids.into_iter().collect();
+        let all_but = parts.all_but;
         // `$3` turns the list round: the rows on it, or every row that is not.
         self.0.query(
             "SELECT 1 FROM console_accounts WHERE issuer = $1 AND (id = ANY($2)) <> $3 \
              ORDER BY id COLLATE \"C\" FOR UPDATE",
-            &[&issuer, &ids, &everyone],
+            &[&issuer, &ids, &all_but],
         )?;
         let change: i64 = get(
             &self.0.query_one(
@@ -423,19 +421,19 @@ impl AccountRows for PgRows<'_, '_> {
                  change_counter = s.change_counter + 1, unknown_change = CASE WHEN $1 \
                  THEN s.change_counter + 1 ELSE s.unknown_change END \
                  RETURNING change_counter",
-                &[&everyone],
+                &[&parts.without_a_row],
             )?,
             0,
         )?;
         self.0.execute(
             "UPDATE console_accounts SET last_change = $4 \
              WHERE issuer = $1 AND (id = ANY($2)) <> $3",
-            &[&issuer, &ids, &everyone, &change],
+            &[&issuer, &ids, &all_but, &change],
         )?;
         self.0.query(
             "SELECT 1 FROM console_sessions WHERE issuer = $1 \
              AND COALESCE(external_id = ANY($2), false) <> $3 ORDER BY id_sha256 FOR UPDATE",
-            &[&issuer, &external_ids, &everyone],
+            &[&issuer, &external_ids, &all_but],
         )?;
         let (idle, step) = limits.cutoffs(now);
         let live = count(&self.0.query_one(
@@ -443,7 +441,7 @@ impl AccountRows for PgRows<'_, '_> {
              AND COALESCE(external_id = ANY($2), false) <> $3 RETURNING expires_at, last_seen) \
              SELECT count(*) FROM gone \
              WHERE expires_at > $4 AND last_seen > $5 AND last_seen <= $6",
-            &[&issuer, &external_ids, &everyone, &now, &idle, &step],
+            &[&issuer, &external_ids, &all_but, &now, &idle, &step],
         )?)?;
         Ok((change, live))
     }

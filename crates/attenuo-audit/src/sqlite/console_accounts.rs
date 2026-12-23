@@ -425,27 +425,27 @@ impl AccountRows for SqliteRows<'_> {
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<(i64, usize), AuditError> {
-        let everyone = matches!(whom, Whom::AllBut(_));
+        let parts = whom.parts();
         let change: i64 = self.0.query_row(
             "INSERT INTO console_scim_state (id, change_counter, unknown_change) \
              VALUES (1, 1, CASE WHEN ?1 THEN 1 ELSE 0 END) ON CONFLICT (id) DO UPDATE SET \
              change_counter = change_counter + 1, unknown_change = CASE WHEN ?1 \
              THEN change_counter + 1 ELSE unknown_change END RETURNING change_counter",
-            params![everyone],
+            params![parts.without_a_row],
             |r| r.get(0),
         )?;
         // Decided here, not in SQL: a list of any length and any text needs no quoting.
-        let accounts: Vec<String> = match whom {
-            Whom::Only(list) => list.keys().cloned().collect(),
-            Whom::AllBut(list) => self
-                .all(
-                    "SELECT id FROM console_accounts WHERE issuer = ?1",
-                    params![issuer],
-                    |r| Ok(r.get::<_, String>(0)?),
-                )?
-                .into_iter()
-                .filter(|id| !list.contains_key(id))
-                .collect(),
+        let accounts: Vec<String> = if parts.all_but {
+            self.all(
+                "SELECT id FROM console_accounts WHERE issuer = ?1",
+                params![issuer],
+                |r| Ok(r.get::<_, String>(0)?),
+            )?
+            .into_iter()
+            .filter(|id| !parts.ids.contains(id.as_str()))
+            .collect()
+        } else {
+            parts.ids.iter().map(|id| (*id).to_owned()).collect()
         };
         for id in &accounts {
             self.execute(
@@ -453,19 +453,18 @@ impl AccountRows for SqliteRows<'_> {
                 params![issuer, id, change],
             )?;
         }
-        let external_ids: Vec<Option<String>> = match whom {
-            Whom::Only(list) => list.values().cloned().map(Some).collect(),
-            Whom::AllBut(list) => {
-                let kept: BTreeSet<&str> = list.values().map(String::as_str).collect();
-                self.all(
-                    "SELECT DISTINCT external_id FROM console_sessions WHERE issuer = ?1",
-                    params![issuer],
-                    |r| Ok(r.get::<_, Option<String>>(0)?),
-                )?
-                .into_iter()
-                .filter(|e| !e.as_deref().is_some_and(|e| kept.contains(e)))
-                .collect()
-            }
+        let listed = &parts.external_ids;
+        let external_ids: Vec<Option<String>> = if parts.all_but {
+            self.all(
+                "SELECT DISTINCT external_id FROM console_sessions WHERE issuer = ?1",
+                params![issuer],
+                |r| Ok(r.get::<_, Option<String>>(0)?),
+            )?
+            .into_iter()
+            .filter(|e| !e.as_deref().is_some_and(|e| listed.contains(e)))
+            .collect()
+        } else {
+            listed.iter().map(|e| Some((*e).to_owned())).collect()
         };
         let (idle, step) = limits.cutoffs(now);
         let mut live = 0;

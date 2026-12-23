@@ -1256,12 +1256,13 @@ fn a_compaction_and_a_backup_carry_the_accounts_and_groups() {
             external_id: Some("ext-g".into()),
             members: ids.clone(),
             refused: false,
+            unread_members: false,
         };
         store
             .console_create_group(IDP, &group, &bounds, 1_000)
             .unwrap();
         let off = AccountUpdate {
-            active: Some(false),
+            active: vec![false],
             ..AccountUpdate::default()
         };
         store

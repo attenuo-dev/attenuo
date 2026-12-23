@@ -27,9 +27,18 @@
 //! the list, deletes every session of the issuer that belongs to no account on the list, and
 //! writes the value to `unknown_change` too, which covers a person who has no row (they may
 //! sign in under [`UnknownAccounts::Allow`]). A new row starts with `unknown_change` as its
-//! `last_change`, so that a row made meanwhile does not let such a sign-in through.
+//! `last_change`, so that a row made meanwhile does not let such a sign-in through. A create
+//! that says a person may not sign in, and that finds no place for the row, does the same for
+//! that one person: the sessions with the `external_id` go, and `unknown_change` goes up.
 //!
-//! Every write that leaves an account not usable ([`ConsoleAccount::usable`]) signs it out.
+//! Every write that leaves an account not usable ([`ConsoleAccount::usable`]) signs it out, and
+//! so does an update that says `active: false` anywhere, also when a later `true` counts.
+//!
+//! **Refused calls.** A call that cannot be stored as a whole still takes away the access it
+//! says to take away, in the same transaction. What it stores depends on its kind
+//! ([`AccountUpdate::atomic`], [`GroupChange::atomic`]). An atomic one stores nothing of
+//! itself. It may set a mark, which is not part of the resource: [`ConsoleAccount::held`] or
+//! [`ConsoleGroup::incomplete`]. A mark alone never changes `updated_at`.
 //!
 //! **One set of rules.** The rules are here once, for every store: a store gives the rows
 //! (`AccountRows`) in one transaction, and the functions of this module decide.
@@ -161,14 +170,18 @@ pub struct ConsoleAccount {
     pub user_name: String,
     /// Whether it may sign in.
     pub state: AccountState,
-    /// Blocked by a call that was refused as a whole ([`AccountUpdate::atomic`]): `state` is
-    /// what it was before that call, and the account may not sign in all the same.
+    /// Blocked by a call that stored nothing: a refused atomic update
+    /// ([`AccountUpdate::atomic`]), or a create of an account that was there
+    /// ([`AccountCreate::Exists`]). `state` is what it was before that call, and the account may
+    /// not sign in all the same. An accepted `active` of either value clears it, and so does a
+    /// delete. A refused call never does.
     pub held: bool,
     /// The counter's value when the account was last signed out.
     pub last_change: i64,
     /// Unix seconds.
     pub created_at: i64,
-    /// Unix seconds of the last change of the user name, the state or `held`.
+    /// Unix seconds of the last change of the user name or the state. `held` alone does not
+    /// change it.
     pub updated_at: i64,
 }
 
@@ -190,12 +203,14 @@ pub struct ConsoleGroup {
     pub display_name: String,
     /// The provider's id of the group, compared exactly, when it gave one.
     pub external_id: Option<String>,
-    /// A member may be missing: the next whole list ends the sessions of everyone who is not
-    /// on it, and so does a rename or a delete for everyone.
+    /// A member may be missing: someone was named as one and is not stored. The next whole list
+    /// ends the sessions of everyone who is not on it and clears the mark. Until then a rename
+    /// or a delete ends the sessions of everyone.
     pub incomplete: bool,
     /// Unix seconds.
     pub created_at: i64,
-    /// Unix seconds of the last change of the names, the members or `incomplete`.
+    /// Unix seconds of the last change of a name, the `external_id` or the members.
+    /// `incomplete` alone does not change it.
     pub updated_at: i64,
 }
 
@@ -253,8 +268,9 @@ pub enum AccountCreate {
         /// The live sessions that ended (an inactive account has none).
         sessions: usize,
     },
-    /// An account with this `external_id` that is not deleted is there. It was made inactive
-    /// when the new one was to be inactive, and otherwise nothing changed.
+    /// An account with this `external_id` that is not deleted is there: nothing of the call was
+    /// stored. When the new one was to be inactive, the account is [`held`](ConsoleAccount::held)
+    /// and signed out, and otherwise nothing changed.
     Exists {
         /// The account before the call.
         before: ConsoleAccount,
@@ -263,10 +279,18 @@ pub enum AccountCreate {
         /// The live sessions that ended.
         sessions: usize,
     },
-    /// Another account that is not deleted has the user name: nothing was changed.
-    UserNameTaken,
-    /// The issuer has [`AccountBounds::max_accounts`] rows: nothing was changed.
-    Full,
+    /// Another account that is not deleted has the user name: nothing was stored, and that
+    /// account is as it was.
+    UserNameTaken {
+        /// The live sessions that ended: those of the person named by the `external_id`, when
+        /// the new account was to be inactive.
+        sessions: usize,
+    },
+    /// The issuer has [`AccountBounds::max_accounts`] rows: nothing was stored.
+    Full {
+        /// The live sessions that ended, as for [`AccountCreate::UserNameTaken`].
+        sessions: usize,
+    },
 }
 
 /// A change to an account. `None` leaves a value as it is.
@@ -276,11 +300,17 @@ pub struct AccountUpdate {
     pub external_id: Option<String>,
     /// The user name.
     pub user_name: Option<String>,
-    /// Whether it may sign in.
-    pub active: Option<bool>,
+    /// Whether it may sign in: every value the call gives, in its order; none when it gives
+    /// none. The last one is stored when the call is accepted. Any `false` ends the sessions,
+    /// also when a later one is `true`, and blocks the account when the call is refused. The
+    /// caller turns two different values in one object, of which nobody can say which one is
+    /// meant, into one `false`.
+    pub active: Vec<bool>,
     /// The caller found another part of the call that it cannot accept.
     pub refused: bool,
     /// The call is applied as a whole or not at all (a SCIM `PATCH`, RFC 7644 section 3.5.2).
+    /// A refused one that says `false` sets [`held`](ConsoleAccount::held). A refused one that
+    /// is not atomic (a `PUT`) makes the account inactive.
     pub atomic: bool,
 }
 
@@ -326,8 +356,9 @@ pub enum MemberOp {
     Set {
         /// The accounts' ids.
         ids: Vec<String>,
-        /// The list is known to be the whole one. When it is not, the group is marked
-        /// [`incomplete`](ConsoleGroup::incomplete).
+        /// The list is known to be the whole one. When it is not (the call left it out, or a
+        /// part of it cannot be read), the group is marked
+        /// [`incomplete`](ConsoleGroup::incomplete), unless the change is atomic and refused.
         whole: bool,
     },
     /// These are members too.
@@ -361,14 +392,22 @@ pub struct GroupChange {
     pub ops: Vec<MemberOp>,
     /// The caller found another part of the call that it cannot accept.
     pub refused: bool,
+    /// A part of the call that the caller cannot read may name someone to add or to keep as a
+    /// member. Then such a person may be missing afterwards, so the group is marked
+    /// [`incomplete`](ConsoleGroup::incomplete), and the call counts as refused, as with
+    /// `refused`. Leave it `false` when the part can only name people to take out, or names no
+    /// member at all.
+    pub unread_members: bool,
     /// The call is applied as a whole or not at all (a SCIM `PATCH`, RFC 7644 section 3.5.2).
+    /// A refused one stores no member and no name. Whoever it takes out is signed out all the
+    /// same and stays a stored member.
     pub atomic: bool,
 }
 
 /// Why a change to a group was refused, or not stored in full.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupProblem {
-    /// [`GroupChange::refused`].
+    /// [`GroupChange::refused`] or [`GroupChange::unread_members`].
     Refused,
     /// These ids name no member.
     UnknownMembers(Vec<String>),
@@ -403,10 +442,17 @@ pub struct NewGroup {
     pub display_name: String,
     /// The provider's id of the group.
     pub external_id: Option<String>,
-    /// The ids of the member accounts.
+    /// The ids of the member accounts; none when the call has no list, or one that cannot be
+    /// read.
     pub members: Vec<String>,
     /// The caller found another part of the call that it cannot accept.
     pub refused: bool,
+    /// A part of the call that the caller cannot read may name someone to add or to keep as a
+    /// member. Then such a person may be missing afterwards, so the group is marked
+    /// [`incomplete`](ConsoleGroup::incomplete), and the call counts as refused, as with
+    /// `refused`. Leave it `false` when the part can only name people to take out, or names no
+    /// member at all.
+    pub unread_members: bool,
 }
 
 /// What [`ConsoleAccountStore::console_create_group`] did.
@@ -419,9 +465,11 @@ pub enum GroupCreate {
         /// What was refused or not stored; empty when all of it is stored.
         problems: Vec<GroupProblem>,
     },
-    /// The group is there already: nothing of the call was stored, the stored members who are
-    /// not on its list were signed out, and the group is marked
-    /// [`incomplete`](ConsoleGroup::incomplete).
+    /// The group is there already: nothing of the call was stored. The stored members who are
+    /// not on its list were signed out, or every member when its name is not exactly the stored
+    /// one (everyone, on a group that was marked). The group is marked
+    /// [`incomplete`](ConsoleGroup::incomplete) when the call names a member who is not stored,
+    /// and otherwise the mark is as it was.
     Exists {
         /// The group before the call.
         before: ConsoleGroup,
@@ -456,9 +504,10 @@ pub struct GroupDeleted {
 pub trait ConsoleAccountStore: Send + Sync {
     /// Create an account.
     ///
-    /// One that is there and not deleted is only made inactive when `new` is not active
+    /// One that is there and not deleted is only held when `new` is not active
     /// ([`AccountCreate::Exists`]). A deleted one is created again with a new id, whatever the
-    /// cap says. Its `last_change` and its memberships stay.
+    /// cap says. Its `last_change` and its memberships stay. A `new` that is not active signs
+    /// out the person with that `external_id` in every case, also when nothing is stored.
     ///
     /// # Errors
     ///
@@ -474,9 +523,9 @@ pub trait ConsoleAccountStore: Send + Sync {
     /// Change the account `id`.
     ///
     /// `None` when no account of the issuer has the id, or it is deleted. When a part of the call
-    /// is refused, only `active: false` is acted on: the account is
-    /// blocked, and the call answers why it was refused. `active` left out never changes
-    /// whether the account may sign in.
+    /// is refused, only an `active: false` is acted on: the account is blocked, and the call
+    /// answers why it was refused. `active` left out never changes whether the account may sign
+    /// in.
     ///
     /// # Errors
     ///
@@ -551,7 +600,7 @@ pub trait ConsoleAccountStore: Send + Sync {
     /// Create a group with the members that are known and fit.
     ///
     /// A group is there already when one has this `external_id`, or, without one, when a group
-    /// without one has this name ([`GroupCreate::Exists`]).
+    /// without one has this name ([`GroupCreate::Exists`]). Then nothing is stored.
     ///
     /// # Errors
     ///
@@ -567,8 +616,11 @@ pub trait ConsoleAccountStore: Send + Sync {
     /// Change the group `id`, and sign out everyone the change takes out: whoever an operation
     /// removes, also when a later one adds them again; every member at a change of a name or
     /// an `external_id`; and, on a group marked [`incomplete`](ConsoleGroup::incomplete),
-    /// everyone who is not on a whole list, or everyone at such a change. An add signs nobody
-    /// out. `None` when no group of the issuer has the id.
+    /// everyone who is not on a whole list that is stored in full, or everyone at such a change.
+    /// An add signs nobody out. `None` when no group of the issuer has the id.
+    ///
+    /// The mark is set when the call names someone to add or to keep who is not a stored member
+    /// afterwards. For someone named twice, the last operation counts.
     ///
     /// # Errors
     ///
@@ -709,6 +761,43 @@ pub(crate) enum Whom<'a> {
     Only(&'a BTreeMap<String, String>),
     /// Every account, and every session, of the issuer but these.
     AllBut(&'a BTreeMap<String, String>),
+    /// The person with this `external_id`, who has no row.
+    NoRow(&'a str),
+}
+
+/// [`Whom`] as a store writes it.
+pub(crate) struct WhomParts<'a> {
+    /// The ids of the accounts listed.
+    pub(crate) ids: BTreeSet<&'a str>,
+    /// The `external_id`s listed, of accounts and of sessions.
+    pub(crate) external_ids: BTreeSet<&'a str>,
+    /// Those listed stay, and every other one of the issuer goes.
+    pub(crate) all_but: bool,
+    /// `unknown_change` goes up too: someone without a row is signed out.
+    pub(crate) without_a_row: bool,
+}
+
+impl<'a> Whom<'a> {
+    pub(crate) fn parts(self) -> WhomParts<'a> {
+        let (list, all_but) = match self {
+            Self::Only(list) => (list, false),
+            Self::AllBut(list) => (list, true),
+            Self::NoRow(external_id) => {
+                return WhomParts {
+                    ids: BTreeSet::new(),
+                    external_ids: BTreeSet::from([external_id]),
+                    all_but: false,
+                    without_a_row: true,
+                }
+            }
+        };
+        WhomParts {
+            ids: list.keys().map(String::as_str).collect(),
+            external_ids: list.values().map(String::as_str).collect(),
+            all_but,
+            without_a_row: all_but,
+        }
+    }
 }
 
 /// The rows of one store inside one transaction: single statements with no rule in them. Every
@@ -773,8 +862,9 @@ pub(crate) trait AccountRows {
     /// `unknown_change`, 0 without a row.
     fn unknown_change(&mut self) -> Result<i64, AuditError>;
     /// Sign out `whom` (see the [module docs](self)): the counter goes up once, its new value
-    /// is written on the accounts (and to `unknown_change` for [`Whom::AllBut`]), and the
-    /// sessions are deleted. The counter's new value, and how many of the sessions were live.
+    /// is written on the accounts (and to `unknown_change` for [`Whom::AllBut`] and
+    /// [`Whom::NoRow`]), and the sessions are deleted. The counter's new value, and how many of
+    /// the sessions were live.
     fn sign_out(
         &mut self,
         issuer: &str,
@@ -819,9 +909,9 @@ pub(crate) fn create_account(
         let mut after = before.clone();
         let mut sessions = 0;
         if !new.active {
-            after.state = AccountState::Inactive;
+            // The call stores nothing, so the block is a mark beside the account.
+            after.held = true;
             if after != before {
-                after.updated_at = now;
                 rows.write_account(&before.id, &after)?;
             }
             sessions = sign_out_one(rows, &mut after, bounds, now)?;
@@ -833,12 +923,23 @@ pub(crate) fn create_account(
         });
     }
     let key = name_key(&new.user_name);
-    if rows.find_account(issuer, By::Name(&key), false)?.is_some() {
-        return Ok(AccountCreate::UserNameTaken);
-    }
     let again = found.is_some();
-    if !again && rows.count_accounts(issuer, true)? >= bounds.max_accounts {
-        return Ok(AccountCreate::Full);
+    let name_taken = rows.find_account(issuer, By::Name(&key), false)?.is_some();
+    if name_taken || (!again && rows.count_accounts(issuer, true)? >= bounds.max_accounts) {
+        // The block cannot be stored, but the access can be taken away.
+        let sessions = match found {
+            _ if new.active => 0,
+            Some(mut old) => sign_out_one(rows, &mut old, bounds, now)?,
+            None => {
+                rows.sign_out(issuer, Whom::NoRow(&new.external_id), &bounds.sessions, now)?
+                    .1
+            }
+        };
+        return Ok(if name_taken {
+            AccountCreate::UserNameTaken { sessions }
+        } else {
+            AccountCreate::Full { sessions }
+        });
     }
     let last_change = match &found {
         Some(old) => old.last_change,
@@ -902,16 +1003,17 @@ fn plan_account_update(
         problems.push(AccountProblem::UserNameTaken);
     }
     let mut after = before.clone();
+    let says_false = update.active.contains(&false);
     let sign_out = if problems.is_empty() {
         if let Some(name) = &update.user_name {
             after.user_name.clone_from(name);
         }
-        if let Some(active) = update.active {
-            after.state = AccountState::of(active);
+        if let Some(active) = update.active.last() {
+            after.state = AccountState::of(*active);
             after.held = false;
         }
-        !after.usable() && (update.active.is_some() || after != *before)
-    } else if update.active == Some(false) {
+        says_false || (!after.usable() && after != *before)
+    } else if says_false {
         if update.atomic {
             // A refused PATCH leaves the resource as it was, so the block is a mark beside it.
             after.held = true;
@@ -956,7 +1058,9 @@ pub(crate) fn update_account(
         problems,
     } = plan_account_update(&before, update, name_taken);
     if after != before {
-        after.updated_at = now;
+        if (&after.user_name, after.state) != (&before.user_name, before.state) {
+            after.updated_at = now;
+        }
         rows.write_account(&before.id, &after)?;
     }
     let sessions = if sign_out {
@@ -1031,7 +1135,11 @@ pub(crate) struct GroupPlan {
 
 /// The one place that works out who is taken out of a group (ADR-0045 sections 3 and 5). The
 /// operations are applied in order, and everyone whom one of them takes out is signed out,
-/// whatever comes after it.
+/// whatever comes after it and whether or not the change is refused.
+///
+/// The mark `incomplete` says that someone the provider counts in may not be stored. A change
+/// sets it when the last operation that names an id adds or keeps it and the id is no member
+/// afterwards. A whole list that is stored in full clears it, and signs out everyone else.
 pub(crate) fn plan_group_change(facts: &GroupFacts<'_>, change: &GroupChange) -> GroupPlan {
     let stored = facts.group;
     let was_member = |id: &str| facts.members.contains(id);
@@ -1043,51 +1151,32 @@ pub(crate) fn plan_group_change(facts: &GroupFacts<'_>, change: &GroupChange) ->
             .get(id)
             .is_some_and(|a| a.state != AccountState::Deleted || was_member(id))
     };
-    // How many of `members` that are not stored yet have a place.
-    let room = |members: &BTreeSet<String>| {
-        let kept = members.iter().filter(|id| was_member(id)).count();
-        facts.max_members.saturating_sub(kept)
-    };
-    let fits = |members: &BTreeSet<String>| {
-        members.iter().filter(|id| !was_member(id)).count() <= room(members)
-    };
 
     let mut members = facts.members.clone();
     let mut signed_out = BTreeSet::new();
-    let mut everyone_but: Option<BTreeSet<String>> = None;
-    let mut incomplete = stored.incomplete;
     let mut unknown: Vec<String> = Vec::new();
+    // Whom the call wants as a member: for each id, the last operation that names it counts.
+    let mut wanted: BTreeSet<&String> = BTreeSet::new();
     for op in &change.ops {
         match op {
-            MemberOp::Set { ids, whole } => {
+            MemberOp::Set { ids, .. } => {
                 let (named, not_known): (Vec<&String>, Vec<&String>) =
                     ids.iter().partition(|id| can_be_member(id));
                 let named: BTreeSet<String> = named.into_iter().cloned().collect();
                 signed_out.extend(members.difference(&named).cloned());
                 members = named;
-                if !whole || !not_known.is_empty() {
-                    incomplete = true;
-                } else if fits(&members) {
-                    if incomplete {
-                        // Whoever was missing in the store and is not on the list has left.
-                        everyone_but = Some(match everyone_but {
-                            Some(kept) => kept.intersection(&members).cloned().collect(),
-                            None => members.clone(),
-                        });
-                    }
-                    incomplete = false;
-                }
                 unknown.extend(not_known.into_iter().cloned());
+                wanted = ids.iter().collect();
             }
             MemberOp::Add { ids } => {
                 for id in ids {
                     if can_be_member(id) {
                         members.insert(id.clone());
                     } else {
-                        incomplete = true;
                         unknown.push(id.clone());
                     }
                 }
+                wanted.extend(ids);
             }
             MemberOp::Remove { ids } => {
                 for id in ids {
@@ -1097,13 +1186,14 @@ pub(crate) fn plan_group_change(facts: &GroupFacts<'_>, change: &GroupChange) ->
                     } else {
                         unknown.push(id.clone());
                     }
+                    wanted.remove(id);
                 }
             }
         }
     }
 
     let mut problems = Vec::new();
-    if change.refused {
+    if change.refused || change.unread_members {
         problems.push(GroupProblem::Refused);
     }
     if !unknown.is_empty() {
@@ -1119,12 +1209,10 @@ pub(crate) fn plan_group_change(facts: &GroupFacts<'_>, change: &GroupChange) ->
         .display_name
         .as_ref()
         .filter(|n| **n != stored.display_name);
-    if new_external_id.is_some() || new_name.is_some() {
+    let renamed = new_external_id.is_some() || new_name.is_some();
+    if renamed {
         signed_out.extend(facts.members.iter().cloned());
         signed_out.extend(members.iter().cloned());
-        if stored.incomplete {
-            everyone_but = Some(BTreeSet::new());
-        }
     }
     let external_id = match new_external_id {
         Some(_) if facts.external_id_taken => {
@@ -1146,47 +1234,67 @@ pub(crate) fn plan_group_change(facts: &GroupFacts<'_>, change: &GroupChange) ->
 
     // The members that fit, in the order in which the change names them. A stored member keeps
     // its place, also when the cap was lowered below it.
-    if !fits(&members) {
-        let mut room = room(&members);
-        let mut seen = BTreeSet::new();
-        let mut left_over = Vec::new();
-        for id in change.ops.iter().flat_map(MemberOp::ids) {
-            if !members.contains(id) || was_member(id) || !seen.insert(id) {
-                continue;
-            }
-            if room > 0 {
-                room -= 1;
-            } else {
-                left_over.push(id.clone());
-            }
+    let kept = members.iter().filter(|id| was_member(id)).count();
+    let mut room = facts.max_members.saturating_sub(kept);
+    let mut left_over = Vec::new();
+    let mut seen = BTreeSet::new();
+    for id in change.ops.iter().flat_map(MemberOp::ids) {
+        if !members.contains(id) || was_member(id) || !seen.insert(id) {
+            continue;
         }
-        for id in &left_over {
-            members.remove(id);
+        if room > 0 {
+            room -= 1;
+        } else {
+            left_over.push(id.clone());
         }
-        incomplete = true;
+    }
+    for id in &left_over {
+        members.remove(id);
+    }
+    let did_not_fit: BTreeSet<String> = left_over.iter().cloned().collect();
+    if !left_over.is_empty() {
         problems.push(GroupProblem::MembersFull(left_over));
     }
 
+    // A refused atomic change leaves the resource as it was. The sign-outs stand.
     let refused_as_a_whole = change.atomic && !problems.is_empty();
+    let mut group = stored.clone();
+    let mut everyone_but: Option<BTreeSet<String>> = None;
     if refused_as_a_whole {
-        // A refused PATCH leaves the resource as it was. The sign-outs stand, and the mark makes
-        // the next whole list end the sessions of whoever this call may have named.
         members.clone_from(facts.members);
+    } else {
+        group.display_name = display_name;
+        group.external_id = external_id;
+        for op in &change.ops {
+            let MemberOp::Set { ids, whole } = op else {
+                continue;
+            };
+            if !whole {
+                group.incomplete = true;
+            } else if ids
+                .iter()
+                .all(|id| can_be_member(id) && !did_not_fit.contains(id))
+            {
+                if group.incomplete {
+                    // Whoever was missing in the store and is not on the list has left.
+                    let list: BTreeSet<String> = ids.iter().cloned().collect();
+                    everyone_but = Some(match everyone_but {
+                        Some(kept) => kept.intersection(&list).cloned().collect(),
+                        None => list,
+                    });
+                }
+                group.incomplete = false;
+            }
+        }
+    }
+    if renamed && stored.incomplete {
+        everyone_but = Some(BTreeSet::new());
+    }
+    if change.unread_members || wanted.iter().any(|id| !members.contains(*id)) {
+        group.incomplete = true;
     }
     GroupPlan {
-        group: if refused_as_a_whole {
-            ConsoleGroup {
-                incomplete: true,
-                ..stored.clone()
-            }
-        } else {
-            ConsoleGroup {
-                display_name,
-                external_id,
-                incomplete,
-                ..stored.clone()
-            }
-        },
+        group,
         members,
         signed_out,
         everyone_but,
@@ -1285,8 +1393,12 @@ fn apply_group_change(
     let (plan, stored, accounts) = plan_stored(rows, &before, change, bounds)?;
     let members_changed = plan.members != stored;
     let mut after = plan.group.clone();
-    if after != before || members_changed {
+    if members_changed
+        || (&after.display_name, &after.external_id) != (&before.display_name, &before.external_id)
+    {
         after.updated_at = now;
+    }
+    if after != before {
         rows.write_group(&after)?;
     }
     if members_changed {
@@ -1320,17 +1432,21 @@ pub(crate) fn change_group(
     apply_group_change(rows, before, change, bounds, now).map(Some)
 }
 
-/// The change a repeated create of a stored group is: a refused one, which stores nothing, signs
-/// out the stored members who are not on its list, and marks the group.
+/// The change a repeated create of a stored group is: a refused atomic one with its name and its
+/// list. It stores nothing and signs out the stored members who are not on the list, or every
+/// member at another name. The same name and the same members end nothing. The group was found
+/// by the `external_id` of the call, or has none like the call, so that is no change.
 fn repeated_create(new: &NewGroup) -> GroupChange {
     GroupChange {
+        display_name: Some(new.display_name.clone()),
+        external_id: None,
         ops: vec![MemberOp::Set {
             ids: new.members.clone(),
-            whole: false,
+            whole: true,
         }],
         refused: true,
+        unread_members: new.unread_members,
         atomic: true,
-        ..GroupChange::default()
     }
 }
 
@@ -1373,18 +1489,15 @@ pub(crate) fn create_group(
             whole: true,
         }],
         refused: new.refused,
+        unread_members: new.unread_members,
         ..GroupChange::default()
     };
     let (plan, _, _) = plan_stored(rows, &empty, &change, bounds)?;
-    let group = ConsoleGroup {
-        incomplete: plan.group.incomplete || !plan.problems.is_empty(),
-        ..plan.group
-    };
-    rows.insert_group(&group)?;
+    rows.insert_group(&plan.group)?;
     let members: Vec<String> = plan.members.into_iter().collect();
-    rows.add_members(&group.id, &members)?;
+    rows.add_members(&plan.group.id, &members)?;
     Ok(GroupCreate::Created {
-        group,
+        group: plan.group,
         problems: plan.problems,
     })
 }
@@ -1669,10 +1782,9 @@ pub(crate) struct MemoryAccounts {
 
 impl MemoryAccounts {
     /// Mark every group `incomplete`.
-    pub(crate) fn mark_every_group(&mut self, now: i64) {
-        for g in self.groups.values_mut().filter(|g| !g.incomplete) {
+    pub(crate) fn mark_every_group(&mut self) {
+        for g in self.groups.values_mut() {
             g.incomplete = true;
-            g.updated_at = now;
         }
     }
 }
@@ -1918,27 +2030,24 @@ impl AccountRows for MemoryRows<'_> {
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<(i64, usize), AuditError> {
-        let (list, listed_go) = match whom {
-            Whom::Only(list) => (list, true),
-            Whom::AllBut(list) => (list, false),
-        };
+        let parts = whom.parts();
+        let listed_go = !parts.all_but;
         self.accounts.change_counter += 1;
         let change = self.accounts.change_counter;
-        if !listed_go {
+        if parts.without_a_row {
             self.accounts.unknown_change = change;
         }
         for a in self.accounts.accounts.values_mut() {
-            if a.issuer == issuer && list.contains_key(&a.id) == listed_go {
+            if a.issuer == issuer && parts.ids.contains(a.id.as_str()) == listed_go {
                 a.last_change = change;
             }
         }
-        let external_ids: BTreeSet<&str> = list.values().map(String::as_str).collect();
         let mut live = 0;
         self.sessions.retain(|_, s| {
             let listed = s
                 .external_id
                 .as_deref()
-                .is_some_and(|e| external_ids.contains(e));
+                .is_some_and(|e| parts.external_ids.contains(e));
             let goes = s.issuer == issuer && listed == listed_go;
             if goes && !limits.session_ended(s, now) {
                 live += 1;

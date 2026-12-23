@@ -90,6 +90,23 @@ impl World {
     }
 }
 
+/// A `PATCH` with a part the caller refused.
+fn refused_patch(ops: Vec<MemberOp>) -> GroupChange {
+    GroupChange {
+        ops,
+        refused: true,
+        atomic: true,
+        ..GroupChange::default()
+    }
+}
+
+fn part(list: &[&str]) -> MemberOp {
+    MemberOp::Set {
+        ids: ids(list),
+        whole: false,
+    }
+}
+
 fn whole(list: &[&str]) -> MemberOp {
     MemberOp::Set {
         ids: ids(list),
@@ -193,12 +210,12 @@ fn a_whole_list_on_a_marked_group_leaves_only_the_list_signed_in() {
     let p = w.ops(vec![whole(&["ann"]), add(&["cat"])]);
     assert_eq!(p.everyone_but, Some(set(&["ann"])));
     assert_eq!(p.members, set(&["ann", "cat"]));
+    // Two lists: whoever is not on both of them goes.
+    let p = w.ops(vec![whole(&["ann", "cat"]), whole(&["cat", "dan"])]);
+    assert_eq!(p.everyone_but, Some(set(&["ann", "cat"])));
+    assert_eq!(p.signed_out, set(&["ann", "bob"]));
     // Not whole, not known, not fitting: the mark stays, and only the members are taken out.
-    let part = MemberOp::Set {
-        ids: ids(&["ann"]),
-        whole: false,
-    };
-    for op in [part, whole(&["ann", "zoe"])] {
+    for op in [part(&["ann"]), whole(&["ann", "zoe"])] {
         let p = w.ops(vec![op]);
         assert_eq!(p.everyone_but, None);
         assert_eq!(p.signed_out, set(&["bob"]));
@@ -213,13 +230,20 @@ fn a_whole_list_on_a_marked_group_leaves_only_the_list_signed_in() {
 
 #[test]
 fn a_list_that_is_not_known_to_be_whole_marks_the_group() {
-    let p = world().ops(vec![MemberOp::Set {
-        ids: ids(&["ann", "bob"]),
-        whole: false,
-    }]);
+    let w = world();
+    let p = w.ops(vec![part(&["ann", "bob"])]);
     assert!(p.group.incomplete);
     assert!(p.problems.is_empty());
     assert!(p.signed_out.is_empty());
+    // Refused for another part: a PUT marks as well. A PATCH stored nothing of the list, and
+    // everyone on it is a stored member, so nobody is missing.
+    let mut change = refused_patch(vec![part(&["ann"])]);
+    let p = w.plan(&change);
+    assert_eq!((p.group.incomplete, &p.members), (false, &w.members));
+    assert_eq!(p.signed_out, set(&["bob"]));
+    change.atomic = false;
+    let p = w.plan(&change);
+    assert_eq!((p.group.incomplete, p.members), (true, set(&["ann"])));
 }
 
 #[test]
@@ -318,10 +342,9 @@ fn a_name_in_use_is_not_stored_and_the_members_are_signed_out() {
 fn a_refused_change_as_a_whole_stores_nothing_signs_out_and_marks() {
     let change = |atomic: bool| GroupChange {
         display_name: Some("Operators".into()),
-        external_id: None,
         ops: vec![remove(&["ann"]), add(&["cat", "zoe"])],
-        refused: false,
         atomic,
+        ..GroupChange::default()
     };
     let w = world();
     let p = w.plan(&change(true));
@@ -334,74 +357,233 @@ fn a_refused_change_as_a_whole_stores_nothing_signs_out_and_marks() {
     assert_eq!(q.members, set(&["bob", "cat"]));
     assert_eq!(q.group.display_name, "Operators");
     assert_eq!(q.signed_out, p.signed_out);
-    // Refused for another part of the call.
-    let refused = GroupChange {
-        ops: vec![whole(&["ann"])],
-        refused: true,
-        atomic: true,
-        ..GroupChange::default()
+    // On a marked group the new name signs out everyone.
+    let p = world().marked().plan(&change(true));
+    assert_eq!(p.everyone_but, Some(set(&[])));
+}
+
+#[test]
+fn a_whole_list_of_a_refused_patch_signs_out_the_members_not_on_it_and_leaves_the_mark() {
+    let change = refused_patch(vec![whole(&["ann"])]);
+    for w in [world(), world().marked()] {
+        let p = w.plan(&change);
+        assert_eq!(p.problems, [GroupProblem::Refused]);
+        assert_eq!(p.group, w.group, "the mark is as it was");
+        assert_eq!(p.members, w.members);
+        assert_eq!(p.signed_out, set(&["bob"]));
+        assert_eq!(p.everyone_but, None);
+    }
+    // The same call as a PUT is stored in full: everyone else goes, and the mark is cleared.
+    let put = GroupChange {
+        atomic: false,
+        ..change
     };
-    let p = w.plan(&refused);
+    let p = world().marked().plan(&put);
     assert_eq!(p.problems, [GroupProblem::Refused]);
-    assert_eq!(p.members, w.members);
-    assert_eq!(p.signed_out, set(&["bob"]));
-    assert!(p.group.incomplete);
-    // On a marked group the whole list still signs out everyone else, and the mark stays.
-    let p = world().marked().plan(&refused);
+    assert_eq!(p.everyone_but, Some(set(&["ann"])));
+    assert!(!p.group.incomplete);
+    // A part that cannot be read may name one more: everyone else goes all the same.
+    let p = world().marked().plan(&GroupChange {
+        unread_members: true,
+        ..put
+    });
     assert_eq!(p.everyone_but, Some(set(&["ann"])));
     assert!(p.group.incomplete);
 }
 
+/// Which refused calls mark a group: those that name someone to add or to keep who is no stored
+/// member afterwards. For someone named twice the last operation counts.
 #[test]
-fn an_update_of_an_account() {
-    let before = account("ann", AccountState::Active);
-    let update = |active: Option<bool>, refused: bool, atomic: bool| AccountUpdate {
+fn only_someone_wanted_and_not_stored_marks_the_group() {
+    // The operations, whether a refused PATCH marks, whether a refused PUT does, and whether
+    // the PUT clears a mark that is there: it does with a whole list that is stored in full.
+    let cases: &[(Vec<MemberOp>, bool, bool, bool)] = &[
+        (vec![], false, false, false),
+        (vec![remove(&["ann", "dan"])], false, false, false),
+        (vec![remove(&["ann", "zoe"])], false, false, false),
+        (vec![remove(&["zoe"]), add(&["bob"])], false, false, false),
+        (vec![remove(&["ann"]), add(&["ann"])], false, false, false),
+        (vec![add(&["cat"])], true, false, false),
+        (vec![add(&["zoe"])], true, true, false),
+        (vec![add(&["eve"])], true, true, false),
+        (vec![add(&["cat"]), remove(&["cat"])], false, false, false),
+        (vec![add(&["zoe"]), remove(&["zoe"])], false, false, false),
+        (vec![remove(&["zoe"]), add(&["zoe"])], true, true, false),
+        (vec![add(&["zoe"]), whole(&["ann"])], false, false, true),
+        (
+            vec![whole(&["ann", "zoe"]), remove(&["zoe"])],
+            false,
+            false,
+            false,
+        ),
+        (vec![whole(&["ann"]), add(&["zoe"])], true, true, false),
+        (vec![whole(&["bob", "ann"])], false, false, true),
+        (vec![whole(&["bob", "cat"])], true, false, true),
+        (vec![whole(&["bob", "zoe"])], true, true, false),
+        (vec![whole(&[])], false, false, true),
+    ];
+    let w = world();
+    for (ops, patch, put, put_clears) in cases {
+        for (atomic, marks, clears) in [(true, patch, &false), (false, put, put_clears)] {
+            let mut change = refused_patch(ops.clone());
+            change.atomic = atomic;
+            let p = w.plan(&change);
+            assert_eq!(p.group.incomplete, *marks, "atomic {atomic}: {ops:?}");
+            let p = world().marked().plan(&change);
+            assert_eq!(!p.group.incomplete, *clears, "atomic {atomic}: {ops:?}");
+            // The caller cannot read a part that may name a member.
+            change.unread_members = true;
+            assert!(w.plan(&change).group.incomplete, "{ops:?}");
+            assert!(world().marked().plan(&change).group.incomplete, "{ops:?}");
+        }
+    }
+    // Known and wanted, with no room.
+    let mut full = world();
+    full.max_members = 2;
+    for atomic in [true, false] {
+        let mut change = refused_patch(vec![add(&["cat"])]);
+        change.atomic = atomic;
+        assert!(full.plan(&change).group.incomplete, "atomic {atomic}");
+        change.ops.push(remove(&["cat"]));
+        assert!(!full.plan(&change).group.incomplete, "atomic {atomic}");
+    }
+}
+
+#[test]
+fn a_part_that_cannot_be_read_and_may_name_a_member_refuses_the_change() {
+    let change = GroupChange {
+        ops: vec![add(&["cat"])],
+        unread_members: true,
+        ..GroupChange::default()
+    };
+    let p = world().plan(&change);
+    assert_eq!(p.problems, [GroupProblem::Refused]);
+    assert_eq!(p.members, set(&["ann", "bob", "cat"]), "a PUT stores it");
+    assert!(p.group.incomplete);
+    let p = world().plan(&GroupChange {
+        atomic: true,
+        ..change
+    });
+    assert_eq!(p.members, set(&["ann", "bob"]), "a PATCH does not");
+    assert!(p.group.incomplete);
+}
+
+#[test]
+fn a_repeated_create_stores_nothing() {
+    let new = |name: &str, members: &[&str]| NewGroup {
+        display_name: name.into(),
+        external_id: Some("ext-g".into()),
+        members: ids(members),
+        refused: false,
+        unread_members: false,
+    };
+    // The list, the name, whom it signs out, whether it marks.
+    let cases: &[(&str, &[&str], &[&str], bool)] = &[
+        ("Admins", &["bob", "ann"], &[], false),
+        ("Admins", &["ann"], &["bob"], false),
+        ("Admins", &[], &["ann", "bob"], false),
+        ("Admins", &["ann", "bob", "cat"], &[], true),
+        ("Admins", &["ann", "zoe"], &["bob"], true),
+        ("admins", &["ann", "bob"], &["ann", "bob"], false),
+    ];
+    for (name, members, out, marks) in cases {
+        let w = world();
+        let p = w.plan(&repeated_create(&new(name, members)));
+        assert_eq!(p.members, w.members, "{name} {members:?}");
+        assert_eq!(p.group.display_name, "Admins");
+        assert_eq!(p.signed_out, set(out), "{name} {members:?}");
+        assert_eq!(p.group.incomplete, *marks, "{name} {members:?}");
+        assert_eq!(p.everyone_but, None, "{name} {members:?}");
+        let p = world().marked().plan(&repeated_create(&new(name, members)));
+        assert!(p.group.incomplete);
+        let everyone = (*name != "Admins").then(BTreeSet::new);
+        assert_eq!(p.everyone_but, everyone, "{name} {members:?}");
+    }
+    let p = world().plan(&repeated_create(&NewGroup {
+        unread_members: true,
+        ..new("Admins", &[])
+    }));
+    assert!(p.group.incomplete, "a list that cannot be read");
+    assert_eq!(p.signed_out, set(&["ann", "bob"]));
+}
+
+/// An update that also gives a new user name.
+fn update(active: &[bool], refused: bool, atomic: bool) -> AccountUpdate {
+    AccountUpdate {
         user_name: Some("new@corp.example".into()),
-        active,
+        active: active.to_vec(),
         refused,
         atomic,
         ..AccountUpdate::default()
-    };
-    // Applied.
-    let p = plan_account_update(&before, &update(None, false, true), false);
+    }
+}
+
+#[test]
+fn an_accepted_update_of_an_account() {
+    let before = account("ann", AccountState::Active);
+    let p = plan_account_update(&before, &update(&[], false, true), false);
     assert_eq!(p.after.user_name, "new@corp.example");
     assert!(!p.sign_out);
-    let p = plan_account_update(&before, &update(Some(false), false, true), false);
-    assert_eq!((p.after.state, p.sign_out), (AccountState::Inactive, true));
-    // Refused: `active: false` counts, and nothing else does.
-    let p = plan_account_update(&before, &update(Some(false), true, true), false);
-    assert_eq!(p.after.state, AccountState::Active);
-    assert!(p.after.held && p.sign_out && !p.after.usable());
-    assert_eq!(p.after.user_name, before.user_name);
-    let p = plan_account_update(&before, &update(Some(false), true, false), false);
-    assert_eq!(p.after.state, AccountState::Inactive);
-    assert!(!p.after.held && p.sign_out);
-    assert_eq!(p.after.user_name, before.user_name);
-    for active in [None, Some(true)] {
-        let p = plan_account_update(&before, &update(active, false, true), true);
-        assert_eq!(p.problems, [AccountProblem::UserNameTaken]);
-        assert_eq!(p.after, before);
-        assert!(!p.sign_out);
+    // The last value is stored, and any `false` signs out.
+    for (active, state, out) in [
+        (&[true][..], AccountState::Active, false),
+        (&[false], AccountState::Inactive, true),
+        (&[false, true], AccountState::Active, true),
+        (&[true, false], AccountState::Inactive, true),
+        (&[false, true, true], AccountState::Active, true),
+    ] {
+        for held in [false, true] {
+            for atomic in [false, true] {
+                let before = ConsoleAccount {
+                    held,
+                    ..before.clone()
+                };
+                let p = plan_account_update(&before, &update(active, false, atomic), false);
+                assert!(p.problems.is_empty());
+                assert_eq!((p.after.state, p.sign_out), (state, out), "{active:?}");
+                assert!(!p.after.held, "{active:?}: an accepted value clears it");
+            }
+        }
     }
-    // Held: only a given `active` of an accepted call clears it.
+    // Without a value the mark stays, and an account that is not usable is signed out.
+    let held = ConsoleAccount {
+        held: true,
+        ..before
+    };
+    let p = plan_account_update(&held, &update(&[], false, false), false);
+    assert!(p.after.held && p.sign_out);
+}
+
+#[test]
+fn a_refused_update_of_an_account() {
+    let before = account("ann", AccountState::Active);
+    for active in [&[false][..], &[false, true], &[true, false]] {
+        let p = plan_account_update(&before, &update(active, true, true), false);
+        assert_eq!(p.after.state, AccountState::Active, "{active:?}");
+        assert!(p.after.held && p.sign_out && !p.after.usable());
+        assert_eq!(p.after.user_name, before.user_name);
+        let p = plan_account_update(&before, &update(active, true, false), false);
+        assert_eq!(p.after.state, AccountState::Inactive, "{active:?}");
+        assert!(!p.after.held && p.sign_out);
+        assert_eq!(p.after.user_name, before.user_name);
+    }
     let held = ConsoleAccount {
         held: true,
         ..before.clone()
     };
-    let p = plan_account_update(&held, &update(None, false, false), false);
-    assert!(p.after.held && p.sign_out);
-    assert!(
-        plan_account_update(&held, &update(Some(true), true, true), false)
-            .after
-            .held
-    );
-    let p = plan_account_update(&held, &update(Some(true), false, true), false);
-    assert!(p.after.usable() && !p.sign_out);
-    let p = plan_account_update(&held, &update(Some(false), false, true), false);
-    assert_eq!(
-        (p.after.state, p.after.held),
-        (AccountState::Inactive, false)
-    );
+    for active in [&[][..], &[true]] {
+        for before in [&before, &held] {
+            let p = plan_account_update(before, &update(active, false, true), true);
+            assert_eq!(p.problems, [AccountProblem::UserNameTaken]);
+            assert_eq!(p.after, *before, "nothing changes, the mark included");
+            assert!(!p.sign_out);
+        }
+    }
+    // A mark that is there stays through every kind of refused call.
+    for atomic in [true, false] {
+        let p = plan_account_update(&held, &update(&[false], true, atomic), false);
+        assert!(p.after.held && p.sign_out, "atomic {atomic}");
+    }
     // Another `external_id`, by its case alone.
     let p = plan_account_update(
         &before,

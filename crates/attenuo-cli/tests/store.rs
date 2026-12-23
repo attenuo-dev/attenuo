@@ -145,6 +145,7 @@ fn fill_accounts(db: &Path) {
         external_id: None,
         members: vec![account.id],
         refused: false,
+        unread_members: false,
     };
     let made = s
         .console_create_group("https://idp.example", &group, &bounds, now)

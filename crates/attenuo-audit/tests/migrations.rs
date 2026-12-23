@@ -3655,7 +3655,7 @@ fn migration_22_keeps_sign_ins_and_sessions_and_adds_empty_account_tables() {
     assert_eq!(finish(1, 5), SessionPut::Created { ended: 0 });
     for active in [false, true] {
         let update = attenuo_audit::AccountUpdate {
-            active: Some(active),
+            active: vec![active],
             ..Default::default()
         };
         store

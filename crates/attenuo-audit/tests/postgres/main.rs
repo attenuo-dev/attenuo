@@ -906,6 +906,7 @@ fn the_role_script_limits_the_runtime_role() {
             external_id: None,
             members: vec![account.id.clone()],
             refused: false,
+            unread_members: false,
         };
         let made = store
             .console_create_group(issuer, &new_group, &bounds, 1_000)
@@ -914,7 +915,7 @@ fn the_role_script_limits_the_runtime_role() {
             panic!("{made:?}");
         };
         let update = AccountUpdate {
-            active: Some(false),
+            active: vec![false],
             ..AccountUpdate::default()
         };
         store

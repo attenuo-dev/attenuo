@@ -758,7 +758,7 @@ impl MemoryConsoleInner {
             sign_ins: self.logins.len(),
         };
         self.logins.clear();
-        self.accounts.mark_every_group(now);
+        self.accounts.mark_every_group();
         self.sessions.clear();
         done
     }
