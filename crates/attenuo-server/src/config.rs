@@ -643,6 +643,12 @@ pub struct ActorTrustConfig {
     /// Allowed clock skew for `exp`, `nbf` and `iat`. Default 60.
     #[serde(default = "default_clock_skew")]
     pub clock_skew_seconds: u64,
+    /// Header `typ` values this issuer sets, accepted besides `JWT`, `JOSE` and none; any other
+    /// `typ` is refused. Each without `application/`. Letter case does not count. Not for a
+    /// SPIFFE trust domain, and never a kind of token that is not an actor token (what attenuo
+    /// signs, an ID-JAG, an access token, a Workload Authorization Grant).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_types: Option<Vec<String>>,
 }
 
 /// `[[actor_trust]] subject_to_agent`.

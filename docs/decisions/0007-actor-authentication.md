@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: accepted (amended 2026-12-23, see [More Information](#more-information))
 date: 2026-11-05
 decision-makers: [7Mudit]
 consulted: []
@@ -80,4 +80,5 @@ Server integration tests in `crates/attenuo-server/tests/actor_token.rs` and, fo
 - RFC 8693 §2.1 (`actor_token`), §4.4 (`may_act`); SPIFFE JWT-SVID specification; [standards note](../research/standards.md) (SPIFFE, WIMSE).
 - [Security review 2026-10-22](../research/security-review-2026-10-22.md), SR-10.
 - [RFC-0001](../spec/rfc-0001-attenuo.md) section 4, "Actor authentication" and "`may_act`".
+- Amended 2026-12-23: the header `typ` of an actor token must be absent, `JWT` or `JOSE`, or a type that its `[[actor_trust]]` entry lists in `token_types`; an entry with `spiffe_trust_domain` lists none. This narrows the `typ` rule of the Decision Outcome ([config](../reference/config.md#actortrust)).
 - Revisit when sender-constrained hop tokens (`cnf`) are designed.
