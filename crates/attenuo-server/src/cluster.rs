@@ -3322,13 +3322,15 @@ mod tests {
                 "console_oidc/mod.rs",
                 1,
                 "the audit record of a console sign-in or logout, on the default tenant's \
-                 handle, awaited by its request on the leader",
+                 handle, awaited by its request on the leader: Carry takes the request's scope \
+                 along",
             ),
             (
                 "console_oidc/sessions.rs",
                 1,
                 "a console sign-in or session store call, awaited by its request on the leader \
-                 or by the maintenance pass; a fenced write on Postgres",
+                 or by the maintenance pass: Carry takes the scope of either along; a fenced write \
+                 on Postgres",
             ),
             ("main.rs", 1, "the process's signal wait: no store"),
         ];

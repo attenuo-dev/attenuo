@@ -7195,6 +7195,7 @@ mod tests {
             allowed_algs: vec!["ES256".into()],
             jwks_ttl_seconds: 300,
             clock_skew_seconds: 60,
+            token_types: None,
         }];
         let e = ClientRules::from_config(&config)
             .check(std::slice::from_ref(&entry), &[], now())

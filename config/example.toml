@@ -516,6 +516,7 @@ maintenance_max_passes = 100
 # jwks_url = "https://workload-issuer.example/jwks"
 # audience = "http://127.0.0.1:8080"
 # subject_to_agent = "sub"
+# token_types = ["vendor+jwt"]                # only when the issuer sets a header `typ` other than JWT or JOSE
 
 # The most a root token may carry: for users of `issuer`, held by `agent`. Add `subject = "..."`
 # to pin an entry to one user (a pinned entry wins over an unpinned one). The capabilities

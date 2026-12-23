@@ -378,6 +378,7 @@ fn subject_prefixes_cannot_collide_r19() {
         allowed_algs: vec!["ES256".into()],
         jwks_ttl_seconds: 300,
         clock_skew_seconds: 0,
+        token_types: None,
     }];
     assert!(refusal(&c).contains("[[actor_trust]]"));
 
@@ -407,6 +408,7 @@ fn subject_prefixes_cannot_collide_r19() {
                 allowed_algs: vec!["ES256".into()],
                 jwks_ttl_seconds: 300,
                 clock_skew_seconds: 0,
+                token_types: None,
             }];
             let got = WagRegistry::from_config(&c);
             assert_eq!(got.is_err(), refused, "{prefix} {mode:?}");

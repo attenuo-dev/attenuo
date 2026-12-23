@@ -57,6 +57,7 @@ pub mod replay;
 pub mod scoped;
 pub mod seal;
 mod sealed_approvals;
+mod sealed_console;
 pub mod sealed_log;
 mod sealed_rows;
 pub mod shipped;

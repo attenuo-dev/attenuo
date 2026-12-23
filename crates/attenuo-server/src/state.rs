@@ -3361,14 +3361,16 @@ fn open_storage(
 fn server_store(leases: SqliteLeaseStore) -> Arc<dyn ServerStore> {
     #[cfg(test)]
     if let Some(share) = SHARE_FOR_TESTS.take() {
-        return share(leases);
+        return share(leases, attenuo_core::TenantId::platform());
     }
     Arc::new(leases)
 }
 
-/// Tests: how a store is shared, given the store as it was opened.
+/// Tests: how a store is shared, given the store as it was opened and the platform's tenant,
+/// whose keys seal the console's sessions.
 #[cfg(test)]
-pub(crate) type ShareStore = Box<dyn FnOnce(SqliteLeaseStore) -> Arc<dyn ServerStore>>;
+pub(crate) type ShareStore =
+    Box<dyn FnOnce(SqliteLeaseStore, attenuo_core::TenantId) -> Arc<dyn ServerStore>>;
 
 #[cfg(test)]
 thread_local! {

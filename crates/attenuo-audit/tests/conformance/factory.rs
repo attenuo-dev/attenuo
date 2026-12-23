@@ -616,9 +616,10 @@ impl<F: Factory> Factory for OtherTenant<F> {
     }
 }
 
-/// The backend `F` with the values of every tenant sealed ([`TestSealing`]) and an index key
-/// that changes at every third use, so the rows of a case are tagged under several keys. Every
-/// tenant a case runs for counts as sealed throughout (`values_sealed_at` is set), so a value a
+/// The backend `F` with the values of every tenant and of the platform sealed ([`TestSealing`])
+/// and an index key that changes at every third use, so the rows of a case are tagged under
+/// several keys. Every tenant a case runs for, and the platform, whose rows the console's
+/// sessions are, counts as sealed throughout (`values_sealed_at` is set), so a value a
 /// store wrote clear is refused by the read that finds it, except in the cases of
 /// [`SETS_THE_SEALING_TIME`].
 pub struct Sealed<F>(pub F);
@@ -649,7 +650,7 @@ impl<F: Factory> Factory for Sealed<F> {
         if !SETS_THE_SEALING_TIME.contains(&RUNNING.get()) {
             let at = time::macros::datetime!(2026-12-01 00:00 UTC);
             let other = TenantId::parse(OTHER_TENANT).expect("a tenant name");
-            for t in [TenantId::default_tenant(), other] {
+            for t in [TenantId::default_tenant(), TenantId::platform(), other] {
                 db.raw
                     .set_values_sealed_at_for_tests(&t, Some(at))
                     .expect("set the sealing time");
@@ -1400,6 +1401,8 @@ mod pg {
                 "hop_limits",
                 "leases",
                 "lease_bindings",
+                "console_logins",
+                "console_sessions",
             ]
             .iter()
             .map(|table| {

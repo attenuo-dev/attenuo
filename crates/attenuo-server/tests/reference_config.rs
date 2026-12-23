@@ -355,6 +355,7 @@ spiffe_trust_domain = "example.org"
 spiffe_bundle_url = "https://spiffe.example/bundle"
 ca_pem_path = "spire-ca.pem"
 audience = "attenuo"
+token_types = ["vendor+jwt"]
 
 [store]
 backend = "postgres"
