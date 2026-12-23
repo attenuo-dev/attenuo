@@ -83,14 +83,21 @@ pub enum CredentialKind {
     /// `<header>: <secret>`, the header named by [`CredentialConfig::header`], for an API key
     /// header such as `X-Api-Key`, or an `Authorization` value in another scheme.
     Header,
+    /// A token of the user of each request, got from a broker (ADR-0046). It has no secret in
+    /// the configuration, so no [`UpstreamCredential`] can be made from it
+    /// ([`CredentialError::NotShared`]), and an upstream with it is not mounted. The server
+    /// does not accept it yet.
+    UserExchange,
 }
 
 impl CredentialKind {
-    /// The kind as the configuration and the audit record write it: `bearer` or `header`.
+    /// The kind as the configuration and the audit record write it: `bearer`, `header` or
+    /// `user_exchange`.
     pub fn as_str(self) -> &'static str {
         match self {
             CredentialKind::Bearer => "bearer",
             CredentialKind::Header => "header",
+            CredentialKind::UserExchange => "user_exchange",
         }
     }
 }
@@ -103,20 +110,22 @@ impl std::fmt::Display for CredentialKind {
 
 /// `[upstreams.credential]`: where the secret of one upstream is and how it is sent. Holds no
 /// secret, so it can be serialized, compared and printed like the rest of the configuration.
-/// Exactly one of `secret_env` and `secret_path` must be set; the server checks the rest at
-/// start (`Config::check_upstream_credentials`).
+/// For `bearer` and `header` exactly one of `secret_env` and `secret_path` must be set, and
+/// for `user_exchange` neither; the server checks the rest at start
+/// (`Config::check_upstream_credentials`).
 ///
 /// `secret_env` should be a variable's name, but an operator may write the secret there by
 /// mistake, and a token can look like a name (`ghp_` and 36 letters and digits). So it is
 /// never shown: `Debug` prints `[redacted]` for it, and serialization writes
 /// `sha256:<hex>` of it, which still changes when the name does (the reload routes compare
-/// sections by their serialized digests) but does not hold it.
+/// sections by their serialized digests) but does not hold it. `Debug` shows `resource` and
+/// `audience` as [`url_for_debug`] and [`name_for_debug`] do.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CredentialConfig {
-    /// `bearer` or `header`.
+    /// `bearer`, `header` or `user_exchange`.
     pub kind: CredentialKind,
-    /// For `kind = "header"`: the header name. Not for `bearer`.
+    /// For `kind = "header"`: the header name. Not for the others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
     /// The name of the environment variable that holds the secret. Never shown (see above).
@@ -133,8 +142,50 @@ pub struct CredentialConfig {
     /// Send the credential to a plain `http://` upstream whose host is not loopback. Default
     /// `false`: such an upstream refuses to start, because the secret would cross the network
     /// in cleartext.
+    /// Refused with `kind = "user_exchange"`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_insecure_http: bool,
+    /// For `kind = "user_exchange"`, as the three below: the name of the `[[token_brokers]]`
+    /// entry that gives the tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker: Option<String>,
+    /// The scopes to ask the broker for, separated by spaces. At least one of this,
+    /// [`resource`](Self::resource) and [`audience`](Self::audience) is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// The `resource` (RFC 8707) to ask the broker for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    /// The `audience` (RFC 8693) to ask the broker for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
+}
+
+/// How `Debug` shows a URL of the configuration, in which a secret may stand by mistake: as it
+/// is written, up to its query or fragment. A text that does not parse, that has no host (but
+/// for a `urn:`) or that has an `@` anywhere (user info, or what was meant as such) is not
+/// shown.
+pub fn url_for_debug(url: &str) -> String {
+    const NOT_SHOWN: &str = "[not shown]";
+    let known = |u: reqwest::Url| u.has_host() || u.scheme() == "urn";
+    if url.contains('@') || !reqwest::Url::parse(url).is_ok_and(known) {
+        return NOT_SHOWN.to_owned();
+    }
+    match url.find(['?', '#']) {
+        Some(end) => format!("{}{NOT_SHOWN}", &url[..=end]),
+        None => url.to_owned(),
+    }
+}
+
+/// How `Debug` shows a value that is a URL or a plain name: a name of letters, digits, `-`,
+/// `_` and `.` as it is, and anything else by [`url_for_debug`].
+pub fn name_for_debug(value: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    if value.bytes().all(plain) {
+        value.to_owned()
+    } else {
+        url_for_debug(value)
+    }
 }
 
 /// `sha256:<hex>` of `name`, for [`CredentialConfig::secret_env`].
@@ -163,6 +214,10 @@ impl std::fmt::Debug for CredentialConfig {
             )
             .field("secret_path", &self.secret_path)
             .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("broker", &self.broker)
+            .field("scope", &self.scope)
+            .field("resource", &self.resource.as_deref().map(url_for_debug))
+            .field("audience", &self.audience.as_deref().map(name_for_debug))
             .finish()
     }
 }
@@ -176,6 +231,10 @@ impl CredentialConfig {
             secret_env: None,
             secret_path: None,
             allow_insecure_http: false,
+            broker: None,
+            scope: None,
+            resource: None,
+            audience: None,
         }
     }
 
@@ -228,6 +287,9 @@ pub enum CredentialError {
         "the header {0:?} is set by the proxy or by HTTP itself and cannot carry a credential"
     )]
     ReservedHeader(String),
+    /// [`CredentialKind::UserExchange`] has no secret that all users share.
+    #[error("a user's own credential is made for each request and has no shared secret")]
+    NotShared,
 }
 
 /// The header name `name` checked for a credential: valid, and not reserved
@@ -268,13 +330,16 @@ impl UpstreamCredential {
     /// # Errors
     ///
     /// [`CredentialError`]: an empty, too long or unprintable secret, a space where none may be,
-    /// or a header name [`credential_header`] refuses.
+    /// a header name [`credential_header`] refuses, or [`CredentialKind::UserExchange`].
     pub fn new(
         kind: CredentialKind,
         header: Option<&str>,
         secret: &str,
         url: impl Into<String>,
     ) -> Result<Self, CredentialError> {
+        if kind == CredentialKind::UserExchange {
+            return Err(CredentialError::NotShared);
+        }
         check_secret(kind, secret)?;
         if kind == CredentialKind::Bearer {
             return Self::bearer(secret, url.into());
@@ -332,7 +397,9 @@ impl UpstreamCredential {
     fn secret(&self) -> &[u8] {
         let value = self.value.as_bytes();
         match self.kind {
-            CredentialKind::Bearer => value.get(BEARER_PREFIX.len()..).unwrap_or_default(),
+            CredentialKind::Bearer | CredentialKind::UserExchange => {
+                value.get(BEARER_PREFIX.len()..).unwrap_or_default()
+            }
             CredentialKind::Header => value,
         }
     }
@@ -540,6 +607,63 @@ mod tests {
             (format!("a {pad}"), Bearer),
         ] {
             assert_eq!(bad(&s, kind), CredentialError::Space, "{s:?}");
+        }
+    }
+
+    /// A URL of the configuration is shown without what may be a secret in it.
+    #[test]
+    fn debug_shows_no_secret_of_a_url() {
+        for shown in ["https://api.test:8443/Mcp/", "http://[::1]:9", "urn:jira"] {
+            assert_eq!(url_for_debug(shown), shown);
+            assert_eq!(name_for_debug(shown), shown);
+        }
+        for (url, shown) in [
+            (
+                format!("https://api.test/mcp?key={SECRET}"),
+                "https://api.test/mcp?[not shown]",
+            ),
+            (
+                format!("https://api.test/#{SECRET}?x"),
+                "https://api.test/#[not shown]",
+            ),
+            (format!("https://u:{SECRET}@api.test/mcp"), "[not shown]"),
+            (format!("https://{SECRET}@api.test/mcp"), "[not shown]"),
+            (format!("https://u:1?{SECRET}@api.test/mcp"), "[not shown]"),
+            (format!("https://u:{SECRET}@api.test:x/mcp"), "[not shown]"),
+            (format!("https://u:{SECRET}/mcp"), "[not shown]"),
+            (format!("u:{SECRET}@api.test/mcp"), "[not shown]"),
+            (format!("u:{SECRET}"), "[not shown]"),
+        ] {
+            assert_eq!(url_for_debug(&url), shown);
+            assert_eq!(name_for_debug(&url), shown);
+            let mut config = CredentialConfig::new(CredentialKind::UserExchange);
+            config.resource = Some(url.clone());
+            config.audience = Some(url);
+            for text in [format!("{config:?}"), format!("{config:#?}")] {
+                assert!(!text.contains(SECRET), "{text}");
+                assert!(text.contains(shown), "{text}");
+            }
+        }
+        // A bare text is a name where there may be one, and not where a URL has to be.
+        assert_eq!(name_for_debug("jira-api_2.x"), "jira-api_2.x");
+        assert_eq!(url_for_debug("jira"), "[not shown]");
+    }
+
+    /// A user's credential is never made from a secret of the configuration, whatever the
+    /// secret.
+    #[test]
+    fn a_user_exchange_has_no_shared_secret() {
+        assert_eq!(CredentialKind::UserExchange.as_str(), "user_exchange");
+        for secret in [SECRET, ""] {
+            let error = UpstreamCredential::new(
+                CredentialKind::UserExchange,
+                Some("x-api-key"),
+                secret,
+                "https://u/mcp",
+            )
+            .unwrap_err();
+            assert_eq!(error, CredentialError::NotShared);
+            assert!(!error.to_string().contains(SECRET));
         }
     }
 

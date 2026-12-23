@@ -42,9 +42,17 @@ impl ActClaim {
     ///
     /// Returns `None` for a chain with no hops.
     pub fn from_chain(chain: &DelegationChain) -> Option<ActClaim> {
-        chain.hops.iter().fold(None, |inner, hop| {
+        Self::from_agents(chain.hops.iter().map(|hop| &hop.agent))
+    }
+
+    /// Build the nested actor claim from the agents of a run, the root hop's first
+    /// ([`from_chain`](Self::from_chain)).
+    ///
+    /// Returns `None` for no agents.
+    pub fn from_agents<'a>(agents: impl IntoIterator<Item = &'a AgentId>) -> Option<ActClaim> {
+        agents.into_iter().fold(None, |inner, agent| {
             Some(ActClaim {
-                sub: hop.agent.0.clone(),
+                sub: agent.0.clone(),
                 act: inner.map(Box::new),
             })
         })

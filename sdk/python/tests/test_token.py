@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import json
+import time
+from typing import Any
+
 import pytest
 
 from attenuo import AttenuoError, VerificationError, decode_token, verify_token
@@ -82,6 +86,86 @@ def test_verify_claims() -> None:
         verify_token(s.mint(("a", "b"), claims={"act": {"sub": "b"}}), s.jwks)
     with pytest.raises(VerificationError, match="alg"):
         verify_token(s.mint(header={"alg": "HS256"}), s.jwks)
+
+
+def with_header(s: Signer, **header: Any) -> str:
+    """A delegation token good in every way, signed under exactly these header members."""
+    payload = s.mint().split(".")[1]
+    signing = f"{b64(json.dumps({'alg': 'EdDSA', **header}).encode())}.{payload}"
+    return f"{signing}.{b64(s.key.sign(signing.encode()))}"
+
+
+def test_verify_accepts_only_the_header_typ_of_a_delegation_token() -> None:
+    """RFC-0001 section 4, step 2: the header ``typ`` is exactly ``attenuo+jwt``."""
+    s = Signer()
+    assert verify_token(with_header(s, typ="attenuo+jwt"), s.jwks).verified
+    with pytest.raises(VerificationError, match="header typ"):
+        verify_token(with_header(s), s.jwks)
+    for typ in (
+        "JWT",
+        None,
+        3,
+        "",
+        ["attenuo+jwt"],
+        "ATTENUO+JWT",
+        "Attenuo+JWT",
+        "application/attenuo+jwt",
+        "attenuo+jwt ",
+        " attenuo+jwt",
+        "attenuo-approval+jwt",
+        "at+jwt",
+        "dpop+jwt",
+    ):
+        with pytest.raises(VerificationError, match="header typ"):
+            verify_token(with_header(s, typ=typ), s.jwks)
+
+
+def test_verify_checks_the_signature_before_the_header_typ() -> None:
+    s, other = Signer(), Signer()
+    with pytest.raises(VerificationError, match="signature"):
+        verify_token(with_header(s, typ="JWT"), other.jwks)
+
+
+def test_verify_raises_one_error_for_what_is_no_delegation_token() -> None:
+    s = Signer()
+    for jwt in ("", "a.b", "a.b.c", "e30.e30.e30", s.mint(claims={"chain": None})):
+        with pytest.raises(VerificationError):
+            verify_token(jwt, s.jwks)
+
+
+def test_verify_checks_the_typ_claim_under_the_right_header() -> None:
+    s = Signer()
+    for typ in ("JWT", None, 3, "ATTENUO+JWT", "attenuo-approval+jwt"):
+        jwt = s.mint(header={"typ": "attenuo+jwt"}, claims={"typ": typ})
+        with pytest.raises(VerificationError, match="unexpected token type"):
+            verify_token(jwt, s.jwks)
+
+
+def test_verify_refuses_the_statement_for_a_token_broker_adr0046() -> None:
+    """The server signs it with the same key and issuer. It is refused with a fitting ``aud``."""
+    s = Signer()
+    now = int(time.time())
+    parts = [
+        {"alg": "EdDSA", "typ": "attenuo-user+jwt", "kid": "k1"},
+        {
+            "iss": "http://ob.test",
+            "sub": "alice",
+            "aud": "attenuo",
+            "iat": now,
+            "exp": now + 60,
+            "jti": "jti-1",
+            "sub_id": {"format": "iss_sub", "iss": "https://idp.example", "sub": "alice"},
+            "act": {"sub": "planner"},
+        },
+    ]
+    signing = ".".join(b64(json.dumps(p).encode()) for p in parts)
+    statement = f"{signing}.{b64(s.key.sign(signing.encode()))}"
+    with pytest.raises(VerificationError):
+        verify_token(statement, s.jwks, issuer="http://ob.test", audience="attenuo")
+    # The type alone is enough: everything else here is a good token's.
+    typed = s.mint(header={"typ": "attenuo-user+jwt"}, claims={"typ": "attenuo-user+jwt"})
+    with pytest.raises(VerificationError, match="header typ is 'attenuo-user\\+jwt'"):
+        verify_token(typed, s.jwks, issuer="http://ob.test", audience="attenuo")
 
 
 def test_verify_key_selection() -> None:

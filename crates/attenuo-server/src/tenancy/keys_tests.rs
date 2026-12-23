@@ -1073,6 +1073,18 @@ async fn a_tenant_disabled_while_its_keys_reload_runs_gets_no_keys() {
     assert!(state.tenants().tenant_keys("alpha").is_none());
     let ta = TenantId::parse("alpha").unwrap();
     assert_eq!(state.unscoped_audit().chain_signer_kid(&ta), None);
+    // The `deny` goes with the platform's records: nothing signs alpha's chain now.
+    use attenuo_audit::AuditSink as _;
+    let denied = |chain: &TenantId| {
+        let rows = state.stores_of(chain.clone()).audit.range(1, 1000);
+        rows.unwrap()
+            .iter()
+            .filter(|e| e.record.tool == "admin.keys.reload" && e.record.reason == "tenant_unknown")
+            .count()
+    };
+    let platform = crate::routes::platform_audit(&state).unwrap();
+    assert_eq!((denied(&ta), denied(platform.tenant())), (0, 1));
+    assert!(state.unscoped_audit().chain_head(&ta).unwrap().is_none());
 
     // Beta, which has keys, is removed and loaded again while its reload waits: the entry in
     // force is not the one the reload began with, so nothing is swapped.
@@ -1234,6 +1246,112 @@ async fn a_keys_reload_puts_a_changed_lifetime_in_force_with_the_same_keys() {
         .await
         .unwrap();
     assert_eq!(again["config_changed"], json!(false), "{again}");
+}
+
+/// An external signer that counts what it was asked to sign.
+struct Counting {
+    key: ring::signature::Ed25519KeyPair,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl attenuo_token::ExternalSigner for Counting {
+    fn backend(&self) -> &'static str {
+        "counting"
+    }
+
+    fn public_key(&self) -> [u8; 32] {
+        use ring::signature::KeyPair as _;
+        self.key.public_key().as_ref().try_into().unwrap()
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, attenuo_token::SignerError> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.key.sign(message).as_ref().to_vec())
+    }
+}
+
+/// A tenant's keys reload that reads the same key again, with another lifetime, gives its chain
+/// the signer it read: the chain does not go on signing through the object the reload replaced.
+/// A tenants reload, which keeps the tenant's entry, leaves the chain the signer it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keys_reload_with_the_same_key_gives_the_chain_the_new_signer() {
+    use base64::Engine as _;
+    let f = Fixture::new(&["alpha"]);
+    let state = f.state();
+    let ta = TenantId::parse("alpha").unwrap();
+    // alpha's key, held by a signer outside the process, as Vault holds one.
+    let pem = std::fs::read_to_string(f.key_dir("alpha").join(SIGNING_FILE)).unwrap();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(
+            pem.lines()
+                .filter(|l| !l.starts_with("-----"))
+                .collect::<String>(),
+        )
+        .unwrap();
+    let old = Arc::new(Counting {
+        key: ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der).unwrap(),
+        asked: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let asked = || old.asked.load(std::sync::atomic::Ordering::SeqCst);
+    let (config, signer) = (tenant_config(&state, "alpha"), Arc::clone(&old));
+    let issuer = Issuer::with_external_signer(config, signer).unwrap();
+    let kid = keys_of(&state, "alpha").issuer.key_id();
+    assert_eq!(issuer.key_id(), kid);
+    let entry = state.tenants().tenant_keys("alpha").unwrap();
+    let entry = Arc::new(entry.with_keys(IssuerKeys::new(issuer).unwrap()));
+    let before = state.tenants().keyring();
+    let mut next = (*before).clone();
+    next.insert("alpha".to_owned(), entry);
+    {
+        let _keyring = state.tenants().lock_keyring();
+        crate::tenancy::put_keyring_in_force(&state, &before, next, |_| {}).unwrap();
+    }
+    let lifetime = |ttl: i64| {
+        std::fs::write(
+            f.tenants
+                .join("alpha")
+                .join(crate::tenancy::spec::TENANT_FILE),
+            format!("[issuer]\ndefault_ttl_seconds = {ttl}\n"),
+        )
+        .unwrap();
+    };
+    lifetime(377);
+    reload_tenants(&state).await;
+    let checkpoint = || {
+        let audit = state.unscoped_audit();
+        audit.chain_checkpoint_signed(&ta, OffsetDateTime::now_utc())
+    };
+    let record = || {
+        let own = state.stores_of(ta.clone()).audit;
+        let who = AdminIdentity::legacy();
+        let r = crate::routes::admin_record(
+            &who,
+            "admin.test",
+            Decision::Allow,
+            "admin_action",
+            Vec::new(),
+            json!({}),
+            OffsetDateTime::now_utc(),
+        );
+        attenuo_audit::AuditSink::append(own.as_ref(), r).unwrap();
+    };
+    record();
+    let n = asked();
+    assert_eq!(checkpoint().unwrap().kid, kid);
+    assert!(
+        asked() > n,
+        "the chain signs through the entry's own object"
+    );
+
+    let answer = reload_tenant_keys(&state, "alpha", AdminIdentity::legacy(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(answer["changed"], json!(false), "{answer}");
+    assert_eq!(answer["config_changed"], json!(true), "{answer}");
+    record();
+    let n = asked();
+    assert_eq!(checkpoint().unwrap().kid, kid);
+    assert_eq!(asked(), n, "the chain signs through the replaced object");
 }
 
 /// A tenant's keys carry its `max_ttl_seconds` (its default when unset) from the start, and a
@@ -1424,7 +1542,8 @@ async fn a_slow_key_read_fails_that_tenant_closed_and_the_rest_goes_on() {
 }
 
 /// Chain keys the store still refuses once every other tenant's went in (another chain holds
-/// one) leave that tenant's chain with no key, failing closed, not with the keys it had.
+/// one) leave that tenant's chain with no key, failing closed, not with the keys it had, and
+/// the tenant is answered as refused, to be held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenant_whose_chain_keys_the_store_refuses_is_left_with_no_chain_key() {
     let f = Fixture::new(&["alpha", "beta"]);
@@ -1446,7 +1565,11 @@ async fn a_tenant_whose_chain_keys_the_store_refuses_is_left_with_no_chain_key()
         Arc::new(entry.with_keys(crate::issuer_keys::IssuerKeys::new(issuer).unwrap())),
     );
     let refused = crate::state::install_chain_keys(&state, &next, &before);
-    assert!(refused.is_empty());
+    let codes: Vec<_> = refused
+        .iter()
+        .map(|(n, r)| (n.as_str(), r.why.code()))
+        .collect();
+    assert_eq!(codes, [("beta", "tenant_key_shared")]);
     let audit = state.unscoped_audit();
     assert_eq!(audit.chain_signer_kid(&tb), None, "beta's chain kept a key");
     assert_eq!(audit.chain_trust(&tb).kids().count(), 0);
@@ -1472,9 +1595,10 @@ async fn a_tenant_whose_chain_trust_is_refused_signs_with_nothing_meanwhile() {
     issuer.trust_previous_public_key(alpha).unwrap();
     let entry = state.tenants().tenant_keys("beta").unwrap();
     let next = entry.with_keys(crate::issuer_keys::IssuerKeys::new(issuer).unwrap());
+    let keys = next.keys().unwrap_or_else(|e| panic!("{e}"));
     assert!(matches!(
-        crate::state::install_chain_key(&state, "beta", Some(&next)),
-        crate::state::ChainKey::AnotherChains
+        crate::state::give_chain_key_or_close(&**state.unscoped_audit(), "beta", &keys),
+        Err(crate::state::ChainRefusal::AnotherChains(_))
     ));
     assert_eq!(state.unscoped_audit().chain_signer_kid(&tb), None);
 }
@@ -1664,6 +1788,7 @@ impl FakeIdp {
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: None,
             client_ids: Default::default(),
+            user_key_claim: None,
         }
     }
 

@@ -215,6 +215,24 @@ impl Digests {
             .collect()
     }
 
+    /// The sets in which `self`, what a node that takes over holds, differs from `in_force`,
+    /// what the last leader enforced ([`differing`](Self::differing)), without the keys of a
+    /// tenant that `in_force` calls [`UNREADABLE`]: the last leader had no keys for that tenant
+    /// and enforced none, so there is nothing to compare its keys with. (A tenant whose keys
+    /// were in force before keeps their digest there, [`settle_keys`].) The keys such a tenant
+    /// gets are those its files give, as at a tenants reload on the last leader.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub(crate) fn refused_over(&self, in_force: &Self) -> Vec<String> {
+        self.differing(in_force)
+            .into_iter()
+            .filter(|s| {
+                !(s.starts_with(TENANT_KEYS_PREFIX)
+                    && self.0.contains_key(s)
+                    && in_force.0.get(s).map(String::as_str) == Some(UNREADABLE))
+            })
+            .collect()
+    }
+
     /// As [`differing`](Self::differing), leaving out a set either side did not read.
     pub fn drift(&self, other: &Self) -> Vec<String> {
         self.differing(other)
@@ -378,7 +396,8 @@ fn kids_digest(signing: &str, mut kids: Vec<String>) -> String {
 
 /// The keys digest of the tenant `name`'s `entry` in the keyring, from `source`: of the keys
 /// in force (loaded from files or from Vault), or of the keys it read and holds while its
-/// chain is not judged or its import is not finished ([`crate::tenancy::keys::Unjudged`]): the
+/// chain is not judged or did not take them, or its import is not finished
+/// ([`crate::tenancy::keys::Unjudged`]): the
 /// digests compare the nodes' files, and a hold comes from the store they share, so a node
 /// that holds the tenant and a leader that serves it with the same key files agree; [`UNREADABLE`] for a tenant
 /// whose keys could not be read, or not in time (a key file that cannot be read or is not a
@@ -393,9 +412,11 @@ pub(crate) fn tenant_keys_digest(
     use crate::tenancy::keys::KeyLoadError;
     match entry.keys() {
         Ok(keys) => keys_digest(&keys),
-        Err(KeyLoadError::Unjudged(held) | KeyLoadError::Import(_, held)) => {
-            held.read_digest().unwrap_or(NOKEY).to_owned()
-        }
+        Err(
+            KeyLoadError::Unjudged(held)
+            | KeyLoadError::Import(_, held)
+            | KeyLoadError::Chain(_, held),
+        ) => held.read_digest().unwrap_or(NOKEY).to_owned(),
         Err(KeyLoadError::File(..) | KeyLoadError::Signer(_)) if !has_key(source, name) => {
             NOKEY.to_owned()
         }
@@ -1566,7 +1587,7 @@ async fn promote_on_postgres(
             (None, _) | (_, None) => (None, None, Vec::new()),
             (Some(row), Some(checked)) => match (checked, Digests::parse(&row.digests)) {
                 (Ok(()), Some(old)) => {
-                    let d = memory.differing(&old);
+                    let d = memory.refused_over(&old);
                     (Some(row.epoch), Some(old), d)
                 }
                 (Err(InForceCheck::Signer(why)), _) => {
@@ -1780,7 +1801,8 @@ async fn promote_on_postgres(
 
 /// Keep the tenants' keys digests of `in_force` (the newest record of the digests in force,
 /// verified; `None` keeps none) for the tenants whose keys this node could not read
-/// ([`UNREADABLE`] in memory, [`settle_keys`]); every other kept digest goes.
+/// ([`UNREADABLE`] in memory, [`settle_keys`]); every other kept digest goes. One that is
+/// itself [`UNREADABLE`] names no keys, so it is not kept: no keys could ever match it.
 #[cfg(feature = "postgres")]
 fn keep_in_force_keys(state: &AppState, in_force: Option<&Digests>) {
     let mut mine = Digests::default();
@@ -1794,8 +1816,9 @@ fn keep_in_force_keys(state: &AppState, in_force: Option<&Digests>) {
     let kept = in_force
         .map(|d| {
             d.0.iter()
-                .filter(|(name, _)| {
+                .filter(|(name, digest)| {
                     name.starts_with(TENANT_KEYS_PREFIX)
+                        && *digest != UNREADABLE
                         && mine.0.get(*name).map(String::as_str) == Some(UNREADABLE)
                 })
                 .map(|(name, digest)| (name.clone(), digest.clone()))

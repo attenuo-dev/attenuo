@@ -2691,7 +2691,11 @@ async fn a_tenants_own_limits_at_the_cap_take_nothing_from_the_others() {
     .unwrap()
     .0;
     assert_eq!(body["changes"]["changed"], json!(["alpha"]), "{body}");
-    assert_eq!(body["complete"], true, "{body}");
+    assert_eq!(body["changes"]["refused"], json!([]), "{body}");
+    // Only the tenant whose key does not read keeps it from being complete.
+    let nokey = json!([{"name": "nokey", "code": "key_file_invalid"}]);
+    assert_eq!(body["without_keys"], nokey, "{body}");
+    assert_eq!(body["complete"], false, "{body}");
     let after = caps_by_name(&state);
     for name in ["beta", "nokey"] {
         assert_eq!(after[name], before[name], "{name}'s shares");

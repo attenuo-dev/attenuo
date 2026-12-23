@@ -73,7 +73,7 @@ class Signer:
             },
         }
         payload.update(claims or {})
-        head = {"alg": "EdDSA", "typ": "JWT", **(header or {})}
+        head = {"alg": "EdDSA", "typ": "attenuo+jwt", **(header or {})}
         signing = f"{b64(json.dumps(head).encode())}.{b64(json.dumps(payload).encode())}"
         return f"{signing}.{b64(self.key.sign(signing.encode()))}"
 

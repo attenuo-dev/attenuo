@@ -76,7 +76,7 @@ export class Signer {
       },
       ...o.claims,
     };
-    const head = { alg: "EdDSA", typ: "JWT", kid: "k1", ...o.header };
+    const head = { alg: "EdDSA", typ: "attenuo+jwt", kid: "k1", ...o.header };
     const signing = `${b64(JSON.stringify(head))}.${b64(JSON.stringify(payload))}`;
     const sig = new Uint8Array(
       await crypto.subtle.sign("Ed25519", this.key, new TextEncoder().encode(signing)),

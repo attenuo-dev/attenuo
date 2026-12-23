@@ -10,9 +10,10 @@
 //! **One pass.** In order:
 //!
 //! 1. Under the connection's lock, in a read transaction: what is owed.
-//! 2. With no lock held: each target signed, each within [`SIGNING_BUDGET`] (or by the
-//!    deadline of the caller that asked for the pass, when that comes first). The first
-//!    failure ends the signing.
+//! 2. With no lock held but for the reads, the sealed entries under each target opened, in a
+//!    chain whose records are sealed (`opening.rs`); then each target signed, each within
+//!    [`SIGNING_BUDGET`] (or by the deadline of the caller that asked for the pass, when that
+//!    comes first). The first failure ends the signing.
 //! 3. Under the connection's lock and then the write gate (the order every writer of this
 //!    store takes them), in one `IMMEDIATE` transaction committed with `synchronous=FULL`
 //!    (SR-50): each signature checked against the store as it is now and stored
@@ -37,7 +38,7 @@
 //! Appends wait on a condition variable while it is asked for, holding nothing; the signer
 //! then takes the connection and the write gate in the usual order.
 //!
-//! **Checks.** Two checks keep the signer from signing over a changed row.
+//! **Checks.** Three checks keep the signer from signing over a changed row.
 //!
 //! - Every row this process handed over (the newest boundary and the head, which each commit
 //!   and each prune hands over, [`SignerState::hand_off`]) still holds the hash it wrote,
@@ -60,6 +61,9 @@
 //!   pass notes the head as seen, so the next pass signs the head instead (as a signer that
 //!   missed the boundary would). The verify reports such a row. When the head row itself is
 //!   bad, every pass fails and the log stops at its bound.
+//! - In a chain whose records are sealed, every entry a checkpoint would cover is one this
+//!   server can have written: each sealed one opens ([`crate::opening`]). One that does not
+//!   latches the signer as a changed row does, and is found again after a restart.
 //!
 //! A refused row is counted ([`SqliteAudit::signer_stats`](super::SqliteAudit::signer_stats))
 //! and logged once, by its seq and a fixed text for the fault, never with what the row holds.
@@ -89,12 +93,14 @@ use attenuo_core::TenantId;
 
 use super::connection::with_full_sync;
 use super::log::{Inner, SqliteTx};
+use super::opening::ChainReads;
 use super::tenant_chain::{chain_tails, TenantTx};
 use crate::chain::ChainRef;
 use crate::chain_book::{ChainBook, Link, PassAsk};
-use crate::chain_engine::{self, fault, ChainTx as _, PruneTx as _, SIGNING_BUDGET};
+use crate::chain_engine::{self, fault, ChainTx as _, PruneTx as _, Target, SIGNING_BUDGET};
 use crate::checkpoint::Checkpoint;
-use crate::error::AuditError;
+use crate::error::{AuditError, SealingFault};
+use crate::opening::{NotOpened, Reads as _};
 
 /// How often the thread tries again while its last pass failed.
 pub(super) const RETRY_EVERY: Duration = Duration::from_secs(1);
@@ -111,13 +117,16 @@ pub(super) enum PassError {
     Store(String),
     /// The row at `seq` does not hold together ([`fault`]: the fixed text of what is wrong).
     Refused { seq: u64, fault: &'static str },
-    /// The row at `seq` is not the one this process committed there: the signer is latched.
+    /// The row at `seq` was changed, or this server cannot have written it: the signer is
+    /// latched.
     Latched { seq: u64 },
     /// The head is not the one this process wrote last: the single-writer latch is closed
     /// (`single_writer.rs`).
     SingleWriter(super::SingleWriterLatch),
     /// The chain has no key (plan PR 7, [`crate::chain_keys`]): nothing signs it.
     NoKey,
+    /// The keys to open the sealed entries a checkpoint would cover cannot be used now.
+    Sealing(SealingFault, String),
 }
 
 impl std::fmt::Display for PassError {
@@ -128,6 +137,7 @@ impl std::fmt::Display for PassError {
             Self::Refused { seq, fault } => write!(f, "corrupt audit entry at seq {seq}: {fault}"),
             Self::Latched { seq } => write!(f, "{}", AuditError::SignerLatched { seq: *seq }),
             Self::NoKey => write!(f, "{}", AuditError::NoCheckpointSigner),
+            Self::Sealing(..) => write!(f, "{}", self.to_audit()),
             Self::SingleWriter(l) => write!(f, "{}", l.error()),
         }
     }
@@ -146,6 +156,7 @@ impl PassError {
                 Self::SingleWriter(super::SingleWriterLatch { expected, found })
             }
             AuditError::NoCheckpointSigner => Self::NoKey,
+            AuditError::Sealing { kind, detail } => Self::Sealing(kind, detail),
             other => Self::Store(other.to_string()),
         }
     }
@@ -156,6 +167,10 @@ impl PassError {
             Self::Signer(s) => AuditError::Signer(s.clone()),
             Self::Latched { seq } => AuditError::SignerLatched { seq: *seq },
             Self::NoKey => AuditError::NoCheckpointSigner,
+            Self::Sealing(kind, detail) => AuditError::Sealing {
+                kind: *kind,
+                detail: detail.clone(),
+            },
             Self::SingleWriter(l) => l.error(),
             other => AuditError::Storage(format!("checkpoint not stored: {other}")),
         }
@@ -545,6 +560,11 @@ impl SignerState {
 
     /// The row this process committed at `seq` was changed: latch (once), count, log.
     fn latch(&self, seq: u64) -> u64 {
+        self.latch_for(seq, "the row is not the one this process committed there")
+    }
+
+    /// The row at `seq` is one this process cannot sign over, for the reason `fault`.
+    fn latch_for(&self, seq: u64, fault: &'static str) -> u64 {
         let mut f = self.flags();
         let first = f.latched.is_none();
         let seq = *f.latched.get_or_insert(seq);
@@ -553,9 +573,9 @@ impl SignerState {
         if first {
             tracing::error!(
                 seq,
-                fault = "the row is not the one this process committed there",
-                "attenuo-audit: an audit row this process committed was changed before its \
-                 checkpoint was signed. The checkpoint signer stops: nothing at or past that \
+                fault,
+                "attenuo-audit: an audit row was changed, or not written by this server, before \
+                 its checkpoint was signed. The checkpoint signer stops: nothing at or past that \
                  seq is signed, and the log stops taking records at its bound of unsigned \
                  entries. Stop the server, run `attenuo audit verify`, and restore the file \
                  from a backup or the export before you start it again: a restart trusts the \
@@ -563,6 +583,17 @@ impl SignerState {
             );
         }
         seq
+    }
+
+    /// The error of a prune for `e`: an entry this server cannot have written latches the
+    /// signer, as in a pass.
+    pub(super) fn not_opened(&self, e: NotOpened) -> AuditError {
+        match e {
+            NotOpened::Refused { seq, why } => AuditError::SignerLatched {
+                seq: self.latch_for(seq, why),
+            },
+            NotOpened::Failed(e) => e,
+        }
     }
 
     /// A row that does not hold together, refused at `seq`: count it, and log it once.
@@ -574,8 +605,8 @@ impl SignerState {
                 head = ?head,
                 "attenuo-audit: a checkpoint is owed at an audit row that does not hold \
                  together; it is not signed. The next pass signs the head instead; if the head \
-                 row is the bad one, nothing more is signed and the log stops at its bound. Run \
-                 `attenuo audit verify`"
+                 row is the bad one, or the records of the log are sealed, nothing more is \
+                 signed and the log stops at its bound. Run `attenuo audit verify`"
             );
         }
         PassError::Refused { seq, fault }
@@ -737,7 +768,7 @@ pub(super) enum Conn<'a> {
 
 impl Conn<'_> {
     /// Run `f` on the connection, locking it ahead of the appends that yield to the signer.
-    fn with<R>(
+    pub(super) fn with<R>(
         &mut self,
         state: &SignerState,
         f: impl FnOnce(&mut Connection) -> Result<R, AuditError>,
@@ -991,6 +1022,7 @@ impl Inner {
                         every,
                         ask.observed.get(&t).copied(),
                         ask.requests.get(&t).copied(),
+                        self.sealing.sealed_run(&chain),
                     )
                 })();
                 let found = match found {
@@ -1050,10 +1082,15 @@ impl Inner {
         let mut signer_down: std::collections::BTreeMap<String, AuditError> =
             std::collections::BTreeMap::new();
         let mut to_store: Vec<(TenantId, u64, Vec<Checkpoint>)> = Vec::new();
+        let mut latched: Option<PassError> = None;
         for (t, found) in per {
+            if let Some(e) = &latched {
+                results.push((t, None, Err(e.clone())));
+                continue;
+            }
             match found {
                 Err((head, e)) => results.push((t, head, Err(e))),
-                Ok((head, targets)) => {
+                Ok((head, mut targets)) => {
                     let signer = match self.chain_keys.signer_for(&t) {
                         crate::chain_keys::ChainSigner::Store => store_signer.clone(),
                         crate::chain_keys::ChainSigner::Own(s) => s,
@@ -1076,6 +1113,16 @@ impl Inner {
                         continue;
                     }
                     let chain = ChainRef::of(&t);
+                    // The sealed entries under each target are opened first. A chain whose
+                    // entries are not opened fails alone, but a latch, which stops them all.
+                    let unopened = self.open_targets(conn, &chain, &signer, &mut targets, deadline);
+                    if let Err(e) = &unopened {
+                        latched = latched.or_else(|| match e {
+                            PassError::Latched { .. } => Some(e.clone()),
+                            _ => None,
+                        });
+                        results.push((t.clone(), Some(head), Err(e.clone())));
+                    }
                     let mut signed = Vec::with_capacity(targets.len());
                     let mut failed = None;
                     for target in &targets {
@@ -1087,7 +1134,7 @@ impl Inner {
                             }
                         }
                     }
-                    let down = failed.is_some();
+                    let down = failed.is_some() || unopened.is_err();
                     if let Some(e) = failed {
                         results.push((
                             t.clone(),
@@ -1104,6 +1151,13 @@ impl Inner {
                     }
                 }
             }
+        }
+        if let Some(e) = latched {
+            let all = results.into_iter().map(|(t, head, _)| (t, head));
+            let all = all.chain(to_store.into_iter().map(|(t, head, _)| (t, Some(head))));
+            let failed = answer(all.map(|(t, head)| (t, head, Err(e.clone()))).collect());
+            answer(unserved);
+            return ChainsDone { failed, more };
         }
         // 3. Stored, each chain in its own savepoint.
         if !to_store.is_empty() {
@@ -1265,6 +1319,8 @@ impl Inner {
         deadline: Option<Instant>,
     ) -> Result<u64, (Option<u64>, PassError)> {
         let state = &self.signer;
+        let chain = ChainRef::default_chain();
+        let sealed = self.sealing.sealed_run(&chain);
         // 1. What is owed, in one read transaction; the rows this process committed, and each
         // entry to sign, checked.
         let owed = conn.with(state, |conn| {
@@ -1296,7 +1352,7 @@ impl Inner {
                 conn: &tx,
                 log: None,
             };
-            match chain_engine::owed_in(&mut stx, c.every, observed, head_request) {
+            match chain_engine::owed_in(&mut stx, c.every, observed, head_request, sealed) {
                 Ok(owed) => Ok(Ok(owed)),
                 // A row that does not hold together is not signed. Note the head as seen, so
                 // that the next pass signs the head instead of retrying that row until the log
@@ -1308,7 +1364,7 @@ impl Inner {
                 Err(e) => Err(e),
             }
         });
-        let (head, targets) = match owed {
+        let (head, mut targets) = match owed {
             Ok(Ok(owed)) => owed,
             Ok(Err(refused)) => return Err(refused),
             Err(e) => return Err((None, PassError::of(e))),
@@ -1316,8 +1372,12 @@ impl Inner {
         if targets.is_empty() {
             return Ok(head);
         }
-        // 2. Signed with no lock held.
+        // 2. The sealed entries under each opened, and it signed, with no lock held.
         let signer = c.signer();
+        let unopened = self.open_targets(conn, &chain, &signer, &mut targets, deadline);
+        if let Err(e @ PassError::Latched { .. }) = unopened {
+            return Err((Some(head), e));
+        }
         let mut signed: Vec<Checkpoint> = Vec::with_capacity(targets.len());
         let mut failed = None;
         for t in &targets {
@@ -1344,10 +1404,76 @@ impl Inner {
                 run_hook(state, "checkpoint", cp.seq, || hook(cp));
             }
         }
-        match failed {
-            Some(e) => Err((Some(head), PassError::of(e))),
-            None => Ok(head),
+        match failed.map_or(unopened, |e| Err(PassError::of(e))) {
+            Err(e) => Err((Some(head), e)),
+            Ok(()) => Ok(head),
         }
+    }
+
+    /// Open the sealed entries of `chain` up to its head, as before `signer` signs it. Nothing
+    /// to do for a chain written clear.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::SignerLatched`] for an entry this server cannot have written; what else
+    /// kept an entry from being opened.
+    pub(super) fn open_to_head(
+        &self,
+        chain: &ChainRef,
+        signer: &attenuo_token::DetachedSigner,
+    ) -> Result<(), AuditError> {
+        if self.sealing.sealer(chain).is_none() {
+            return Ok(());
+        }
+        let state = &self.signer;
+        let conn = &mut Conn::Lock(&self.conn);
+        let mut reads = ChainReads { conn, state, chain };
+        let (head, hash) = reads.read(|tx| tx.head_link())?;
+        let stop = || state.abandoned();
+        self.sealing
+            .open_through(signer, chain, (head, &hash), &mut reads, &stop)
+            .map_err(|e| state.not_opened(e))
+    }
+
+    /// Open the sealed entries under each of `targets`, what the chain `chain` owes, before
+    /// `signer` signs it. The first target that is not opened is taken out of `targets`, with
+    /// every one after it: those before it are still signed.
+    ///
+    /// # Errors
+    ///
+    /// [`PassError::Latched`] for an entry this server cannot have written: the signer is
+    /// latched, and nothing is to be signed. What else kept an entry from being opened.
+    fn open_targets(
+        &self,
+        conn: &mut Conn<'_>,
+        chain: &ChainRef,
+        signer: &attenuo_token::DetachedSigner,
+        targets: &mut Vec<Target>,
+        deadline: Option<Instant>,
+    ) -> Result<(), PassError> {
+        let state = &self.signer;
+        let stop = || state.abandoned() || deadline.is_some_and(|by| Instant::now() >= by);
+        for i in 0..targets.len() {
+            let target = (targets[i].seq, targets[i].head_hash.as_str());
+            // A pass on a connection its caller holds takes no lock.
+            let mut reads = ChainReads { conn, state, chain };
+            let opened = self
+                .sealing
+                .open_through(signer, chain, target, &mut reads, &stop);
+            if let Err(e) = opened {
+                targets.truncate(i);
+                return Err(match e {
+                    NotOpened::Refused { seq, why } => PassError::Latched {
+                        seq: state.latch_for(seq, why),
+                    },
+                    NotOpened::Failed(AuditError::Corrupt { seq, detail }) => {
+                        state.refuse(seq, fault::class(&detail), None)
+                    }
+                    NotOpened::Failed(e) => PassError::of(e),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Step 3 of a pass: the signatures in one transaction under the gate, synced; the

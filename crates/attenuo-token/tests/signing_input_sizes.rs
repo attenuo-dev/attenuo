@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use attenuo_core::{AgentId, ArgConstraint, Capability, CapabilitySet, OriginatingUser, ToolCall};
 use attenuo_token::{
     ApprovalGrant, Confirmation, DelegatedKey, ExternalSigner, IssueOptions, IssuedToken, Issuer,
-    IssuerConfig, SignerError,
+    IssuerConfig, SignerError, UserKeyClaim, UserStatement,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -447,6 +447,23 @@ fn measure() -> String {
         .expect("an approval token");
     let approval = signing_input(&approval);
     writeln!(out, "\n[approval token]\n{approval}").expect("a line");
+
+    // A statement for a token broker (ADR-0046) holds no capability. The limits of its other
+    // values are those of a `sub` (255 bytes) and of `assertion_audience` (2,048).
+    out.push_str("\n[user statement] agents, bytes\n");
+    let agents = AGENTS.map(AgentId::new);
+    for depth in DEPTHS {
+        let statement = UserStatement {
+            provider: "https://login.example.com/oauth2/default",
+            user_key: "00u8f3k2m9qXr4TnB5d7",
+            user_key_claim: UserKeyClaim::Sub,
+            agents: &agents[..depth],
+            audience: "https://sso.example.com/realms/corp",
+        };
+        let statement = bench.issuer.issue_user_statement(&statement, now(5));
+        let bytes = signing_input(&statement.expect("a user statement"));
+        writeln!(out, "{depth} {bytes}").expect("a line");
+    }
 
     bench.lengths();
     bench.issuer.self_test().expect("the self-test");

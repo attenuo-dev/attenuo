@@ -14,8 +14,9 @@ use serde_json::Value;
 
 use super::{
     append_batch, append_in, owed_in, prune_commit, prune_prepare, prune_sign, sign_target,
-    store_signed, ChainTx, CheckpointTx, Item, PruneStart, PruneTx,
+    store_signed, Bound, ChainTx, CheckpointTx, Item, PruneStart, PruneTx, SealedRun,
 };
+use crate::chain::ChainRef;
 use crate::checkpoint::{Anchor, Checkpoint};
 use crate::error::AuditError;
 use crate::log::{AuditEntry, GENESIS_HASH};
@@ -202,7 +203,12 @@ impl MemoryChain {
             |records, slack| {
                 let mut chain = chain.borrow_mut();
                 let mut tx = chain.clone();
-                let appended = append_in(&mut tx, records, (every > 0).then_some(every), slack)?;
+                let appended = append_in(
+                    &mut tx,
+                    records,
+                    (every > 0).then_some(every),
+                    Bound::of(slack),
+                )?;
                 **chain = tx;
                 if appended.owes {
                     let _ = chain.sign_pass(every, signer, None);
@@ -225,7 +231,13 @@ impl MemoryChain {
         head_request: Option<time::OffsetDateTime>,
     ) -> Result<(), AuditError> {
         let observed = self.observed;
-        let (head, targets) = owed_in(&mut self.clone(), every, observed, head_request)?;
+        let (head, targets) = owed_in(
+            &mut self.clone(),
+            every,
+            observed,
+            head_request,
+            SealedRun::Refuse,
+        )?;
         let mut signed = Vec::new();
         let mut failed = None;
         for t in &targets {
@@ -265,14 +277,15 @@ impl MemoryChain {
         let expect = PruneExpect::default();
         let prepared = match prune_prepare(
             &mut self.clone(),
+            &ChainRef::default_chain(),
+            SealedRun::Refuse,
             through,
             archive_sha256,
             &expect,
             limits,
-            record,
         )? {
             PruneStart::Already(outcome) => return Ok(*outcome),
-            PruneStart::Prepared(p) => p,
+            PruneStart::Checked(p) => p.prepared(|arguments| Ok(record(arguments).into()))?,
         };
         let signed = prune_sign(&prepared, signer, limits.now)?;
         let mut tx = self.clone();
@@ -314,7 +327,7 @@ mod format_gate_tests {
     use time::OffsetDateTime;
 
     use super::*;
-    use crate::chain_engine::{append_in, Item};
+    use crate::chain_engine::{append_in, Bound, Item};
 
     fn plain(i: u128) -> DecisionRecord {
         let chain = attenuo_core::DelegationChain {
@@ -375,7 +388,7 @@ mod format_gate_tests {
         for v2 in [with_tenancy(10), with_access(10)] {
             let batch = [plain(1), v2.clone(), plain(2)].map(Item::from).to_vec();
             let mut chain = MemoryChain::default();
-            let (err, back) = match append_in(&mut chain, batch.clone(), None, false) {
+            let (err, back) = match append_in(&mut chain, batch.clone(), None, Bound::Ordinary) {
                 Err(failure) => failure,
                 Ok(_) => panic!("a format 2 record was appended below reader version 2"),
             };
@@ -393,7 +406,7 @@ mod format_gate_tests {
             assert!(chain.entries.is_empty());
 
             chain.min_reader_version = Some(2);
-            let appended = append_in(&mut chain, batch.clone(), None, false).unwrap();
+            let appended = append_in(&mut chain, batch.clone(), None, Bound::Ordinary).unwrap();
             assert_eq!(appended.entries.len(), 3);
             assert_eq!(appended.entries[1].record, v2);
         }
@@ -429,7 +442,7 @@ mod format_gate_tests {
             &mut tx,
             [plain(1), plain(2)].map(Item::from).to_vec(),
             Some(10),
-            false,
+            Bound::Ordinary,
         )
         .unwrap();
         assert_eq!(appended.head, 2);

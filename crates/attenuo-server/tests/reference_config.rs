@@ -236,6 +236,23 @@ header = "X-Api-Key"
 secret_env = "GITHUB_MCP_TOKEN"
 secret_path = "/run/secrets/github-mcp-token"
 allow_insecure_http = true
+broker = "corp"
+audience = "github-mcp"
+resource = "https://github-mcp.example"
+scope = "repo.read"
+
+[[token_brokers]]
+name = "corp"
+token_url = "https://sso.example/token"
+grant = "token_exchange"
+assertion_audience = "https://sso.example"
+idp = "https://idp.example"
+client_id = "attenuo-at-corp"
+client_auth = "client_secret_basic"
+client_secret_path = "/run/secrets/corp-client-secret"
+max_cache_seconds = 300
+ca_pem_path = "corp-ca.pem"
+subject_token_type = "urn:ietf:params:oauth:token-type:jwt"
 
 [[ext_authz]]
 server = "github"
@@ -249,6 +266,7 @@ ca_pem_path = "idp-ca.pem"
 client_ids = { planner = "planner-app" }
 tenant = "t"
 credentials = ["id-jag"]
+user_key_claim = "oid"
 
 [idps.id_jag_ceiling]
 resources = { "https://mcp.example/github" = ["github"] }
@@ -750,6 +768,16 @@ url = "http://127.0.0.1:3001/mcp"
 
 [upstreams.credential]
 kind = "bearer"
+
+[[token_brokers]]
+name = "corp"
+token_url = "https://sso.example/token"
+grant = "jwt_bearer"
+assertion_audience = "https://sso.example"
+idp = "https://idp.example"
+client_id = "attenuo-at-corp"
+client_auth = "client_secret_basic"
+client_secret_path = "corp-client-secret"
 
 [[idps]]
 issuer = "https://idp.example"

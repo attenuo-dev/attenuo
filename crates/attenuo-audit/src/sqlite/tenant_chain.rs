@@ -49,7 +49,8 @@ use crate::error::AuditError;
 use crate::log::{verify_entries_in, AuditEntry, VerifyReport, GENESIS_HASH};
 use crate::pending::ChainOptions;
 use crate::prune::StoredAnchor;
-use crate::query::{like_contains, EntryFilter, Order};
+use crate::query::{like_contains, EntryFilter, Order, Search};
+use crate::seal::TagField;
 
 /// Migration 14: the tables of the tenants' chains and their guards. Every table is `WITHOUT
 /// ROWID`, keyed by the tenant first, so `attenuo audit compact` has no rowid to keep.
@@ -452,7 +453,9 @@ fn select_entries(rest: &str) -> String {
 /// A checkpoint row of the tenant chain `chain` (named with its stored form): a version 2
 /// checkpoint of the tenant, or a version 1 checkpoint in the imported section of an imported
 /// chain ([`ChainRef::tenant_at`]).
-fn checkpoint_of(chain: &ChainRef) -> impl Fn(&Row<'_>) -> rusqlite::Result<Checkpoint> + '_ {
+pub(super) fn checkpoint_of(
+    chain: &ChainRef,
+) -> impl Fn(&Row<'_>) -> rusqlite::Result<Checkpoint> + '_ {
     move |row| {
         let seq: i64 = row.get(0)?;
         let seq = u64::try_from(seq.max(0)).unwrap_or(0);
@@ -1396,7 +1399,9 @@ impl AuditChainsIn for SqliteAudit {
         let _changing = self.inner.chain_keys.changing();
         if let Some(s) = &signer {
             self.chain_check_kids(tenant, &[s.kid()])?;
-            let imported = super::tenant_retention::imported_kids_in(&*self.read_conn()?, tenant)?;
+            let imported = crate::chain_share::key_step(|| {
+                super::tenant_retention::imported_kids_in(&*self.read_conn()?, tenant)
+            })?;
             let trust = self
                 .inner
                 .chain_keys
@@ -1432,13 +1437,20 @@ impl AuditChainsIn for SqliteAudit {
         let _changing = self.inner.chain_keys.changing();
         let kids: Vec<String> = plan.kids().map(str::to_owned).collect();
         self.chain_check_kids(tenant, &kids)?;
-        let imported = super::tenant_retention::imported_kids_in(&*self.read_conn()?, tenant)?;
-        crate::chains::refuse_source_key_promoted(
-            tenant,
-            &imported,
-            &plan.clone().without_ceilings(),
-            self.chain_signer_kid(tenant).as_deref(),
-        )?;
+        let signer = self.chain_signer_kid(tenant);
+        // A chain whose keys are taken away holds none a source store could have signed with:
+        // nothing is read, so a store fault never leaves it trusting the keys it had.
+        if signer.is_some() || !kids.is_empty() {
+            let imported = crate::chain_share::key_step(|| {
+                super::tenant_retention::imported_kids_in(&*self.read_conn()?, tenant)
+            })?;
+            crate::chains::refuse_source_key_promoted(
+                tenant,
+                &imported,
+                &plan.clone().without_ceilings(),
+                signer.as_deref(),
+            )?;
+        }
         self.inner.chain_keys.put_trust(tenant, plan);
         Ok(())
     }
@@ -1543,7 +1555,7 @@ impl AuditChainsIn for SqliteAudit {
         order: Order,
         limit: usize,
     ) -> Result<Vec<AuditEntry>, AuditError> {
-        tenant_chain(tenant)?;
+        let chain = tenant_chain(tenant)?;
         let mut out = Vec::new();
         if limit == 0 {
             return Ok(out);
@@ -1559,11 +1571,11 @@ impl AuditChainsIn for SqliteAudit {
             Some(serde_json::to_string(&names)?)
         };
         let decision = filter.decision.as_ref().map(attenuo_core::Decision::as_str);
-        // The columns hold JSON arrays of strings: look for the element as a quoted string.
-        let agent = match &filter.agent {
-            Some(a) => Some(like_contains(&serde_json::to_string(&a.0)?)),
-            None => None,
-        };
+        let search = Search::new(filter, &self.inner.sealing, &chain)?;
+        let list = |of: &Option<Vec<String>>| of.as_ref().map(serde_json::to_string).transpose();
+        let (subject, server) = (list(&search.subject)?, list(&search.server)?);
+        let (tool, agent) = (list(&search.tool)?, list(&search.agent_patterns()?)?);
+        // The column holds a JSON array of strings: look for the element as a quoted string.
         let lease = match &filter.lease {
             Some(l) => Some(like_contains(&serde_json::to_string(&l.0)?)),
             None => None,
@@ -1588,11 +1600,11 @@ impl AuditChainsIn for SqliteAudit {
                         &kinds,
                         &decision,
                         &filter.reason,
-                        &filter.subject,
+                        &subject,
                         &agent,
                         &lease,
-                        &filter.server,
-                        &filter.tool,
+                        &server,
+                        &tool,
                         &filter.chain_id,
                         &since,
                         &until,
@@ -1608,7 +1620,7 @@ impl AuditChainsIn for SqliteAudit {
                     Order::Ascending => lo = seq + 1,
                     Order::Descending => hi = seq - 1,
                 }
-                if filter.matches(&entry.record) {
+                if search.matches(&entry.record) {
                     out.push(entry);
                     if out.len() == limit {
                         return Ok(out);
@@ -1648,10 +1660,12 @@ impl AuditChainsIn for SqliteAudit {
         tool: &str,
         decision: &attenuo_core::Decision,
     ) -> Result<Option<AuditEntry>, AuditError> {
-        tenant_chain(tenant)?;
+        let chain = tenant_chain(tenant)?;
         let Ok(after) = i64::try_from(after) else {
             return Ok(None);
         };
+        let tools = self.inner.sealing.stored_as(&chain, TagField::Tool, tool)?;
+        let tools = serde_json::to_string(&tools)?;
         let conn = self.read_conn()?;
         let found = query_entries(
             &conn,
@@ -1659,7 +1673,7 @@ impl AuditChainsIn for SqliteAudit {
             &[
                 &tenant.as_str(),
                 &kind.as_str(),
-                &tool,
+                &tools,
                 &decision.as_str(),
                 &after,
             ],
@@ -1712,11 +1726,12 @@ macro_rules! matching {
              AND (?4 IS NULL OR kind IN (SELECT value FROM json_each(?4))) \
              AND (?5 IS NULL OR decision = ?5) \
              AND (?6 IS NULL OR reason = ?6) \
-             AND (?7 IS NULL OR originating_subject = ?7) \
-             AND (?8 IS NULL OR agents LIKE ?8 ESCAPE '\\') \
+             AND (?7 IS NULL OR originating_subject IN (SELECT value FROM json_each(?7))) \
+             AND (?8 IS NULL OR EXISTS (SELECT 1 FROM json_each(?8) p \
+                  WHERE agents LIKE p.value ESCAPE '\\')) \
              AND (?9 IS NULL OR leases LIKE ?9 ESCAPE '\\') \
-             AND (?10 IS NULL OR server = ?10) \
-             AND (?11 IS NULL OR tool = ?11) \
+             AND (?10 IS NULL OR server IN (SELECT value FROM json_each(?10))) \
+             AND (?11 IS NULL OR tool IN (SELECT value FROM json_each(?11))) \
              AND (?12 IS NULL OR chain_id = ?12) \
              AND (?13 IS NULL OR julianday(at) >= julianday(?13) - 1.0 / 86400) \
              AND (?14 IS NULL OR julianday(at) <= julianday(?14) + 1.0 / 86400) \
@@ -1742,8 +1757,8 @@ const BY_RECORD_ID: &str = concat!(
 const FIRST_AFTER: &str = concat!(
     "SELECT ",
     tenant_columns!(),
-    " FROM tenant_audit WHERE tenant = ?1 AND kind = ?2 AND tool = ?3 AND decision = ?4 \
-     AND seq > ?5 AND ",
+    " FROM tenant_audit WHERE tenant = ?1 AND kind = ?2 \
+     AND tool IN (SELECT value FROM json_each(?3)) AND decision = ?4 AND seq > ?5 AND ",
     tenant_retained!(),
     " ORDER BY seq LIMIT 1"
 );

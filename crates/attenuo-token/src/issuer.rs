@@ -720,12 +720,21 @@ impl TokenKey<'_> {
         Ok(ttl.min(left))
     }
 
-    /// The compact JWS of `claims` under `header`.
+    /// The compact JWS of `claims` under `header`, whose `typ` is one of
+    /// [`SIGNED_TYPES`](crate::jose::SIGNED_TYPES) (checked in debug builds).
     pub(crate) fn sign_jws<T: serde::Serialize>(
         &self,
         header: &Header,
         claims: &T,
     ) -> Result<String, TokenError> {
+        debug_assert!(
+            header
+                .typ
+                .as_deref()
+                .is_some_and(|t| crate::jose::SIGNED_TYPES.contains(&t)),
+            "the header `typ` {:?} is not in SIGNED_TYPES",
+            header.typ
+        );
         match self {
             Self::Authority(issuer) => issuer.sign_jws(header, claims),
             Self::Delegated { key, .. } => compact_jws(header, claims, |m| Ok(key.sign_raw(m))),

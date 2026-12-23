@@ -755,6 +755,8 @@ const CLASSES: &[(&str, &str, Fenced)] = {
         ("StoreRetention", "prune_run_state", Write),
         ("StoreRetention", "prune_user_windows", Write),
         ("LeaseTree", "get", Read),
+        ("LeaseTree", "rows", Read),
+        ("LeaseTree", "expires_at", Read),
         ("LeaseTree", "parents", Read),
         ("LeaseTree", "subtree", Read),
         ("NoticeOutbox", "outbox_insert", Write),
@@ -1227,6 +1229,8 @@ fn call(
             unit(s.prune_user_windows(&TenantId::default_tenant(), t, ret, 10))
         }
         ("LeaseTree", "get") => unit(LeaseTree::get(s, l)),
+        ("LeaseTree", "rows") => unit(s.rows(&[l])),
+        ("LeaseTree", "expires_at") => unit(s.expires_at(l)),
         ("LeaseTree", "parents") => unit(s.parents(&[l])),
         ("LeaseTree", "subtree") => unit(s.subtree(l, 10)),
         ("NoticeOutbox", "outbox_insert") => unit(s.outbox_insert(notice, t)),

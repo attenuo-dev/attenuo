@@ -2,8 +2,11 @@
 //! transaction held open (`hold`) and a wait on `pg_locks` (`wait_blocked`): every test here
 //! fails when the lock or the read it guards is taken out.
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
+use attenuo_audit::seal::TagField;
+use attenuo_audit::value_seal::testing::TestSealing;
+use attenuo_audit::value_seal::TenantSealer;
 use attenuo_audit::{
     AuditError, ChargeOutcome, IssuedLease, LeaseRegistry, LeaseSelector, NewNotice, NoticeOutbox,
     PostgresLeaseStore, ReplayOutcome, ReplayStore, RunLimits,
@@ -203,6 +206,83 @@ fn a_child_issue_whose_parent_goes_takes_the_subject_lock() {
         );
         issued.unwrap();
     });
+}
+
+/// The user of an encrypted tenant is locked by the tag its rows hold, by an issue and by a
+/// revocation of the user alike, and never by its name: `pg_locks` shows a digest of what is
+/// locked.
+#[test]
+fn a_sealed_user_is_locked_by_its_tag_only() {
+    let Some(schema) = setup("a_sealed_user_is_locked_by_its_tag_only") else {
+        return;
+    };
+    let keys = Arc::new(TestSealing::default());
+    let sealed = || store(&schema).with_value_sealing(keys.clone());
+    let (s, s2, holder, w) = (sealed(), sealed(), store(&schema), store(&schema));
+    let tag = keys
+        .sealer("default")
+        .lookup_tags(TagField::Subject, "alice", true)
+        .unwrap()
+        .remove(0);
+    let lock =
+        |subject: &str| PostgresLeaseStore::lock_key(&schema.config.schema, "subject", &[subject]);
+    let user = LeaseSelector::Subject("alice".into());
+    for (n, (held, waits)) in [("alice", false), (tag.as_str(), true)]
+        .into_iter()
+        .enumerate()
+    {
+        std::thread::scope(|scope| {
+            let sql = format!("SELECT pg_advisory_xact_lock({})", lock(held));
+            let hold = hold(scope, &holder, sql, true);
+            let lease = format!("S{n}");
+            let (s, s2, user) = (&s, &s2, &user);
+            let issue = scope.spawn(move || s.register_issued(&issue(&lease, None)));
+            let revoke = scope.spawn(move || s2.revoke_selected(user, "left", t0()));
+            let done = || issue.is_finished() && revoke.is_finished();
+            let queued = eventually(|| w.lock_waiters(lock(held)).unwrap() == 2 || done());
+            let waited = queued && !done();
+            hold.finish();
+            issue.join().unwrap().unwrap();
+            revoke.join().unwrap().unwrap();
+            assert_eq!(waited, waits, "with the lock of `{held}` held");
+        });
+    }
+}
+
+/// A revocation by user locks the tag of the user under every index key of the tenant, not only
+/// under the newest: a lease that another process issues under any of them is ordered with it.
+#[test]
+fn a_revocation_by_user_locks_the_tag_of_every_index_key() {
+    let Some(schema) = setup("a_revocation_by_user_locks_the_tag_of_every_index_key") else {
+        return;
+    };
+    let keys = Arc::new(TestSealing::default());
+    let s = store(&schema).with_value_sealing(keys.clone());
+    let (holder, w) = (store(&schema), store(&schema));
+    let sealer = keys.sealer("default");
+    sealer.rotate_index();
+    sealer.rotate_index();
+    let tags = sealer
+        .lookup_tags(TagField::Subject, "alice", true)
+        .unwrap();
+    assert_eq!(tags.len(), 3);
+    let user = LeaseSelector::Subject("alice".into());
+    for (n, tag) in tags.iter().enumerate() {
+        // A lease to revoke each time, under the newest key.
+        s.register_issued(&issue(&format!("T{n}"), None)).unwrap();
+        let key = PostgresLeaseStore::lock_key(&schema.config.schema, "subject", &[tag]);
+        std::thread::scope(|scope| {
+            let sql = format!("SELECT pg_advisory_xact_lock({key})");
+            let hold = hold(scope, &holder, sql, true);
+            let revoke = scope.spawn(|| s.revoke_selected(&user, "left", t0()));
+            let waited = eventually(|| w.lock_waiters(key).unwrap() == 1 || revoke.is_finished())
+                && !revoke.is_finished();
+            hold.finish();
+            let out = revoke.join().unwrap().unwrap();
+            assert!(waited, "the tag under index key {} is not locked", n + 1);
+            assert_eq!(out.revoked, [id(&format!("T{n}"))]);
+        });
+    }
 }
 
 /// A root row that is deleted and made again while it is being locked is not taken as locked:

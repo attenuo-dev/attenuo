@@ -35,6 +35,13 @@
 //! no log shows a grant that was never made. The follow-ups are best effort: one that cannot
 //! be written is logged.
 //!
+//! **A tenant that lost its keys.** The chain of a tenant that is held, or that was disabled or
+//! removed, takes no record of the server's
+//! ([`crate::tenancy::key_reload::chain_takes_no_record`]). The access asks right before the
+//! tenant's record: with no keys by then the tenant is one that is not served, and nothing is
+//! written in either chain. It asks again before each follow-up `deny` in the tenant's chain:
+//! with no keys by then the `deny` goes in the platform's chain only.
+//!
 //! **Where the grant lives.** In the memory of the node that answered, which is the leader
 //! (the route is leader-only), held by the credential that asked
 //! ([`crate::operators::AccessGrants`]).
@@ -42,6 +49,7 @@
 use std::sync::Arc;
 
 use attenuo_core::{Decision, TenantId};
+use attenuo_token::subject::is_invisible;
 use axum::extract::State;
 use axum::{Extension, Json};
 use serde::Deserialize;
@@ -71,53 +79,9 @@ pub(crate) struct AccessBody {
     pub(crate) reason: String,
 }
 
-/// The characters a reason may not hold besides the controls, as inclusive ranges: every
-/// character of the general categories Cf (format), Zl (line separator) and Zp (paragraph
-/// separator) as of Unicode 15.1, and the characters that show nothing although they are not
-/// format characters (the combining grapheme joiner, the Hangul fillers, the Khmer inherent
-/// vowels, the blank braille pattern, the object replacement character, the variation
-/// selectors).
-const INVISIBLE: &[(char, char)] = &[
-    ('\u{00AD}', '\u{00AD}'),   // Cf: soft hyphen
-    ('\u{034F}', '\u{034F}'),   // combining grapheme joiner
-    ('\u{0600}', '\u{0605}'),   // Cf: Arabic number signs
-    ('\u{061C}', '\u{061C}'),   // Cf: Arabic letter mark
-    ('\u{06DD}', '\u{06DD}'),   // Cf: Arabic end of ayah
-    ('\u{070F}', '\u{070F}'),   // Cf: Syriac abbreviation mark
-    ('\u{0890}', '\u{0891}'),   // Cf: Arabic pound and piastre marks above
-    ('\u{08E2}', '\u{08E2}'),   // Cf: Arabic disputed end of ayah
-    ('\u{115F}', '\u{1160}'),   // Hangul choseong and jungseong fillers
-    ('\u{17B4}', '\u{17B5}'),   // Khmer inherent vowels
-    ('\u{180B}', '\u{180F}'),   // Mongolian variation selectors and vowel separator (Cf)
-    ('\u{200B}', '\u{200F}'),   // Cf: zero-width characters, direction marks
-    ('\u{2028}', '\u{2029}'),   // Zl, Zp: line and paragraph separators
-    ('\u{202A}', '\u{202E}'),   // Cf: embeddings, overrides
-    ('\u{2060}', '\u{2064}'),   // Cf: word joiner, invisible operators
-    ('\u{2066}', '\u{206F}'),   // Cf: isolates, deprecated format characters
-    ('\u{2800}', '\u{2800}'),   // blank braille pattern
-    ('\u{3164}', '\u{3164}'),   // Hangul filler
-    ('\u{FE00}', '\u{FE0F}'),   // variation selectors
-    ('\u{FEFF}', '\u{FEFF}'),   // Cf: byte order mark
-    ('\u{FFA0}', '\u{FFA0}'),   // halfwidth Hangul filler
-    ('\u{FFF9}', '\u{FFFB}'),   // Cf: interlinear annotation
-    ('\u{FFFC}', '\u{FFFC}'),   // object replacement character
-    ('\u{110BD}', '\u{110BD}'), // Cf: Kaithi number sign
-    ('\u{110CD}', '\u{110CD}'), // Cf: Kaithi number sign above
-    ('\u{13430}', '\u{1343F}'), // Cf: Egyptian hieroglyph format controls
-    ('\u{1BCA0}', '\u{1BCA3}'), // Cf: shorthand format controls
-    ('\u{1D173}', '\u{1D17A}'), // Cf: musical symbol format controls
-    ('\u{E0000}', '\u{E007F}'), // tags (Cf), with the unassigned rest of the block
-    ('\u{E0100}', '\u{E01EF}'), // variation selectors supplement
-];
-
-/// Whether `c` is one of [`INVISIBLE`].
-pub(crate) fn is_invisible(c: char) -> bool {
-    INVISIBLE.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
-}
-
 /// Why `reason` is refused, if it is: blank, longer than [`MAX_REASON`] characters, or holding
 /// a control character or a character that changes how text around it reads without showing
-/// ([`INVISIBLE`]: format characters such as bidirectional controls and isolates, zero-width
+/// ([`is_invisible`]: format characters such as bidirectional controls and isolates, zero-width
 /// characters, the word joiner, the byte order mark, the soft hyphen and tags; line and
 /// paragraph separators; fillers and variation selectors), so that a reason shown later reads
 /// as it was written.
@@ -289,8 +253,9 @@ enum Granted {
 /// # Errors
 ///
 /// `404 tenant_unknown` for a segment that is not a tenant served here, or a tenant that a
-/// tenants reload changed, disabled or removed before the grant (its records are followed by a
-/// `deny` in each chain that holds one); when an operators reload removed or changed the credential, or it
+/// tenants reload changed, disabled or removed, or that lost its keys, before the grant (its
+/// records are followed by a `deny` in each chain that holds one, but nothing more is written in
+/// the chain of a tenant with no keys); when an operators reload removed or changed the credential, or it
 /// expired, before the grant, the answer a request with it would get now (the same
 /// follow-ups); `400 invalid_request`
 /// for a body that is not `{"reason"}` with a reason [`reason_problem`] accepts; `503
@@ -411,6 +376,28 @@ async fn access_of(
                     );
                 }
             };
+            // The chain of a tenant that has no keys by now takes no record. The default
+            // tenant is never held, and is not in the keyring.
+            let closed = || {
+                !t.is_default() && crate::tenancy::key_reload::chain_takes_no_record(s, t.as_str())
+            };
+            // The follow-up in the tenant's chain, which asks again.
+            let tenant_follow_up = || {
+                if closed() {
+                    tracing::warn!(
+                        tenant = %t,
+                        "the tenant lost its keys while an access to it was recorded: its chain \
+                         gets no follow-up deny, and no access was granted"
+                    );
+                } else {
+                    follow_up(&tenant_chain);
+                }
+            };
+            #[cfg(test)]
+            hooks::before_tenant_append(s, t.as_str());
+            if closed() {
+                return Err(crate::tenancy::routes::tenant_unknown());
+            }
             // The tenant's own chain first: the tenant sees the access in its log.
             let first = record(
                 Decision::Allow,
@@ -421,7 +408,7 @@ async fn access_of(
             // follow-up `deny` there too, as an allowed record of each chain does.
             if let Err(e) = append(&tenant_chain, first) {
                 if follow_ups(Some(&e), None).0 {
-                    follow_up(&tenant_chain);
+                    tenant_follow_up();
                 }
                 return Err(refused(e));
             }
@@ -437,7 +424,7 @@ async fn access_of(
                 if let Err(e) = append(&platform, second) {
                     let (tenant_too, platform_too) = follow_ups(None, Some(&e));
                     if tenant_too {
-                        follow_up(&tenant_chain);
+                        tenant_follow_up();
                     }
                     if platform_too {
                         follow_up(&platform);
@@ -447,9 +434,9 @@ async fn access_of(
             }
             // The grant changes what this node enforces: only in the term that wrote the
             // records, and only for the tenant as it was checked, until the end the records
-            // carry. Refused, both chains get their `deny`.
+            // carry. Refused, both chains get their `deny`, the tenant's only while it has keys.
             if let Err(e) = grant(s, &who, &t, mark, until, now) {
-                follow_up(&tenant_chain);
+                tenant_follow_up();
                 if two {
                     follow_up(&platform);
                 }
@@ -472,19 +459,48 @@ async fn access_of(
     })))
 }
 
-/// Tests: a hook run just before the platform chain's append of an access to a tenant.
+/// Tests: hooks run just before each chain's append of an access to a tenant.
 #[cfg(test)]
 pub(crate) mod hooks {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
     type Hook = Box<dyn FnOnce() + Send>;
-
     /// By the state's address and the tenant's name: tests run side by side.
-    static BEFORE_PLATFORM: Mutex<BTreeMap<(usize, String), Hook>> = Mutex::new(BTreeMap::new());
+    type Hooks = Mutex<BTreeMap<(usize, String), Hook>>;
+
+    static BEFORE_TENANT: Hooks = Mutex::new(BTreeMap::new());
+    static BEFORE_PLATFORM: Hooks = Mutex::new(BTreeMap::new());
 
     fn key(state: &crate::AppState, tenant: &str) -> (usize, String) {
         (std::ptr::from_ref(state) as usize, tenant.to_owned())
+    }
+
+    fn set(hooks: &Hooks, key: (usize, String), f: Hook) {
+        hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, f);
+    }
+
+    fn run(hooks: &Hooks, key: &(usize, String)) {
+        let hook = hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key);
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
+    /// Run `f` once, in the next access to `tenant` on `state`, just before it asks whether the
+    /// tenant's chain takes its first record.
+    pub(crate) fn on_tenant_append(
+        state: &crate::AppState,
+        tenant: &str,
+        f: impl FnOnce() + Send + 'static,
+    ) {
+        set(&BEFORE_TENANT, key(state, tenant), Box::new(f));
     }
 
     /// Run `f` once, just before `state`'s platform chain append of the next access to
@@ -494,20 +510,15 @@ pub(crate) mod hooks {
         tenant: &str,
         f: impl FnOnce() + Send + 'static,
     ) {
-        BEFORE_PLATFORM
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key(state, tenant), Box::new(f));
+        set(&BEFORE_PLATFORM, key(state, tenant), Box::new(f));
+    }
+
+    pub(super) fn before_tenant_append(state: &crate::AppState, tenant: &str) {
+        run(&BEFORE_TENANT, &key(state, tenant));
     }
 
     pub(super) fn before_platform_append(state: &crate::AppState, tenant: &str) {
-        let hook = BEFORE_PLATFORM
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&key(state, tenant));
-        if let Some(f) = hook {
-            f();
-        }
+        run(&BEFORE_PLATFORM, &key(state, tenant));
     }
 }
 

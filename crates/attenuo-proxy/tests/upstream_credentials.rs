@@ -373,6 +373,34 @@ async fn a_credential_resolved_for_another_url_is_never_sent() {
     assert!(values(&requests, "authorization").is_empty());
 }
 
+/// An upstream that takes a user's own credential is not mounted, also when a shared one was
+/// resolved for it: the shared one never stands in for the user's (ADR-0046).
+#[tokio::test]
+async fn a_shared_credential_never_stands_in_for_a_users_own() {
+    let fake = FakeMcpServer::new(&["read_file"]);
+    let up = fake.spawn().await.unwrap();
+    let url = up.url("/mcp");
+    for resolved in [Some(url.as_str()), None] {
+        let mut credentials = UpstreamCredentials::new();
+        if let Some(url) = resolved {
+            credentials.insert(
+                SERVER,
+                UpstreamCredential::new(CredentialKind::Bearer, None, SECRET, url).unwrap(),
+            );
+        }
+        let credential = CredentialConfig::new(CredentialKind::UserExchange);
+        let config = ProxyConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            vec![UpstreamConfig::new(SERVER, &url).with_credential(credential)],
+        )
+        .with_credentials(credentials);
+        let proxy = spawn(config, authorizer()).await;
+        let resp = post(&proxy, call(1, "read_file"), &[]).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+    assert!(fake.recorded_requests().is_empty());
+}
+
 #[test]
 fn the_configs_debug_never_shows_the_secret() {
     let config = config(

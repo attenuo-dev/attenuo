@@ -2,9 +2,10 @@
 //! (ADR-0035).
 //!
 //! An [`ExternalSigner`] knows its public key and signs bytes. [`crate::Issuer::with_external_signer`]
-//! builds an issuer on one; it then signs tokens, the originating-user block, approval tokens
-//! and detached signatures (audit checkpoints and anchors) by asking the signer, and checks
-//! every signature it gets back against the public key before using it. A signer that answers
+//! builds an issuer on one; it then signs tokens, the originating-user block, approval tokens,
+//! statements for a token broker ([`crate::user_statement`]) and detached signatures (audit
+//! checkpoints and anchors) by asking the signer, and checks every signature it gets back
+//! against the public key before using it. A signer that answers
 //! with a signature that does not verify is an error ([`SignerErrorKind::BadSignature`]), never
 //! a token.
 //!
@@ -33,8 +34,9 @@ use crate::keys::{PublicKey, SigningKey};
 /// The issuer signs a checkpoint, an anchor and every other signature of a
 /// [`crate::DetachedSigner`] as [`SignatureClass::Audit`], the certificates of delegated keys
 /// too ([`crate::Issuer::certify`]), and everything else (tokens, the
-/// originating-user signature, approval tokens, the self-test, the secret material) as
-/// [`SignatureClass::Token`]. A signature whose class nobody states counts as `Token`.
+/// originating-user signature, approval tokens, user statements, the self-test, the secret
+/// material) as [`SignatureClass::Token`]. A signature whose class nobody states counts as
+/// `Token`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignatureClass {
     /// The audit log's own signatures: checkpoints, prune anchors and the records that say

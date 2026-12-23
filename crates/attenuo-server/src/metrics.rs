@@ -1899,7 +1899,8 @@ impl Metrics {
             &mut out,
             "audit_checkpoint_signer_latched",
             "1 once the audit checkpoint signer found a row this process committed changed \
-             before its checkpoint was signed: it signs nothing more until a restart.",
+             before its checkpoint was signed, or a sealed one this server cannot have \
+             written: it signs nothing more until a restart.",
             "gauge",
         );
         let _ = writeln!(

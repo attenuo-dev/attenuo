@@ -45,6 +45,7 @@ pub mod lease;
 pub mod log;
 pub mod memory;
 pub mod names;
+mod opening;
 pub mod pending;
 #[cfg(feature = "postgres")]
 pub mod postgres;
@@ -55,7 +56,9 @@ pub mod record_seal;
 pub mod replay;
 pub mod scoped;
 pub mod seal;
+mod sealed_approvals;
 pub mod sealed_log;
+mod sealed_rows;
 pub mod shipped;
 pub mod spans;
 pub mod sqlite;
@@ -79,8 +82,9 @@ pub use chain::{
     IMPORTED_HEAD_MAX,
 };
 pub use chain_share::{
-    is_tenant_share, BackgroundJob, ChainShare, ChainShares, JobConnections, ShareHold, CHAIN_BUSY,
-    CONNECTIONS_FULL, QUOTA_BUSY, SHARE_FULL,
+    is_load, is_tenant_share, key_step, platform_work, BackgroundJob, ChainShare, ChainShares,
+    JobConnections, ShareHold, CHAIN_BUSY, CONNECTIONS_FULL, KEY_STEP_TRIES, QUOTA_BUSY,
+    SHARE_FULL,
 };
 pub use chains::{tenant_chain, AuditChainsIn, ChainImport};
 pub use checkpoint::{
@@ -115,8 +119,8 @@ pub use key_rows::{valid_node_id, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn}
 pub use lease::IssuedRecords;
 pub use lease::{
     approval_last_touched, lease_end, run_state_prunable, session_prunable, tree_prunable,
-    IssuedLease, LeaseNode, LeasePrune, LeaseSelector, LeaseStatus, LeaseSubtree, MemoryLeaseStore,
-    RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
+    IssuedLease, LeaseNode, LeasePrune, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree,
+    MemoryLeaseStore, RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
 };
 pub use log::{
     canonical_record_json, check_format_gate, compute_entry_hash, entry_hash_from_json,

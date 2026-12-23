@@ -10,11 +10,11 @@
 use std::sync::Arc;
 
 use attenuo_audit::record_seal::{ReadyRecordSealer, RecordSealer};
-use attenuo_audit::seal::RecordEnvelope;
+use attenuo_audit::seal::{RecordEnvelope, TagField};
 use attenuo_audit::AuditError;
 use attenuo_core::DecisionRecord;
 
-use super::ring::{KeyRing, ReadyKeys};
+use super::ring::{KeyRing, ReadyKeys, RingError};
 use super::sealer::{fault, RingSealer};
 
 /// The keys got ready, with the ring that uses them.
@@ -23,12 +23,32 @@ struct ReadyRecords {
     keys: ReadyKeys,
 }
 
+fn not_opened(ring: &KeyRing, envelope: &RecordEnvelope, e: RingError) -> AuditError {
+    let key = &envelope.header().dek;
+    fault(
+        ring.tenant(),
+        format_args!("an audit record under key `{key}`"),
+        e,
+    )
+}
+
 impl RecordSealer for RingSealer {
     fn prepare(&self) -> Result<Arc<dyn ReadyRecordSealer>, AuditError> {
         Ok(Arc::new(ReadyRecords {
             ring: self.ring.clone(),
             keys: self.ready_keys()?,
         }))
+    }
+
+    fn open(&self, envelope: &RecordEnvelope) -> Result<DecisionRecord, AuditError> {
+        let opened = self.ring.open_record(envelope);
+        opened.map_err(|e| not_opened(&self.ring, envelope, e))
+    }
+
+    fn record_tags(&self, field: TagField, value: &str) -> Result<Vec<String>, AuditError> {
+        self.ring
+            .lookup_tags(field, value, true)
+            .map_err(|e| fault(self.ring.tenant(), "a search of the audit log by tag", e))
     }
 }
 
@@ -43,5 +63,10 @@ impl ReadyRecordSealer for ReadyRecords {
                     e,
                 )
             })
+    }
+
+    fn open(&self, envelope: &RecordEnvelope) -> Result<DecisionRecord, AuditError> {
+        let opened = self.ring.open_record_ready(&self.keys, envelope);
+        opened.map_err(|e| not_opened(&self.ring, envelope, e))
     }
 }

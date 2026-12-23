@@ -5,8 +5,10 @@ use rusqlite::{params, Connection, Row};
 use time::OffsetDateTime;
 
 use super::parse_time;
-use crate::approval::{Approval, ApprovalMethod, ApprovalState, Approver};
+use crate::approval::ApprovalState;
 use crate::error::AuditError;
+use crate::sealed_approvals::ApprovalRow;
+use crate::value_seal::ApprovalCells;
 
 /// Columns of an approval row, in the order [`approval_from_row`] reads them.
 pub(super) const APPROVAL_COLUMNS: &str =
@@ -17,40 +19,33 @@ pub(super) const APPROVAL_COLUMNS: &str =
 /// How many columns [`APPROVAL_COLUMNS`] names: the index of a column selected after them.
 pub(super) const APPROVAL_COLUMN_COUNT: usize = 20;
 
-pub(super) fn approval_from_row(r: &Row<'_>) -> Result<Approval, AuditError> {
+pub(super) fn approval_from_row(r: &Row<'_>) -> Result<ApprovalRow, AuditError> {
     let text = |i: usize| -> Result<String, AuditError> { Ok(r.get::<_, String>(i)?) };
     let opt =
         |i: usize| -> Result<Option<String>, AuditError> { Ok(r.get::<_, Option<String>>(i)?) };
-    let approver = match (opt(13)?, opt(14)?) {
-        (Some(subject), Some(method)) => Some(Approver {
-            subject,
-            method: ApprovalMethod::parse(&method)?,
-        }),
-        _ => None,
-    };
-    Ok(Approval {
+    Ok(ApprovalRow {
         id: text(0)?,
         chain_id: LeaseId(text(1)?),
         lease: LeaseId(text(2)?),
-        call_hash: text(3)?,
-        server: text(4)?,
-        tool: text(5)?,
-        arguments: serde_json::from_str(&text(6)?)?,
-        labels: serde_json::from_str(&text(7)?)?,
         decision_id: text(8)?,
-        chain: serde_json::from_str(&text(9)?)?,
         created_at: parse_time(&text(10)?)?,
         expires_at: parse_time(&text(11)?)?,
         state: ApprovalState::parse(&text(12)?)?,
-        approver,
+        approver_method: opt(14)?,
         decided_at: opt(15)?.as_deref().map(parse_time).transpose()?,
         consumed_by: opt(16)?,
         jkt: opt(17)?,
-        untrusted_args: match opt(18)? {
-            Some(json) => serde_json::from_str(&json)?,
-            None => Vec::new(),
-        },
         x5t_s256: opt(19)?,
+        cells: ApprovalCells {
+            call_hash: text(3)?,
+            server: text(4)?,
+            tool: text(5)?,
+            arguments: text(6)?,
+            labels: text(7)?,
+            chain: text(9)?,
+            untrusted_args: opt(18)?,
+            approver_subject: opt(13)?,
+        },
     })
 }
 
@@ -58,7 +53,7 @@ pub(super) fn approval_in(
     conn: &Connection,
     t: &str,
     id: &str,
-) -> Result<Option<Approval>, AuditError> {
+) -> Result<Option<ApprovalRow>, AuditError> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE id = ?1 AND tenant = ?2"
     ))?;
@@ -69,20 +64,43 @@ pub(super) fn approval_in(
     }
 }
 
-/// Approvals of one run for one call hash in one state. Expiry is compared in Rust: the
-/// stored times are RFC 3339 text, which does not sort as time across offsets.
+/// Approvals of one run in one state whose `call_hash` is one of `calls`, the values it can
+/// have for one call. Expiry is compared in Rust: the stored times are RFC 3339 text, which
+/// does not sort as time across offsets.
 pub(super) fn approvals_for_call(
     conn: &Connection,
     t: &str,
     chain_id: &LeaseId,
-    call_hash: &str,
+    calls: &[String],
     state: ApprovalState,
-) -> Result<Vec<Approval>, AuditError> {
+) -> Result<Vec<ApprovalRow>, AuditError> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {APPROVAL_COLUMNS} FROM approvals \
          WHERE chain_id = ?1 AND call_hash = ?2 AND state = ?3 AND tenant = ?4"
     ))?;
-    let mut rows = stmt.query(params![chain_id.0, call_hash, state.as_str(), t])?;
+    let mut out = Vec::new();
+    for call_hash in calls {
+        let mut rows = stmt.query(params![chain_id.0, call_hash, state.as_str(), t])?;
+        while let Some(r) = rows.next()? {
+            out.push(approval_from_row(r)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Approvals of one run in one state, for any call: what an encrypted tenant's write reads
+/// before it uses a key.
+pub(super) fn approvals_of_run(
+    conn: &Connection,
+    t: &str,
+    chain_id: &LeaseId,
+    state: ApprovalState,
+) -> Result<Vec<ApprovalRow>, AuditError> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {APPROVAL_COLUMNS} FROM approvals \
+         WHERE chain_id = ?1 AND state = ?2 AND +tenant = ?3 ORDER BY position"
+    ))?;
+    let mut rows = stmt.query(params![chain_id.0, state.as_str(), t])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
         out.push(approval_from_row(r)?);

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use attenuo_core::{Capability, CapabilitySet};
 use attenuo_policy::{AnnotationImport, ToolAttrs, ToolCatalog, UnknownTools};
 use attenuo_proxy::UpstreamConfig;
-use attenuo_token::MayAct;
+use attenuo_token::{MayAct, UserKeyClaim};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -24,6 +24,7 @@ mod overrides;
 mod pkcs11;
 mod store;
 mod tenancy;
+mod token_brokers;
 
 pub use console_oidc::{
     check_roles, claim_name_ok, roles_from_toml, CheckedOidc, ConsoleOidcSection,
@@ -44,6 +45,10 @@ pub use tenancy::{
     default_shares_fit, share_part, tenants_total, DefaultSplit, ExplicitShares, ReuseName,
     TenancySection, TenancyVaultSection, TenantCaps, TenantOverride, TenantTotals, TenantVaultKey,
     Unfit, DEFAULT_MAX_POLICY_BYTES, DEFAULT_TENANT_AUDIT_QUEUE, MAX_KEY_PREFIX, MAX_POLICY_BYTES,
+};
+pub(crate) use token_brokers::check_exchange_keys;
+pub use token_brokers::{
+    BrokerClientAuth, BrokerGrant, TokenBroker, DEFAULT_MAX_CACHE_SECONDS, MAX_CACHE_SECONDS_RANGE,
 };
 
 /// Environment variable that names the config file when `--config` is not given.
@@ -191,6 +196,12 @@ pub struct Config {
     /// when empty, so the section digests of a config without it are as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wag_issuers: Vec<WagIssuerConfig>,
+    /// `[[token_brokers]]`: token endpoints of the company that give a user's own token for an
+    /// upstream (ADR-0046). See [`TokenBroker`]. Checked, and then refused at start until a
+    /// later release accepts them ([`Config::refuse_user_credentials_at_start`]). Never
+    /// serialized when empty, so the section digests of a config without it are as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub token_brokers: Vec<TokenBroker>,
     /// Agents (OAuth clients) that may present user credentials at `POST /token`. When empty,
     /// every IdP intake request is rejected with `invalid_client`.
     #[serde(default)]
@@ -3662,6 +3673,12 @@ pub struct IdpConfig {
     /// to start. Approval ID tokens (`[approvals]`) are not affected (SR-122).
     #[serde(default = "default_idp_credentials")]
     pub credentials: Vec<IdpCredential>,
+    /// Which claim tells this provider's users apart at a `[[token_brokers]]` entry
+    /// (ADR-0046): `"sub"` (what is used when this is unset) or `"oid"`, which must then be in
+    /// [`attribute_claims`](Self::attribute_claims). Refused at start until a later release
+    /// accepts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_key_claim: Option<UserKeyClaim>,
 }
 
 /// A credential kind an `[[idps]] credentials` list names. The names are the ones the audit

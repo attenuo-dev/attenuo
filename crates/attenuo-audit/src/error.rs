@@ -185,20 +185,23 @@ pub enum AuditError {
     /// after the entries commit, so an append fails with this only when the log is at its tail
     /// bound ([`ordinary_tail_limit`](crate::ordinary_tail_limit),
     /// [`slack_tail_limit`](crate::slack_tail_limit)) and the signer could not catch up: that
-    /// record is not written (fail closed). A prune that cannot sign writes nothing.
+    /// record is not written (fail closed). A prune that cannot sign prunes nothing.
     #[error("checkpoint not signed: {0}")]
     Signer(attenuo_token::SignerError),
-    /// The audit row at `seq`, which this process committed, was found changed (or deleted
-    /// with no verified prune anchor over it) before a checkpoint this process stored covered
-    /// it: something wrote to the database file. The store is latched until the process
-    /// restarts: no checkpoint at or past that row is signed and no prune runs. The append
-    /// batch or prune that found it writes nothing, and every record of that batch fails with
-    /// this error. Later appends go on to the bound of unsigned entries, and one refused there
-    /// fails with this error too. A restart trusts the file as it is, so compare it with a
-    /// copy kept off the host and restore it first.
+    /// The audit row at `seq` is not one this process may sign over. It committed the row and
+    /// found it changed (or deleted with no verified prune anchor over it) before a checkpoint
+    /// this process stored covered it; or, in a chain whose records are sealed, the row is one
+    /// this server cannot have written there: a sealed one that does not open, a second one
+    /// with its record id, or a clear one such a chain does not take. Something else wrote to
+    /// the store. It is latched until the process restarts: no checkpoint at or past that row is
+    /// signed and no prune runs. The append batch or prune that found it writes nothing, and
+    /// every record of that batch fails with this error. Later appends go on to the bound of
+    /// unsigned entries, and one refused there fails with this error too. A restart trusts a
+    /// changed row as it is, so compare the store with a copy kept off the host and restore it
+    /// first.
     #[error(
-        "the audit row at seq {seq} is not the one this process committed there; no checkpoint \
-         or prune at or past it is made until the server restarts"
+        "the audit row at seq {seq} was changed, or not written by this server; no checkpoint or \
+         prune at or past it is made until the server restarts"
     )]
     SignerLatched {
         /// The row found changed.
@@ -351,8 +354,10 @@ pub enum AuditError {
         detail: String,
     },
     /// A value sealed under a customer-held key (ADR-0040) could not be written, read or
-    /// looked up. The operation changed nothing. No server reaches this yet: `[encryption]`
-    /// is refused at start.
+    /// looked up. The call changed nothing, but for a change unit that says it was applied
+    /// ([`ChangeFailed::applied`](crate::ChangeFailed::applied)). Without
+    /// customer-held keys only [`SealingFault::Refused`] is met, for a clear value that has the
+    /// form of a sealed one; with them no server runs yet: `[encryption]` is refused at start.
     #[error("sealed value: {kind}: {detail}")]
     Sealing {
         /// Why.
@@ -361,6 +366,13 @@ pub enum AuditError {
         /// envelope or key material: the text goes into logs and diagnostics.
         detail: String,
     },
+    /// A revocation revoked leases, or may have, and then failed with the error it holds: what it
+    /// revoked stays revoked, and other leases it was for may be active. The same revocation is
+    /// to be made again. A store answers this for a revocation by user of an encrypted tenant,
+    /// whose keys can go away between two passes (ADR-0040 section 6); the server, for any
+    /// revocation whose every try failed when one of them may have committed.
+    #[error("a revocation did not finish, and what it revoked stays revoked: {0}")]
+    RevokedInPart(#[source] Box<AuditError>),
 }
 
 impl AuditError {
@@ -370,6 +382,29 @@ impl AuditError {
     /// that is confirmed absent, which every other append error means (ADR-0037 section 10).
     pub fn may_be_in_log(&self) -> bool {
         matches!(self, AuditError::OutcomeUnknown { .. })
+    }
+
+    /// Whether a key of a sealed value cannot be used now ([`SealingFault::Unavailable`]) or was
+    /// withdrawn ([`SealingFault::Withdrawn`]), whatever the value is. A value that is itself
+    /// refused is not that.
+    pub fn is_key_unusable(&self) -> bool {
+        matches!(
+            self,
+            AuditError::Sealing {
+                kind: SealingFault::Unavailable | SealingFault::Withdrawn,
+                ..
+            }
+        )
+    }
+
+    /// This error, of a revocation that had revoked leases or may have
+    /// ([`AuditError::RevokedInPart`]).
+    #[must_use]
+    pub fn after_a_revocation(self) -> Self {
+        match self {
+            e @ AuditError::RevokedInPart(_) => e,
+            e => AuditError::RevokedInPart(Box::new(e)),
+        }
     }
 
     /// Whether the store refused the record for its content before writing anything
