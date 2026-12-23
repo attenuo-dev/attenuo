@@ -1,5 +1,6 @@
 //! A fake of HashiCorp Vault's Transit engine, over real HTTP (or HTTPS), for the
-//! `[issuer.vault]` tests (`vault_signer.rs`, ADR-0035).
+//! `[issuer.vault]` tests (`vault_signer.rs`, ADR-0035) and those of the key wrapper of
+//! `attenuo-kms` (ADR-0040), whose routes are in [`wrap`].
 //!
 //! It serves the two calls the signer makes, as the ADR records them:
 //!
@@ -8,14 +9,16 @@
 //! - `POST /v1/<mount>/sign/<key>` with `{"input": <base64>, "key_version": n}`:
 //!   `{"data": {"signature": "vault:v<n>:<base64 of the 64 bytes>", "key_version": n}}`.
 //!
-//! Both need `X-Vault-Token` to be the fake's token, else `403 {"errors": ["permission
-//! denied"]}`, and `X-Vault-Request: true`, else `412`, as a Vault Agent listener with
-//! `require_request_header` answers. The keys are made at start with `ring`, and the token is random: nothing
+//! Both need `X-Vault-Token` to be the fake's token, else `403` with the words Vault has for a
+//! token it does not know ([`wrap::WrapState::dead_token`]), and `X-Vault-Request: true`, else
+//! `412`, as a Vault Agent listener with `require_request_header` answers. The keys are made at start with `ring`, and the token is random: nothing
 //! secret is written in the source. [`Mode`] makes it fail in the ways the tests need. It runs
 //! on a thread and runtime of its own, so a test that blocks its own runtime (a server built
 //! inside an async test) cannot stall it.
 
 #![allow(dead_code)]
+
+pub mod wrap;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -108,6 +111,8 @@ struct State {
     missing_request_header: usize,
     /// Requests that followed a [`Mode::Redirect`].
     followed: usize,
+    /// The `aes256-gcm96` keys, for the key wrapper.
+    wrap: wrap::WrapState,
 }
 
 /// A running fake Vault. Dropping it stops it.
@@ -174,6 +179,7 @@ impl FakeVault {
             identity: false,
             missing_request_header: 0,
             followed: 0,
+            wrap: wrap::WrapState::default(),
         }));
         let signs = Arc::new(AtomicUsize::new(0));
         let reads = Arc::new(AtomicUsize::new(0));
@@ -348,12 +354,14 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let mut length = 0usize;
     let mut request_header = false;
     let mut host = String::new();
+    let mut namespace = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             match k.trim().to_ascii_lowercase().as_str() {
                 "x-vault-token" => token = Some(v.trim().to_owned()),
                 "content-length" => length = v.trim().parse().unwrap_or(0),
                 "x-vault-request" => request_header = v.trim() == "true",
+                "x-vault-namespace" => namespace = Some(v.trim().to_owned()),
                 "host" => host = v.trim().to_owned(),
                 _ => {}
             }
@@ -398,6 +406,49 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         let resp = format!(
             "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\n\
              Connection: close\r\n\r\n"
+        );
+        let _ = io.write_all(resp.as_bytes()).await;
+        let _ = io.shutdown().await;
+        return;
+    }
+    let fault = {
+        let mut st = state.lock().unwrap();
+        let (mount, key) = (st.mount.clone(), st.key.clone());
+        st.wrap.arrived(&mount, &key, &path, namespace)
+    };
+    let faulty = match fault {
+        None => None,
+        Some(wrap::Fault::Drop) => return,
+        Some(wrap::Fault::Slow(d)) => {
+            tokio::time::sleep(d).await;
+            None
+        }
+        Some(wrap::Fault::Held(gate)) => {
+            gate.acquire().await.expect("never closed").forget();
+            None
+        }
+        Some(wrap::Fault::DeadToken) => {
+            let (status, doc) = state.lock().unwrap().wrap.dead_token();
+            Some((status, doc.to_string()))
+        }
+        Some(wrap::Fault::Errors(status, texts)) => {
+            Some((status, json!({ "errors": texts }).to_string()))
+        }
+        Some(wrap::Fault::Raw(status, text)) => Some((status, text)),
+        Some(wrap::Fault::Echo(status)) => {
+            let sent = String::from_utf8_lossy(body);
+            let token = token.clone().unwrap_or_default();
+            // One text each, as the client cuts a long one.
+            let mut texts = vec![token];
+            texts.extend(sent.split('"').filter(|s| s.len() > 16).map(str::to_owned));
+            Some((status, json!({ "errors": texts }).to_string()))
+        }
+    };
+    if let Some((status, text)) = faulty {
+        let resp = format!(
+            "HTTP/1.1 {status} Fault\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{text}",
+            text.len()
         );
         let _ = io.write_all(resp.as_bytes()).await;
         let _ = io.shutdown().await;
@@ -463,9 +514,10 @@ fn answer(
     if let Mode::Status(s) = mode {
         return (s, json!({"errors": ["fake status"]}));
     }
-    let st = state.lock().unwrap();
+    let mut st = state.lock().unwrap();
+    let st = &mut *st;
     if token != Some(st.token.as_str()) {
-        return (403, json!({"errors": ["permission denied"]}));
+        return st.wrap.dead_token();
     }
     let keys_path = format!("/v1/{}/keys/{}", st.mount, st.key);
     let sign_path = format!("/v1/{}/sign/{}", st.mount, st.key);
@@ -543,7 +595,9 @@ fn answer(
             }}),
         );
     }
-    (404, json!({"errors": []}))
+    st.wrap
+        .answer(&st.mount, method, path, &st.token, body)
+        .unwrap_or_else(|| (404, json!({"errors": []})))
 }
 
 /// The *ring* crypto provider, as the server builds its TLS with. rustls deprecates the

@@ -580,6 +580,24 @@ fn the_server_name_attenuo_is_reserved() {
     cfg.check_server_names().unwrap();
 }
 
+/// The name of an upstream is its path `/mcp/<name>`: a server with two of one name does not
+/// start.
+#[tokio::test]
+async fn a_server_with_two_upstreams_of_one_name_does_not_start() {
+    let mut cfg = base_config();
+    cfg.upstreams = vec![
+        UpstreamConfig::new("github", "http://127.0.0.1:9/mcp"),
+        UpstreamConfig::new("github", "http://127.0.0.1:10/mcp"),
+    ];
+    let err = attenuo_server::build(&cfg).err().expect("must refuse");
+    assert_eq!(
+        err.to_string(),
+        "[[upstreams]]: the name `github` is listed twice"
+    );
+    cfg.upstreams[1].name = "jira".into();
+    let _ = attenuo_server::build(&cfg).unwrap();
+}
+
 /// SR-34: the server name `attenuo` was already reserved for upstreams; agents, PEPs and
 /// root grants may not use it as an agent id either.
 #[test]
