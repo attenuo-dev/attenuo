@@ -217,6 +217,9 @@ mod tests {
             (RvError::DeviceError, SignerErrorKind::Unavailable),
             (RvError::GeneralError, SignerErrorKind::Unavailable),
             (RvError::SessionCount, SignerErrorKind::Unavailable),
+            (RvError::UserNotLoggedIn, SignerErrorKind::Unavailable),
+            (RvError::SessionHandleInvalid, SignerErrorKind::Unavailable),
+            (RvError::KeyHandleInvalid, SignerErrorKind::Unavailable),
             (
                 RvError::VendorDefined(0x8000_0123),
                 SignerErrorKind::Unavailable,
@@ -259,8 +262,14 @@ mod tests {
             RvError::SessionClosed,
             RvError::UserNotLoggedIn,
             RvError::DeviceRemoved,
+            RvError::TokenNotPresent,
+            RvError::KeyHandleInvalid,
+            RvError::ObjectHandleInvalid,
+            RvError::OperationActive,
         ] {
             assert!(lost(rv), "{rv:?}");
+            // So that the core asks again.
+            assert_eq!(sign(rv).kind, SignerErrorKind::Unavailable, "{rv:?}");
         }
         for rv in [RvError::DeviceError, RvError::PinIncorrect] {
             assert!(!lost(rv), "{rv:?}");

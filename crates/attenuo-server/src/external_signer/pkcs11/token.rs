@@ -2,7 +2,6 @@
 //! makes them through `cryptoki`. The tests put an HSM in memory in its place (`fake`).
 
 use cryptoki::context::Pkcs11;
-use cryptoki::error::{Error, RvError};
 use cryptoki::mechanism::eddsa::{EddsaParams, EddsaSignatureScheme};
 use cryptoki::mechanism::Mechanism;
 use cryptoki::object::{
@@ -164,7 +163,7 @@ impl Session for cryptoki::session::Session {
             Flag::Local => AttributeType::Local,
             Flag::AlwaysAuthenticate => AttributeType::AlwaysAuthenticate,
         };
-        Ok(match one(self, object, kind)? {
+        Ok(match read(self, object, kind)? {
             Some(
                 Attribute::Sign(on)
                 | Attribute::Sensitive(on)
@@ -184,14 +183,14 @@ impl Session for cryptoki::session::Session {
             Field::EcParams => AttributeType::EcParams,
             Field::EcPoint => AttributeType::EcPoint,
         };
-        Ok(match one(self, object, kind)? {
+        Ok(match read(self, object, kind)? {
             Some(Attribute::Id(b) | Attribute::EcParams(b) | Attribute::EcPoint(b)) => Some(b),
             _ => None,
         })
     }
 
     fn edwards(&self, object: ObjectHandle) -> Result<Result<(), String>, Fault> {
-        Ok(match one(self, object, AttributeType::KeyType)? {
+        Ok(match read(self, object, AttributeType::KeyType)? {
             Some(Attribute::KeyType(KeyType::EC_EDWARDS)) => Ok(()),
             Some(Attribute::KeyType(other)) => Err(clean(&other.to_string())),
             _ => Err("not given".to_owned()),
@@ -205,28 +204,84 @@ impl Session for cryptoki::session::Session {
     }
 }
 
-/// One attribute, or `None` when the token does not give it.
-///
-/// `get_attributes` gives the module a buffer of zeroes for an attribute of a fixed size and
-/// takes `CKR_ATTRIBUTE_TYPE_INVALID` and `CKR_ATTRIBUTE_SENSITIVE` for an answer. A module that
-/// says so and leaves the length alone would have a missing attribute read as false, and
-/// `CKA_EXTRACTABLE` false is what a good key has. So the attribute's size is asked for first,
-/// each attribute alone, and one that is not there is never read.
-fn one(
+/// One attribute of `object`, or `None` when the token does not give it.
+fn read(
     session: &cryptoki::session::Session,
     object: ObjectHandle,
     kind: AttributeType,
 ) -> Result<Option<Attribute>, Fault> {
-    match session.get_attribute_info(object, &[kind])?.first() {
-        Some(AttributeInfo::Available(size)) if *size > 0 => {}
-        _ => return Ok(None),
+    one(
+        || {
+            let info = session.get_attribute_info(object, &[kind])?;
+            Ok(info.first().cloned())
+        },
+        || {
+            let got = session.get_attributes(object, &[kind])?;
+            Ok(got.into_iter().next())
+        },
+    )
+}
+
+/// The attribute that `value` gives, when `info` says before and after that the token has it.
+///
+/// `get_attributes` gives the module a buffer of zeroes for an attribute of a fixed size and
+/// takes `CKR_ATTRIBUTE_TYPE_INVALID` and `CKR_ATTRIBUTE_SENSITIVE` for an answer. A module that
+/// says so and leaves the length alone would have a missing attribute read as false, and
+/// `CKA_EXTRACTABLE` false is what a good key has. `cryptoki` keeps neither the code nor the
+/// length, so the value alone does not show it. Hence the size is asked for first, each
+/// attribute alone, and one that is not there is never read; and it is asked for again
+/// afterwards, for an attribute that the token began to withhold in between. A token that
+/// withholds it for the one call in the middle only is not noticed.
+fn one<T>(
+    info: impl Fn() -> Result<Option<AttributeInfo>, Fault>,
+    value: impl FnOnce() -> Result<Option<T>, Fault>,
+) -> Result<Option<T>, Fault> {
+    let there =
+        || info().map(|info| matches!(info, Some(AttributeInfo::Available(size)) if size > 0));
+    if !there()? {
+        return Ok(None);
     }
-    match session.get_attributes(object, &[kind]) {
-        Ok(got) => Ok(got.into_iter().next()),
-        // Gone or withheld between the two calls.
-        Err(Error::Pkcs11(RvError::AttributeSensitive | RvError::AttributeTypeInvalid, _)) => {
-            Ok(None)
+    let value = value()?;
+    Ok(if there()? { value } else { None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// What a token does not give is not read, since the reading would say `false`; and what it
+    /// began to withhold meanwhile is not believed.
+    #[test]
+    fn an_attribute_that_is_withheld_is_not_read_as_false() {
+        use AttributeInfo::{Available, Sensitive, TypeInvalid, Unavailable};
+        let cases = [
+            (vec![Available(1), Available(1)], Some(false), "iri"),
+            (vec![Available(1), Sensitive], None, "iri"),
+            (vec![Available(1), TypeInvalid], None, "iri"),
+            (vec![Sensitive], None, "i"),
+            (vec![TypeInvalid], None, "i"),
+            (vec![Unavailable], None, "i"),
+            (vec![Available(0)], None, "i"),
+        ];
+        for (answers, want, calls) in cases {
+            let what = format!("{answers:?}");
+            let answers = RefCell::new(answers.into_iter());
+            let made = RefCell::new(String::new());
+            let got = one(
+                || {
+                    made.borrow_mut().push('i');
+                    Ok(answers.borrow_mut().next())
+                },
+                || {
+                    made.borrow_mut().push('r');
+                    Ok(Some(false))
+                },
+            );
+            assert_eq!(got.unwrap(), want, "{what}");
+            assert_eq!(made.into_inner(), calls, "{what}");
         }
-        Err(e) => Err(e.into()),
+        let gone = || Err(Fault::Odd("gone".into()));
+        assert!(one(gone, || Ok(Some(false))).is_err());
     }
 }
