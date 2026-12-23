@@ -5,12 +5,13 @@ name: CI
 #   the docker compose demo (those two run on a pull request that changes their files); a pull
 #   request that only touches documentation (see the `changes` job) runs only the link check,
 #   and the getting-started check when it changes that guide.
-# - every push to main: the same, plus the nightly fuzz build and the docker compose demo.
+# - every push to main: the same, plus the nightly fuzz build and the docker compose demo, and
+#   without the macOS leg of the install script.
 # - weekly (Monday) and on manual dispatch: everything, including the macOS tests.
 # macOS minutes are billed at 10x on a private repository and the hosted macOS arm64 pool often
 # cannot start the job within 15 minutes, so macOS is weekly, not per push. The install script's
-# macOS leg follows the same rule: it runs on a pull request that changes the script or its
-# test, weekly and on manual dispatch, and not on a push to main.
+# macOS leg follows the same rule: it runs on a pull request that changes the script, its test
+# or this workflow, weekly and on manual dispatch, and not on a push to main.
 on:
   push:
     branches: [main]
@@ -484,7 +485,7 @@ jobs:
   # a real install of the published release 0.6.0 on this runner, and the binaries run.
   # A push to main runs the Linux leg only: a macOS job that the hosted pool does not start
   # within 15 minutes is cancelled, and `ci-ok` would then show main as failed for a change
-  # that broke nothing. The pull request that changes the script has run both legs.
+  # that broke nothing. A pull request that changes the script runs both legs.
   install-script:
     name: install script (${{ matrix.os }})
     needs: changes
