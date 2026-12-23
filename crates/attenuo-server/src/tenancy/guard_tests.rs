@@ -1838,6 +1838,7 @@ fn rename(f: &Fixture, tenant: &str, to: &str) {
 async fn a_tenant_whose_files_hang_fails_alone_at_a_tenants_reload() {
     let f = Fixture::new(Some(GUARD));
     let (_, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
     rename(&f, "alpha", "Alpha 2");
     rename(&f, "beta", "Beta 2");
     let release = hold_reads(&state, "tenant `alpha`", "the files of tenant `alpha`");
@@ -1851,7 +1852,8 @@ async fn a_tenant_whose_files_hang_fails_alone_at_a_tenants_reload() {
     );
     assert_eq!(display_name(&state, "alpha"), None, "it keeps what it had");
     assert_eq!(display_name(&state, "beta").as_deref(), Some("Beta 2"));
-    assert!(built(&state, "alpha").await.is_some(), "it is still served");
+    let served = built(&state, "alpha").await.expect("it is still served");
+    assert!(Arc::ptr_eq(&alpha, &served));
 
     // The lock is free while the read still hangs.
     let again = in_time(reload_tenants(&state)).await;
@@ -1973,7 +1975,7 @@ async fn a_tenant_whose_files_hang_does_not_hold_a_guard_reload() {
 }
 
 /// Each read of a tenant's policy reload has the limit: one that does not end answers
-/// `server_error` and names what was not read, is recorded as a `deny` in the tenant's chain,
+/// `server_error` (the server log says what was not read), is recorded as a `deny` in the tenant's chain,
 /// and leaves the tenant's engine and the lock as they were.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenants_policy_reload_whose_read_hangs_changes_nothing() {
@@ -2002,11 +2004,6 @@ async fn a_tenants_policy_reload_whose_read_hangs_changes_nothing() {
             .set_limit("tenant `alpha`", std::time::Duration::from_millis(300));
         let err = in_time(reload_tenant(&state, "alpha")).await.unwrap_err();
         assert_eq!(err.stable_code(), "server_error", "read {held}");
-        assert!(
-            err.detail.contains("the files of tenant `alpha`"),
-            "read {held}: {}",
-            err.detail
-        );
         let recorded = records_of(&alpha, crate::tenancy::policy_reload::TOOL);
         assert_eq!(recorded.len(), held + 1, "each refusal is recorded");
         let last = recorded.last().unwrap();
