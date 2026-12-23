@@ -3753,6 +3753,83 @@ async fn a_report_with_late_key_files_after_a_rotation_does_not_show_every_set_a
     assert!(report["drift"].as_array().unwrap().len() >= 5, "{report}");
 }
 
+/// The leader's keys in memory are the keys in force, so while its key files are late a record
+/// that none of them signed does not verify there: every set is drift, not null as on a
+/// standby. A keys reload that has written its record and not yet swapped its keys is no such
+/// case: the report waits for its swap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_with_late_key_files_says_that_a_record_does_not_verify() {
+    let Some(db) = Db::new("a_leader_with_late_key_files_says_that_a_record_does_not_verify").await
+    else {
+        return;
+    };
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let reads = &a.state().reload_reads;
+    reads.set_limit("cluster report: keys", Duration::from_millis(100));
+    let held = hold(a.state(), "cluster report: keys");
+    let plant = |row: &attenuo_audit::InForceRecord| {
+        db.admin
+            .execute_batch(&format!(
+                "INSERT INTO cluster_in_force (epoch, seq, node_id, digests, kid, signature, \
+                 recorded_at) VALUES (1, {}, '{}', '{}', '{}', 'AAAA', now())",
+                row.seq + 1,
+                row.node_id,
+                row.digests,
+                row.kid
+            ))
+            .unwrap();
+    };
+
+    // A keys reload between its record and its swap, under the lock it holds for both.
+    let (state, key) = (Arc::clone(a.state()), new_key());
+    let (term, epoch) = state.leadership.serving().expect("a serves");
+    let (recorded, record) = tokio::sync::oneshot::channel();
+    let reload = tokio::task::spawn_blocking(move || {
+        crate::cluster::Scope::run(Some(crate::cluster::Scope::Term { term, epoch }), || {
+            let _lock = state.leadership.in_force_lock.lock().unwrap();
+            let store = state.leadership.cluster_store().unwrap();
+            let digests = store.newest_in_force().unwrap().unwrap().digests;
+            let signer = key.detached_signer();
+            store.record_in_force(epoch, &digests, &signer).unwrap();
+            recorded.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            let new = crate::issuer_keys::IssuerKeys::new(key).unwrap();
+            let tenant = Arc::clone(state.tenants().default_tenant());
+            let swapped = state.leadership.change_memory(|c| tenant.keys.swap(new, c));
+            swapped.unwrap();
+        });
+    });
+    record.await.unwrap();
+    let report = ends(db.report_of(&a)).await;
+    assert_eq!(report["files"]["digests"]["keys"], "unchecked", "{report}");
+    assert_eq!(report["in_force_verified"], true, "{report}");
+    reload.await.unwrap();
+
+    let b = db.node_with_key_files("b").await;
+    assert_eq!(b.tick().await, Role::Standby);
+    b.state()
+        .reload_reads
+        .set_limit("cluster report: keys", Duration::from_millis(100));
+    let held_b = hold(b.state(), "cluster report: keys");
+    plant(&newest_in_force(&db).await);
+    for (node, verified) in [(&a, json!(false)), (&b, Value::Null)] {
+        let report = ends(db.report_of(node)).await;
+        assert_eq!(report["files"]["digests"]["keys"], "unchecked", "{report}");
+        assert_eq!(report["in_force_verified"], verified, "{report}");
+        let body = ends(route_of(node)).await;
+        assert_eq!(body["in_force"]["verified"], verified, "{body}");
+        assert_eq!(body["drift"], report["drift"], "{body}");
+        let drift = report["drift"].as_array().unwrap();
+        let named = |set: &str| drift.iter().any(|d| d == set);
+        for set in crate::cluster_status::SETS {
+            assert_eq!(named(set), verified == json!(false), "{set}: {report}");
+        }
+    }
+    drop((held, held_b));
+}
+
 /// What a report could not read is never taken as equal by a takeover: a standby whose tenant
 /// file differs shows no drift while its reports do not get the files, and its takeover, which
 /// reads them itself, is refused for that tenant.

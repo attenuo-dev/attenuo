@@ -3586,11 +3586,70 @@ async fn a_leader_signs_an_operator_in_to_the_console() {
     drop(state);
 }
 
+/// The sets whose drift gauge of `node` is 1, counted.
+fn drift_gauges(node: &Node) -> usize {
+    let counters = node.counters();
+    let gauges = counters.digest_drift.iter();
+    gauges
+        .filter(|g| g.load(std::sync::atomic::Ordering::SeqCst) == 1)
+        .count()
+}
+
+/// A node whose files cannot be read, or that a reload would refuse, would not take over: its
+/// own report names every set as drift and its gauges are 1, as `GET /admin/cluster` says. With
+/// no record of the digests in force there is nothing to differ from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_whose_files_are_in_error_reports_every_set_as_drift() {
+    let Some(db) = Db::new("a_node_whose_files_are_in_error_reports_every_set_as_drift").await
+    else {
+        return;
+    };
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    let shows = async |node: &Node, error: bool, drift: &[&str]| {
+        attenuo_server::cluster_status::report_now(node.state.as_ref().unwrap())
+            .await
+            .unwrap();
+        let v = cluster(node).await;
+        let id = node.state().leadership.node_id();
+        let rows = v["nodes"].as_array().unwrap();
+        let row = rows.iter().find(|n| n["node_id"].as_str() == id).unwrap();
+        for said in [&v, row] {
+            assert_eq!(said["files"]["error"].is_string(), error, "{v}");
+            assert_eq!(said["drift"], json!(drift), "{v}");
+        }
+        assert_eq!(drift_gauges(node), drift.len(), "{v}");
+        v["in_force"]["verified"].clone()
+    };
+    let (config, policies) = (db.path("attenuo.toml"), db.path("policies.cedar"));
+    let good = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, "not a config").unwrap();
+    assert_eq!(shows(&b, true, &[]).await, Value::Null);
+    std::fs::write(&config, &good).unwrap();
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    for node in [&a, &b] {
+        assert_eq!(shows(node, false, &[]).await, true);
+        // A file that a reload would refuse, then one that is gone.
+        std::fs::write(&config, "not a config").unwrap();
+        let sets = &attenuo_server::cluster_status::SETS;
+        assert_eq!(shows(node, true, sets).await, false);
+        std::fs::write(&config, &good).unwrap();
+        let text = std::fs::read_to_string(&policies).unwrap();
+        std::fs::remove_file(&policies).unwrap();
+        assert_eq!(shows(node, true, sets).await, false);
+        std::fs::write(&policies, text).unwrap();
+        assert_eq!(shows(node, false, &[]).await, true);
+    }
+}
+
 /// With the key in Vault (`[issuer.vault]`) a node does not read its keys for a report: the
 /// digests in force are checked with the keys in memory. The leader and a standby show them
 /// verified and no drift. After the leader took a new version of the key, the standby, whose
 /// memory has the old one, does not know whether they verify: null, and still only a set that
 /// differs is drift. Another key in the config file is no drift either: `keys` is `unchecked`.
+/// A record that no key signed is not null on the leader: it does not verify.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_the_key_in_vault_a_node_shows_no_drift_between_takeovers() {
     let Some(db) = Db::new("with_the_key_in_vault_a_node_shows_no_drift_between_takeovers").await
@@ -3648,12 +3707,8 @@ async fn with_the_key_in_vault_a_node_shows_no_drift_between_takeovers() {
         let id = node.state().leadership.node_id();
         let row = rows.iter().find(|n| n["node_id"].as_str() == id).unwrap();
         assert_eq!(row["drift"], drift, "{name}: {v}");
-        let gauges = &node.counters().digest_drift;
-        let set: usize = gauges
-            .iter()
-            .map(|g| g.load(std::sync::atomic::Ordering::SeqCst) as usize)
-            .sum();
-        assert_eq!(set, drift.as_array().unwrap().len(), "{name}");
+        let drift = drift.as_array().unwrap().len();
+        assert_eq!(drift_gauges(node), drift, "{name}");
     };
     shows(&a, "a", json!(true), json!([])).await;
     shows(&b, "b", json!(true), json!([])).await;
@@ -3690,24 +3745,55 @@ async fn with_the_key_in_vault_a_node_shows_no_drift_between_takeovers() {
     let flags = json!({"allow_drop_current": true, "allow_drop_audit_key": true});
     let (status, v) = reload(&a, "/admin/keys/reload", &flags).await;
     assert_eq!(status, StatusCode::OK, "{v}");
-    let ceiling = async |node: &Node| {
+    let ceiling = async |node: &Node, of: &str| {
         let v = cluster(node).await;
         let ceilings = v["key_ceilings"].as_array().unwrap();
-        assert_eq!(ceilings.len(), 1, "{v}");
-        assert_eq!(ceilings[0]["kid"], kid(1), "{v}");
-        ceilings[0]["verified"].clone()
+        let ceiling = ceilings.iter().find(|c| c["kid"] == of);
+        ceiling.unwrap_or_else(|| panic!("{v}"))["verified"].clone()
     };
-    assert_eq!(ceiling(&a).await, true);
-    assert_eq!(ceiling(&b).await, Value::Null);
+    assert_eq!(ceiling(&a, &kid(1)).await, true);
+    assert_eq!(ceiling(&b, &kid(1)).await, Value::Null);
 
     // The takeover reads the keys from Vault, and serves.
     let stalled = a.stall();
     db.run_out();
     assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    // It leads, but its takeover is not done: it still has the keys of a standby.
+    shows(&b, "b", Value::Null, json!([])).await;
     assert_eq!(b.ready().await, Some(2));
     shows(&b, "b", json!(true), json!([])).await;
-    assert_eq!(ceiling(&b).await, true);
+    assert_eq!(ceiling(&b, &kid(1)).await, true);
     drop(stalled);
+    while a.tick().await != Role::Standby {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    shows(&a, "a", json!(true), json!([])).await;
+
+    // A record and a ceiling that no key signed: on the leader, whose memory has the keys in
+    // force, they do not verify, and every set is drift. The standby does not know.
+    let row = newest_in_force(&db).await.unwrap();
+    let planted = attenuo_token::Issuer::public_key_id([7; 32]);
+    db.admin
+        .execute_batch(&format!(
+            "INSERT INTO cluster_in_force (epoch, seq, node_id, digests, kid, signature, \
+             recorded_at) VALUES ({}, {}, '{}', '{}', '{}', 'AAAA', now()); \
+             INSERT INTO audit_key_ceilings (kid, signer_kid, public_key, ceiling, signature, \
+             recorded_at) VALUES ('{planted}', '{}', '\\x{}', 1, 'AAAA', now())",
+            row.epoch,
+            row.seq + 1,
+            row.node_id,
+            row.digests,
+            row.kid,
+            row.kid,
+            hex::encode([7; 32]),
+        ))
+        .unwrap();
+    let all = json!(attenuo_server::cluster_status::SETS);
+    shows(&b, "b", json!(false), all).await;
+    assert_eq!(ceiling(&b, &planted).await, false);
+    assert_eq!(ceiling(&b, &kid(1)).await, true);
+    shows(&a, "a", Value::Null, json!([])).await;
+    assert_eq!(ceiling(&a, &planted).await, Value::Null);
 }
 
 /// Finding C of the outside audit: the console's role mappings (`[[admin_ui.oidc.roles]]`) are
