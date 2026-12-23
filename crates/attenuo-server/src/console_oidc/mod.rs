@@ -1061,17 +1061,22 @@ async fn audit_record(
 ) -> Result<uuid::Uuid, ApiError> {
     let state = state.clone();
     let now = state.now();
+    let carry = crate::telemetry::Carry::capture();
     tokio::task::spawn_blocking(move || {
-        crate::routes::audit_platform(
-            &state,
-            &actor,
-            tool,
-            decision,
-            reason,
-            Vec::new(),
-            arguments,
-            now,
-        )
+        crate::state::on_blocking_thread(|| {
+            carry.run(|| {
+                crate::routes::audit_platform(
+                    &state,
+                    &actor,
+                    tool,
+                    decision,
+                    reason,
+                    Vec::new(),
+                    arguments,
+                    now,
+                )
+            })
+        })
     })
     .await
     .unwrap_or_else(|e| {
