@@ -11,6 +11,7 @@
 import { type Capability } from "./capability.js";
 import { AttenuoError, VerificationError } from "./errors.js";
 
+/** Header and claim `typ` of a delegation token. */
 export const TOKEN_TYPE = "attenuo+jwt";
 
 export interface User {
@@ -339,10 +340,12 @@ function audienceOf(aud: unknown): [unknown, string[]] {
  *
  * Checks: `alg` is `EdDSA`, the Ed25519 signature (key chosen by `kid` when the header has one,
  * else the first Ed25519 key), `typ`, `exp`, `iss`/`aud` (see below), and that `sub` and `act`
- * agree with `chain`. A token bound to MCP endpoints has an array `aud`: the audience first, then
- * its `Token.resources`; `audience` pins the first member. Such a token is refused unless
- * `resource` names one of its resources (or `ignoreResources` is set by a caller that checks
- * them itself).
+ * agree with `chain`. `typ` must be exactly `attenuo+jwt` both in the header and in the claims, so
+ * another kind of JWT signed with the same key is refused. A token bound to MCP endpoints has an
+ * array `aud`: the audience first, then its `Token.resources`; `audience` pins the first member.
+ * Such a token is refused unless `resource` names one of its resources (or `ignoreResources` is
+ * set by a caller that checks them itself). Rejects with `VerificationError` when a check fails or
+ * `jwt` cannot be read as a delegation token.
  *
  * **Issuer and audience are checked only when you pass them.** With `issuer` the `iss` claim
  * must equal it, and with `audience` the audience must equal it. Without them the claims only
@@ -359,9 +362,20 @@ export async function verifyToken(
   jwks: Jwks,
   opts: VerifyOptions = {},
 ): Promise<Token> {
-  const tok = decodeToken(jwt);
+  let tok: Token;
+  try {
+    tok = decodeToken(jwt);
+  } catch (e) {
+    if (e instanceof AttenuoError) throw new VerificationError(e.message);
+    throw e;
+  }
   await checkEd25519Signature(jwt.trim(), tok.header, jwks);
 
+  if (tok.header.typ !== TOKEN_TYPE) {
+    throw new VerificationError(
+      `header typ is ${JSON.stringify(tok.header.typ)}, expected ${JSON.stringify(TOKEN_TYPE)}`,
+    );
+  }
   const c = tok.claims;
   if (c.typ !== TOKEN_TYPE) {
     throw new VerificationError(`unexpected token type ${JSON.stringify(c.typ)}`);

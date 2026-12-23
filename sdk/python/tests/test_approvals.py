@@ -19,7 +19,6 @@ from attenuo import (
     ApprovalNotGranted,
     ApprovalRequired,
     AsyncClient,
-    AttenuoError,
     Client,
     Denied,
     DpopKey,
@@ -380,16 +379,22 @@ def test_verify_approval_token_checks_signature_type_expiry_and_binding() -> Non
 
 
 def test_each_verifier_refuses_the_other_token() -> None:
-    """An approval token is no delegation token and the reverse, signed by the same key."""
+    """An approval token is no delegation token and the reverse, signed by the same key. The
+    header ``typ`` alone decides: each is refused with the claims the other verifier takes."""
     signer = Signer()
-    delegation = signer.mint(header={"typ": "attenuo+jwt"})
+    delegation = signer.mint()
     assert verify_token(delegation, signer.jwks).verified
     with pytest.raises(VerificationError, match="typ"):
         verify_approval_token(delegation, signer.jwks)
     approval = approval_token(signer)
     assert verify_approval_token(approval, signer.jwks).approver == "alice"
-    with pytest.raises(AttenuoError):
+    with pytest.raises(VerificationError, match="not an attenuo delegation token"):
         verify_token(approval, signer.jwks)
+    # The claims of a delegation token under the header of an approval token, and the reverse.
+    with pytest.raises(VerificationError, match="header typ is 'attenuo-approval"):
+        verify_token(signer.mint(header={"typ": "attenuo-approval+jwt"}), signer.jwks)
+    with pytest.raises(VerificationError, match="typ is 'attenuo"):
+        verify_approval_token(approval_token(signer, typ="attenuo+jwt"), signer.jwks)
 
 
 async def test_approval_carries_its_token(make: Any) -> None:

@@ -59,6 +59,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 ### Security
 
 - BREAKING (HTTP API): every type of JWT that attenuo signs is refused where another is expected, by its header `typ`: as an `actor_token` with `actor_token_typ_mismatch`, as a client assertion with `client_assertion_malformed`. A JWT with `typ` `JWT`, with one that attenuo does not know, or with none is judged by its claims. The HTTP reference lists [which types each place refuses](docs/reference/http-api.md#token-types).
+- BREAKING (SDKs): `verify_token` (Python) and `verifyToken` (TypeScript), and `inspect` with verification, check that the header `typ` is exactly `attenuo+jwt`, as well as the claim `typ`, and refuse any other value or none. Every delegation token the server issues has both. They now raise `VerificationError` also for a string that cannot be read as a delegation token, such as an approval token; before, that was its base class `AttenuoError`. Code that signs delegation tokens itself, such as a test helper, must set the header.
 
 ## [0.6.0] - 2026-12-22
 

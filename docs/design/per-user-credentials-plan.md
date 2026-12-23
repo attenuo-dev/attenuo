@@ -192,7 +192,7 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
   - `Debug` of a broker and of an upstream's credential shows a URL only when it has a host and no `@`, and without its query and fragment. A secret may stand in any of them by mistake, also in a URL that does not parse.
   - `UserKeys::statement` refuses a key of another provider than the broker's. It does not know the upstreams, since several may use one broker, so it cannot refuse a key of another upstream. PR 2b has to choose the broker from the key's upstream.
   - The gate is tested in two parts: the rule on its own, and through the proxy with a source that uses it. No configuration can set a source before PR 2b.
-  - The token check of the two SDKs reads the claim `typ` and not the header. A statement is refused because it has no `chain`. The claim `typ` would refuse it too.
+  - The token check of the two SDKs refuses a statement because it has no `chain`, and would refuse it for its header `typ` and for its missing claim `typ` too.
 
   Mutations, each applied by hand, seen to fail and taken back. The number is that of section 2. The mutation that logs the client secret was first seen by its test in only some runs: a log line that another thread reached first was off for the whole process. The tests now share one subscriber, and it fails every time. No mutation of the table is left without a failing test.
 
