@@ -1107,7 +1107,7 @@ These keys cannot be set from the environment: `ATTENUO__DEV__...` refuses to st
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `allow_root_mint` | `false` | Mounts `POST /admin/root-token`, which mints root tokens for a user nobody verified. Development only. The server logs a warning when it is on, and refuses to start with it when the admin API's listener (`[admin] listen` when set, else `[server] listen`) is not a loopback address. |
+| `allow_root_mint` | `false` | Mounts `POST /admin/root-token`, which mints root tokens for a user nobody verified. Development only. The server logs a warning when it is on, and refuses to start with it when the admin API's listener (`[admin] listen` when set, else `[server] listen`) is not a loopback address. With tenancy on, which this release refuses at start, it mints for the default tenant only: no path under `/t/{tenant}/` has the route, and a tenant's operators cannot use it. |
 | `allow_root_mint_off_loopback` | `false` | Demo containers only: accept `allow_root_mint` although the admin API's listener is not loopback. Meant for a demo container whose admin listener binds `0.0.0.0` inside its own network namespace and is not published to the host, as `examples/github-leak-demo/config.docker.toml` does (`[admin] listen = "0.0.0.0:9102"`). Never set it in a deployment. |
 
 ## `[metrics]`
