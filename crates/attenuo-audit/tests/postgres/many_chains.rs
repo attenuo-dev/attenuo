@@ -2,7 +2,7 @@
 //! (`PostgresAudit::delivered_through_each`, `PostgresAudit::rollback_view_each`; tenancy
 //! design section 4.14): the answers are those of the reads of one chain, for every form of a
 //! chain, planted rows and rows of another tenant included; the statements do not grow with
-//! the number of chains of a page; and the reads use the indexes of schema 23.
+//! the number of chains of a page; and the reads use the indexes of schema 24.
 
 use attenuo_audit::postgres::{
     statements_of_this_thread, DeliveryKind, PostgresLeaseStore, RollbackView, CHAINS_PER_READ,
@@ -497,18 +497,18 @@ fn the_newest_deliveries_are_read_by_index() {
     assert_eq!(seq_scans(), scanned, "the table was read as a whole");
 }
 
-/// Migration 23 from version 22: the rows stay where they are, the index that named no chain is
+/// Migration 24 from version 23: the rows stay where they are, the index that named no chain is
 /// gone, and the three new ones are there and valid. The index of the admin records takes the
 /// allowed ones only, whatever their tool: in a sealed chain the tool is a tag.
 #[test]
-fn migration_23_changes_indexes_only() {
-    let Some(base) = base("migration_23_changes_indexes_only") else {
+fn migration_24_changes_indexes_only() {
+    let Some(base) = base("migration_24_changes_indexes_only") else {
         return;
     };
     let mut config = base.clone();
-    config.schema = fresh("pgv22");
-    let at = PostgresLeaseStore::migrate_to_for_tests(&config, 22).unwrap();
-    assert_eq!(at.version, 22);
+    config.schema = fresh("pgv23");
+    let at = PostgresLeaseStore::migrate_to_for_tests(&config, 23).unwrap();
+    assert_eq!(at.version, 23);
     let s = config.schema.clone();
     let mut admin_config = base;
     admin_config.schema = fresh("pgadmin");

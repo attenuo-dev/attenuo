@@ -57,6 +57,11 @@
 //! (the anchors of a tenant's imported section go through their guard), and
 //! `session_replication_role` is never set.
 //!
+//! **Delegated token keys** (`delegated_keys`) are copied, the withdrawn and expired ones too:
+//! the tokens a key signed keep verifying after the move, a withdrawn key stays withdrawn, and
+//! the certificates the audit records name stay readable. A row whose certificate says
+//! something else than its columns is refused (`bad_value`).
+//!
 //! **Not copied.** The console's sign-ins in progress and sessions ([`NOT_COPIED_TABLES`]):
 //! operators sign in again. Their accounts and groups are copied, with the change counter, so
 //! that a person who was blocked stays blocked. `checkpoint_deliveries` starts empty (SQLite
@@ -76,6 +81,7 @@ use super::digest::{Digester, TableDigest, Value};
 use super::pool::{Deadline, PgConn};
 use super::{get, Connector, PostgresConfig, Tx};
 use crate::checkpoint::{verify_with_checkpoints, Checkpoint, CheckpointKeys, SignedVerifyReport};
+use crate::delegated_keys::DelegatedKeyRow;
 use crate::error::AuditError;
 use crate::log::{entry_from_columns, AuditEntry, EntryColumns, GENESIS_HASH};
 use crate::prune::StoredAnchor;
@@ -457,6 +463,25 @@ pub(crate) const TABLES: &[TableSpec] = &[
         sqlite_order: "id",
         pg_order: "id",
         overriding: true,
+    },
+    TableSpec {
+        name: "delegated_keys",
+        columns: &[
+            ("tenant", Text),
+            ("kid", Text),
+            ("node", Text),
+            ("epoch", OptInt),
+            ("certified_by", Text),
+            ("not_before", Int),
+            ("not_after", Int),
+            ("verify_until", Int),
+            ("certificate", Text),
+            ("created_at", Text),
+            ("withdrawn_at", OptText),
+        ],
+        sqlite_order: "tenant, kid",
+        pg_order: "tenant COLLATE \"C\", kid COLLATE \"C\"",
+        overriding: false,
     },
     TableSpec {
         name: "console_accounts",
@@ -1168,6 +1193,7 @@ pub(crate) const NON_EMPTY: &str = "SELECT array_remove(ARRAY[ \
      CASE WHEN EXISTS (SELECT 1 FROM user_window_charges) THEN 'user_window_charges' END, \
      CASE WHEN EXISTS (SELECT 1 FROM used_credentials) THEN 'used_credentials' END, \
      CASE WHEN EXISTS (SELECT 1 FROM notice_outbox) THEN 'notice_outbox' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM delegated_keys) THEN 'delegated_keys' END, \
      CASE WHEN EXISTS (SELECT 1 FROM audit_export_cursors) THEN 'audit_export_cursors' END, \
      CASE WHEN EXISTS (SELECT 1 FROM console_logins) THEN 'console_logins' END, \
      CASE WHEN EXISTS (SELECT 1 FROM console_sessions) THEN 'console_sessions' END, \
@@ -1433,6 +1459,23 @@ pub(crate) fn row_check(
         }
     }
     match spec.name {
+        "delegated_keys" => {
+            if let Err(e) = delegated_key_check(values) {
+                let text = |i: usize| match &values[i] {
+                    Value::Text(t) => t.chars().take(64).collect::<String>(),
+                    _ => String::new(),
+                };
+                return Err(refuse(
+                    "bad_value",
+                    format!(
+                        "delegated_keys {:?} of tenant {:?}: {e}; this store cannot be imported \
+                         as it is",
+                        text(1),
+                        text(0)
+                    ),
+                ));
+            }
+        }
         "console_scim_state" => {
             let settings = ["issuer", "client_id", "join_claim", "unknown_accounts"];
             let set = settings.iter().filter(|n| text_at(n).is_some()).count();
@@ -1479,6 +1522,50 @@ pub(crate) fn row_check(
         _ => {}
     }
     Ok(())
+}
+
+/// Whether a row of `delegated_keys`, its values in the order of its spec, is one a store may
+/// hold: [`DelegatedKeyRow::check`], which every read of the copy would make.
+fn delegated_key_check(values: &[Value]) -> Result<(), AuditError> {
+    let wrong = || AuditError::Storage("a value of another type than its column's".into());
+    let time = |t: &str| {
+        OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339)
+            .map_err(AuditError::from)
+    };
+    let [Value::Text(tenant), Value::Text(kid), Value::Text(node), epoch, Value::Text(certified_by), Value::Int(not_before), Value::Int(not_after), Value::Int(verify_until), Value::Text(certificate), Value::Text(created_at), withdrawn_at] =
+        values
+    else {
+        return Err(wrong());
+    };
+    let tenant = if tenant == attenuo_core::tenant::DEFAULT_TENANT {
+        attenuo_core::TenantId::default_tenant()
+    } else {
+        attenuo_core::TenantId::parse(tenant).map_err(|e| AuditError::Storage(e.to_string()))?
+    };
+    DelegatedKeyRow {
+        kid: kid.clone(),
+        node: node.clone(),
+        epoch: match epoch {
+            Value::Null => None,
+            Value::Int(e) => Some(
+                u64::try_from(*e)
+                    .map_err(|_| AuditError::Storage(format!("epoch {e} is out of range")))?,
+            ),
+            _ => return Err(wrong()),
+        },
+        certified_by: certified_by.clone(),
+        not_before: *not_before,
+        not_after: *not_after,
+        verify_until: *verify_until,
+        certificate: certificate.clone(),
+        created_at: time(created_at)?,
+        withdrawn_at: match withdrawn_at {
+            Value::Null => None,
+            Value::Text(t) => Some(time(t)?),
+            _ => return Err(wrong()),
+        },
+    }
+    .check(&tenant)
 }
 
 /// Every row the copy will read, read once before anything is written: a value the Postgres

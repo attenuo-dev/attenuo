@@ -667,6 +667,7 @@ The source is a stopped single-tenant server's SQLite file at this build's schem
 | `used_credentials` | | no: they name the source's audience, which no request to the tenant carries, and expire in minutes |
 | `lease_sessions` | | no: MCP sessions of tokens that no longer verify |
 | `console_logins`, `console_sessions`, the accounts and groups of console operators (`console_accounts`, `console_groups`, `console_group_members`, `console_scim_state`), `budget_meta`, `dpop_max_iat`, cluster tables | | no: the target's own |
+| `delegated_keys` | | no: the command does not look at it, and no server writes it yet. What it has to do is still to decide ([KMS plan](kms-signer-plan.md), PR 3, As built 3b, item 15) |
 
 **One transaction.** The copy, then in the same transaction: each copied table's digest read back (without the `tenant` column) equals the source's; the signed verify of `TENANT`'s chain read back gives the source's head, entries, checkpoints and anchors; the triggers as they were (SQLite: the file's triggers the same, by name and text, after the copy as before it; Postgres: `audit_ready`, which checks the store's triggers are there and enabled); the source did not change. Then `audit_meta` gets `tenant_import:<TENANT>` = `{"state": "done", "source_head_seq": ..., "source_head_hash": ..., "source_digest": ..., "source_kids": [...], "source_jwks": {...}, "operator": ..., "at": ..., "tenant_record_id": "<uuid>", "platform_record_id": "<uuid>"}` (owner-only and never changed, 3.2) and the transaction commits. `--dry-run` rolls back there. Exit codes: 0 done (or the same source already imported, found by its marker and digest), 2 refused, 3 failed after it began writing (rolled back, nothing kept), 4 commit not confirmed (Postgres: run it again; the marker answers), 1 other error.
 
@@ -1223,7 +1224,7 @@ With the proposed form `cluster_in_force` still grows, by about 1 KB for each ch
 #### Compatibility
 
 - **A store written before.** Records without tenancy are read as they are. No release has written a record with tenants in its text: tenancy is refused at start. Such a record, from a build between releases, is refused with a text that says so, and every set differs. Both forms are never accepted side by side.
-- **One old node and one new.** The new build refuses schema 23 (`not migrated`) until `attenuo store migrate` runs. After it, an older build that starts or takes over is refused (`SchemaTooNew`). An older leader that is still running goes on. Without tenancy it writes the same bytes as the new build, so the takeover from it to the new build compares as today.
+- **One old node and one new.** The new build refuses the schema before its own (`not migrated`) until `attenuo store migrate` runs. After it, an older build that starts or takes over is refused (`SchemaTooNew`). An older leader that is still running goes on. Without tenancy it writes the same bytes as the new build, so the takeover from it to the new build compares as today.
 - **`compatible_from`** of the new step is its own number, 24, as for every step so far. The start-up check of an older build refuses a table, grant or trigger it does not know, so a lower number would promise what that build does not do. The `compatible_from` of earlier steps, `READER_VERSION` and `min_reader_version` do not change.
 - **SQLite** has no such table. Its step 24 only moves the version.
 - The Postgres store stays experimental, and tenancy stays refused at start.
@@ -1355,7 +1356,7 @@ The limit of 60 seconds stays. The supported number of tenants in the operator g
 
 #### As built: the rollback check and the indexes
 
-The schema step is number 23.
+The schema step is number 24.
 
 - **Three indexes, not two.** An index that begins with `chain` does not serve the default chain, whose rows have no chain: Postgres takes no order from it under `chain IS NULL`, and reads and sorts all of its rows. So there are two partial indexes, `checkpoint_deliveries_chain_idx` for the tenants' rows and `checkpoint_deliveries_default_idx` for the default chain's. They replace `checkpoint_deliveries_newest_idx`.
 - **The step on a large store.** Measured on Postgres 16 with 10,000,000 rows of `tenant_audit` (13 GB) and 1,000,000 of `checkpoint_deliveries`: 11 seconds with nothing cached on a fast disk, 5 with the tables in memory, 9 without parallel workers. Writes to a table wait from the start of its index to the commit. The index of `tenant_audit` is made first, so the deliveries are locked for the last 2 to 3 seconds only.

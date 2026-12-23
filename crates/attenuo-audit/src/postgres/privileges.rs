@@ -516,6 +516,10 @@ pub fn granted(runtime: bool, prune: bool) -> std::collections::BTreeSet<String>
                 "encryption_forget(generation)",
             ],
         );
+        // The delegated token keys: rows inserted, never deleted, and only their withdrawal
+        // changed.
+        add(&["SELECT", "INSERT"], &["delegated_keys"]);
+        add(&["UPDATE"], &["delegated_keys(withdrawn_at)"]);
     }
     if prune {
         add(
