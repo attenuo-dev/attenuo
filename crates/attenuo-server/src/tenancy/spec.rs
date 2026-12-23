@@ -1392,7 +1392,7 @@ fn digest_files_keeping(
     }
     // The files the server writes, for the checks that read them: not in the digest, and one
     // that cannot be read is theirs to refuse.
-    if let Some(keep) = keep.as_deref_mut() {
+    if let Some(keep) = keep {
         for canonical in written {
             let now = crate::client_spiffe_endpoint::read_written(canonical);
             keep.insert_written(canonical.clone(), now);
