@@ -643,7 +643,10 @@ pub(crate) fn read_file(path: &Path, max: u64, secret: bool) -> Result<Vec<u8>, 
         }
         return Ok(bytes);
     }
-    let too_big = || format!("the file is larger than {} KiB", max / 1024);
+    let too_big = || match max / 1024 {
+        0 => format!("the file is larger than {max} bytes"),
+        kib => format!("the file is larger than {kib} KiB"),
+    };
     let file = open_nonblocking(path).map_err(unreadable)?;
     let meta = file.metadata().map_err(unreadable)?;
     if !meta.is_file() {
