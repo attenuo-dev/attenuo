@@ -2297,7 +2297,7 @@ async fn every_file_a_build_reads_is_the_checked_one() {
 }
 
 #[path = "proxy_tests.rs"]
-mod proxy_tests;
+pub(crate) mod proxy_tests;
 
 #[path = "workers_tests.rs"]
 mod workers_tests;

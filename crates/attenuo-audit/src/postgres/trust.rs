@@ -1735,6 +1735,27 @@ pub(super) fn tenant_newest_signed(
     }
 }
 
+/// The newest anchor stored for the tenant chain `chain`, in either state, when it does not
+/// verify under `trust`; `None` when it does, or for a chain with no anchor.
+///
+/// # Errors
+///
+/// A store fault.
+pub(super) fn tenant_newest_unsigned(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+) -> Result<Option<crate::UnverifiedAnchor>, AuditError> {
+    Ok(tenant_anchors_below(tx, chain, i64::MAX, None)?
+        .into_iter()
+        .next()
+        .filter(|a| !trust.tenant_anchor(chain, &a.anchor))
+        .map(|a| crate::UnverifiedAnchor {
+            through_seq: a.anchor.through_seq,
+            kid: a.anchor.kid,
+        }))
+}
+
 /// [`prune_blocker`] for the tenant chain `chain`.
 ///
 /// # Errors
@@ -1856,15 +1877,9 @@ pub(super) fn tenant_lock_deleting_anchor(
         return Ok(None);
     };
     let anchor = &a.anchor;
-    let refuse = |why: &str| {
-        AuditError::Storage(format!(
-            "the prune anchor of {} through seq {} is not trusted ({why}); nothing was deleted",
-            chain.describe(),
-            anchor.through_seq
-        ))
-    };
+    let refuse = |why: &str| crate::prune::anchor_refused(chain, anchor.through_seq, why);
     if !trust.tenant_anchor(chain, anchor) {
-        return Err(refuse("its signature does not verify under a trusted key"));
+        return Err(refuse(crate::prune::ANCHOR_UNSIGNED));
     }
     let cp = tenant_signed_checkpoint_at(tx, trust, chain, anchor.through_seq)?;
     if !cp.is_some_and(|cp| cp.head_hash == anchor.through_hash) {

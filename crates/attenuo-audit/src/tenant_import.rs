@@ -529,12 +529,17 @@ fn judge_marker(
 /// about to trust them, with the source's keys added from the marker (which vouch for the
 /// imported section only). With no `own` such an import is not judged.
 ///
+/// The newest anchor stored over the record must verify under the same keys, whether its prune
+/// has deleted the record or not, and in either state: an older one that verifies does not
+/// stand for it. With no `own` this is not asked.
+///
 /// # Errors
 ///
 /// [`AuditError::Tenancy`]: [`TENANT_IMPORT_UNRECORDED`] for an imported chain with no marker,
 /// [`TENANT_IMPORT_MISMATCH`] for a marker that does not parse, names no imported chain, or
 /// whose records are not the ones the server writes for it, and for a record of the tenant's
-/// chain that is missing with no anchor over it that verifies; [`TENANT_IMPORT_UNJUDGED`] for
+/// chain that is missing with no anchor over it that verifies, or over which the newest anchor
+/// does not verify under `own`; [`TENANT_IMPORT_UNJUDGED`] for
 /// one that is missing when `own` is `None`; a store fault.
 pub fn import_progress<S: AuditTenancy + ?Sized>(
     store: &S,
@@ -566,6 +571,10 @@ pub fn progress_in<S: AuditTenancy + ?Sized>(
         None => None,
     };
     let rows = store.import_rows(tenant, first_own, marker.platform_record_id, trust.as_ref())?;
+    let unverified = trust.as_ref().and_then(|trust| {
+        let a = rows.unverified_anchor.as_ref()?;
+        (a.through_seq >= first_own).then(|| newest_unverified(tenant, a, trust))
+    });
     let tenant_done = match &rows.first_own {
         None => false,
         Some(e) if e.seq == first_own => {
@@ -598,14 +607,20 @@ pub fn progress_in<S: AuditTenancy + ?Sized>(
             });
         }
         Some(e) => {
+            let newest = unverified.map(|why| format!("; {why}")).unwrap_or_default();
             return Err(mismatch(format!(
                 "the `tenant.import` record of tenant `{tenant}`'s own section is missing: the \
                  oldest row kept of the section is seq {}, and no prune anchor that verifies \
-                 under the tenant's keys covers the rows before it",
+                 under the tenant's keys covers the rows before it{newest}",
                 e.seq
             )));
         }
     };
+    // Only the newest anchor over the record counts, before and after its prune deletes a row:
+    // the prune goes on, and the next check under these keys passes, only when they verify it.
+    if let Some(why) = unverified {
+        return Err(mismatch(why));
+    }
     let platform = TenantId::platform();
     let platform_done = match &rows.twin {
         None => false,
@@ -636,6 +651,33 @@ pub fn progress_in<S: AuditTenancy + ?Sized>(
         })
     }
 }
+
+/// Why the newest prune anchor over the import record of `tenant`, `anchor`, holds the tenant
+/// when it does not verify under `trust`, and what ends that. The `kid` it names is as stored,
+/// so it is shown quoted, escaped and cut. A key that `trust` lacks can be put back. One that it
+/// has did not sign the anchor, and no key changes that.
+fn newest_unverified(
+    tenant: &TenantId,
+    anchor: &crate::UnverifiedAnchor,
+    trust: &CheckpointTrust,
+) -> String {
+    let kid: String = anchor.kid.chars().take(KID_SHOWN).collect();
+    let end = if trust.kids().any(|k| k == anchor.kid) {
+        "is among the keys given: the stored anchor is not one this key signed for this chain, \
+         and no key ends the hold (docs/design/tenancy-enable-and-import.md, section 4.2, \
+         \"Known limits\")"
+    } else {
+        "is not among them: put that key back among the tenant's retired keys"
+    };
+    format!(
+        "the newest prune anchor over the `tenant.import` record of tenant `{tenant}`, through \
+         seq {}, does not verify under the tenant's keys; the key it names, {kid:?}, {end}",
+        anchor.through_seq
+    )
+}
+
+/// How many characters of a stored `kid` an error shows.
+const KID_SHOWN: usize = 64;
 
 /// Whether `new`, the keys a tenant is about to be given, leave out the key that signed the
 /// newest prune anchor over its `tenant.import` record, which verifies under `in_force`, the
