@@ -344,6 +344,27 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
   | keys got ready under SQLite's write gate, a value opened under its connection lock, keys got ready inside a Postgres transaction, or after a unit began (four mutations) | `nothing_is_held_while_a_key_is_asked_for` (the store changed) |
   | the lock on a user taken on the name | `a_sealed_user_is_locked_by_its_tag_only` (`tests/postgres/locks.rs`) |
   | a key used for a call with no granted approval | `a_call_with_no_granted_approval_uses_no_key` |
+  | a take that does not compare the stored cells with the ones opened | `an_approval_changed_since_it_was_opened_is_not_used`, `a_take_of_nothing_leaves_its_unit_able_to_use_keys` |
+  | a take that offers approvals it did not open to the choice of one | `an_approval_granted_since_does_not_hide_the_one_opened` |
+  | the check for an open transaction left out where a unit reads values, or gets keys ready (two mutations) | `a_unit_asks_for_no_key_once_its_transaction_is_open` (Postgres) |
+  | a take of nothing that leaves its unit's transaction open | `a_take_of_nothing_leaves_its_unit_able_to_use_keys` (Postgres) |
+  | a revocation by user that locks the tag of one index key only | `a_revocation_by_user_locks_the_tag_of_every_index_key` (`tests/postgres/locks.rs`) |
+  | the reason's keys got ready before the user is looked up | `a_revocation_by_user_looks_the_user_up_before_it_seals` |
+  | an unfinished revocation by user that does not say it revoked | `a_revocation_that_cannot_finish_is_an_error` |
+  | a view that fails for a key that cannot be used | `a_revoked_lease_is_shown_while_its_reason_cannot_be_opened`, `a_reason_that_may_not_be_read_fails_the_views_and_no_check` |
+  | a view that asks for a key again for each reason | `a_revoked_lease_is_shown_while_its_reason_cannot_be_opened` |
+  | a refused reason shown as one without its key, while the keys work or after one failed (two mutations) | `a_reason_that_may_not_be_read_fails_the_views_and_no_check` |
+  | a clear approval judged by its form once there are keys | `a_clear_approval_is_told_by_its_call_hash_once_there_are_keys`, `while_clear_rows_are_read_the_call_hash_says_whether_the_arguments_are_clear` (unit test), `clear_arguments_of_the_form_of_a_sealed_value_are_read_once_there_are_keys` (server) and 2 more |
+  | the call hash still trusted once every value is sealed | `a_clear_value_is_read_until_every_value_is_sealed` (unit test) |
+  | a renewal that reads the whole lease row | `a_revoked_lease_is_shown_while_its_reason_cannot_be_opened` (server) |
+  | the lease tree fails without its keys | `an_outage_of_the_key_service_stops_only_what_needs_a_key` (server) |
+  | the lease tree asks for each sealed part, or the entry view reads its leases one by one (two mutations) | `a_revoked_lease_is_shown_while_its_reason_cannot_be_opened` (server) |
+  | the leases of a first try left out of the answer of a second one, with a record or without (two mutations) | `what_a_first_try_revoked_is_in_the_answer_of_the_second`, `what_a_first_try_revoked_is_in_the_answer_of_a_revocation_with_no_record` (server) |
+  | the leases of a first try that did not commit joined too | those two (server) |
+  | the log says that a first try that may have committed did not | `what_a_first_try_revoked_is_in_the_answer_of_the_second` (server) |
+  | an error after a first try that revoked does not say so | `a_revocation_whose_tries_all_fail_says_whether_one_of_them_revoked` (server) |
+  | a revocation by user that failed for a key answered as any other request | `an_outage_of_the_key_service_stops_only_what_needs_a_key`, `a_revocation_by_user_that_fails_for_a_key_says_what_was_revoked` (server) |
+  | another `Retry-After` for a key that cannot be had | `an_outage_of_the_key_service_stops_only_what_needs_a_key`, `a_sealing_fault_is_a_503_only_while_the_keys_are_unavailable` (server) |
 
 ### PR 7. Turn it on: the default tenant with a key file
 
