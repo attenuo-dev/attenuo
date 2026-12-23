@@ -130,8 +130,11 @@ impl Sessions {
     ) -> Result<R, SessionStoreError> {
         let store = self.store.clone();
         let limits = self.limits;
+        // The scope the request or the maintenance pass was admitted in, which the store's
+        // fence checks on Postgres.
+        let carry = crate::telemetry::Carry::capture();
         let done = tokio::task::spawn_blocking(move || {
-            crate::state::on_blocking_thread(|| f(&*store, &limits))
+            crate::state::on_blocking_thread(|| carry.run(|| f(&*store, &limits)))
         })
         .await;
         match done {
