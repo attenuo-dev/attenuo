@@ -3661,8 +3661,12 @@ async fn with_the_key_in_vault_a_node_shows_no_drift_between_takeovers() {
     for _ in 0..3 {
         a.mint_root().await;
     }
-    let signed = signed_by(&a, &kid(1)).await;
-    assert!(!signed.is_empty(), "the old version signed checkpoints");
+    // The old version has signed a checkpoint (the signer runs behind the appends).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while signed_by(&a, &kid(1)).await.is_empty() {
+        assert!(Instant::now() < deadline, "no checkpoint was signed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     // A new version of the key, taken by the leader.
     assert_eq!(vault.rotate_key(), 2);
     write(2, &[1, 2]);

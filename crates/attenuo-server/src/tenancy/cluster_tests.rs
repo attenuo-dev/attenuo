@@ -4565,7 +4565,7 @@ async fn the_record_made_before_the_enable_is_checked_under_the_issuer_key_once(
             "{set}: {body}"
         );
     }
-    // The node's report verifies the record on the enabled store.
+    // The node's report verifies the record on the pending store.
     let report = db.report_of(&b).await;
     assert_eq!(report["in_force_verified"], true, "{report}");
     // So does a node whose `[issuer]` keys Vault holds, with those in memory.

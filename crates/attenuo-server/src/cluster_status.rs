@@ -722,7 +722,8 @@ pub(crate) fn own_certificate(state: &AppState) -> Option<String> {
 pub(crate) struct OnDisk {
     pub(crate) digests: Digests,
     /// The checkpoint keys the `[issuer]` key files list; the keys in memory when the `keys`
-    /// digest is [`UNCHECKED`] (the keys of `[issuer.vault]`, key files not read in time).
+    /// digest is [`UNCHECKED`] (the keys of `[issuer.vault]`, key files not read in time) or
+    /// there is no config file.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) keys: attenuo_audit::CheckpointKeys,
     /// The SHA-256 of the certificate `[server.tls] cert_pem_path` holds now (hex), as a TLS
@@ -975,9 +976,10 @@ async fn config_on_disk(
 ) -> Result<(Found, attenuo_audit::CheckpointKeys), String> {
     let mut found = Found::default();
     let tenant = state.tenants().default_tenant();
-    let mut keys = tenant.keys().checkpoint_keys.clone();
+    // Taken where they are needed, not before the reads: a keys reload can end meanwhile.
+    let in_memory = || tenant.keys().checkpoint_keys.clone();
     let Some(path) = state.config_path.clone() else {
-        return Ok((found, keys));
+        return Ok((found, in_memory()));
     };
     let shown = path.display().to_string();
     let what = format!("config {shown}");
@@ -993,7 +995,7 @@ async fn config_on_disk(
             if state.console_oidc().is_some() {
                 found.late(CONSOLE_ROLES, &why);
             }
-            return Ok((found, keys));
+            return Ok((found, in_memory()));
         }
     };
     let (file, _) = crate::config::Config::reparse_with_overrides(&text, std::env::vars_os())
@@ -1029,17 +1031,23 @@ async fn config_on_disk(
             .await
     });
     let (read_keys, clients) = tokio::join!(read_keys, read_clients);
-    match read_keys {
-        None => found.set("keys", UNCHECKED.to_owned()),
+    let keys = match read_keys {
+        None => {
+            found.set("keys", UNCHECKED.to_owned());
+            in_memory()
+        }
         Some(Ok(issuer)) => {
             let issuer = issuer.map_err(|e| format!("keys: {e}"))?;
             let read =
                 crate::issuer_keys::IssuerKeys::new(issuer).map_err(|e| format!("keys: {e:#}"))?;
             found.set("keys", keys_digest(&read));
-            keys = read.checkpoint_keys.clone();
+            read.checkpoint_keys.clone()
         }
-        Some(Err(why)) => found.late("keys", &why),
-    }
+        Some(Err(why)) => {
+            found.late("keys", &why);
+            in_memory()
+        }
+    };
     // Operators: as the operators reload reads them.
     let operators = crate::operators::operators_from_toml(&text)
         .and_then(|ops| state.admin_credentials.snapshot().with_operators(&ops))
@@ -3465,7 +3473,7 @@ fn accept_value(
 /// `GET /admin/cluster` (role `admin`, every node): this node's role, epoch, term and clock
 /// gap; the lease's holder and expiry; the digests of this node's files and of what it holds
 /// in memory; the newest record of the digests in force and whether it verifies under this
-/// node's keys file; the sets whose files differ from it (`drift`); each node's row (last
+/// node's keys (null when that is not known, `OnDisk::verified`); the sets whose files differ from it (`drift`); each node's row (last
 /// seen, digests, drift, clock gap); and the stored ceilings of dropped audit keys, each with
 /// whether it verifies here. Reads only: a standby serves it. On SQLite, the one node: no
 /// lease, no record, no other node.
