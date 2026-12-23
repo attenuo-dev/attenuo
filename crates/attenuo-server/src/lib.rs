@@ -673,6 +673,21 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
     if state.tenancy().is_some() {
         proxy_config = proxy_config.with_session_pool(state.session_shares.whole());
     }
+    // `kind = "user_exchange"` (ADR-0046): the source is given to the upstreams it has a broker
+    // for, by name and URL. The proxy mounts no other upstream of this kind.
+    if let Some(source) = &tenant.user_exchange {
+        let served: Vec<String> = proxy_config
+            .upstreams
+            .iter()
+            .filter(|u| u.takes_user_credentials() && source.serves(&u.name, &u.url))
+            .map(|u| u.name.clone())
+            .collect();
+        for name in served {
+            proxy_config = proxy_config
+                .with_user_credential_source(&name, source.clone())
+                .expect("checked at start: one upstream of this name, with no other credential");
+        }
+    }
     let proxy = attenuo_proxy::router_with_clock(
         proxy_config
             .with_ext_authz(config.ext_authz.clone())

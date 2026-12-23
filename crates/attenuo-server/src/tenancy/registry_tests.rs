@@ -1689,7 +1689,7 @@ fn a_tenants_token_broker_is_checked_and_then_refused() {
         (
             idp,
             "idp = \"https://idp.example.com\"\nmax_cache_seconds = 5",
-            "from 10 to 3600",
+            "from 30 to 3600",
         ),
         ("scope = \"jira.read\"", "", "set at least one of"),
         (

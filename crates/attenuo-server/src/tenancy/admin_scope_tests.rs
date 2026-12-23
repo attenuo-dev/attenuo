@@ -794,6 +794,27 @@ async fn a_disabled_tenants_operators_reach_nothing() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+/// A server with tenants does not start with the settings of a user credential (ADR-0046), the
+/// smallest of them included, and says which one.
+#[test]
+fn a_user_credential_of_the_platform_is_refused_with_tenancy_on() {
+    let f = Fixture::new();
+    let mut config = f.config.clone();
+    config.idps.push(
+        serde_json::from_value(json!({"issuer": "https://idp.test", "user_key_claim": "sub"}))
+            .unwrap(),
+    );
+    let e = AppState::from_config_with_tenancy_for_tests(&config)
+        .err()
+        .expect("refused");
+    assert!(
+        format!("{e:#}").contains("[[idps]] user_key_claim is not available yet with tenants"),
+        "{e:#}"
+    );
+    config.idps[0].user_key_claim = None;
+    assert!(AppState::from_config_with_tenancy_for_tests(&config).is_ok());
+}
+
 /// With tenancy on, a `[[admin.operators]]` entry without a scope stops the start, and an
 /// operators reload refuses one; `tenant` names the default tenant only.
 #[test]

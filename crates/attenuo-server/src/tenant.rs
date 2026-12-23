@@ -225,6 +225,10 @@ pub struct TenantState {
     /// requests it sends to that upstream; nothing else reads it, and its `Debug` shows no
     /// value. A new secret takes a restart.
     pub(crate) upstream_credentials: attenuo_proxy::UpstreamCredentials,
+    /// The users' own tokens for the upstreams with `kind = "user_exchange"` (experimental,
+    /// ADR-0046), in memory only; `None` when no upstream has it, and always for a tenant other
+    /// than the default, whose file cannot have it yet.
+    pub(crate) user_exchange: Option<Arc<crate::user_exchange::UserExchange>>,
     /// What the tenant's routes start with: empty for the default tenant, whose routes have no
     /// prefix, and `/t/<name>` for any other (ADR-0039 section 3). Every URL a handler
     /// compares with what a client signed (a DPoP proof's `htu`) or names in a document is
@@ -262,6 +266,7 @@ pub(crate) struct TenantParts {
     pub(crate) approval_notifier: Option<Arc<crate::notify::ApprovalNotifier>>,
     pub(crate) lease_notifier: Option<Arc<crate::notify::LeaseNotifier>>,
     pub(crate) upstream_credentials: attenuo_proxy::UpstreamCredentials,
+    pub(crate) user_exchange: Option<Arc<crate::user_exchange::UserExchange>>,
 }
 
 impl TenantState {
@@ -301,6 +306,7 @@ impl TenantState {
             approval_notifier: p.approval_notifier,
             lease_notifier: p.lease_notifier,
             upstream_credentials: p.upstream_credentials,
+            user_exchange: p.user_exchange,
         }
     }
 
