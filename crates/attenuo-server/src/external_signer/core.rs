@@ -298,8 +298,8 @@ impl<B: Backend> Link<B> {
     /// backend refuses the credential. A backend that says it is asked too often
     /// ([`SignerErrorKind::Throttled`]) is not asked again; when that came from the backend's own
     /// queue ([`Backend::OWN_QUEUE`]) after an attempt that failed, the failure is the answer.
-    /// Every attempt but the first is made only when `again` allows it (the limiter's slot; the first one's is the caller's
-    /// business), and the last error stands when it does not. Everything ends by `deadline`: an
+    /// Every attempt but the first is made only when `again` allows it (the limiter's slot; the
+    /// first one's is the caller's business), and the last error stands when it does not. Everything ends by `deadline`: an
     /// attempt that would start after it is not made, and the wait for one is cut at it. That
     /// `deadline` is at most `max_wait` from now is the caller's business; the budget of an
     /// audit transaction can end it sooner.
@@ -551,7 +551,8 @@ impl<B: Backend> Signer<B> {
     }
 
     /// The error of a signature of `class` that the limiter, or the backend's own queue, held
-    /// back, counted. The backend is not known to have failed, so the caller opens no window for it.
+    /// back, counted. The backend is not known to have failed, so the caller opens no window
+    /// for it.
     fn held_back(&self, class: SignatureClass, detail: impl Into<String>) -> SignerError {
         if let Some(m) = &self.link.metrics {
             m.signer_rate_limited(class);
