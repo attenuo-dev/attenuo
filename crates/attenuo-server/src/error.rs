@@ -347,6 +347,8 @@ impl IntoResponse for ApiError {
 /// | storage, lock, encoding, `BindingConflict`, `HeldByOtherTenant`, `ChainNotServed`, `KeyOfAnotherChain`, `FormatGate`, `Tenancy`, `NoCheckpointSigner`, `Export`, `Jwks` | 500 | `server_error`, no detail (SR-43) |
 /// | `LeaderFenced`, `NotLeader`, `ReplicationRefused` (Postgres only: this node does not lead) | 503 | `temporarily_unavailable`, code `not_leader`, `Retry-After: 1` |
 /// | `RollbackDetected` (Postgres only: the database lost entries this node saw) | 503 | `temporarily_unavailable`, code `audit_rollback_detected`, `Retry-After: 1` |
+/// | `Sealing` of kind `Unavailable` (the keys of sealed values cannot be had now) | 503 | `temporarily_unavailable`, code `overloaded`, a fixed detail, `Retry-After: 1`; `[encryption]` gets a code of its own when it is turned on |
+/// | `Sealing` of another kind | 500 | `server_error`, no detail |
 ///
 /// A route whose answer depends on more than the variant keeps its own arm before falling back
 /// to this: `POST /token/renew` refuses a revoked or unknown own lease as `invalid_grant` with
@@ -475,6 +477,22 @@ impl From<attenuo_audit::AuditError> for ApiError {
             )
             .with_description(crate::limits::OVERLOADED)
             .with_retry_after(1),
+            // The keys of sealed values cannot be had now (ADR-0040): a later try may succeed.
+            // Nothing reaches this while `[encryption]` is refused at start, so it has no code
+            // of its own yet and takes the one that asks for a retry.
+            E::Sealing {
+                kind: attenuo_audit::SealingFault::Unavailable,
+                detail,
+            } => {
+                tracing::error!(%detail, "refused: the keys of sealed values are not available");
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "temporarily_unavailable",
+                    SEALING_UNAVAILABLE_DETAIL,
+                )
+                .with_description(crate::limits::OVERLOADED)
+                .with_retry_after(1)
+            }
             // Listed one by one so that a new variant needs a decision here.
             e @ (E::Database(_)
             | E::Serde(_)
@@ -498,7 +516,9 @@ impl From<attenuo_audit::AuditError> for ApiError {
             | E::SchemaTooNew { .. }
             // The store's tenancy state: read at a start and at a takeover only, never by a
             // route; a route that ever meets it is a server fault.
-            | E::Tenancy { .. }) => ApiError::internal(e),
+            | E::Tenancy { .. }
+            // A withdrawn key, or a value or key that may not be used: the cause is in the log.
+            | E::Sealing { .. }) => ApiError::internal(e),
             // Only the Postgres store returns these: the database's epoch is not this node's,
             // or its self-fence has come (ADR-0037 section 2). The client goes to the leader.
             E::LeaderFenced { .. } | E::NotLeader { .. } => ApiError::new(
@@ -528,6 +548,10 @@ impl From<attenuo_audit::AuditError> for ApiError {
         }
     }
 }
+
+/// The `detail` of the `503` sent while the keys of sealed values cannot be had: fixed.
+pub const SEALING_UNAVAILABLE_DETAIL: &str = "the keys of the stored values this request needs \
+     cannot be used right now; nothing was changed; retry later";
 
 /// The `detail` of `500 audit_signer_latched`: fixed, with no seq or row content (SR-43).
 pub const AUDIT_SIGNER_LATCHED_DETAIL: &str = "the audit checkpoint signer found an audit row \
@@ -1174,6 +1198,10 @@ mod tests {
                 code: "tenancy_marker_mismatch",
                 detail: "the marker names other records".into(),
             },
+            E::Sealing {
+                kind: attenuo_audit::SealingFault::Refused,
+                detail: "hop_limits.limits: the envelope names key `dek-7`".into(),
+            },
         ]
     }
 
@@ -1198,6 +1226,35 @@ mod tests {
         assert_eq!(quota.stable_code(), crate::limits::OVERLOADED);
         let queue = ApiError::from(E::Overloaded("the audit writer's queue is full"));
         assert_eq!(queue.status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// The keys of sealed values out of reach is a `503` to retry, and a withdrawn key or a
+    /// value that may not be used is a `500`. The cause (a table, a column, a key id) stays in
+    /// the log in each case.
+    #[test]
+    fn a_sealing_fault_is_a_503_only_while_the_keys_are_unavailable() {
+        use attenuo_audit::SealingFault as F;
+        let answer = |kind| {
+            ApiError::from(attenuo_audit::AuditError::Sealing {
+                kind,
+                detail: "approvals.arguments: key `dek-7`".into(),
+            })
+        };
+        let out = answer(F::Unavailable);
+        out.debug_check();
+        assert_eq!(out.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(out.code, "temporarily_unavailable");
+        assert_eq!(out.stable_code(), crate::limits::OVERLOADED);
+        assert_eq!(out.detail, SEALING_UNAVAILABLE_DETAIL);
+        let resp = out.into_response();
+        assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "1");
+        for kind in [F::Withdrawn, F::Refused] {
+            let got = answer(kind);
+            got.debug_check();
+            assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR, "{kind:?}");
+            assert_eq!(got.code, "server_error", "{kind:?}");
+            assert_eq!(got.detail, INTERNAL_DETAIL, "{kind:?}");
+        }
     }
 
     /// Only a store fault answers 500: every domain refusal of the lease store has a 4xx, so a
@@ -1271,6 +1328,9 @@ mod tests {
                 E::FormatGate { .. } => (37, true),
                 // Read at a start and at a takeover only, which it stops.
                 E::Tenancy { .. } => (38, true),
+                // A fault, but for `Unavailable`, a 503 to retry
+                // (`a_sealing_fault_is_a_503_only_while_the_keys_are_unavailable`).
+                E::Sealing { .. } => (39, true),
             }
         }
         let all = one_of_each_audit_error();
@@ -1535,10 +1595,19 @@ mod tests {
                 "server_error",
                 None,
             ),
+            (
+                E::Sealing {
+                    kind: attenuo_audit::SealingFault::Withdrawn,
+                    detail: "approvals.arguments: key `dek-7`".into(),
+                },
+                S::INTERNAL_SERVER_ERROR,
+                "server_error",
+                None,
+            ),
         ];
         // One case per variant (the `From` match lists them all, so a new one fails to compile
         // there first).
-        assert_eq!(cases.len(), 25);
+        assert_eq!(cases.len(), 26);
         for (e, status, code, detail) in cases {
             let name = format!("{e:?}");
             let got = ApiError::from(e);

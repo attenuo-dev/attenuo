@@ -8,7 +8,7 @@
 
 The AWS request signing and the credentials that the cloud signers will share: the client for one endpoint, the three sources of credentials and their refresh, the reader of the STS answer, and the check that a tenant's `egress_allow` covers no address that hands out cloud credentials. No configuration names a cloud signer yet, so no running server uses this code. The one exception is the request signing, which the S3 checkpoint sink already had. It was moved, and the first reading found the sink's requests unchanged.
 
-Two independent readings of the code. The first found SR-579 to SR-590 and asked for fixes. The second checked each fix, found SR-591 and SR-592 and said to merge. Those two were fixed after it.
+Two independent readings of the code. The first found SR-579 to SR-590 and asked for fixes. The second checked each fix, found SR-591 and SR-592 and said to merge. Those two were fixed after it, and the project's own review before the merge read the fixes.
 
 ## Summary
 

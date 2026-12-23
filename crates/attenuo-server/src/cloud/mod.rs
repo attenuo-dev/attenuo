@@ -1,12 +1,16 @@
-//! What the cloud signers share (ADR-0041): the HTTP client rules ([`http`]), AWS request
-//! signing and credentials ([`aws`]), and the egress check at start ([`check_egress`]).
+//! What the cloud signers share (ADR-0041): the HTTP client rules ([`http`]), the provider that
+//! keeps temporary credentials fresh ([`refresh`]), AWS request signing and credentials
+//! ([`aws`]), the Google Cloud access token ([`gcp`]), and the egress check at start
+//! ([`check_egress`]).
 //!
 //! **Only [`aws::sigv4`] is in use today**, by the S3 checkpoint sink. No config section names a
 //! cloud signer yet, so nothing in a running server builds a client or a credential provider
 //! from here, and nothing calls [`check_egress`].
 
 pub mod aws;
+pub mod gcp;
 pub mod http;
+pub mod refresh;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -100,9 +104,11 @@ mod tests {
     fn nothing_here_reads_the_environment() {
         for text in [
             include_str!("http.rs"),
+            include_str!("refresh.rs"),
             include_str!("aws/creds.rs"),
             include_str!("aws/sigv4.rs"),
             include_str!("aws/xml.rs"),
+            include_str!("gcp/token.rs"),
         ] {
             assert!(!text.contains("env::") && !text.contains("env!("));
         }
