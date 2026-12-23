@@ -8,7 +8,7 @@
 
 Which keys a server takes for a tenant. The platform's config pins each import marker by its digest; a tenant's key directory is held to the owner and mode rule of the platform key's; the digests in force keep the last keys of a tenant that is off; and on Postgres a key of a tenant's audit chain is not dropped with `allow_drop_audit_key` alone. None of it can be reached yet: a start refuses `[tenancy] enabled = true`, and `attenuo tenant import` answers `not_available`.
 
-Four independent readings, by reading only. The first found SR-1041 to SR-1045 and asked for three fixes; the second found SR-1046 to SR-1049 and asked for three more. The third found SR-1050 to SR-1053 and the fourth SR-1054 to SR-1056; both said to merge. The fixes of the last three and two merges of the main branch have no independent reading. The project's own review read the whole change after those fixes, and then the last merge, and had no point.
+Four independent readings, by reading only. The first found SR-1041 to SR-1045 and asked for three fixes; the second found SR-1046 to SR-1049 and asked for three more. The third found SR-1050 to SR-1053 and the fourth SR-1054 to SR-1056; both said to merge. The fix made after the fourth reading and the last merge of the main branch had no independent reading before the merge. The project's own review read the whole change with that fix in it, and then the last merge, and had no point.
 
 ## Summary
 
