@@ -247,16 +247,12 @@ impl Limiter {
         let mut bucket = self.lock();
         // What came in until now came in at the rate before.
         self.fill(&mut bucket);
-        if let Some(new) = rate {
-            let full = u64::from(new) * SLOT;
-            bucket.level = match bucket.rate {
-                Some(_) => bucket.level.min(full),
-                None => full,
-            };
+        if let (None, Some(new)) = (bucket.rate, rate) {
+            bucket.level = u64::from(new) * SLOT;
         }
+        // Each use of the bucket fills it first, which holds the slots and the credits to what
+        // a second at this limit gives.
         bucket.rate = rate;
-        // The credits down to what the new limit gives a tenant.
-        self.fill(&mut bucket);
     }
 
     /// Say which tenants sign here with their keys in force: from now on only they share what
@@ -792,6 +788,10 @@ mod tests {
             l.set_rate(Some(10));
         }
         assert_eq!(drain(&s, Audit), 0);
+        // A tenth of a second at 10 is one slot, whatever the limit is after it.
+        time.advance(Duration::from_millis(100));
+        l.set_rate(Some(1_000));
+        assert_eq!(l.slots(), 1);
     }
 
     /// Whatever the limit is changed to and when, no span of time gets more than the higher of
