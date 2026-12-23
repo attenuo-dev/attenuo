@@ -35,7 +35,7 @@
 //!
 //! # What a start does with the rows
 //!
-//! Every row in force is read, and each certificate is checked again ([`admit`]): one that the
+//! Every row in force is read, and each certificate is checked again (`admit`): one that the
 //! authority did not sign, nor a retired key the config still lists, is left out with a log
 //! line, and its tokens are refused. When the rows cannot be read at all, because one of them is
 //! damaged, the server starts, trusts none of them, makes no key and signs no token, and reads
@@ -50,7 +50,7 @@
 //! A takeover, and with it Postgres; a keys reload, which is refused while delegated keys sign;
 //! a withdrawal of all keys; a change back to direct signing. A [`Manager`] is for one tenant
 //! and takes its handles on the stores from outside, so that each of them, and the key history
-//! of the authority ([`changed_at`]), has its place here.
+//! of the authority ([`Manager::changed_at`]), has its place here.
 
 mod manager;
 mod schedule;

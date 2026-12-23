@@ -260,6 +260,17 @@ impl Bed {
         }
     }
 
+    /// A copy of the first row that says it is trusted until `until`, with a certificate that
+    /// is none.
+    fn damaged_row(&self, until: i64) {
+        let sql = format!(
+            "INSERT INTO delegated_keys (tenant, kid, node, certified_by, not_before, not_after, \
+             verify_until, certificate, created_at) SELECT tenant, 'damaged', node, \
+             certified_by, 1, 2, {until}, '{{}}', created_at FROM delegated_keys LIMIT 1"
+        );
+        self.sql(Table::Rows, &sql);
+    }
+
     /// Have every insert into the table fail, until [`mended`](Self::mended).
     fn broken(&self, on: Table) {
         let name = match on {
@@ -764,15 +775,7 @@ fn a_clock_that_keeps_jumping_makes_few_keys() {
 fn a_table_that_cannot_be_read_signs_and_trusts_nothing() {
     let bed = Bed::new();
     let token = bed.start().token().unwrap().token;
-    bed.sql(
-        Table::Rows,
-        &format!(
-            "INSERT INTO delegated_keys (tenant, kid, node, certified_by, not_before, not_after, \
-             verify_until, certificate, created_at) SELECT tenant, 'other', node, certified_by, \
-             not_before, not_after, {}, '{{}}', created_at FROM delegated_keys",
-            T + 9_000
-        ),
-    );
+    bed.damaged_row(T + 9_000);
     let node = bed.node();
     let (started, log) = logged(|| node.manager.start());
     started.unwrap();
@@ -844,48 +847,90 @@ fn a_row_the_issuer_key_did_not_sign_is_not_trusted() {
     }
 }
 
-/// The issuer key was changed: the certificates of the retired one are trusted for as long as
-/// the config lists it, and never past the change by more than the longest lifetime of a key.
+impl Bed {
+    /// A node that started with `new` for its issuer key, and that of the bed as a retired one.
+    fn start_after_a_change_to(&self, new: &Arc<Authority>) -> Node {
+        let mut issuer = new.issuer();
+        let raw = self.authority.public_key();
+        issuer.trust_previous_public_key(raw).unwrap();
+        let node = self.node_of(issuer);
+        node.manager.start().unwrap();
+        node
+    }
+}
+
+/// The issuer key was changed: the certificates of the retired one are trusted while the config
+/// lists it, and those of a key that is not listed are not.
 #[test]
-fn a_retired_authority_vouches_for_what_it_certified_and_for_no_more() {
+fn the_keys_of_a_retired_authority_are_trusted_while_it_is_listed() {
     let bed = Bed::new();
     let old = bed.start();
     let token = old.token().unwrap().token;
     let kid = old.signer().unwrap();
     let new = Authority::new();
-    let node_of = |retired: bool| {
-        let mut issuer = new.issuer();
-        if retired {
-            let raw = bed.authority.public_key();
-            issuer.trust_previous_public_key(raw).unwrap();
-        }
-        let node = bed.node_of(issuer);
-        node.manager.start().unwrap();
-        node
-    };
-    // Not in the config any more: its keys are unknown.
-    let without = node_of(false);
+    let without = bed.node_of(new.issuer());
+    without.manager.start().unwrap();
     assert!(!without.verifies(&token));
     assert!(!without.listed().contains(&kid));
-    // `new` has a key in force from here on: the change was no later than its `not_before`.
+    let with = bed.start_after_a_change_to(&new);
+    assert!(with.verifies(&token));
+    assert!(with.listed().contains(&kid));
+    assert_ne!(with.signer().unwrap(), kid);
+}
+
+/// What a retired authority certifies for a time of more than a day after the change is not
+/// trusted, however long ago the change was: also when no key of that time is in force.
+#[test]
+fn a_retired_authority_certifies_nothing_long_after_the_change() {
+    let bed = Bed::new();
+    let new = Authority::new();
+    drop(bed.start_after_a_change_to(&new));
+    let (changed, day) = (T - LEAD, 86_400);
     let ours = bed.authority.issuer();
-    let edge = T - LEAD + 86_400;
-    let (_, within) = certified(&ours, T, edge);
-    let (_, beyond) = certified(&ours, T, edge + 1);
+    let (_, within) = certified(&ours, T, changed + day);
+    let (_, beyond) = certified(&ours, T, changed + day + 1);
     bed.insert(&within);
     bed.insert(&beyond);
-    bed.set(T + 600);
-    let with = node_of(true);
-    assert_eq!(with.keys.snapshot().issuer.key_id(), new.issuer().key_id());
-    // The token itself is past its end by now; the key is what counts.
-    let listed = with.listed();
-    assert!(listed.contains(&kid) && listed.contains(&within.kid));
+    // A row that only says it is of the new authority does not say since when that is in use.
+    let long_ago = T - 9 * day;
+    let (_, mut forged) = certified(&Authority::new().issuer(), long_ago, long_ago + 600);
+    forged.certified_by = new.issuer().key_id();
+    bed.insert(&forged);
+    let (node, log) = logged(|| bed.start_after_a_change_to(&new));
+    assert!(node.listed().contains(&within.kid));
+    assert!(!node.listed().contains(&beyond.kid));
     assert!(
-        !listed.contains(&beyond.kid),
-        "certified for after the change"
+        log.contains(&beyond.kid) && !log.contains(&within.kid),
+        "{log}"
     );
-    bed.set(T + 200);
-    assert!(with.verifies(&token));
+    drop(node);
+    // Ten days later, with nothing of the first days in force any more.
+    let later = T + 10 * day;
+    bed.set(later);
+    let (_, late) = certified(&ours, later - 60, later + 600);
+    bed.insert(&late);
+    assert_eq!(bed.row_kids(), [late.kid.as_str()]);
+    let node = bed.start_after_a_change_to(&new);
+    assert!(!node.listed().contains(&late.kid));
+    // Before a new authority has certified anything, the change is now.
+    let node = bed.start_after_a_change_to(&Authority::new());
+    assert!(node.listed().contains(&late.kid));
+}
+
+/// A damaged row that is past its time does not keep the server from its keys. It only hides
+/// since when the issuer key is in use, and then no retired one is trusted.
+#[test]
+fn a_damaged_row_of_the_past_leaves_out_the_retired_authority_only() {
+    let bed = Bed::new();
+    let old = bed.start().signer().unwrap();
+    bed.damaged_row(T - 1);
+    let new = Authority::new();
+    let (node, log) = logged(|| bed.start_after_a_change_to(&new));
+    assert!(log.contains("not known since when"), "{log}");
+    let own = node.signer().unwrap();
+    assert_eq!(node.listed(), [own.as_str()]);
+    // Under the old key nothing changes: its certificates need no such time.
+    assert!(bed.start().listed().contains(&old));
 }
 
 /// A delegated key in `previous_key_paths` would be trusted with no end, for tokens and for the

@@ -343,7 +343,13 @@ impl Manager {
             .delegated_keys_in_force(now)
             .map_err(|e| at(DelegatedKeyStep::Read)(e.into()))?;
         let keys = self.parts.keys.snapshot();
-        let certificates = admit(&keys.issuer, self.tenant(), &rows, now);
+        let own = keys.issuer.key_id();
+        let changed = if rows.iter().all(|r| r.certified_by == own) {
+            None
+        } else {
+            self.changed_at(&keys.issuer, now)
+        };
+        let certificates = admit(&keys.issuer, self.tenant(), &rows, changed);
         self.publish(&certificates, None, &reloading)?;
         tracing::info!(
             rows = rows.len(),
@@ -353,6 +359,40 @@ impl Manager {
         state.certificates = certificates;
         state.read = true;
         Ok(())
+    }
+
+    /// When the issuer key became the authority, as far as the rows can say: the earliest time
+    /// of a certificate it signed, among all rows that were not withdrawn, or `now` before its
+    /// first one. `None` when they cannot be read. A row that is past its time counts too: a
+    /// time worked out from those in force alone would move on with them, and never bound
+    /// anything.
+    ///
+    /// The key history of the authority will say it exactly, and takes the place of this. Until
+    /// then an authority that was replaced and is used again counts from its first use, so what
+    /// the one in between certified is refused a day after that.
+    fn changed_at(&self, issuer: &Issuer, now: OffsetDateTime) -> Option<i64> {
+        let ever = OffsetDateTime::UNIX_EPOCH;
+        let rows = match self.parts.stores.leases.delegated_keys_in_force(ever) {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "a row of the delegated token keys cannot be read, so it is not known since \
+                     when the issuer key is in use: no certificate of a retired one is trusted"
+                );
+                return None;
+            }
+        };
+        let own = issuer.key_id();
+        let mut probe = issuer.without_delegated_keys();
+        // They come by `not_before`: the first one that verifies is the earliest.
+        let first = rows.iter().filter(|r| r.certified_by == own).find_map(|r| {
+            let c = r.read_certificate().ok()?;
+            let trusted = probe.trust_delegated_key(&c, self.tenant(), &[]);
+            trusted.is_ok().then_some(c.not_before)
+        });
+        let now = now.unix_timestamp();
+        Some(first.map_or(now, |first| first.min(now)))
     }
 
     /// Make a key that is first used at `first_use`: the steps of the [module](super)'s table.
@@ -541,52 +581,51 @@ fn shown(seconds: i64) -> String {
         .unwrap_or_else(|| seconds.to_string())
 }
 
-/// The certificates of `rows` that `issuer` trusts for the tokens of `tenant` at `now`. The
-/// store does not check a signature, so each is checked here: it must be signed by the
-/// authority, or by a retired key `issuer` still trusts, and be for this issuer and tenant.
+/// The certificates of `rows` that `issuer` trusts for the tokens of `tenant`. The store does not
+/// check a signature, so each is checked here: it must be signed by the authority, or by a
+/// retired key `issuer` still trusts, and be for this issuer and tenant.
 ///
-/// A certificate of a retired authority must also not reach past the change of the authority by
-/// more than one key lifetime, the longest there may be: whoever kept the old authority cannot
-/// have new keys certified by it for as long as its file stays in the config.
+/// A certificate of a retired authority must also not reach past `changed`, the time from which
+/// the authority in force was used, by more than one key lifetime, the longest there may be:
+/// whoever kept the old authority cannot have new keys certified by it for as long as its file
+/// stays in the config. Without that time none of them is trusted.
 ///
 /// What is left out is named in the log. Its tokens are refused, and every other key goes on.
-pub(super) fn admit(
+fn admit(
     issuer: &Issuer,
     tenant: &str,
     rows: &[DelegatedKeyRow],
-    now: OffsetDateTime,
+    changed: Option<i64>,
 ) -> Vec<KeyCertificate> {
     let own = issuer.key_id();
     let earlier = issuer.previous_public_keys();
     let retired: Vec<String> = earlier.iter().map(|k| Issuer::public_key_id(*k)).collect();
     let mut probe = issuer.without_delegated_keys();
+    let latest = changed.map(|t| t + longest_key_lifetime());
     let mut admitted = Vec::new();
-    let (of_own, of_others): (Vec<_>, Vec<_>) = rows.iter().partition(|r| r.certified_by == own);
-    for row in of_own {
-        if let Some(c) = checked(&mut probe, row, tenant, &earlier) {
-            admitted.push(c);
+    for row in rows {
+        if row.certified_by != own {
+            if !retired.contains(&row.certified_by) {
+                tracing::warn!(
+                    kid = %row.kid,
+                    certified_by = %row.certified_by,
+                    "a delegated token key is not trusted: the issuer key that certified it is \
+                     not among the keys of [issuer]"
+                );
+                continue;
+            }
+            if latest.is_none_or(|latest| row.not_after > latest) {
+                tracing::error!(
+                    kid = %row.kid,
+                    certified_by = %row.certified_by,
+                    not_after = %shown(row.not_after),
+                    "a delegated token key is not trusted: a retired issuer key certified it \
+                     for a time too long after the issuer key was changed"
+                );
+                continue;
+            }
         }
-    }
-    let latest = changed_at(&admitted, now) + longest_key_lifetime();
-    for row in of_others {
-        if !retired.contains(&row.certified_by) {
-            tracing::warn!(
-                kid = %row.kid,
-                certified_by = %row.certified_by,
-                "a delegated token key is not trusted: the issuer key that certified it is not \
-                 among the keys of [issuer]"
-            );
-        } else if row.not_after > latest {
-            tracing::error!(
-                kid = %row.kid,
-                certified_by = %row.certified_by,
-                not_after = %shown(row.not_after),
-                "a delegated token key is not trusted: a retired issuer key certified it for a \
-                 time too long after the issuer key was changed"
-            );
-        } else if let Some(c) = checked(&mut probe, row, tenant, &earlier) {
-            admitted.push(c);
-        }
+        admitted.extend(checked(&mut probe, row, tenant, &earlier));
     }
     admitted
 }
@@ -614,17 +653,6 @@ fn checked(
             );
         })
         .ok()
-}
-
-/// When the authority in force began to certify, as far as `own`, the certificates of it that
-/// are in force, can say: the earliest of their times, or `now` when there is none. The key
-/// history of the authority will say it exactly, and takes the place of this.
-fn changed_at(own: &[KeyCertificate], now: OffsetDateTime) -> i64 {
-    own.iter()
-        .map(|c| c.not_before)
-        .min()
-        .unwrap_or(i64::MAX)
-        .min(now.unix_timestamp())
 }
 
 fn longest_key_lifetime() -> i64 {
