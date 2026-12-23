@@ -1650,6 +1650,7 @@ fn only_the_tests_constructors_start_without_the_store_rules() {
                 "from_config_on_postgres_with_chain_keys",
                 "from_config_with",
                 "from_config_with_clock",
+                "from_config_with_delegated_keys_for_tests",
             ],
         ),
         (

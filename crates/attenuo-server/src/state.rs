@@ -256,11 +256,10 @@ pub(crate) fn same_tenancy_predicate(
 
 /// How a start takes `[tenancy]` and the store's tenancy rules. Every path a config reaches is
 /// [`TenancyStart::Shipped`]; the others exist in the tests only.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TenancyStart {
     /// A server's start: `[tenancy] enabled = true` is refused until a release accepts it, and
     /// the store's rules run with tenancy off.
-    #[default]
     Shipped,
     /// Tests: `[tenancy] enabled = true` is accepted, as that release will. Nothing else
     /// differs from [`TenancyStart::Shipped`].
@@ -295,7 +294,7 @@ impl TenancyStart {
 }
 
 /// What only the tests' constructors turn on at a start ([`AppState::start`]).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct Seams {
     /// How the start takes `[tenancy]`.
     tenancy: TenancyStart,
@@ -303,20 +302,11 @@ struct Seams {
     delegated: Option<crate::config::DelegatedKeyTimes>,
 }
 
-impl Seams {
-    fn delegated(times: crate::config::DelegatedKeyTimes) -> Self {
-        Self {
-            delegated: Some(times),
-            ..Self::default()
-        }
-    }
-}
-
 impl From<TenancyStart> for Seams {
     fn from(tenancy: TenancyStart) -> Self {
         Self {
             tenancy,
-            ..Self::default()
+            delegated: None,
         }
     }
 }
@@ -341,7 +331,7 @@ impl AppState {
         config: &Config,
         clock: Arc<dyn attenuo_core::Clock>,
     ) -> anyhow::Result<Self> {
-        Self::from_config_on_configured_store(config, clock, Seams::default())
+        Self::from_config_on_configured_store(config, clock, TenancyStart::Shipped.into())
     }
 
     /// The start on the store `[store]` names, with every check a real start makes.
@@ -507,7 +497,7 @@ impl AppState {
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
     ) -> anyhow::Result<Self> {
-        Self::start(config, clock, storage, Seams::default())
+        Self::start(config, clock, storage, TenancyStart::Shipped.into())
     }
 
     /// Tests: [`AppState::from_config`] with `config`'s `[tenancy] enabled = true` accepted,
@@ -581,7 +571,11 @@ impl AppState {
         clock: Arc<dyn attenuo_core::Clock>,
         times: crate::config::DelegatedKeyTimes,
     ) -> anyhow::Result<Self> {
-        Self::from_config_on_configured_store(config, clock, Seams::delegated(times))
+        let seams = Seams {
+            tenancy: TenancyStart::Shipped,
+            delegated: Some(times),
+        };
+        Self::from_config_on_configured_store(config, clock, seams)
     }
 
     /// The start. `seams` are the defaults on every path a config reaches: only the tests'
