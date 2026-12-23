@@ -67,7 +67,7 @@ The pod as rendered meets the `restricted` Pod Security Standard by reading: non
 9. **Ship checkpoints off the cluster** (`[audit.sink]`), with credentials that can add but not overwrite.
 10. **Prefer named operators** (`[[admin.operators]]`) over the static admin token, so the audit log says which person acted ([Deploying](deploying.md)). Any environment variable, the admin token included, is readable by processes of the same user in the container.
 11. **Set a `priorityClassName`**, so the pod is not the first one evicted under node pressure.
-12. **Or hold the issuer key in Vault** (`[issuer.vault]`, since 0.3.0; [Holding the signing key outside the host](deploying.md#holding-the-signing-key-outside-the-host)). Then no Secret holds the key, and the pod needs a Vault token in a file instead. See [The Vault token file](#the-vault-token-file).
+12. **Or hold the issuer key in Vault** (`[issuer.vault]`, since 0.3.0; [Holding the signing key outside the host](deploying.md#holding-the-signing-key-outside-the-host)). Then no Secret holds the key, and the pod needs a Vault token in a file instead. See [The Vault token file](#the-vault-token-file). An HSM (`[issuer.pkcs11]`, in no release yet) needs an image of your own: see [A key in an HSM](#a-key-in-an-hsm).
 
 ## The Vault token file
 
@@ -78,6 +78,16 @@ With `[issuer.vault]` and `token_path`, the server reads its Vault token from a 
 - The chart has no setting for a sidecar. The Vault Agent Injector adds one from pod annotations (`podAnnotations`); check the annotation names for the run-as user and the file mode in your injector's version. This setup has not been run in a cluster.
 - Do not use `token_env` with a Secret in Kubernetes: a new token then needs a restart, and any environment variable is readable by processes of the same user in the container.
 - With `networkPolicy.egress` set, allow the pod to reach Vault's address (and the agent's own Vault traffic, if the agent runs in the pod). Without Vault the server cannot issue tokens, and decisions stop at the next audit checkpoint ([When Vault is down](deploying.md#when-vault-is-down)).
+
+## A key in an HSM
+
+`[issuer.pkcs11]` ([Holding the signing key in an HSM](deploying.md#holding-the-signing-key-in-an-hsm)) is in no release yet, and the published image cannot run it: its binary is static and cannot load a library. The chart has no setting for it either, and none of this has been run in a cluster. What it takes:
+
+- **An image of your own**, on a glibc base, with a server built with `--features pkcs11`, the vendor's module and the libraries that module needs. Keep the module in the image, owned by root and not writable by group or others, and pin the image by digest. `module_sha256` then holds the module to the digest you recorded, also when the image is built again.
+- **The PIN in a file** that only the server's user (uid 10001 in the chart) or root can read, by the rules of [The Vault token file](#the-vault-token-file). A Secret mounted as a volume belongs to root, and with an `fsGroup` its group can read it, which is accepted for a file of root's. Do not put the PIN in an environment variable: attenuo reads none for it.
+- **The module's own configuration** (the HSM's address, its certificates, a client key) mounted read-only. It can hold secrets too. A module that writes a log or a cache needs an `emptyDir` for it, since the root filesystem is read-only.
+- **A bound on restarts.** Kubernetes restarts a server that refuses to start, with a pause that grows to five minutes, for as long as the pod exists. With a wrong PIN each start tries it once, until the token reports that one try is left or locks. Try a new PIN with the vendor's tool before you change the Secret, and alert on the first restart.
+- **The network.** With `networkPolicy.egress` set, allow the pod to reach a networked HSM. A PCI card needs a device plugin, and ties the pod to the nodes that have one.
 
 ## Why one replica
 
@@ -118,4 +128,4 @@ On the Postgres store the budget is always on, with `maxUnavailable: 1` (above).
 
 - `[server.tls]` (TLS in attenuo itself) is not supported by the chart: its probes use plain HTTP ([Deploying](deploying.md#tls-in-attenuo-itself)). Terminate TLS at the ingress or a gateway.
 - The chart is not published to a chart repository. Install it from a checkout of the release you run.
-- Not tested: a cloud provider's cluster, an ingress controller, an admission controller, a NetworkPolicy with a real CNI, and upgrades between chart versions, and `[issuer.vault]` in a cluster (the token file mount above was written from the server's file checks, not run).
+- Not tested: a cloud provider's cluster, an ingress controller, an admission controller, a NetworkPolicy with a real CNI, and upgrades between chart versions, and `[issuer.vault]` in a cluster (the token file mount above was written from the server's file checks, not run), and `[issuer.pkcs11]` in a container.

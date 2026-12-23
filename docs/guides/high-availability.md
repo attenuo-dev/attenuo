@@ -75,7 +75,7 @@ These steps use `psql` and the `attenuo` CLI. Replace `db.internal` with your da
    prune_password_file = "/etc/attenuo/pg-prune.pw"
    ```
 
-   Leave out `[audit] sqlite_path`, `durability`, `wal_checkpoint_seconds`, `allow_network_filesystem` and `[audit.retention] archive_dir`: they are SQLite settings, refused with Postgres. Give every node the same `[issuer]` key file (`private_key_pem_path`, or `[issuer.vault]`): a key made by a node at its first start would differ on each node.
+   Leave out `[audit] sqlite_path`, `durability`, `wal_checkpoint_seconds`, `allow_network_filesystem` and `[audit.retention] archive_dir`: they are SQLite settings, refused with Postgres. Give every node the same `[issuer]` key file (`private_key_pem_path`, or `[issuer.vault]`): a key made by a node at its first start would differ on each node. With `[issuer.pkcs11]` (in no release yet) every node needs a server built with both features (`--features pkcs11,postgres`), the module, the PIN and a way to the same key in the HSM; the two have not been run together. Each node logs in on its own, so after a change of the PIN put the new one on every node: a node with the old PIN uses up a try at its next login.
 
 5. **Start the first node.** It logs that the store is experimental, checks its login, the pooler, its clock, the schema and the replication settings (any of these can refuse the start: see [Refusals at start](#refusals-at-start)), takes the lease and serves. `GET /leaderz` answers 200.
 

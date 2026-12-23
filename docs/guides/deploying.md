@@ -467,7 +467,7 @@ Notes:
 
 The audit log's hash chain does not depend on the issuer key, but its signed checkpoints and prune anchors do. Each one names the `kid` that signed it, and `audit verify` checks it against the JWKS. So a rotation keeps `audit verify` passing as long as every key that signed a checkpoint or anchor you keep stays in `previous_key_paths`. A reload refuses to drop such a key unless asked. Old leases stay in the database but belong to tokens that no longer verify.
 
-The PEM is the most sensitive file attenuo owns. Whoever has it can mint any token for any user. Back it up apart from the database, with the same care as any signing key. To keep it off the host altogether, see the next section.
+The PEM is the most sensitive file attenuo owns. Whoever has it can mint any token for any user. Back it up apart from the database, with the same care as any signing key. To keep it off the host altogether, see the next two sections.
 
 ## Holding the signing key outside the host
 
@@ -601,7 +601,122 @@ Either way, a bad row means someone or something wrote to the database file: kee
 
 Whoever controls the attenuo host, or holds its Vault token, can still ask Vault to sign anything while the token works: tokens for any user, approval tokens, checkpoints over a rewritten log. What changes is that this stops when you revoke the token or its policy, and that every such signature is in Vault's audit log. The Vault token, and the DPoP nonce and subject digest secrets, are still on the host. Whoever can rotate, replace, import or restore the Transit key in Vault can make Vault answer with a key of their choosing; with `expected_kids` that key is not trusted until someone pins its `kid`, so check a new `kid` from a session you trust before you pin it, and give write access to `transit/keys/attenuo-issuer` to as few people as you can. Vault also becomes part of what must be up for attenuo to issue tokens.
 
-Only Vault Transit with an Ed25519 key is supported in this release. Vault login methods other than a token, cloud KMS services, PKCS#11 and ES256 are not; see the follow-ups in [ADR-0035](../decisions/0035-external-signer.md#not-done-here-follow-ups).
+Only Vault Transit with an Ed25519 key is supported in this release. Vault login methods other than a token, cloud KMS services and ES256 are not; see the follow-ups in [ADR-0035](../decisions/0035-external-signer.md#not-done-here-follow-ups). A hardware module through PKCS#11 is the [next section](#holding-the-signing-key-in-an-hsm).
+
+## Holding the signing key in an HSM
+
+With `[issuer.pkcs11]` the issuer key is an Ed25519 key in a hardware security module (HSM), and attenuo asks the HSM for every signature through the vendor's PKCS#11 module ([ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md), [config](../reference/config.md#issuerpkcs11)). As with Vault, the private key never reaches the host, tokens and checkpoints look exactly as they do with a key file, and every signature is checked against the key's public half before it is used.
+
+Unreleased: no release has this section yet. Know these limits before you choose it:
+
+- **It needs a build of your own.** The release binaries are static and cannot load a library, and neither they nor the image have the feature. Build on Linux with glibc, on the distribution you run on (or an older one): `cargo build --release --locked -p attenuo-server --features pkcs11` (with the Postgres store, `--features pkcs11,postgres`). Any other build refuses the section at start.
+- **The module is the vendor's code inside the server.** A PKCS#11 module is a shared library. Once loaded it can read all of the server's memory, and a fault in it can stop the server. Use one only from a vendor you trust with that.
+- **It has been run with SoftHSM 2.6.1 only**, which keeps its keys in files and protects nothing. No hardware HSM has been tried. Run `scripts/live-pkcs11-smoke.sh` with yours, and a key made for tests, before you rely on it. AWS CloudHSM does not work: it signs Ed25519 with a mechanism of its own, and `mechanism = "cloudhsm_eddsa"` is refused.
+- **The HSM signs every token** (`token_signing = "direct"`), so its speed is the limit on how many tokens a second you can issue: a root token takes two signatures, an exchange one. Keys that the HSM certifies and that sign the tokens in its place are not built yet, nor is a separate key for the audit log.
+- **One tenant.** With `[tenancy] enabled = true` the section is refused.
+
+### Set up the HSM
+
+The commands are for SoftHSM and `pkcs11-tool` (OpenSC), which are good for a trial; with an HSM, use the vendor's tools and set the same attributes.
+
+1. Make a token with a label of its own, or choose one, and a user PIN. Then make the key pair in it (leave `--pin` off, so that you are asked for the PIN and it is not in the process list):
+
+   ```sh
+   MODULE=/usr/lib/softhsm/libsofthsm2.so
+   pkcs11-tool --module "$MODULE" --token-label attenuo --login \
+     --keypairgen --key-type EC:edwards25519 --label issuer-2026 --id 01
+   ```
+
+   The private key must have `CKA_KEY_TYPE` `CKK_EC_EDWARDS`, `CKA_SIGN` true, `CKA_SENSITIVE` true and `CKA_EXTRACTABLE` false, and `CKA_ALWAYS_AUTHENTICATE` must not be true. Keep the public key object beside it, with the same `CKA_ID`: attenuo reads the public key from there.
+2. From a host you trust, read the public key and compute its `kid` and its public file, which you need when you retire the key:
+
+   ```sh
+   pkcs11-tool --module "$MODULE" --token-label attenuo --list-objects --type pubkey --id 01
+   HEX="<the 64 hex digits of EC_POINT, without a leading 0420>"
+   printf '302a300506032b6570032100%s' "$HEX" | tr a-f A-F | basenc -d --base16 > issuer-2026.der
+   openssl dgst -sha256 -binary issuer-2026.der | head -c 16 | base64 | tr '+/' '-_' | tr -d '='
+   openssl pkey -pubin -inform DER -in issuer-2026.der -out issuer-2026.pub
+   ```
+
+   The fourth line prints the `kid`. Check your tools first with a known answer: with `HEX="d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"` (the public key of the first test vector of RFC 8032) it must print `BuP9j9opu2CrWVV95h7bCg`.
+3. Get the module's digest from a copy you trust (the vendor's package, checked by its signature), not from the file on the server: `sha256sum "$MODULE"`. The file must belong to root (or to the server's account), and only its owner may write it. Name the file itself or a link to it.
+4. Write the PIN into a file of the server's account with mode `0600`, holding the PIN alone.
+5. Configure the server. Remove `private_key_pem_path` and `[issuer.vault]`:
+
+   ```toml
+   [issuer.pkcs11]
+   module_path   = "/usr/lib/softhsm/libsofthsm2.so"
+   module_sha256 = "<digest>"
+   slot_label    = "attenuo"
+   key_label     = "issuer-2026"
+   key_id        = "01"
+   mechanism     = "eddsa"
+   token_signing = "direct"
+   pin_path      = "/etc/attenuo/hsm-pin"
+   expected_kids = ["<kid>"]
+   ```
+
+6. Start the server. It loads the module, logs in, finds the key, holds it to the rules above and to `expected_kids`, signs a self-test message twice and logs the key and its `kid`. Anything wrong stops it with a message that says which. With `expected_kids = []` it refuses and names the `kid` it found; compare that with the one from step 2.
+
+Set `timeout_ms` above the slowest signature your HSM makes under load, and `max_sessions` to the number of signatures it makes at the same time. When the HSM limits the length of a message, set `max_message_bytes` to that limit, so that a token that would be too long is refused with a clear error. `max_signatures_per_second` keeps attenuo below a quota you set for it, as with Vault.
+
+### The PIN
+
+A token locks after a few wrong PINs, and often only its security officer can unlock it. So attenuo tries a PIN the HSM refused once, and not again until `pin_path` holds another one, however often a signature is asked for and through keys reloads. It never tries again after the HSM said that the PIN is locked, and leaves the last try that a token reports to you. An answer that does not say whether the PIN was looked at counts as a refusal, unless that PIN worked before.
+
+What this memory cannot cover is a new process: a server that a supervisor starts again and again with a wrong PIN tries it once at each start, until the token reports that one try is left (not every HSM reports that). So set a limit on restarts (`StartLimitBurst` in systemd) and look at the first refusal, not at the tenth. SoftHSM never locks, so it shows none of this.
+
+To change the PIN, change it at the HSM, put the new one in a new file, move that file over the old one and run `attenuo admin key reload`. While the server is logged in it does not use the PIN, so a mistake in the new file shows only at the next login: a restart, or an HSM that lost its sessions. Try a new PIN with the vendor's tool first.
+
+### Rotating a key in an HSM
+
+An HSM has no versions of a key, so a rotation is a new key. Its `kid` is known before it signs, so every verifier can learn it first:
+
+1. Make the new key pair with another label and another `CKA_ID`, and make its `kid` and public file as in step 2 above.
+2. Add the new key's public file to `previous_key_paths` on every replica and reload each. The JWKS now lists the new key; the old one still signs.
+3. Wait for every JWKS cache.
+4. On every replica, set `key_label` and `key_id` to the new key, put its `kid` in `expected_kids`, replace its file in `previous_key_paths` by the old key's public file, and run `attenuo admin key reload`.
+5. When the last token of the old key has expired, delete the old private key in the HSM. Keep its public file in `previous_key_paths` for as long as the audit log holds a checkpoint or anchor it signed; a start and a reload refuse without it.
+
+A new version of the vendor's module needs a restart: a process loads one module and keeps it, and a reload with another `module_sha256` is refused. Change the file and the digest together, then restart.
+
+### Moving a key file into an HSM
+
+The clean way is a new key made in the HSM: follow the rotation above, with the key file's public file as the old key. You can also import the key you have, so that its `kid` stays. attenuo then warns at each start that the key was not made in the HSM (`CKA_LOCAL`), since a copy may exist. That is true: the file you import from is one, in every backup too.
+
+A key file that attenuo made holds the public key as well (PKCS#8 version 2), which OpenSSL 3.0 and SoftHSM's tool do not read. Write it without:
+
+```sh
+umask 077
+{ printf '302E020100300506032B6570' | basenc -d --base16
+  sed '/^-/d' issuer.pem | base64 -d | tail -c +13 | head -c 36
+} | openssl pkey -inform DER -out issuer-v1.pem
+softhsm2-util --import issuer-v1.pem --token attenuo --label issuer-2026 --id 01
+```
+
+A key made by `openssl genpkey` needs no such step. Check that the server starts and that the `kid` in its log is the one from before, then destroy both files.
+
+### What is checked of the module, and what is not
+
+attenuo opens `module_path` once, checks the owner, the mode and the digest of the file it opened, and loads that very file, not whatever is at the path by then. Not covered:
+
+- A file whose owner changes it in place after the check. Only root or the server's own account can, which is what the owner and mode check is for.
+- The libraries the module itself loads, its configuration files and its environment variables (such as `SOFTHSM2_CONF`). They say which HSM it talks to and can hold secrets of their own, so give them the same owner and mode. What they cannot do is make attenuo trust another key: `expected_kids` decides that.
+- The directories above the file. Who can write there can stop the server from starting, by replacing the file, but not make it load another one.
+
+The module is loaded through `/proc/self/fd`, so `/proc` must be mounted, and a module that looks for files next to itself (`$ORIGIN`) does not find them that way; give it their place in its own configuration or in `LD_LIBRARY_PATH`.
+
+### When the HSM is down or hangs
+
+A signature that fails means what it means [with Vault](#when-vault-is-down): token requests answer `503` `signer_unavailable`, calls with tokens already issued go on until the audit log reaches its bound, and the same metrics and `/readyz` checks show it. A session that was closed, or an HSM that was restarted, is picked up by the next signature.
+
+A PKCS#11 call cannot be interrupted. When one does not come back within `timeout_ms`, attenuo gives it up and goes on with another thread and another session; the stuck thread is counted in the log until it returns. With 8 of them no more are started, and every signature fails at once with a message that says the module hangs. Restart the server then. When a login does not come back, no second one is tried, since the first may have been refused.
+
+At shutdown attenuo does not wait for such calls, and it neither logs out nor finalizes the module: the HSM ends the sessions when the process is gone. A module can still hold up the end of the process in its own exit code, or in a call that hangs in a driver. A supervisor that kills the server after its grace period (systemd and Kubernetes do) ends that.
+
+### What an HSM does not protect
+
+Whoever controls the attenuo host can ask the HSM to sign anything while the server's PIN works, and has the PIN. That ends when you change the PIN or take the token away. Most HSMs keep a log of signatures or a count of them; compare it with attenuo's. SoftHSM protects nothing: its keys are files on the host, encrypted with the PIN.
 
 ## SQLite file: placement and backup
 

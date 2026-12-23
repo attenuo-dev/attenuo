@@ -102,7 +102,7 @@ ca_pem_path = "/etc/attenuo/vault-ca.pem"
 
 The signing key is an Ed25519 key in a hardware security module (HSM), reached through the vendor's PKCS#11 module ([ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md)). The private key never exists in the server's memory or on its disk. The HSM signs every token, originating-user signature, approval token, audit checkpoint and prune anchor, and each signature is checked against the key's public half before it is used. The tokens and the JWKS are the same as with a key file. Set it in place of `private_key_pem_path` and `[issuer.vault]`: two of them together refuse to start. See [Holding the signing key in an HSM](../guides/deploying.md#holding-the-signing-key-in-an-hsm) for how to make the key, the digest and the PIN file.
 
-It needs a server built with the cargo feature `pkcs11` for Linux with glibc: `cargo build --release --locked -p attenuo-server --features pkcs11`. The release binaries and the container image do not have it, and a server without it refuses the section at start. The project tests it with SoftHSM 2.6.1 only.
+It needs a server built with the cargo feature `pkcs11` for Linux with glibc: `cargo build --release --locked -p attenuo-server --features pkcs11`. The release binaries and the container image do not have it, and a server without it refuses the section at start. Unreleased: no release has the section yet. The project tests it with SoftHSM 2.6.1 only.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
