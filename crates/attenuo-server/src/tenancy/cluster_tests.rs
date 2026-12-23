@@ -8,9 +8,10 @@
 //! without it the test says why and passes, unless `ATTENUO_REQUIRE_POSTGRES=1`. Tenancy is
 //! turned on through the test-only constructors, on a schema enabled for it, so this test lives
 //! in the library (an integration test cannot turn it on until a server accepts it). The tests
-//! of a real start run `AppState::from_config_accepting_tenancy_for_tests` on a config with `[store] backend =
-//! "postgres"`: the start with only the refusal of `[tenancy] enabled = true` skipped, so the
-//! checks of the runtime login, of the prune login, of a pooler and of the clock run in each.
+//! of a real start run `AppState::from_config_accepting_tenancy_for_tests` on a config with
+//! `[store] backend = "postgres"`: the start with only the refusal of `[tenancy] enabled =
+//! true` skipped, so the checks of the runtime login, of the prune login, of a pooler and of
+//! the clock run in each.
 //! Each schema is therefore made as `roles.sql` makes it, with two logins of its own, and the
 //! tests run only on a cluster made for them (`ATTENUO_TEST_POSTGRES_THROWAWAY=1`).
 #![cfg(feature = "postgres")]
@@ -1610,7 +1611,8 @@ async fn a_real_start_judges_each_tenants_chain_under_its_own_keys() {
 }
 
 /// Three records in the chain of each of `tenants` (`default` too, which has no record of its
-/// own at a start with tenancy) on the leader `node`, and a checkpoint of each head: what each checkpoint's signing gave.
+/// own at a start with tenancy) on the leader `node`, and a checkpoint of each head: what each
+/// checkpoint's signing gave.
 async fn three_records_in(
     node: &Node,
     tenants: &'static [&'static str],
@@ -1715,10 +1717,8 @@ async fn one_tenant_chain_behind_the_sink_refuses_the_takeover_and_the_start() {
     assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
     assert_eq!(b.tick().await, Role::Standby);
     assert_eq!(a.ready().await, Some(1));
-    for (t, signed) in ["acme", "beta"]
-        .iter()
-        .zip(three_records_in(&a, &["acme", "beta"]).await)
-    {
+    let chains = &["acme", "beta", "default"];
+    for (t, signed) in chains.iter().zip(three_records_in(&a, chains).await) {
         let signed = signed.unwrap();
         assert_eq!(signed.seq, 3);
         reference.took(t, signed.seq).await;
@@ -1821,7 +1821,7 @@ async fn a_chain_the_sink_cannot_judge_is_still_checked_within_the_database() {
     let signed = signed.remove(0).unwrap();
     assert_eq!(signed.seq, 3);
     reference.took("acme", signed.seq).await;
-    let delivered = "SELECT count(*) FROM checkpoint_deliveries WHERE chain = 'acme'";
+    let delivered = "SELECT count(*) FROM checkpoint_deliveries WHERE chain = 'acme' AND seq = 3";
     let deadline = Instant::now() + Duration::from_secs(30);
     while db.count(delivered) == 0 {
         assert!(Instant::now() < deadline, "the delivery was not recorded");
@@ -4266,10 +4266,11 @@ async fn a_report_with_late_issuer_key_files_still_verifies_a_record_of_the_plat
     }
 }
 
-/// On a cluster without tenancy, where the `[issuer]` key signs the record: the leader's keys in
-/// memory are the keys in force, so while its key files are late a record that none of them
-/// signed does not verify there: every set is drift, not null as on a standby. A keys reload that has written its record and not yet swapped its keys is no such
-/// case: the report waits for its swap.
+/// On a cluster without tenancy, where the `[issuer]` key signs the record: the leader's keys
+/// in memory are the keys in force, so while its key files are late a record that none of them
+/// signed does not verify there: every set is drift, not null as on a standby. A keys reload
+/// that has written its record and not yet swapped its keys is no such case: the report waits
+/// for its swap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leader_without_tenancy_with_late_key_files_says_that_a_record_does_not_verify() {
     let Some(db) =

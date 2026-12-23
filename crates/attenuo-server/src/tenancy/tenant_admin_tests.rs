@@ -6,9 +6,9 @@
 //!   row of the store changes;
 //! - `alpha`'s admin on its own path, naming `beta`'s objects, gets nothing of `beta`'s, and
 //!   no row of `beta`'s changes;
-//! - `beta`'s admin on `beta`'s path gets `beta`'s own answer.
+//! - `beta`'s admin on `beta`'s path gets `beta`'s own answer, and no row of `alpha`'s changes.
 
-use attenuo_audit::{AuditExportCursors as _, AuditSink as _, LeaseRegistry as _};
+use attenuo_audit::{AuditExportCursors as _, AuditLog as _, AuditSink as _, LeaseRegistry as _};
 
 use super::*;
 use crate::tenancy::admin_scope_tests::TENANT_ROUTES;
@@ -24,6 +24,8 @@ struct Objects {
     decision: String,
     /// The id of an approval that waits for a decision.
     approval: String,
+    /// The id of the first record of the tenant's chain.
+    first: String,
 }
 
 /// Make [`Objects`] in `name`, each through the tenant's own routes.
@@ -62,6 +64,15 @@ async fn objects(app: &axum::Router, state: &Arc<AppState>, name: &str) -> Objec
         other_lease,
         decision,
         approval,
+        first: t
+            .stores
+            .audit
+            .entry_at(1)
+            .unwrap()
+            .unwrap()
+            .record
+            .id
+            .to_string(),
     }
 }
 
@@ -115,6 +126,10 @@ fn rows(file: &str, tenant: Option<&str>) -> BTreeMap<String, Vec<String>> {
         while let Some(row) = read.next().unwrap() {
             let values: Vec<rusqlite::types::Value> =
                 (0..columns.len()).map(|i| row.get(i).unwrap()).collect();
+            // The liveness marker, which the server moves every few seconds.
+            if values[0] == rusqlite::types::Value::Text("dpop_max_iat".into()) {
+                continue;
+            }
             let of = named.map(|i| &values[i]);
             if tenant.is_none_or(|t| of == Some(&rusqlite::types::Value::Text(t.to_owned()))) {
                 kept.push(format!("{values:?}"));
@@ -127,8 +142,8 @@ fn rows(file: &str, tenant: Option<&str>) -> BTreeMap<String, Vec<String>> {
 }
 
 /// What `route`, asked by `beta`'s own admin for `beta`'s objects, must answer: whether the
-/// text `body` is it.
-fn is_betas_answer(method: &str, route: &str, body: &str, beta: &Objects) -> bool {
+/// text `body` is it. `beta`'s chain, and no other, has `entries` records.
+fn is_betas_answer(method: &str, route: &str, body: &str, beta: &Objects, entries: u64) -> bool {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let lease = beta.lease.0.to_string();
     match (method, route) {
@@ -140,15 +155,15 @@ fn is_betas_answer(method: &str, route: &str, body: &str, beta: &Objects) -> boo
         }
         ("GET", "/admin/leases/{lease_id}/tree") => body.contains(&lease),
         ("GET", "/admin/audit" | "/admin/audit/export") => body.contains(&beta.decision),
-        ("GET", "/admin/audit/verify") => v["ok"] == true,
-        ("GET", "/admin/audit/entries/{seq}") => v["entry"]["seq"] == 1,
+        ("GET", "/admin/audit/verify") => v["ok"] == true && v["entries"] == entries,
+        ("GET", "/admin/audit/entries/{seq}") => v["entry"]["record"]["id"] == beta.first.as_str(),
         ("GET", "/admin/audit/records/{id}") => {
             v["entry"]["record"]["id"] == beta.decision.as_str()
         }
-        ("GET", "/admin/audit/checkpoints") => {
-            v["checkpoints"].as_array().is_some_and(|c| !c.is_empty())
-        }
-        ("GET", "/admin/audit/checkpoint") => v["seq"].as_u64().is_some_and(|s| s > 0),
+        ("GET", "/admin/audit/checkpoints") => v["checkpoints"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty() && c.iter().all(|c| c["tenant"] == "beta")),
+        ("GET", "/admin/audit/checkpoint") => v["seq"] == entries && v["tenant"] == "beta",
         ("GET", "/admin/audit/export/sinks") => v["sinks"][0]["name"] == "siem",
         ("GET", "/admin/policies") => body.contains("attenuo_tenant == \\\"beta\\\""),
         ("GET", "/admin/approvals" | "/admin/approvals/{id}") => body.contains(&beta.approval),
@@ -163,7 +178,7 @@ fn is_betas_answer(method: &str, route: &str, body: &str, beta: &Objects) -> boo
         ("POST", "/admin/approvals/{id}") => v["state"] == "granted",
         ("POST", "/admin/leases/revoke") => v["revoked_count"] == 1,
         ("POST", "/admin/leases/{lease_id}/revoke") => v["revoked"] == 1,
-        ("POST", "/admin/policies/reload" | "/admin/keys/reload") => v.is_object(),
+        ("POST", "/admin/policies/reload" | "/admin/keys/reload") => v["tenant"] == "beta",
         _ => false,
     }
 }
@@ -182,8 +197,20 @@ async fn each_admin_route_answers_its_own_tenant_and_nothing_of_it_to_another() 
     let (app, state) = f.server();
     let alpha = objects(&app, &state, "alpha").await;
     let beta = objects(&app, &state, "beta").await;
-    let beta_state = tenant(&state, "beta").await;
-    // Every record of `beta` is at its sink and the cursor is stored: nothing writes on its own.
+    let (alpha_state, beta_state) = (tenant(&state, "alpha").await, tenant(&state, "beta").await);
+    // One record more in `alpha`, so that no two chains have the same length.
+    mint_root(&state, &alpha_state);
+    // The checkpoints that are due are signed, every record of `beta` is at its sink and the
+    // cursor is stored: nothing writes on its own.
+    until("the checkpoints", || {
+        let signed = &rows(&file, None)["tenant_checkpoints"];
+        ["alpha", "beta"].iter().all(|t| {
+            signed
+                .iter()
+                .any(|row| row.contains(&format!("Text(\"{t}\")")))
+        })
+    })
+    .await;
     let head = beta_state
         .stores
         .audit
@@ -215,6 +242,17 @@ async fn each_admin_route_answers_its_own_tenant_and_nothing_of_it_to_another() 
     let alphas = bearer(&operator_token("alpha"));
     let betas = bearer(&operator_token("beta"));
 
+    // How many records the chain of `of` has.
+    let entries = |of: &str| {
+        let table = if of == "default" {
+            "audit"
+        } else {
+            "tenant_audit"
+        };
+        let all = &rows(&file, (of != "default").then_some(of));
+        all.get(table).map_or(0, |rows| rows.len() as u64)
+    };
+
     // `alpha`'s admin on `beta`'s path, naming `beta`'s objects.
     let before = rows(&file, None);
     assert!(before["leases"].len() >= 4, "{before:?}");
@@ -239,8 +277,10 @@ async fn each_admin_route_answers_its_own_tenant_and_nothing_of_it_to_another() 
         beta.approval.clone(),
         "beta".to_owned(),
         "siem".to_owned(),
+        beta.first.clone(),
     ];
     for (method, route) in &routes {
+        let own = entries("alpha");
         let (path, body) = request("alpha", method, route, &beta);
         // What was asked for may be given back in a refusal.
         let asked = format!("{path} {}", body.clone().unwrap_or_default());
@@ -255,6 +295,9 @@ async fn each_admin_route_answers_its_own_tenant_and_nothing_of_it_to_another() 
         match *route {
             "/admin/leases/revoke" => assert_eq!(a.json()["matched_count"], 0, "{text}"),
             "/admin/policies/evaluate" => assert_eq!(a.code(), "invalid_token", "{text}"),
+            "/admin/audit/verify" => assert_eq!(a.json()["entries"], own, "{text}"),
+            // Only `beta` has a sink.
+            "/admin/readyz" => assert_eq!(a.json()["checks"]["export"], "off", "{text}"),
             r if r.contains("{lease_id}") || r.contains("{id}") || r.contains("refund") => {
                 assert_eq!(a.status, StatusCode::NOT_FOUND, "{method} {route}: {text}");
             }
@@ -270,21 +313,28 @@ async fn each_admin_route_answers_its_own_tenant_and_nothing_of_it_to_another() 
         alpha.decision.clone(),
         alpha.approval.clone(),
     ];
+    let before = rows(&file, Some("alpha"));
     let mut wrong = Vec::new();
     for (method, route) in &routes {
+        let own = entries("beta");
+        if *route == "/admin/audit/verify" {
+            for other in ["alpha", "platform", "default"] {
+                assert_ne!(entries(other), own, "{other}: a chain of another length");
+            }
+        }
         let (path, body) = request("beta", method, route, &beta);
         let a = send(&app, method, &path, &[("authorization", &betas)], body).await;
         let text = String::from_utf8_lossy(&a.bytes).into_owned();
         let right = a.status == StatusCode::OK
-            && is_betas_answer(method, route, &text, &beta)
+            && is_betas_answer(method, route, &text, &beta, own)
             && !of_alpha.iter().any(|part| text.contains(part));
         if !right {
             wrong.push(format!("{method} {route}: {} {text}", a.status));
         }
+        assert_eq!(rows(&file, Some("alpha")), before, "{method} {route}");
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     // What `beta`'s admin ended is ended in `beta`, and `alpha`'s is as it was.
-    let alpha_state = tenant(&state, "alpha").await;
     let now = state.now();
     for (t, of, active) in [(&alpha_state, &alpha, true), (&beta_state, &beta, false)] {
         for lease in [&of.lease, &of.other_lease] {

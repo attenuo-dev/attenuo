@@ -1005,6 +1005,7 @@ impl AppState {
         storage: Storage,
         resolver: Option<Arc<dyn reqwest::dns::Resolve>>,
     ) -> anyhow::Result<Self> {
+        config.store.check(&config.audit)?;
         let mut config = config.clone();
         let ask = attenuo_audit::EnableCommand {
             operator: "test-operator".into(),
