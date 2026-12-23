@@ -4707,14 +4707,13 @@ fn unit_log(node: &Node) -> Arc<attenuo_audit::PostgresAudit> {
     Arc::clone(store.audit().unwrap())
 }
 
-/// Another session holds the row of `tenant`'s name from the moment the next commit of
-/// `node` fails until the answer is dropped.
-fn hold_the_name_after_the_commit(
+/// A session of its own that takes the row of `tenant`'s name when the function is run, and holds
+/// it until the sender is dropped.
+fn holder_of_the_name(
     db: &Db,
-    node: &Node,
     tenant: &str,
-) -> std::sync::mpsc::Sender<()> {
-    let long = Duration::from_secs(60);
+) -> (std::sync::mpsc::Sender<()>, impl FnOnce() + Send + 'static) {
+    let long = Duration::from_secs(120);
     let mut patient = db.config.clone();
     patient.idle_in_transaction_timeout = long;
     patient.transaction_timeout = long;
@@ -4723,7 +4722,7 @@ fn hold_the_name_after_the_commit(
     let sql = format!("SELECT state FROM tenant_names WHERE tenant = '{tenant}' FOR UPDATE");
     let (release, released) = std::sync::mpsc::channel::<()>();
     let (holds, held) = std::sync::mpsc::channel();
-    unit_log(node).before_next_lookup(move || {
+    let hold = move || {
         std::thread::spawn(move || {
             holder
                 .with_raw_tx(|tx| {
@@ -4735,7 +4734,26 @@ fn hold_the_name_after_the_commit(
                 .unwrap();
         });
         held.recv().unwrap();
-    });
+    };
+    (release, hold)
+}
+
+/// Another session holds the row of `tenant`'s name from the moment the next commit of
+/// `node` fails until the answer is dropped.
+fn hold_the_name_after_the_commit(
+    db: &Db,
+    node: &Node,
+    tenant: &str,
+) -> std::sync::mpsc::Sender<()> {
+    let (release, hold) = holder_of_the_name(db, tenant);
+    unit_log(node).before_next_lookup(hold);
+    release
+}
+
+/// Another session holds the row of `tenant`'s name from now until the answer is dropped.
+fn hold_the_name(db: &Db, tenant: &str) -> std::sync::mpsc::Sender<()> {
+    let (release, hold) = holder_of_the_name(db, tenant);
+    tokio::task::block_in_place(hold);
     release
 }
 
@@ -5137,9 +5155,95 @@ async fn a_reload_that_cannot_settle_an_open_retire_changes_nothing() {
     assert!(open_names_on(&a).is_empty());
 }
 
-/// The request of a tenants reload that waits for an open retire is gone. The wait goes on and
-/// still owns the reload's lock; once the retire's transaction has ended, the pass ends, the
-/// name is not open any more and the lock is free.
+/// A leader with the disabled tenants `names`, each with a retire that is in the store and may
+/// not have reached the standby, so its outcome is not known.
+async fn leader_with_unreplicated_retires(db: &Db, url: &str, names: &[&str]) -> Node {
+    for t in names {
+        db.write_tenant(t, "enabled = false\n");
+        db.write_key(t, &new_key());
+    }
+    let a = db.start_with("a", url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    for name in names {
+        let fault = attenuo_audit::postgres::CommitFault::NotReplicated;
+        unit_log(&a).fail_next_commit(fault, true);
+        let e = retire_on(&a, name).await.expect_err(name);
+        assert!(e.detail.contains("Run a tenants reload"), "{}", e.detail);
+    }
+    assert_eq!(open_names_on(&a), names);
+    a
+}
+
+/// A retire whose commit may not have reached the standby, then another one with no reload
+/// between: the row on the primary says retired, and the answer is still that the outcome is not
+/// known, since a failover may lose it and only the tenants reload settles it. Nothing is
+/// written. After the reload the name is retired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_retire_before_the_reload_answers_as_open_whatever_the_row_says() {
+    let test = "a_second_retire_before_the_reload_answers_as_open_whatever_the_row_says";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let a = leader_with_unreplicated_retires(&db, &url, &["acme"]).await;
+    let retired = "SELECT count(*) FROM tenant_names WHERE tenant = 'acme' AND state = 'retired'";
+    assert_eq!(db.count(retired), 1);
+    let records = format!(
+        "SELECT count(*) FROM tenant_audit WHERE tool = '{}'",
+        attenuo_audit::TOOL_TENANT_RETIRED
+    );
+    let before = (db.count(&records), newest_in_force(&db).await.seq);
+    let e = retire_on(&a, "acme").await.expect_err("it is open");
+    assert_eq!(e.stable_code(), "tenant_retire_unknown");
+    assert!(e.detail.contains("run a tenants reload"), "{}", e.detail);
+    let after = (db.count(&records), newest_in_force(&db).await.seq);
+    assert_eq!(before, after, "nothing is written");
+    shows_an_open_retire(&a).await;
+    reload_tenants_on(&a).await.expect("the tenants reload");
+    let e = retire_on(&a, "acme").await.expect_err("it is made");
+    assert_eq!(e.stable_code(), "tenant_name_retired");
+    assert_eq!(db.count(&records), before.0);
+}
+
+/// Two names with an open retire, and the row of the first one cannot be read: the reload fails,
+/// nothing in force changes, and both names stay open, also the one that could be read. The next
+/// reload settles both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_that_cannot_read_the_first_of_two_open_names_keeps_both() {
+    let test = "a_reload_that_cannot_read_the_first_of_two_open_names_keeps_both";
+    let Some(mut db) = Db::new(test).await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.config.lock_timeout = Duration::from_millis(500);
+    db.write_tenant("gamma", "");
+    db.write_key("gamma", &new_key());
+    let a = leader_with_unreplicated_retires(&db, &url, &["acme", "beta"]).await;
+    let before = newest_in_force(&db).await;
+    let in_force = a.state().tenants().others();
+    let release = hold_the_name(&db, "acme");
+    db.write_tenant("gamma", "display_name = \"Other\"\n");
+    let e = reload_tenants_on(&a).await.expect_err("the row is locked");
+    assert_eq!(e.stable_code(), "tenant_names_unavailable", "{e:?}");
+    assert_eq!(open_names_on(&a), ["acme", "beta"]);
+    assert!(Arc::ptr_eq(&in_force, &a.state().tenants().others()));
+    let after = newest_in_force(&db).await;
+    assert_eq!((after.epoch, after.seq), (before.epoch, before.seq));
+    drop(release);
+    let body = reload_tenants_on(&a).await.expect("the tenants reload");
+    assert_eq!(body["changes"]["changed"], json!(["gamma"]), "{body}");
+    assert!(open_names_on(&a).is_empty());
+    for name in ["acme", "beta"] {
+        let why = last_error_on(&a, name).expect("refused");
+        assert!(why.contains("tenant_name_retired"), "{why}");
+    }
+}
+
+/// The request of a tenants reload that waits for the row of an open retire is gone. The wait
+/// goes on and still owns the reload's lock; once the transaction that holds the row has ended,
+/// the pass ends, the name is not open any more and the lock is free. The transaction ends when
+/// this test ends it, and the store's own timeouts are far longer than the test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reload_whose_request_is_gone_still_owns_the_lock_while_it_waits() {
     let test = "a_reload_whose_request_is_gone_still_owns_the_lock_while_it_waits";
@@ -5147,24 +5251,46 @@ async fn a_reload_whose_request_is_gone_still_owns_the_lock_while_it_waits() {
         return;
     };
     let (_reference, _sink, url) = Reference::start().await;
-    let (a, held) = leader_with_an_open_retire(&mut db, &url).await;
+    let long = Duration::from_secs(120);
+    db.config.lock_timeout = long;
+    db.config.statement_timeout = long;
+    db.config.io_timeout = long;
+    db.config.transaction_timeout = long;
+    let a = leader_with_unreplicated_retires(&db, &url, &["acme"]).await;
+    let release = hold_the_name(&db, "acme");
     {
         let reload = reload_tenants_on(&a);
-        let waits = held.is_waited_for(&db, || false);
+        let waits = a_read_of_a_name_waits(&db);
         tokio::select! {
             r = reload => panic!("the reload ended: {r:?}"),
-            waited = waits => assert!(waited, "the reload reads the name under its lock"),
+            () = waits => {}
         }
         // The reload's future is dropped here.
     }
     let lock = Arc::clone(&a.state().tenancy().unwrap().reload);
     assert!(lock.try_lock().is_err(), "the pass owns the lock");
     assert_eq!(open_names_on(&a), ["acme"]);
-    tokio::task::block_in_place(|| held.end(&db, Ends::Commits));
-    let _free = tokio::time::timeout(Duration::from_secs(20), lock.lock_owned())
+    drop(release);
+    let _free = tokio::time::timeout(Duration::from_secs(60), lock.lock_owned())
         .await
         .expect("the pass ends");
     assert!(open_names_on(&a).is_empty());
+}
+
+/// Wait until a locked read of a name in the schema of `db` waits for another transaction.
+async fn a_read_of_a_name_waits(db: &Db) {
+    let sql = format!(
+        "SELECT count(*) FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid \
+         WHERE a.query LIKE '%FROM tenant_names%FOR UPDATE%' \
+         AND cardinality(pg_blocking_pids(a.pid)) > 0 \
+         AND l.relation = '{}.tenant_names'::regclass",
+        db.config.schema
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while tokio::task::block_in_place(|| db.count(&sql)) == 0 {
+        assert!(Instant::now() < deadline, "the reload reads the name");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// Two names with an open retire, of which one was made and the other was not: one tenants

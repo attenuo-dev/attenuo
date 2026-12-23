@@ -81,7 +81,7 @@ pub struct Tenancy {
     /// their marker or were not judged, as the last pass over them found ([`imports::Imports::note_others`]).
     pub(crate) import_faults: std::sync::Mutex<BTreeMap<String, imports::Fault>>,
     /// The names whose retire ended as not known on this node, each with the record id of that
-    /// retire, until a tenants reload has judged them. Written and read only under `reload`'s
+    /// retire, until a tenants reload has read them. Written and read only under `reload`'s
     /// lock, by the blocking tasks of the retire and of the tenants reload, which own it also
     /// once their request is gone. In memory only: a start reads every name afresh.
     pub(crate) open_retires: std::sync::Mutex<BTreeMap<attenuo_core::TenantId, String>>,

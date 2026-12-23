@@ -1208,7 +1208,8 @@ async fn a_retire_whose_outcome_cannot_be_read_waits_for_a_reload() {
         let s = f.start();
         let audit = s.state.unscoped_audit();
         audit.fail_commit_after(1, fault, false);
-        hooks::break_reads(&**audit);
+        // The name's last act is read first, before anything is written.
+        hooks::break_reads_after(&**audit, 1);
         let (status, body) = s.retire("acme").await;
         hooks::mend(&**audit);
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
@@ -1246,7 +1247,8 @@ async fn a_retire_whose_outcome_cannot_be_read_waits_for_a_reload() {
 async fn retire_with_no_answer(s: &Server, tenant: &str, fault: attenuo_audit::CommitFault) {
     let audit = s.state.unscoped_audit();
     audit.fail_commit_after(1, fault, false);
-    hooks::break_reads(&**audit);
+    // The name's last act is read first, before anything is written.
+    hooks::break_reads_after(&**audit, 1);
     let (status, body) = s.retire(tenant).await;
     hooks::mend(&**audit);
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
@@ -1255,7 +1257,9 @@ async fn retire_with_no_answer(s: &Server, tenant: &str, fault: attenuo_audit::C
 
 /// A name with no directory whose retire has no known outcome: the registry gets an entry that
 /// only shows it. A second retire is refused with a text of its own. The next tenants reload
-/// takes the entry away and names it under `removed`, and another retire then shows the outcome.
+/// takes the entry away and names it under `removed`, and another retire then shows the outcome:
+/// a retire that was made is not recorded again, and its row is put right; one that was not made
+/// is made now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_retire_of_a_name_with_no_directory_is_shown_until_a_reload() {
     use attenuo_audit::CommitFault::{AutoRolledBack, ErrorAfterCommit};
@@ -1294,9 +1298,143 @@ async fn an_open_retire_of_a_name_with_no_directory_is_shown_until_a_reload() {
         assert_eq!(body["tenants"], json!([]), "{body}");
         assert!(open_names(&s).is_empty());
         // With no directory the pass does not judge the name: a retire shows the outcome.
+        assert_eq!(s.row("acme"), Some(NameState::Served), "{fault:?}");
+        let made = s.records_in(&TenantId::platform(), TOOL_TENANT_RETIRED);
         let (status, body) = s.retire("acme").await;
-        assert_eq!(status, StatusCode::OK, "{fault:?}: {body}");
+        if fault == ErrorAfterCommit {
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "tenant_name_retired", "{body}");
+            assert_eq!(retires(&s, Decision::Allow), [1, 1]);
+            assert_eq!(made.len(), 1);
+            assert_eq!(s.row_record("acme"), Some(made[0].clone()));
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(made.is_empty(), "{made:?}");
+            assert_eq!(s.row_record("acme").as_deref(), body["audit_id"].as_str());
+        }
         assert_eq!(s.row("acme"), Some(NameState::Retired), "{fault:?}");
+    }
+}
+
+/// A retire whose two records are written and whose row is not: the name is retired. The next
+/// retire of it, with no start and no reload between, writes no second pair of records and puts
+/// the row right with the first one's id, whether the name has a directory or not. While the row
+/// still cannot be written it answers as the first one did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_whose_row_was_not_written_is_not_recorded_again() {
+    for has_directory in [true, false] {
+        let f = Fixture::new();
+        f.tenant("acme", false);
+        let s = f.start();
+        if !has_directory {
+            f.remove("acme");
+            s.reload().await;
+        }
+        let db = rusqlite::Connection::open(&f.config.audit.sqlite_path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER no_row BEFORE UPDATE ON tenant_names \
+             BEGIN SELECT RAISE(ABORT, 'no row'); END",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let (status, body) = s.retire("acme").await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert_eq!(body["code"], "tenant_names_unavailable", "{body}");
+            assert_eq!(retires(&s, Decision::Allow), [1, 1], "{has_directory}");
+            assert_eq!(s.row("acme"), Some(NameState::Served), "{has_directory}");
+        }
+        db.execute_batch("DROP TRIGGER no_row").unwrap();
+        let entry = s.state.tenants().others().entries.get("acme").cloned();
+        assert_eq!(entry.is_some(), has_directory);
+        assert!(entry.is_none_or(|e| e.spec.is_none()));
+        let (status, body) = s.retire("acme").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{has_directory}: {body}");
+        assert_eq!(body["code"], "tenant_name_retired", "{body}");
+        assert_eq!(retires(&s, Decision::Allow), [1, 1], "{has_directory}");
+        assert_eq!(retires(&s, Decision::Deny), [0, 0], "{has_directory}");
+        assert_eq!(s.row("acme"), Some(NameState::Retired), "{has_directory}");
+        let first = s.records_in(&TenantId::platform(), TOOL_TENANT_RETIRED);
+        assert_eq!(s.row_record("acme"), Some(first[0].clone()));
+    }
+}
+
+/// A name served again after a retire (a confirmed reuse) is served: its older retire does not
+/// stand in the way of a new one, which writes records of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_reused_after_a_retire_can_be_retired_again() {
+    let mut f = Fixture::new();
+    f.tenant("acme", true);
+    let s = f.start();
+    s.activity("acme", 4);
+    s.signed("acme");
+    f.tenant("acme", false);
+    s.reload().await;
+    let (status, first) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    drop(s);
+    let confirm = confirm_in(&f.start().last_error("acme").unwrap());
+    f.reuse(&[("acme", &confirm)]);
+    let s = f.start();
+    s.reload().await;
+    assert_eq!(s.row("acme"), Some(NameState::Served));
+    assert_eq!(
+        s.records_in(&tenant_id("acme"), TOOL_TENANT_NAME_REUSED)
+            .len(),
+        1
+    );
+    let (status, second) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_ne!(first["audit_id"], second["audit_id"]);
+    assert_eq!(retires(&s, Decision::Allow), [2, 2]);
+    assert_eq!(s.row("acme"), Some(NameState::Retired));
+    assert_eq!(s.row_record("acme").as_deref(), second["audit_id"].as_str());
+}
+
+/// The records of a name whose row says served cannot be read: whether it is retired is not
+/// known, so nothing is written in any chain, the row and the tenant stay, and the same call
+/// retires the name once they can. They are asked before the import records of the tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_that_cannot_read_the_last_act_of_the_name_writes_nothing() {
+    let f = Fixture::new();
+    f.tenant("acme", false);
+    f.tenant("beta", false);
+    let s = f.start();
+    let audit = Arc::clone(s.state.unscoped_audit());
+    let chains = || {
+        [tenant_id("acme"), TenantId::platform()]
+            .map(|chain| audit.chain_range(&chain, 1, 10_000).unwrap().len())
+    };
+    let before = chains();
+    hooks::break_reads(&*audit);
+    let (status, body) = s.retire("acme").await;
+    hooks::mend(&*audit);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["code"], "tenant_names_unavailable", "{body}");
+    assert_eq!(chains(), before);
+    assert_eq!(s.row("acme"), Some(NameState::Served));
+    assert!(still_loaded(&s));
+    assert!(open_names(&s).is_empty());
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The step of the import refuses this one: a marker for a chain that was not imported.
+    rusqlite::Connection::open(&f.config.audit.sqlite_path)
+        .unwrap()
+        .execute(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:beta', '{}')",
+            [],
+        )
+        .unwrap();
+    for (broken, code) in [
+        (true, "tenant_names_unavailable"),
+        (false, "admin_action_not_audited"),
+    ] {
+        if broken {
+            hooks::break_reads(&*audit);
+        }
+        let (status, body) = s.retire("beta").await;
+        hooks::mend(&*audit);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["code"], code, "{body}");
     }
 }
 
@@ -1404,7 +1542,8 @@ async fn a_reload_whose_request_is_gone_keeps_the_lock_until_its_step_ends() {
         );
         let open_before = open_names(&s);
         audit.fail_commit_after(1, attenuo_audit::CommitFault::AutoRolledBack, false);
-        hooks::break_reads(&*audit);
+        // The name's last act is read first, before anything is written.
+        hooks::break_reads_after(&*audit, 1);
         let retire = tokio::spawn({
             let s = Arc::clone(&s);
             async move { s.retire("beta").await }
@@ -1427,6 +1566,35 @@ async fn a_reload_whose_request_is_gone_keeps_the_lock_until_its_step_ends() {
         assert_eq!(open_names(&s), ["beta"], "{held_at}");
         s.reload().await;
         assert!(open_names(&s).is_empty(), "{held_at}");
+    }
+}
+
+/// A panic in the task that owns the reload's lock: the lock is free afterwards, the open names
+/// are as that task left them, and the next tenants reload works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_in_a_step_of_a_reload_frees_the_lock() {
+    for (at, still_open) in [(hooks::JUDGED, true), (hooks::IMPORTS, false)] {
+        let f = Fixture::new();
+        f.tenant("acme", false);
+        let s = Arc::new(f.start());
+        let audit = Arc::clone(s.state.unscoped_audit());
+        retire_with_no_answer(&s, "acme", attenuo_audit::CommitFault::AutoRolledBack).await;
+        hooks::on_steps(&*audit, move |step| {
+            assert_ne!(step, at, "a panic put in by a test");
+        });
+        let reload = tokio::spawn({
+            let s = Arc::clone(&s);
+            async move { s.reload().await }
+        });
+        assert!(reload.await.unwrap_err().is_panic(), "{at}");
+        hooks::no_steps(&*audit);
+        let lock = Arc::clone(&s.state.tenancy().unwrap().reload);
+        assert!(lock.try_lock().is_ok(), "{at}: the lock is free");
+        assert_eq!(open_names(&s) == ["acme"], still_open, "{at}");
+        assert!(!still_loaded(&s), "{at}: nothing in force changed");
+        s.reload().await;
+        assert!(open_names(&s).is_empty(), "{at}");
+        assert!(still_loaded(&s), "{at}");
     }
 }
 
@@ -1490,12 +1658,14 @@ async fn a_reload_that_fails_after_it_judged_the_names_leaves_the_tenant_dropped
         assert!(!still_loaded(&s));
         let (status, body) = s.retire("acme").await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        let code = if committed {
-            "tenant_name_retired"
+        // Also when the guard wrote the row before the reload failed.
+        let row = if committed {
+            NameState::Retired
         } else {
-            "tenant_retire_unknown"
+            NameState::Served
         };
-        assert_eq!(body["code"], code, "{fault:?}");
+        assert_eq!(s.row("acme"), Some(row), "{fault:?}");
+        assert_eq!(body["code"], "tenant_retire_unknown", "{fault:?}");
         s.reload().await;
         assert_eq!(still_loaded(&s), !committed, "{fault:?}");
         let why = s.last_error("acme").unwrap_or_default();

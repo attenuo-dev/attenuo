@@ -144,8 +144,8 @@ pub(crate) mod hooks {
 
     /// How many tries were refused, by the store's address: tests run side by side.
     static BUSY: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
-    /// The stores that give no read, by address.
-    static BROKEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    /// The stores that give no read, by address, each with how many it still gives first.
+    static BROKEN: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
     /// What runs at each step of a tenants reload ([`step`]), by the store's address.
     static STEPS: Mutex<BTreeMap<usize, StepHook>> = Mutex::new(BTreeMap::new());
 
@@ -161,7 +161,7 @@ pub(crate) mod hooks {
         BUSY.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn broken() -> MutexGuard<'static, Vec<usize>> {
+    fn broken() -> MutexGuard<'static, BTreeMap<usize, usize>> {
         BROKEN.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -189,12 +189,17 @@ pub(crate) mod hooks {
 
     /// From now on every read of `audit` fails, until [`mend`].
     pub(crate) fn break_reads(audit: &dyn AuditStore) {
-        broken().push(key(audit));
+        break_reads_after(audit, 0);
+    }
+
+    /// As [`break_reads`], once `good` more reads were given.
+    pub(crate) fn break_reads_after(audit: &dyn AuditStore, good: usize) {
+        broken().insert(key(audit), good);
     }
 
     /// End it.
     pub(crate) fn mend(audit: &dyn AuditStore) {
-        broken().retain(|k| *k != key(audit));
+        broken().remove(&key(audit));
     }
 
     /// From now on `hook` runs, on the blocking thread, at each step ([`JUDGED`], [`IMPORTS`])
@@ -220,7 +225,14 @@ pub(crate) mod hooks {
     }
 
     pub(super) fn is_broken(audit: &dyn AuditStore) -> bool {
-        broken().contains(&key(audit))
+        match broken().get_mut(&key(audit)) {
+            None => false,
+            Some(0) => true,
+            Some(good) => {
+                *good -= 1;
+                false
+            }
+        }
     }
 }
 
@@ -424,61 +436,14 @@ impl Guard<'_> {
         }
     }
 
-    /// The last act of `tenant`'s name ([module docs](self)).
+    /// [`last_act_in`] the guard's store.
     fn last_act(&self, tenant: &TenantId) -> Result<LastAct, AuditError> {
-        let mut best: Option<(u64, LastAct)> = None;
-        for tool in [TOOL_TENANT_RETIRED, TOOL_TENANT_NAME_REUSED] {
-            let filter = EntryFilter {
-                kinds: vec![RecordKind::Admin],
-                decision: Some(Decision::Allow),
-                tool: Some(tool.to_owned()),
-                ..EntryFilter::default()
-            };
-            let hi = u64::try_from(i64::MAX).unwrap_or(u64::MAX);
-            let found = self.audit.chain_entries_matching(
-                tenant,
-                1,
-                hi,
-                &filter,
-                Order::Descending,
-                LAST_ACTS,
-            )?;
-            for e in found {
-                let id = e.record.id.to_string();
-                if self.twin(&id, tool)? {
-                    if best.as_ref().is_none_or(|(seq, _)| e.seq > *seq) {
-                        let act = if tool == TOOL_TENANT_RETIRED {
-                            LastAct::Retired(id)
-                        } else {
-                            LastAct::Reused(id)
-                        };
-                        best = Some((e.seq, act));
-                    }
-                    break;
-                }
-            }
-        }
-        Ok(best.map_or(LastAct::None, |(_, a)| a))
+        last_act_in(self.audit, self.records, tenant)
     }
 
-    /// [`twin_in`] the guard's store.
-    fn twin(&self, id: &str, tool: &str) -> Result<bool, AuditError> {
-        twin_in(self.audit, self.records, id, tool)
-    }
-
-    /// Retire the served row of `tenant` whose last act retired it.
+    /// [`put_retired`] in the guard's store.
     fn repair_retired(&self, tenant: &TenantId, record: &str) -> Result<(), String> {
-        match self.audit.tenant_name_retire(tenant, record, self.now) {
-            Ok(()) | Err(AuditError::Tenancy { .. }) => {
-                tracing::warn!(
-                    tenant = %tenant,
-                    "a name whose last record retired it had no retired row and is retired (a \
-                     stop between the records and the row, or a row that is gone)"
-                );
-                Ok(())
-            }
-            Err(e) => Err(format!("the name `{tenant}` cannot be retired: {e}")),
-        }
+        put_retired(self.audit, tenant, record, self.now)
     }
 
     /// A retired name found in the directory: `Some(why)` to refuse it, `None` when a
@@ -653,6 +618,62 @@ impl Guard<'_> {
             Some(a) => keys.verify_anchor_in(&chain, &a.anchor),
             None => Err("the old chain has no signed checkpoint or anchor".into()),
         }
+    }
+}
+
+/// The last act of `tenant`'s name in `audit` ([module docs](self)).
+fn last_act_in(
+    audit: &dyn AuditStore,
+    records: PlatformRecords,
+    tenant: &TenantId,
+) -> Result<LastAct, AuditError> {
+    let mut best: Option<(u64, LastAct)> = None;
+    for tool in [TOOL_TENANT_RETIRED, TOOL_TENANT_NAME_REUSED] {
+        let filter = EntryFilter {
+            kinds: vec![RecordKind::Admin],
+            decision: Some(Decision::Allow),
+            tool: Some(tool.to_owned()),
+            ..EntryFilter::default()
+        };
+        let hi = u64::try_from(i64::MAX).unwrap_or(u64::MAX);
+        let found =
+            audit.chain_entries_matching(tenant, 1, hi, &filter, Order::Descending, LAST_ACTS)?;
+        for e in found {
+            let id = e.record.id.to_string();
+            if twin_in(audit, records, &id, tool)? {
+                if best.as_ref().is_none_or(|(seq, _)| e.seq > *seq) {
+                    let act = if tool == TOOL_TENANT_RETIRED {
+                        LastAct::Retired(id)
+                    } else {
+                        LastAct::Reused(id)
+                    };
+                    best = Some((e.seq, act));
+                }
+                break;
+            }
+        }
+    }
+    Ok(best.map_or(LastAct::None, |(_, a)| a))
+}
+
+/// Retire the served row of `tenant` whose last act retired it: the row names that act's
+/// `record`.
+fn put_retired(
+    audit: &dyn AuditStore,
+    tenant: &TenantId,
+    record: &str,
+    now: OffsetDateTime,
+) -> Result<(), String> {
+    match audit.tenant_name_retire(tenant, record, now) {
+        Ok(()) | Err(AuditError::Tenancy { .. }) => {
+            tracing::warn!(
+                tenant = %tenant,
+                "a name whose last record retired it had no retired row and is retired (a \
+                 stop between the records and the row, or a row that is gone)"
+            );
+            Ok(())
+        }
+        Err(e) => Err(format!("the name `{tenant}` cannot be retired: {e}")),
     }
 }
 
@@ -841,7 +862,8 @@ pub(crate) fn open_names(tenancy: &crate::tenancy::Tenancy) -> Vec<String> {
 /// last act in the chains, not by its row alone.
 ///
 /// The names it read, each with the record id of its retire: what [`forget_settled`] takes out
-/// once the guard has judged them.
+/// once the guard's pass is over. The guard judges a directory of such a name as any other; a
+/// name with no directory is not judged, and on Postgres its row, read here, is what counts.
 ///
 /// # Errors
 ///
@@ -949,7 +971,8 @@ pub(crate) fn at_reload(
         })?;
     #[cfg(test)]
     hooks::step(&**s.unscoped_audit(), hooks::JUDGED);
-    // Each of these retires has ended, and its name is judged.
+    // On Postgres each of these retires has ended and its row was read; on SQLite they leave
+    // with the reload. A directory of such a name is judged by now.
     forget_settled(tenancy, &settled);
     s.metrics.name_reuse_refused(verdict.refused.len());
     Ok(verdict)
@@ -993,8 +1016,9 @@ fn names_unavailable() -> ApiError {
         StatusCode::INTERNAL_SERVER_ERROR,
         "server_error",
         "the tenant names could not be read or written (the cause is in the server log); a \
-         name row the guard wrote before the failure stays, and a retire whose records were \
-         written is retired at the next start or tenants reload",
+         name row the guard wrote before the failure stays, and a name whose retire wrote its \
+         records is retired at the next start or tenants reload that finds its directory, or \
+         by the next retire of it",
     )
     .with_code("tenant_names_unavailable")
 }
@@ -1019,27 +1043,29 @@ struct RetireBody {
 /// to the platform's records with the same record id, with the row moved to `retired` and
 /// the tenant's export cursors marked inactive: on Postgres in one change unit of the
 /// platform chain with the digests in force without the tenant, on SQLite the record and then
-/// the rows (a stop in between is put right at the next start or tenants reload, which reads
-/// the record back). The tenant leaves the registry at once, as a reload that refuses its
-/// directory leaves it. The tenant's rows and chain stay.
+/// the rows (a stop in between is put right at the next start or tenants reload that finds a
+/// directory of that name, or by the next retire of it: each reads the record back). The
+/// tenant leaves the registry at once, as a reload that refuses its directory leaves it. The tenant's rows and chain stay.
 ///
 /// Answers `{tenant, state: "retired", audit_id}`.
 ///
 /// # Errors
 ///
 /// `404 tenant_unknown` for a segment that is not a tenant name, `default`, `platform`, or a
-/// name never served on this store; `409 tenant_not_disabled` for a tenant whose directory
-/// the last tenants reload found enabled or could not load; `409 tenant_retire_unknown` for a
-/// name whose earlier retire ended as not known and that no tenants reload has read since;
-/// `409 tenant_name_retired` for a name retired already; `400 invalid_request` for a body that
-/// is not `{"reason"}` with a reason of 1 to 500 characters with no control or invisible
+/// name never served on this store; then, in this order, `409 tenant_retire_unknown` for a
+/// name whose earlier retire ended as not known while no tenants reload has come into force
+/// since, whatever its row says; `409 tenant_name_retired` for a name retired already, by its
+/// row or, on SQLite, by its last act in the chains (its row is then put right);
+/// `409 tenant_not_disabled` for a tenant whose directory the last tenants reload found
+/// enabled or could not load. `400 invalid_request` for a body that is not `{"reason"}` with a reason of 1 to 500 characters with no control or invisible
 /// formatting character; `503 not_leader`; `admin_action_not_audited` when a record cannot be written (nothing is
 /// retired; when the store gave no clear answer this is read back first, and only when it
 /// cannot be told may the name be retired: the answer says so, the tenant is dropped, and a
 /// tenants reload reads the name again), or when the tenant's import does not agree or cannot
 /// be read (`503` then: [`crate::tenancy::imports::finish_before_record`]);
-/// `500 tenant_names_unavailable` when the row cannot be read, or cannot be written
-/// after the records (on SQLite the next start or tenants reload retires it then).
+/// `500 tenant_names_unavailable` when the row or, on SQLite, the name's last act cannot be
+/// read (nothing is written then), or when the row cannot be written after the records (a start
+/// or a tenants reload that finds a directory of that name puts it right, or the next retire).
 pub(crate) async fn retire(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(segment): axum::extract::Path<String>,
@@ -1098,30 +1124,37 @@ fn retire_under_lock(
         tracing::error!(error = %e, "retire: the tenant names cannot be read");
         names_unavailable()
     })?;
-    // A retired name first: once retired, the registry holds the tenant with no spec.
-    match rows.iter().find(|r| &r.tenant == tenant) {
-        None => return Err(crate::tenancy::routes::tenant_unknown()),
-        Some(r) if r.state == NameState::Retired => {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "tenant_name_retired",
-                "the name is retired already; nothing changed",
-            ));
-        }
-        Some(_) => {}
+    let Some(row) = rows.iter().find(|r| &r.tenant == tenant) else {
+        return Err(crate::tenancy::routes::tenant_unknown());
+    };
+    let others = s.tenants().others();
+    let entry = others.entries.get(tenant.as_str());
+    // An open retire before the row: a row that says retired may still be lost at a failover,
+    // and only the tenants reload makes the registry and the digests in force agree with it.
+    if entry.is_some_and(|e| e.retire_unknown.is_some()) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "tenant_retire_unknown",
+            "the outcome of an earlier retire of this name is not known: run a tenants \
+             reload (POST /admin/tenants/reload), which reads the name again; this request \
+             retired nothing",
+        ));
+    }
+    // A retired name before the directory's state: once retired, the registry holds the tenant
+    // with no spec.
+    if row.state == NameState::Retired {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "tenant_name_retired",
+            "the name is retired already; nothing changed",
+        ));
+    }
+    if writes_of(s) == Writes::Sqlite {
+        retired_by_its_records(s, tenant, now)?;
     }
     // The tenant as the last tenants reload left it: a directory must be a disabled
     // tenant's, loaded with no error, or not be there at all.
-    if let Some(e) = s.tenants().others().entries.get(tenant.as_str()) {
-        if e.retire_unknown.is_some() {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "tenant_retire_unknown",
-                "the outcome of an earlier retire of this name is not known: run a tenants \
-                 reload (POST /admin/tenants/reload), which reads the name again; this request \
-                 retired nothing",
-            ));
-        }
+    if let Some(e) = entry {
         let disabled = e.last_error.is_none() && e.spec.as_ref().is_some_and(|sp| !sp.enabled);
         if !disabled {
             return Err(ApiError::new(
@@ -1299,17 +1332,60 @@ fn retire_under_lock(
     drop_retired(s, tenancy, tenant, None);
     crate::cluster_status::forget_kept(s, tenant.as_str());
     if let Err(e) = s.unscoped_audit().tenant_name_retire(tenant, &id_text, now) {
-        // Both records are written: the name is retired, and the next start or tenants
-        // reload reads them back and retires the row.
+        // Both records are written: the name is retired. A name with a directory gets its row
+        // at the next start or tenants reload, whose guard reads the records back. The guard
+        // does not look at a name with no directory: the next retire of it puts the row right
+        // ([`retired_by_its_records`]), or the guard, once a directory of that name is back.
         tracing::error!(
             tenant = %tenant,
             error = %e,
             "retire: the records are written but the row was not changed; the next start or \
-             tenants reload retires it"
+             tenants reload that finds the tenant's directory retires it, or the next retire"
         );
         return Err(names_unavailable());
     }
     Ok(id_text)
+}
+
+/// Where a retire's records and row are written one by one, a row that says served may be
+/// behind them: the row could not be written, or the retire ended as not known and was made. So
+/// the name's last act in the chains is asked, with the guard's own reads, before anything is
+/// written. A name it retired gets its row, as the guard gives it to a directory, and no second
+/// pair of records.
+///
+/// # Errors
+///
+/// `409 tenant_name_retired` for such a name; `500 tenant_names_unavailable` when the last act
+/// cannot be read (nothing is written) or the row not be written.
+fn retired_by_its_records(
+    s: &AppState,
+    tenant: &TenantId,
+    now: OffsetDateTime,
+) -> Result<(), ApiError> {
+    let audit = &**s.unscoped_audit();
+    attenuo_audit::platform_work(|| {
+        let last = asked(audit, || last_act_in(audit, records_of(s), tenant)).map_err(|e| {
+            tracing::error!(
+                tenant = %tenant,
+                error = %e,
+                "retire: the records of the name cannot be read"
+            );
+            names_unavailable()
+        })?;
+        let LastAct::Retired(record) = last else {
+            return Ok(());
+        };
+        put_retired(audit, tenant, &record, now).map_err(|why| {
+            tracing::error!(why = %why, "retire: the row of a retired name cannot be written");
+            names_unavailable()
+        })?;
+        Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "tenant_name_retired",
+            "the name is retired already: the records of an earlier retire say so, and its row \
+             now does too; this request retired nothing",
+        ))
+    })
 }
 
 /// What a retire whose write answered with an error came to, read back before anything is
