@@ -462,8 +462,8 @@ impl Issuer {
         Ok(certificate)
     }
 
-    /// Sign tokens with `key` from `now` on: delegation tokens, the originating-user signature
-    /// and approval tokens. The issuer must be one that signs with delegated keys
+    /// Sign tokens with `key` from `now` on: delegation tokens, the originating-user signature,
+    /// approval tokens and user statements. The issuer must be one that signs with delegated keys
     /// ([`Issuer::with_delegated_tokens`]).
     ///
     /// The key signs only within the times of `certificate`, by the `now` the caller of each
@@ -1295,7 +1295,8 @@ mod tests {
         let key = DelegatedKey::from_seed(&seed).unwrap();
         let file = Issuer::from_pem(config(), &signer.key.private_pem()).unwrap();
         assert_eq!(key.kid(), file.key_id());
-        let header = Header::new(Algorithm::EdDSA);
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.typ = Some(TOKEN_TYPE.to_owned());
         let claims = json!({"iss": "x", "n": 1, "s": "\u{e9}\"/"});
         assert_eq!(
             crate::issuer::TokenKey::Delegated {

@@ -29,6 +29,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use attenuo_core::DecisionRecord;
 use attenuo_token::verify_detached;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -422,20 +423,29 @@ impl Anchor {
                 Err("the sealed entry at prune_seq is not an allowed admin record".into())
             };
         }
-        if r.kind != attenuo_core::RecordKind::Admin
-            || r.tool != PRUNE_TOOL
-            || r.server != "attenuo"
-            || !r.decision.is_allow()
-        {
-            return Err(format!(
-                "the entry at prune_seq is not an allowed `{PRUNE_TOOL}` admin record"
-            ));
-        }
-        if r.arguments_digest != self.prune_arguments_digest() {
-            return Err("the prune record's arguments digest does not match the anchor".into());
-        }
-        Ok(())
+        check_prune_record(r, &self.prune_arguments_digest())
     }
+}
+
+/// Check that `r` is the record of a prune whose arguments have `digest`.
+///
+/// # Errors
+///
+/// What does not match, as text for [`BadAnchor::reason`].
+pub(crate) fn check_prune_record(r: &DecisionRecord, digest: &str) -> Result<(), String> {
+    if r.kind != attenuo_core::RecordKind::Admin
+        || r.tool != PRUNE_TOOL
+        || r.server != "attenuo"
+        || !r.decision.is_allow()
+    {
+        return Err(format!(
+            "the entry at prune_seq is not an allowed `{PRUNE_TOOL}` admin record"
+        ));
+    }
+    if r.arguments_digest != digest {
+        return Err("the prune record's arguments digest does not match the anchor".into());
+    }
+    Ok(())
 }
 
 /// `now` as RFC 3339 UTC, whole seconds: the `at` of checkpoints and anchors.

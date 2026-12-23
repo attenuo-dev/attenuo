@@ -185,20 +185,23 @@ pub enum AuditError {
     /// after the entries commit, so an append fails with this only when the log is at its tail
     /// bound ([`ordinary_tail_limit`](crate::ordinary_tail_limit),
     /// [`slack_tail_limit`](crate::slack_tail_limit)) and the signer could not catch up: that
-    /// record is not written (fail closed). A prune that cannot sign writes nothing.
+    /// record is not written (fail closed). A prune that cannot sign prunes nothing.
     #[error("checkpoint not signed: {0}")]
     Signer(attenuo_token::SignerError),
-    /// The audit row at `seq`, which this process committed, was found changed (or deleted
-    /// with no verified prune anchor over it) before a checkpoint this process stored covered
-    /// it: something wrote to the database file. The store is latched until the process
-    /// restarts: no checkpoint at or past that row is signed and no prune runs. The append
-    /// batch or prune that found it writes nothing, and every record of that batch fails with
-    /// this error. Later appends go on to the bound of unsigned entries, and one refused there
-    /// fails with this error too. A restart trusts the file as it is, so compare it with a
-    /// copy kept off the host and restore it first.
+    /// The audit row at `seq` is not one this process may sign over. It committed the row and
+    /// found it changed (or deleted with no verified prune anchor over it) before a checkpoint
+    /// this process stored covered it; or, in a chain whose records are sealed, the row is one
+    /// this server cannot have written there: a sealed one that does not open, a second one
+    /// with its record id, or a clear one such a chain does not take. Something else wrote to
+    /// the store. It is latched until the process restarts: no checkpoint at or past that row is
+    /// signed and no prune runs. The append batch or prune that found it writes nothing, and
+    /// every record of that batch fails with this error. Later appends go on to the bound of
+    /// unsigned entries, and one refused there fails with this error too. A restart trusts a
+    /// changed row as it is, so compare the store with a copy kept off the host and restore it
+    /// first.
     #[error(
-        "the audit row at seq {seq} is not the one this process committed there; no checkpoint \
-         or prune at or past it is made until the server restarts"
+        "the audit row at seq {seq} was changed, or not written by this server; no checkpoint or \
+         prune at or past it is made until the server restarts"
     )]
     SignerLatched {
         /// The row found changed.

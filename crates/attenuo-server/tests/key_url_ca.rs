@@ -403,6 +403,7 @@ async fn idp_discovery_and_jwks_use_the_entrys_ca() {
             credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: ca_path,
             client_ids: BTreeMap::from([("planner".to_string(), CLIENT_AUD.to_string())]),
+            user_key_claim: None,
         }];
         cfg.root_grants = vec![RootGrant {
             subject: None,
@@ -453,6 +454,7 @@ async fn each_issuer_whose_keys_cannot_be_fetched_writes_its_own_line() {
             credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: None,
             client_ids: BTreeMap::from([("planner".to_string(), CLIENT_AUD.to_string())]),
+            user_key_claim: None,
         });
         cfg.root_grants.push(RootGrant {
             subject: None,
@@ -599,6 +601,7 @@ fn a_bad_ca_file_refuses_to_start() {
             credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: Some(path.clone()),
             client_ids: BTreeMap::new(),
+            user_key_claim: None,
         }];
         let err = attenuo_server::build(&cfg).err().expect("must not start");
         let msg = format!("{err:#}");

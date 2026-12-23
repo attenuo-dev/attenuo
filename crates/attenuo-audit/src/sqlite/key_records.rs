@@ -2,9 +2,7 @@
 //! default chain and in each tenant's.
 
 use attenuo_core::{DecisionRecord, TenantId};
-use rusqlite::params;
 
-use super::log::{entry_from_row, ENTRY_COLUMNS, RETAINED};
 use super::SqliteAudit;
 use crate::chain::ChainRef;
 use crate::chains::stamped;
@@ -31,27 +29,7 @@ impl ChainKeyRecords for SqliteAudit {
     ) -> Result<Vec<DecisionRecord>, AuditError> {
         check_key_tool(tool)?;
         let conn = self.read_conn()?;
-        // No key record names a chain id, which narrows the read by an index in both tables.
-        let own = "chain_id IS NULL AND kind = 'admin' AND tool = ?1";
-        let entries: Result<Vec<AuditEntry>, AuditError> = if tenant.is_default() {
-            conn.prepare_cached(&format!(
-                "SELECT {ENTRY_COLUMNS} FROM audit WHERE {own} AND {RETAINED} ORDER BY seq"
-            ))?
-            .query_map(params![tool], |row| Ok(entry_from_row(row)))?
-            .map(|r| r?)
-            .collect()
-        } else {
-            conn.prepare_cached(&format!(
-                "SELECT {ENTRY_COLUMNS} FROM tenant_audit WHERE tenant = ?2 AND {own} \
-                 AND seq > COALESCE((SELECT MAX(n.through_seq) FROM tenant_audit_anchors n \
-                 WHERE n.tenant = ?2), 0) ORDER BY seq"
-            ))?
-            .query_map(params![tool, tenant.as_str()], |row| {
-                Ok(entry_from_row(row))
-            })?
-            .map(|r| r?)
-            .collect()
-        };
-        key_records_of(tenant, entries?)
+        let of = (!tenant.is_default()).then_some(tenant);
+        key_records_of(tenant, super::opening::key_entries(&conn, of, tool)?)
     }
 }

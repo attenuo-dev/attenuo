@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use attenuo_core::{DecisionRecord, EncryptionInfo, TenantId};
 use time::OffsetDateTime;
@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::{ChainKeyRecords, ReadyRecordSealer, RecordSealer, RecordSealing};
 use crate::error::{AuditError, SealingFault};
 use crate::key_rows::{KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn};
-use crate::seal::{IndexKey, RecordEnvelope, SealingDek};
+use crate::seal::{IndexKey, RecordEnvelope, SealingDek, TagField};
 use crate::sealed_log::{key_record, DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL};
 
 const NODE: &str = "node-1/00112233445566778899aabbccddeeff";
@@ -41,18 +41,61 @@ pub struct TestKeys {
 
 /// The sealer of one tenant.
 pub struct TestRecordSealer {
-    keys: Arc<TestKeys>,
+    keys: TestKeys,
     log: Weak<dyn ChainKeyRecords>,
     recorded: Mutex<bool>,
     /// The answers of the next calls of `prepare`; past them it does its work.
     prepare_faults: Mutex<VecDeque<AuditError>>,
-    seal_faults: Arc<Mutex<VecDeque<AuditError>>>,
+    seal_faults: Mutex<VecDeque<AuditError>>,
+    /// The answers of the next calls of `open`.
+    open_faults: Mutex<VecDeque<AuditError>>,
+    /// The answers of the next calls of `record_tags`.
+    tag_faults: Mutex<VecDeque<AuditError>>,
+    /// The index key that took the place of the first ([`TestRecordSealer::new_index_key`]).
+    later: OnceLock<IndexKey>,
+    /// Run once, after the next call of `open` of a sealer.
+    after_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     prepared: AtomicUsize,
+    opened: AtomicUsize,
     /// Leave the key records out.
     pub skip_records: AtomicBool,
 }
 
+fn refused(e: crate::seal::SealError) -> AuditError {
+    AuditError::Sealing {
+        kind: SealingFault::Refused,
+        detail: e.to_string(),
+    }
+}
+
 impl TestRecordSealer {
+    fn open_record(&self, envelope: &RecordEnvelope) -> Result<DecisionRecord, AuditError> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        if let Some(e) = lock(&self.open_faults).pop_front() {
+            return Err(e);
+        }
+        let index = self.index_keys().find(|k| k.id() == envelope.header().ix);
+        let index = index.unwrap_or(&self.keys.index);
+        self.keys.dek.open_record(index, envelope).map_err(refused)
+    }
+
+    /// The index keys, in the order they were taken into use.
+    fn index_keys(&self) -> impl Iterator<Item = &IndexKey> {
+        std::iter::once(&self.keys.index).chain(self.later.get())
+    }
+
+    /// Seal under another index key from now on, once. Its row and its record are left out.
+    pub fn new_index_key(&self) {
+        let made = IndexKey::generate(self.keys.tenant.as_str(), "ix-2");
+        let set = self.later.set(made.expect("a test key").0);
+        assert!(set.is_ok(), "a second index key was made before");
+    }
+
+    /// The next call of `record_tags` answers `e`, after those told before it.
+    pub fn fail_tags(&self, e: AuditError) {
+        lock(&self.tag_faults).push_back(e);
+    }
+
     /// The keys.
     pub fn keys(&self) -> &TestKeys {
         &self.keys
@@ -66,6 +109,27 @@ impl TestRecordSealer {
     /// The next seal answers `e`, after those told before it.
     pub fn fail_seal(&self, e: AuditError) {
         lock(&self.seal_faults).push_back(e);
+    }
+
+    /// The next call of `open` answers `e`, after those told before it.
+    pub fn fail_open(&self, e: AuditError) {
+        lock(&self.open_faults).push_back(e);
+    }
+
+    /// `open` does its work again.
+    pub fn open_faults_end(&self) {
+        lock(&self.open_faults).clear();
+    }
+
+    /// Run `hook` once, when the sealer has opened the next record: not one opened with keys
+    /// got ready, under a lock of the store.
+    pub fn after_open(&self, hook: impl FnOnce() + Send + 'static) {
+        *lock(&self.after_open) = Some(Box::new(hook));
+    }
+
+    /// How often a record was opened, or tried to be.
+    pub fn opened(&self) -> usize {
+        self.opened.load(Ordering::SeqCst)
     }
 
     /// How often `prepare` was called.
@@ -100,23 +164,20 @@ impl TestRecordSealer {
     }
 }
 
-struct TestReady {
-    keys: Arc<TestKeys>,
-    faults: Arc<Mutex<VecDeque<AuditError>>>,
-}
+/// The keys of a [`TestRecordSealer`], got ready.
+struct TestReady(Arc<TestRecordSealer>);
 
 impl ReadyRecordSealer for TestReady {
     fn seal(&self, record: &DecisionRecord) -> Result<RecordEnvelope, AuditError> {
-        if let Some(e) = lock(&self.faults).pop_front() {
+        if let Some(e) = lock(&self.0.seal_faults).pop_front() {
             return Err(e);
         }
-        self.keys
-            .dek
-            .seal_record(&self.keys.index, record)
-            .map_err(|e| AuditError::Sealing {
-                kind: SealingFault::Refused,
-                detail: e.to_string(),
-            })
+        let index = self.0.index_keys().last().expect("the first");
+        self.0.keys.dek.seal_record(index, record).map_err(refused)
+    }
+
+    fn open(&self, envelope: &RecordEnvelope) -> Result<DecisionRecord, AuditError> {
+        self.0.open_record(envelope)
     }
 }
 
@@ -141,10 +202,27 @@ impl RecordSealer for Handle {
             }
             *recorded = true;
         }
-        Ok(Arc::new(TestReady {
-            keys: s.keys.clone(),
-            faults: s.seal_faults.clone(),
-        }))
+        Ok(Arc::new(TestReady(s.clone())))
+    }
+
+    fn open(&self, envelope: &RecordEnvelope) -> Result<DecisionRecord, AuditError> {
+        let opened = self.0.open_record(envelope);
+        let hook = lock(&self.0.after_open).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        opened
+    }
+
+    fn record_tags(&self, field: TagField, value: &str) -> Result<Vec<String>, AuditError> {
+        if let Some(e) = lock(&self.0.tag_faults).pop_front() {
+            return Err(e);
+        }
+        // The newest first: no search may go by the order of the tags.
+        let tags = self.0.index_keys().map(|k| k.tag(field, value));
+        let mut tags: Vec<_> = tags.collect();
+        tags.reverse();
+        Ok(tags)
     }
 }
 
@@ -183,16 +261,21 @@ impl TestRecordSealing {
                 assert!(rows.insert_key_row(t, &row).expect("a key row"));
             }
             Arc::new(TestRecordSealer {
-                keys: Arc::new(TestKeys {
+                keys: TestKeys {
                     tenant: t.clone(),
                     dek,
                     index,
-                }),
+                },
                 log: log.clone(),
                 recorded: Mutex::default(),
                 prepare_faults: Mutex::default(),
-                seal_faults: Arc::default(),
+                seal_faults: Mutex::default(),
+                open_faults: Mutex::default(),
+                tag_faults: Mutex::default(),
+                later: OnceLock::new(),
+                after_open: Mutex::default(),
                 prepared: AtomicUsize::default(),
+                opened: AtomicUsize::default(),
                 skip_records: AtomicBool::default(),
             })
         };

@@ -146,6 +146,7 @@ mod log;
 mod migrations;
 mod names;
 mod nodes;
+mod opening;
 mod outbox;
 mod pending;
 mod plain;

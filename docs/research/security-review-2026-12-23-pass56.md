@@ -8,7 +8,7 @@
 
 The writer of sealed audit records, on SQLite and Postgres: which records are sealed and which stay clear, the record of each key before its first use, and what happens when a record cannot be sealed. No server gives a store its sealer, and a configuration with `[encryption]` is refused at start, so nothing listed here can be reached in a release.
 
-Three independent readings of the code. The first found SR-673 to SR-688 and the second SR-689 to SR-694; both asked for fixes. The third found SR-695 and SR-696 and said to merge. After it only `main` was merged in. One more point belongs to the next part of the plan and gets its number there.
+Three independent readings of the code. The first found SR-673 to SR-688 and the second SR-689 to SR-694; both asked for fixes. The third found SR-695 and SR-696 and said to merge. After it only `main` was merged in. The project's own review before the merge read the final change whole. One more point belongs to the next part of the plan and gets its number there.
 
 The first reader gave SR-676 and SR-677 as "low to medium"; they count as Medium. The second gave SR-689 as "medium to high", and Medium while no server gives a store a sealer; it counts as Medium.
 

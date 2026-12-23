@@ -1086,7 +1086,7 @@ fn check_prefix(prefix: &str) -> Result<(), String> {
     if prefix.chars().any(char::is_control) {
         return Err("holds a control character".into());
     }
-    if prefix.chars().any(crate::tenancy::access::is_invisible) {
+    if prefix.chars().any(attenuo_token::subject::is_invisible) {
         return Err("holds an invisible formatting character".into());
     }
     // Case-insensitive, as `crate::routes::is_reserved_subject` is at request time.

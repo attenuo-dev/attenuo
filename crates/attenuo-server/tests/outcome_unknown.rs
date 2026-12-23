@@ -532,6 +532,7 @@ impl Idp {
             credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: None,
             client_ids: BTreeMap::from([("coder".to_string(), "attenuo-client".to_string())]),
+            user_key_claim: None,
         }];
         cfg.root_grants = vec![RootGrant {
             subject: None,

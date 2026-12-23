@@ -29,13 +29,14 @@ use serde_json::Value;
 use time::OffsetDateTime;
 
 use super::log::{seq_of, PostgresAudit};
-use super::retention::first_too_new;
+use super::retention::{first_too_new, Started};
 use super::tenant_chain::PgTenantTx;
 use super::trust::{self, AnchorList};
 use super::{get, limit, parse_time, Tx};
 use crate::audit_store::AuditRetention;
 use crate::chain::ChainRef;
 use crate::chain_engine::{self, age_cutoff, fmt_utc, ChainTx, PruneTx};
+use crate::chains::stamped;
 use crate::checkpoint::{Anchor, Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
 use crate::prune::{
@@ -365,63 +366,50 @@ impl PgTenantRetention<'_> {
             .checkpointing
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
-        inner.sealing.refuse_prune(chain)?;
         audit.ensure_threads();
-        // The appends of this handle wait from here to the commit.
-        let gate = inner
-            .gate
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // The record is the tenant's: it carries the tenant, inside its entry hash. A record
-        // that names another tenant is refused before anything is signed.
-        let refused: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
-        let stamped = |arguments: &Value| -> DecisionRecord {
-            let r = record(arguments);
-            match chain.stamp(r.clone()) {
-                Ok(s) => s,
-                Err(why) => {
-                    *refused.borrow_mut() = Some(why);
-                    r
-                }
-            }
-        };
         let sink = inner.delivery_sink.as_deref();
         // The chain's checkpoints and anchors verify under its own trust (plan PR 7); the
         // delivery rows, which the node signs, under the store's.
         let chain_trust = inner.trust_of(tenant);
-        // 1. The guards and what is signed, in one snapshot of the tenant.
-        let start = inner.store.tenant_fenced_snapshot(tenant, |tx| {
-            let limits =
-                super::deliveries::durable_limits_in(tx, &inner.trust, chain, sink, limits)?;
-            let mut ctx = PgTenantTx::new(tx, chain, &chain_trust, false)
-                .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
-            ctx.walk = inner.walk;
-            let stored = ctx.stored()?;
-            crate::chains::refuse_imported_boundary(&stored, through)?;
-            inner.check_handed_off_chain(&mut ctx)?;
-            chain_engine::prune_prepare(
-                &mut ctx,
-                through,
-                archive_sha256.clone(),
-                expect,
-                &limits,
-                stamped,
-            )
-        })?;
-        if let Some(why) = refused.borrow_mut().take() {
-            return Err(AuditError::ChainNotServed(why));
-        }
-        let prepared = match start {
-            chain_engine::PruneStart::Already(outcome) => return Ok(*outcome),
-            chain_engine::PruneStart::Prepared(p) => p,
-        };
-        // 2. The two signatures, version 2 for this chain, with no transaction open.
         // With the chain's own key (plan PR 7), or the store's for a chain never given keys.
         let signer = match inner.chain_keys.signer_for(tenant) {
-            crate::chain_keys::ChainSigner::Store => c.signer(),
-            crate::chain_keys::ChainSigner::Own(s) => s,
-            crate::chain_keys::ChainSigner::None => return Err(AuditError::NoCheckpointSigner),
+            crate::chain_keys::ChainSigner::Store => Some(c.signer()),
+            crate::chain_keys::ChainSigner::Own(s) => Some(s),
+            crate::chain_keys::ChainSigner::None => None,
         };
+        // 1. The guards and what is signed, in one snapshot of the tenant.
+        let start = audit.start_prune(chain, signer.as_ref(), through, |sealed| {
+            // Before the snapshot, so that it holds every row they name: appends may go on.
+            let handed = inner.handed_off_chain(tenant);
+            inner.store.tenant_fenced_snapshot(tenant, |tx| {
+                let limits =
+                    super::deliveries::durable_limits_in(tx, &inner.trust, chain, sink, limits)?;
+                let mut ctx = PgTenantTx::new(tx, chain, &chain_trust, false)
+                    .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
+                ctx.walk = inner.walk;
+                let stored = ctx.stored()?;
+                crate::chains::refuse_imported_boundary(&stored, through)?;
+                inner.check_handed_off_chain_from(&mut ctx, &handed)?;
+                chain_engine::prune_prepare(
+                    &mut ctx,
+                    chain,
+                    sealed,
+                    through,
+                    archive_sha256.clone(),
+                    expect,
+                    &limits,
+                )
+            })
+        })?;
+        let (gate, checked, seal) = match start {
+            Started::Already(outcome) => return Ok(*outcome),
+            Started::Checked(gate, checked, seal) => (gate, checked, seal),
+        };
+        // The record is the tenant's: it carries the tenant, inside its entry hash. A record
+        // that names another tenant is refused before anything is signed.
+        let prepared = checked.prepared(|a| seal.item(stamped(chain, record(a))?))?;
+        let signer = signer.ok_or(AuditError::NoCheckpointSigner)?;
+        // 2. The two signatures, version 2 for this chain, with no transaction open.
         let signed = chain_engine::prune_sign_in(&prepared, &signer, chain, limits.now)?;
         // 3. Everything checked again, then written, in one transaction of the tenant that
         // locks its head first. The key in force is held from its kid read to the commit.

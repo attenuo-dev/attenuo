@@ -49,6 +49,7 @@
 use std::sync::Arc;
 
 use attenuo_core::{Decision, TenantId};
+use attenuo_token::subject::is_invisible;
 use axum::extract::State;
 use axum::{Extension, Json};
 use serde::Deserialize;
@@ -78,53 +79,9 @@ pub(crate) struct AccessBody {
     pub(crate) reason: String,
 }
 
-/// The characters a reason may not hold besides the controls, as inclusive ranges: every
-/// character of the general categories Cf (format), Zl (line separator) and Zp (paragraph
-/// separator) as of Unicode 15.1, and the characters that show nothing although they are not
-/// format characters (the combining grapheme joiner, the Hangul fillers, the Khmer inherent
-/// vowels, the blank braille pattern, the object replacement character, the variation
-/// selectors).
-const INVISIBLE: &[(char, char)] = &[
-    ('\u{00AD}', '\u{00AD}'),   // Cf: soft hyphen
-    ('\u{034F}', '\u{034F}'),   // combining grapheme joiner
-    ('\u{0600}', '\u{0605}'),   // Cf: Arabic number signs
-    ('\u{061C}', '\u{061C}'),   // Cf: Arabic letter mark
-    ('\u{06DD}', '\u{06DD}'),   // Cf: Arabic end of ayah
-    ('\u{070F}', '\u{070F}'),   // Cf: Syriac abbreviation mark
-    ('\u{0890}', '\u{0891}'),   // Cf: Arabic pound and piastre marks above
-    ('\u{08E2}', '\u{08E2}'),   // Cf: Arabic disputed end of ayah
-    ('\u{115F}', '\u{1160}'),   // Hangul choseong and jungseong fillers
-    ('\u{17B4}', '\u{17B5}'),   // Khmer inherent vowels
-    ('\u{180B}', '\u{180F}'),   // Mongolian variation selectors and vowel separator (Cf)
-    ('\u{200B}', '\u{200F}'),   // Cf: zero-width characters, direction marks
-    ('\u{2028}', '\u{2029}'),   // Zl, Zp: line and paragraph separators
-    ('\u{202A}', '\u{202E}'),   // Cf: embeddings, overrides
-    ('\u{2060}', '\u{2064}'),   // Cf: word joiner, invisible operators
-    ('\u{2066}', '\u{206F}'),   // Cf: isolates, deprecated format characters
-    ('\u{2800}', '\u{2800}'),   // blank braille pattern
-    ('\u{3164}', '\u{3164}'),   // Hangul filler
-    ('\u{FE00}', '\u{FE0F}'),   // variation selectors
-    ('\u{FEFF}', '\u{FEFF}'),   // Cf: byte order mark
-    ('\u{FFA0}', '\u{FFA0}'),   // halfwidth Hangul filler
-    ('\u{FFF9}', '\u{FFFB}'),   // Cf: interlinear annotation
-    ('\u{FFFC}', '\u{FFFC}'),   // object replacement character
-    ('\u{110BD}', '\u{110BD}'), // Cf: Kaithi number sign
-    ('\u{110CD}', '\u{110CD}'), // Cf: Kaithi number sign above
-    ('\u{13430}', '\u{1343F}'), // Cf: Egyptian hieroglyph format controls
-    ('\u{1BCA0}', '\u{1BCA3}'), // Cf: shorthand format controls
-    ('\u{1D173}', '\u{1D17A}'), // Cf: musical symbol format controls
-    ('\u{E0000}', '\u{E007F}'), // tags (Cf), with the unassigned rest of the block
-    ('\u{E0100}', '\u{E01EF}'), // variation selectors supplement
-];
-
-/// Whether `c` is one of [`INVISIBLE`].
-pub(crate) fn is_invisible(c: char) -> bool {
-    INVISIBLE.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
-}
-
 /// Why `reason` is refused, if it is: blank, longer than [`MAX_REASON`] characters, or holding
 /// a control character or a character that changes how text around it reads without showing
-/// ([`INVISIBLE`]: format characters such as bidirectional controls and isolates, zero-width
+/// ([`is_invisible`]: format characters such as bidirectional controls and isolates, zero-width
 /// characters, the word joiner, the byte order mark, the soft hyphen and tags; line and
 /// paragraph separators; fillers and variation selectors), so that a reason shown later reads
 /// as it was written.
