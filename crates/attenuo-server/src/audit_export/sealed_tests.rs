@@ -623,7 +623,7 @@ async fn a_record_waits_while_the_log_has_no_keys() {
         bed.append(&t, [record(0), denial(), record(1)]);
         // The same file, opened by a process that has not given the log its keys. The first
         // log stays: the test keys read their records through it.
-        let without = SqliteAudit::open(&bed.dir.path().join("audit.sqlite")).unwrap();
+        let without = SqliteAudit::open(bed.dir.path().join("audit.sqlite")).unwrap();
         let _first = std::mem::replace(&mut bed.log, Arc::new(without));
         let running = bed.start(&t, &[sink(&rx, "siem", ExportContent::Opened)]);
         until("the sink is degraded", || running.status()[0].degraded).await;

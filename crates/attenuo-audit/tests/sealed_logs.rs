@@ -24,8 +24,8 @@ use attenuo_audit::sealed_log::{
 use attenuo_audit::{
     chain_of_export, checkpoint_line, entry_line, header_line, link_exports, parse_export,
     verify_entries, verify_export_file_in, verify_export_in, verify_export_with, Anchor,
-    AuditEntry, ChainRef, Checkpoint, CheckpointKeys, ExportHeader, VerifyOptions,
-    ENTRY_HASH_VERSION, GENESIS_HASH, PRUNE_TOOL,
+    AuditEntry, ChainRef, Checkpoint, CheckpointKeys, Export, ExportHeader, LinkProblem,
+    VerifyOptions, ENTRY_HASH_VERSION, GENESIS_HASH, PRUNE_TOOL,
 };
 use attenuo_core::{jcs, Decision, DecisionRecord, EncryptionInfo, LeaseId, RecordKind, TenantId};
 use attenuo_token::{Issuer, IssuerConfig};
@@ -219,10 +219,12 @@ impl Log {
     }
 
     fn export(&self, from: u64, to: u64, anchor: Option<Anchor>, cps: &[u64]) -> String {
+        let entries = &self.entries[from as usize - 1..to as usize];
         let header = ExportHeader::new_in(&self.chain, from, to, "2026-12-11T00:00:00Z".into())
+            .with_sealed(entries.iter().any(AuditEntry::is_sealed))
             .with_anchor(anchor);
         let mut text = header_line(&header);
-        for e in &self.entries[from as usize - 1..to as usize] {
+        for e in entries {
             text.push_str(&entry_line(e));
         }
         for seq in cps {
@@ -312,6 +314,16 @@ fn anchor(log: &Log, prune_seq: u64) -> Anchor {
     .unwrap()
 }
 
+/// [`default_log`] with one entry more, its seq 12: a copy of the sealed record at seq 5, as
+/// someone who can write rows would append it after a prune through 5.
+fn copied_log() -> Log {
+    let mut log = default_log();
+    let envelope = log.entries[4].envelope().unwrap().clone();
+    let next = AuditEntry::next_sealed_in(&log.chain, log.entries.last(), envelope).unwrap();
+    log.entries.push(next);
+    log
+}
+
 /// Every golden file but the two of verdicts, by name.
 fn files() -> BTreeMap<&'static str, String> {
     let mut out = BTreeMap::new();
@@ -335,6 +347,42 @@ fn files() -> BTreeMap<&'static str, String> {
     out.insert(
         "clear-after-sealed.jsonl",
         clear.export(1, 12, None, &[6, 12]),
+    );
+    // A sealed record twice: in one file, and in the log after the prune whose archive is
+    // `sealed-archive.jsonl`.
+    let copied = copied_log();
+    out.insert(
+        "sealed-twice.jsonl",
+        copied.export(1, 12, None, &[5, 11, 12]),
+    );
+    out.insert(
+        "sealed-pruned-with-a-copy.jsonl",
+        copied.export(6, 12, Some(anchor(&copied, 11)), &[11, 12]),
+    );
+    // The id of the sealed record at seq 5 on a clear entry, and the one of the clear record at
+    // seq 1 on a sealed entry.
+    let mut clear_twin = default_log();
+    clear_twin.clear(DecisionRecord {
+        id: id(5),
+        ..denial(12)
+    });
+    out.insert(
+        "sealed-id-on-a-clear-entry.jsonl",
+        clear_twin.export(1, 12, None, &[5, 11, 12]),
+    );
+    let keys = Keys::new("default");
+    let mut sealed_twin = default_log();
+    sealed_twin.seal(&keys.dek(3), &keys.index, plain(1));
+    out.insert(
+        "clear-id-on-a-sealed-entry.jsonl",
+        sealed_twin.export(1, 12, None, &[5, 11, 12]),
+    );
+    // Two clear entries with one id, which nothing looks at.
+    let mut clear_twice = default_log();
+    clear_twice.clear(denial(7));
+    out.insert(
+        "clear-id-twice.jsonl",
+        clear_twice.export(1, 12, None, &[5, 11, 12]),
     );
     let tenant = tenant_log();
     out.insert("tenant-sealed.jsonl", tenant.export(1, 5, None, &[5]));
@@ -403,6 +451,23 @@ const CASES: &[Case] = &[
     Case { name: "a sealed log after a prune", file: "sealed-pruned.jsonl", ..SEALED },
     Case { name: "a window that starts sealed", replace: &[(r#""from":1"#, r#""from":5"#)], drop: &[2, 3, 4, 5, 13], ..SEALED },
     Case { name: "a sealed log with no checkpoint", drop: &[13, 14, 15], allow_unsigned_tail: true, ..SEALED },
+    // The format: a sealed entry is in a file of version 4 only, whose header names its chain
+    // exactly when that is not the default.
+    Case { name: "a sealed entry in a file of version 2", replace: &[(V4, "attenuo-audit-export-v2")], ..SEALED },
+    Case { name: "a sealed entry in a file of version 3", replace: &[(V4, "attenuo-audit-export-v3")], ..TENANT },
+    Case { name: "a file of version 4 with no sealed entry", replace: &[(r#""to":11"#, r#""to":2"#)], drop: &[4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15], ..SEALED },
+    Case { name: "a tenant's file of version 4 with no chain", replace: &[(CHAIN, "")], ..TENANT },
+    Case { name: "a tenant's file of version 4 with no chain, read as the default chain", replace: &[(CHAIN, "")], chain: None, ..TENANT },
+    Case { name: "a file of version 4 that names a chain, read as the default chain", replace: &[(HEADER, NAMED)], ..SEALED },
+    Case { name: "a file of version 4 that names the default chain", replace: &[(HEADER, r#"{"chain":{"base_seq":0,"genesis_version":2,"tenant":"default","v2_from_seq":1},"exported_at""#)], ..SEALED },
+    Case { name: "a file of version 4 in a form no chain has", replace: &[(r#""v2_from_seq":1"#, r#""v2_from_seq":2"#)], ..TENANT },
+    Case { name: "a filtered file of version 4", replace: &[(HEADER, r#"{"filter":{"kind":"admin"},"exported_at""#)], ..SEALED },
+    // A record id once.
+    Case { name: "a sealed record twice in one file", file: "sealed-twice.jsonl", ..SEALED },
+    Case { name: "the log after a prune with a copy of an archived record", file: "sealed-pruned-with-a-copy.jsonl", ..SEALED },
+    Case { name: "the id of a sealed record on a later clear one", file: "sealed-id-on-a-clear-entry.jsonl", ..SEALED },
+    Case { name: "the id of a clear record on a later sealed one", file: "clear-id-on-a-sealed-entry.jsonl", ..SEALED },
+    Case { name: "an id on two clear records", file: "clear-id-twice.jsonl", ..SEALED },
     // The chain.
     Case { name: "a clear record after a sealed one", file: "clear-after-sealed.jsonl", ..SEALED },
     Case { name: "a sealed entry missing", drop: &[7], ..SEALED },
@@ -466,6 +531,55 @@ const CASES: &[Case] = &[
     Case { name: "a value nested as deep as may be", replace: &[(EXPORTED_AT, concat!(r#""note":"#, nested!(""), r#","exported_at":"2026-12-11"#))], ..SEALED },
     Case { name: "a value nested too deep", replace: &[(EXPORTED_AT, concat!(r#""note":"#, nested!("[]"), r#","exported_at":"2026-12-11"#))], ..SEALED },
     Case { name: "brackets in a text are no levels", replace: &[(EXPORTED_AT, concat!(r#""note":"\"\\"#, nested!("[["), r#"","exported_at":"2026-12-11"#))], ..SEALED },
+];
+const V4: &str = "attenuo-audit-export-v4";
+/// The member `chain` of the header of `tenant-sealed.jsonl`, and the start of a header with
+/// none.
+const CHAIN: &str =
+    r#""chain":{"base_seq":0,"genesis_version":2,"tenant":"acme","v2_from_seq":1},"#;
+const HEADER: &str = r#"{"exported_at""#;
+const NAMED: &str =
+    r#"{"chain":{"base_seq":0,"genesis_version":2,"tenant":"acme","v2_from_seq":1},"exported_at""#;
+
+/// One case of the sets of `verdicts.json`: files read as one log, oldest first, each a case
+/// with its edits. The set is read as the default chain.
+struct Set {
+    name: &'static str,
+    files: &'static [Case],
+}
+
+/// The pieces of a file of 12 entries with checkpoints at 5, 11 and 12: its entries 1 to 5, 6 to
+/// 11, and 12.
+const FIRST: Case = Case {
+    replace: &[(r#""to":12"#, r#""to":5"#)],
+    drop: &[7, 8, 9, 10, 11, 12, 13, 15, 16],
+    ..SEALED
+};
+const MIDDLE: Case = Case {
+    replace: &[(r#""from":1"#, r#""from":6"#), (r#""to":12"#, r#""to":11"#)],
+    drop: &[2, 3, 4, 5, 6, 13, 14, 16],
+    ..SEALED
+};
+const LAST: Case = Case {
+    replace: &[(r#""from":1"#, r#""from":12"#)],
+    drop: &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15],
+    ..SEALED
+};
+const TWICE: &str = "sealed-twice.jsonl";
+const ARCHIVE: Case = Case {
+    file: "sealed-archive.jsonl",
+    ..SEALED
+};
+
+#[rustfmt::skip]
+const SETS: &[Set] = &[
+    Set { name: "an archive and the log after its prune", files: &[ARCHIVE, Case { file: "sealed-pruned.jsonl", ..SEALED }] },
+    Set { name: "an archive and the log after its prune, with a copy of an archived record", files: &[ARCHIVE, Case { file: "sealed-pruned-with-a-copy.jsonl", ..SEALED }] },
+    Set { name: "a copy two files after its record", files: &[Case { file: TWICE, ..FIRST }, Case { file: TWICE, ..MIDDLE }, Case { file: TWICE, ..LAST }] },
+    Set { name: "the id of a sealed record on a clear one two files later", files: &[Case { file: "sealed-id-on-a-clear-entry.jsonl", ..FIRST }, Case { file: "sealed-id-on-a-clear-entry.jsonl", ..MIDDLE }, Case { file: "sealed-id-on-a-clear-entry.jsonl", ..LAST }] },
+    Set { name: "the id of a clear record on a sealed one two files later", files: &[Case { file: "clear-id-on-a-sealed-entry.jsonl", ..FIRST }, Case { file: "clear-id-on-a-sealed-entry.jsonl", ..MIDDLE }, Case { file: "clear-id-on-a-sealed-entry.jsonl", ..LAST }] },
+    Set { name: "an id on two clear records of two files", files: &[Case { file: "clear-id-twice.jsonl", ..FIRST }, Case { file: "clear-id-twice.jsonl", ..MIDDLE }, Case { file: "clear-id-twice.jsonl", ..LAST }] },
+    Set { name: "one file with a sealed record twice", files: &[Case { file: TWICE, ..SEALED }] },
 ];
 const EXPORTED_AT: &str = r#""exported_at":"2026-12-11"#;
 /// The depth of the first denial with no key, and the end of the commitment and the epoch of the
@@ -536,7 +650,42 @@ fn verdicts(files: &BTreeMap<&str, String>) -> String {
             })
         })
         .collect();
-    pretty(&json!({ "cases": cases }))
+    let sets: Vec<Value> = SETS
+        .iter()
+        .map(|s| {
+            let (reports, links) = set_verdict(s, files);
+            let files: Vec<Value> = s
+                .files
+                .iter()
+                .map(|c| json!({"file": c.file, "replace": c.replace, "drop_lines": c.drop}))
+                .collect();
+            json!({"name": s.name, "files": files, "reports": reports, "links": links})
+        })
+        .collect();
+    pretty(&json!({ "cases": cases, "sets": sets }))
+}
+
+/// What this crate answers for a set: the `ok` and the first bad seq of each file, and what does
+/// not link.
+fn set_verdict(s: &Set, files: &BTreeMap<&str, String>) -> (Vec<Value>, Vec<LinkProblem>) {
+    let exports: Vec<Export> = s
+        .files
+        .iter()
+        .map(|c| parse_export(&edited(c, files)).unwrap())
+        .collect();
+    let reports = s
+        .files
+        .iter()
+        .zip(&exports)
+        .map(|(c, e)| {
+            let options = VerifyOptions {
+                allow_unsigned_tail: c.allow_unsigned_tail,
+            };
+            let r = verify_export_with(e, &keys(), options).unwrap().report;
+            json!({"ok": r.ok, "first_bad_seq": r.first_bad_seq})
+        })
+        .collect();
+    (reports, link_exports(&exports.iter().collect::<Vec<_>>()))
 }
 
 /// The entry hash of a stored record, straight from the ADR's text: SHA-256 of the canonical
@@ -824,14 +973,19 @@ fn clear_records() -> Vec<(String, Value, bool)> {
     out
 }
 
-/// The entries every case of `clear-after-sealed.json` starts with: the keys, then a sealed one.
+/// The entries every case of `clear-after-sealed.json` starts with: the keys, then a sealed one,
+/// whose record id no case has.
 fn before() -> Log {
     let keys = Keys::new("default");
+    let sealed = DecisionRecord {
+        id: id(103),
+        ..plain(3)
+    };
     let dek = keys.dek(1);
     let mut log = Log::new(ChainRef::default_chain());
     log.clear(index_record(&keys.index, 1))
         .clear(dek_record(&dek, 2))
-        .seal(&dek, &keys.index, plain(3));
+        .seal(&dek, &keys.index, sealed);
     log
 }
 
@@ -912,7 +1066,7 @@ fn only_the_honest_files_verify() {
         .iter()
         .filter_map(|c| Some((c.name, verdict(c, &files).ok()?)))
         .filter(|(_, r)| r["ok"] == true)
-        .map(|(name, r)| (name, r["sealed_entries"].as_u64().unwrap()))
+        .map(|(name, r)| (name, r["sealed_entries"].as_u64().unwrap_or(0)))
         .collect();
     assert_eq!(
         ok,
@@ -923,6 +1077,9 @@ fn only_the_honest_files_verify() {
             ("a sealed log after a prune", 3),
             ("a window that starts sealed", 4),
             ("a sealed log with no checkpoint", 4),
+            ("a file of version 4 with no sealed entry", 0),
+            ("the log after a prune with a copy of an archived record", 4),
+            ("an id on two clear records", 4),
             ("a value nested as deep as may be", 4),
             ("brackets in a text are no levels", 4),
         ]
@@ -982,7 +1139,8 @@ fn a_clear_record_after_a_sealed_one_is_of_a_fixed_form() {
     let log = before();
     let run = |entries: &[Value]| {
         let last = entries.last().unwrap()["seq"].as_u64().unwrap();
-        let header = ExportHeader::new_in(&log.chain, 1, last, "2026-12-11T00:00:00Z".into());
+        let header = ExportHeader::new_in(&log.chain, 1, last, "2026-12-11T00:00:00Z".into())
+            .with_sealed(true);
         let whole = json!({"header": header, "entries": entries, "checkpoints": []});
         let options = VerifyOptions {
             allow_unsigned_tail: true,
@@ -1166,4 +1324,102 @@ fn a_clear_start_after_a_sealed_file_does_not_link() {
     let log = default_log();
     let (a, b) = (file(&log, 1, 2, &[2]), file(&log, 3, 11, &[11]));
     assert!(link_exports(&[&a, &b]).is_empty());
+}
+
+/// The record id of a sealed entry is on no other entry, in any two files or in one, whatever is
+/// between them; both seqs and the id are named. Of each file the first is reported. Files with
+/// no sealed entry are not looked at.
+#[test]
+fn a_record_id_of_a_sealed_entry_is_on_one_entry_of_all_the_files() {
+    let whole = |log: &Log, from, to| {
+        let export = parse_export(&log.export(from, to, None, &[to])).unwrap();
+        let options = VerifyOptions {
+            allow_unsigned_tail: true,
+        };
+        let r = verify_export_in(&log.chain, &export, &keys(), options).unwrap();
+        (export, r.report.first_bad_seq)
+    };
+    let links = |files: &[Export]| {
+        link_exports(&files.iter().collect::<Vec<_>>())
+            .into_iter()
+            .map(|p| (p.earlier, p.later, p.reason))
+            .collect::<Vec<_>>()
+    };
+    let says = |n: u64, places: &str| {
+        let id = id(n);
+        format!("the record id {id} of a sealed entry is on two entries: {places}")
+    };
+    let mut log = copied_log();
+    for seq in [6, 5] {
+        let envelope = log.entries[seq - 1].envelope().unwrap().clone();
+        let next = AuditEntry::next_sealed_in(&log.chain, log.entries.last(), envelope).unwrap();
+        log.entries.push(next);
+    }
+    log.clear(denial(15));
+    // Seq 12 and 14 are copies of 5, and 13 is one of 6.
+    let files = [(1, 5), (6, 11), (12, 12), (13, 15)].map(|(from, to)| whole(&log, from, to));
+    assert!(files.iter().all(|(_, bad)| bad.is_none()));
+    let files = files.map(|(export, _)| export);
+    assert!(links(&files[..2]).is_empty());
+    assert_eq!(
+        links(&files),
+        [
+            (
+                0,
+                2,
+                says(5, "seq 5 of the earlier file and seq 12 of the later one")
+            ),
+            (
+                1,
+                3,
+                says(6, "seq 6 of the earlier file and seq 13 of the later one")
+            ),
+        ]
+    );
+    // Both in one file, which is not the first: its own verify finds it too.
+    let (a, b) = (whole(&log, 1, 4), whole(&log, 5, 15));
+    assert_eq!((a.1, b.1), (None, Some(12)));
+    assert_eq!(
+        links(&[a.0, b.0]),
+        [(1, 1, says(5, "seq 5 and seq 12 of the file"))]
+    );
+    // The same ids on clear entries only.
+    let mut clear = Log::new(ChainRef::default_chain());
+    for n in [1, 2, 1, 2, 2] {
+        clear.clear(plain(n));
+    }
+    let files = [(1, 3), (4, 5)].map(|(from, to)| whole(&clear, from, to));
+    assert!(files.iter().all(|(_, bad)| bad.is_none()));
+    assert!(links(&files.map(|(export, _)| export)).is_empty());
+}
+
+/// The writers of a file ask the same question as its readers: only a header of version 4 takes
+/// a sealed entry. A header for a range with none stays as it was, byte for byte.
+#[test]
+fn a_header_says_whether_a_sealed_entry_may_follow() {
+    let at = || "2026-12-11T00:00:00Z".to_owned();
+    for (log, format, sealed) in [(default_log(), "v2", 5), (tenant_log(), "v3", 3)] {
+        let old = ExportHeader::new_in(&log.chain, 1, 5, at());
+        assert_eq!(old.format, format!("attenuo-audit-export-{format}"));
+        assert_eq!(old.clone().with_sealed(false), old);
+        let clear = &log.entries[..sealed - 1];
+        assert!(old.admits(clear).is_ok());
+        let e = old.admits(&log.entries).unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("the entry at seq {sealed} is sealed"))
+                && e.contains(&old.format)
+                && e.contains("attenuo-audit-export-v4"),
+            "{e}"
+        );
+        let new = old.clone().with_sealed(true);
+        assert!(new.admits(&log.entries).is_ok() && new.admits(clear).is_ok());
+        assert_eq!(new.chain, old.chain);
+        assert_eq!(
+            ExportHeader {
+                format: old.format.clone(),
+                ..new
+            },
+            old
+        );
+    }
 }

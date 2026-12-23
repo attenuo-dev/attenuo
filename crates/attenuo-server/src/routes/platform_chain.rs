@@ -7,8 +7,8 @@
 //! chain's audit route and served by the same handler on the platform chain's view
 //! (`routes::admin::ChainView`): `GET /admin/platform/audit`, `/verify`, `/entries/{seq}`,
 //! `/records/{id}`, `/checkpoints`, `/checkpoint` and `/export` (format
-//! `attenuo-audit-export-v3`, whose header names the chain), and `GET
-//! /admin/platform/audit/keys`, the platform chain's public keys as a JWK Set, which an offline
+//! `attenuo-audit-export-v3`, or v4 with a sealed entry in the range; the header names the
+//! chain), and `GET /admin/platform/audit/keys`, the platform chain's public keys as a JWK Set, which an offline
 //! `attenuo audit verify --platform` needs.
 //!
 //! **Who reaches them.** Every route is a [`crate::operators::ScopeKind::Platform`] route
@@ -80,11 +80,19 @@ pub(crate) fn holds_platform_chain(state: &AppState) -> bool {
     state.platform_records().is_some() && state.platform_chain().holds_key()
 }
 
-/// The platform chain's view, once this node holds it ([`holds_platform_chain`]).
-fn view(state: &AppState) -> Result<ChainView, ApiError> {
+/// The platform chain to read, once this node holds it ([`holds_platform_chain`]): what the
+/// routes here and `/readyz` read (`crate::tenancy::readiness::platform_chain`).
+pub(crate) fn to_read(
+    state: &AppState,
+) -> Option<std::sync::Arc<attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>>> {
     state
         .platform_records()
         .filter(|_| state.platform_chain().holds_key())
+}
+
+/// The platform chain's view, once this node holds it ([`holds_platform_chain`]).
+fn view(state: &AppState) -> Result<ChainView, ApiError> {
+    to_read(state)
         .map(ChainView::of_platform)
         .ok_or_else(not_ready)
 }
@@ -173,8 +181,8 @@ pub async fn checkpoint(State(state): State<Arc<AppState>>) -> Result<Json<Value
 }
 
 /// `GET /admin/platform/audit/export`: as `GET /admin/audit/export`, on the platform chain, in
-/// format `attenuo-audit-export-v3` (the header's `chain` names `platform`). Verify it offline
-/// with `attenuo audit verify --platform --file` and the JWK Set of
+/// format `attenuo-audit-export-v3`, or v4 with a sealed entry in the range (the header's
+/// `chain` names `platform`). Verify it offline with `attenuo audit verify --platform --file` and the JWK Set of
 /// `GET /admin/platform/audit/keys`.
 ///
 /// # Errors

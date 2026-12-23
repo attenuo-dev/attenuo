@@ -11,6 +11,7 @@
 #![cfg(feature = "postgres")]
 
 mod common;
+mod fake_vault;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -259,6 +260,18 @@ impl Db {
 
     /// [`node`](Self::node) with a lease of `ttl` and a self-fence `margin` before its end.
     async fn node_with(&self, name: &str, ttl: Duration, margin: Duration) -> Node {
+        self.node_on(name, ttl, margin, attenuo_core::clock::system_clock())
+            .await
+    }
+
+    /// [`node_with`](Self::node_with) on `clock`.
+    async fn node_on(
+        &self,
+        name: &str,
+        ttl: Duration,
+        margin: Duration,
+        clock: Arc<dyn attenuo_core::Clock>,
+    ) -> Node {
         let cfg = Config::load(&self.path("attenuo.toml")).unwrap();
         let mut leader = LeaderConfig::new(name);
         leader.ttl = ttl;
@@ -269,11 +282,7 @@ impl Db {
         let chain_keys = self.tenant_keys();
         let state = tokio::task::spawn_blocking(move || {
             AppState::from_config_on_postgres_with_chain_keys(
-                &build,
-                attenuo_core::clock::system_clock(),
-                &pg,
-                leader,
-                chain_keys,
+                &build, clock, &pg, leader, chain_keys,
             )
             .map(Arc::new)
         })
@@ -3583,6 +3592,238 @@ async fn a_leader_signs_an_operator_in_to_the_console() {
         assert_eq!(of(tool), 1, "{tool}: {records:?}");
     }
     drop(state);
+}
+
+/// The sets whose drift gauge of `node` is 1, counted.
+fn drift_gauges(node: &Node) -> usize {
+    let counters = node.counters();
+    let gauges = counters.digest_drift.iter();
+    gauges
+        .filter(|g| g.load(std::sync::atomic::Ordering::SeqCst) == 1)
+        .count()
+}
+
+/// A node whose files cannot be read, or that a reload would refuse, would not take over: its
+/// own report names every set as drift and its gauges are 1, as `GET /admin/cluster` says. With
+/// no record of the digests in force there is nothing to differ from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_whose_files_are_in_error_reports_every_set_as_drift() {
+    let Some(db) = Db::new("a_node_whose_files_are_in_error_reports_every_set_as_drift").await
+    else {
+        return;
+    };
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    let shows = async |node: &Node, error: bool, drift: &[&str]| {
+        attenuo_server::cluster_status::report_now(node.state.as_ref().unwrap())
+            .await
+            .unwrap();
+        let v = cluster(node).await;
+        let id = node.state().leadership.node_id();
+        let rows = v["nodes"].as_array().unwrap();
+        let row = rows.iter().find(|n| n["node_id"].as_str() == id).unwrap();
+        for said in [&v, row] {
+            assert_eq!(said["files"]["error"].is_string(), error, "{v}");
+            assert_eq!(said["drift"], json!(drift), "{v}");
+        }
+        assert_eq!(drift_gauges(node), drift.len(), "{v}");
+        v["in_force"]["verified"].clone()
+    };
+    let (config, policies) = (db.path("attenuo.toml"), db.path("policies.cedar"));
+    let good = std::fs::read_to_string(&config).unwrap();
+    let sets = attenuo_server::cluster_status::SETS;
+    std::fs::write(&config, "not a config").unwrap();
+    assert_eq!(shows(&b, true, &[]).await, Value::Null);
+    std::fs::write(&config, &good).unwrap();
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    for node in [&a, &b] {
+        assert_eq!(shows(node, false, &[]).await, true);
+        // A file that a reload would refuse, then one that is gone.
+        std::fs::write(&config, "not a config").unwrap();
+        assert_eq!(shows(node, true, &sets).await, false);
+        std::fs::write(&config, &good).unwrap();
+        let text = std::fs::read_to_string(&policies).unwrap();
+        std::fs::remove_file(&policies).unwrap();
+        assert_eq!(shows(node, true, &sets).await, false);
+        std::fs::write(&policies, text).unwrap();
+        assert_eq!(shows(node, false, &[]).await, true);
+    }
+    // The digests in force cannot be read: what differs is not known, so the gauges stay.
+    let rename = |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        db.admin.execute_batch(&sql).unwrap();
+    };
+    std::fs::write(&config, "not a config").unwrap();
+    assert_eq!(shows(&b, true, &sets).await, false);
+    std::fs::write(&config, &good).unwrap();
+    rename("cluster_in_force", "cluster_in_force_away");
+    let state = b.state.as_ref().unwrap();
+    attenuo_server::cluster_status::report_now(state)
+        .await
+        .unwrap();
+    assert_eq!(drift_gauges(&b), sets.len());
+    rename("cluster_in_force_away", "cluster_in_force");
+    let v = cluster(&b).await;
+    let id = b.state().leadership.node_id();
+    let rows = v["nodes"].as_array().unwrap();
+    let row = rows.iter().find(|n| n["node_id"].as_str() == id).unwrap();
+    assert_eq!(row["files"]["error"], Value::Null, "{v}");
+    assert_eq!(row["drift"], Value::Null, "{v}");
+    assert_eq!(shows(&b, false, &[]).await, true);
+}
+
+/// With the key in Vault (`[issuer.vault]`) a node does not read its keys for a report: the
+/// digests in force are checked with the keys in memory. The leader and a standby show them
+/// verified and no drift. After the leader took a new version of the key, the standby, whose
+/// memory has the old one, does not know whether they verify: null, and still only a set that
+/// differs is drift. Another key in the config file is no drift either: `keys` is `unchecked`.
+/// A record that no key signed is not null on the leader: it does not verify.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_key_in_vault_a_node_shows_no_drift_between_takeovers() {
+    let Some(db) = Db::new("with_the_key_in_vault_a_node_shows_no_drift_between_takeovers").await
+    else {
+        return;
+    };
+    let vault = fake_vault::FakeVault::start("transit", "attenuo-issuer");
+    let token = db.path("vault-token");
+    std::fs::write(&token, vault.token()).unwrap();
+    std::fs::set_permissions(
+        &token,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+    )
+    .unwrap();
+    let kid = |version| attenuo_token::Issuer::public_key_id(vault.public_key(version));
+    let write = |version: u64, pinned: &[u64]| {
+        db.write_config(&Files::default());
+        checkpoint_every(&db, 2);
+        let path = db.path("attenuo.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let start = text.find("private_key_pem_path").unwrap();
+        let end = text.find("[audit]").unwrap();
+        let kids: Vec<String> = pinned.iter().copied().map(kid).collect();
+        let section = format!(
+            "[issuer.vault]\naddress = {:?}\nkey = \"attenuo-issuer\"\ntoken_path = {:?}\n\
+             key_version = {version}\nexpected_kids = {}\n\n",
+            vault.address(),
+            token.display().to_string(),
+            serde_json::to_string(&kids).unwrap(),
+        );
+        std::fs::write(
+            &path,
+            format!("{}{section}{}", &text[..start], &text[end..]),
+        )
+        .unwrap();
+    };
+    write(1, &[1]);
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    assert_eq!(newest_in_force(&db).await.unwrap().kid, kid(1));
+    // What the route says, and the node's own row and gauges say the same.
+    let shows = async |node: &Node, name: &str, verified: Value, drift: Value| {
+        attenuo_server::cluster_status::report_now(node.state.as_ref().unwrap())
+            .await
+            .unwrap();
+        let v = cluster(node).await;
+        assert_eq!(v["files"]["digests"]["keys"], "unchecked", "{v}");
+        assert!(v["files"].get("unread").is_none(), "{v}");
+        assert_eq!(v["in_force"]["verified"], verified, "{name}: {v}");
+        assert_eq!(v["drift"], drift, "{name}: {v}");
+        let rows = v["nodes"].as_array().unwrap();
+        let id = node.state().leadership.node_id();
+        let row = rows.iter().find(|n| n["node_id"].as_str() == id).unwrap();
+        assert_eq!(row["drift"], drift, "{name}: {v}");
+        let drift = drift.as_array().unwrap().len();
+        assert_eq!(drift_gauges(node), drift, "{name}");
+    };
+    shows(&a, "a", json!(true), json!([])).await;
+    shows(&b, "b", json!(true), json!([])).await;
+
+    for _ in 0..3 {
+        a.mint_root().await;
+    }
+    // The old version has signed a checkpoint (the signer runs behind the appends).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while signed_by(&a, &kid(1)).await.is_empty() {
+        assert!(Instant::now() < deadline, "no checkpoint was signed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // A new version of the key, taken by the leader.
+    assert_eq!(vault.rotate_key(), 2);
+    write(2, &[1, 2]);
+    let (status, v) = reload(&a, "/admin/keys/reload", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, v) = reload(&a, "/admin/policies/reload", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(newest_in_force(&db).await.unwrap().kid, kid(2));
+    shows(&a, "a", json!(true), json!([])).await;
+    shows(&b, "b", Value::Null, json!([])).await;
+    // A set that differs is still named.
+    let policies = std::fs::read_to_string(db.path("policies.cedar")).unwrap();
+    std::fs::write(db.path("policies.cedar"), format!("{policies}\n// more\n")).unwrap();
+    shows(&a, "a", json!(true), json!(["policies"])).await;
+    shows(&b, "b", Value::Null, json!(["policies"])).await;
+    std::fs::write(db.path("policies.cedar"), policies).unwrap();
+
+    // The leader drops the old version, and signs its ceiling with the new one: the standby
+    // does not know whether that one verifies either.
+    write(2, &[2]);
+    let flags = json!({"allow_drop_current": true, "allow_drop_audit_key": true});
+    let (status, v) = reload(&a, "/admin/keys/reload", &flags).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let ceiling = async |node: &Node, of: &str| {
+        let v = cluster(node).await;
+        let ceilings = v["key_ceilings"].as_array().unwrap();
+        let ceiling = ceilings.iter().find(|c| c["kid"] == of);
+        ceiling.unwrap_or_else(|| panic!("{v}"))["verified"].clone()
+    };
+    assert_eq!(ceiling(&a, &kid(1)).await, true);
+    assert_eq!(ceiling(&b, &kid(1)).await, Value::Null);
+
+    // The takeover reads the keys from Vault, and serves.
+    let stalled = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    // It leads, but its takeover is not done: it still has the keys of a standby.
+    shows(&b, "b", Value::Null, json!([])).await;
+    assert_eq!(b.ready().await, Some(2));
+    shows(&b, "b", json!(true), json!([])).await;
+    assert_eq!(ceiling(&b, &kid(1)).await, true);
+    drop(stalled);
+    while a.tick().await != Role::Standby {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    shows(&a, "a", json!(true), json!([])).await;
+
+    // A record and a ceiling that no key signed: on the leader, whose memory has the keys in
+    // force, they do not verify, and every set is drift. The standby does not know.
+    let row = newest_in_force(&db).await.unwrap();
+    let planted = attenuo_token::Issuer::public_key_id([7; 32]);
+    db.admin
+        .execute_batch(&format!(
+            "INSERT INTO cluster_in_force (epoch, seq, node_id, digests, kid, signature, \
+             recorded_at) VALUES ({}, {}, '{}', '{}', '{}', 'AAAA', now()); \
+             INSERT INTO audit_key_ceilings (kid, signer_kid, public_key, ceiling, signature, \
+             recorded_at) VALUES ('{planted}', '{}', '\\x{}', 1, 'AAAA', now())",
+            row.epoch,
+            row.seq + 1,
+            row.node_id,
+            row.digests,
+            row.kid,
+            row.kid,
+            hex::encode([7; 32]),
+        ))
+        .unwrap();
+    let all = json!(attenuo_server::cluster_status::SETS);
+    shows(&b, "b", json!(false), all).await;
+    assert_eq!(ceiling(&b, &planted).await, false);
+    assert_eq!(ceiling(&b, &kid(1)).await, true);
+    shows(&a, "a", Value::Null, json!([])).await;
+    assert_eq!(ceiling(&a, &planted).await, Value::Null);
 }
 
 /// Finding C of the outside audit: the console's role mappings (`[[admin_ui.oidc.roles]]`) are
@@ -7388,4 +7629,117 @@ async fn a_registered_tenant_whose_chain_the_database_lost_is_a_rollback() {
             .load(std::sync::atomic::Ordering::Relaxed),
         0
     );
+}
+
+/// A log whose records are stored sealed, on Postgres: its export and its archives name the
+/// format of one, whatever a filter leaves, and a run whose prune failed after its archive was
+/// written leaves a file that the next run checks against the log and uses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sealed_logs_export_and_archive_name_its_format() {
+    use attenuo_server::auto_prune::{archive_file_name, OUTCOME_FAILED, OUTCOME_PRUNED};
+    use common::sealed;
+
+    let Some(mut db) = Db::new("a_sealed_logs_export_and_archive_name_its_format").await else {
+        return;
+    };
+    let (hook, _receiver, url) = Hook::start().await;
+    hook.accept();
+    let archive = db.path("archive");
+    std::fs::create_dir(&archive).unwrap();
+    let extra = format!(
+        "[audit.sink]\nkind = \"webhook\"\nurl = {url:?}\nreference_url = {url:?}\n\
+         initial_backoff_ms = 20\nmax_backoff_seconds = 1\n\n\
+         [audit.retention]\nprune = \"auto\"\nkeep_seconds = 7776000\n\
+         interval_seconds = 86400\narchive_dir = {:?}\n",
+        archive.display().to_string()
+    );
+    db.write_config(&Files {
+        extra: &extra,
+        ..Files::default()
+    });
+    checkpoint_every(&db, 10);
+    db.config.rollback_reference = attenuo_audit::RollbackReference::Required;
+    db.admin.execute_batch(sealed::RAISE_GATE).unwrap();
+    attenuo_audit::read_as_sealed_build_for_tests(&db.config.schema);
+    let clock = attenuo_core::clock::ManualClock::new();
+    let node = db.node_on("a", TTL, MARGIN, clock.clone()).await;
+    node.tick().await;
+    assert!(node.ready().await.is_some());
+    let export = |query: String| {
+        let request = node
+            .client
+            .get(node.main.url(&format!("/admin/audit/export{query}")))
+            .bearer_auth(ADMIN);
+        async move {
+            let r = request.send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            r.text().await.unwrap()
+        }
+    };
+
+    // What the node wrote as it started is in the clear.
+    let state = node.state.clone().unwrap();
+    let log = state.unscoped_audit();
+    // In the scope of the server's own threads, which act while the node serves.
+    let serving = attenuo_audit::FenceScope::Serving;
+    let _keys = serving.run(|| sealed::seal(&state));
+    let append = || {
+        let mut r = a_tenant_record();
+        r.at = state.now();
+        assert!(serving.run(|| log.append(r).unwrap()).is_sealed());
+    };
+    let clear = serving.run(|| log.head().unwrap().unwrap().seq);
+    (0..25).for_each(|_| append());
+    clock.advance(Duration::from_secs(200 * 86_400));
+    append();
+    for (query, format) in [
+        (String::new(), attenuo_audit::EXPORT_FORMAT_V4),
+        (format!("?to={clear}"), attenuo_audit::EXPORT_FORMAT),
+        (
+            "?chain_id=nobody".to_owned(),
+            attenuo_audit::EXPORT_FORMAT_V4,
+        ),
+    ] {
+        let header = sealed::header(&export(query.clone()).await);
+        assert_eq!(header["format"], format, "{query}");
+        assert!(header.get("chain").is_none(), "{header}");
+    }
+
+    let last = serving.run(|| log.head().unwrap().unwrap().seq) / 10 * 10;
+    assert!(eventually(|| delivered_in_db(&db) >= last).await);
+    // As the timer runs one: in the term the node serves.
+    let (term, epoch) = state.leadership.serving().unwrap();
+    let served = attenuo_server::cluster::Scope::Term { term, epoch };
+    let prune =
+        || attenuo_server::cluster::scoped(Some(served), attenuo_server::auto_prune_once(&state));
+    log.postgres().fail_prune_at_step(3);
+    let run = prune().await;
+    assert_eq!(
+        (run.outcome, run.reason),
+        (OUTCOME_FAILED, "error"),
+        "{run:?}"
+    );
+    let through = run.through.unwrap_or_else(|| panic!("{run:?}"));
+    let name = archive_file_name(1, through);
+    let file = std::fs::read_to_string(archive.join(&name)).unwrap();
+    let header = sealed::header(&file);
+    assert_eq!(header["format"], attenuo_audit::EXPORT_FORMAT_V4);
+    log.postgres().fail_prune_at_step(0);
+    // The failed prune wrote the records of the keys again, with the time of the test keys.
+    append();
+    let run = prune().await;
+    assert_eq!(
+        (run.outcome, run.archive.as_deref()),
+        (OUTCOME_PRUNED, Some(name.as_str())),
+        "{run:?}"
+    );
+    let anchor = serving.run(|| log.newest_anchor().unwrap().unwrap().anchor);
+    let kept = std::fs::read_to_string(archive.join(&name)).unwrap();
+    assert_eq!(kept, file);
+    assert_eq!(
+        anchor.archive_sha256,
+        Some(common::sha256_hex(&file)),
+        "the anchor names the file of the first run"
+    );
+    drop(state);
 }

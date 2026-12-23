@@ -184,10 +184,12 @@ impl Fixture {
     fn led_server(&self) -> (axum::Router, Arc<AppState>) {
         let mut base = self.config.clone();
         base.tenancy = None;
-        let state = AppState::from_config_with_leadership(
+        let state = AppState::without_store_rules_for_tests(
             &base,
             attenuo_core::clock::system_clock(),
-            crate::cluster::Leadership::manual(Some(1)),
+            crate::state::Storage::Sqlite(Some(Box::new(crate::cluster::Leadership::manual(
+                Some(1),
+            )))),
         )
         .unwrap()
         .with_tenancy_for_tests(&self.config)
@@ -229,10 +231,12 @@ impl Fixture {
         let base = Config::load(&path).unwrap();
         let mut with = base.clone();
         with.tenancy = self.config.tenancy.clone();
-        let mut state = AppState::from_config_with_leadership(
+        let mut state = AppState::without_store_rules_for_tests(
             &base,
             attenuo_core::clock::system_clock(),
-            crate::cluster::Leadership::manual(Some(1)),
+            crate::state::Storage::Sqlite(Some(Box::new(crate::cluster::Leadership::manual(
+                Some(1),
+            )))),
         )
         .unwrap()
         .with_tenancy_for_tests(&with)
@@ -258,10 +262,14 @@ impl Fixture {
     fn server_on(&self, clock: Arc<dyn attenuo_core::Clock>) -> (axum::Router, Arc<AppState>) {
         let mut base = self.config.clone();
         base.tenancy = None;
-        let state = AppState::from_config_with_clock(&base, clock)
-            .unwrap()
-            .with_tenancy_for_tests(&self.config)
-            .unwrap();
+        let state = AppState::without_store_rules_for_tests(
+            &base,
+            clock,
+            crate::state::Storage::Sqlite(None),
+        )
+        .unwrap()
+        .with_tenancy_for_tests(&self.config)
+        .unwrap();
         let state = Arc::new(state);
         (self.router(&state), state)
     }
@@ -3549,6 +3557,101 @@ async fn a_tenants_export_names_its_chain_and_the_defaults_does_not() {
     assert!(!first_line.contains("\"chain\""), "{first_line}");
 }
 
+/// The export of a chain is in format v4 when its range holds an entry stored sealed: the
+/// default tenant's with no `chain` member still, another tenant's with it. The range decides,
+/// not the filter, and a range with none stays as it was.
+#[tokio::test]
+async fn an_exports_format_says_whether_its_range_is_sealed() {
+    use attenuo_audit::record_seal::testing::TestRecordSealing;
+    use attenuo_audit::{EXPORT_FORMAT, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4};
+
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    tenant(&state, "alpha").await;
+    let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+    let default = attenuo_core::TenantId::default_tenant();
+    let log = state.unscoped_audit();
+    let append = |alphas: bool| {
+        let mut r = attenuo_audit::sealed_log::header_only_denial(
+            attenuo_core::RecordKind::Decision,
+            None,
+            Vec::new(),
+            uuid::Uuid::new_v4(),
+            time::OffsetDateTime::now_utc(),
+        );
+        r.tool = "send".into();
+        let options = attenuo_audit::ChainOptions {
+            synced: false,
+            slack: false,
+        };
+        match alphas {
+            true => log.chain_append(&alpha, r, options),
+            false => log.append(r),
+        }
+        .unwrap()
+    };
+    let heads = [false, true].map(|alphas| append(alphas).seq);
+
+    // From here on the records of both are sealed.
+    let db = std::fs::canonicalize(f._tmp.path().join("store/audit.db")).unwrap();
+    attenuo_audit::read_as_sealed_build_for_tests(&db.to_string_lossy());
+    let own: &attenuo_audit::SqliteAudit = (**log).as_any().downcast_ref().unwrap();
+    let gate = "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'";
+    own.with_connection(|c| Ok(c.execute_batch(gate)?)).unwrap();
+    let rows = (**state.unscoped_leases()).as_any();
+    let rows: &attenuo_audit::SqliteLeaseStore = rows.downcast_ref().unwrap();
+    let tenants = [default, alpha.clone()];
+    let none = std::sync::Weak::<attenuo_audit::SqliteAudit>::new();
+    let sealing = TestRecordSealing::new(&tenants, rows, none);
+    for t in &tenants {
+        let skip = &sealing.sealer(t).skip_records;
+        skip.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    own.set_record_sealing(sealing).unwrap();
+    for (alphas, head) in [false, true].into_iter().zip(heads) {
+        let e = append(alphas);
+        assert!(e.is_sealed() && e.seq == head + 1);
+    }
+
+    let chains = [
+        ("/admin/audit/export", legacy(), EXPORT_FORMAT),
+        (
+            "/t/alpha/admin/audit/export",
+            tenant_op("alpha", "viewer"),
+            EXPORT_FORMAT_V3,
+        ),
+    ];
+    for ((path, token, clear), head) in chains.into_iter().zip(heads) {
+        for (query, format, lines) in [
+            (String::new(), EXPORT_FORMAT_V4, None),
+            (format!("?to={head}"), clear, None),
+            (format!("?from={}", head + 1), EXPORT_FORMAT_V4, None),
+            // Nothing matches; the range holds a sealed entry all the same.
+            ("?chain_id=nobody".to_owned(), EXPORT_FORMAT_V4, Some(0)),
+            (format!("?chain_id=nobody&to={head}"), clear, Some(0)),
+        ] {
+            let (status, text) = get_text(&app, &format!("{path}{query}"), &token).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let export = attenuo_audit::parse_export(&text).unwrap();
+            let header = export.header.as_ref().unwrap();
+            assert_eq!(header.format, format, "{path}{query}");
+            assert_eq!(
+                header.chain.is_some(),
+                path.starts_with("/t/"),
+                "{path}{query}"
+            );
+            assert_eq!(
+                export.entries.iter().any(|e| e.is_sealed()),
+                format == EXPORT_FORMAT_V4 && lines.is_none(),
+                "{path}{query}"
+            );
+            if let Some(n) = lines {
+                assert_eq!(export.entries.len(), n, "{path}{query}");
+            }
+        }
+    }
+}
+
 /// A platform key rotation that passed its checks is applied even when its record cannot be
 /// written, as every keys reload is (a failing signer is put right this way): the answer
 /// carries no `audit_id`.
@@ -4333,4 +4436,62 @@ async fn the_platform_verify_checks_again_with_the_keys_after_a_rotation() {
         .lock()
         .unwrap()
         .is_none());
+}
+
+/// `[dev] allow_root_mint` with tenancy on: the route mints for the default tenant alone. The
+/// token names no other tenant, its lease and its record are the default tenant's, and it
+/// opens nothing of a tenant. No tenant's path has the route, whoever asks, and a tenant's
+/// operator is an unknown credential on the platform's path.
+#[tokio::test]
+async fn root_mint_is_the_default_tenants_only() {
+    const MINT: &str = "/admin/root-token";
+    let mut f = Fixture::new();
+    f.config.dev.allow_root_mint = true;
+    let (app, state) = f.server();
+    let body = json!({
+        "subject": "user-1",
+        "issuer": "https://idp.example",
+        "agent": "coder",
+        "capabilities": ["github:list_issues"],
+    });
+    for (who, token) in [
+        ("[admin] token", legacy()),
+        ("a platform admin", platform_op("admin")),
+        ("a tenant's admin", tenant_op("alpha", "admin")),
+    ] {
+        for name in ["alpha", "beta", "default"] {
+            let path = format!("/t/{name}{MINT}");
+            let (status, out) = post(&app, &path, &token, body.clone()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{who} {path}: {out}");
+            assert!(out.get("access_token").is_none(), "{who} {path}: {out}");
+        }
+    }
+    for name in ["alpha", "beta"] {
+        for role in ROLES {
+            let (status, out) = post(&app, MINT, &tenant_op(name, role), body.clone()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{name} {role}: {out}");
+        }
+    }
+    let mints =
+        |t: &TenantState| ["token.root", "admin.root_token"].map(|tool| records_of(t, tool).len());
+    let head = |t: &TenantState| t.stores.audit.head().unwrap().map(|h| h.seq);
+    let default = tenant(&state, "default").await;
+    let others = [tenant(&state, "alpha").await, tenant(&state, "beta").await];
+    assert_eq!(mints(&default), [0, 0]);
+    let heads = others.each_ref().map(|t| head(t));
+
+    let (status, out) = post(&app, MINT, &legacy(), body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let token = out["access_token"].as_str().expect("a token");
+    default
+        .keys()
+        .verifier
+        .verify(token, state.now())
+        .expect("the default tenant's own keys signed it");
+    for t in &others {
+        assert!(t.keys().verifier.verify(token, state.now()).is_err());
+    }
+    // Its records are in the default tenant's chain; no other tenant's chain moved.
+    assert_eq!(mints(&default), [1, 1]);
+    assert_eq!(others.each_ref().map(|t| head(t)), heads);
 }

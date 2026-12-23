@@ -318,7 +318,8 @@ pub trait AuditLog: AuditSink {
 
     /// The record of `entry`, an entry read from this log: as it is when the entry is in the
     /// clear, and opened when it is sealed ([`AuditEntry::is_sealed`]), checked against the
-    /// entry's clear header. Every read that shows what a sealed entry holds goes through here.
+    /// entry's clear header. A read that is to show what a sealed entry
+    /// holds goes through here.
     ///
     /// It says what the envelope holds, not that the entry is where it belongs in the chain:
     /// that is for the signer and the verifiers.
@@ -332,8 +333,25 @@ pub trait AuditLog: AuditSink {
     /// [`Unavailable`](crate::SealingFault::Unavailable) when its keys cannot be had now, of
     /// kind [`Withdrawn`](crate::SealingFault::Withdrawn) when the tenant's key was refused, of
     /// kind [`Refused`](crate::SealingFault::Refused) when the log has no keys for the chain or
-    /// the entry does not open under them. A store fault, when a key is read from its row.
+    /// the entry does not open under them. A store fault or [`AuditError::Corrupt`], when a key's
+    /// row, or its record in the chain, is read.
     fn open_entry(&self, entry: &AuditEntry) -> Result<DecisionRecord, AuditError>;
+
+    /// Whether an entry with `from <= seq <= through` is sealed ([`AuditEntry::is_sealed`]). It
+    /// picks the format of an export or archive of that range
+    /// ([`ExportHeader::with_sealed`](crate::ExportHeader::with_sealed)), so it goes by the
+    /// stored rows alone: the same range gives the same answer at any time, until it is
+    /// pruned. Ask it of a range above the newest anchor. A `through` past the head stands for
+    /// the head.
+    ///
+    /// No row is read while the store's `min_reader_version` is below the format of sealed
+    /// records, as in every store without customer-held keys. Else the rows are looked at from
+    /// the newest on, until a sealed one is found.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    fn holds_sealed(&self, from: u64, through: u64) -> Result<bool, AuditError>;
 
     /// Whether this log seals the records it writes to its chain, under a key a customer holds:
     /// whether it was given the keys of the chain's tenant. Answered from memory.

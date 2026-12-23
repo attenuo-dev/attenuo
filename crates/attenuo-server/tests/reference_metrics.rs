@@ -37,6 +37,7 @@ const CONDITIONAL: &[(&str, &str)] = &[
     ("tenant_name_reuse_refused_total", "counter"),
     ("egress_own_listener_refused_total", "counter"),
     ("audit_export_unopened_records_total", "counter"),
+    ("tenancy_store_state", "gauge"),
 ];
 
 /// `name -> type` of the page's metrics table.

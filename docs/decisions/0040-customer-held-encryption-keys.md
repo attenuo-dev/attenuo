@@ -107,6 +107,7 @@ The query columns of a sealed row hold copies of the header's tags (or `''` for 
 | `console_accounts`, `console_groups`, `console_group_members`, `console_scim_state` ([ADR-0045](0045-saml-and-scim-for-console-operators.md)) | nothing yet | all, user names and the provider's ids included. Not designed: until it is, `[encryption]` and `[admin_ui.scim]` do not run together | |
 | `lease_sessions`, `lease_cnf`, `lease_resources`, `lease_bindings`, `run_labels`, `run_spans`, `run_span_counts`, `budget_*`, `user_windows*`, `used_credentials`, cluster tables | nothing | digests, HMACs, random ids, thumbprints, counters, configured names (capability patterns, resource URLs, upstream names) read on every call | |
 | `checkpoints`, `audit_anchors`, `chain_meta`, export cursors | nothing | hashes, signatures, positions | |
+| `delegated_keys` ([ADR-0041](0041-cloud-kms-and-hsm-signers.md)) | nothing | certificates of public keys, key ids, node names, times | |
 
 **Rollback of a sealed cell.** The associated data of a value names its tenant, table, column and row key, so a value cannot be moved to another cell. It does not carry a version, so someone who can write the table can put back an older ciphertext of the same cell (an earlier `approver_subject`, `claims` or `limits`). That is a rollback of enforcement state, which the database writer can already do to any clear row (the database is inside the trust boundary for integrity, ADR-0037 section 8; attacker A11 with write access, section 9). A version in the associated data would not stop it either: the writer rolls back the version column with the value, and nothing outside the database holds the current version. The audit chain, which is hashed and signed, is where the evidence of each change lives.
 
@@ -461,6 +462,14 @@ The writer (plan PR 5, `crates/attenuo-audit/src/record_seal.rs`) fixed these de
 5. **A prune keeps the records of the keys.** Before the entries go, each key whose last record is among them gets a new one at the end of the chain, the same but for its id and its time. So the retained chain vouches for every key the tenant has, whatever was pruned.
 6. **The prune opens what its checkpoint covers**, as the signer does, and seals its own record.
 7. **A search uses every index key of the chain**, not only those of the range (section 6). A chain makes one a month, so the list stays short, and the chain says at once which keys there are. A key that cannot be had fails the search.
+
+### Amendment (2026-12-23): exports and archives of a sealed log
+
+The exports (plan PR 8) fixed these details of section 8.
+
+1. **The format is `attenuo-audit-export-v4`**, for the export or archive of any chain whose declared range holds a sealed entry. The plan said version 3, which became the format of a tenant's chain in 0.6.0. A verifier older than version 4 refuses such a file at its header, and one that knows version 4 refuses a sealed entry in a file of version 2 or 3. The export of a range with no sealed entry keeps its version and its bytes.
+2. **The stored rows choose the format**, not the configuration, the clock or a filter, so an archive made again is the same file.
+3. **The record id of a sealed entry is on one entry only**, over all the files that are verified together. The store can keep apart only the ids of the rows it still has. So a copy of an archived sealed record that was appended to the live chain is found when the archive and the live export are verified together, not in the live export alone.
 
 ### 10. Out of scope
 

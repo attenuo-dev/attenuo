@@ -816,7 +816,7 @@ async fn a_reuse_of_a_name_whose_import_does_not_agree_is_refused_alone() {
     let confirm = confirm_in(&f.start().last_error("acme").unwrap());
     f.reuse(&[("acme", &confirm)]);
     let s = f.start();
-    // A marker for a chain that was not imported.
+    // A marker for a chain that was not imported, which no config pins.
     rusqlite::Connection::open(&f.config.audit.sqlite_path)
         .unwrap()
         .execute(
@@ -827,7 +827,7 @@ async fn a_reuse_of_a_name_whose_import_does_not_agree_is_refused_alone() {
     f.tenant("beta", true);
     let body = s.reload().await;
     let why = s.last_error("acme").unwrap();
-    assert!(why.contains("tenant_import_mismatch"), "{why}");
+    assert!(why.contains("tenant_import_unpinned"), "{why}");
     assert_eq!(body["changes"]["added"], json!(["beta"]), "{body}");
     let acme = tenant_id("acme");
     assert!(s.records_in(&acme, TOOL_TENANT_NAME_REUSED).is_empty());

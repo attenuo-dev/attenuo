@@ -336,6 +336,24 @@ fn an_enabled_store_moves_to_postgres_chain_by_chain() {
     assert!(report.verify.ok);
     assert_eq!(report.tenancy.as_deref(), Some("enabled"));
     assert_eq!(report.markers, ["tenancy", "tenant_import:beta"]);
+    // The import marker is copied byte for byte, so the pin of the source's config stays: the
+    // lines printed give the digest of the marker in the file and of the one in the target.
+    let in_file: String = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT value FROM audit_meta WHERE key = 'tenant_import:beta'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let digest = attenuo_core::digest::sha256_bytes(in_file.as_bytes());
+    assert_eq!(
+        report.pin_lines()[1..],
+        [
+            "[tenancy.imports.beta]".to_owned(),
+            format!("marker = \"sha256:{digest}\"")
+        ]
+    );
     let names: Vec<&str> = report.chains.iter().map(|c| c.tenant.as_str()).collect();
     assert_eq!(names, ["acme", "beta", "platform"]);
     let acme = &report.chains[0];

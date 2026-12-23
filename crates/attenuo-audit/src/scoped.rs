@@ -864,6 +864,13 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
         }
     }
 
+    fn holds_sealed(&self, from: u64, through: u64) -> Result<bool, AuditError> {
+        match self.other_chain() {
+            None => self.inner.holds_sealed(from, through),
+            Some(t) => self.inner.chain_holds_sealed(t, from, through),
+        }
+    }
+
     fn seals_records(&self) -> bool {
         match self.other_chain() {
             None => self.inner.seals_records(),

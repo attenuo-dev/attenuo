@@ -199,6 +199,353 @@
       "allow_unsigned_tail": false,
       "chain": null,
       "drop_lines": [],
+      "error": "invalid audit export: the entry at seq 5 is sealed, and a file of format `attenuo-audit-export-v2` holds no sealed entry: an export of a range with one is of format `attenuo-audit-export-v4`",
+      "file": "sealed.jsonl",
+      "name": "a sealed entry in a file of version 2",
+      "or_break": false,
+      "replace": [
+        [
+          "attenuo-audit-export-v4",
+          "attenuo-audit-export-v2"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: the entry at seq 3 is sealed, and a file of format `attenuo-audit-export-v3` holds no sealed entry: an export of a range with one is of format `attenuo-audit-export-v4`",
+      "file": "tenant-sealed.jsonl",
+      "name": "a sealed entry in a file of version 3",
+      "or_break": false,
+      "replace": [
+        [
+          "attenuo-audit-export-v4",
+          "attenuo-audit-export-v3"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        14,
+        15
+      ],
+      "error": null,
+      "file": "sealed.jsonl",
+      "name": "a file of version 4 with no sealed entry",
+      "or_break": false,
+      "replace": [
+        [
+          "\"to\":11",
+          "\"to\":2"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 1,
+        "entries": 2,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 2,
+        "last_signed_seq": 2,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: a header of format `attenuo-audit-export-v4` without a `chain` member is of the default chain, not of the chain of tenant `acme` it is to be verified as",
+      "file": "tenant-sealed.jsonl",
+      "name": "a tenant's file of version 4 with no chain",
+      "or_break": false,
+      "replace": [
+        [
+          "\"chain\":{\"base_seq\":0,\"genesis_version\":2,\"tenant\":\"acme\",\"v2_from_seq\":1},",
+          ""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "tenant-sealed.jsonl",
+      "name": "a tenant's file of version 4 with no chain, read as the default chain",
+      "or_break": false,
+      "replace": [
+        [
+          "\"chain\":{\"base_seq\":0,\"genesis_version\":2,\"tenant\":\"acme\",\"v2_from_seq\":1},",
+          ""
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [
+          {
+            "reason": "a version 2 signature of tenant `acme` is not one of the default chain",
+            "seq": 5
+          }
+        ],
+        "checkpoints": 1,
+        "entries": 1,
+        "first_bad_seq": 1,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": false,
+        "last_seq": 5,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: the export is of the chain `acme`, not of the default chain (verify it as that chain's: `--tenant acme`)",
+      "file": "sealed.jsonl",
+      "name": "a file of version 4 that names a chain, read as the default chain",
+      "or_break": false,
+      "replace": [
+        [
+          "{\"exported_at\"",
+          "{\"chain\":{\"base_seq\":0,\"genesis_version\":2,\"tenant\":\"acme\",\"v2_from_seq\":1},\"exported_at\""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: the header's chain `default`: the tenant name \"default\" is reserved",
+      "file": "sealed.jsonl",
+      "name": "a file of version 4 that names the default chain",
+      "or_break": false,
+      "replace": [
+        [
+          "{\"exported_at\"",
+          "{\"chain\":{\"base_seq\":0,\"genesis_version\":2,\"tenant\":\"default\",\"v2_from_seq\":1},\"exported_at\""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": "acme",
+      "drop_lines": [],
+      "error": "invalid audit export: chain_meta genesis_version 2, base_seq 0, v2_from_seq 2 is not a form of chain this build reads",
+      "file": "tenant-sealed.jsonl",
+      "name": "a file of version 4 in a form no chain has",
+      "or_break": false,
+      "replace": [
+        [
+          "\"v2_from_seq\":1",
+          "\"v2_from_seq\":2"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: the export is filtered (its header has a `filter`), so its hash chain has gaps and nothing proves it is complete; verify an export taken without --kind, --chain-id, --tool or --decision, then filter that",
+      "file": "sealed.jsonl",
+      "name": "a filtered file of version 4",
+      "or_break": false,
+      "replace": [
+        [
+          "{\"exported_at\"",
+          "{\"filter\":{\"kind\":\"admin\"},\"exported_at\""
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed-twice.jsonl",
+      "name": "a sealed record twice in one file",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 12,
+        "first_bad_seq": 12,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 12,
+        "last_signed_seq": 11,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "sealed_entries": 4,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed-pruned-with-a-copy.jsonl",
+      "name": "the log after a prune with a copy of an archived record",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 1,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 2,
+        "entries": 7,
+        "first_bad_seq": null,
+        "first_seq": 6,
+        "from_anchor": true,
+        "from_genesis": false,
+        "last_seq": 12,
+        "last_signed_seq": 12,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": 5,
+        "sealed_entries": 4,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "sealed-id-on-a-clear-entry.jsonl",
+      "name": "the id of a sealed record on a later clear one",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 12,
+        "first_bad_seq": 12,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 12,
+        "last_signed_seq": 11,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "sealed_entries": 4,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "clear-id-on-a-sealed-entry.jsonl",
+      "name": "the id of a clear record on a later sealed one",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 12,
+        "first_bad_seq": 12,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 12,
+        "last_signed_seq": 11,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "sealed_entries": 4,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": null,
+      "file": "clear-id-twice.jsonl",
+      "name": "an id on two clear records",
+      "or_break": false,
+      "replace": [],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 3,
+        "entries": 12,
+        "first_bad_seq": null,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 12,
+        "last_signed_seq": 12,
+        "ok": true,
+        "outside_range": 0,
+        "pruned_through": null,
+        "sealed_entries": 4,
+        "truncated": false,
+        "unsigned_tail": 0,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
       "error": null,
       "file": "clear-after-sealed.jsonl",
       "name": "a clear record after a sealed one",
@@ -1489,6 +1836,455 @@
         "unsigned_tail": 0,
         "unsigned_tail_rejected": false
       }
+    }
+  ],
+  "sets": [
+    {
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "sealed-archive.jsonl",
+          "replace": []
+        },
+        {
+          "drop_lines": [],
+          "file": "sealed-pruned.jsonl",
+          "replace": []
+        }
+      ],
+      "links": [],
+      "name": "an archive and the log after its prune",
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "sealed-archive.jsonl",
+          "replace": []
+        },
+        {
+          "drop_lines": [],
+          "file": "sealed-pruned-with-a-copy.jsonl",
+          "replace": []
+        }
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 1,
+          "reason": "the record id 00000000-0000-4000-8000-000000000005 of a sealed entry is on two entries: seq 5 of the earlier file and seq 12 of the later one"
+        }
+      ],
+      "name": "an archive and the log after its prune, with a copy of an archived record",
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "files": [
+        {
+          "drop_lines": [
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            15,
+            16
+          ],
+          "file": "sealed-twice.jsonl",
+          "replace": [
+            [
+              "\"to\":12",
+              "\"to\":5"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            13,
+            14,
+            16
+          ],
+          "file": "sealed-twice.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":6"
+            ],
+            [
+              "\"to\":12",
+              "\"to\":11"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            14,
+            15
+          ],
+          "file": "sealed-twice.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":12"
+            ]
+          ]
+        }
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 2,
+          "reason": "the record id 00000000-0000-4000-8000-000000000005 of a sealed entry is on two entries: seq 5 of the earlier file and seq 12 of the later one"
+        }
+      ],
+      "name": "a copy two files after its record",
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "files": [
+        {
+          "drop_lines": [
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            15,
+            16
+          ],
+          "file": "sealed-id-on-a-clear-entry.jsonl",
+          "replace": [
+            [
+              "\"to\":12",
+              "\"to\":5"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            13,
+            14,
+            16
+          ],
+          "file": "sealed-id-on-a-clear-entry.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":6"
+            ],
+            [
+              "\"to\":12",
+              "\"to\":11"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            14,
+            15
+          ],
+          "file": "sealed-id-on-a-clear-entry.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":12"
+            ]
+          ]
+        }
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 2,
+          "reason": "the record id 00000000-0000-4000-8000-000000000005 of a sealed entry is on two entries: seq 5 of the earlier file and seq 12 of the later one"
+        }
+      ],
+      "name": "the id of a sealed record on a clear one two files later",
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "files": [
+        {
+          "drop_lines": [
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            15,
+            16
+          ],
+          "file": "clear-id-on-a-sealed-entry.jsonl",
+          "replace": [
+            [
+              "\"to\":12",
+              "\"to\":5"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            13,
+            14,
+            16
+          ],
+          "file": "clear-id-on-a-sealed-entry.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":6"
+            ],
+            [
+              "\"to\":12",
+              "\"to\":11"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            14,
+            15
+          ],
+          "file": "clear-id-on-a-sealed-entry.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":12"
+            ]
+          ]
+        }
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 2,
+          "reason": "the record id 00000000-0000-4000-8000-000000000001 of a sealed entry is on two entries: seq 1 of the earlier file and seq 12 of the later one"
+        }
+      ],
+      "name": "the id of a clear record on a sealed one two files later",
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "files": [
+        {
+          "drop_lines": [
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            15,
+            16
+          ],
+          "file": "clear-id-twice.jsonl",
+          "replace": [
+            [
+              "\"to\":12",
+              "\"to\":5"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            13,
+            14,
+            16
+          ],
+          "file": "clear-id-twice.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":6"
+            ],
+            [
+              "\"to\":12",
+              "\"to\":11"
+            ]
+          ]
+        },
+        {
+          "drop_lines": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            14,
+            15
+          ],
+          "file": "clear-id-twice.jsonl",
+          "replace": [
+            [
+              "\"from\":1",
+              "\"from\":12"
+            ]
+          ]
+        }
+      ],
+      "links": [],
+      "name": "an id on two clear records of two files",
+      "reports": [
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        },
+        {
+          "first_bad_seq": null,
+          "ok": true
+        }
+      ]
+    },
+    {
+      "files": [
+        {
+          "drop_lines": [],
+          "file": "sealed-twice.jsonl",
+          "replace": []
+        }
+      ],
+      "links": [
+        {
+          "earlier": 0,
+          "later": 0,
+          "reason": "the record id 00000000-0000-4000-8000-000000000005 of a sealed entry is on two entries: seq 5 and seq 12 of the file"
+        }
+      ],
+      "name": "one file with a sealed record twice",
+      "reports": [
+        {
+          "first_bad_seq": 12,
+          "ok": false
+        }
+      ]
     }
   ]
 }

@@ -14,11 +14,11 @@ use attenuo_audit::{
     Approval, ApprovalMethod, ApprovalState, ApprovalStore, Approver, AuditEntry, AuditError,
     AuditExportCursors, AuditLog, AuditRetention, AuditSink, ChainOptions, ChangeUnit,
     ConsoleAccountStore, ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore,
-    EntryFilter, ExportProgress, ExportSinkSpec, ExportStart, Fence, Holder, HopLimit, IssuedLease,
-    LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry, LeaseSelector, LeaseTree, NewNotice,
-    NodeMarker, NoticeOutbox, Order, PendingRecords, PlanBound, PostgresConfig, PostgresLeaseStore,
-    RecordFilter, RecordedChanges, ReplayStore, RunLabel, RunLimits, RunState, StoreRetention,
-    GENESIS_HASH,
+    DelegatedKeysIn, EntryFilter, ExportProgress, ExportSinkSpec, ExportStart, Fence, Holder,
+    HopLimit, IssuedLease, LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry, LeaseSelector,
+    LeaseTree, NewNotice, NodeMarker, NoticeOutbox, Order, PendingRecords, PlanBound,
+    PostgresConfig, PostgresLeaseStore, RecordFilter, RecordedChanges, ReplayStore, RunLabel,
+    RunLimits, RunState, StoreRetention, GENESIS_HASH,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::{
@@ -694,6 +694,8 @@ enum Fenced {
 const WRITE_ONCE: &str = "a record of a lease's issue, written once with the lease: a \
     standby's answer is the leader's (plan PR 7, fenced reads)";
 const NO_DATABASE: &str = "reaches no database";
+const TOKEN_KEYS: &str = "the certificates of the keys that tokens verify under: a standby \
+    reads them too";
 
 /// Every method of the store traits, as `(trait, method, class)`. The test below reads the
 /// trait sources: a method missing here, or here but not there, fails it.
@@ -806,6 +808,10 @@ const CLASSES: &[(&str, &str, Fenced)] =
         ("ConsoleAccountStore", "console_group_by_external_id", Read),
         ("ConsoleAccountStore", "console_list_groups", Read),
         ("ConsoleAccountStore", "console_groups_of_account", Read),
+        ("DelegatedKeysIn", "insert_delegated_key", Write),
+        ("DelegatedKeysIn", "delegated_key", Plain(TOKEN_KEYS)),
+        ("DelegatedKeysIn", "delegated_keys_in_force", Plain(TOKEN_KEYS)),
+        ("DelegatedKeysIn", "withdraw_delegated_keys", Write),
         ("PendingRecords", "revoke_recorded", Write),
         ("PendingRecords", "revoke_selected_recorded", Write),
         ("PendingRecords", "refund_recorded", Write),
@@ -915,6 +921,7 @@ const CLASSES: &[(&str, &str, Fenced)] =
             "open_entry",
             Plain("opens an entry the caller has read; it reads no row of the log"),
         ),
+        ("AuditLog", "holds_sealed", Read),
         ("AuditLog", "seals_records", Plain(NO_DATABASE)),
         ("AuditLog", "range_filtered", Read),
         ("AuditLog", "entries_matching", Read),
@@ -977,6 +984,7 @@ const TRAITS: &[(&str, &[&str])] = &[
     ("replay.rs", &["ReplayStore"]),
     ("console.rs", &["ConsoleSessionStore"]),
     ("console_accounts.rs", &["ConsoleAccountStore"]),
+    ("delegated_keys.rs", &["DelegatedKeysIn"]),
     (
         "pending.rs",
         &["PendingRecords", "RecordedChanges", "ChangeUnit"],
@@ -1155,6 +1163,7 @@ fn call(
     let l1 = LeaseId::new("l1");
     let l = &l1;
     let t = now();
+    let tenant = attenuo_core::TenantId::default_tenant();
     let ret = time::Duration::days(1);
     let sel = LeaseSelector::Chain(l1.clone());
     let notice = NewNotice {
@@ -1417,6 +1426,17 @@ fn call(
         ("ConsoleAccountStore", "console_groups_of_account") => {
             unit(s.console_groups_of_account(IDP, "a"))
         }
+        ("DelegatedKeysIn", "insert_delegated_key") => unit(s.insert_delegated_key(
+            &tenant,
+            &crate::common::delegated::row(&issuer(), &tenant, t),
+        )),
+        ("DelegatedKeysIn", "delegated_key") => unit(s.delegated_key(&tenant, "k")),
+        ("DelegatedKeysIn", "delegated_keys_in_force") => {
+            unit(s.delegated_keys_in_force(&tenant, t))
+        }
+        ("DelegatedKeysIn", "withdraw_delegated_keys") => {
+            unit(s.withdraw_delegated_keys(&tenant, t))
+        }
         ("PendingRecords", "revoke_recorded") => {
             unit(log.revoke_recorded(l, "r", t, &|_| record(1)))
         }
@@ -1514,6 +1534,7 @@ fn call(
         ("AuditLog", "checkpoint_covering") => unit(log.checkpoint_covering(1)),
         ("AuditLog", "verify_chain_signed") => unit(log.verify_chain_signed(keys)),
         ("AuditLog", "open_entry") => unit(log.open_entry(&AuditEntry::next(None, record(1)))),
+        ("AuditLog", "holds_sealed") => unit(log.holds_sealed(1, 10)),
         ("AuditLog", "seals_records") => unit(Ok(log.seals_records())),
         ("AuditLog", "range_filtered") => unit(log.range_filtered(1, 10, &rf, 10)),
         ("AuditLog", "entries_matching") => {

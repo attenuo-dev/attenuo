@@ -1826,7 +1826,6 @@ impl AuditChainsIn for PostgresAudit {
         Ok(out)
     }
 
-    /// Through `tenant_audit_record_id_idx (tenant, record_id)`.
     fn chain_open_entry(
         &self,
         tenant: &TenantId,
@@ -1835,10 +1834,28 @@ impl AuditChainsIn for PostgresAudit {
         self.inner.sealing.open(&tenant_chain(tenant)?, entry)
     }
 
+    fn chain_holds_sealed(
+        &self,
+        tenant: &TenantId,
+        from: u64,
+        through: u64,
+    ) -> Result<bool, AuditError> {
+        let chain = tenant_chain(tenant)?;
+        let trust = self.inner.trust_of(tenant);
+        chain_engine::holds_sealed(through, |through| {
+            self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
+                let mut tx = PgTenantTx::new(tx, &chain, &trust, false)
+                    .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?;
+                chain_engine::look_for_sealed(&mut tx, from, through)
+            })
+        })
+    }
+
     fn chain_seals_records(&self, tenant: &TenantId) -> Result<bool, AuditError> {
         Ok(self.inner.sealing.seals(&tenant_chain(tenant)?))
     }
 
+    /// Through `tenant_audit_record_id_idx (tenant, record_id)`.
     fn chain_entry_by_record_id(
         &self,
         tenant: &TenantId,
