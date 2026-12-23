@@ -7,6 +7,7 @@
 //! | `POST /t/{tenant}/access/v1/evaluation`, `/evaluations`, `/search/action` | AuthZEN endpoints |
 //! | `GET`, `POST /t/{tenant}/approvals/{id}` | approval page |
 //! | `GET /t/{tenant}/.well-known/jwks.json` | keys |
+//! | `GET /t/{tenant}/.well-known/attenuo-key-certificates.json` | keys |
 //! | `GET /.well-known/authzen-configuration/t/{tenant}` | AuthZEN metadata |
 //! | `GET /.well-known/oauth-protected-resource/t/{tenant}` and `.../t/{tenant}/mcp/{server}` | RFC 9728 metadata |
 //! | `GET /.well-known/oauth-authorization-server/t/{tenant}` | RFC 8414 metadata |
@@ -159,6 +160,10 @@ pub(crate) fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         )
         .route("/t/{tenant}/.well-known/jwks.json", get(to(&inner)))
         .route(
+            "/t/{tenant}/.well-known/attenuo-key-certificates.json",
+            get(to(&inner)),
+        )
+        .route(
             "/.well-known/authzen-configuration/t/{tenant}",
             get(to(&inner)),
         )
@@ -216,6 +221,10 @@ fn handlers(state: &Arc<AppState>) -> Router {
     }
     Router::new()
         .route("/.well-known/jwks.json", get(wellknown::jwks))
+        .route(
+            "/.well-known/attenuo-key-certificates.json",
+            get(wellknown::key_certificates),
+        )
         .route(
             "/.well-known/authzen-configuration",
             get(wellknown::authzen_configuration),

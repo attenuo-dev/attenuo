@@ -1481,6 +1481,10 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
          there could trust a key the leader retired",
     ),
     (
+        "/.well-known/attenuo-key-certificates.json",
+        "the certificates of the keys in the JWKS, from the node that serves it",
+    ),
+    (
         "/.well-known/authzen-configuration",
         "metadata of the node that decides; one source with the keys",
     ),
@@ -1521,6 +1525,10 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     (
         "/t/{tenant}/.well-known/jwks.json",
         "as /.well-known/jwks.json",
+    ),
+    (
+        "/t/{tenant}/.well-known/attenuo-key-certificates.json",
+        "as /.well-known/attenuo-key-certificates.json",
     ),
     (
         "/.well-known/authzen-configuration/t/{tenant}",

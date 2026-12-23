@@ -843,6 +843,10 @@ async fn a_deposed_leader_answers_not_leader_before_it_has_noticed() {
         ),
         ("GET /.well-known/jwks.json", "the keys in memory"),
         (
+            "GET /.well-known/attenuo-key-certificates.json",
+            "the keys in memory",
+        ),
+        (
             "GET /.well-known/authzen-configuration",
             "metadata built from the config",
         ),

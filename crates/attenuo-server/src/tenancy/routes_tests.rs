@@ -351,6 +351,7 @@ fn no_route_paths(name: &str) -> Vec<String> {
         format!("/t/{name}/access/v1/search/action"),
         format!("/t/{name}/approvals/some-id"),
         format!("/t/{name}/.well-known/jwks.json"),
+        format!("/t/{name}/.well-known/attenuo-key-certificates.json"),
         format!("/.well-known/authzen-configuration/t/{name}"),
         format!("/.well-known/oauth-protected-resource/t/{name}"),
         format!("/.well-known/oauth-protected-resource/t/{name}/mcp/github"),
@@ -1134,7 +1135,7 @@ async fn jwks_and_discovery_of_a_tenant_name_only_its_own_urls_and_keys() {
     let beta = tenant(&state, "beta").await;
     let jwks = send(&app, "GET", "/t/alpha/.well-known/jwks.json", &[], None).await;
     assert_eq!(jwks.status, StatusCode::OK);
-    assert_eq!(jwks.json(), alpha.keys().jwks);
+    assert_eq!(jwks.json(), alpha.keys().audit_jwks);
     let kids = |v: &Value| -> Vec<String> {
         v["keys"]
             .as_array()
@@ -1145,8 +1146,18 @@ async fn jwks_and_discovery_of_a_tenant_name_only_its_own_urls_and_keys() {
     };
     let default_jwks = send(&app, "GET", "/.well-known/jwks.json", &[], None).await;
     for kid in kids(&jwks.json()) {
-        assert!(!kids(&beta.keys().jwks).contains(&kid));
+        assert!(!kids(&beta.keys().audit_jwks).contains(&kid));
         assert!(!kids(&default_jwks.json()).contains(&kid));
+    }
+    // No delegated key signs a token, for the tenant or the default one.
+    for prefix in ["/t/alpha", ""] {
+        let path = format!("{prefix}/.well-known/attenuo-key-certificates.json");
+        let answer = send(&app, "GET", &path, &[], None).await;
+        assert_eq!(answer.status, StatusCode::OK, "{path}");
+        assert_eq!(
+            answer.json(),
+            json!({ "format": "attenuo-key-certificates-v1", "certificates": [] })
+        );
     }
 
     let mine = format!("{PUBLIC}/t/alpha");
@@ -1277,7 +1288,7 @@ async fn a_tenants_state_follows_its_spec_and_keys() {
     assert!(!Arc::ptr_eq(&first, &after));
     let a = send(&app, "GET", "/t/alpha/.well-known/jwks.json", &[], None).await;
     assert_eq!(a.status, StatusCode::OK);
-    assert_eq!(a.json(), after.keys().jwks);
+    assert_eq!(a.json(), after.keys().audit_jwks);
 }
 
 /// `POST /admin/tenants/reload`, as the platform admin.

@@ -253,7 +253,11 @@ fn the_jwks_of_one_tenant_holds_none_of_another_or_the_platform() {
     };
     let (a, b) = (keys_of(&state, "alpha"), keys_of(&state, "beta"));
     let platform = state.tenants().default_tenant().keys();
-    let (ka, kb, kp) = (kids(&a.jwks), kids(&b.jwks), kids(&platform.jwks));
+    let (ka, kb, kp) = (
+        kids(&a.audit_jwks),
+        kids(&b.audit_jwks),
+        kids(&platform.audit_jwks),
+    );
     assert_eq!(ka, vec![a.issuer.key_id(), retired.key_id()]);
     assert_eq!(kb, vec![b.issuer.key_id()]);
     for k in &ka {
