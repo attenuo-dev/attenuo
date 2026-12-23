@@ -49,6 +49,7 @@ Section 1 lists what holds tenant-relevant state today, read from the code. Sect
 | `checkpoint_deliveries`, `audit_export_cursors` | sink and seq | chain added to the key (PR 5, PR 12) |
 | `console_sessions`, `console_logins` | new | SSO sessions and pending logins (PR 14) |
 | `console_accounts`, `console_groups`, `console_group_members`, `console_scim_state` | new | unchanged, platform-wide: they belong to the one console provider ([SCIM plan](saml-scim-plan.md)) |
+| `delegated_keys` | new, tenant and key id | the certificates of the tenant's delegated token keys ([KMS plan](kms-signer-plan.md), PR 3b); the platform has none |
 | `cluster_epoch`, `cluster_lease`, `cluster_nodes` | `id = 1`, node id | unchanged, platform-wide |
 
 ## 2. Rules for every PR
