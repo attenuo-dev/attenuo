@@ -112,6 +112,7 @@ namespace = "team-a"
 token_env = "VAULT_TOKEN"
 token_path = "/run/secrets/vault-token"
 ca_pem_path = "vault-ca.pem"
+max_signatures_per_second = 50
 
 [policy]
 policies_path = "policies.cedar"

@@ -364,7 +364,11 @@ fn refusal_reason(e: &attenuo_token::TokenError) -> Option<&'static str> {
     use attenuo_token::TokenError;
     Some(match e {
         // A signer that gives no signature (Vault down, ADR-0035) is the server's fault, not
-        // the caller's: no `deny` record names the caller for it.
+        // the caller's: no `deny` record names the caller for it. A token too long for the
+        // signer is what the caller asked for.
+        TokenError::Signer(e) if e.kind == attenuo_token::SignerErrorKind::MessageTooLarge => {
+            REASON_EXCHANGE_REFUSED
+        }
         TokenError::Key(_)
         | TokenError::Signer(_)
         | TokenError::BindingRequired
@@ -1219,6 +1223,14 @@ mod tests {
                     "x",
                 )),
                 None,
+            ),
+            (
+                TokenError::Signer(attenuo_token::SignerError::new(
+                    "memory",
+                    attenuo_token::SignerErrorKind::MessageTooLarge,
+                    "x",
+                )),
+                Some(REASON_EXCHANGE_REFUSED),
             ),
             (TokenError::BindingRequired, None),
         ];

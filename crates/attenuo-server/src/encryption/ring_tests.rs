@@ -25,23 +25,28 @@ use super::ring::{
 };
 use crate::config::MIN_CACHED_KEYS;
 
-const ACME: &str = "acme";
-const GLOBEX: &str = "globex";
+pub(super) const ACME: &str = "acme";
+pub(super) const GLOBEX: &str = "globex";
 
-fn tenant(name: &str) -> TenantId {
+pub(super) fn tenant(name: &str) -> TenantId {
     TenantId::parse(name).unwrap()
 }
 
 /// The commitments "in the chain": what the tests wrote from the ring's key records.
 #[derive(Default)]
-struct Chain {
+pub(super) struct Chain {
     held: Mutex<HashMap<(String, KeyRowPurpose, String), ChainKey>>,
-    written: Mutex<Vec<KeyRecord>>,
-    lookups: AtomicU64,
+    pub(super) written: Mutex<Vec<KeyRecord>>,
+    pub(super) lookups: AtomicU64,
+    pub(super) lists: AtomicU64,
+    /// Fail the next list of the index keys.
+    pub(super) fail_list: AtomicBool,
+    /// Leave this index key out of the lists.
+    pub(super) left_out: Mutex<Option<String>>,
 }
 
 impl Chain {
-    fn write(&self, records: &[KeyRecord]) {
+    pub(super) fn write(&self, records: &[KeyRecord]) {
         let mut held = self.held.lock().unwrap();
         for r in records {
             let purpose = match r.event {
@@ -59,7 +64,7 @@ impl Chain {
         self.written.lock().unwrap().extend(records.iter().cloned());
     }
 
-    fn count(&self, event: KeyEvent) -> usize {
+    pub(super) fn count(&self, event: KeyEvent) -> usize {
         self.written
             .lock()
             .unwrap()
@@ -84,23 +89,44 @@ impl ChainCommitments for Chain {
             .get(&(tenant.as_str().to_owned(), purpose, id.to_owned()))
             .cloned())
     }
+
+    fn index_keys(&self, tenant: &TenantId) -> Result<Vec<String>, AuditError> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
+        if self.fail_list.swap(false, Ordering::SeqCst) {
+            return Err(AuditError::Storage("the chain cannot be read".into()));
+        }
+        let left_out = self.left_out.lock().unwrap().clone();
+        Ok(self
+            .held
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(t, p, _)| t == tenant.as_str() && *p == KeyRowPurpose::Index)
+            .map(|(_, _, id)| id.clone())
+            .filter(|id| left_out.as_ref() != Some(id))
+            .collect())
+    }
 }
 
 /// A hook the store runs once.
-type RowsHook = Mutex<Option<Box<dyn FnOnce(&MemoryLeaseStore) + Send>>>;
+pub(super) type RowsHook = Mutex<Option<Box<dyn FnOnce(&MemoryLeaseStore) + Send>>>;
 
 /// The memory store, with switches that fail inserts, spare activations and the next
 /// retires, a way to change a row as an attacker with write access to the table would, and
 /// hooks run once after the next read of all the rows and at the next spare activation.
 #[derive(Default)]
-struct Rows {
+pub(super) struct Rows {
     inner: MemoryLeaseStore,
     fail_insert: AtomicBool,
     fail_activate: AtomicBool,
     fail_retires: Mutex<u64>,
-    changed: Mutex<HashMap<(String, String), KeyRow>>,
+    pub(super) changed: Mutex<HashMap<(String, String), KeyRow>>,
     after_rows: RowsHook,
     on_activate: RowsHook,
+    /// The rows a read of one row does not find: deleted since.
+    pub(super) gone: Mutex<std::collections::HashSet<String>>,
+    /// Calls of any method.
+    pub(super) calls: AtomicU64,
 }
 
 impl Rows {
@@ -113,31 +139,32 @@ impl Rows {
 }
 
 impl Rows {
-    fn change(&self, t: &str, row: KeyRow) {
+    pub(super) fn change(&self, t: &str, row: KeyRow) {
         self.changed
             .lock()
             .unwrap()
             .insert((t.to_owned(), row.id.clone()), row);
     }
 
-    fn all(&self, t: &str) -> Vec<KeyRow> {
+    pub(super) fn all(&self, t: &str) -> Vec<KeyRow> {
         self.inner.key_rows(&tenant(t)).unwrap()
     }
 
-    fn of(&self, t: &str, purpose: KeyRowPurpose) -> Vec<KeyRow> {
+    pub(super) fn of(&self, t: &str, purpose: KeyRowPurpose) -> Vec<KeyRow> {
         self.all(t)
             .into_iter()
             .filter(|r| r.purpose == purpose)
             .collect()
     }
 
-    fn row(&self, t: &str, id: &str) -> KeyRow {
+    pub(super) fn row(&self, t: &str, id: &str) -> KeyRow {
         self.inner.key_row(&tenant(t), id).unwrap().unwrap()
     }
 }
 
 impl KeyRowsIn for Rows {
     fn insert_key_row(&self, tenant: &TenantId, row: &KeyRow) -> Result<bool, AuditError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_insert.load(Ordering::SeqCst) {
             return Err(AuditError::Storage("the test failed the insert".into()));
         }
@@ -145,6 +172,10 @@ impl KeyRowsIn for Rows {
     }
 
     fn key_row(&self, tenant: &TenantId, id: &str) -> Result<Option<KeyRow>, AuditError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.gone.lock().unwrap().contains(id) {
+            return Ok(None);
+        }
         let changed = self
             .changed
             .lock()
@@ -158,6 +189,7 @@ impl KeyRowsIn for Rows {
     }
 
     fn key_rows(&self, tenant: &TenantId) -> Result<Vec<KeyRow>, AuditError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         let changed = self.changed.lock().unwrap();
         let mut rows: Vec<KeyRow> = self
             .inner
@@ -183,6 +215,7 @@ impl KeyRowsIn for Rows {
         node: &str,
         epoch: u64,
     ) -> Result<bool, AuditError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.run(&self.on_activate);
         if self.fail_activate.load(Ordering::SeqCst) {
             return Err(AuditError::Storage("the test failed the activation".into()));
@@ -196,6 +229,7 @@ impl KeyRowsIn for Rows {
         id: &str,
         at: OffsetDateTime,
     ) -> Result<bool, AuditError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         let fail = {
             let mut left = self.fail_retires.lock().unwrap();
             let fail = *left > 0;
@@ -214,7 +248,13 @@ impl KeyRowsIn for Rows {
         id: &str,
         at: OffsetDateTime,
     ) -> Result<bool, AuditError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.retire_spare_row(tenant, id, at)
+    }
+
+    fn values_sealed_at(&self, tenant: &TenantId) -> Result<Option<OffsetDateTime>, AuditError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.values_sealed_at(tenant)
     }
 }
 
@@ -222,7 +262,7 @@ impl KeyRowsIn for Rows {
 /// work, unwraps of chosen key ids failed, and another key given back for one key id. It counts
 /// its wraps.
 #[derive(Default)]
-struct Kek {
+pub(super) struct Kek {
     inner: FakeWrapper,
     refuse_unwrap: Mutex<Option<WrapErrorKind>>,
     refuse_keys: Mutex<HashMap<String, WrapErrorKind>>,
@@ -250,7 +290,7 @@ impl Kek {
     }
 
     /// Calls of either kind.
-    fn calls(&self) -> u64 {
+    pub(super) fn calls(&self) -> u64 {
         self.wraps() + self.unwraps()
     }
 }
@@ -318,17 +358,17 @@ impl KeyWrapper for Kek {
 /// What every ring of a test shares, as the processes of one deployment share the store,
 /// the key service and the chain (each process has its own cache; the tests make a new
 /// cache with [`Fx::restart`]).
-struct Fx {
-    rows: Arc<Rows>,
-    wrapper: Arc<Kek>,
-    clock: Arc<ManualClock>,
+pub(super) struct Fx {
+    pub(super) rows: Arc<Rows>,
+    pub(super) wrapper: Arc<Kek>,
+    pub(super) clock: Arc<ManualClock>,
     cache_config: CacheConfig,
-    cache: Arc<KeyCache>,
-    chain: Arc<Chain>,
+    pub(super) cache: Arc<KeyCache>,
+    pub(super) chain: Arc<Chain>,
 }
 
 impl Fx {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::with_cache(CacheConfig::default())
     }
 
@@ -345,12 +385,12 @@ impl Fx {
     }
 
     /// A new cache, as a new process has.
-    fn restart(&mut self) {
+    pub(super) fn restart(&mut self) {
         self.cache = Arc::new(KeyCache::new(self.cache_config, self.clock.clone()));
     }
 
     /// The wall time now.
-    fn now(&self) -> OffsetDateTime {
+    pub(super) fn now(&self) -> OffsetDateTime {
         OffsetDateTime::from(self.clock.now().wall)
     }
 
@@ -372,7 +412,7 @@ impl Fx {
             .unwrap();
     }
 
-    fn ring_with(&self, t: &str, node: NodeClaim, config: RingConfig) -> KeyRing {
+    pub(super) fn ring_with(&self, t: &str, node: NodeClaim, config: RingConfig) -> KeyRing {
         KeyRing::new(
             tenant(t),
             RingParts {
@@ -389,7 +429,7 @@ impl Fx {
     }
 
     /// A ring of a new process on node `node-a`.
-    fn ring(&self, t: &str) -> KeyRing {
+    pub(super) fn ring(&self, t: &str) -> KeyRing {
         self.ring_with(t, node(), RingConfig::default())
     }
 
@@ -403,11 +443,11 @@ impl Fx {
     }
 }
 
-fn node() -> NodeClaim {
+pub(super) fn node() -> NodeClaim {
     NodeClaim::for_process("node-a", 7).unwrap()
 }
 
-fn record(t: &str) -> DecisionRecord {
+pub(super) fn record(t: &str) -> DecisionRecord {
     serde_json::from_value(serde_json::json!({
         "id": uuid::Uuid::new_v4().to_string(),
         "at": "2026-12-09T10:00:00Z",
@@ -428,7 +468,7 @@ fn record(t: &str) -> DecisionRecord {
     .unwrap()
 }
 
-fn cell(t: &str) -> Cell<'_> {
+pub(super) fn cell(t: &str) -> Cell<'_> {
     Cell {
         tenant: t,
         table: "leases",
@@ -442,7 +482,7 @@ fn dek_of(sealed: &SealedRecord) -> String {
 }
 
 /// Past the cache's `cache_seconds`, so the next use asks the key service.
-fn past_cache(fx: &Fx) {
+pub(super) fn past_cache(fx: &Fx) {
     fx.clock.advance(Duration::from_secs(301));
 }
 
@@ -1099,7 +1139,11 @@ fn a_withdrawn_key_fails_the_next_value_seal() {
 
 /// A key row no chain record vouches for, as the runtime role could insert one: random
 /// wrapped bytes and commitment, claimed by `node`, dated `created_at`.
-fn planted_row(purpose: KeyRowPurpose, node: &NodeClaim, created_at: OffsetDateTime) -> KeyRow {
+pub(super) fn planted_row(
+    purpose: KeyRowPurpose,
+    node: &NodeClaim,
+    created_at: OffsetDateTime,
+) -> KeyRow {
     let prefix = match purpose {
         KeyRowPurpose::Dek => "dek",
         KeyRowPurpose::Index => "ix",
@@ -2366,7 +2410,7 @@ fn a_key_dropped_from_the_cache_as_it_is_made_does_not_hold_back_the_next() {
 
 /// Give the row of key `id` the wrapped bytes of key `from`: its commitment is unchanged,
 /// so it passes the check against the chain, and the KEK refuses to unwrap it.
-fn swap_wrapped(fx: &Fx, id: &str, from: &str) {
+pub(super) fn swap_wrapped(fx: &Fx, id: &str, from: &str) {
     let mut row = fx.rows.row(ACME, id);
     row.wrapped = fx.rows.row(ACME, from).wrapped;
     fx.rows.change(ACME, row);
@@ -3082,12 +3126,15 @@ fn a_seal_that_starts_during_a_forget_uses_none_of_the_forgotten_keys() {
 #[test]
 fn every_use_but_an_open_retires_the_rows_an_open_let_go_of() {
     type Use = fn(&KeyRing);
-    let uses: [(&str, Use); 4] = [
+    let uses: [(&str, Use); 5] = [
         ("seal_record", |r| {
             r.seal_record(&record(ACME)).unwrap();
         }),
         ("seal_value", |r| {
             r.seal_value(&cell(ACME), b"value").unwrap();
+        }),
+        ("prepare_values", |r| {
+            r.prepare_values().unwrap();
         }),
         ("maintain", |r| {
             r.maintain().unwrap();

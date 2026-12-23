@@ -107,6 +107,8 @@ attenuo-audit = { workspace = true, features = ["testing"] }
 # The fake key service and the clock moved by hand, for the key ring's tests.
 attenuo-kms = { workspace = true, features = ["testing"] }
 attenuo-proxy = { workspace = true, features = ["testing"] }
+# An external signer that is not deterministic, for the tests of `external_signer::secret`.
+attenuo-token = { workspace = true, features = ["testing"] }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
 # A test CA, its certificates and an HTTPS key server, for `[[idps]]` / `[[actor_trust]]`

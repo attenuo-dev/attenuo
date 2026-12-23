@@ -44,7 +44,8 @@ export function canonicalize(value: unknown): string {
   }
 }
 
-const MAX_DEPTH = 256;
+/** Arrays and objects inside each other in one JSON value, as in the Rust and Python readers. */
+const MAX_DEPTH = 127;
 const NUMBER = /-?(?:0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/y;
 
 /**
@@ -149,9 +150,9 @@ function parseValues(text: string, many: boolean, marks?: FractionMarks): JsonVa
     return v;
   };
   const parseValue = (depth: number): JsonValue => {
-    if (depth > MAX_DEPTH) return fail("nested too deeply");
     ws();
     const c = text[i];
+    if (depth >= MAX_DEPTH && (c === "{" || c === "[")) return fail("nested too deeply");
     if (c === "{") {
       i++;
       const obj: { [key: string]: JsonValue } = {};

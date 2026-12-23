@@ -211,6 +211,8 @@ macro_rules! with_cases {
             audit_checkpoints_at_boundaries => cases::signed_log::checkpoints_at_boundaries, [SignedLog];
             audit_signer_down_at_a_boundary => cases::signed_log::signer_down_at_a_boundary, [SignedLog];
             audit_slack_only_for_eligible_records => cases::signed_log::slack_only_for_eligible_records, [SignedLog];
+            audit_prune_of_a_short_log => cases::signed_log::prune_of_a_short_log, [SignedLog];
+            audit_prune_with_a_head_that_is_not_json => cases::signed_log::prune_with_a_head_that_is_not_json, [SignedLog, RawEdit];
             audit_prune_and_anchors => cases::signed_log::prune_and_anchors, [SignedLog];
             audit_reads_clamp_to_the_anchor => cases::signed_log::reads_clamp_to_the_anchor, [SignedLog];
             audit_export_never_passes_the_head => cases::signed_log::export_never_passes_the_head, [SignedLog];
@@ -342,6 +344,7 @@ macro_rules! with_cases {
             key_rows_a_spare_only_retire_leaves_other_rows => cases::key_rows::a_spare_only_retire_leaves_other_rows, [];
             key_rows_each_tenant_keeps_its_rows => cases::key_rows::each_tenant_keeps_its_rows, [];
             key_rows_a_second_handle_sees_them => cases::key_rows::a_second_handle_sees_them, [SecondHandle];
+            key_rows_the_sealing_time_of_values_is_each_tenants_own => cases::key_rows::the_sealing_time_of_values_is_each_tenants_own, [];
             key_rows_a_row_not_of_the_stored_form_is_a_store_error => cases::key_rows::a_row_not_of_the_stored_form_is_a_store_error, [RawKeyRows];
             // The DPoP restart fence's node marker (beside the plan's items: a trait method of
             // every server store).

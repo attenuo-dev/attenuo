@@ -49,4 +49,4 @@ Only if you chose `[store] backend = "postgres"` ([High availability](high-avail
 - [ ] `attenuo audit verify` on a schedule, and an offline verify of an export against the shipped checkpoints.
 - [ ] The checkpoint `seq` only grows.
 - [ ] Old issuer keys stay in `[issuer] previous_key_paths` while you keep checkpoints they signed.
-- [ ] With Vault: alert on `signer_requests_total` results other than `ok` and on `admin_actions_unaudited_total`. ([When Vault is down](deploying.md#when-vault-is-down))
+- [ ] With Vault: alert on `signer_requests_total` results other than `ok`, on `signer_rate_limited_total{class="audit"}` when `max_signatures_per_second` is set, and on `admin_actions_unaudited_total`. ([When Vault is down](deploying.md#when-vault-is-down))

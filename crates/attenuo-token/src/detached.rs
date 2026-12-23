@@ -19,7 +19,7 @@ use base64::Engine;
 use ring::signature::{UnparsedPublicKey, ED25519};
 
 use crate::error::TokenError;
-use crate::signer::IssuerKey;
+use crate::signer::{IssuerKey, SignatureClass};
 
 /// Context prefix reserved for `ou_sig` (see [`crate::claims::OU_SIG_CONTEXT`]).
 const RESERVED_PREFIX: &str = "attenuo-ou-";
@@ -38,6 +38,10 @@ pub(crate) fn frame(context: &str, payload: &[u8]) -> Vec<u8> {
 }
 
 /// A cloneable handle that signs with the issuer's current key (see `Issuer::detached_signer`).
+///
+/// It is the audit log's signer, so each of its signatures is asked of an external signer as
+/// [`SignatureClass::Audit`]. Nothing that a caller can ask for at will may be signed with it:
+/// that would let token load use up what is kept for the audit log.
 #[derive(Clone)]
 pub struct DetachedSigner {
     key: Arc<IssuerKey>,
@@ -109,8 +113,11 @@ impl DetachedSigner {
             !context.starts_with(SIGNER_PREFIX),
             "detached signature context `{context}` is reserved for the issuer's signer"
         );
-        self.key
-            .sign_detached(&frame(context, payload), self.deadline)
+        self.key.sign_detached_as(
+            SignatureClass::Audit,
+            &frame(context, payload),
+            self.deadline,
+        )
     }
 
     /// The backend of the external signer that holds the key, or `None` for a file key.
@@ -190,6 +197,20 @@ mod tests {
             external.sign("ctx-a", b"payload"),
             Err(TokenError::Signer(_))
         ));
+    }
+
+    /// The audit log's signatures are of the audit class, with a budget or without.
+    #[test]
+    fn detached_signatures_are_of_the_audit_class() {
+        use crate::signer::tests::LocalSigner;
+        let local = LocalSigner::new();
+        let external = DetachedSigner::new(Arc::new(IssuerKey::external(local.clone()).unwrap()));
+        external.sign("ctx-a", b"payload").unwrap();
+        external
+            .within(Instant::now() + std::time::Duration::from_secs(60))
+            .sign("ctx-a", b"payload")
+            .unwrap();
+        assert_eq!(local.take_classes(), [SignatureClass::Audit; 2]);
     }
 
     /// `within`: the deadline reaches the external signer while it lasts; once it has passed

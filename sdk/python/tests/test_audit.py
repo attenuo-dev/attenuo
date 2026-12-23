@@ -301,6 +301,35 @@ def test_garbage_lines_duplicates_and_constants_raise() -> None:
         verify_export("/nonexistent/export.jsonl", checkpoint_public_keys=JWKS)
 
 
+@pytest.mark.parametrize("deep", [128, 5_000, 200_000])
+def test_a_value_nested_too_deep_raises(deep: int) -> None:
+    """The bound is that of the Rust and TypeScript readers, and no depth raises
+    ``RecursionError``."""
+
+    def nested(n: int) -> str:
+        return "[" * n + "]" * n
+
+    good = lines(make_export())
+    entry = '{"note":%s,' + good[1][1:]
+    assert verify_export([good[0], entry % nested(126), *good[2:]], checkpoint_public_keys=JWKS).ok
+    for n in (127, deep):
+        bad = [good[0], entry % nested(n), *good[2:]]
+        with pytest.raises(ExportError, match="line 2: nested too deeply"):
+            verify_export(bad, checkpoint_public_keys=JWKS)
+        # As one JSON document, and as lines whose first one is the deep one.
+        for start in ('{"header":', '{"type":"header","note":'):
+            with pytest.raises(ExportError, match="nested too deeply"):
+                verify_export([start + nested(n) + "}"], checkpoint_public_keys=JWKS)
+        with pytest.raises(ExportError, match="shipped checkpoints, line 1: nested too deeply"):
+            parse_shipped(['{"checkpoint":' + nested(n) + "}"])
+        with pytest.raises(ExportError, match="shipped anchors, line 1: nested too deeply"):
+            parse_shipped_anchors(['{"anchor":' + nested(n) + "}"])
+    # Brackets in a text are no levels, after an escaped quote either.
+    assert verify_export(
+        [good[0], entry % json.dumps('"\\' + "[" * 200), *good[2:]], checkpoint_public_keys=JWKS
+    ).ok
+
+
 def test_blank_lines_and_crlf_are_tolerated() -> None:
     crlf = [ln.replace("\n", "\r\n") for ln in lines(make_export())]
     assert verify_export([*crlf[:2], "\r\n", *crlf[2:]], checkpoint_public_keys=JWKS).ok
@@ -939,8 +968,11 @@ def test_parse_shipped_anchors_reads_the_envelopes() -> None:
         "kid",
         "signature",
     }
-    # Other lines, and a line that is not JSON, are not anchors.
-    assert parse_shipped_anchors(["not json\n", '{"seq":1}\n']) == []
+    # Other lines are not anchors; one that cannot be read may hold one.
+    assert parse_shipped_anchors(["\n", '{"seq":1}\n']) == []
+    for bad in ("not json", '{"anchor":1,"anchor":1}'):
+        with pytest.raises(ExportError, match="shipped anchors, line 2: "):
+            parse_shipped_anchors(['{"seq":1}\n', bad])
 
 
 @pytest.mark.parametrize(

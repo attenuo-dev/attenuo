@@ -100,17 +100,8 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
   - The rule that a user's credential goes only to an `https` or loopback URL is a start check of PR 2a.
   - When the credential for a `DELETE` cannot be had, the session stays bound, so the client can try again.
   - The new cause of `proxy_streams_ended_total` is `upstream_credential_expired`.
-  - Two `[[upstreams]]` of one name are refused when a config is read (a change after PR 1), so an operator's config never reaches the case above.
-  - The proxy benchmark shows no change beyond its noise. `attenuo-bench`, allowed calls, 3 hops, audit in memory, 4 s measured per cell, 6 runs of each server in alternating order on a virtual machine with 4 CPUs. Median of the runs, before (`0a6d2a02`) and after (`d2bace32`):
-
-    | Upstream | Clients | p50 us, before / after | p99 us, before / after | Calls per second, before / after |
-    |---|---|---|---|---|
-    | no credential | 1 | 1588 / 1452 | 2297 / 2261 | 629 / 671 |
-    | no credential | 8 | 4608 / 4747 | 8118 / 8552 | 1693 / 1644 |
-    | shared secret | 1 | 1547 / 1582 | 2331 / 2252 | 639 / 616 |
-    | shared secret | 8 | 4456 / 4588 | 8126 / 8301 | 1750 / 1701 |
-
-    One server's runs differ from each other by 25% and more, so a change of a few percent would not be seen here.
+  - Two `[[upstreams]]` of one name are refused at server start and when a tenant's file is loaded (a change after PR 1), so no operator's config gives the router two upstreams of one name.
+  - The proxy benchmark is still to be run.
 
   Mutations, each applied by hand, seen to fail and taken back. The number is that of section 2.
 

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use attenuo_core::Capability;
-use attenuo_proxy::testing::{spawn_router, test_chain, Spawned, StaticAuthorizer};
+use attenuo_proxy::testing::{refused_addr, spawn_router, test_chain, Spawned, StaticAuthorizer};
 use attenuo_proxy::{
     router, ProxyConfig, UpstreamConfig, REASON_UPSTREAM_TIMEOUT, REASON_UPSTREAM_UNREACHABLE,
 };
@@ -128,10 +128,8 @@ async fn an_upstream_that_never_answers_times_out() {
 /// timeout, and nothing was sent.
 #[tokio::test]
 async fn a_refused_connection_is_still_unreachable() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    let proxy = proxy_for(format!("http://{addr}/mcp")).await;
+    let closed = refused_addr();
+    let proxy = proxy_for(closed.url("/mcp")).await;
     let resp = post_list(&proxy).await;
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(reason_of(resp).await, REASON_UPSTREAM_UNREACHABLE);
@@ -398,4 +396,21 @@ async fn collect(resp: reqwest::Response) -> String {
         out.extend_from_slice(&chunk.unwrap());
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The address the tests use for "nothing listens here" refuses every connect while it is held,
+/// and no other socket can be given its port. On Linux the connects are so many that they try
+/// every port the system gives out as their own: none may end up connected to itself.
+#[test]
+fn a_refused_addr_stays_refused_while_it_is_held() {
+    let closed = refused_addr();
+    let linux = cfg!(target_os = "linux");
+    for _ in 0..if linux { 100_000 } else { 1 } {
+        let e = std::net::TcpStream::connect(closed.addr).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused, "{e}");
+    }
+    if linux {
+        let e = std::net::TcpListener::bind(closed.addr).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
+    }
 }
