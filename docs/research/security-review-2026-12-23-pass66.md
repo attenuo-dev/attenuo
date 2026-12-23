@@ -8,7 +8,7 @@
 
 The header `typ` that an `actor_token` may have: absent, `JWT`, `JOSE`, or a type that its issuer's `[[actor_trust]]` entry lists in `token_types`. An entry with `spiffe_trust_domain` lists none.
 
-One independent reading. The reader also ran tests and made 35 changes by hand. It found no way to have a refused `typ` accepted and no token of a known issuer that is refused, and said to merge. After it only tests and the texts named below changed, and `main` was merged in; no reader has read that.
+One independent reading. The reader also ran tests and made 35 changes by hand. It found no way to have a refused `typ` accepted and no token of a known issuer that is refused, and said to merge. After it only tests and the texts named below changed, and `main` was merged in; no reader has read that. The project's own review before the merge read the code and the docs of the final change whole.
 
 ## Summary
 
