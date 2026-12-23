@@ -1137,8 +1137,12 @@ fn a_second_read_with_no_answer_does_not_pass_the_tenant() {
         let on_read = move |asked: &str| {
             (asked == "acme").then(|| {
                 if first.swap(false, Ordering::Relaxed) {
-                    let new = (!removed).then(|| issuer().detached_signer());
-                    audit.chain_set_signer(&t("acme"), new).unwrap();
+                    if removed {
+                        crate::state::close_chain_on(&*audit, "acme");
+                    } else {
+                        let new = issuer().detached_signer();
+                        audit.chain_set_signer(&t("acme"), Some(new)).unwrap();
+                    }
                 } else if !removed {
                     deliver_unchecked(&audit, &config, "acme", &above);
                 }
@@ -1250,6 +1254,20 @@ fn the_platform_chain_is_judged_in_its_place_by_name() {
         matches!(&out, Err(RollbackVerdict::Rollback(w)) if w.contains("seq 9")),
         "{out:?}"
     );
+
+    // The same of a chain the node holds no key of: it is not judged by the sink, but still
+    // held to what the database records.
+    let Some(mut bed) = Bed::new("the_platform_chain_is_judged_in_its_place_by_name") else {
+        return;
+    };
+    bed.key("acme");
+    bed.audit.chain_append(&t("bare"), record(), PLAIN).unwrap();
+    let run = |bed: &Bed| bed.check(Sink::default(), false, &[]).run(When::Takeover);
+    assert_eq!(run(&bed), Ok(None));
+    let above = bed.lost("bare", 9, "acme");
+    deliver_unchecked(&bed.audit, &bed.config, "bare", &above);
+    let out = run(&bed);
+    assert!(rollback(&out).contains("tenant `bare`"), "{out:?}");
 }
 
 /// A read for a whole page that fails says nothing of any chain of it: the run is unavailable,
@@ -1285,4 +1303,30 @@ fn a_page_that_cannot_be_read_passes_no_chain() {
             );
         }
     }
+
+    // More deliveries that do not verify than a read passes over, of a tenant's chain that the
+    // database holds no record of: what is on record cannot be told, so the chain is not passed
+    // as never born.
+    let check = bed.check(Sink::default(), false, &["cobra"]);
+    assert_eq!(check.run(When::Takeover), Ok(None));
+    bed.key("cobra");
+    let sent = bed.lost("cobra", 3, "cobra");
+    deliver_unchecked(&bed.audit, &bed.config, "cobra", &sent);
+    bed.admin
+        .execute_batch(
+            "ALTER TABLE checkpoint_deliveries DISABLE TRIGGER USER; \
+             INSERT INTO checkpoint_deliveries (kind, seq, digest, sink, epoch, node_id, kid, \
+                 signature, delivered_at, chain) \
+             SELECT kind, 3 + g, digest, sink, epoch, node_id, kid, signature, delivered_at, \
+                 chain FROM checkpoint_deliveries, generate_series(1, 256) g \
+             WHERE chain = 'cobra'; \
+             ALTER TABLE checkpoint_deliveries ENABLE TRIGGER USER",
+        )
+        .unwrap();
+    let out = check.run(When::Takeover);
+    let why = unavailable(&out);
+    assert!(
+        why.contains("tenant `cobra`") && why.contains("deliveries could not be read"),
+        "{why}"
+    );
 }
