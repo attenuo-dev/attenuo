@@ -1826,7 +1826,6 @@ impl AuditChainsIn for PostgresAudit {
         Ok(out)
     }
 
-    /// Through `tenant_audit_record_id_idx (tenant, record_id)`.
     fn chain_open_entry(
         &self,
         tenant: &TenantId,
@@ -1835,6 +1834,7 @@ impl AuditChainsIn for PostgresAudit {
         self.inner.sealing.open(&tenant_chain(tenant)?, entry)
     }
 
+    /// Through `tenant_audit_record_id_idx (tenant, record_id)`.
     fn chain_entry_by_record_id(
         &self,
         tenant: &TenantId,

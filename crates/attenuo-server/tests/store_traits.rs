@@ -33,12 +33,14 @@ const ALLOWED: &str = "state.rs";
 /// The downcasts outside `state.rs` that are not on a store: the file and the exact text.
 /// `tls.rs` reads the kind of a rustls error out of an `std::io::Error`; `tenancy/egress.rs`
 /// finds the egress rule's refusal in the source chain of an HTTP client's error;
-/// `tenancy/platform.rs` tells the refusal of a key another chain holds from a store fault;
+/// `tenancy/platform.rs` tells the refusal of a key another chain holds, and a refusal of the
+/// tenancy rules, from a store fault;
 /// `user_exchange/broker.rs` finds in an HTTP client's error that the answer was not HTTP.
 const ALLOWED_DOWNCASTS: &[(&str, &str)] = &[
     ("tls.rs", "i.downcast_ref::<E>()"),
     ("tenancy/egress.rs", "err.downcast_ref::<EgressRefused>()"),
     ("tenancy/platform.rs", "e.downcast_ref::<KeyShared>()"),
+    ("tenancy/platform.rs", "e.downcast_ref::<Refusal>()"),
     (
         "user_exchange/broker.rs",
         "e.downcast_ref::<hyper::Error>()",
