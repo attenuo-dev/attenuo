@@ -145,8 +145,8 @@ pub use log::{
 };
 pub use memory::MemoryAudit;
 pub use names::{
-    ConfirmBinding, NameCounts, NameState, TenantName, TENANT_NAMES_MAX, TOOL_TENANT_NAME_REUSED,
-    TOOL_TENANT_RETIRED,
+    ConfirmBinding, NameCounts, NameState, TenantName, TENANT_NAMES_MAX, TENANT_NAME_KEYS_IN_FORCE,
+    TOOL_TENANT_NAME_REUSED, TOOL_TENANT_RETIRED,
 };
 pub use pending::{
     ChainOptions, ChangeFailed, ChangeUnit, PendingRecords, PendingRecordsIn, Recorded,

@@ -544,7 +544,12 @@ impl AppState {
         storage: Storage,
     ) -> anyhow::Result<Self> {
         config.store.check(&config.audit)?;
-        Self::start(config, clock, storage, TenancyStart::WithoutStoreRules.into())
+        Self::start(
+            config,
+            clock,
+            storage,
+            TenancyStart::WithoutStoreRules.into(),
+        )
     }
 
     /// Tests: [`AppState::from_config`] with every check of a real start on the store `[store]`

@@ -5900,7 +5900,8 @@ fn last_error_on(node: &Node, tenant: &str) -> Option<String> {
 }
 
 /// On Postgres the leader writes the names (a node that does not lead only reads them), a
-/// retire commits the platform chain's record, the row and the export cursors in one unit
+/// retire commits the platform chain's record, the row, the export cursors and the withdrawal
+/// of the delegated token keys in one unit
 /// (the tenant's own chain has its record first, with the same id), a retired name is
 /// refused at the next start and at the takeover's reload, and a current confirmation is
 /// refused with a message that names the schema owner's step: the runtime role never moves a
@@ -5934,6 +5935,16 @@ async fn a_retire_on_postgres_commits_its_record_and_its_row_together() {
         )
         .unwrap();
 
+    // A delegated token key of each: the retire withdraws those of its tenant only.
+    db.admin
+        .execute_batch(
+            "INSERT INTO delegated_keys (tenant, kid, node, certified_by, not_before, \
+             not_after, verify_until, certificate, created_at) \
+             SELECT t, 'k1', 'n', 'a', 1, 2, 253402300799, '{}', \
+             '2026-01-01T00:00:00.000000Z' FROM unnest(array['acme', 'beta']) t",
+        )
+        .unwrap();
+
     let err = retire_on(&a, "beta").await.unwrap_err();
     assert_eq!(err.stable_code(), "tenant_not_disabled");
     let body = retire_on(&a, "acme").await.unwrap();
@@ -5964,6 +5975,16 @@ async fn a_retire_on_postgres_commits_its_record_and_its_row_together() {
         db.count("SELECT count(*) FROM tenant_export_cursors WHERE tenant = 'beta' AND active"),
         1
     );
+    for (tenant, in_force) in [("acme", 0), ("beta", 1)] {
+        assert_eq!(
+            db.count(&format!(
+                "SELECT count(*) FROM delegated_keys WHERE tenant = '{tenant}' \
+                 AND withdrawn_at IS NULL"
+            )),
+            in_force,
+            "{tenant}"
+        );
+    }
     let err = retire_on(&a, "acme").await.unwrap_err();
     assert_eq!(err.stable_code(), "tenant_name_retired");
 

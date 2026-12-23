@@ -4,7 +4,7 @@
 //! for what a row says and what it does not.
 
 use attenuo_core::TenantId;
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -119,20 +119,42 @@ impl DelegatedKeysIn for SqliteLeaseStore {
         tenant: &TenantId,
         at: OffsetDateTime,
     ) -> Result<Vec<String>, AuditError> {
-        let mark = utc_text(stored_time(at, "withdrawn_at")?)?;
-        self.key_write(|tx| {
-            let mut stmt = tx.prepare(
-                "UPDATE delegated_keys SET withdrawn_at = ?3 WHERE tenant = ?1 \
-                 AND verify_until > ?2 AND withdrawn_at IS NULL RETURNING not_before, kid",
-            )?;
-            let keys = stmt
-                .query_map(params![tenant.as_str(), withdrawn_after(at), mark], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?
-                .collect::<Result<Vec<(i64, String)>, _>>()?;
-            Ok(withdrawn_kids(keys))
-        })
+        self.key_write(|tx| withdraw_in(tx, tenant, at))
     }
+}
+
+/// Withdraw every row of `tenant` in force at `at` within `conn`'s transaction
+/// ([`DelegatedKeysIn::withdraw_delegated_keys`]).
+pub(super) fn withdraw_in(
+    conn: &Connection,
+    tenant: &TenantId,
+    at: OffsetDateTime,
+) -> Result<Vec<String>, AuditError> {
+    let mark = utc_text(stored_time(at, "withdrawn_at")?)?;
+    let mut stmt = conn.prepare(
+        "UPDATE delegated_keys SET withdrawn_at = ?3 WHERE tenant = ?1 \
+         AND verify_until > ?2 AND withdrawn_at IS NULL RETURNING not_before, kid",
+    )?;
+    let keys = stmt
+        .query_map(params![tenant.as_str(), withdrawn_after(at), mark], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<Result<Vec<(i64, String)>, _>>()?;
+    Ok(withdrawn_kids(keys))
+}
+
+/// The latest `verify_until` of the rows a withdrawal at `now` would take.
+pub(super) fn last_until(
+    conn: &Connection,
+    tenant: &TenantId,
+    now: OffsetDateTime,
+) -> Result<Option<i64>, AuditError> {
+    Ok(conn.query_row(
+        "SELECT MAX(verify_until) FROM delegated_keys WHERE tenant = ?1 AND verify_until > ?2 \
+         AND withdrawn_at IS NULL",
+        params![tenant.as_str(), withdrawn_after(now)],
+        |r| r.get(0),
+    )?)
 }
 
 #[cfg(test)]
@@ -237,5 +259,41 @@ mod tests {
             store.delegated_keys_in_force(&tenant, now).unwrap().len(),
             3
         );
+    }
+
+    /// A retire whose withdrawal fails retires nothing: the name's row and its keys change in
+    /// one transaction.
+    #[test]
+    fn a_retire_that_cannot_withdraw_the_keys_does_nothing() {
+        use crate::{AuditTenancy, NameState, SqliteAudit};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.sqlite");
+        let audit = SqliteAudit::open(&path).unwrap();
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        let tenant = TenantId::parse("acme").unwrap();
+        let now = OffsetDateTime::now_utc();
+        audit
+            .tenant_names_serve(std::slice::from_ref(&tenant), now)
+            .unwrap();
+        let r = row(&issuer(), &tenant, now);
+        assert!(store.insert_delegated_key(&tenant, &r).unwrap());
+        let sql = |sql: &str| {
+            audit
+                .with_connection(|c| Ok(c.execute_batch(sql)?))
+                .unwrap();
+        };
+        sql(
+            "CREATE TEMP TRIGGER fails BEFORE UPDATE ON main.delegated_keys \
+             BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+        );
+        let e = audit.tenant_name_retire(&tenant, "r-1", now).unwrap_err();
+        assert!(e.to_string().contains("broken"), "{e}");
+        assert_eq!(audit.tenant_names().unwrap()[0].state, NameState::Served);
+        sql("DROP TRIGGER fails;");
+        audit.tenant_name_retire(&tenant, "r-1", now).unwrap();
+        assert!(store
+            .delegated_keys_in_force(&tenant, now)
+            .unwrap()
+            .is_empty());
     }
 }
