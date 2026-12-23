@@ -826,7 +826,8 @@ mod tests {
         });
         let sessions = setup.hsm.state().opened;
         first.sign(b"m", far).unwrap();
-        assert_eq!(setup.hsm.state().opened, sessions);
+        let now = setup.hsm.state().opened;
+        assert_eq!(now, sessions);
     }
 
     /// An attempt ends before the core stops waiting for it, so that its own words are the
