@@ -47,7 +47,7 @@ use crate::enable::ENABLE_SERVER;
 use crate::error::{AuditError, SealingFault};
 use crate::log::AuditEntry;
 use crate::opening::{open_through, Marks, NotOpened, OpenTx, Reads, Within};
-use crate::seal::RecordEnvelope;
+use crate::seal::{RecordEnvelope, TagField};
 use crate::sealed_log::{clear_after_sealed, key_record, KEY_RECORD_TOOLS};
 use crate::tenant_import::IMPORT_TOOL;
 
@@ -84,6 +84,16 @@ pub trait RecordSealer: Send + Sync {
     /// open under a key the tenant's chain vouches for or does not match its header; a store
     /// fault.
     fn open(&self, envelope: &RecordEnvelope) -> Result<DecisionRecord, AuditError>;
+
+    /// What a sealed record that says `value` for `field` can have there: its tag under each
+    /// index key the tenant's chain vouches for as it is now, also those of other processes. It
+    /// may ask a key service, as [`prepare`](Self::prepare), but writes nothing to the log.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Sealing`] when one of the keys cannot be had: no key is left out of the
+    /// answer; a store or chain fault.
+    fn record_tags(&self, field: TagField, value: &str) -> Result<Vec<String>, AuditError>;
 }
 
 /// The keys [`RecordSealer::prepare`] got ready. In memory only.
@@ -250,6 +260,25 @@ impl SealingSlot {
     /// The sealer of `chain`, `None` for a chain written clear.
     pub(crate) fn sealer(&self, chain: &ChainRef) -> Option<Arc<dyn RecordSealer>> {
         self.sealing.get()?.tenant(&tenant_of(chain))
+    }
+
+    /// What the entries of `chain` whose record says `value` for `field` have stored there:
+    /// `value`, and its tags when the chain is sealed. It may block, as [`Self::ready`].
+    ///
+    /// # Errors
+    ///
+    /// As [`RecordSealer::record_tags`].
+    pub(crate) fn stored_as(
+        &self,
+        chain: &ChainRef,
+        field: TagField,
+        value: &str,
+    ) -> Result<Vec<String>, AuditError> {
+        let mut stored = vec![value.to_owned()];
+        if let Some(sealer) = self.sealer(chain) {
+            stored.extend(sealer.record_tags(field, value)?);
+        }
+        Ok(stored)
     }
 
     /// Who opens the sealed entries under a checkpoint of `chain`.

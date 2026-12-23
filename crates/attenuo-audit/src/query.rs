@@ -13,7 +13,11 @@
 use attenuo_core::{AgentId, Decision, DecisionRecord, LeaseId, RecordKind};
 use time::OffsetDateTime;
 
+use crate::chain::ChainRef;
+use crate::error::AuditError;
 use crate::export::RecordFilter;
+use crate::record_seal::SealingSlot;
+use crate::seal::TagField;
 
 /// Which audit entries a query wants. An empty (default) filter matches every entry; each
 /// field that is set must hold.
@@ -50,7 +54,8 @@ impl EntryFilter {
         *self == Self::default()
     }
 
-    /// Does `record` pass? This is the authoritative check: the SQL that
+    /// Does `record`, in the clear, pass? This is the authoritative check, for a sealed entry
+    /// with the tags of four of the fields: the SQL that
     /// [`SqliteAudit::entries_matching`](crate::AuditLog::entries_matching) runs only
     /// narrows the rows down, and every row it returns is checked here again.
     pub fn matches(&self, record: &DecisionRecord) -> bool {
@@ -77,6 +82,82 @@ impl EntryFilter {
                 .is_none_or(|c| record.chain_id.as_ref() == Some(c))
             && self.since.is_none_or(|t| record.at >= t)
             && self.until.is_none_or(|t| record.at < t)
+    }
+}
+
+/// An [`EntryFilter`] made ready for one chain. In a sealed entry the subject, the agents, the
+/// server and the tool are keyed tags ([`AuditEntry::record`](crate::AuditEntry::record)), so
+/// each of these four is looked for as the value itself and as its tags.
+#[derive(Debug)]
+pub(crate) struct Search {
+    /// The other fields.
+    rest: EntryFilter,
+    /// What the record's `originating_subject` may be.
+    pub(crate) subject: Option<Vec<String>>,
+    /// What one of the record's `agents` may be.
+    agent: Option<Vec<String>>,
+    /// What the record's `server` may be.
+    pub(crate) server: Option<Vec<String>>,
+    /// What the record's `tool` may be.
+    pub(crate) tool: Option<Vec<String>>,
+}
+
+impl Search {
+    /// `filter` for the entries of `chain`. It may block, as [`SealingSlot::stored_as`]; it asks
+    /// for no key when none of the four fields is set.
+    ///
+    /// # Errors
+    ///
+    /// As [`SealingSlot::stored_as`].
+    pub(crate) fn new(
+        filter: &EntryFilter,
+        sealing: &SealingSlot,
+        chain: &ChainRef,
+    ) -> Result<Self, AuditError> {
+        let stored = |field, value: Option<&String>| {
+            value
+                .map(|v| sealing.stored_as(chain, field, v))
+                .transpose()
+        };
+        Ok(Self {
+            subject: stored(TagField::Subject, filter.subject.as_ref())?,
+            agent: stored(TagField::Agents, filter.agent.as_ref().map(|a| &a.0))?,
+            server: stored(TagField::Server, filter.server.as_ref())?,
+            tool: stored(TagField::Tool, filter.tool.as_ref())?,
+            rest: EntryFilter {
+                subject: None,
+                agent: None,
+                server: None,
+                tool: None,
+                ..filter.clone()
+            },
+        })
+    }
+
+    /// The `LIKE` patterns for the column of the agents, a JSON array of strings: each looks
+    /// for one element as a quoted string.
+    ///
+    /// # Errors
+    ///
+    /// A value that is not written as JSON.
+    pub(crate) fn agent_patterns(&self) -> Result<Option<Vec<String>>, serde_json::Error> {
+        let pattern = |a: &String| serde_json::to_string(a).map(|a| like_contains(&a));
+        let all = |of: &Vec<String>| of.iter().map(pattern).collect();
+        self.agent.as_ref().map(all).transpose()
+    }
+
+    /// Does `record`, as an entry holds it, pass? The authoritative check, as
+    /// [`EntryFilter::matches`].
+    pub(crate) fn matches(&self, record: &DecisionRecord) -> bool {
+        let is = |may: &Option<Vec<String>>, v: &String| may.as_ref().is_none_or(|m| m.contains(v));
+        self.rest.matches(record)
+            && is(&self.subject, &record.originating_subject)
+            && is(&self.server, &record.server)
+            && is(&self.tool, &record.tool)
+            && self
+                .agent
+                .as_ref()
+                .is_none_or(|m| record.agents.iter().any(|a| m.contains(&a.0)))
     }
 }
 

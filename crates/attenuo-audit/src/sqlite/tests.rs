@@ -1401,7 +1401,8 @@ fn the_retained_clause_keeps_each_read_on_its_index() {
              ORDER BY seq"
         ),
         format!(
-            "SELECT {ENTRY_COLUMNS} FROM audit WHERE kind = ?1 AND tool = ?2 AND decision = ?3 \
+            "SELECT {ENTRY_COLUMNS} FROM audit WHERE kind = ?1 \
+             AND tool IN (SELECT value FROM json_each(?2)) AND decision = ?3 \
              AND seq > ?4 AND {RETAINED} ORDER BY seq LIMIT 1"
         ),
         format!(

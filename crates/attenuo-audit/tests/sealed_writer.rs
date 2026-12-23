@@ -20,6 +20,9 @@ use common::sealed::{
     records_are_sealed_after_their_keys, revocation, sealing_of,
     the_key_records_of_a_chain_are_read_back, Sealed, PLAIN, SLACK,
 };
+use common::searching::{
+    a_sealed_chain_is_searched_as_a_clear_one, a_search_without_its_keys_fails,
+};
 use common::{dt, record};
 use rusqlite::Connection;
 
@@ -66,6 +69,44 @@ fn nothing_is_written_for_a_record_that_cannot_be_sealed() {
 #[test]
 fn each_chain_links_under_load() {
     on_file(chains_link_under_load);
+}
+
+/// The search by subject that only this store has, too.
+#[test]
+fn a_sealed_log_is_searched_as_a_clear_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.sqlite");
+    drop(SqliteAudit::open(&path).unwrap());
+    raise_gate(&path);
+    attenuo_audit::read_as_sealed_build_for_tests(&path.to_string_lossy());
+    let log = Arc::new(SqliteAudit::open(&path).unwrap());
+    let rows = SqliteLeaseStore::open(&path).unwrap();
+    let s = a_sealed_chain_is_searched_as_a_clear_one(log, &rows, |log, sealing| {
+        log.set_record_sealing(sealing).unwrap();
+    });
+    for limit in [1000, 40, 7] {
+        let seqs = |subject: &str| {
+            let found = s.log.by_subject(subject, limit).unwrap();
+            found.iter().map(|e| e.seq).collect::<Vec<_>>()
+        };
+        let (alice, other) = (seqs("user:alice"), seqs("user:a%"));
+        assert_eq!((alice.len(), other.len()), (limit.min(27), limit.min(27)));
+        for found in [&alice, &other] {
+            assert!(found.windows(2).all(|w| w[0] > w[1]), "{found:?}");
+        }
+        // The newest record is of the second subject, the one before it of the first.
+        assert_eq!((alice[0], other[0]), (55, 56));
+        assert!(alice.iter().all(|seq| !other.contains(seq)));
+    }
+    let sealer = s.sealing.sealer(&dt());
+    sealer.fail_tags(unavailable());
+    let e = s.log.by_subject("user:alice", 1).unwrap_err();
+    assert!(matches!(e, AuditError::Sealing { .. }), "{e:?}");
+}
+
+#[test]
+fn a_search_fails_without_its_keys() {
+    on_file(a_search_without_its_keys_fails);
 }
 
 #[test]

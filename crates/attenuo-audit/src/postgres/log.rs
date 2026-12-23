@@ -46,6 +46,7 @@ use tokio_postgres::Row;
 use super::pool::Deadline;
 use super::{big, get, limit, PostgresConfig, PostgresLeaseStore, ServerError, Tx};
 use crate::audit_store::{AuditLog, StorageFlush};
+use crate::chain::ChainRef;
 use crate::chain_engine::{
     self, ChainTx, CheckpointTx, CommitFailure, Committed, Item, Uncertain, SIGNING_BUDGET,
 };
@@ -57,7 +58,8 @@ use crate::log::{
     GENESIS_HASH, SEALED_MEMBER,
 };
 use crate::prune::StoredAnchor;
-use crate::query::{like_contains, EntryFilter, Order};
+use crate::query::{like_contains, EntryFilter, Order, Search};
+use crate::seal::TagField;
 
 pub use crate::log::READER_VERSION;
 
@@ -2209,11 +2211,9 @@ impl AuditLog for PostgresAudit {
         let kinds: Option<Vec<&str>> =
             (!filter.kinds.is_empty()).then(|| filter.kinds.iter().map(|k| k.as_str()).collect());
         let decision = filter.decision.as_ref().map(attenuo_core::Decision::as_str);
-        // The columns hold JSON arrays of strings: look for the element as a quoted string.
-        let agent = match &filter.agent {
-            Some(a) => Some(like_contains(&serde_json::to_string(&a.0)?)),
-            None => None,
-        };
+        let search = Search::new(filter, &self.inner.sealing, &ChainRef::default_chain())?;
+        let agent = search.agent_patterns()?;
+        // The column holds a JSON array of strings: look for the element as a quoted string.
         let lease = match &filter.lease {
             Some(l) => Some(like_contains(&serde_json::to_string(&l.0)?)),
             None => None,
@@ -2230,11 +2230,11 @@ impl AuditLog for PostgresAudit {
                 &kinds,
                 &decision,
                 &filter.reason,
-                &filter.subject,
+                &search.subject,
                 &agent,
                 &lease,
-                &filter.server,
-                &filter.tool,
+                &search.server,
+                &search.tool,
                 &filter.chain_id,
                 &since,
                 &until,
@@ -2251,11 +2251,11 @@ impl AuditLog for PostgresAudit {
                         "AND ($3::text[] IS NULL OR kind = ANY($3)) \
                          AND ($4::text IS NULL OR decision = $4) \
                          AND ($5::text IS NULL OR reason = $5) \
-                         AND ($6::text IS NULL OR originating_subject = $6) \
-                         AND ($7::text IS NULL OR agents LIKE $7 ESCAPE '\\') \
+                         AND ($6::text[] IS NULL OR originating_subject = ANY($6)) \
+                         AND ($7::text[] IS NULL OR agents LIKE ANY($7)) \
                          AND ($8::text IS NULL OR leases LIKE $8 ESCAPE '\\') \
-                         AND ($9::text IS NULL OR server = $9) \
-                         AND ($10::text IS NULL OR tool = $10) \
+                         AND ($9::text[] IS NULL OR server = ANY($9)) \
+                         AND ($10::text[] IS NULL OR tool = ANY($10)) \
                          AND ($11::text IS NULL OR chain_id = $11) \
                          AND ($12::text IS NULL OR at::timestamptz >= \
                               $12::timestamptz - interval '1 second') \
@@ -2274,11 +2274,11 @@ impl AuditLog for PostgresAudit {
                         "AND ($3::text[] IS NULL OR kind = ANY($3)) \
                          AND ($4::text IS NULL OR decision = $4) \
                          AND ($5::text IS NULL OR reason = $5) \
-                         AND ($6::text IS NULL OR originating_subject = $6) \
-                         AND ($7::text IS NULL OR agents LIKE $7 ESCAPE '\\') \
+                         AND ($6::text[] IS NULL OR originating_subject = ANY($6)) \
+                         AND ($7::text[] IS NULL OR agents LIKE ANY($7)) \
                          AND ($8::text IS NULL OR leases LIKE $8 ESCAPE '\\') \
-                         AND ($9::text IS NULL OR server = $9) \
-                         AND ($10::text IS NULL OR tool = $10) \
+                         AND ($9::text[] IS NULL OR server = ANY($9)) \
+                         AND ($10::text[] IS NULL OR tool = ANY($10)) \
                          AND ($11::text IS NULL OR chain_id = $11) \
                          AND ($12::text IS NULL OR at::timestamptz >= \
                               $12::timestamptz - interval '1 second') \
@@ -2297,7 +2297,7 @@ impl AuditLog for PostgresAudit {
                     Order::Ascending => lo = seq.saturating_add(1),
                     Order::Descending => hi = seq.saturating_sub(1),
                 }
-                if filter.matches(&entry.record) {
+                if search.matches(&entry.record) {
                     out.push(entry);
                     if out.len() == n {
                         return Ok(out);
@@ -2363,17 +2363,19 @@ impl AuditLog for PostgresAudit {
         let Ok(after) = i64::try_from(after) else {
             return Ok(None);
         };
+        let chain = ChainRef::default_chain();
+        let tools = self.inner.sealing.stored_as(&chain, TagField::Tool, tool)?;
         Ok(self
             .query_entries(
                 concat!(
                     "SELECT ",
                     entry_columns!(),
-                    " FROM audit WHERE kind = $1 AND tool = $2 AND decision = $3 AND seq > $4 \
+                    " FROM audit WHERE kind = $1 AND tool = ANY($2) AND decision = $3 AND seq > $4 \
                      AND ",
                     retained!("$5"),
                     " ORDER BY seq LIMIT 1"
                 ),
-                &[&kind.as_str(), &tool, &decision.as_str(), &after],
+                &[&kind.as_str(), &tools, &decision.as_str(), &after],
             )?
             .pop())
     }

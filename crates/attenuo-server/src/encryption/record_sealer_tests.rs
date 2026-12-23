@@ -12,8 +12,8 @@ use attenuo_audit::sealed_log::{key_record, DEK_CREATED_TOOL, INDEX_KEY_CREATED_
 use attenuo_audit::value_seal::TenantSealer;
 use attenuo_audit::{
     AuditChainsIn, AuditEntry, AuditError, AuditLog, AuditRetention, AuditSink, ChainOptions,
-    KeyRowPurpose, PruneExpect, PruneLimits, SealingFault, SqliteAudit, SqliteLeaseStore,
-    PRUNE_TOOL,
+    EntryFilter, KeyRowPurpose, Order, PruneExpect, PruneLimits, SealingFault, SqliteAudit,
+    SqliteLeaseStore, PRUNE_TOOL,
 };
 use attenuo_core::{Decision, DecisionRecord, EncryptionInfo, RecordKind, TenantId, ToolCall};
 use attenuo_kms::WrapErrorKind;
@@ -377,6 +377,52 @@ fn the_key_records_of_a_closed_log_are_an_error() {
     assert!(keys.committed(&t, KeyRowPurpose::Dek, "d").is_err());
     assert!(keys.record(&t, &[]).is_err());
     assert!(sealer.lookup_tags(TagField::Subject, "a", true).is_err());
+}
+
+/// A search finds the records sealed under every index key of the chain, also under one that
+/// another process made since this one last read them; and fails when the key service refuses
+/// one of the keys.
+#[test]
+fn a_search_finds_the_records_under_every_index_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store(&dir);
+    let mut fx = Fx::new();
+    let find = |p: &Process, t: &TenantId| {
+        let filter = EntryFilter {
+            subject: Some("user:alice".into()),
+            tool: Some("create_issue".into()),
+            ..EntryFilter::default()
+        };
+        let (order, log) = (Order::Ascending, &p.log);
+        let found = if t.is_default() {
+            log.entries_matching(1, 1000, &filter, order, 100)
+        } else {
+            log.chain_entries_matching(t, 1, 1000, &filter, order, 100)
+        };
+        found.map(|all| all.iter().map(|e| e.seq).collect::<Vec<_>>())
+    };
+    let first = Process::start(&fx, &path);
+    for t in encrypted() {
+        first.append(&t, of(&t)).unwrap();
+        assert_eq!(find(&first, &t).unwrap(), [3], "{t}");
+    }
+    fx.clock.advance(RingConfig::default().index_key_max_age);
+    fx.restart();
+    let second = Process::start(&fx, &path);
+    for t in encrypted() {
+        second.append(&t, of(&t)).unwrap();
+        assert_eq!(second.keys.index_keys(&t).unwrap().len(), 2, "{t}");
+        for p in [&first, &second] {
+            assert_eq!(find(p, &t).unwrap(), [3, 6], "{t}");
+        }
+    }
+    fx.wrapper.refuse_unwrap(Some(WrapErrorKind::KeyDenied));
+    fx.restart();
+    let third = Process::start(&fx, &path);
+    for t in encrypted() {
+        let e = find(&third, &t).unwrap_err();
+        assert!(matches!(e, AuditError::Sealing { .. }), "{t}: {e}");
+    }
 }
 
 fn issuer() -> Issuer {

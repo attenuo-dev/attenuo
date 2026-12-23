@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use attenuo_audit::record_seal::{ReadyRecordSealer, RecordSealer};
-use attenuo_audit::seal::RecordEnvelope;
+use attenuo_audit::seal::{RecordEnvelope, TagField};
 use attenuo_audit::AuditError;
 use attenuo_core::DecisionRecord;
 
@@ -43,6 +43,12 @@ impl RecordSealer for RingSealer {
     fn open(&self, envelope: &RecordEnvelope) -> Result<DecisionRecord, AuditError> {
         let opened = self.ring.open_record(envelope);
         opened.map_err(|e| not_opened(&self.ring, envelope, e))
+    }
+
+    fn record_tags(&self, field: TagField, value: &str) -> Result<Vec<String>, AuditError> {
+        self.ring
+            .lookup_tags(field, value, true)
+            .map_err(|e| fault(self.ring.tenant(), "a search of the audit log by tag", e))
     }
 }
 
