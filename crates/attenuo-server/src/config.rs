@@ -20,6 +20,7 @@ use serde_json::Value;
 
 mod console_oidc;
 mod encryption;
+mod gcp_kms;
 mod overrides;
 mod store;
 mod tenancy;
@@ -33,6 +34,7 @@ pub use encryption::{
     EncryptionBackend, EncryptionSection, EncryptionVaultSection, DEFAULT_DEK_MAX_AGE_SECONDS,
     DEFAULT_INDEX_KEY_MAX_AGE_SECONDS, DEK_MAX_AGE_RANGE, INDEX_KEY_MAX_AGE_RANGE, MIN_CACHED_KEYS,
 };
+pub use gcp_kms::{GcpCredentials, GcpKmsSignerSection, GcpProtectionLevel, TokenSigning};
 pub use overrides::{EnvOverride, OVERRIDE_PREFIX};
 pub use store::{
     StoreBackend, StoreReplication, StoreRollbackReference, StoreSection, StoreTls,
@@ -1004,6 +1006,10 @@ pub struct IssuerSection {
     /// this host (ADR-0035). Exclusive with `private_key_pem_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<VaultSignerSection>,
+    /// `[issuer.gcp_kms]`: the signing key is held by Google Cloud KMS (ADR-0041). Exclusive
+    /// with `private_key_pem_path` and `[issuer.vault]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_kms: Option<GcpKmsSignerSection>,
 }
 
 /// `[issuer.vault]`: sign with an Ed25519 key of HashiCorp Vault's Transit secrets engine
@@ -1200,6 +1206,7 @@ impl Default for IssuerSection {
             private_key_pem_path: None,
             previous_key_paths: Vec::new(),
             vault: None,
+            gcp_kms: None,
         }
     }
 }
@@ -4563,9 +4570,10 @@ fn toml_place(text: &str, at: usize) -> String {
 
 /// A digest of each top-level section of a config, but `[[agents]]`, `[[peps]]`,
 /// `[[admin.operators]]` and the keys of `[issuer]` (`private_key_pem_path`,
-/// `previous_key_paths`, `[issuer.vault]`), which have reloads of their own: what `POST /admin/agents/reload`
-/// and `POST /admin/keys/reload` compare the file with, to say which sections differ from the
-/// ones in force and so need a restart. Only digests are kept, no value of the config.
+/// `previous_key_paths`, `[issuer.vault]`, `[issuer.gcp_kms]`), which have reloads of their own:
+/// what `POST /admin/agents/reload` and `POST /admin/keys/reload` compare the file with, to say
+/// which sections differ from the ones in force and so need a restart. Only digests are kept,
+/// no value of the config.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct SectionDigests(BTreeMap<String, [u8; 32]>);
 
@@ -4626,6 +4634,7 @@ impl Config {
                     issuer.remove("private_key_pem_path");
                     issuer.remove("previous_key_paths");
                     issuer.remove("vault");
+                    issuer.remove("gcp_kms");
                 }
             }
             let name = if v.is_array() {

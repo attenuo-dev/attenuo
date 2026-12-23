@@ -167,9 +167,9 @@ pub const NONE: &str = "none";
 /// drift.
 pub const UNREADABLE: &str = "unreadable";
 
-/// The digest of a set this node did not read (the keys of `[issuer.vault]` and of
-/// `[tenancy.vault]`, between takeovers: reading them connects to Vault; and any set a report
-/// did not read within 5 s).
+/// The digest of a set this node did not read (the keys of `[issuer.vault]`, `[issuer.gcp_kms]`
+/// and `[tenancy.vault]`, between takeovers: reading them connects to the key service; and any
+/// set a report did not read within 5 s).
 pub const UNCHECKED: &str = "unchecked";
 
 /// The digests of the file sets, by set.
@@ -866,7 +866,7 @@ pub(crate) fn own_certificate(state: &AppState) -> Option<String> {
 pub(crate) struct OnDisk {
     pub(crate) digests: Digests,
     /// The checkpoint keys the `[issuer]` key files list; the keys in memory when the `keys`
-    /// digest is [`UNCHECKED`] (the keys of `[issuer.vault]`, key files not read in time) or
+    /// digest is [`UNCHECKED`] (the keys of an external signer, key files not read in time) or
     /// there is no config file.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     pub(crate) keys: attenuo_audit::CheckpointKeys,
@@ -1050,8 +1050,8 @@ impl Found {
 
 /// Read this node's files as the reloads do, and put nothing in force. A set the server
 /// cannot reload (no config file, no `policy.policies_path`, no `[server.tls]`) has its
-/// digest in memory: nothing can change it. The keys of an `[issuer.vault]` are
-/// [`UNCHECKED`] (reading them connects to Vault), and so is a set whose files were not read
+/// digest in memory: nothing can change it. The keys of an external signer are
+/// [`UNCHECKED`] (reading them connects to it), and so is a set whose files were not read
 /// within [`REPORT_READ_LIMIT`]: it holds up no other set, and [`OnDisk::unread`] names it.
 ///
 /// # Errors
@@ -1125,7 +1125,7 @@ async fn policies_on_disk(state: &Arc<AppState>) -> Result<Found, String> {
 /// The sets of [`on_disk`] that the config file gives (the keys, the operators, the console's
 /// role mappings, the agents and PEPs), nothing without one; and the checkpoint keys its key
 /// files list, those in memory when they were not read (as the platform chain's:
-/// [`check_in_force_with`]): the keys of `[issuer.vault]`, and key files that are late.
+/// [`check_in_force_with`]): the keys of an external signer, and key files that are late.
 async fn config_on_disk(
     state: &Arc<AppState>,
 ) -> Result<(Found, attenuo_audit::CheckpointKeys), String> {
@@ -1156,8 +1156,9 @@ async fn config_on_disk(
     let (file, _) = crate::config::Config::reparse_with_overrides(&text, std::env::vars_os())
         .map_err(|e| format!("keys: {e:#}"))?;
     // Keys: as the keys reload reads them.
-    let key_files = match (&file.issuer.vault, &file.issuer.private_key_pem_path) {
-        // Reading the keys of a Vault issuer connects to Vault: not between takeovers.
+    let external = crate::external_signer::ExternalKey::of(&file.issuer);
+    let key_files = match (external, &file.issuer.private_key_pem_path) {
+        // Reading the keys of an external signer connects to it: not between takeovers.
         (Some(_), _) => None,
         (None, Some(signing)) => Some((signing.clone(), file.issuer.previous_key_paths.clone())),
         (None, None) => {
@@ -4603,6 +4604,39 @@ mod tests {
         crate::tenancy::platform::install(&audit, &other).unwrap();
         assert_eq!(platform_keys_in_memory(&audit), keys_digest(&other));
         assert_ne!(keys_digest(&other), keys_digest(&keys));
+    }
+
+    /// The file's key is held by a key service: the report of the files does not ask for it, as
+    /// that opens a connection. It is `unchecked`, not the digest in force, so a
+    /// node whose file names another source does not pass for one that agrees.
+    #[tokio::test]
+    async fn on_disk_a_key_of_an_external_signer_is_unchecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("attenuo.toml");
+        let file = |issuer: &str| {
+            let policies = dir.path().join("policies.cedar");
+            std::fs::write(&policies, "").unwrap();
+            let policies = policies.display();
+            let text = format!("[policy]\npolicies_path = \"{policies}\"\n[issuer]\n{issuer}");
+            std::fs::write(&path, text).unwrap();
+        };
+        let key = dir.path().join("k.pem");
+        file(&format!("private_key_pem_path = \"{}\"\n", key.display()));
+        let config = crate::config::Config::load(&path).unwrap();
+        let state = Arc::new(AppState::from_config(&config).unwrap());
+        let read = on_disk(&state).await.unwrap().digests;
+        assert_eq!(read.0.get("keys"), in_memory(&state).0.get("keys"));
+        for section in [
+            "[issuer.gcp_kms]\nkey = \"projects/p/locations/global/keyRings/r/cryptoKeys/k\"\n\
+             key_version = 1\nexpected_kids = []\ntoken_signing = \"direct\"\n\
+             max_signatures_per_second = 50\ncredentials = \"metadata\"\n",
+            "[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\nkey_version = 1\n\
+             expected_kids = []\n",
+        ] {
+            file(section);
+            let read = on_disk(&state).await.unwrap().digests;
+            assert_eq!(read.0["keys"], UNCHECKED, "{section}");
+        }
     }
 
     /// On disk, a Vault key is not read: `unchecked` with a pin (reading it connects to Vault),

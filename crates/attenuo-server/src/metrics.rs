@@ -493,8 +493,8 @@ pub struct Metrics {
     spiffe_bundle_fetches: [AtomicU64; 3],
     /// The bundle sources of the lists, read at a render for the age and unusable gauges.
     spiffe_bundle_sources: crate::client_spiffe::StatusList,
-    /// An external signer (`[issuer.vault]`, ADR-0035): signatures asked for, by result (`ok`
-    /// then [`attenuo_token::SignerErrorKind::ALL`]), and the time each took, retries
+    /// An external signer (`[issuer.vault]`, `[issuer.gcp_kms]`): signatures asked for, by result
+    /// (`ok` then [`attenuo_token::SignerErrorKind::ALL`]), and the time each took, retries
     /// included.
     signer_requests: [AtomicU64; 1 + attenuo_token::SignerErrorKind::ALL.len()],
     signer_duration: Histogram,
@@ -521,6 +521,9 @@ pub struct Metrics {
     /// What `/readyz` last showed for the signer (0 nothing, 1 ok, 2 failing), so that it
     /// logs a change and not every probe.
     signer_shown: std::sync::atomic::AtomicU8,
+    /// The access tokens of the external signers in use, for `/readyz`: one, or two while a keys
+    /// reload puts another in its place. A signer that is dropped takes its own along.
+    signer_credentials: Mutex<Vec<std::sync::Weak<crate::cloud::gcp::token::TokenProvider>>>,
 }
 
 /// The `kind` labels of `undo_failed_total`: what the undo that failed was for
@@ -647,6 +650,7 @@ impl Default for Metrics {
             console_tenant_share_refusals: AtomicU64::new(0),
             signer_last: Default::default(),
             signer_shown: std::sync::atomic::AtomicU8::new(0),
+            signer_credentials: Mutex::default(),
         }
     }
 }
@@ -1217,6 +1221,36 @@ impl Metrics {
             1 => Some(false),
             _ => Some(true),
         }
+    }
+
+    /// Show the state of `tokens` in `/readyz` for as long as its signer lives.
+    pub(crate) fn watch_signer_credentials(
+        &self,
+        tokens: &Arc<crate::cloud::gcp::token::TokenProvider>,
+    ) {
+        let mut watched = self
+            .signer_credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        watched.retain(|t| t.strong_count() > 0);
+        watched.push(Arc::downgrade(tokens));
+    }
+
+    /// The state of the access token the external signer signs in with, `None` when no signer
+    /// has one. With two (while a keys reload runs), the worse one.
+    pub(crate) fn signer_credentials(&self) -> Option<crate::cloud::refresh::CredentialStatus> {
+        use crate::cloud::refresh::CredentialStatus as S;
+        self.signer_credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .map(|tokens| tokens.status())
+            .max_by_key(|status| match status {
+                S::Ok => 0,
+                S::Expiring => 1,
+                S::Failing => 2,
+            })
     }
 
     /// Read the leadership counters of this node at every render.
@@ -2186,9 +2220,9 @@ impl Metrics {
         header_lines(
             &mut out,
             "signer_requests_total",
-            "Signatures asked of the external signer that holds the issuer key ([issuer.vault]), \
-             by result: ok, unavailable, timeout, denied, throttled, bad_response, \
-             bad_signature. Always zero with a key file.",
+            "Signatures asked of the external signer that holds the issuer key ([issuer.vault], \
+             [issuer.gcp_kms]), by result: ok, unavailable, timeout, denied, throttled, \
+             bad_response, bad_signature. Always zero with a key file.",
             "counter",
         );
         let results = std::iter::once("ok").chain(
@@ -2223,9 +2257,10 @@ impl Metrics {
         header_lines(
             &mut out,
             "signer_rate_limited_total",
-            "Signatures the external signer's limit ([issuer.vault] max_signatures_per_second) \
-             held back, by class: token (refused at once) and audit (no slot came before the \
-             signature's deadline, or too late for the answer). Always zero without the limit.",
+            "Signatures the external signer's limit ([issuer.vault] or [issuer.gcp_kms] \
+             max_signatures_per_second) held back, by class: token (refused at once) and audit \
+             (no slot came before the signature's deadline, or too late for the answer). Always \
+             zero without the limit.",
             "counter",
         );
         for class in attenuo_token::SignatureClass::ALL {

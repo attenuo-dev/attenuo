@@ -3,7 +3,7 @@
 
 /// The versions the config asks for.
 pub(crate) enum Wanted<V> {
-    /// The version the service calls its latest.
+    /// The version the service calls its latest ([`Listing::latest`]).
     Latest,
     /// These versions; the first one signs.
     Named(Vec<V>),
@@ -20,7 +20,9 @@ pub(crate) struct KeyVersion<V> {
 
 /// The versions of the key the backend reported, and its latest.
 pub(crate) struct Listing<V> {
-    pub(super) latest: V,
+    /// The version the service calls its latest, or `None` when it has no such notion (a key
+    /// of an HSM). [`Wanted::Latest`] is then refused: nothing here picks one for it.
+    pub(super) latest: Option<V>,
     pub(super) versions: Vec<KeyVersion<V>>,
 }
 
@@ -92,7 +94,7 @@ pub(super) fn pin<V: Clone + Eq>(
         return Err(PinRefusal::NoExpectedKids);
     }
     let want = match wanted {
-        Wanted::Latest => Some(&listing.latest),
+        Wanted::Latest => listing.latest.as_ref(),
         Wanted::Named(versions) => versions.first(),
     };
     let Some(signing) = listing.versions.iter().find(|v| Some(&v.version) == want) else {
@@ -140,7 +142,7 @@ mod tests {
                 public_key: key(u8::try_from(version).unwrap()),
             })
             .collect();
-        let latest = versions.last().unwrap().version;
+        let latest = versions.last().map(|v| v.version);
         Listing { latest, versions }
     }
 
@@ -177,6 +179,24 @@ mod tests {
         assert_eq!(versions(pinned.others()), [3]);
         assert_eq!(versions(pinned.ignored()), [2]);
         assert_eq!(pinned.missing(), kids(&[9]));
+    }
+
+    /// A service with no latest version does not get one picked for it, not even when it lists
+    /// one version alone; a version asked for by name is found all the same.
+    #[test]
+    fn no_latest_version_is_made_up() {
+        let one = Listing {
+            latest: None,
+            ..listed(&[1])
+        };
+        assert!(matches!(
+            pin(&Wanted::Latest, &kids(&[1]), &one),
+            Err(PinRefusal::NotListed)
+        ));
+        let Ok(pinned) = pin(&Wanted::Named(vec![1]), &kids(&[1]), &one) else {
+            panic!("version 1 is listed and expected");
+        };
+        assert_eq!(pinned.signing().version, 1);
     }
 
     /// No other module can make a [`Pinned`] or change one: the compiler refuses it while the

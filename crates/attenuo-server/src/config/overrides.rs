@@ -25,6 +25,9 @@
 //! - `[tenancy]` keys are refused, also when the file has the section: which tenants exist,
 //!   where their keys are and which hosts their URLs may reach are set in the file, where a
 //!   review sees them.
+//! - `[issuer.gcp_kms]` keys are refused, also when the file has the section: which key signs,
+//!   which keys are trusted and where the access token is sent are set in the file, where a
+//!   review sees them.
 //! - `[encryption]` keys are refused, also when the file has the section: where the key that
 //!   wraps the stored data's keys is, and how long its keys are used, are set in the file.
 //! - Anything else is an error that stops the server and names the variable, never its value:
@@ -203,6 +206,17 @@ fn resolve(schema: &Json, variable: &str) -> Result<Target, String> {
         return Err(
             "[server.tls] keys cannot be set from the environment: the listener's TLS \
              settings are set in the config file, where a review sees them"
+                .into(),
+        );
+    }
+    if segments.len() >= 2
+        && segments[0].eq_ignore_ascii_case("issuer")
+        && segments[1].eq_ignore_ascii_case("gcp_kms")
+    {
+        return Err(
+            "[issuer.gcp_kms] keys cannot be set from the environment: which key signs, which \
+             keys are trusted and where the access token is sent are set in the config file, \
+             where a review sees them"
                 .into(),
         );
     }
@@ -925,6 +939,27 @@ mod tests {
             cfg.encryption.expect("the section").key_path,
             Some("/run/kek".into())
         );
+    }
+
+    #[test]
+    fn keys_of_google_cloud_kms_are_refused_even_when_the_file_has_the_section() {
+        const KMS: &str =
+            "[issuer.gcp_kms]\nkey = \"projects/p/locations/global/keyRings/r/cryptoKeys/k\"\n\
+            key_version = 1\nexpected_kids = []\ntoken_signing = \"direct\"\n\
+            max_signatures_per_second = 50\ncredentials = \"metadata\"\n";
+        for (toml, var) in [
+            (KMS, "ATTENUO__ISSUER__GCP_KMS__KEY"),
+            (KMS, "attenuo__issuer__gcp_kms__endpoint"),
+            ("", "ATTENUO__ISSUER__GCP_KMS__KEY_VERSION"),
+        ] {
+            let e = load(toml, &[(var, "2")]).unwrap_err().to_string();
+            assert!(
+                e.contains("[issuer.gcp_kms] keys cannot be set from the environment"),
+                "{e}"
+            );
+        }
+        let (cfg, applied) = load(KMS, &[]).unwrap();
+        assert!(cfg.issuer.gcp_kms.is_some() && applied.is_empty());
     }
 
     #[test]

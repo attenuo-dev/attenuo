@@ -3143,6 +3143,13 @@ pub async fn reload_agents(
                 .to_string(),
         );
     }
+    if in_file.gcp_kms != in_force.gcp_kms {
+        warnings.push(
+            "the file's [issuer.gcp_kms] differs from the one in force: run a keys reload \
+             (POST /admin/keys/reload, attenuo admin key reload) to apply it"
+                .to_string(),
+        );
+    }
     for w in warnings.iter().chain(&restart_warnings) {
         tracing::warn!(warning = ?w, "agents reload");
     }

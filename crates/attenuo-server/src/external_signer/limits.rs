@@ -1,0 +1,71 @@
+//! The checks of a signer's config section that every key service shares: the `kid`s that may
+//! be trusted, the longest wait for one signature, and the rate limit. `at` is the section, for
+//! the messages.
+
+use std::time::Duration;
+
+use super::core::{max_wait, BACKOFF_MAX_MS, MAX_WAIT_MS};
+use super::limiter::MIN_RATE;
+
+/// Most `max_attempts`.
+const MAX_ATTEMPTS: u32 = 5;
+/// Most `expected_kids`.
+const MAX_EXPECTED_KIDS: usize = 64;
+
+/// Whether each of `kids` is a `kid`, none is there twice, and there are not too many. An empty
+/// list passes: the refusal of one needs the key's own `kid`, which is read later.
+pub(super) fn check_expected_kids(at: &str, kids: &[String]) -> anyhow::Result<()> {
+    if kids.len() > MAX_EXPECTED_KIDS {
+        anyhow::bail!("{at} expected_kids lists more than {MAX_EXPECTED_KIDS} kids");
+    }
+    for (i, kid) in kids.iter().enumerate() {
+        let kid_ok = kid.len() == 22
+            && kid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if !kid_ok {
+            anyhow::bail!(
+                "{at} expected_kids[{i}] is not a kid: 22 characters of base64url, as the JWKS \
+                 and the startup log show it"
+            );
+        }
+        if kids[..i].contains(kid) {
+            anyhow::bail!("{at} expected_kids lists `{kid}` twice");
+        }
+    }
+    Ok(())
+}
+
+/// Whether one signature waits at most [`MAX_WAIT_MS`] in all, and is asked for at all.
+pub(super) fn check_wait(at: &str, timeout_ms: u64, max_attempts: u32) -> anyhow::Result<()> {
+    if timeout_ms == 0 {
+        anyhow::bail!("{at} timeout_ms must be at least 1");
+    }
+    if max_attempts == 0 || max_attempts > MAX_ATTEMPTS {
+        anyhow::bail!("{at} max_attempts must be 1 to {MAX_ATTEMPTS}");
+    }
+    let wait = max_wait(timeout_ms, max_attempts);
+    if wait > Duration::from_millis(MAX_WAIT_MS) {
+        anyhow::bail!(
+            "{at}: one signature could wait {} ms (timeout_ms {timeout_ms} x max_attempts \
+             {max_attempts}, plus up to {BACKOFF_MAX_MS} ms between attempts), more than \
+             {MAX_WAIT_MS} ms. An audit checkpoint is signed while the audit writer holds the \
+             database's write lock, and other writers (a lease revocation) wait for it up to \
+             the 5 s SQLite busy timeout; lower timeout_ms or max_attempts",
+            wait.as_millis(),
+        );
+    }
+    Ok(())
+}
+
+/// Whether a `max_signatures_per_second` that is set is high enough to start with.
+pub(super) fn check_rate(at: &str, rate: Option<u32>) -> anyhow::Result<()> {
+    if let Some(rate) = rate.filter(|r| *r < MIN_RATE) {
+        anyhow::bail!(
+            "{at} max_signatures_per_second is {rate}; it must be at least {MIN_RATE}, or be \
+             left out for no limit. Two a second are kept for the audit log, and a start alone \
+             signs three messages at once"
+        );
+    }
+    Ok(())
+}

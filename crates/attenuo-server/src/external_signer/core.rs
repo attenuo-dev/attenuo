@@ -20,7 +20,9 @@
 //! its own fail-fast window and probe, so that no failure of a token signature stops the audit
 //! log from being signed, or the reverse. A signature passes, in this order: the backend's
 //! message limit, the window of its class, the limiter ([`super::limiter`]) when there is one.
-//! What one of these refuses was never asked of the backend, so it opens no window.
+//! What one of these refuses was never asked of the backend, so it opens no window. Nor does a
+//! message that the backend itself refuses for its size: that is about the message and not about
+//! the service, and one caller's long token must not stop the others' tokens.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -63,7 +65,7 @@ pub(crate) trait Backend: Send + Sync + 'static {
     /// ([`ExternalSigner::is_deterministic`]).
     const DETERMINISTIC: bool;
     /// What names a version of the key.
-    type Version: Clone + Eq + tracing::Value + Send + Sync + 'static;
+    type Version: Clone + Eq + std::fmt::Debug + tracing::Value + Send + Sync + 'static;
 
     /// The versions of the key: every version the service lists, or the `wanted` ones when it
     /// lists none.
@@ -74,6 +76,9 @@ pub(crate) trait Backend: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Listing<Self::Version>, SignerError>> + Send;
 
     /// One signature of `message` by `version`, asked once. [`Signer`] checks it.
+    ///
+    /// [`SignerErrorKind::MessageTooLarge`] is for a service that refuses the message for its
+    /// size, where [`Backend::max_message`] could not say so before.
     fn sign_once(
         &self,
         version: &Self::Version,
@@ -689,6 +694,18 @@ impl<B: Backend> ExternalSigner for Signer<B> {
                 ));
             }
         }
+        if let Err(e) = &result {
+            if e.kind == SignerErrorKind::MessageTooLarge {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    key = %self.label,
+                    class = class.label(),
+                    error = %e.detail,
+                    "the key service refused a message for its size"
+                );
+                return result;
+            }
+        }
         let took = time.now().saturating_duration_since(started);
         self.done(class, result, took)
     }
@@ -895,7 +912,7 @@ mod tests {
             )
             .unwrap();
             let listing = Listing {
-                latest: 1,
+                latest: Some(1),
                 versions: vec![KeyVersion {
                     version: 1,
                     public_key,
@@ -1054,6 +1071,30 @@ mod tests {
         // The longest message is signed.
         let longest = [0u8; LONGEST];
         assert!(f.signer.sign_class(Audit, &longest, None).is_ok());
+    }
+
+    /// The same when it is the service that refuses the message for its size: it was asked once,
+    /// no window opens or closes, and nothing counts as a failure of the service.
+    #[test]
+    fn a_message_the_service_refuses_for_its_size_opens_no_window() {
+        const SIZE: Answer = Answer::Fails(SignerErrorKind::MessageTooLarge);
+        for class in SignatureClass::ALL {
+            let f = Fixture::new(None, 5);
+            f.answer(&[SIZE]);
+            assert_eq!(f.sign(class), (Err(SignerErrorKind::MessageTooLarge), 1));
+            assert_eq!(f.metrics.signer_failing(class), None);
+            assert_eq!(f.counted(), 0);
+            assert_eq!(f.sign(class), (Ok(()), 1));
+            // As the probe it says nothing of the service either: the next one is the probe.
+            f.answer(&[DOWN; 5]);
+            assert_eq!(f.sign(class), (Err(SignerErrorKind::Unavailable), 5));
+            f.time.advance(FAIL_FAST);
+            f.answer(&[SIZE]);
+            assert_eq!(f.sign(class), (Err(SignerErrorKind::MessageTooLarge), 1));
+            assert_eq!(f.metrics.signer_failing(class), Some(true));
+            assert_eq!(f.sign(class), (Ok(()), 1));
+            assert_eq!(f.metrics.signer_failing(class), Some(false));
+        }
     }
 
     /// Every request takes a slot: a signature that is tried again stops when there is none
