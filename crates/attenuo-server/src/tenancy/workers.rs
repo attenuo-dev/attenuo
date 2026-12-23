@@ -409,6 +409,10 @@ fn reconcile_in(
         }
     }
     let before = map.clone();
+    let until = std::time::Instant::now()
+        + state
+            .reload_reads
+            .limit(EVERY_RECONCILE, crate::tenancy::reads::TENANTS_READ_LIMIT);
     for (name, entry) in &others.entries {
         if !picked(name) {
             continue;
@@ -428,7 +432,10 @@ fn reconcile_in(
         if !names_any && current.is_none() {
             continue;
         }
-        let files = match crate::tenancy::spec::read_checked(tenancy.directory(), spec) {
+        if unchanged(spec, current.as_deref()) {
+            continue;
+        }
+        let files = match read_in_time(state, tenancy, spec, until) {
             Ok(files) => files,
             Err(why) => {
                 tracing::warn!(
@@ -443,15 +450,11 @@ fn reconcile_in(
         let next = crate::tenancy::files::with_checked(Arc::new(files), || {
             next_workers(state, tenancy, spec, current.as_deref())
         });
-        match next {
-            None => {}
-            Some(w) if w.is_empty() => {
-                map.remove(name);
-                state.metrics.forget_tenant_workers(name, true, true);
-            }
-            Some(w) => {
-                map.insert(name.clone(), Arc::new(w));
-            }
+        if next.is_empty() {
+            map.remove(name);
+            state.metrics.forget_tenant_workers(name, true, true);
+        } else {
+            map.insert(name.clone(), Arc::new(next));
         }
     }
     {
@@ -566,8 +569,57 @@ async fn retry_held_every(
     }
 }
 
-/// The workers of `spec`'s tenant after this reconcile, from `current`: `None` when nothing
-/// changes. Each part whose key is the same is kept; each changed one is stopped and started
+/// Whether every worker the files of `spec` name runs in `current` with their settings, and no
+/// other: nothing changes, and no file has to be read.
+fn unchanged(spec: &TenantSpec, current: Option<&TenantWorkers>) -> bool {
+    let want = wanted(spec);
+    let keys_now = (
+        current.and_then(|c| c.approval.as_ref().and_then(Part::running_key)),
+        current.and_then(|c| c.lease.as_ref().and_then(Part::running_key)),
+        current.and_then(|c| c.export.as_ref().and_then(Part::running_key)),
+    );
+    (want.approval, want.lease, want.export) == keys_now
+}
+
+/// The name of the reads of one reconcile together, for a test's limit.
+const EVERY_RECONCILE: &str = "the files for the notifiers and sinks of every tenant";
+
+/// The files of the tenant of `spec` as its tenants reload checked them, within the limit of a
+/// tenant's read ([`crate::tenancy::reads`]) and not past `until`: the reconcile holds the lock
+/// of the change it follows.
+fn read_in_time(
+    state: &AppState,
+    tenancy: &Arc<crate::tenancy::Tenancy>,
+    spec: &Arc<TenantSpec>,
+    until: std::time::Instant,
+) -> Result<crate::tenancy::files::CheckedFiles, String> {
+    let left = until.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return Err("no time was left for them after the files of other tenants".into());
+    }
+    let what = crate::reload_reads::of_tenant(spec.id.as_str());
+    let (t, s) = (Arc::clone(tenancy), Arc::clone(spec));
+    #[cfg(test)]
+    let (hook, reading) = (
+        tenancy
+            .before_files_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        what.clone(),
+    );
+    let limit = crate::tenancy::reads::TENANT_READ_LIMIT.min(left);
+    state.reload_reads.within_blocking(&what, limit, move || {
+        #[cfg(test)]
+        if let Some(h) = hook {
+            h(&reading);
+        }
+        crate::tenancy::spec::read_checked(t.directory(), &s)
+    })?
+}
+
+/// The workers of `spec`'s tenant after this reconcile, from `current`, when they are
+/// not [`unchanged`]. Each part whose key is the same is kept; each changed one is stopped and started
 /// again; each the file no longer names is stopped. A notifier that fails to start is held
 /// (it stores its notices and delivers nothing) and an export sink that fails is left out;
 /// either is tried again at the next reconcile, a held notifier also by [`retry_held`].
@@ -576,16 +628,8 @@ fn next_workers(
     tenancy: &crate::tenancy::Tenancy,
     spec: &TenantSpec,
     current: Option<&TenantWorkers>,
-) -> Option<TenantWorkers> {
+) -> TenantWorkers {
     let want = wanted(spec);
-    let keys_now = (
-        current.and_then(|c| c.approval.as_ref().and_then(Part::running_key)),
-        current.and_then(|c| c.lease.as_ref().and_then(Part::running_key)),
-        current.and_then(|c| c.export.as_ref().and_then(Part::running_key)),
-    );
-    if (want.approval, want.lease, want.export) == keys_now {
-        return None;
-    }
     let id = spec.id.clone();
     let name = id.as_str().to_owned();
     // The handles of a tenant are the same whichever state holds them; the log the export
@@ -792,7 +836,7 @@ fn next_workers(
             },
         });
     }
-    Some(w)
+    w
 }
 
 /// What a tenant's notifier starts with besides its section: its secret from `secret_path`

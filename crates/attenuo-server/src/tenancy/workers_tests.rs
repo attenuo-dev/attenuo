@@ -937,6 +937,55 @@ async fn a_retry_of_held_notifiers_reads_the_held_tenants_alone_and_waits_longer
     ));
 }
 
+/// The reads of a reconcile have limits: a tenant whose files hang keeps the notifier it runs,
+/// and the reload that changed it ends; one whose settings are the ones that run is not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reconcile_does_not_wait_for_files_that_hang() {
+    let (hook, other) = (Hook::new().await, Hook::new().await);
+    let f = fixture();
+    tenant_notify(&f, "alpha", Some(&hook.url), None);
+    let (_app, state) = f.server();
+    let alpha = TenantId::parse("alpha").unwrap();
+    let before = crate::tenancy::workers::of(&state, &alpha).unwrap();
+    // The tenants reload reads the files once, and then the reconcile does.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (held, reads) = (Mutex::new(held), AtomicUsize::new(0));
+    let hold: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+        if name.contains("tenant `alpha`") && reads.fetch_add(1, Ordering::SeqCst) == 1 {
+            let _ = held.lock().unwrap().recv();
+        }
+    });
+    *state.tenancy().unwrap().before_files_read.lock().unwrap() = Some(hold);
+    state
+        .reload_reads
+        .set_limit("tenant `alpha`", Duration::from_millis(500));
+    f.edit_tenant("alpha", |t| t.replace(&hook.url, &other.url));
+    let reload = || {
+        let state = Arc::clone(&state);
+        async move {
+            let done = crate::tenancy::admin::reload_tenants(
+                axum::extract::State(state),
+                axum::Extension(crate::operators::AdminIdentity::legacy()),
+            );
+            let done = tokio::time::timeout(Duration::from_secs(20), done).await;
+            done.expect("the reload waits for files that hang")
+                .unwrap()
+                .0
+        }
+    };
+    let answer = reload().await;
+    assert_eq!(answer["changes"]["changed"], json!(["alpha"]), "{answer}");
+    let now = crate::tenancy::workers::of(&state, &alpha).unwrap();
+    assert!(Arc::ptr_eq(&before, &now), "it runs as it did");
+    drop(release);
+    reload().await;
+    let now = crate::tenancy::workers::of(&state, &alpha).unwrap();
+    assert!(
+        !Arc::ptr_eq(&before, &now),
+        "the next reload puts it in line"
+    );
+}
+
 /// The timer of the retries starts a held notifier once its wait is over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_retry_timer_starts_a_held_notifier() {

@@ -600,6 +600,7 @@ async fn a_guard_reload_refuses_what_the_guard_may_not_hold() {
         "added": ["platform:no-read"],
         "removed": ["platform:no-delete", "platform:no-push"],
         "stopped": [],
+        "not_checked": [],
     });
     assert_eq!(answer["added"], json!(["platform:no-read"]), "{answer}");
     assert_eq!(
@@ -1946,8 +1947,8 @@ async fn a_guard_file_that_hangs_changes_nothing_and_frees_both_locks() {
 }
 
 /// A guard reload checks each tenant with the new guard from its files: a tenant whose files
-/// do not answer is stopped and named, for no state of it can be built with that guard, and
-/// the new guard is in force for the others.
+/// do not answer is named apart from those the guard does not fit, answers nothing until its
+/// files do, and is then checked with the guard in force; the others have it at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenant_whose_files_hang_does_not_hold_a_guard_reload() {
     let f = Fixture::new(Some(GUARD));
@@ -1960,9 +1961,27 @@ async fn a_tenant_whose_files_hang_does_not_hold_a_guard_reload() {
     let release = hold_reads(&state, "tenant `alpha`", "the files of tenant `alpha`");
     let answer = in_time(reload_guard(&state)).await.unwrap();
     assert_eq!(answer["complete"], false, "{answer}");
-    let stopped = answer["stopped"].as_array().unwrap();
-    assert_eq!(stopped.len(), 1, "{answer}");
-    assert_eq!(stopped[0]["tenant"], "alpha", "{answer}");
+    assert_eq!(answer["stopped"], json!([]), "{answer}");
+    let not_checked = answer["not_checked"].as_array().unwrap();
+    assert_eq!(not_checked.len(), 1, "{answer}");
+    assert_eq!(not_checked[0]["tenant"], "alpha", "{answer}");
+    let why = not_checked[0]["reason"].as_str().unwrap();
+    assert!(why.contains("reading its files: not done within"), "{why}");
+    let default = tenant(&state, "default").await;
+    let last = records_of(&default, crate::tenancy::guard::RELOAD_TOOL).pop();
+    let args = json!({
+        "path": f.guard_file(),
+        "sha256": answer["sha256"],
+        "policy_ids": answer["policy_ids"],
+        "added": answer["added"],
+        "removed": answer["removed"],
+        "stopped": [],
+        "not_checked": ["alpha"],
+    });
+    assert_eq!(
+        last.unwrap().arguments_digest,
+        args_digest(crate::tenancy::guard::RELOAD_TOOL, args)
+    );
     let guard = state.tenants().guard();
     let beta = tenant(&state, "beta").await;
     assert!(crate::tenant::same_guard(
@@ -1988,8 +2007,12 @@ async fn a_tenants_policy_reload_whose_read_hangs_changes_nothing() {
     )
     .unwrap();
     // The reload reads the tenant's files three times: the size of the policy file, the
-    // digests, and all of them to build the engine.
-    for held in 0..3 {
+    // digests, and all of them to build the engine. When they do not load, it reads the digests
+    // and the size once more before it says why.
+    for held in 0..5 {
+        if held == 3 {
+            std::fs::write(f.policy_file("alpha"), "this is not a policy").unwrap();
+        }
         let reads = std::sync::atomic::AtomicUsize::new(0);
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let wait = std::sync::Mutex::new(wait);
@@ -2011,5 +2034,208 @@ async fn a_tenants_policy_reload_whose_read_hangs_changes_nothing() {
         assert!(Arc::ptr_eq(&alpha, &tenant(&state, "alpha").await));
         drop(release);
     }
+    *state.tenancy().unwrap().before_files_read.lock().unwrap() = None;
+    let err = reload_tenant(&state, "alpha").await.unwrap_err();
+    assert_eq!(err.stable_code(), "policy_invalid", "{}", err.detail);
+    let good = format!("{}// changed\n", policy("alpha"));
+    std::fs::write(f.policy_file("alpha"), good).unwrap();
     in_time(reload_tenant(&state, "alpha")).await.unwrap();
+}
+
+/// Run `hook` before each check of what a tenant's files gave.
+fn before_checks(state: &AppState, hook: impl Fn(&str) + Send + Sync + 'static) {
+    *state.tenancy().unwrap().before_files_check.lock().unwrap() = Some(Arc::new(hook));
+}
+
+/// The limits are of the reads: a tenant whose policies take longer to validate than its files
+/// may take to be read, and than all the files may, is late for no reload, and neither are the
+/// tenants that wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_that_takes_long_makes_no_tenant_late() {
+    let f = Fixture::new(Some(
+        "@id(\"none\")\nforbid (principal, action, resource) when { false };",
+    ));
+    let (_, state) = f.server();
+    rename(&f, "alpha", "Alpha 2");
+    rename(&f, "beta", "Beta 2");
+    let limit = std::time::Duration::from_millis(500);
+    state.reload_reads.set_limit("the files of", limit);
+    before_checks(&state, move |_| std::thread::sleep(limit * 2));
+    let answer = in_time(reload_tenants(&state)).await;
+    assert!(refused(&answer).is_empty(), "{answer}");
+    assert_eq!(display_name(&state, "alpha").as_deref(), Some("Alpha 2"));
+    assert_eq!(display_name(&state, "beta").as_deref(), Some("Beta 2"));
+    let answer = in_time(reload_guard(&state)).await.unwrap();
+    assert_eq!(answer["complete"], true, "{answer}");
+    std::fs::write(
+        f.policy_file("alpha"),
+        format!("{}// changed\n", policy("alpha")),
+    )
+    .unwrap();
+    in_time(reload_tenant(&state, "alpha")).await.unwrap();
+    // One that hangs is late all the same, and the other is checked after the time is up.
+    let _release = hold_reads(&state, "tenant `alpha`", "the files of");
+    let answer = in_time(reload_tenants(&state)).await;
+    assert_eq!(refused(&answer), ["alpha"], "{answer}");
+}
+
+/// The names of `count` tenants, in order.
+fn many(count: usize) -> Vec<String> {
+    (0..count).map(|i| format!("t{i:03}")).collect()
+}
+
+/// At most [`READS_AT_ONCE`](crate::tenancy::reads::READS_AT_ONCE) tenants' files are read, or
+/// held to be checked, at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn few_tenants_files_are_read_at_once() {
+    use crate::tenancy::reads::{each, Total, READS_AT_ONCE};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    let (reading, held, most_read, most_held) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (r, h, mr, mh) = (
+        Arc::clone(&reading),
+        Arc::clone(&held),
+        Arc::clone(&most_read),
+        Arc::clone(&most_held),
+    );
+    let done = Arc::clone(&held);
+    let read = move |_: &str| {
+        mr.fetch_max(r.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        mh.fetch_max(h.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        r.fetch_sub(1, Ordering::SeqCst);
+    };
+    let check = move |_: &str, ()| {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        done.fetch_sub(1, Ordering::SeqCst);
+    };
+    let answers = in_time(each(&state, Total::start(&state), many(70), read, check)).await;
+    assert_eq!(answers.len(), 70);
+    assert!(answers.values().all(Result::is_ok));
+    let most = most_read.load(Ordering::SeqCst);
+    assert!((2..=READS_AT_ONCE).contains(&most), "{most} read at once");
+    let most = most_held.load(Ordering::SeqCst);
+    assert!(most <= READS_AT_ONCE, "{most} held at once");
+}
+
+/// The time for all the tenants' files begins with the list of the directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_list_of_the_directory_is_part_of_the_time_of_all() {
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    let ms = std::time::Duration::from_millis;
+    state
+        .reload_reads
+        .set_limit("the files of every tenant", ms(1_000));
+    let hook: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+        let takes = if name == crate::tenancy::reads::DIRECTORY {
+            900
+        } else {
+            500
+        };
+        std::thread::sleep(ms(takes));
+    });
+    *state.tenancy().unwrap().before_files_read.lock().unwrap() = Some(hook);
+    let answer = in_time(reload_tenants(&state)).await;
+    assert_eq!(refused(&answer), ["alpha", "beta"], "{answer}");
+}
+
+/// Where the files of many tenants are slow, the ones a reading has no time for are the first
+/// of the next: a tenant whose files are fine is read within a few reloads, wherever its name
+/// comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tenants_left_out_come_first_the_next_time() {
+    use crate::tenancy::reads::{each, Total};
+    let ms = std::time::Duration::from_millis;
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    state.reload_reads.set_limits(&[
+        ("the files of tenant `", ms(100)),
+        ("the files of every tenant", ms(250)),
+    ]);
+    let mut names = many(60);
+    names.push("zeta".into());
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let read = move |name: &str| {
+            if name != "zeta" {
+                std::thread::sleep(ms(400));
+            }
+        };
+        let total = Total::start(&state);
+        let answers = in_time(each(&state, total, names.clone(), read, |_, ()| ())).await;
+        assert_eq!(answers.len(), 61);
+        if answers["zeta"].is_ok() {
+            break;
+        }
+        assert!(tries < 8, "never read: {:?}", answers["zeta"]);
+        // The slow reads end before the next reload.
+        tokio::time::sleep(ms(600)).await;
+    }
+    assert!(tries > 1, "the first reading had time for all");
+}
+
+/// A request to a tenant whose files hang is answered `404 tenant_unknown` within the limit of
+/// a tenant's read, on every route, and so are the next ones; the other tenants are served
+/// meanwhile, and the tenant again once its files answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_to_a_tenant_whose_files_hang_is_answered() {
+    let f = Fixture::new(None);
+    let (app, state) = f.server();
+    let release = hold_reads(&state, "routes of `alpha`", "routes of `alpha`");
+    let ask = |method: &'static str, path: &'static str| {
+        let request = Request::builder().method(method).uri(path);
+        let request = request.body(Body::empty()).unwrap();
+        let app = app.clone();
+        async move {
+            let answer = in_time(app.oneshot(request)).await.unwrap();
+            let status = answer.status();
+            let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await;
+            let body: Value = serde_json::from_slice(&body.unwrap()).unwrap_or_default();
+            (status, body["code"].clone())
+        }
+    };
+    let gone = (StatusCode::NOT_FOUND, json!("tenant_unknown"));
+    let routes = [
+        ("GET", "/t/alpha/.well-known/jwks.json"),
+        ("POST", "/t/alpha/access/v1/evaluation"),
+        ("POST", "/t/alpha/token"),
+        ("POST", "/t/alpha/introspect"),
+        ("POST", "/t/alpha/mcp/github"),
+    ];
+    // All at once, so that some wait for the build another began.
+    let asked = routes.map(|(method, path)| (tokio::spawn(ask(method, path)), path));
+    for (answer, path) in asked {
+        assert_eq!(answer.await.unwrap(), gone, "{path}");
+    }
+    let (status, _) = ask("GET", "/t/beta/.well-known/jwks.json").await;
+    assert_eq!(status, StatusCode::OK);
+    drop(release);
+    // Built again after its wait, or at once after a tenants reload.
+    let answer = in_time(reload_tenants(&state)).await;
+    assert!(refused(&answer).is_empty(), "{answer}");
+    let (status, _) = ask("GET", "/t/alpha/.well-known/jwks.json").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// The limit of a build is of its reads: one that takes longer to build is built.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_that_takes_long_is_built() {
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    let limit = std::time::Duration::from_millis(300);
+    state.reload_reads.set_limit("routes of `alpha`", limit);
+    *state.tenants().build_hook.lock().unwrap() = Some(Arc::new(move |at: &str| {
+        if at == "checked:alpha" {
+            std::thread::sleep(limit * 2);
+        }
+    }));
+    assert!(in_time(built(&state, "alpha")).await.is_some());
 }

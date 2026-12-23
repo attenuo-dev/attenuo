@@ -272,7 +272,7 @@ pub(crate) async fn reload_tenant_policies(
 
     // Load the tenant as a tenants reload does, with the guard in force, and build the engine
     // again from exactly the bytes that load digested. Its `tenant.toml` must be the one just
-    // compared with the spec in force (`load_for_tenant_route`): the load reads it once and
+    // compared with the spec in force (`read_for_tenant_route`): the load reads it once and
     // checks those bytes, so a file swapped in between is never loaded, and a URL the egress
     // rule refuses is answered without its reason.
     let tenant_file_sha256 = old
@@ -282,8 +282,9 @@ pub(crate) async fn reload_tenant_policies(
         .map(|(_, sha)| sha.clone())
         .unwrap_or_default();
     let guard = state.tenants().guard();
+    let reading_guard = guard.clone();
     let (t, i) = (Arc::clone(&tenancy), id.clone());
-    let loaded = read_in_time(state, &id, move || {
+    let read = read_in_time(state, &id, move || {
         #[cfg(test)]
         {
             let hook = t
@@ -295,14 +296,26 @@ pub(crate) async fn reload_tenant_policies(
                 h(i.as_str());
             }
         }
-        let spec = t
-            .load_for_tenant_route(&i, now, guard.clone(), &tenant_file_sha256)
+        t.read_for_tenant_route(&i, now, reading_guard, &tenant_file_sha256)
             .map_err(|e| match e {
                 RouteLoadError::FilesChanged => None,
                 RouteLoadError::Refused(why) => Some(why),
-            })?;
-        let files = crate::tenancy::spec::read_checked(t.directory(), &spec).map_err(Some)?;
-        let engine = crate::tenancy::files::with_checked(Arc::new(files), || {
+            })
+    })
+    .await;
+    let read = match read {
+        Ok(read) => read,
+        Err(late) => return Err(refused(state, &id, who, json!({ "path": rel }), late, now).await),
+    };
+    // From the bytes that read gave, with no limit: the time a policy set takes to validate is
+    // no file's.
+    let (t, i) = (Arc::clone(&tenancy), id.clone());
+    let loaded = crate::tenancy::reads::run_check(state, id.as_str().to_owned(), move || {
+        let loaded = read?
+            .check(&t.load_context(now, guard.clone()))
+            .map_err(Some)?;
+        let spec = loaded.spec;
+        let engine = crate::tenancy::files::with_checked(loaded.files, || {
             let c = crate::tenancy::runtime::tenant_config(t.platform(), &spec)?;
             let bounds = PolicyBounds {
                 max_bytes: Some(spec.caps.max_policy_bytes),
@@ -315,10 +328,6 @@ pub(crate) async fn reload_tenant_policies(
         Ok::<_, Option<String>>((spec, engine))
     })
     .await;
-    let loaded = match loaded {
-        Ok(loaded) => loaded,
-        Err(late) => return Err(refused(state, &id, who, json!({ "path": rel }), late, now).await),
-    };
     let (spec, engine) = match loaded {
         Ok(ok) => ok,
         // `tenant.toml` is not the one compared above: say only that.

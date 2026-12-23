@@ -10,6 +10,11 @@
 //! them through [`checked`] (or [`checked_file`], [`read_to_string`]) instead of the disk. The
 //! tenants reload checks its sections the same way, from the bytes it digests.
 //!
+//! So the reads of a tenant's files are one step and what is made of them another: the first
+//! has a time limit ([`crate::tenancy::reads`]), the second reads no disk at all. The files the
+//! server writes in a tenant's directory are read in the first too, for the checks that ask
+//! for them ([`written`]); no digest covers them.
+//!
 //! A reader that asks here for a file that is not among them is refused. A reader that read
 //! the disk without asking here would read it unchecked: nothing at run time stops that, so a
 //! test guard (`tests::every_read_reachable_from_a_tenant_build_goes_through_the_checked_readers`)
@@ -31,12 +36,37 @@ use crate::tenancy::paths::ReadFile;
 #[derive(Default)]
 pub(crate) struct CheckedFiles {
     files: BTreeMap<PathBuf, ReadFile>,
+    written: BTreeMap<PathBuf, Arc<WrittenFile>>,
+}
+
+/// A file the server writes itself in a tenant's directory (the state file of a SPIFFE bundle),
+/// as it was when the tenant's files were read. No digest covers it.
+pub(crate) struct WrittenFile {
+    /// The file, `None` when there is none yet, or why it cannot be read.
+    pub(crate) file: Result<Option<ReadFile>, String>,
+    /// Its directory, or why it cannot be read.
+    pub(crate) dir: Result<DirState, String>,
+}
+
+/// What the checks ask of a directory.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DirState {
+    /// Whether it is one.
+    pub(crate) is_dir: bool,
+    /// Its owner and mode; both 0 where there are none.
+    pub(crate) uid: u32,
+    pub(crate) mode: u32,
 }
 
 impl CheckedFiles {
     /// Keep `file` as the file at `canonical`.
     pub(crate) fn insert(&mut self, canonical: PathBuf, file: ReadFile) {
         self.files.insert(canonical, file);
+    }
+
+    /// Keep `file` as the file at `canonical` that the server writes.
+    pub(crate) fn insert_written(&mut self, canonical: PathBuf, file: WrittenFile) {
+        self.written.insert(canonical, Arc::new(file));
     }
 
     /// Tests: keep `bytes`, owned by `uid` with `mode`, as the file at `canonical`.
@@ -97,6 +127,27 @@ pub(crate) fn checked_file(path: &Path, max: u64) -> Option<Result<CheckedBytes,
             }
             Some(f) => Ok((f.bytes.to_vec(), f.uid, f.mode)),
         })
+    })
+}
+
+/// While a tenant's files are checked or its state is built on this thread: the file at `path`
+/// that the server writes, as it was read with the others, or why it may not be read.
+/// `None` otherwise: the caller reads the disk.
+pub(crate) fn written(path: &Path) -> Option<Result<Arc<WrittenFile>, String>> {
+    CHECKED.with(|c| {
+        let c = c.borrow();
+        let found = c.as_ref()?.written.get(path).cloned();
+        Some(found.ok_or_else(|| "not among the tenant's checked files".to_owned()))
+    })
+}
+
+/// Whether `path` is one of the files in place on this thread: it is canonical then, and
+/// nothing has to be resolved.
+pub(crate) fn holds(path: &Path) -> bool {
+    CHECKED.with(|c| {
+        let c = c.borrow();
+        c.as_ref()
+            .is_some_and(|c| c.files.contains_key(path) || c.written.contains_key(path))
     })
 }
 

@@ -26,10 +26,11 @@
 //! readings of every tenant's keys that follow it there (`key_reload::KEY_READS_TOTAL` each)
 //! leave it 10 s.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::reload_reads::of_tenant;
@@ -52,9 +53,22 @@ pub(crate) const DIRECTORY: &str = "the list of the tenants directory";
 /// The name of the reading of all the tenants' files, for a test's limit.
 const EVERY_TENANT: &str = "the files of every tenant";
 
-/// When a reading of all the tenants' files that starts now ends.
-pub(crate) fn until(state: &AppState) -> Instant {
-    Instant::now() + state.reload_reads.limit(EVERY_TENANT, TENANTS_READ_LIMIT)
+/// The time a reading of all the tenants' files has, from [`Total::start`] on
+/// ([`TENANTS_READ_LIMIT`]).
+pub(crate) struct Total {
+    limit: Duration,
+    until: Instant,
+}
+
+impl Total {
+    /// Begin a reading: the list of the tenants directory, when it is part of it, counts.
+    pub(crate) fn start(state: &AppState) -> Self {
+        let limit = state.reload_reads.limit(EVERY_TENANT, TENANTS_READ_LIMIT);
+        Self {
+            limit,
+            until: Instant::now() + limit,
+        }
+    }
 }
 
 /// Run `read`, a read of `what`, on the blocking pool, and wait for it at most
@@ -72,7 +86,7 @@ pub(crate) async fn one<T: Send + 'static>(
     let hook = state.tenancy().and_then(|t| {
         t.before_files_read
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .clone()
     });
     #[cfg(test)]
@@ -94,34 +108,132 @@ pub(crate) async fn one<T: Send + 'static>(
         .await
 }
 
-/// Run `read` for the files of each tenant of `names`, [`READS_AT_ONCE`] at once, and answer
-/// what each gave, or why it is late: its own read was ([`one`]), or `until` came first. The
-/// ones that are late change nothing for the others.
-pub(crate) async fn each<T: Send + 'static>(
+/// How many tenants' files are checked at once: as many as there are processors to do it.
+fn checks_at_once() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(READS_AT_ONCE)
+}
+
+/// `names`, in order, from the one the last reading had no time for on, the ones before it at
+/// the end.
+fn in_turn(names: Vec<String>, first: Option<&String>) -> VecDeque<String> {
+    let mut names = VecDeque::from(names);
+    if let Some(at) = first.and_then(|f| names.iter().position(|n| n >= f)) {
+        names.rotate_left(at);
+    }
+    names
+}
+
+/// The name the next reading begins with ([`Tenancy::read_first`]).
+///
+/// [`Tenancy::read_first`]: crate::tenancy::Tenancy::read_first
+fn read_first(state: &AppState) -> Option<String> {
+    let first = &state.tenancy()?.read_first;
+    first.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+fn set_read_first(state: &AppState, name: Option<String>) {
+    if let Some(t) = state.tenancy() {
+        *t.read_first.lock().unwrap_or_else(PoisonError::into_inner) = name;
+    }
+}
+
+/// The first tenant that did not have its own whole limit when the time for all was up: one of
+/// the reads under way (`begun`), else the first of those `waiting`.
+fn first_without_its_time(
+    state: &AppState,
+    begun: &[(String, Instant)],
+    waiting: &VecDeque<String>,
+) -> Option<String> {
+    let cut = begun.iter().find(|(name, since)| {
+        let own = state
+            .reload_reads
+            .limit(&of_tenant(name), TENANT_READ_LIMIT);
+        since.elapsed() < own
+    });
+    cut.map(|(name, _)| name).or(waiting.front()).cloned()
+}
+
+/// Run `check`, which reads no file, on the blocking pool: what the files of the tenant `name`
+/// gave is checked there, with no limit, and waited for until it is done.
+pub(crate) async fn run_check<T: Send + 'static>(
     state: &Arc<AppState>,
-    until: Instant,
-    names: Vec<String>,
-    read: impl Fn(&str) -> T + Send + Sync + 'static,
-) -> BTreeMap<String, Result<T, String>> {
-    let read = Arc::new(read);
-    let mut out: BTreeMap<String, Result<T, String>> = names
-        .iter()
-        .map(|name| {
-            let why = format!(
-                "not done within {} s, the limit for the files of all the tenants",
-                state
-                    .reload_reads
-                    .limit(EVERY_TENANT, TENANTS_READ_LIMIT)
-                    .as_secs_f64()
-            );
-            (name.clone(), Err(why))
+    name: String,
+    check: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    state
+        .blocking(move |_s| {
+            #[cfg(test)]
+            {
+                let hook = _s.tenancy().and_then(|t| {
+                    t.before_files_check
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone()
+                });
+                if let Some(h) = hook {
+                    h(&of_tenant(&name));
+                }
+            }
+            let _ = name;
+            check()
         })
-        .collect();
-    let mut names = names.into_iter();
-    let mut reads = tokio::task::JoinSet::new();
+        .await
+}
+
+/// Read the files of each tenant of `names` with `read` and check what it gave with `check`:
+/// what each tenant's check answered, or why its files are late.
+///
+/// Only reads have limits: one tenant's its own ([`one`]), and all of them what is left of
+/// `total`, which stands still while any check runs. So a tenant is late for its disk and never
+/// for the time the checks take, its own or the others', and those that were read are checked
+/// also when the time of the rest is up. At most [`READS_AT_ONCE`] tenants are read or checked
+/// at a time, which bounds what is held of their files.
+///
+/// When the time is up, the next reading begins with the first tenant this one did not give
+/// its own whole limit to: under a mount where many tenants hang, it is not always the last
+/// ones by name that go without.
+pub(crate) async fn each<R: Send + 'static, T: Send + 'static>(
+    state: &Arc<AppState>,
+    total: Total,
+    names: Vec<String>,
+    read: impl Fn(&str) -> R + Send + Sync + 'static,
+    check: impl Fn(&str, R) -> T + Send + Sync + 'static,
+) -> BTreeMap<String, Result<T, String>> {
+    let (read, check) = (Arc::new(read), Arc::new(check));
+    let mut left = total.until.saturating_duration_since(Instant::now());
+    let mut waiting = in_turn(names, read_first(state).as_ref());
+    // The reads under way, each since when, in the order they began.
+    let mut begun: Vec<(String, Instant)> = Vec::new();
+    // What a tenant keeps whose read or check panicked: the log has the rest.
+    let stopped = || Err("the server stopped it; its log says why".to_owned());
+    let mut out: BTreeMap<String, Result<T, String>> =
+        waiting.iter().map(|n| (n.clone(), stopped())).collect();
+    let mut reads = JoinSet::new();
+    let mut checks = JoinSet::new();
+    let room = Arc::new(tokio::sync::Semaphore::new(checks_at_once()));
     loop {
-        while reads.len() < READS_AT_ONCE {
-            let Some(name) = names.next() else { break };
+        if left.is_zero() && checks.is_empty() && !(begun.is_empty() && waiting.is_empty()) {
+            let first = first_without_its_time(state, &begun, &waiting);
+            if first.is_some() {
+                set_read_first(state, first);
+            }
+            for name in begun.into_iter().map(|(n, _)| n).chain(waiting) {
+                let why = format!(
+                    "not done within {} s, the limit for the files of all the tenants",
+                    total.limit.as_secs_f64()
+                );
+                out.insert(name, Err(why));
+            }
+            // Dropping the set ends the waits; the reads themselves go on until they end.
+            break;
+        }
+        while !left.is_zero() && reads.len() + checks.len() < READS_AT_ONCE {
+            let Some(name) = waiting.pop_front() else {
+                break;
+            };
+            begun.push((name.clone(), Instant::now()));
             let (state, read) = (Arc::clone(state), Arc::clone(&read));
             reads.spawn(async move {
                 let of = name.clone();
@@ -129,17 +241,43 @@ pub(crate) async fn each<T: Send + 'static>(
                 (name, done)
             });
         }
-        match tokio::time::timeout_at(until, reads.join_next()).await {
-            Ok(Some(Ok((name, done)))) => {
-                out.insert(name, done);
-            }
-            // A read that panicked: its tenant is as one that is late.
-            Ok(Some(Err(e))) => {
-                tracing::error!(error = %e, "a read of a tenant's files panicked");
-            }
-            Ok(None) | Err(_) => break,
+        if reads.is_empty() && checks.is_empty() {
+            break;
+        }
+        let (now, reading_only) = (Instant::now(), checks.is_empty());
+        tokio::select! {
+            Some(done) = reads.join_next(), if !reads.is_empty() => match done {
+                Ok((name, done)) => {
+                    begun.retain(|(n, _)| *n != name);
+                    match done {
+                        Ok(files) => {
+                            let (state, check) = (Arc::clone(state), Arc::clone(&check));
+                            let room = Arc::clone(&room);
+                            checks.spawn(async move {
+                                let _room = room.acquire_owned().await;
+                                let of = name.clone();
+                                let done = run_check(&state, name.clone(), move || check(&of, files));
+                                (name, done.await)
+                            });
+                        }
+                        Err(late) => {
+                            out.insert(name, Err(late));
+                        }
+                    }
+                }
+                Err(e) => tracing::error!(error = %e, "a read of a tenant's files panicked"),
+            },
+            Some(done) = checks.join_next(), if !checks.is_empty() => match done {
+                Ok((name, done)) => {
+                    out.insert(name, Ok(done));
+                }
+                Err(e) => tracing::error!(error = %e, "a check of a tenant's files panicked"),
+            },
+            () = tokio::time::sleep(left), if reading_only => {}
+        }
+        if reading_only {
+            left = left.saturating_sub(now.elapsed());
         }
     }
-    // Dropping the set ends the waits; the reads themselves go on until they end.
     out
 }

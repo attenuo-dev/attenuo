@@ -40,7 +40,9 @@
 //! **A guard reload** (`POST /admin/guard/reload`, platform admin, [`reload_guard`]) reads the
 //! file again, parses it (a `permit`, a template or an `@obligation` is refused), checks it
 //! against the default tenant (refused whole when it does not validate) and against every
-//! enabled tenant (each that it does not validate against is named), writes its record
+//! enabled tenant (each that it does not validate against is named in `stopped`, and each
+//! whose files cannot be read in `not_checked`: the build of its state checks it with the new
+//! guard before it serves again), writes its record
 //! (`admin.guard.reload`, in the default chain with the platform's other records, with the
 //! file's SHA-256 and the ids it adds and removes) and, on a leader on Postgres, the digests in
 //! force with the new `guard` digest in the same transaction
@@ -252,10 +254,10 @@ pub(crate) fn load_at_start(
     })
 }
 
-/// Whether `guard` may be put with the engine of the tenant of `spec`: its files read as the
-/// tenants reload checked them (`crate::tenancy::spec::read_checked`), its engine built from
-/// those bytes within its `max_policy_bytes` and with the guard's ids reserved, and the guard
-/// validated against its schema. Blocking.
+/// Whether `guard` may be put with the engine of the tenant of `spec`: its engine built from
+/// `files`, as the tenants reload checked them (`crate::tenancy::spec::read_checked`), within its
+/// `max_policy_bytes` and with the guard's ids reserved, and the guard validated against its
+/// schema. Reads no file. Blocking.
 ///
 /// # Errors
 ///
@@ -263,11 +265,10 @@ pub(crate) fn load_at_start(
 pub(crate) fn check_tenant(
     tenancy: &Tenancy,
     spec: &TenantSpec,
+    files: crate::tenancy::files::CheckedFiles,
     guard: &attenuo_policy::Guard,
 ) -> Result<(), String> {
     let name = spec.id.as_str();
-    let files = crate::tenancy::spec::read_checked(tenancy.directory(), spec)
-        .map_err(|e| format!("tenant `{name}`: {e}"))?;
     crate::tenancy::files::with_checked(Arc::new(files), || {
         let c = crate::tenancy::runtime::tenant_config(tenancy.platform(), spec)?;
         let bounds = PolicyBounds {
@@ -280,6 +281,14 @@ pub(crate) fn check_tenant(
         Ok::<_, anyhow::Error>(())
     })
     .map_err(|e| format!("tenant `{name}`: {e:#}"))
+}
+
+/// Why a guard reload does not answer that a tenant takes the new guard.
+enum Unfit {
+    /// The guard does not validate against it: it stops.
+    Stopped(String),
+    /// Its files cannot be read as its tenants reload checked them, so nothing is known.
+    NotChecked(String),
 }
 
 fn tenancy_of(state: &AppState) -> Result<&Arc<Tenancy>, ApiError> {
@@ -306,9 +315,12 @@ pub(crate) struct GuardReloadBody {
 ///
 /// Answers `200` with `sha256` (of the file), `policy_ids` (each `platform:<name>`), `added`
 /// and `removed` (the ids it adds to and removes from the guard in force), `complete`
-/// (whether every enabled tenant takes it), `stopped` (each tenant it does not validate
-/// against, with why: that tenant answers `tenant_unknown` until its files or the guard fit)
-/// and `audit_id`. The record lists `added` and `removed` too.
+/// (whether every enabled tenant was checked and takes it), `stopped` (each tenant it does not
+/// validate against, with why: that tenant answers `tenant_unknown` until its files or the
+/// guard fit), `not_checked` (each tenant whose files could not be read, with why: it is
+/// checked with the new guard before it serves again, and answers `tenant_unknown` until its
+/// files can be read) and `audit_id`. The record lists `added`, `removed`, `stopped` and
+/// `not_checked` too.
 ///
 /// # Errors
 ///
@@ -436,10 +448,10 @@ pub(crate) async fn reload_guard(
         }
     };
     // Every enabled tenant, checked from the bytes its tenants reload checked: those the guard
-    // does not validate against are named, and stop once it is in force.
-    // Those whose files are not read in time are named too: a tenant's state is built again
-    // with the new guard from those files, so it does not serve until they can be read.
-    let checking = Arc::clone(&tenancy);
+    // does not validate against are named, and stop once it is in force. Those whose files
+    // cannot be read as they were checked are named apart: whether the guard fits them is not
+    // known. A tenant's state is built again with the new guard at its next request, from
+    // those files, and the guard checked then, so no tenant ever serves unchecked.
     let checked_guard = Arc::clone(&guard);
     // No tenant changes meanwhile: this holds the tenants reload's lock.
     let others = state.tenants().others();
@@ -449,20 +461,49 @@ pub(crate) async fn reload_guard(
         .filter(|(_, e)| e.enabled())
         .map(|(name, _)| name.clone())
         .collect();
-    let until = crate::tenancy::reads::until(&state);
-    let checked = crate::tenancy::reads::each(&state, until, enabled, move |name| {
-        let spec = others.entries.get(name).and_then(|e| e.spec.as_ref());
-        spec.map_or(Ok(()), |s| check_tenant(&checking, s, &checked_guard))
-    })
+    let total = crate::tenancy::reads::Total::start(&state);
+    let (reading, checking) = (Arc::clone(&tenancy), Arc::clone(&tenancy));
+    let checked = crate::tenancy::reads::each(
+        &state,
+        total,
+        enabled,
+        move |name| {
+            let spec = others.entries.get(name).and_then(|e| e.spec.clone())?;
+            let files = crate::tenancy::spec::read_checked(reading.directory(), &spec);
+            Some((spec, files))
+        },
+        move |_, read| {
+            let Some((spec, files)) = read else {
+                return Ok(());
+            };
+            let files = files.map_err(Unfit::NotChecked)?;
+            check_tenant(&checking, &spec, files, &checked_guard).map_err(Unfit::Stopped)
+        },
+    )
     .await;
-    let stopped: Vec<(String, String)> = checked
-        .into_iter()
-        .filter_map(|(name, checked)| {
-            let late = |e| Err(format!("tenant `{name}`: reading its files: {e}"));
-            let why = checked.unwrap_or_else(late).err()?;
-            Some((name, why))
-        })
-        .collect();
+    let (mut stopped, mut not_checked) = (Vec::new(), Vec::new());
+    for (name, checked) in checked {
+        match checked {
+            Ok(Ok(())) => {}
+            Ok(Err(Unfit::Stopped(why))) => stopped.push((name, why)),
+            Ok(Err(Unfit::NotChecked(e))) => {
+                not_checked.push((name.clone(), format!("tenant `{name}`: {e}")));
+            }
+            Err(late) => {
+                let why = format!("tenant `{name}`: reading its files: {late}");
+                not_checked.push((name, why));
+            }
+        }
+    }
+    for (tenant, why) in &not_checked {
+        tracing::warn!(
+            tenant = %tenant,
+            reason = %crate::tenancy::admin::scrub(&tenancy, why),
+            "guard reload: the tenant's files could not be read, so whether the guard fits them \
+             is not known; it is checked with the guard before the tenant serves again, and \
+             answers tenant_unknown until then"
+        );
+    }
     for (tenant, why) in &stopped {
         tracing::warn!(
             tenant = %tenant,
@@ -479,6 +520,7 @@ pub(crate) async fn reload_guard(
         "added": added,
         "removed": removed,
         "stopped": stopped.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+        "not_checked": not_checked.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
     });
     let in_force = Arc::new(GuardInForce {
         guard: Some(Arc::clone(&guard)),
@@ -524,21 +566,30 @@ pub(crate) async fn reload_guard(
             Ok::<_, ApiError>(audit_id)
         })
         .await?;
-    tracing::info!(policies = ?policy_ids, stopped = stopped.len(), "platform guard reloaded");
+    tracing::info!(
+        policies = ?policy_ids,
+        stopped = stopped.len(),
+        not_checked = not_checked.len(),
+        "platform guard reloaded"
+    );
+    let named = |tenants: &[(String, String)]| -> Vec<Value> {
+        let shown = |(n, why): &(String, String)| {
+            json!({
+                "tenant": n,
+                "reason": crate::tenancy::admin::scrub(&tenancy, why),
+            })
+        };
+        tenants.iter().map(shown).collect()
+    };
     Ok(Json(json!({
         "sha256": sha256,
         "policy_ids": policy_ids,
         "added": added,
         "removed": removed,
         "warnings": warnings,
-        "complete": stopped.is_empty(),
-        "stopped": stopped
-            .iter()
-            .map(|(n, why)| json!({
-                "tenant": n,
-                "reason": crate::tenancy::admin::scrub(&tenancy, why),
-            }))
-            .collect::<Vec<_>>(),
+        "complete": stopped.is_empty() && not_checked.is_empty(),
+        "stopped": named(&stopped),
+        "not_checked": named(&not_checked),
         "audit_id": audit_id,
     })))
 }

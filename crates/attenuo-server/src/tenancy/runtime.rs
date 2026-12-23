@@ -32,7 +32,9 @@
 //! egress_allow` ([`crate::idp::jwks::with_egress`]), and every URL such a client fetches,
 //! one learnt from a discovery document included, is checked against it first.
 //!
-//! **From which bytes.** Every file of the tenant is read once, through the path rule, and
+//! **From which bytes.** Every file of the tenant is read once, through the path rule and
+//! within [`crate::tenancy::reads::TENANT_READ_LIMIT`], so the requests that wait for the build
+//! are answered also when the files hang, and
 //! the digest of those bytes must be the spec's (`crate::tenancy::spec::read_checked`): the
 //! build then reads those bytes only (`crate::tenancy::files`), so a file changed after the
 //! tenants reload checked it is never served. Changed files fail the build until a tenants
@@ -77,8 +79,24 @@ pub(crate) fn tenant_config(platform: &Config, spec: &TenantSpec) -> anyhow::Res
     Ok(c)
 }
 
-/// Build the state of the tenant of `spec` with its keys entry `keys`. Blocking: it reads the
-/// tenant's files and builds its engine and client lists.
+/// The files of the tenant of `spec` for [`build`]: every one once, as the tenants reload
+/// checked it. Blocking; the caller gives it a time limit.
+///
+/// # Errors
+///
+/// As [`crate::tenancy::spec::read_checked`].
+pub(crate) fn read(
+    state: &AppState,
+    spec: &TenantSpec,
+) -> anyhow::Result<crate::tenancy::files::CheckedFiles> {
+    let tenancy = state
+        .tenancy()
+        .ok_or_else(|| anyhow::anyhow!("tenancy is off"))?;
+    crate::tenancy::spec::read_checked(tenancy.directory(), spec).map_err(anyhow::Error::msg)
+}
+
+/// Build the state of the tenant of `spec` with its keys entry `keys` from `files` ([`read`])
+/// and nothing else from the disk. Blocking: it builds the tenant's engine and client lists.
 ///
 /// # Errors
 ///
@@ -87,18 +105,53 @@ pub(crate) fn build(
     state: &AppState,
     spec: &TenantSpec,
     keys: &TenantKeys,
+    files: crate::tenancy::files::CheckedFiles,
 ) -> anyhow::Result<TenantState> {
-    let tenancy = state
-        .tenancy()
-        .ok_or_else(|| anyhow::anyhow!("tenancy is off"))?;
-    // Every file once, as the tenants reload checked it, and nothing else from the disk.
-    let files = crate::tenancy::spec::read_checked(tenancy.directory(), spec)
-        .map_err(anyhow::Error::msg)?;
     #[cfg(test)]
     state
         .tenants()
         .run_build_hook(&format!("checked:{}", spec.id.as_str()));
     crate::tenancy::files::with_checked(Arc::new(files), || build_checked(state, spec, keys))
+}
+
+/// [`read`] and [`build`], for tests.
+#[cfg(test)]
+pub(crate) fn read_and_build(
+    state: &AppState,
+    spec: &TenantSpec,
+    keys: &TenantKeys,
+) -> anyhow::Result<TenantState> {
+    build(state, spec, keys, read(state, spec)?)
+}
+
+/// Set aside the state files `clients` found stale
+/// ([`crate::clientauth::ClientSets::set_aside_stale_states`]), on disk and so within the limit
+/// of a tenant's read: late, the build goes on without it, and the file is judged again at the
+/// next one.
+fn set_aside_stale_states(state: &AppState, name: &str, clients: &crate::clientauth::ClientSets) {
+    let stale = clients.stale_states();
+    if stale.is_empty() {
+        return;
+    }
+    let runtime = tokio::runtime::Handle::try_current().ok();
+    let what = crate::reload_reads::for_routes(name, state.tenants().others().scanned_at);
+    let done = state.reload_reads.within_blocking(
+        &what,
+        crate::tenancy::reads::TENANT_READ_LIMIT,
+        move || {
+            let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
+            for source in stale {
+                source.set_aside_stale_state();
+            }
+        },
+    );
+    if let Err(late) = done {
+        tracing::warn!(
+            tenant = %name,
+            reason = %late,
+            "a SPIFFE state file that is not used was not set aside in time"
+        );
+    }
 }
 
 /// [`build`], with the tenant's checked files in place (`crate::tenancy::files`).
@@ -160,7 +213,7 @@ fn build_checked(
             .chain(actor_trust.bound_to())
             .chain(clients.bound_to()),
     )?;
-    clients.set_aside_stale_states();
+    set_aside_stale_states(state, name, &clients);
 
     let stores = state.stores_of(spec.id.clone());
     let default = state.tenants().default_tenant();

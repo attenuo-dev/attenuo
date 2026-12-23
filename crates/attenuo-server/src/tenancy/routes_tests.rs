@@ -2177,6 +2177,25 @@ async fn every_file_a_build_reads_is_the_checked_one() {
         );
     }
 
+    // What is made of the files reads no disk at all, the state file of the bundle endpoint and
+    // its directory included: with the tenant's directory gone after the read, it loads and its
+    // state is built.
+    {
+        let id = attenuo_core::TenantId::parse("alpha").unwrap();
+        let (spec, keys) = state.tenants().routable(&id).unwrap();
+        let t = state.tenancy().unwrap();
+        let cx = t.load_context(state.now(), None);
+        let read = crate::tenancy::spec::read(t.directory(), &id, &cx).unwrap();
+        let checked = crate::tenancy::runtime::read(&state, &spec).unwrap();
+        let away = f._tmp.path().join("away");
+        std::fs::rename(&dir, &away).unwrap();
+        let loaded = read.check(&cx).map(|l| l.spec.digest);
+        let built = crate::tenancy::runtime::build(&state, &spec, &keys, checked).map(drop);
+        std::fs::rename(&away, &dir).unwrap();
+        assert_eq!(loaded.unwrap(), spec.digest);
+        built.unwrap();
+    }
+
     // Right after the build checked them, every file is written over.
     let over = dir.clone();
     let names: Vec<String> = files.iter().map(|(n, _)| (*n).to_owned()).collect();
@@ -2623,7 +2642,7 @@ async fn a_build_with_a_key_source_not_bound_to_the_tenant_is_refused() {
     let e = state
         .blocking(move |app| {
             crate::idp::jwks::UNBOUND_FOR_TESTS.with(|u| u.set(true));
-            let r = crate::tenancy::runtime::build(app, &s, &k);
+            let r = crate::tenancy::runtime::read_and_build(app, &s, &k);
             crate::idp::jwks::UNBOUND_FOR_TESTS.with(|u| u.set(false));
             r.map(drop)
         })
@@ -2635,7 +2654,7 @@ async fn a_build_with_a_key_source_not_bound_to_the_tenant_is_refused() {
     );
     // The same build, bound: it is built.
     state
-        .blocking(move |app| crate::tenancy::runtime::build(app, &spec, &keys).map(drop))
+        .blocking(move |app| crate::tenancy::runtime::read_and_build(app, &spec, &keys).map(drop))
         .await
         .unwrap();
 }

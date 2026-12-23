@@ -5,8 +5,21 @@
 //! take any time (a file on a network mount whose server is gone, a FIFO with no writer), and a
 //! thread inside such a read cannot be stopped. So the reload waits for each read at most a
 //! fixed time, then answers with an error and frees its lock; what the read gives later is
-//! dropped. The next reload starts a read of its own, up to [`MAX_UNENDED`] of one file, and
-//! up to [`MAX_UNENDED_TENANTS`] of all the tenants' files.
+//! dropped. The next reload starts a read of its own, up to [`MAX_UNENDED`] of one file, up to
+//! [`MAX_UNENDED_OF_TENANT`] of one tenant's files, and up to [`MAX_UNENDED_TENANTS`] of all the
+//! tenants' files.
+//!
+//! The limits are of the reads only: what is made of the bytes (a policy set parsed and
+//! validated, a client list built) takes the processor's time, ends by itself, and is waited
+//! for, except where a file is read by what checks it (the certificates of `[[agents]]` and the
+//! connection to Vault: [`CHECK_LIMIT`]). A tenant's files are read apart from their checks
+//! ([`crate::tenancy::spec`]).
+//!
+//! **A takeover** runs its reloads one after another inside 60 s, and these limits do not add
+//! up to that: with several files that each answer just in time it fails at its 60 s, nothing
+//! of it stays in force, the node steps down, and a takeover is tried again, by this node or
+//! another. One file that does not answer costs it at most the limit of that read, or the
+//! takeover fails with the reload whose file it is.
 //!
 //! The reads of the reloads that hold the tenants reload's lock are listed in
 //! [`crate::tenancy::reads`].
@@ -17,8 +30,7 @@ use std::time::Duration;
 
 use tokio::task::AbortHandle;
 
-/// The longest a reload waits for its config file, its policy file or its key files. With
-/// [`CHECK_LIMIT`], the waits of one keys reload stay inside the 60 s of a takeover.
+/// The longest a reload waits for its config file, its policy file or its key files.
 pub(crate) const READ_LIMIT: Duration = Duration::from_secs(10);
 
 /// The longest a keys reload waits for `[issuer.vault]` (its CA and token files, the key's
@@ -31,17 +43,39 @@ pub(crate) const CHECK_LIMIT: Duration = Duration::from_secs(20);
 /// same time (keys, operators and agents read the config file).
 pub(crate) const MAX_UNENDED: usize = 8;
 
-/// How many reads of tenants' files may be under way at once, whichever tenants they are of:
-/// a mount that is gone keeps the files of all of them, and the reads have to leave most of
-/// the server's blocking threads (512) to its store.
+/// How many reads of tenants' files may be under way at once, whichever tenants they are of,
+/// for the reloads and as many for the routes: a mount that is gone keeps the files of all of
+/// them, and the reads have to leave most of the server's blocking threads (512) to its store.
 pub(crate) const MAX_UNENDED_TENANTS: usize = 64;
 
-/// How the name of a read of a tenant's files starts.
+/// How many reads of one tenant's files may be under way at once: a second one is started while
+/// the first hangs, by the reload or the request after it, and then none until one ends, so
+/// that a few tenants whose files hang leave room for the reads of the others.
+pub(crate) const MAX_UNENDED_OF_TENANT: usize = 2;
+
+/// How the name of a read of a tenant's files starts, for a reload and for its routes.
 const TENANT_FILES: &str = "the files of tenant `";
+const ROUTE_FILES: &str = "the files for the routes of `";
+
+/// The reads that are bounded together ([`MAX_UNENDED_TENANTS`]): how their names start, and
+/// what they are called. The reloads' and the routes' are apart, so the reads that hang of the
+/// one never refuse the other.
+const GROUPS: [(&str, &str); 2] = [
+    (TENANT_FILES, "tenants' files"),
+    (ROUTE_FILES, "tenants' files for their routes"),
+];
 
 /// The name of a read of the files of the tenant `name`.
 pub(crate) fn of_tenant(name: &str) -> String {
     format!("{TENANT_FILES}{name}`")
+}
+
+/// The name of a read of the files of the tenant `name` for its routes, as the tenants reload
+/// of `reading` checked them: another one gives another name, so the reads that hang since
+/// before do not keep the tenant from being built once its files answer.
+pub(crate) fn for_routes(name: &str, reading: Option<time::OffsetDateTime>) -> String {
+    let reading = reading.map_or(0, time::OffsetDateTime::unix_timestamp_nanos);
+    format!("{ROUTE_FILES}{name}`, checked at {reading}")
 }
 
 /// The name of a read of the files that `section` of the config file `text` names. Another
@@ -72,9 +106,10 @@ impl Running {
 #[derive(Debug, Default)]
 pub(crate) struct ReloadReads {
     under_way: Mutex<Vec<(String, Running)>>,
-    /// Another limit for the reads whose name contains this text, for tests.
+    /// Other limits for the reads whose name contains one of these texts, for tests: the first
+    /// that does.
     #[cfg(test)]
-    limit: Mutex<Option<(String, Duration)>>,
+    limits: Mutex<Vec<(String, Duration)>>,
 }
 
 impl ReloadReads {
@@ -152,19 +187,16 @@ impl ReloadReads {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         under_way.retain(|(_, read)| !read.is_finished());
+        let group = GROUPS.iter().find(|(start, _)| what.starts_with(start));
         let unended = under_way.iter().filter(|(w, _)| w == what).count();
-        if unended >= MAX_UNENDED {
+        if unended >= group.map_or(MAX_UNENDED, |_| MAX_UNENDED_OF_TENANT) {
             return Err(format!("{unended} earlier reads have not ended"));
         }
-        if what.starts_with(TENANT_FILES) {
-            let of_tenants = under_way
-                .iter()
-                .filter(|(w, _)| w.starts_with(TENANT_FILES));
-            let unended = of_tenants.count();
+        if let Some((start, name)) = group {
+            let of_group = under_way.iter().filter(|(w, _)| w.starts_with(start));
+            let unended = of_group.count();
             if unended >= MAX_UNENDED_TENANTS {
-                return Err(format!(
-                    "{unended} earlier reads of tenants' files have not ended"
-                ));
+                return Err(format!("{unended} earlier reads of {name} have not ended"));
             }
         }
         let (running, waited) = start();
@@ -201,17 +233,23 @@ impl ReloadReads {
 
     #[cfg(test)]
     fn test_limit(&self, what: &str) -> Option<Duration> {
-        let set = self.limit.lock().unwrap_or_else(PoisonError::into_inner);
-        set.as_ref()
-            .filter(|(name, _)| what.contains(name))
-            .map(|(_, limit)| *limit)
+        let set = self.limits.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = set.iter().find(|(name, _)| what.contains(name));
+        found.map(|(_, limit)| *limit)
     }
 
     /// From now on, wait at most `limit` for the reads whose name contains `name`, and the
     /// usual time for every other.
     #[cfg(test)]
     pub(crate) fn set_limit(&self, name: &str, limit: Duration) {
-        *self.limit.lock().unwrap_or_else(PoisonError::into_inner) = Some((name.to_owned(), limit));
+        self.set_limits(&[(name, limit)]);
+    }
+
+    /// [`set_limit`](Self::set_limit) for several names, the first that fits.
+    #[cfg(test)]
+    pub(crate) fn set_limits(&self, limits: &[(&str, Duration)]) {
+        *self.limits.lock().unwrap_or_else(PoisonError::into_inner) =
+            limits.iter().map(|(n, l)| ((*n).to_owned(), *l)).collect();
     }
 }
 
@@ -237,6 +275,32 @@ mod tests {
             "64 earlier reads of tenants' files have not ended"
         );
         assert_eq!(reads.within("a", READ_LIMIT, async { 1 }).await, Ok(1));
+        assert_eq!(
+            reads
+                .within(&for_routes("t0", None), READ_LIMIT, async { 1 })
+                .await,
+            Ok(1),
+            "a request is not refused for what the reloads left"
+        );
+    }
+
+    /// The reads for the routes of one tenant leave room for those of the others, and a tenants
+    /// reload lets the tenant's files be read again.
+    #[tokio::test(start_paused = true)]
+    async fn unended_reads_for_the_routes_of_one_tenant_are_few() {
+        let reads = ReloadReads::default();
+        let at = |s| Some(time::OffsetDateTime::from_unix_timestamp(s).unwrap());
+        for _ in 0..MAX_UNENDED_OF_TENANT {
+            let what = for_routes("a", at(1));
+            let read = reads.within(&what, READ_LIMIT, std::future::pending::<()>());
+            assert_eq!(read.await.unwrap_err(), "not done within 10 s");
+        }
+        let what = for_routes("a", at(1));
+        let again = reads.within(&what, READ_LIMIT, async {});
+        assert_eq!(again.await.unwrap_err(), "2 earlier reads have not ended");
+        for other in [for_routes("a", at(2)), for_routes("b", at(1))] {
+            assert_eq!(reads.within(&other, READ_LIMIT, async { 1 }).await, Ok(1));
+        }
     }
 
     /// A read made on a thread that blocks has the same limit and the same bound.

@@ -178,6 +178,13 @@ pub struct Tenancy {
     /// reads, so a test can hold one.
     #[cfg(test)]
     pub(crate) before_files_read: std::sync::Mutex<Option<TestHook>>,
+    /// Tests: run with the name of the read of a tenant's files on the blocking thread that
+    /// checks what it gave ([`reads::each`]), before it does, so a test can slow the checks.
+    #[cfg(test)]
+    pub(crate) before_files_check: std::sync::Mutex<Option<TestHook>>,
+    /// The tenant the next reading of all the tenants' files begins with
+    /// ([`reads::each`]): the first one the last reading that ran out of time had none for.
+    pub(crate) read_first: std::sync::Mutex<Option<String>>,
 }
 
 /// Each tenant directory found, by name: the digest of its files and whether its
@@ -273,6 +280,9 @@ impl Tenancy {
             list_reads_deadline: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_files_read: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_files_check: std::sync::Mutex::new(None),
+            read_first: std::sync::Mutex::default(),
         }))
     }
 
@@ -402,8 +412,8 @@ impl Tenancy {
     }
 
     /// [`scan`](Self::scan) for a reload of a server that serves: the list of the directory
-    /// and each tenant's files within their limits ([`reads`]). A tenant whose files are late
-    /// is refused, as one whose files do not load.
+    /// and each tenant's files read within their limits ([`reads`]), and what was read checked
+    /// outside them. A tenant whose files are late is refused, as one whose files do not load.
     ///
     /// # Errors
     ///
@@ -414,21 +424,28 @@ impl Tenancy {
         now: OffsetDateTime,
         guard: Option<Arc<attenuo_policy::Guard>>,
     ) -> Result<Scan, String> {
-        let until = reads::until(state);
+        let total = reads::Total::start(state);
         let listing = Arc::clone(self);
         let (ids, refused) = reads::one(state, reads::DIRECTORY, move |_| listing.entries())
             .await
             .map_err(|e| format!("the tenants directory cannot be read: {e}"))??;
         let names = ids.iter().map(|id| id.as_str().to_owned()).collect();
-        let loading = Arc::clone(self);
-        let loaded = reads::each(state, until, names, move |name| {
-            let id = TenantId::parse(name).map_err(|e| e.to_string())?;
-            spec::load(
-                &loading.directory,
-                &id,
-                &loading.load_context(now, guard.clone()),
-            )
-        })
+        let (reading, checking) = (Arc::clone(self), Arc::clone(self));
+        let with = guard.clone();
+        let loaded = reads::each(
+            state,
+            total,
+            names,
+            move |name| {
+                let id = TenantId::parse(name).map_err(|e| e.to_string())?;
+                let cx = reading.load_context(now, guard.clone());
+                spec::read(&reading.directory, &id, &cx)
+            },
+            move |_, read: Result<spec::ReadTenant, String>| {
+                let loaded = read?.check(&checking.load_context(now, with.clone()))?;
+                Ok(loaded.spec)
+            },
+        )
         .await;
         Ok(Scan {
             tenants: loaded
@@ -443,21 +460,21 @@ impl Tenancy {
         })
     }
 
-    /// Load the tenant `id` for one of its own routes ([`spec::load_for_tenant_route`]): from
+    /// Read the tenant `id` for one of its own routes ([`spec::read_for_tenant_route`]): from
     /// the `tenant.toml` whose SHA-256 is `tenant_file_sha256`, with no egress reason in the
     /// answer. Blocking.
     ///
     /// # Errors
     ///
-    /// As [`spec::load_for_tenant_route`].
-    pub(crate) fn load_for_tenant_route(
+    /// As [`spec::read_for_tenant_route`].
+    pub(crate) fn read_for_tenant_route(
         &self,
         id: &TenantId,
         now: OffsetDateTime,
         guard: Option<Arc<attenuo_policy::Guard>>,
         tenant_file_sha256: &str,
-    ) -> Result<TenantSpec, spec::RouteLoadError> {
-        spec::load_for_tenant_route(
+    ) -> Result<spec::ReadTenant, spec::RouteLoadError> {
+        spec::read_for_tenant_route(
             &self.directory,
             id,
             &self.load_context(now, guard),
