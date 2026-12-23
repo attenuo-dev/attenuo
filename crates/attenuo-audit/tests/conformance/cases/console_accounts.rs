@@ -1523,6 +1523,22 @@ pub fn a_refused_call_marks_a_group_only_for_a_missing_member(f: &dyn Factory) {
     assert!(!done.after.incomplete, "{name}: everyone is stored");
     assert_eq!(members(&db, &g.id), ["ann", "bob", "cat"], "{name}");
     assert!(change(&db, &g.id, &put(with_nobody(ann))).after.incomplete);
+    // One without a list, which nothing else is wrong with: everyone is out, and the group is
+    // marked, as the provider may only have left the list out.
+    change(&db, &g.id, &ops(vec![set(ids(&[ann, bob]))]));
+    for (n, who) in [(1, "ann"), (2, "bob"), (3, "cat")] {
+        if !live(&db, 3).contains(&n) {
+            sign_in(&db, n, who);
+        }
+    }
+    let no_list = MemberOp::Set {
+        ids: Vec::new(),
+        whole: false,
+    };
+    let done = change(&db, &g.id, &ops(vec![no_list]));
+    assert!(done.problems.is_empty() && done.after.incomplete, "{name}");
+    assert_eq!(members(&db, &g.id), [] as [&str; 0], "{name}");
+    assert_eq!(live(&db, 3), [3], "{name}");
     // The first create: refused for another part, with every member stored.
     let first = NewGroup {
         refused: true,
