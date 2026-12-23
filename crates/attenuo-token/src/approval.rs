@@ -163,6 +163,16 @@ impl ApprovalClaims {
     }
 }
 
+/// An approval token and when it expires ([`Issuer::issue_approval_at`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedApproval {
+    /// The signed JWT.
+    pub token: String,
+    /// Its `exp`: the grant's `expires_at`, or an earlier time when the delegated key that
+    /// signed is not trusted for that long.
+    pub expires_at: OffsetDateTime,
+}
+
 impl Issuer {
     /// Sign an approval token for a granted approval (see the module docs), with the current
     /// key and its `kid`. For an issuer that signs with the issuer key; one that signs with a
@@ -179,11 +189,12 @@ impl Issuer {
     /// [`TokenError::Signer`] when an external signer holds the key and gives no usable
     /// signature.
     pub fn issue_approval(&self, grant: &ApprovalGrant<'_>) -> Result<String, TokenError> {
-        self.sign_approval(grant, &self.token_key(None)?)
+        Ok(self.sign_approval(grant, &self.token_key(None)?)?.token)
     }
 
     /// [`Issuer::issue_approval`] at `now`, for any issuer: a delegated key signs only within
-    /// the times of its certificate. With the issuer key `now` changes nothing.
+    /// the times of its certificate, and no approval that expires after its `verify_until`. With
+    /// the issuer key `now` changes nothing.
     ///
     /// # Errors
     ///
@@ -193,7 +204,7 @@ impl Issuer {
         &self,
         grant: &ApprovalGrant<'_>,
         now: OffsetDateTime,
-    ) -> Result<String, TokenError> {
+    ) -> Result<IssuedApproval, TokenError> {
         self.sign_approval(grant, &self.token_key(Some(now))?)
     }
 
@@ -201,7 +212,8 @@ impl Issuer {
         &self,
         grant: &ApprovalGrant<'_>,
         key: &TokenKey<'_>,
-    ) -> Result<String, TokenError> {
+    ) -> Result<IssuedApproval, TokenError> {
+        let expires_at = key.expiry(grant.expires_at);
         let cnf = match (grant.jkt, grant.x5t_s256) {
             (Some(_), Some(_)) => {
                 return Err(TokenError::Malformed(
@@ -221,14 +233,17 @@ impl Issuer {
             lease: grant.lease.to_owned(),
             ch: grant.call_hash.to_owned(),
             iat: grant.granted_at.unix_timestamp(),
-            exp: key.expiry(grant.expires_at).unix_timestamp(),
+            exp: expires_at.unix_timestamp(),
             jti: grant.approval_id.to_owned(),
             cnf,
         };
         let mut header = Header::new(Algorithm::EdDSA);
         header.typ = Some(APPROVAL_TOKEN_TYPE.to_owned());
         header.kid = Some(key.kid());
-        key.sign_jws(&header, &claims)
+        Ok(IssuedApproval {
+            token: key.sign_jws(&header, &claims)?,
+            expires_at,
+        })
     }
 }
 

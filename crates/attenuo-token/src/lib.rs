@@ -99,7 +99,9 @@ pub mod signer;
 pub mod testing;
 pub mod verifier;
 
-pub use approval::{ApprovalClaims, ApprovalGrant, ApprovalMismatch, APPROVAL_TOKEN_TYPE};
+pub use approval::{
+    ApprovalClaims, ApprovalGrant, ApprovalMismatch, IssuedApproval, APPROVAL_TOKEN_TYPE,
+};
 pub use claims::{
     normalize_resources, ActClaim, Claims, MayAct, JWT_TOKEN_TYPE_URN, MAX_RESOURCES,
     MAX_RESOURCE_BYTES, OU_SIG_CONTEXT, OU_SIG_VERSION, TOKEN_TYPE,

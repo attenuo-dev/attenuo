@@ -212,8 +212,9 @@ impl KeyCertificate {
     /// [`TokenError::Key`] when `iss`, `tenant` or `node` is empty; when `x` is not the one
     /// base64url spelling of 32 bytes or is a weak key ([`crate::is_weak_ed25519_key`]); when
     /// `kid` is not that key's; when `not_after` is not after `not_before`, `verify_until` is
-    /// before `not_after` or one of them is no time; when `authority` is weak, is not the key `certified_by` names, or is the certified
-    /// key itself; and when the signature does not verify or is spelled another way.
+    /// before `not_after` or one of them is no time; when `authority` is weak, is not the key
+    /// `certified_by` names, or is the certified key itself; and when the signature does not
+    /// verify or is spelled another way.
     pub fn verify(&self, authority: &[u8; 32]) -> Result<(), TokenError> {
         self.verified(&PublicKey::from_raw(*authority)?).map(drop)
     }
@@ -424,7 +425,8 @@ impl Issuer {
     /// # Errors
     ///
     /// [`TokenError::Key`] when `tenant`, `node` or the configured issuer is empty or
-    /// the times are not in their order (the signer is not asked then);
+    /// the times are not in their order, or when the key was withdrawn (the signer is not asked
+    /// then);
     /// [`TokenError::Signer`] when an external signer holds the key and gives no usable
     /// signature.
     pub fn certify(
@@ -450,6 +452,9 @@ impl Issuer {
             signature: String::new(),
         };
         certificate.read()?;
+        if self.delegation.withdrawn.contains(&certificate.kid) {
+            return Err(refused("its key was withdrawn"));
+        }
         certificate.signature =
             self.key
                 .sign_detached_as(SignatureClass::Audit, &certificate.statement(), None)?;
@@ -533,7 +538,7 @@ impl Issuer {
     /// is refused by the verifiers made from now on ([`Issuer::verifier`]), and so is every
     /// token that descends from a root token it signed. When it is the key that signs, the
     /// issuer signs no token until [`Issuer::use_delegated_key`] gives it another one; the
-    /// issuer key does not take its place. Returns whether the key was trusted.
+    /// issuer key does not take its place. Returns whether the key was trusted until now.
     ///
     /// This issuer never trusts the key again, as a delegated key or as a retired one, also
     /// when it did not know it yet. Another issuer made later knows nothing of it.
@@ -541,10 +546,16 @@ impl Issuer {
     /// Tokens signed with another delegated key stay good, those included that were exchanged
     /// for a token of this one. When a private key may be known to someone else, withdraw every
     /// delegated key.
-    pub fn withdraw_delegated_key(&mut self, kid: &str) -> bool {
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::Key`] when `kid` is the issuer key or a retired one, which stay trusted.
+    pub fn withdraw_delegated_key(&mut self, kid: &str) -> Result<bool, TokenError> {
         let is = |key: &PublicKey| key.kid() == kid;
         if is(&self.key.public_key()) || self.previous.iter().any(is) {
-            return false;
+            return Err(TokenError::Key(format!(
+                "{kid} is a key the audit log is checked with, not a delegated one"
+            )));
         }
         let before = self.delegation.listed.len();
         self.delegation.listed.retain(|(k, _)| !is(k));
@@ -554,12 +565,13 @@ impl Issuer {
         if !self.delegation.withdrawn.iter().any(|w| w == kid) {
             self.delegation.withdrawn.push(kid.to_owned());
         }
-        self.delegation.listed.len() != before
+        Ok(self.delegation.listed.len() != before)
     }
 
     /// The `kid` that a token signed now would have in its header: that of the delegated key
     /// in use, or [`Issuer::key_id`] when the issuer key signs the tokens. `None` while an
-    /// issuer that signs with delegated keys has none. Whether the key's time has come or passed is not checked.
+    /// issuer that signs with delegated keys has none. Whether the key's time has come or passed
+    /// is not checked.
     pub fn token_key_id(&self) -> Option<String> {
         if self.delegation.authority_signs() {
             return Some(self.key_id());
@@ -616,6 +628,9 @@ impl Issuer {
                 .map(|raw| PublicKey::from_raw(*raw))
                 .ok_or_else(|| refused("it was signed by an authority that is not trusted"))??
         };
+        if self.delegation.knows(&authority) {
+            return Err(refused("it was signed by a delegated key"));
+        }
         let certified = certificate.verified(&authority)?;
         if certificate.iss != self.config().issuer {
             return Err(refused("it is for another issuer"));
@@ -1253,7 +1268,7 @@ mod tests {
         let (issuer, signer, key) = delegated();
         let first = root(&issuer, FROM, None).unwrap();
         let second = child(&issuer, &first.token, FROM).unwrap();
-        let approval = issuer.issue_approval_at(&grant(), FROM).unwrap();
+        let approval = issuer.issue_approval_at(&grant(), FROM).unwrap().token;
         assert!(signer.take_classes().is_empty(), "the signer was asked");
         for token in [&first.token, &second.token, &approval] {
             assert_eq!(header_kid(token), key.kid());
@@ -1413,6 +1428,7 @@ mod tests {
         let issuer = issuer.with_delegated_tokens();
         assert_eq!(issuer.token_key_id(), Some(key.kid()));
     }
+
     /// The key signs from `not_before` on, and no more at `not_after`.
     #[test]
     fn the_key_signs_within_its_time_only() {
@@ -1448,7 +1464,7 @@ mod tests {
         let direct = sharing(&signer);
         assert_eq!(
             direct.issue_approval(&grant()).unwrap(),
-            direct.issue_approval_at(&grant(), TO).unwrap()
+            direct.issue_approval_at(&grant(), TO).unwrap().token
         );
     }
 
@@ -1469,7 +1485,11 @@ mod tests {
                 ..grant()
             };
             let approval = issuer.issue_approval_at(&grant, FROM).unwrap();
-            assert_eq!(payload(&approval)["exp"], json!(given.unix_timestamp()));
+            assert_eq!(approval.expires_at, given);
+            assert_eq!(
+                payload(&approval.token)["exp"],
+                json!(given.unix_timestamp())
+            );
         }
     }
 
@@ -1517,7 +1537,7 @@ mod tests {
         };
         let token = lasting_root(&issuer, &lasting);
         let anonymous = resigned(&token, &key, None);
-        let approval = issuer.sign_approval(&grant(), &lasting).unwrap();
+        let approval = issuer.sign_approval(&grant(), &lasting).unwrap().token;
         let v = issuer.verifier();
         let last = LISTED - TICK;
         v.verify(&token, last).unwrap();
@@ -1584,7 +1604,7 @@ mod tests {
             [key1.kid(), key2.kid()]
         );
         let parent = root(&issuer, TO - TICK, Some(Duration::hours(1))).unwrap();
-        let approval = issuer.issue_approval_at(&grant(), TO - TICK).unwrap();
+        let approval = issuer.issue_approval_at(&grant(), TO - TICK).unwrap().token;
 
         issuer
             .use_delegated_key(key2.clone(), &certificate, TENANT, TO)
@@ -1708,6 +1728,25 @@ mod tests {
         );
     }
 
+    /// A delegated key certifies no other, also when a caller names it as an earlier authority
+    /// and after it was withdrawn.
+    #[test]
+    fn a_delegated_key_certifies_nothing() {
+        let (mut issuer, _, key) = delegated();
+        let (_, mut certificate) = next_key(&issuer);
+        certificate.certified_by = key.kid();
+        certificate.signature = URL_SAFE_NO_PAD.encode(key.sign_raw(&certificate.statement()));
+        certificate.verify(&key.public_key()).unwrap();
+        for _ in 0..2 {
+            assert_refused(
+                issuer.trust_delegated_key(&certificate, TENANT, &[key.public_key()]),
+                "signed by a delegated key",
+            );
+            issuer.withdraw_delegated_key(&key.kid()).unwrap();
+        }
+        assert!(issuer.token_public_keys(FROM).is_empty());
+    }
+
     /// The retired keys verify the audit chain, so no key is both retired and delegated,
     /// whichever comes first.
     #[test]
@@ -1740,11 +1779,12 @@ mod tests {
     /// chain, also when it was withdrawn before it was known.
     #[test]
     fn a_withdrawn_key_does_not_come_back() {
-        let (mut issuer, _, key) = delegated();
+        let (mut issuer, signer, key) = delegated();
+        let withdrawn = key.clone();
         let certificate = issuer.certify(&key, TENANT, NODE, FROM, TO, LISTED);
         let (key2, certificate2) = next_key(&issuer);
-        assert!(issuer.withdraw_delegated_key(&key.kid()));
-        assert!(!issuer.withdraw_delegated_key(&key2.kid()));
+        assert!(issuer.withdraw_delegated_key(&key.kid()).unwrap());
+        assert!(!issuer.withdraw_delegated_key(&key2.kid()).unwrap());
         for (key, certificate) in [(key, certificate.unwrap()), (key2, certificate2)] {
             assert_refused(
                 issuer.use_delegated_key(key.clone(), &certificate, TENANT, TO - TICK),
@@ -1762,11 +1802,19 @@ mod tests {
         assert_eq!(kids(&issuer.trusted_public_keys()), [issuer.key_id()]);
         assert!(issuer.token_public_keys(FROM).is_empty());
 
+        // Nor is a new certificate made for it.
+        signer.take_classes();
+        assert_refused(
+            issuer.certify(&withdrawn, TENANT, NODE, FROM, TO, LISTED),
+            "was withdrawn",
+        );
+        assert!(signer.take_classes().is_empty(), "the signer was asked");
+
         // The keys of the audit chain are not touched by it.
         let retired = SigningKey::generate().unwrap().public_key();
         issuer.trust_previous_public_key(retired.to_raw()).unwrap();
         for kid in [issuer.key_id(), retired.kid()] {
-            assert!(!issuer.withdraw_delegated_key(&kid));
+            assert_refused(issuer.withdraw_delegated_key(&kid), "the audit log");
         }
         issuer.trust_previous_public_key(retired.to_raw()).unwrap();
         assert_eq!(kids(&issuer.token_public_keys(FROM)), [retired.kid()]);
@@ -1786,11 +1834,10 @@ mod tests {
         let parent2 = root(&issuer, now, None).unwrap().token;
         signer.take_classes();
 
-        assert!(!issuer.withdraw_delegated_key("unknown"));
-        assert!(!issuer.withdraw_delegated_key(&issuer.key_id()));
+        assert!(!issuer.withdraw_delegated_key("unknown").unwrap());
         issuer.verifier().verify(&parent, FROM).unwrap();
-        assert!(issuer.withdraw_delegated_key(&key1.kid()));
-        assert!(!issuer.withdraw_delegated_key(&key1.kid()));
+        assert!(issuer.withdraw_delegated_key(&key1.kid()).unwrap());
+        assert!(!issuer.withdraw_delegated_key(&key1.kid()).unwrap());
         assert!(matches!(
             issuer.verifier().verify(&parent, FROM),
             Err(TokenError::UnknownKeyId(_))
@@ -1798,7 +1845,7 @@ mod tests {
         issuer.verifier().verify(&parent2, now).unwrap();
         root(&issuer, now, None).unwrap();
 
-        assert!(issuer.withdraw_delegated_key(&key2.kid()));
+        assert!(issuer.withdraw_delegated_key(&key2.kid()).unwrap());
         assert_eq!(issuer.token_key_id(), None);
         assert!(issuer.token_public_keys(now).is_empty());
         assert!(issuer.verifier().key_ids().is_empty());
@@ -1937,7 +1984,7 @@ mod tests {
             .unwrap();
         assert_eq!(WIPED.with(Cell::get), count);
         // The issuer held the last reference.
-        issuer.withdraw_delegated_key(&certificate.kid);
+        issuer.withdraw_delegated_key(&certificate.kid).unwrap();
         assert_eq!(WIPED.with(Cell::get), count + 1);
     }
 }

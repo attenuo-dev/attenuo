@@ -464,8 +464,9 @@ impl Issuer {
     /// # Errors
     ///
     /// [`TokenError::NoLifetimeLeft`] when `options.not_after`, or the `verify_until` of the
-    /// delegated key in use, is less than a second after `now`; [`TokenError::Chain`] when [`DelegationChain::root`] refuses the hop (empty
-    /// subject, agent or capabilities, an invalid capability, an unrepresentable expiry);
+    /// delegated key in use, is less than a second after `now`; [`TokenError::Chain`] when
+    /// [`DelegationChain::root`] refuses the hop (empty subject, agent or capabilities, an invalid
+    /// capability, an unrepresentable expiry);
     /// [`TokenError::Malformed`] when a time in the chain has no RFC 3339 form or `options.cnf`
     /// is not a SHA-256 thumbprint; [`TokenError::Signer`] when an external signer holds the key
     /// and gives no usable signature, or when delegated keys sign the tokens and none is in use
