@@ -63,7 +63,7 @@
 //! every one must start again) and every session of one account from the store, where every
 //! node reads them, in one transaction, and writes an `admin.console.sessions.revoke` record.
 //! On an encrypted platform it can fail after it ended some of them; it then writes the record
-//! with what it ended and `"finished": false`, and answers an error.
+//! with the reason `admin_action_unfinished`, and answers an error.
 //! A callback that took its sign-in before the revocation finds it gone when it comes to make
 //! its session, so no session of the account is left behind. For a console session it is a
 //! step-up route itself.
@@ -2394,8 +2394,8 @@ pub struct RevokeBody {
 /// makes no session. Writes an `admin.console.sessions.revoke` record on the default tenant's
 /// chain. The revocation stands even when the record cannot be written (undoing it would be the
 /// unsafe direction): the answer's `audit_id` is then `null`. One that fails after it ended some
-/// of the sessions, which only an encrypted platform does, gets its record too, with what it
-/// ended and `"finished": false`; when that one cannot be written it is in the server's log
+/// of the sessions, which only an encrypted platform does, gets its record too, with the
+/// reason `admin_action_unfinished`; when that one cannot be written it is in the server's log
 /// whole, and is counted. Answers `{"issuer", "sub",
 /// "revoked": <live sessions ended>, "sign_ins_cancelled": <sign-ins in progress deleted>,
 /// "audit_id"}`. Without console sign-in: 404 `not_found`. For a console session this is a

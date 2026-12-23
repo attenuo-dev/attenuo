@@ -349,8 +349,7 @@ async fn a_revocation_with_the_keys_withdrawn_did_not_finish() {
 
 /// The rows of the platform's index key and data key were damaged, so no session can be opened by
 /// anyone nor told from the account's: the end of one account's sessions ends all of the issuer
-/// under that data key, counts them, and is a success. A session made later has a new data key and
-/// stays.
+/// under that data key, counts them, and is a success.
 #[tokio::test]
 async fn the_sessions_under_a_damaged_data_key_end_with_an_account() {
     let d = Deployment::default();
