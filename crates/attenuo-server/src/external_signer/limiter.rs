@@ -23,6 +23,9 @@
 //!   which is how the part of an idle tenant is lent out: the idle tenant's credit is full,
 //!   and what keeps coming in is free for the others. The credit itself is never lent, so a
 //!   tenant that comes back finds it, whatever the others asked for meanwhile.
+//!   The credits are brought up to date when a slot may be handed out. A token that their sum
+//!   already refuses looks at no other tenant: a burst of refused tokens would otherwise hold
+//!   the lock of every signer the longer, the more tenants there are.
 //! - **Who counts.** A tenant with a [`Share`] held for it, however many are, which counts
 //!   once. Once the server has said which tenants sign with their keys in force
 //!   ([`Limiter::set_signing`]), only those: the signer a tenant had before it was removed may
@@ -114,8 +117,15 @@ struct Bucket {
     line: u64,
     /// When it was last filled.
     at: Instant,
+    /// When the credits were last brought up to date ([`Bucket::credit`]): a token that is
+    /// refused does not do it, since it walks all the tenants.
+    credited: Instant,
     /// The tenants a [`Share`] is held for now.
     tenants: BTreeMap<String, Tenant>,
+    /// How many of them count.
+    counted: u64,
+    /// The credits of all of them together, at `credited`.
+    credits: u64,
     /// The tenants whose keys in force sign here, once the server said so
     /// ([`Limiter::set_signing`]); before that every tenant with a share counts.
     signing: Option<BTreeSet<String>>,
@@ -142,42 +152,74 @@ impl Bucket {
         self.signing.as_ref().is_none_or(|s| s.contains(name))
     }
 
-    /// The tenants that get a part.
-    fn counted(&self) -> usize {
-        self.tenants.keys().filter(|n| self.counts(n)).count()
-    }
-
-    /// Add what came in until `now` to the bucket, and to the credit of each tenant that
-    /// counts.
+    /// Add what came in until `now` to the bucket. The credits stay as they were at
+    /// `credited`.
     fn fill(&mut self, now: Instant) {
-        // A second fills everything, so a longer time is no different (and cannot overflow).
+        // A second fills the bucket, so a longer time is no different (and cannot overflow).
         let elapsed = now
             .saturating_duration_since(self.at)
             .min(Duration::from_secs(1));
         let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(SLOT);
         self.at = self.at.max(now);
-        let Some(limit) = self.rate else { return };
-        let rate = u64::from(limit);
+        let Some(rate) = self.rate.map(u64::from) else {
+            return;
+        };
         let came_in = nanos * rate;
         let paid = came_in.min(self.owed);
         self.owed -= paid;
         self.level = (self.level + came_in - paid).min(rate * SLOT);
         self.line = (self.line + came_in / 2).min(CREDIT_LINE * SLOT);
-        let count = u64::try_from(self.counted()).unwrap_or(u64::MAX).max(1);
-        let unreserved = unreserved(limit);
-        let earned =
-            u128::from(unreserved) * u128::from(nanos) / (u128::from(SLOT) * u128::from(count));
-        let earned = u64::try_from(earned).unwrap_or(u64::MAX);
-        let most = (unreserved / count).max(SLOT);
-        let signing = self.signing.as_ref();
-        for (name, t) in &mut self.tenants {
-            t.credit = if signing.is_none_or(|s| s.contains(name)) {
+    }
+
+    /// What each tenant that counts earned since `credited`, and the most credit it may have,
+    /// at `rate`.
+    fn earned(&self, rate: u32) -> (u64, u64) {
+        let count = self.counted.max(1);
+        let nanos = self.at.saturating_duration_since(self.credited).as_nanos();
+        let earned = u128::from(unreserved(rate)).saturating_mul(nanos)
+            / (u128::from(SLOT) * u128::from(count));
+        let most = (unreserved(rate) / count).max(SLOT);
+        (u64::try_from(earned).unwrap_or(u64::MAX), most)
+    }
+
+    /// Bring the credit of every tenant, and their sum, up to when the bucket was filled, and
+    /// hold them to the parts there are now. Every change of the rate or of who counts does it
+    /// before, at the old parts, and after, at the new ones.
+    fn credit(&mut self) {
+        let earned = self.rate.map(|rate| self.earned(rate));
+        self.credited = self.at;
+        let Some((earned, most)) = earned else { return };
+        self.credits = 0;
+        for t in self.tenants.values_mut() {
+            t.credit = if t.counts {
                 t.credit.saturating_add(earned).min(most)
             } else {
                 0
             };
+            self.credits = self.credits.saturating_add(t.credit);
         }
     }
+
+    /// Whether a token signature of the tenant `own` gets no slot when `left` is what it would
+    /// leave in the bucket, as far as that can be told without a walk over the tenants: the
+    /// credits of the others were at least what they were at `credited`.
+    fn refused_at_sight(&self, own: &Tenant, left: u64, rate: u32) -> bool {
+        let (earned, most) = self.earned(rate);
+        let credit = if own.counts {
+            own.credit.saturating_add(earned).min(most)
+        } else {
+            0
+        };
+        credit < SLOT && left < reserve(rate) + kept(self.credits.saturating_sub(own.credit), rate)
+    }
+}
+
+/// What a tenant without credit has to leave in the bucket, over the reserve, when the credits
+/// of the others add up to `others`. A full bucket always has one slot to lend: with more
+/// tenants than unreserved slots their credits can add up to more than there is, and would
+/// otherwise keep each other from ever borrowing.
+fn kept(others: u64, rate: u32) -> u64 {
+    others.min(unreserved(rate).saturating_sub(SLOT))
 }
 
 /// A limit too low for the tenants that sign through it ([`Limiter::crowded`]).
@@ -225,6 +267,8 @@ impl std::fmt::Display for Crowded {
 struct Tenant {
     /// What it may take whatever the other tenants ask for, in units of 1 / [`SLOT`].
     credit: u64,
+    /// Whether it gets a part ([`Bucket::counts`]).
+    counts: bool,
     /// The [`Share`]s held for it (two while its keys are being replaced).
     holders: usize,
 }
@@ -259,7 +303,10 @@ impl Limiter {
                 owed: 0,
                 line: CREDIT_LINE * SLOT,
                 at,
+                credited: at,
                 tenants: BTreeMap::new(),
+                counted: 0,
+                credits: 0,
                 signing: None,
                 wanted: None,
                 said: None,
@@ -280,24 +327,32 @@ impl Limiter {
         let mut bucket = self.lock();
         // What came in until now came in at the rate before.
         self.fill(&mut bucket);
+        bucket.credit();
         if let (None, Some(new)) = (bucket.rate, rate) {
             bucket.level = u64::from(new) * SLOT;
             bucket.owed = 0;
         }
-        // Each use of the bucket fills it first, which holds the slots and the credits to what
-        // a second at this limit gives.
+        // Each use of the bucket fills it first, which holds the slots to what a second at this
+        // limit gives.
         bucket.rate = rate;
+        bucket.credit();
     }
 
     /// Say which tenants sign here with their keys in force: from now on only they share what
     /// is not reserved, each from its first [`Share`] on. `wanted` is how many there would be if
     /// none was without its keys: what the limit is measured against ([`Self::crowded`]).
     pub(crate) fn set_signing(&self, signing: BTreeSet<String>, wanted: usize) {
-        let mut bucket = self.lock();
-        self.fill(&mut bucket);
+        let bucket = &mut *self.lock();
+        self.fill(bucket);
+        bucket.credit();
+        bucket.counted = 0;
+        for (name, t) in &mut bucket.tenants {
+            t.counts = signing.contains(name);
+            bucket.counted += u64::from(t.counts);
+        }
         bucket.signing = Some(signing);
         bucket.wanted = Some(wanted);
-        self.fill(&mut bucket);
+        bucket.credit();
     }
 
     /// Why the limit is too low for the tenants whose keys are in Vault, those without keys now
@@ -306,10 +361,8 @@ impl Limiter {
     pub(crate) fn crowded(&self) -> Option<Crowded> {
         let bucket = self.lock();
         let rate = bucket.rate?;
-        let (for_tokens, tenants) = (
-            unreserved(rate) / SLOT,
-            u64::try_from(bucket.wanted.unwrap_or_else(|| bucket.counted())).unwrap_or(u64::MAX),
-        );
+        let wanted = bucket.wanted.map(|n| u64::try_from(n).unwrap_or(u64::MAX));
+        let (for_tokens, tenants) = (unreserved(rate) / SLOT, wanted.unwrap_or(bucket.counted));
         (for_tokens < tenants).then_some(Crowded {
             rate,
             for_tokens,
@@ -346,9 +399,16 @@ impl Limiter {
     pub(crate) fn share(self: &Arc<Self>, tenant: &str) -> Share {
         let mut bucket = self.lock();
         self.fill(&mut bucket);
-        bucket.tenants.entry(tenant.to_owned()).or_default().holders += 1;
-        // The others' parts are smaller from now on.
-        self.fill(&mut bucket);
+        bucket.credit();
+        let counts = bucket.counts(tenant);
+        let t = bucket.tenants.entry(tenant.to_owned()).or_default();
+        t.holders += 1;
+        if t.holders == 1 {
+            t.counts = counts;
+            bucket.counted += u64::from(counts);
+            // The others' parts are smaller from now on.
+            bucket.credit();
+        }
         drop(bucket);
         Share {
             limiter: Arc::clone(self),
@@ -361,7 +421,7 @@ impl Limiter {
         self.bucket.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Add what came in since the last time, to the bucket and to each tenant's credit.
+    /// Add what came in since the last time to the bucket.
     fn fill(&self, bucket: &mut Bucket) {
         bucket.fill(self.time.now());
     }
@@ -392,28 +452,28 @@ impl Limiter {
         if left < reserve(rate) {
             return false;
         }
-        let others = bucket
-            .tenants
-            .iter()
-            .filter(|(name, _)| name.as_str() != tenant)
-            .fold(0u64, |sum, (_, t)| sum.saturating_add(t.credit));
+        // Most tokens over the limit end here: many are refused in the time of one slot, and
+        // the walk over the tenants below, which all signers wait for, is for the others.
+        let own = bucket.tenants.get(tenant);
+        if own.is_none_or(|own| bucket.refused_at_sight(own, left, rate)) {
+            return false;
+        }
+        bucket.credit();
         let Some(own) = bucket.tenants.get_mut(tenant) else {
             return false;
         };
-        if own.credit >= SLOT {
-            own.credit -= SLOT;
+        let spent = if own.credit >= SLOT {
+            SLOT
         } else {
-            // A full bucket always has one slot to lend. With more tenants than unreserved
-            // slots their credits can add up to more than there is, and would otherwise keep
-            // each other from ever borrowing.
-            let kept = others.min(unreserved(rate).saturating_sub(SLOT));
-            if left < reserve(rate) + kept {
+            if left < reserve(rate) + kept(bucket.credits - own.credit, rate) {
                 return false;
             }
             // What it had saved goes with the slot it borrows. Kept, it would soon make a whole
             // slot more than the bucket holds for the credits, at another tenant's cost.
-            own.credit = 0;
-        }
+            own.credit
+        };
+        own.credit -= spent;
+        bucket.credits -= spent;
         bucket.level = left;
         true
     }
@@ -440,8 +500,11 @@ impl Limiter {
                 return Err((needed + bucket.owed - bucket.level).div_ceil(rate));
             }
             bucket.level -= taken;
+            bucket.credit();
             if let Some(own) = bucket.tenants.get_mut(tenant) {
-                own.credit = own.credit.saturating_sub(taken);
+                let spent = own.credit.min(taken);
+                own.credit -= spent;
+                bucket.credits -= spent;
             }
             Ok(())
         })
@@ -594,10 +657,16 @@ impl Drop for Share {
         let mut bucket = self.limiter.lock();
         // What came in until now came in with the tenant registered.
         self.limiter.fill(&mut bucket);
-        if let Some(t) = bucket.tenants.get_mut(&self.tenant) {
-            t.holders -= 1;
-            if t.holders == 0 {
-                bucket.tenants.remove(&self.tenant);
+        let bucket = &mut *bucket;
+        let Some(t) = bucket.tenants.get_mut(&self.tenant) else {
+            return;
+        };
+        t.holders -= 1;
+        if t.holders == 0 {
+            bucket.credit();
+            if let Some(t) = bucket.tenants.remove(&self.tenant) {
+                bucket.counted -= u64::from(t.counts);
+                bucket.credits -= t.credit;
             }
         }
     }
@@ -666,6 +735,14 @@ mod tests {
     fn limiter(rate: u32) -> (Arc<Limiter>, Arc<ManualTime>) {
         let time = ManualTime::new();
         (Limiter::new(rate, time.clone()), time)
+    }
+
+    /// The credit of `tenant`, brought up to now with everyone's.
+    fn credit_now(l: &Limiter, tenant: &str) -> u64 {
+        let mut bucket = l.lock();
+        l.fill(&mut bucket);
+        bucket.credit();
+        bucket.tenants[tenant].credit
     }
 
     /// How many slots `share` gets of `class` right now, without waiting.
@@ -771,11 +848,7 @@ mod tests {
                     all[who].take(Token, time.now());
                     continue;
                 }
-                let credit = {
-                    let mut bucket = l.lock();
-                    l.fill(&mut bucket);
-                    bucket.tenants[&format!("t{who}")].credit / SLOT
-                };
+                let credit = credit_now(&l, &format!("t{who}")) / SLOT;
                 for slot in 0..credit {
                     assert!(
                         all[who].take(Token, time.now()).is_some(),
@@ -784,6 +857,115 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A token refused without a look at every tenant is one that the look would have refused
+    /// too: a limiter whose credits are brought up to date before each signature answers the
+    /// same, whatever tenants, limits and signatures come and go.
+    #[test]
+    fn a_token_refused_at_sight_would_be_refused_anyway() {
+        // A fixed run of numbers that look random (xorshift), so a failure repeats.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let time = ManualTime::new();
+        let both = [10, 10].map(|rate| Limiter::new(rate, time.clone()));
+        let mut shares: Vec<(u64, [Share; 2])> = Vec::new();
+        let (mut taken, mut refused, mut unwalked) = (0, 0, 0);
+        for step in 0..60_000 {
+            // Times and rates that any number of tenants up to eight divides without a rest, so
+            // that the credits of the two are the same to the last unit.
+            time.advance(Duration::from_micros(840 * next(72)));
+            let who = next(8);
+            match next(200) {
+                0..=5 => {
+                    let rate =
+                        [Some(10), Some(20), Some(40), None][usize::try_from(next(4)).unwrap()];
+                    both.iter().for_each(|l| l.set_rate(rate));
+                }
+                6 => {
+                    let named = next(9);
+                    for l in &both {
+                        let names = (0..named).map(|i| format!("t{i}")).collect();
+                        l.set_signing(names, 8);
+                    }
+                }
+                7..=11 if shares.len() < 8 => {
+                    let one = |l: &Arc<Limiter>| l.share(&format!("t{who}"));
+                    shares.push((who, [one(&both[0]), one(&both[1])]));
+                }
+                12..=14 if !shares.is_empty() => {
+                    let at = usize::try_from(next(shares.len() as u64)).unwrap();
+                    drop(shares.swap_remove(at));
+                }
+                15 => {
+                    for l in &both {
+                        let new = l.share(&format!("t{who}")).connecting(READ);
+                        new.limiter
+                            .take_connecting(&new.tenant, SELF_TEST, time.now());
+                    }
+                }
+                16..=25 => {
+                    let slots = both.each_ref().map(|l| l.take_audit(time.now()));
+                    assert_eq!(slots[0], slots[1], "step {step}");
+                }
+                _ if !shares.is_empty() => {
+                    // Half of them for one tenant, so that it has no credit and the others do.
+                    let one_of = if next(2) == 0 { 1 } else { shares.len() as u64 };
+                    let at = usize::try_from(next(one_of)).unwrap();
+                    let (name, pair) = &shares[at];
+                    let [as_built, walked] = pair.each_ref();
+                    credit_now(&both[1], &format!("t{name}"));
+                    let before = both[0].lock().credited;
+                    let [got, wanted] =
+                        [as_built, walked].map(|s| s.take(Token, time.now()).is_some());
+                    assert_eq!(got, wanted, "step {step}: t{name}");
+                    taken += u32::from(got);
+                    refused += u32::from(!got);
+                    unwalked += u32::from(!got && both[0].lock().credited == before);
+                }
+                _ => {}
+            }
+            let bucket = both[0].lock();
+            let sum: u64 = bucket.tenants.values().map(|t| t.credit).sum();
+            let counted = bucket.tenants.values().filter(|t| t.counts).count();
+            assert_eq!(
+                (bucket.credits, bucket.counted),
+                (sum, counted as u64),
+                "step {step}"
+            );
+        }
+        assert!(
+            taken > 5_000 && unwalked > 5_000,
+            "{taken}, {refused}, {unwalked}"
+        );
+    }
+
+    /// Every signer waits while one looks at all the tenants, so the tokens that are refused in
+    /// the time of one slot do not each do it, however many tenants there are.
+    #[test]
+    fn a_refused_token_does_not_look_at_every_tenant() {
+        let (l, time) = limiter(1_200);
+        let all: Vec<Share> = (0..896).map(|i| l.share(&format!("t{i}"))).collect();
+        time.advance(Duration::from_secs(2));
+        let (mut refused, mut looks) = (0, 0);
+        for step in 0..20_000 {
+            time.advance(Duration::from_micros(10));
+            // One tenant that asks for all there is, then each of them.
+            let who = if step < 10_000 { 0 } else { step % all.len() };
+            let before = l.lock().credited;
+            if all[who].take(Token, time.now()).is_none() {
+                refused += 1;
+                looks += usize::from(l.lock().credited != before);
+            }
+        }
+        assert!(refused > 15_000, "{refused}");
+        // A few for each of the 240 slots that came in.
+        assert!(looks < refused / 20, "{looks} of {refused}");
     }
 
     /// What an idle tenant does not use is lent out: a single busy tenant of two gets the whole
@@ -1247,8 +1429,7 @@ mod tests {
         // Half a second of the four slots that were its part of the eight.
         assert_eq!(l.lock().tenants["a"].credit, 2 * SLOT);
         time.advance(Duration::from_millis(250));
-        l.fill(&mut l.lock());
-        assert_eq!(l.lock().tenants["a"].credit, 4 * SLOT);
+        assert_eq!(credit_now(&l, "a"), 4 * SLOT);
     }
 
     /// The limit is too low while it leaves less than a slot a second to each tenant, and the
