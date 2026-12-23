@@ -13,7 +13,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBeha
 use super::log::{entry_from_row, ENTRY_COLUMNS};
 use crate::checkpoint::{verify_with_checkpoints_in, Checkpoint, SignedVerifyReport, Start};
 use crate::error::AuditError;
-use crate::postgres::digest::{Digester, TableDigest, Value};
+use crate::store_copy::digest::{Digester, TableDigest, Value};
 use crate::tenant_import::command::{
     codes, copied, Prepared, TenantImportError, TenantImportReport,
 };
@@ -282,9 +282,9 @@ fn write(
                 row.push(rusqlite::types::Value::Text(t.to_owned()));
                 if let Err(e) = stmt.execute(rusqlite::params_from_iter(row)) {
                     fault = Some(e);
-                    return Err(crate::postgres::import::ImportError::Failed(
-                        AuditError::Storage(format!("table {}", c.target)),
-                    ));
+                    return Err(crate::store_copy::ImportError::Failed(AuditError::Storage(
+                        format!("table {}", c.target),
+                    )));
                 }
                 Ok(())
             })
@@ -328,7 +328,7 @@ fn read_back(tx: &Connection, tenant: &str) -> Result<Vec<TableDigest>, AuditErr
     let mut out = Vec::new();
     for c in copied() {
         let columns: Vec<&str> = c.columns().collect();
-        let types: Vec<crate::postgres::import::Ty> = c
+        let types: Vec<crate::store_copy::Ty> = c
             .spec
             .columns
             .iter()

@@ -48,10 +48,10 @@ use crate::chain::ChainRef;
 use crate::chains::ChainImport;
 use crate::checkpoint::{CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
-use crate::postgres::digest::{Digester, TableDigest, Value};
-use crate::postgres::import::{ImportError, TableSpec, AUDIT, TABLES};
 use crate::postgres::PostgresConfig;
 use crate::sqlite::import_source::Source;
+use crate::store_copy::digest::{Digester, TableDigest, Value};
+use crate::store_copy::{ImportError, TableSpec, AUDIT, TABLES};
 
 /// The rows a table of the source may give by default.
 pub const DEFAULT_MAX_ROWS: u64 = 50_000_000;
@@ -691,8 +691,8 @@ fn read_chain(source: &Source, now: OffsetDateTime) -> Result<ChainImport, Tenan
     // What the Postgres store refuses of a row, and records of a later format.
     let head_seq = source.head()?.map_or(source.floor, |(s, _)| s);
     source.rows(&AUDIT, |values| {
-        crate::postgres::import::row_check(&AUDIT, &values, head_seq)?;
-        crate::postgres::import::format_check(&values, source.min_reader_version)
+        crate::store_copy::row_check(&AUDIT, &values, head_seq)?;
+        crate::store_copy::format_check(&values, source.min_reader_version)
     })?;
     let mut entries = Vec::new();
     let mut ids = BTreeSet::new();
@@ -908,7 +908,7 @@ fn digest_copied(
             .collect();
         let cursors = c.spec.name == "audit_export_cursors";
         source.rows_where(c.spec, c.filter, &[], |values| {
-            crate::postgres::import::row_check(c.spec, &values, head_seq)?;
+            crate::store_copy::row_check(c.spec, &values, head_seq)?;
             if cursors {
                 cursor_check(&values, head_seq)?;
             }

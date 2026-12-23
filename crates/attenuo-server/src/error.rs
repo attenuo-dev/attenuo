@@ -524,8 +524,9 @@ impl From<attenuo_audit::AuditError> for ApiError {
             | E::NetworkFilesystem { .. }
             | E::Overloaded(_)
             | E::SchemaTooNew { .. }
-            // The store's tenancy state: read at a start and at a takeover only, never by a
-            // route; a route that ever meets it is a server fault.
+            // The store's tenancy state: read at a start and at a takeover, and for a cluster
+            // report, which answers that it is not known; a route that ever meets it is a
+            // server fault.
             | E::Tenancy { .. }
             // A withdrawn key, or a value or key that may not be used: the cause is in the log.
             | E::Sealing { .. }) => ApiError::internal(e),

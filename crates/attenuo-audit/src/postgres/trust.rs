@@ -2415,15 +2415,16 @@ mod tests {
         ("postgres/privileges.rs", "tenant_audit_anchors(shipped_at)"),
         ("postgres/mod.rs", "tenant_checkpoints"),
         ("postgres/mod.rs", "tenant_audit_anchors"),
-        // `attenuo store import` refuses a target that holds rows of a tenant's chain: the
-        // names of those tables (`CHAIN_TABLES`), and their emptiness check (`NON_EMPTY`).
-        ("postgres/import.rs", "tenant_checkpoints"),
-        ("postgres/import.rs", "tenant_audit_anchors"),
-        // `attenuo store import`: the table names of its specs, the copy's inserts, the check
-        // that the target is empty, and the one trigger it turns off and on again (and checks
-        // on). It reads the rows back for its verify through `rows_for_verify`.
-        ("postgres/import.rs", "checkpoints"),
-        ("postgres/import.rs", "audit_anchors"),
+        // The tables a copy reads and writes, by name: the specs of `attenuo store import` and
+        // `attenuo tenant import`, and the tables of a tenant's chain (`CHAIN_TABLES`). They
+        // read no row.
+        ("store_copy.rs", "checkpoints"),
+        ("store_copy.rs", "audit_anchors"),
+        ("store_copy.rs", "tenant_checkpoints"),
+        ("store_copy.rs", "tenant_audit_anchors"),
+        // `attenuo store import`: the copy's inserts, the check that the target is empty
+        // (`NON_EMPTY`), and the one trigger it turns off and on again (and checks on). It
+        // reads the rows back for its verify through `rows_for_verify`.
         (
             "postgres/import.rs",
             "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) SELECT * FROM \

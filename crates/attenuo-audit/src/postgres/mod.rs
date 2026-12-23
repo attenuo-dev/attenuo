@@ -145,7 +145,6 @@ mod console;
 mod console_accounts;
 mod delegated_keys;
 mod deliveries;
-pub(crate) mod digest;
 mod enable;
 mod export_cursor;
 pub(crate) mod import;
@@ -194,6 +193,7 @@ use crate::chain_share::BackgroundJob;
 use crate::error::AuditError;
 use crate::sealed_rows::{with_ready, Ready, StoreSealing, TenantValues, Wanted};
 use crate::spans::SpanKey;
+pub use crate::store_copy::digest::TableDigest;
 use crate::value_seal::ValueWriter;
 use crate::window::UserKey;
 #[cfg(any(test, feature = "testing"))]
@@ -205,7 +205,6 @@ pub use cluster::{
 pub use deliveries::{
     Delivery, DeliveryKind, CHAINS_PER_READ, DELIVERY_CONTEXT, DELIVERY_SCAN_MAX,
 };
-pub use digest::TableDigest;
 pub use enable::enable_tenancy;
 #[cfg(any(test, feature = "testing"))]
 pub use enable::{enable_tenancy_between_for_tests, migrate_lock_id_for_tests};
