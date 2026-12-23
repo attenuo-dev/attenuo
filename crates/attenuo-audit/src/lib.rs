@@ -47,6 +47,7 @@ pub mod lease;
 pub mod log;
 pub mod memory;
 pub mod names;
+mod opened_export;
 mod opening;
 pub mod pending;
 #[cfg(feature = "postgres")]
@@ -120,6 +121,8 @@ pub use export::{
     verify_export_with, Export, ExportChain, ExportFileReport, ExportHeader, ExportReport,
     LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4,
 };
+pub use opened_export::{OpenedEnd, OpenedHeader, Unopened, OPENED_FORMAT};
+
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use key_rows::SetValuesSealed;

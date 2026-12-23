@@ -1806,6 +1806,87 @@
       "allow_unsigned_tail": false,
       "chain": null,
       "drop_lines": [],
+      "error": "invalid audit export: this file is an opened copy of an audit log (`attenuo-audit-opened-v1`, written by `attenuo audit export --open`): a copy to read, with its sealed records in the clear. It is no evidence, so it cannot be verified, linked or imported. Take an export without `--open`",
+      "file": "opened.jsonl",
+      "name": "an opened copy",
+      "or_break": false,
+      "replace": [],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [
+        8,
+        9,
+        10,
+        11,
+        12,
+        13
+      ],
+      "error": "invalid audit export: this file is an opened copy of an audit log (`attenuo-audit-opened-v1`, written by `attenuo audit export --open`): a copy to read, with its sealed records in the clear. It is no evidence, so it cannot be verified, linked or imported. Take an export without `--open`",
+      "file": "opened.jsonl",
+      "name": "an opened copy that was cut",
+      "or_break": false,
+      "replace": [],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
+      "error": "invalid audit export: this file is an opened copy of an audit log (`attenuo-audit-opened-v1`, written by `attenuo audit export --open`): a copy to read, with its sealed records in the clear. It is no evidence, so it cannot be verified, linked or imported. Take an export without `--open`",
+      "file": "sealed.jsonl",
+      "name": "an export named an opened copy",
+      "or_break": false,
+      "replace": [
+        [
+          "attenuo-audit-export-v4",
+          "attenuo-audit-opened-v1"
+        ]
+      ],
+      "report": null
+    },
+    {
+      "allow_unsigned_tail": true,
+      "chain": null,
+      "drop_lines": [
+        13
+      ],
+      "error": null,
+      "file": "opened.jsonl",
+      "name": "an opened copy named an export",
+      "or_break": false,
+      "replace": [
+        [
+          "attenuo-audit-opened-v1",
+          "attenuo-audit-export-v4"
+        ]
+      ],
+      "report": {
+        "anchors": 0,
+        "bad_anchors": [],
+        "bad_checkpoints": [],
+        "checkpoints": 0,
+        "entries": 5,
+        "first_bad_seq": 5,
+        "first_seq": 1,
+        "from_anchor": false,
+        "from_genesis": true,
+        "last_seq": 11,
+        "last_signed_seq": null,
+        "ok": false,
+        "outside_range": 0,
+        "pruned_through": null,
+        "truncated": false,
+        "unsigned_tail": 4,
+        "unsigned_tail_rejected": false
+      }
+    },
+    {
+      "allow_unsigned_tail": false,
+      "chain": null,
+      "drop_lines": [],
       "error": null,
       "file": "sealed.jsonl",
       "name": "brackets in a text are no levels",

@@ -827,6 +827,26 @@ fn an_import_into_a_used_name_is_refused() {
     }
 }
 
+/// An opened copy of a log is no store: it is refused by its own code, on each target, and
+/// nothing is written.
+#[test]
+fn an_opened_copy_is_no_source_of_an_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let key = issuer();
+    let source = crate::import::opened_copy(dir.path());
+    for side in sides("an_opened_copy_is_no_source_of_an_import", dir.path(), &k) {
+        let why = refused_clean(
+            &side,
+            &side.state(),
+            &source,
+            tenant_import(side.target(), &ask("gamma", &source, &[&key])),
+            "opened_copy",
+        );
+        assert!(why.contains("is an opened copy of an audit log"), "{why}");
+    }
+}
+
 /// An id of a copied table the target holds under any tenant is refused, and nothing is
 /// written: a lease id, an approval id, a budget charge's decision id; an open notice's event
 /// id is refused as its own code.

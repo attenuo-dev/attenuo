@@ -525,6 +525,15 @@ pub(crate) fn tamper(path: &Path, sql: &str) {
     c.execute_batch(sql).unwrap();
 }
 
+/// The opened copy of the sealed log in `testdata/sealed-logs/`, as a file in `dir`.
+pub(crate) fn opened_copy(dir: &std::path::Path) -> std::path::PathBuf {
+    let golden = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/sealed-logs/opened.jsonl");
+    let path = dir.join("opened.jsonl");
+    std::fs::copy(golden, &path).unwrap();
+    path
+}
+
 pub(crate) fn refused(r: Result<ImportReport, ImportError>, code: &str) -> String {
     match r {
         Err(e @ ImportError::Refused { .. }) => {
@@ -1707,6 +1716,25 @@ fn a_source_of_the_version_before_is_refused_until_it_is_migrated() {
         }
         assert_eq!(target.marker(), "done");
     }
+}
+
+/// An opened copy of a log is no store to import: it is refused by its own code, and the answer
+/// says what the file is.
+#[test]
+fn an_opened_copy_is_refused_as_what_it_is() {
+    let Some((config, issuer, dir)) = setup("an_opened_copy_is_refused_as_what_it_is") else {
+        return;
+    };
+    let target = Target::new(&config);
+    let import = import_sqlite(
+        &opened_copy(dir.path()),
+        &target.config,
+        &keys(&issuer),
+        ImportOptions::default(),
+    );
+    let why = refused(import, "opened_copy");
+    assert!(why.contains("is an opened copy of an audit log"), "{why}");
+    assert_eq!(target.marker(), "none");
 }
 
 /// A NUL byte in a text column, or a record holding U+0000, is refused with its table and

@@ -86,6 +86,10 @@ const META_KEYS: &[&str] = &[
     "tenant_import:<tenant>",
 ];
 
+/// Refusal: the source is an opened copy of an audit log
+/// ([`OPENED_FORMAT`](crate::OPENED_FORMAT)), not a store.
+const OPENED_COPY: &str = "opened_copy";
+
 /// The prefix of the key of a tenant's import marker.
 pub(crate) const IMPORT_MARKER_PREFIX: &str = "tenant_import:";
 
@@ -448,6 +452,9 @@ impl Source {
                 )
             }
         }
+        // An opened copy is no store, and SQLite would only say that it is no database.
+        crate::opened_export::refuse_opened_file(&path)
+            .map_err(|e| refuse(OPENED_COPY, format!("{}: {e}", path.display())))?;
         if let Ok(Filesystem::Network(kind)) = filesystem::probe(&path) {
             return Err(refuse(
                 "network_filesystem",

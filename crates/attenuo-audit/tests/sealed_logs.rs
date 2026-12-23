@@ -23,9 +23,10 @@ use attenuo_audit::sealed_log::{
 };
 use attenuo_audit::{
     chain_of_export, checkpoint_line, entry_line, header_line, link_exports, parse_export,
-    verify_entries, verify_export_file_in, verify_export_in, verify_export_with, Anchor,
-    AuditEntry, ChainRef, Checkpoint, CheckpointKeys, Export, ExportHeader, LinkProblem,
-    VerifyOptions, ENTRY_HASH_VERSION, GENESIS_HASH, PRUNE_TOOL,
+    verify_entries, verify_export, verify_export_file, verify_export_file_in, verify_export_in,
+    verify_export_with, Anchor, AuditEntry, ChainRef, Checkpoint, CheckpointKeys, Export,
+    ExportHeader, LinkProblem, OpenedEnd, OpenedHeader, RecordFilter, Unopened, VerifyOptions,
+    ENTRY_HASH_VERSION, GENESIS_HASH, OPENED_FORMAT, PRUNE_TOOL,
 };
 use attenuo_core::{jcs, Decision, DecisionRecord, EncryptionInfo, LeaseId, RecordKind, TenantId};
 use attenuo_token::{Issuer, IssuerConfig};
@@ -324,11 +325,35 @@ fn copied_log() -> Log {
     log
 }
 
+/// An opened copy of `log`, the default chain's: one of its sealed entries was not opened.
+fn opened_copy(log: &Log) -> String {
+    let keys = Keys::new("default");
+    let (last, chain) = (log.entries.len() as u64, ChainRef::default_chain());
+    let header = OpenedHeader::new(&chain, 1, last, EXPORTED.into(), RecordFilter::default());
+    let mut out = header.line();
+    let mut end = OpenedEnd::default();
+    let last_sealed = log.entries.iter().rfind(|e| e.is_sealed()).unwrap().seq;
+    for e in &log.entries {
+        let opened = match e.envelope() {
+            None => Ok(e.record.clone()),
+            Some(_) if e.seq == last_sealed => Err(Unopened::KeyWithdrawn),
+            Some(v) => {
+                let dek = [1, 2].map(|n| keys.dek(n));
+                let dek = dek.iter().find(|d| d.id() == v.header().dek).unwrap();
+                Ok(dek.open_record(&keys.index, v).unwrap())
+            }
+        };
+        out += &end.entry_line(e, opened.as_ref().map_err(|why| *why));
+    }
+    out + &end.line()
+}
+
 /// Every golden file but the two of verdicts, by name.
 fn files() -> BTreeMap<&'static str, String> {
     let mut out = BTreeMap::new();
     let log = default_log();
     out.insert("sealed.jsonl", log.export(1, 11, None, &[2, 6, 11]));
+    out.insert("opened.jsonl", opened_copy(&log));
     out.insert("sealed-archive.jsonl", log.export(1, 5, None, &[2, 5]));
     out.insert(
         "sealed-pruned.jsonl",
@@ -530,9 +555,20 @@ const CASES: &[Case] = &[
     // An unknown member of the header, inside it 127 levels with the header's own, and 128.
     Case { name: "a value nested as deep as may be", replace: &[(EXPORTED_AT, concat!(r#""note":"#, nested!(""), r#","exported_at":"2026-12-11"#))], ..SEALED },
     Case { name: "a value nested too deep", replace: &[(EXPORTED_AT, concat!(r#""note":"#, nested!("[]"), r#","exported_at":"2026-12-11"#))], ..SEALED },
+    // An opened copy of the first file is no export, whatever is wrong with it besides, and
+    // nothing in it verifies once it is named one.
+    Case { name: "an opened copy", ..OPENED },
+    Case { name: "an opened copy that was cut", drop: &[8, 9, 10, 11, 12, 13], ..OPENED },
+    Case { name: "an export named an opened copy", replace: &[(V4, OPENED_FORMAT)], ..SEALED },
+    Case { name: "an opened copy named an export", replace: &[(OPENED_FORMAT, V4)], drop: &[13], allow_unsigned_tail: true, ..OPENED },
     Case { name: "brackets in a text are no levels", replace: &[(EXPORTED_AT, concat!(r#""note":"\"\\"#, nested!("[["), r#"","exported_at":"2026-12-11"#))], ..SEALED },
 ];
+const EXPORTED: &str = "2026-12-11T00:00:00Z";
 const V4: &str = "attenuo-audit-export-v4";
+const OPENED: Case = Case {
+    file: "opened.jsonl",
+    ..SEALED
+};
 /// The member `chain` of the header of `tenant-sealed.jsonl`, and the start of a header with
 /// none.
 const CHAIN: &str =
@@ -1084,6 +1120,107 @@ fn only_the_honest_files_verify() {
             ("brackets in a text are no levels", 4),
         ]
     );
+}
+
+/// The lines of an opened copy: a sealed entry that was opened, one that was not, a clear one as
+/// an export has it, and the counts last.
+#[test]
+fn an_opened_copy_says_what_was_opened() {
+    let log = default_log();
+    let text = opened_copy(&log);
+    let export = log.export(1, 11, None, &[]);
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        lines[0],
+        json!({"type": "header", "format": "attenuo-audit-opened-v1", "from": 1, "to": 11,
+               "exported_at": EXPORTED})
+    );
+    let mut unopened = Vec::new();
+    let mut opened = 0;
+    for ((e, line), stored) in log
+        .entries
+        .iter()
+        .zip(&lines[1..])
+        .zip(export.lines().skip(1))
+    {
+        let mut want: Value = serde_json::from_str(stored).unwrap();
+        if e.is_sealed() {
+            want["sealed"] = json!(true);
+            if line.get("unopened").is_some() {
+                want["unopened"] = json!("key_withdrawn");
+                unopened.push(e.seq);
+            } else {
+                opened += 1;
+                // The record itself, not what its header says.
+                assert_eq!(line["record"]["id"], e.record.id.to_string());
+                let who = line["record"]["originating_subject"].as_str().unwrap();
+                assert!(!who.starts_with("t1:"), "{who}");
+                assert!(line["record"].get("ct").is_none());
+                want["record"] = line["record"].clone();
+            }
+        }
+        assert_eq!(*line, want);
+    }
+    assert_eq!((opened, unopened.len()), (3, 1));
+    let last = text.lines().last().unwrap();
+    assert_eq!(
+        last,
+        r#"{"entries":11,"opened":3,"type":"end","unopened":1}"#
+    );
+    let end = OpenedEnd::parse(last).unwrap();
+    assert_eq!((end.entries, end.opened, end.unopened), (11, 3, 1));
+    for other in ["", r#"{"entries":1}"#, export.lines().last().unwrap()] {
+        assert_eq!(OpenedEnd::parse(other), None, "{other}");
+    }
+    // The members a filter and another chain add are those of an export's header.
+    let chain = ChainRef::of(&acme());
+    let filter = RecordFilter {
+        tool: Some("t".into()),
+        ..RecordFilter::default()
+    };
+    let header = OpenedHeader::new(&chain, 2, 3, EXPORTED.into(), filter.clone()).line();
+    let export = ExportHeader::new_in(&chain, 2, 3, EXPORTED.into()).with_filter(filter);
+    let as_export = header_line(&export).replace(&export.format, OPENED_FORMAT);
+    assert_eq!(header, as_export);
+}
+
+/// Everything that reads an export refuses an opened copy, in each form a file has, and says
+/// what it is.
+#[test]
+fn an_opened_copy_is_no_evidence() {
+    let log = default_log();
+    let text = opened_copy(&log);
+    let says = |e: attenuo_audit::AuditError| {
+        let e = e.to_string();
+        assert!(e.contains("opened copy of an audit log"), "{e}");
+    };
+    says(parse_export(&text).unwrap_err());
+    says(parse_export(text.lines().next().unwrap()).unwrap_err());
+    let header: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    says(parse_export(&json!({"header": header, "entries": 3}).to_string()).unwrap_err());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opened.jsonl");
+    std::fs::write(&path, &text).unwrap();
+    let options = VerifyOptions::default();
+    says(verify_export_file(&path, &keys(), options).unwrap_err());
+
+    // An `Export` that no file gives, with the header of one.
+    let mut export = parse_export(&log.export(1, 5, None, &[5])).unwrap();
+    export.header.as_mut().unwrap().format = OPENED_FORMAT.into();
+    says(verify_export(&export, &keys()).unwrap_err());
+    says(verify_export_with(&export, &keys(), options).unwrap_err());
+    says(verify_export_in(&ChainRef::default_chain(), &export, &keys(), options).unwrap_err());
+    says(chain_of_export(&export, None).unwrap_err());
+    let after = parse_export(&log.export(6, 11, None, &[11])).unwrap();
+    let links = link_exports(&[&export, &after]);
+    let [link] = links.as_slice() else {
+        panic!("{links:?}")
+    };
+    assert_eq!((link.earlier, link.later), (0, 0));
+    assert!(link.reason.contains("opened copy"), "{}", link.reason);
 }
 
 /// An edit that leaves an envelope breaks the chain at its entry; one that does not leave an
