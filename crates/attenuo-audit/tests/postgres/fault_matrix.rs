@@ -777,6 +777,14 @@ impl Handles {
     fn cluster_store(&self) -> &PostgresLeaseStore {
         self.cluster.store_for_tests()
     }
+
+    /// The `lock_timeout` and `statement_timeout` of every transaction from now on, or the
+    /// config's again.
+    fn set_transaction_timeouts(&self, timeouts: Option<(StdDuration, StdDuration)>) {
+        for store in [&self.store, self.log.store(), self.cluster_store()] {
+            store.set_transaction_timeouts(timeouts);
+        }
+    }
 }
 
 /// End every backend, other than the caller's, that holds a lock in `schema`: the
@@ -890,21 +898,7 @@ fn cell(ctx: &Ctx, path: Path, fault: Fault, n: usize) -> Kind {
         matches!(role, LeaderRole::Leader { .. }),
         "{name}: {role:?}"
     );
-    // The timeout cells write through handles of their own, with short timeouts.
-    let timed;
-    let h: &Handles = match fault {
-        Fault::LockTimeout | Fault::StatementTimeout => {
-            let mut config = ctx.db.config.clone();
-            if fault == Fault::LockTimeout {
-                config.lock_timeout = StdDuration::from_millis(300);
-            } else {
-                config.statement_timeout = StdDuration::from_millis(300);
-            }
-            timed = Handles::open(&config, &ctx.fence, "a", &ctx.signer);
-            &timed
-        }
-        _ => &ctx.handles,
-    };
+    let h = &ctx.handles;
     ctx.scoped(|| setup(ctx, h, path, n));
     let before = ctx.scoped(|| observe(ctx, h, path, n));
     let mut held = None;
@@ -930,10 +924,27 @@ fn cell(ctx: &Ctx, path: Path, fault: Fault, n: usize) -> Kind {
         Fault::AnswerLost => commit_fault(h, path, CommitFault::ErrorAfterCommit, true),
         Fault::AnswerAndLookupLost => commit_fault(h, path, CommitFault::ErrorAfterCommit, false),
         Fault::NotReplicated => commit_fault(h, path, CommitFault::NotReplicated, true),
-        Fault::LockTimeout | Fault::StatementTimeout => held = Some(EpochHeld::new(&ctx.db.config)),
+        Fault::LockTimeout | Fault::StatementTimeout => {
+            held = Some(EpochHeld::new(&ctx.db.config));
+            // Only the write under test runs with a short timeout: a slow machine may take
+            // longer for the steps before it.
+            let short = StdDuration::from_millis(300);
+            h.set_transaction_timeouts(Some(if fault == Fault::LockTimeout {
+                (short, ctx.db.config.statement_timeout)
+            } else {
+                (ctx.db.config.lock_timeout, short)
+            }));
+        }
     }
     let (kind, why, rid) = ctx.scoped(|| run(ctx, h, path, n));
+    h.set_transaction_timeouts(None);
     drop(held);
+    // The timeout of the cell ended the write, and not the other one.
+    match fault {
+        Fault::LockTimeout => assert!(why.contains("55P03"), "{name}: {why}"),
+        Fault::StatementTimeout => assert!(why.contains("57014"), "{name}: {why}"),
+        _ => {}
+    }
     // After the cell: what the node does next, and lead again where it lost the lead.
     match fault {
         Fault::LeaseLostAfter => {
@@ -1091,6 +1102,7 @@ fn the_fault_hooks_are_only_in_test_builds() {
     let hooks = [
         ("mod.rs", "fail_next_write_commit"),
         ("mod.rs", "before_next_write_commit"),
+        ("mod.rs", "set_transaction_timeouts"),
         ("log.rs", "before_next_append_commit"),
         ("log.rs", "before_unit_commit_number"),
         ("log.rs", "fail_next_commit"),
