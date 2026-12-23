@@ -14,9 +14,9 @@
 //! it back, and the key verifies again until its `verify_until`, which the authority did sign.
 //!
 //! **Rows are kept.** The audit record of a key names only a digest of its certificate, so the
-//! certificate must stay readable, and [`DelegatedKeysIn::first_delegated_at`] reads the oldest
-//! rows. The runtime role cannot delete a row, and nothing prunes the table. A node that makes
-//! a key every hour adds under 9,000 rows a year of less than 1 KB each.
+//! certificate must stay readable. The runtime role cannot delete a row, and nothing prunes the
+//! table. A tenant whose key is replaced every hour adds under 9,000 rows a year of less than
+//! 1 KB each.
 //!
 //! [`DelegatedKeysIn`] is what a store implements. Every method names its tenant and reads or
 //! changes only that tenant's rows. The memory, SQLite and Postgres lease stores implement it;
@@ -41,6 +41,10 @@ pub(crate) const DELEGATED_KEYS_SCHEMA: u32 = 22;
 const MAX_NODE: usize = 97;
 /// The largest certificate, in bytes of its JSON text.
 const MAX_CERTIFICATE: usize = 4096;
+/// How long before the time of a withdrawal a key may have ended and still be marked, in
+/// seconds. The clock of another node, or of this one later, may be behind the one that
+/// withdraws, and the key would be in force again there.
+const WITHDRAW_MARGIN: i64 = 3600;
 /// The last second of the year 9999, the last one a stored time can name.
 const MAX_TIME: i64 = 253_402_300_799;
 
@@ -140,6 +144,14 @@ impl DelegatedKeyRow {
     ///
     /// [`AuditError::Storage`] for a text that is not a certificate.
     pub fn read_certificate(&self) -> Result<KeyCertificate, AuditError> {
+        // The derived reader takes an array of the members too, which the schemas refuse.
+        if !self
+            .certificate
+            .trim_start_matches([' ', '\t', '\n', '\r'])
+            .starts_with('{')
+        {
+            return Err(invalid("certificate"));
+        }
         serde_json::from_str(&self.certificate).map_err(|_| invalid("certificate"))
     }
 
@@ -265,9 +277,11 @@ pub trait DelegatedKeysIn: Send + Sync {
         now: OffsetDateTime,
     ) -> Result<Vec<DelegatedKeyRow>, AuditError>;
 
-    /// Withdraw every row of `tenant` that is in force at `at`, all of them or none, and return
-    /// their `kid`s in the order of [`delegated_keys_in_force`](Self::delegated_keys_in_force).
-    /// When this returns the withdrawal is durable. There is no way to withdraw a single key:
+    /// Withdraw every row of `tenant` that is in force at `at`, and those whose `verify_until`
+    /// passed less than an hour before it, since another clock may be behind. All of them or
+    /// none; returns their `kid`s in the order of
+    /// [`delegated_keys_in_force`](Self::delegated_keys_in_force). When this returns the
+    /// withdrawal is durable. There is no way to withdraw a single key:
     /// a token of one key can be exchanged for one of another, so after a leak all have to go.
     ///
     /// The certificates are not read here, so a row that no longer checks is withdrawn too. A
@@ -276,30 +290,19 @@ pub trait DelegatedKeysIn: Send + Sync {
     ///
     /// # Errors
     ///
-    /// A store fault, with nothing withdrawn.
+    /// A store fault. Nothing is withdrawn then, unless the fault was the answer to the commit,
+    /// which may have happened: the rows in force tell. A second call returns only the `kid`s
+    /// it marks itself, so a caller that has to name every key reads them before the first.
     fn withdraw_delegated_keys(
         &self,
         tenant: &TenantId,
         at: OffsetDateTime,
     ) -> Result<Vec<String>, AuditError>;
-
-    /// The earliest `not_before` of the keys of `tenant` that the authority `certified_by`
-    /// certified, withdrawn and expired ones included; `None` when it certified none. From then
-    /// on that authority signed no token directly.
-    ///
-    /// # Errors
-    ///
-    /// As [`delegated_key`](Self::delegated_key), for the row the time is of.
-    fn first_delegated_at(
-        &self,
-        tenant: &TenantId,
-        certified_by: &str,
-    ) -> Result<Option<OffsetDateTime>, AuditError>;
 }
 
-/// `not_before` of a checked row as a time.
-pub(crate) fn first_time(row: &DelegatedKeyRow) -> Result<OffsetDateTime, AuditError> {
-    OffsetDateTime::from_unix_timestamp(row.not_before).map_err(|_| invalid("not_before"))
+/// A withdrawal at `at` marks the rows whose `verify_until` is after this.
+pub(crate) fn withdrawn_after(at: OffsetDateTime) -> i64 {
+    at.unix_timestamp() - WITHDRAW_MARGIN
 }
 
 /// The `kid`s of `(not_before, kid)` pairs, in the order of the rows in force.
@@ -361,29 +364,15 @@ impl DelegatedKeysIn for MemoryDelegatedKeys {
         at: OffsetDateTime,
     ) -> Result<Vec<String>, AuditError> {
         let mark = stored_time(at, "withdrawn_at")?;
+        let ended = withdrawn_after(at);
         let mut kids = Vec::new();
         for ((t, kid), row) in self.0.lock()?.iter_mut() {
-            if t == tenant && in_force(row, at) {
+            if t == tenant && row.withdrawn_at.is_none() && row.verify_until > ended {
                 row.withdrawn_at = Some(mark);
                 kids.push((row.not_before, kid.clone()));
             }
         }
         Ok(withdrawn_kids(kids))
-    }
-
-    fn first_delegated_at(
-        &self,
-        tenant: &TenantId,
-        certified_by: &str,
-    ) -> Result<Option<OffsetDateTime>, AuditError> {
-        self.0
-            .lock()?
-            .iter()
-            .filter(|((t, _), r)| t == tenant && r.certified_by == certified_by)
-            .map(|(_, r)| r)
-            .min_by_key(|r| r.not_before)
-            .map(first_time)
-            .transpose()
     }
 }
 
@@ -431,6 +420,25 @@ mod tests {
             OffsetDateTime::from_unix_timestamp(FROM).unwrap(),
         )
         .unwrap()
+    }
+
+    /// The members of `c` as a JSON array, in the order of the struct.
+    fn as_array(c: &KeyCertificate) -> String {
+        let array = serde_json::json!([
+            c.iss,
+            c.tenant,
+            c.node,
+            c.kid,
+            c.x,
+            c.not_before,
+            c.not_after,
+            c.verify_until,
+            c.certified_by,
+            c.signature
+        ])
+        .to_string();
+        assert_eq!(serde_json::from_str::<KeyCertificate>(&array).unwrap(), *c);
+        array
     }
 
     /// `row` with the member `name` of its certificate set to `value`.
@@ -485,6 +493,10 @@ mod tests {
             (
                 "certificate is not",
                 Box::new(|r| with_member(r, "extra", 1.into())),
+            ),
+            (
+                "certificate is not",
+                Box::new(|r| r.certificate = as_array(&r.read_certificate().unwrap())),
             ),
             (
                 "certificate is not",

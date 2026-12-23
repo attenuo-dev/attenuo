@@ -59,6 +59,14 @@ fn every_check_of_a_row_holds() {
         ("not_before", "1.5"),
         ("not_after", "200.5"),
         ("verify_until", "300.5"),
+        // The functions of SQLite stop at a NUL, and the text goes on behind it.
+        ("tenant", "'acme' || char(0) || '/ x'"),
+        ("kid", "'k' || char(0) || '/ x'"),
+        ("node", "'n' || char(0) || ' x'"),
+        ("certified_by", "'k' || char(0) || '/ x'"),
+        ("certificate", "'{}' || char(0) || 'x'"),
+        ("created_at", "'2026-12-10T00:00:00Z' || char(0) || 'x'"),
+        ("withdrawn_at", "'2026-12-10T00:00:00Z' || char(0) || 'x'"),
     ];
     for (column, value) in bad
         .iter()

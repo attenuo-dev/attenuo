@@ -350,7 +350,6 @@ macro_rules! with_cases {
             delegated_keys_insert_and_read_back => cases::delegated_keys::insert_and_read_back, [];
             delegated_keys_the_rows_in_force_by_time_and_in_order => cases::delegated_keys::the_rows_in_force_by_time_and_in_order, [];
             delegated_keys_a_withdrawal_takes_every_row_in_force_once => cases::delegated_keys::a_withdrawal_takes_every_row_in_force_once, [];
-            delegated_keys_the_first_delegation_of_an_authority => cases::delegated_keys::the_first_delegation_of_an_authority, [];
             delegated_keys_each_tenant_keeps_its_rows => cases::delegated_keys::each_tenant_keeps_its_rows, [];
             delegated_keys_a_second_handle_sees_them => cases::delegated_keys::a_second_handle_sees_them, [SecondHandle];
             delegated_keys_a_row_that_does_not_check_is_a_store_error => cases::delegated_keys::a_row_that_does_not_check_is_a_store_error, [RawKeyRows];

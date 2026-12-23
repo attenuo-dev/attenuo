@@ -2978,14 +2978,6 @@ impl crate::delegated_keys::DelegatedKeysIn for MemoryLeaseStore {
     ) -> Result<Vec<String>, AuditError> {
         self.delegated_keys.withdraw_delegated_keys(tenant, at)
     }
-
-    fn first_delegated_at(
-        &self,
-        tenant: &TenantId,
-        certified_by: &str,
-    ) -> Result<Option<OffsetDateTime>, AuditError> {
-        self.delegated_keys.first_delegated_at(tenant, certified_by)
-    }
 }
 
 impl crate::key_rows::KeyRowsIn for MemoryLeaseStore {

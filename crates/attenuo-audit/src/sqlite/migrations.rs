@@ -1294,17 +1294,21 @@ CREATE TABLE delegated_keys (
                                          AND length(tenant) BETWEEN 1 AND 40
                                          AND tenant GLOB '[a-z]*'
                                          AND tenant NOT GLOB '*[^a-z0-9-]*'
+                                         AND instr(tenant, char(0)) = 0
                                          AND tenant <> 'platform'),
     kid          TEXT    NOT NULL CHECK (typeof(kid) = 'text'
                                          AND length(kid) BETWEEN 1 AND 64
+                                         AND instr(kid, char(0)) = 0
                                          AND kid NOT GLOB '*[^A-Za-z0-9_-]*'),
     node         TEXT    NOT NULL CHECK (typeof(node) = 'text'
                                          AND length(node) BETWEEN 1 AND 97
+                                         AND instr(node, char(0)) = 0
                                          AND node NOT GLOB '*[^!-~]*'),
     epoch        INTEGER NULL CHECK (epoch IS NULL
                                      OR (typeof(epoch) = 'integer' AND epoch >= 0)),
     certified_by TEXT    NOT NULL CHECK (typeof(certified_by) = 'text'
                                          AND length(certified_by) BETWEEN 1 AND 64
+                                         AND instr(certified_by, char(0)) = 0
                                          AND certified_by NOT GLOB '*[^A-Za-z0-9_-]*'),
     not_before   INTEGER NOT NULL CHECK (typeof(not_before) = 'integer' AND not_before >= 0),
     not_after    INTEGER NOT NULL CHECK (typeof(not_after) = 'integer'),
@@ -1312,14 +1316,15 @@ CREATE TABLE delegated_keys (
                                          AND verify_until <= 253402300799),
     certificate  TEXT    NOT NULL CHECK (typeof(certificate) = 'text'
                                          AND length(CAST(certificate AS BLOB)) <= 4096
+                                         AND instr(certificate, char(0)) = 0
                                          AND CASE WHEN json_valid(certificate)
                                              THEN json_type(certificate) = 'object' ELSE 0 END),
-    created_at   TEXT    NOT NULL CHECK ("#,
+    created_at   TEXT    NOT NULL CHECK (instr(created_at, char(0)) = 0 AND "#,
     rfc3339_check!("created_at"),
     r#"),
-    withdrawn_at TEXT    NULL CHECK (withdrawn_at IS NULL OR "#,
+    withdrawn_at TEXT    NULL CHECK (withdrawn_at IS NULL OR (instr(withdrawn_at, char(0)) = 0 AND "#,
     rfc3339_check!("withdrawn_at"),
-    r#"),
+    r#")),
     PRIMARY KEY (tenant, kid),
     CHECK (not_after > not_before),
     CHECK (verify_until >= not_after)

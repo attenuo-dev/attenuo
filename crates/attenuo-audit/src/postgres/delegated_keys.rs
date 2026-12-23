@@ -14,7 +14,7 @@ use tokio_postgres::Row;
 use super::key_rows::utc_text;
 use super::{big, get, parse_time, PostgresLeaseStore};
 use crate::delegated_keys::{
-    first_time, stored_time, withdrawn_kids, DelegatedKeyRow, DelegatedKeysIn,
+    stored_time, withdrawn_after, withdrawn_kids, DelegatedKeyRow, DelegatedKeysIn,
 };
 use crate::error::AuditError;
 
@@ -124,41 +124,19 @@ impl DelegatedKeysIn for PostgresLeaseStore {
         at: OffsetDateTime,
     ) -> Result<Vec<String>, AuditError> {
         let mark = utc_text(stored_time(at, "withdrawn_at")?)?;
-        let at = at.unix_timestamp();
+        let ended = withdrawn_after(at);
         let t = tenant.as_str();
         self.tenant_write(tenant, |tx| {
             let keys = tx
                 .query(
                     "UPDATE delegated_keys SET withdrawn_at = $3 WHERE tenant = $1 \
                      AND verify_until > $2 AND withdrawn_at IS NULL RETURNING not_before, kid",
-                    &[&t, &at, &mark],
+                    &[&t, &ended, &mark],
                 )?
                 .iter()
                 .map(|r| Ok((get(r, 0)?, get(r, 1)?)))
                 .collect::<Result<Vec<(i64, String)>, AuditError>>()?;
             Ok(withdrawn_kids(keys))
-        })
-    }
-
-    fn first_delegated_at(
-        &self,
-        tenant: &TenantId,
-        certified_by: &str,
-    ) -> Result<Option<OffsetDateTime>, AuditError> {
-        let t = tenant.as_str();
-        self.tenant_snapshot(tenant, |tx| {
-            tx.query_opt(
-                "SELECT kid, node, epoch, certified_by, not_before, not_after, verify_until, \
-                 certificate, created_at, withdrawn_at FROM delegated_keys \
-                 WHERE tenant = $1 AND certified_by = $2 \
-                 ORDER BY not_before, kid COLLATE \"C\" LIMIT 1",
-                &[&t, &certified_by],
-            )?
-            .map(|r| read_row(tenant, &r))
-            .transpose()?
-            .as_ref()
-            .map(first_time)
-            .transpose()
         })
     }
 }

@@ -215,8 +215,8 @@ pub fn the_rows_in_force_by_time_and_in_order(f: &dyn Factory) {
     );
 }
 
-/// A withdrawal marks every row in force and names them in the order of the rows in force; it
-/// leaves the rows past their time and the ones withdrawn before as they are; a row inserted
+/// A withdrawal marks every row in force, and one that ended less than an hour before, and
+/// names them in the order of the rows in force; it leaves the rows longer past their time and the ones withdrawn before as they are; a row inserted
 /// later is in force.
 pub fn a_withdrawal_takes_every_row_in_force_once(f: &dyn Factory) {
     let name = f.name();
@@ -225,17 +225,34 @@ pub fn a_withdrawal_takes_every_row_in_force_once(f: &dyn Factory) {
     let keys = &db.raw;
     let a = authority();
     let (old, now, next) = (row(&a, &t, 0), row(&a, &t, 3), row(&a, &t, 4));
-    for r in [&next, &old, &now] {
+    // Ends a second later than `old`.
+    let ended = {
+        let from = T0 + Duration::seconds(1);
+        let (to, until) = (from + Duration::hours(1), from + Duration::hours(2));
+        let key = DelegatedKey::generate().unwrap();
+        let c = a.certify(&key, t.as_str(), "node-a", from, to, until);
+        DelegatedKeyRow::new(&t, &c.unwrap(), Some(3), T0).unwrap()
+    };
+    for r in [&next, &old, &now, &ended] {
         assert!(keys.insert_delegated_key(&t, r).unwrap(), "{name}");
     }
-    let at = OffsetDateTime::from_unix_timestamp(old.verify_until).unwrap();
+    let at = OffsetDateTime::from_unix_timestamp(old.verify_until).unwrap() + Duration::hours(1);
+    assert_eq!(
+        keys.delegated_keys_in_force(&t, at).unwrap(),
+        [now.clone(), next.clone()],
+        "{name}"
+    );
     let withdrawn = keys.withdraw_delegated_keys(&t, at).unwrap();
-    assert_eq!(withdrawn, kids(&[now.clone(), next.clone()]), "{name}");
+    assert_eq!(
+        withdrawn,
+        kids(&[ended.clone(), now.clone(), next.clone()]),
+        "{name}"
+    );
     assert!(
         keys.delegated_keys_in_force(&t, T0).unwrap() == [old.clone()],
-        "{name}: only the row that was past its time has no mark"
+        "{name}: only the row that ended an hour before has no mark"
     );
-    for r in [&now, &next] {
+    for r in [&ended, &now, &next] {
         let back = keys.delegated_key(&t, &r.kid).unwrap().unwrap();
         let want = DelegatedKeyRow {
             withdrawn_at: Some(at),
@@ -265,29 +282,6 @@ pub fn a_withdrawal_takes_every_row_in_force_once(f: &dyn Factory) {
     assert_eq!(marked(&old.kid), None, "{name}");
 }
 
-/// The first time an authority delegated is the earliest `not_before` of the rows it
-/// certified, withdrawn and expired ones included, whatever the order of the inserts.
-pub fn the_first_delegation_of_an_authority(f: &dyn Factory) {
-    let name = f.name();
-    let db = f.open();
-    let t = db.tenant.clone();
-    let keys = &db.raw;
-    let (a, b) = (authority(), authority());
-    let first = |of: &Issuer| keys.first_delegated_at(&t, &of.key_id()).unwrap();
-    assert_eq!(first(&a), None, "{name}");
-    // The earliest is not the first by `kid`.
-    let later = row_where(&a, &t, 6, |kid| !kid.starts_with(['y', 'z']));
-    let earliest = row_where(&a, &t, 4, |kid| *kid > *later.kid);
-    for r in [later, earliest, row(&b, &t, 1), row(&a, &t, 5)] {
-        assert!(keys.insert_delegated_key(&t, &r).unwrap(), "{name}");
-    }
-    let hour = |h| Some(T0 + Duration::hours(h));
-    assert_eq!((first(&a), first(&b)), (hour(4), hour(1)), "{name}");
-    assert_eq!(keys.withdraw_delegated_keys(&t, T0).unwrap().len(), 4);
-    assert_eq!((first(&a), first(&b)), (hour(4), hour(1)), "{name}");
-    assert_eq!(first(&authority()), None, "{name}");
-}
-
 /// Every method keeps to the tenant it names: a row of one tenant is unknown to every other,
 /// and the platform, which signs no tokens, can hold none.
 pub fn each_tenant_keeps_its_rows(f: &dyn Factory) {
@@ -304,11 +298,6 @@ pub fn each_tenant_keeps_its_rows(f: &dyn Factory) {
     assert_eq!(
         keys.delegated_keys_in_force(&mine, T0).unwrap(),
         std::slice::from_ref(&m),
-        "{name}"
-    );
-    assert_eq!(
-        keys.first_delegated_at(&mine, &a.key_id()).unwrap(),
-        Some(T0 + Duration::hours(1)),
         "{name}"
     );
     assert_eq!(
@@ -378,11 +367,6 @@ pub fn a_row_that_does_not_check_is_a_store_error(f: &dyn Factory) {
     f.plant_bad_delegated_key(&db, &good.kid, "-");
     assert!(db.raw.delegated_key(&t, "-").is_err(), "{name}");
     assert!(db.raw.delegated_keys_in_force(&t, T0).is_err(), "{name}");
-    // The planted row is of the same time as the good one and sorts before it.
-    assert!(
-        db.raw.first_delegated_at(&t, &a.key_id()).is_err(),
-        "{name}"
-    );
     assert_eq!(
         db.raw.delegated_key(&t, &good.kid).unwrap(),
         Some(good.clone()),

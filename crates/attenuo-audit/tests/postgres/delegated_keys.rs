@@ -183,11 +183,6 @@ fn a_runtime_login_has_what_the_store_needs_and_no_more() {
             "{name}"
         );
         assert_eq!(
-            store.first_delegated_at(&tenant, &issuer.key_id()).unwrap(),
-            Some(now().replace_nanosecond(0).unwrap()),
-            "{name}"
-        );
-        assert_eq!(
             store.withdraw_delegated_keys(&tenant, now()).unwrap(),
             std::slice::from_ref(&r.kid),
             "{name}"

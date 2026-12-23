@@ -11,7 +11,7 @@ use time::OffsetDateTime;
 use super::key_rows::utc_text;
 use super::leases::SqliteLeaseStore;
 use crate::delegated_keys::{
-    first_time, stored_time, withdrawn_kids, DelegatedKeyRow, DelegatedKeysIn,
+    stored_time, withdrawn_after, withdrawn_kids, DelegatedKeyRow, DelegatedKeysIn,
 };
 use crate::error::AuditError;
 
@@ -126,32 +126,12 @@ impl DelegatedKeysIn for SqliteLeaseStore {
                  AND verify_until > ?2 AND withdrawn_at IS NULL RETURNING not_before, kid",
             )?;
             let keys = stmt
-                .query_map(params![tenant.as_str(), at.unix_timestamp(), mark], |r| {
+                .query_map(params![tenant.as_str(), withdrawn_after(at), mark], |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })?
                 .collect::<Result<Vec<(i64, String)>, _>>()?;
             Ok(withdrawn_kids(keys))
         })
-    }
-
-    fn first_delegated_at(
-        &self,
-        tenant: &TenantId,
-        certified_by: &str,
-    ) -> Result<Option<OffsetDateTime>, AuditError> {
-        let conn = self.conn.lock()?;
-        let sql = format!(
-            "SELECT {COLUMNS} FROM delegated_keys WHERE tenant = ?1 AND certified_by = ?2 \
-             ORDER BY not_before, kid LIMIT 1"
-        );
-        conn.query_row(&sql, params![tenant.as_str(), certified_by], |r| {
-            Ok(read_row(tenant, r))
-        })
-        .optional()?
-        .transpose()?
-        .as_ref()
-        .map(first_time)
-        .transpose()
     }
 }
 
