@@ -211,6 +211,7 @@
   - [Security review, pass 56](research/security-review-2026-12-23-pass56.md)
   - [Security review, pass 57](research/security-review-2026-12-23-pass57.md)
   - [Security review, pass 58](research/security-review-2026-12-23-pass58.md)
+  - [Security review, pass 59](research/security-review-2026-12-23-pass59.md)
 - [Open-source project practices](research/oss-project-practices.md)
 - [Secret scan of the full history, 2026-11-05](research/secret-scan-2026-11-05.md)
 - [CI minutes, 2026-11-05](research/ci-minutes-2026-11-05.md)
