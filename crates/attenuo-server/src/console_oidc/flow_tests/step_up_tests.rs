@@ -11,6 +11,7 @@
 use super::*;
 
 mod order_tests;
+mod sealed_tests;
 
 /// The step-up routes the console listener mounts (with `allow_write`), with a body each.
 /// The handlers' own answers do not matter here, only whether the step-up rule let them run.

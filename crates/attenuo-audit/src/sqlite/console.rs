@@ -1,18 +1,26 @@
 //! The `console_logins` and `console_sessions` tables: [`ConsoleSessionStore`] for
 //! [`SqliteLeaseStore`] (schema version 12). Every write is one `BEGIN IMMEDIATE` transaction
 //! under the file's write gate, so the bounds checked in it hold against every other writer of
-//! the file. See [`crate::console`] for what is stored and why.
+//! the file. See [`crate::console`] for what is stored and why, and [`crate::sealed_console`] for
+//! how an encrypted platform's sessions are sealed, opened and looked up.
 
-use rusqlite::{params, OptionalExtension, Row, Transaction, TransactionBehavior};
+use attenuo_core::tenant::PLATFORM;
+use rusqlite::{
+    params, params_from_iter, Connection, OptionalExtension, Row, ToSql, Transaction,
+    TransactionBehavior,
+};
 
 use super::leases::SqliteLeaseStore;
 use super::usize_to_i64;
 use crate::console::{
-    claims_from_text, claims_text, digest32, raised_auth_time, taken_login_key, ConsoleLimits,
-    ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession, ConsoleSessionStore, LoginPut,
-    SessionPut, StepUp, StepUpRequest, StepUpUndo, TAKEN_CLIENT,
+    digest32, raised_auth_time, taken_login_key, ConsoleLimits, ConsoleLogin, ConsolePrune,
+    ConsoleRevoke, ConsoleSession, ConsoleSessionStore, LoginPut, SessionPut, StepUp,
+    StepUpRequest, StepUpUndo, TAKEN_CLIENT,
 };
 use crate::error::AuditError;
+use crate::sealed_console::{self as sealed, Found, SessionRows, StoredSession};
+use crate::sealed_rows::{Ready, TenantValues};
+use crate::value_seal::ConsoleCells;
 
 /// The tables and their indexes, created by migration 12. Platform rows: no `tenant` column.
 pub(super) const CONSOLE_SCHEMA: &str = "CREATE TABLE console_logins (
@@ -48,16 +56,17 @@ const LOGIN_ENDED: &str = "(expires_at <= ?1 OR created_at > ?2)";
 const SESSION_COLUMNS: &str = "id_sha256, issuer, subject, display, claims, role, csrf_sha256, \
     auth_time, acr, created_at, last_seen, expires_at";
 
-fn session_row(r: &Row<'_>) -> Result<ConsoleSession, AuditError> {
+fn session_row(r: &Row<'_>) -> Result<StoredSession, AuditError> {
     let id: Vec<u8> = r.get(0)?;
-    let claims: String = r.get(4)?;
     let csrf: Vec<u8> = r.get(6)?;
-    Ok(ConsoleSession {
+    Ok(StoredSession {
         id_sha256: digest32(&id, "session id")?,
         issuer: r.get(1)?,
-        subject: r.get(2)?,
-        display: r.get(3)?,
-        claims: claims_from_text(&claims)?,
+        cells: ConsoleCells {
+            subject: r.get(2)?,
+            display: r.get(3)?,
+            claims: r.get(4)?,
+        },
         role: r.get(5)?,
         csrf_sha256: digest32(&csrf, "CSRF token")?,
         auth_time: r.get(7)?,
@@ -66,6 +75,98 @@ fn session_row(r: &Row<'_>) -> Result<ConsoleSession, AuditError> {
         last_seen: r.get(10)?,
         expires_at: r.get(11)?,
     })
+}
+
+/// The row of `id_sha256`, as stored.
+fn session_in(
+    conn: &Connection,
+    id_sha256: &[u8; 32],
+) -> Result<Option<StoredSession>, AuditError> {
+    conn.query_row(
+        &format!("SELECT {SESSION_COLUMNS} FROM console_sessions WHERE id_sha256 = ?1"),
+        params![id_sha256.as_slice()],
+        |r| Ok(session_row(r)),
+    )
+    .optional()?
+    .transpose()
+}
+
+/// An account, by its issuer and every form its subject has in the rows: the subject itself,
+/// or its tag under each index key.
+struct Account<'a> {
+    issuer: &'a str,
+    subjects: &'a [String],
+}
+
+impl Account<'_> {
+    /// The condition of the account's rows. Its parameters are the first of the statement
+    /// ([`params`](Self::params)).
+    fn condition(&self) -> String {
+        if self.subjects.len() == 1 {
+            return "issuer = ?1 AND subject = ?2".into();
+        }
+        let forms: Vec<String> = (0..self.subjects.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect();
+        format!("issuer = ?1 AND subject IN ({})", forms.join(", "))
+    }
+
+    /// The number of the statement's first parameter after the account's.
+    fn next(&self) -> usize {
+        self.subjects.len() + 2
+    }
+
+    fn params<'p>(&'p self, more: &[&'p dyn ToSql]) -> Vec<&'p dyn ToSql> {
+        let mut out: Vec<&dyn ToSql> = vec![&self.issuer];
+        out.extend(self.subjects.iter().map(|s| s as &dyn ToSql));
+        out.extend(more);
+        out
+    }
+
+    /// How many sessions it has.
+    fn count(&self, tx: &Transaction<'_>) -> Result<i64, AuditError> {
+        count(
+            tx,
+            &format!(
+                "SELECT count(*) FROM console_sessions WHERE {}",
+                self.condition()
+            ),
+            params_from_iter(self.params(&[])),
+        )
+    }
+
+    /// Delete its `n` least recently used sessions.
+    fn end_oldest(&self, tx: &Transaction<'_>, n: i64) -> Result<usize, AuditError> {
+        Ok(tx.execute(
+            &format!(
+                "DELETE FROM console_sessions WHERE id_sha256 IN (SELECT id_sha256 FROM \
+                 console_sessions WHERE {} \
+                 ORDER BY last_seen, created_at, id_sha256 LIMIT ?{})",
+                self.condition(),
+                self.next()
+            ),
+            params_from_iter(self.params(&[&n])),
+        )?)
+    }
+
+    /// Delete its sessions beyond the `per` most recently used, never `keep`.
+    fn trim(&self, tx: &Transaction<'_>, per: i64, keep: &[u8; 32]) -> Result<usize, AuditError> {
+        let over = self.count(tx)? - per;
+        if over <= 0 {
+            return Ok(0);
+        }
+        let next = self.next();
+        Ok(tx.execute(
+            &format!(
+                "DELETE FROM console_sessions WHERE id_sha256 IN (SELECT id_sha256 FROM \
+                 console_sessions WHERE {} AND id_sha256 <> ?{next} \
+                 ORDER BY last_seen, created_at, id_sha256 LIMIT ?{})",
+                self.condition(),
+                next + 1
+            ),
+            params_from_iter(self.params(&[&keep.as_slice(), &over])),
+        )?)
+    }
 }
 
 /// Delete the sessions that ended at `now`, at most `max` of them (oldest `last_seen` first).
@@ -115,28 +216,25 @@ fn delete_taken(tx: &Transaction<'_>, login_state: &[u8; 32]) -> Result<bool, Au
 }
 
 /// The create of [`ConsoleSessionStore::console_create_session`] in `tx`, not committed.
+/// `subjects` are the forms the account's subject has in the rows.
 fn create_in(
     tx: &Transaction<'_>,
     session: &ConsoleSession,
-    claims: &str,
+    cells: &ConsoleCells,
+    subjects: &[String],
     limits: &ConsoleLimits,
     now: i64,
 ) -> Result<SessionPut, AuditError> {
     delete_ended_sessions(tx, limits, now, i64::MAX)?;
     let per = usize_to_i64(limits.max_sessions_per_subject.max(1));
-    let mine = count(
-        tx,
-        "SELECT count(*) FROM console_sessions WHERE issuer = ?1 AND subject = ?2",
-        params![session.issuer, session.subject],
-    )?;
+    let account = Account {
+        issuer: &session.issuer,
+        subjects,
+    };
+    let mine = account.count(tx)?;
     let mut ended = 0;
     if mine >= per {
-        ended = tx.execute(
-            "DELETE FROM console_sessions WHERE id_sha256 IN (SELECT id_sha256 FROM \
-             console_sessions WHERE issuer = ?1 AND subject = ?2 \
-             ORDER BY last_seen, created_at, id_sha256 LIMIT ?3)",
-            params![session.issuer, session.subject, mine - per + 1],
-        )?;
+        ended = account.end_oldest(tx, mine - per + 1)?;
     }
     let all = count(tx, "SELECT count(*) FROM console_sessions", [])?;
     if all >= usize_to_i64(limits.max_sessions) {
@@ -150,9 +248,9 @@ fn create_in(
         params![
             session.id_sha256.as_slice(),
             session.issuer,
-            session.subject,
-            session.display,
-            claims,
+            cells.subject,
+            cells.display,
+            cells.claims,
             session.role,
             session.csrf_sha256.as_slice(),
             session.auth_time,
@@ -163,6 +261,66 @@ fn create_in(
         ],
     )?;
     Ok(SessionPut::Created { ended })
+}
+
+impl SessionRows for SqliteLeaseStore {
+    fn seals(&self) -> bool {
+        self.sealing.platform().is_some()
+    }
+
+    fn values(&self) -> Result<TenantValues, AuditError> {
+        TenantValues::of_platform(self.sealing.platform(), || {
+            Ok(self.sealed_since_of(PLATFORM)?.is_some())
+        })
+    }
+
+    fn ready(&self) -> Result<Ready, AuditError> {
+        Ready::of_platform(self.sealing.platform())
+    }
+
+    fn row(&self, id_sha256: &[u8; 32]) -> Result<Option<StoredSession>, AuditError> {
+        session_in(&*self.conn.lock()?, id_sha256)
+    }
+}
+
+impl SqliteLeaseStore {
+    /// Run `f`, one transaction that makes `session` ([`create_in`]), and commit it when it was
+    /// made.
+    fn create(
+        &self,
+        session: &ConsoleSession,
+        limits: &ConsoleLimits,
+        mut f: impl FnMut(&Transaction<'_>, &ConsoleCells, &[String]) -> Result<SessionPut, AuditError>,
+    ) -> Result<SessionPut, AuditError> {
+        sealed::create(
+            self,
+            session,
+            |cells, subjects| {
+                let _gate = self.gate.hold();
+                let mut conn = self.conn.lock()?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let put = f(&tx, cells, subjects)?;
+                // Refused: dropping `tx` rolls back, nothing changed.
+                if matches!(put, SessionPut::Created { .. }) {
+                    tx.commit()?;
+                }
+                Ok(put)
+            },
+            |subjects| {
+                let _gate = self.gate.hold();
+                let mut conn = self.conn.lock()?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let account = Account {
+                    issuer: &session.issuer,
+                    subjects,
+                };
+                let per = usize_to_i64(limits.max_sessions_per_subject.max(1));
+                let ended = account.trim(&tx, per, &session.id_sha256)?;
+                tx.commit()?;
+                Ok(ended)
+            },
+        )
+    }
 }
 
 impl ConsoleSessionStore for SqliteLeaseStore {
@@ -295,16 +453,9 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<SessionPut, AuditError> {
-        let claims = claims_text(&session.claims)?;
-        let _gate = self.gate.hold();
-        let mut conn = self.conn.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let put = create_in(&tx, session, &claims, limits, now)?;
-        // Full: dropping `tx` rolls back, nothing changed.
-        if matches!(put, SessionPut::Created { .. }) {
-            tx.commit()?;
-        }
-        Ok(put)
+        self.create(session, limits, |tx, cells, subjects| {
+            create_in(tx, session, cells, subjects, limits, now)
+        })
     }
 
     fn console_finish_sign_in(
@@ -314,19 +465,12 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<SessionPut, AuditError> {
-        let claims = claims_text(&session.claims)?;
-        let _gate = self.gate.hold();
-        let mut conn = self.conn.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !delete_taken(&tx, login_state)? {
-            return Ok(SessionPut::SignInGone);
-        }
-        let put = create_in(&tx, session, &claims, limits, now)?;
-        // Full: dropping `tx` rolls back, the taken sign-in included.
-        if matches!(put, SessionPut::Created { .. }) {
-            tx.commit()?;
-        }
-        Ok(put)
+        self.create(session, limits, |tx, cells, subjects| {
+            if !delete_taken(tx, login_state)? {
+                return Ok(SessionPut::SignInGone);
+            }
+            create_in(tx, session, cells, subjects, limits, now)
+        })
     }
 
     fn console_touch_session(
@@ -335,37 +479,35 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<Option<ConsoleSession>, AuditError> {
-        let _gate = self.gate.hold();
-        let mut conn = self.conn.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let found = tx
-            .query_row(
-                &format!("SELECT {SESSION_COLUMNS} FROM console_sessions WHERE id_sha256 = ?1"),
-                params![id_sha256.as_slice()],
-                |r| Ok(session_row(r)),
-            )
-            .optional()?
-            .transpose()?;
-        let Some(mut s) = found else {
-            return Ok(None);
-        };
-        if limits.session_ended(&s, now) {
-            tx.execute(
-                "DELETE FROM console_sessions WHERE id_sha256 = ?1",
-                params![id_sha256.as_slice()],
-            )?;
-            tx.commit()?;
-            return Ok(None);
-        }
-        if now.saturating_sub(s.last_seen) >= limits.touch_every_seconds {
-            tx.execute(
-                "UPDATE console_sessions SET last_seen = ?2 WHERE id_sha256 = ?1",
-                params![id_sha256.as_slice(), now],
-            )?;
-            tx.commit()?;
-            s.last_seen = now;
-        }
-        Ok(Some(s))
+        sealed::touch(self, id_sha256, limits, now, |known| {
+            let _gate = self.gate.hold();
+            let mut conn = self.conn.lock()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(row) = session_in(&tx, id_sha256)? else {
+                return Ok(Some(None));
+            };
+            let mut s = match known.judge(row, limits, now)? {
+                Found::Live(s) => s,
+                Found::Ended => {
+                    tx.execute(
+                        "DELETE FROM console_sessions WHERE id_sha256 = ?1",
+                        params![id_sha256.as_slice()],
+                    )?;
+                    tx.commit()?;
+                    return Ok(Some(None));
+                }
+                Found::Changed => return Ok(None),
+            };
+            if limits.touch_due(s.last_seen, now) {
+                tx.execute(
+                    "UPDATE console_sessions SET last_seen = ?2 WHERE id_sha256 = ?1",
+                    params![id_sha256.as_slice(), now],
+                )?;
+                tx.commit()?;
+                s.last_seen = now;
+            }
+            Ok(Some(Some(*s)))
+        })
     }
 
     fn console_peek_session(
@@ -374,16 +516,7 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<Option<ConsoleSession>, AuditError> {
-        let conn = self.conn.lock()?;
-        let found = conn
-            .query_row(
-                &format!("SELECT {SESSION_COLUMNS} FROM console_sessions WHERE id_sha256 = ?1"),
-                params![id_sha256.as_slice()],
-                |r| Ok(session_row(r)),
-            )
-            .optional()?
-            .transpose()?;
-        Ok(found.filter(|s| !limits.session_ended(s, now)))
+        sealed::peek(self, id_sha256, limits, now)
     }
 
     fn console_delete_session(&self, id_sha256: &[u8; 32]) -> Result<bool, AuditError> {
@@ -404,62 +537,59 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<StepUp, AuditError> {
-        let grant = match up.grant {
-            Some((claims, role)) => Some((claims_text(claims)?, role)),
-            None => None,
-        };
-        let _gate = self.gate.hold();
-        let mut conn = self.conn.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !delete_taken(&tx, login_state)? {
-            return Ok(StepUp::SignInGone);
-        }
-        let found = tx
-            .query_row(
-                &format!("SELECT {SESSION_COLUMNS} FROM console_sessions WHERE id_sha256 = ?1"),
-                params![id_sha256.as_slice()],
-                |r| Ok(session_row(r)),
-            )
-            .optional()?
-            .transpose()?;
-        // The taken sign-in is used up whatever comes next.
-        let Some(s) = found else {
-            tx.commit()?;
-            return Ok(StepUp::Gone);
-        };
-        let delete = |tx: &Transaction<'_>| {
-            tx.execute(
-                "DELETE FROM console_sessions WHERE id_sha256 = ?1",
-                params![id_sha256.as_slice()],
-            )
-        };
-        let outcome = if limits.session_ended(&s, now) {
-            delete(&tx)?;
-            StepUp::Gone
-        } else if s.issuer != up.issuer || s.subject != up.subject {
-            StepUp::OtherAccount
-        } else if let Some((claims, role)) = &grant {
-            let raised = raised_auth_time(s.auth_time, up.auth_time, now);
-            tx.execute(
-                "UPDATE console_sessions SET auth_time = ?2, acr = ?3, claims = ?4, role = ?5, \
-                 last_seen = ?6 WHERE id_sha256 = ?1",
-                params![id_sha256.as_slice(), raised, up.acr, claims, role, now],
-            )?;
-            StepUp::Raised {
-                undo: StepUpUndo {
-                    auth_time: s.auth_time,
-                    acr: s.acr,
-                    claims: s.claims,
-                    role: s.role,
-                    raised_auth_time: raised,
-                },
+        sealed::step_up(self, id_sha256, up, limits, now, |known, claims| {
+            let _gate = self.gate.hold();
+            let mut conn = self.conn.lock()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !delete_taken(&tx, login_state)? {
+                return Ok(Some(StepUp::SignInGone));
             }
-        } else {
-            delete(&tx)?;
-            StepUp::NoRole
-        };
-        tx.commit()?;
-        Ok(outcome)
+            // The taken sign-in is used up whatever comes next.
+            let Some(row) = session_in(&tx, id_sha256)? else {
+                tx.commit()?;
+                return Ok(Some(StepUp::Gone));
+            };
+            let delete = |tx: &Transaction<'_>| {
+                tx.execute(
+                    "DELETE FROM console_sessions WHERE id_sha256 = ?1",
+                    params![id_sha256.as_slice()],
+                )
+            };
+            let outcome = match (known.judge(row, limits, now)?, up.grant, claims) {
+                (Found::Ended, ..) => {
+                    delete(&tx)?;
+                    StepUp::Gone
+                }
+                (Found::Live(s), ..) if s.issuer != up.issuer || s.subject != up.subject => {
+                    StepUp::OtherAccount
+                }
+                (Found::Live(_), None, _) => {
+                    delete(&tx)?;
+                    StepUp::NoRole
+                }
+                (Found::Live(s), Some((_, role)), Some(claims)) => {
+                    let raised = raised_auth_time(s.auth_time, up.auth_time, now);
+                    tx.execute(
+                        "UPDATE console_sessions SET auth_time = ?2, acr = ?3, claims = ?4, \
+                         role = ?5, last_seen = ?6 WHERE id_sha256 = ?1",
+                        params![id_sha256.as_slice(), raised, up.acr, claims, role, now],
+                    )?;
+                    StepUp::Raised {
+                        undo: StepUpUndo {
+                            auth_time: s.auth_time,
+                            acr: s.acr,
+                            claims: s.claims,
+                            role: s.role,
+                            raised_auth_time: raised,
+                        },
+                    }
+                }
+                // Not the session that was opened: dropping `tx` rolls back.
+                (Found::Changed, ..) | (Found::Live(_), Some(_), None) => return Ok(None),
+            };
+            tx.commit()?;
+            Ok(Some(outcome))
+        })
     }
 
     fn console_undo_step_up(
@@ -468,31 +598,29 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         up: &StepUpRequest<'_>,
         undo: &StepUpUndo,
     ) -> Result<bool, AuditError> {
-        let Some((claims, role)) = up.grant else {
-            return Ok(false);
-        };
-        let written = claims_text(claims)?;
-        let before = claims_text(&undo.claims)?;
-        let _gate = self.gate.hold();
-        let conn = self.conn.lock()?;
-        // One statement: it puts back only what still holds the step-up's values.
-        let n = conn.execute(
-            "UPDATE console_sessions SET auth_time = ?2, acr = ?3, claims = ?4, role = ?5 \
-             WHERE id_sha256 = ?1 AND auth_time IS ?6 AND acr IS ?7 AND claims = ?8 \
-             AND role = ?9",
-            params![
-                id_sha256.as_slice(),
-                undo.auth_time,
-                undo.acr,
-                before,
-                undo.role,
-                undo.raised_auth_time,
-                up.acr,
-                written,
-                role
-            ],
-        )?;
-        Ok(n > 0)
+        let role = up.grant.map(|(_, role)| role);
+        sealed::undo_step_up(self, id_sha256, up, undo, |written, before| {
+            let _gate = self.gate.hold();
+            let conn = self.conn.lock()?;
+            // One statement: it puts back only what still holds the step-up's values.
+            let n = conn.execute(
+                "UPDATE console_sessions SET auth_time = ?2, acr = ?3, claims = ?4, role = ?5 \
+                 WHERE id_sha256 = ?1 AND auth_time IS ?6 AND acr IS ?7 AND claims = ?8 \
+                 AND role = ?9",
+                params![
+                    id_sha256.as_slice(),
+                    undo.auth_time,
+                    undo.acr,
+                    before,
+                    undo.role,
+                    undo.raised_auth_time,
+                    up.acr,
+                    written,
+                    role
+                ],
+            )?;
+            Ok(n > 0)
+        })
     }
 
     fn console_revoke_subject(
@@ -503,25 +631,33 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         now: i64,
     ) -> Result<ConsoleRevoke, AuditError> {
         let (idle, step) = limits.cutoffs(now);
-        let _gate = self.gate.hold();
-        let mut conn = self.conn.lock()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // Every sign-in in progress first: none names its account yet.
-        let sign_ins = tx.execute("DELETE FROM console_logins", [])?;
-        let live = count(
-            &tx,
-            "SELECT count(*) FROM console_sessions WHERE issuer = ?1 AND subject = ?2 \
-             AND expires_at > ?3 AND last_seen > ?4 AND last_seen <= ?5",
-            params![issuer, subject, now, idle, step],
-        )?;
-        tx.execute(
-            "DELETE FROM console_sessions WHERE issuer = ?1 AND subject = ?2",
-            params![issuer, subject],
-        )?;
-        tx.commit()?;
-        Ok(ConsoleRevoke {
-            sessions: usize::try_from(live).unwrap_or(0),
-            sign_ins,
+        sealed::end_account(self, subject, |subjects| {
+            let _gate = self.gate.hold();
+            let mut conn = self.conn.lock()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Every sign-in in progress first: none names its account yet.
+            let sign_ins = tx.execute("DELETE FROM console_logins", [])?;
+            let account = Account { issuer, subjects };
+            let (of_account, n) = (account.condition(), account.next());
+            let live = count(
+                &tx,
+                &format!(
+                    "SELECT count(*) FROM console_sessions WHERE {of_account} \
+                     AND expires_at > ?{n} AND last_seen > ?{} AND last_seen <= ?{}",
+                    n + 1,
+                    n + 2
+                ),
+                params_from_iter(account.params(&[&now, &idle, &step])),
+            )?;
+            tx.execute(
+                &format!("DELETE FROM console_sessions WHERE {of_account}"),
+                params_from_iter(account.params(&[])),
+            )?;
+            tx.commit()?;
+            Ok(ConsoleRevoke {
+                sessions: usize::try_from(live).unwrap_or(0),
+                sign_ins,
+            })
         })
     }
 

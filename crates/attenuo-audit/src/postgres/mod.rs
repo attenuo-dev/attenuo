@@ -2287,7 +2287,8 @@ impl PostgresLeaseStore {
     }
 
     /// [`fenced_snapshot`](Self::fenced_snapshot) that may read every tenant's rows: the
-    /// audit prune's plan, whose floor counts every tenant's leases.
+    /// audit prune's plan, whose floor counts every tenant's leases, and the platform's own
+    /// `encryption_state` row, for the console's sessions.
     pub(crate) fn platform_fenced_snapshot<R>(
         &self,
         f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,

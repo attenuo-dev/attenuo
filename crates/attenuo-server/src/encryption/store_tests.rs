@@ -105,8 +105,9 @@ impl KeyRecorder for ToChain {
     }
 }
 
-/// The rings of one process, one for each tenant.
+/// The rings of one process, one for each tenant and one for the platform.
 struct Rings {
+    platform: TenantId,
     keys: Arc<KeysOf>,
     deployment: Deployment,
     cache: Arc<KeyCache>,
@@ -139,7 +140,7 @@ impl ValueSealing for Rings {
     }
 
     fn platform(&self) -> Option<Arc<dyn TenantSealer>> {
-        None
+        self.tenant(&self.platform)
     }
 }
 
@@ -157,7 +158,7 @@ enum Values {
 
 /// What outlives a process: the key service, the chain and the time.
 #[derive(Clone, Default)]
-struct Deployment {
+pub(crate) struct Deployment {
     kek: Arc<Kek>,
     chain: Arc<Chain>,
     /// The key ring's clock, not the server's.
@@ -166,16 +167,32 @@ struct Deployment {
 }
 
 impl Deployment {
-    /// Seal the values of the next lease store this thread opens, as `values` says.
-    fn seal_the_next_store(&self) {
+    /// Nothing that needs a key works from now on: the key service fails with `fault`, and the
+    /// keys in use are out of the cache.
+    pub(crate) fn lose_the_keys(&self, fault: WrapErrorKind) {
+        self.kek.fail_all(Some(fault));
+        self.clock.advance(Duration::from_secs(7 * 24 * 3600));
+    }
+
+    /// The key service answers again, and is asked again: it is left alone for a while after a
+    /// failed call.
+    pub(crate) fn find_the_keys(&self) {
+        self.kek.fail_all(None);
+        self.clock.advance(RETRY_PAUSE);
+    }
+
+    /// Seal the values of the next lease store this thread opens, also the platform's, as `values`
+    /// says.
+    pub(crate) fn seal_the_next_store(&self) {
         if self.values == Values::Clear {
             return;
         }
         let deployment = self.clone();
-        let share = move |store: SqliteLeaseStore| -> Arc<dyn ServerStore> {
+        let share = move |store: SqliteLeaseStore, platform: TenantId| -> Arc<dyn ServerStore> {
             let keys = Arc::new(KeysOf::default());
             let cache = KeyCache::new(CacheConfig::default(), deployment.clock.clone());
             let rings = Rings {
+                platform: platform.clone(),
                 keys: keys.clone(),
                 cache: Arc::new(cache),
                 deployment,
@@ -183,9 +200,9 @@ impl Deployment {
             };
             let all =
                 (rings.deployment.values == Values::Sealed).then_some(OffsetDateTime::UNIX_EPOCH);
-            store
-                .set_values_sealed_at_for_tests(&TenantId::default_tenant(), all)
-                .unwrap();
+            for t in [&TenantId::default_tenant(), &platform] {
+                store.set_values_sealed_at_for_tests(t, all).unwrap();
+            }
             let store = Arc::new(store.with_value_sealing(Arc::new(rings)));
             keys.0.set(Arc::downgrade(&store)).unwrap();
             store
@@ -574,8 +591,7 @@ async fn what_an_outage_stops(fault: WrapErrorKind, refused: (StatusCode, &str))
     let s = Server::start(&d, tempfile::tempdir().unwrap(), None).await;
     let (token, lease) = s.root("alice").await;
     let id = s.gated(&token, "alice/site").await;
-    d.kek.fail_all(Some(fault));
-    d.clock.advance(Duration::from_secs(7 * 24 * 3600));
+    d.lose_the_keys(fault);
     let code = match refused.0 {
         StatusCode::SERVICE_UNAVAILABLE => "encryption_key_unavailable",
         _ => "server_error",
@@ -688,14 +704,11 @@ async fn revoked_leases_are_shown(fault: WrapErrorKind) {
     // The first read may load an index key.
     s.admin(&tree, None).await;
     shown("laptop stolen", 0).await;
-    d.kek.fail_all(Some(fault));
-    d.clock.advance(Duration::from_secs(7 * 24 * 3600));
+    d.lose_the_keys(fault);
     shown(REASON_KEY_UNAVAILABLE, 1).await;
     is_revoked().await;
 
-    d.kek.fail_all(None);
-    // The key service is left alone for a while after a failed call.
-    d.clock.advance(RETRY_PAUSE);
+    d.find_the_keys();
     s.admin(&tree, None).await;
     shown("laptop stolen", 0).await;
 
