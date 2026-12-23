@@ -1,7 +1,8 @@
 //! Ed25519 key handling: generation, PEM import/export, and detached signatures.
 //!
 //! Tokens are signed with EdDSA (Ed25519) through `jsonwebtoken`; the same key signs the
-//! originating-user block. Private keys are stored and exchanged as PKCS#8 (`PRIVATE KEY` PEM),
+//! originating-user block. The keys that verify tokens, P-256 ones among them, are in
+//! [`crate::verifying_key`]. Private keys are stored and exchanged as PKCS#8 (`PRIVATE KEY` PEM),
 //! public keys as SubjectPublicKeyInfo (`PUBLIC KEY` PEM), which is what `openssl genpkey
 //! -algorithm ed25519` and `openssl pkey -pubout` produce.
 
@@ -157,13 +158,15 @@ impl PublicKey {
 
     /// Parse a SubjectPublicKeyInfo `PUBLIC KEY` PEM holding an Ed25519 key.
     pub(crate) fn from_pem(pem: &str) -> Result<Self, TokenError> {
-        let der = pem_decode(pem, "PUBLIC KEY")?;
-        if der.len() != 44 || der[..12] != SPKI_ED25519_PREFIX {
-            return Err(TokenError::Key("public key is not an Ed25519 SPKI".into()));
-        }
-        let mut raw = [0u8; 32];
-        raw.copy_from_slice(&der[12..]);
-        Self::from_raw(raw)
+        Self::from_spki_der(&pem_decode(pem, "PUBLIC KEY")?)
+    }
+
+    /// Parse the SubjectPublicKeyInfo DER of an Ed25519 key.
+    pub(crate) fn from_spki_der(der: &[u8]) -> Result<Self, TokenError> {
+        der.strip_prefix(&SPKI_ED25519_PREFIX)
+            .and_then(|raw| raw.try_into().ok())
+            .ok_or_else(|| TokenError::Key("public key is not an Ed25519 SPKI".into()))
+            .and_then(Self::from_raw)
     }
 
     fn spki_der(&self) -> Vec<u8> {
@@ -180,11 +183,10 @@ impl PublicKey {
     /// Key id (`kid`): base64url (no padding) of the first 16 bytes of SHA-256 over the
     /// SubjectPublicKeyInfo DER.
     pub(crate) fn kid(&self) -> String {
-        let digest = ring::digest::digest(&ring::digest::SHA256, &self.spki_der());
-        URL_SAFE_NO_PAD.encode(&digest.as_ref()[..16])
+        kid_of_spki(&self.spki_der())
     }
 
-    /// Raw 32-byte key, as `jsonwebtoken::DecodingKey::from_ed_der` expects it.
+    /// Raw 32-byte key.
     pub(crate) fn raw(&self) -> &[u8] {
         &self.raw
     }
@@ -196,16 +198,26 @@ impl PublicKey {
 
     /// Verify a detached signature produced by [`SigningKey::sign_detached`].
     pub(crate) fn verify_detached(&self, message: &[u8], signature_b64: &str) -> bool {
-        let Ok(sig) = URL_SAFE_NO_PAD.decode(signature_b64) else {
-            return false;
-        };
+        URL_SAFE_NO_PAD
+            .decode(signature_b64)
+            .is_ok_and(|sig| self.verify(message, &sig))
+    }
+
+    /// Verify a raw 64-byte Ed25519 signature.
+    pub(crate) fn verify(&self, message: &[u8], signature: &[u8]) -> bool {
         UnparsedPublicKey::new(&ED25519, &self.raw)
-            .verify(message, &sig)
+            .verify(message, signature)
             .is_ok()
     }
 }
 
-fn pem_encode(der: &[u8], label: &str) -> String {
+/// The `kid` of the key with this SubjectPublicKeyInfo DER.
+pub(crate) fn kid_of_spki(der: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, der);
+    URL_SAFE_NO_PAD.encode(&digest.as_ref()[..16])
+}
+
+pub(crate) fn pem_encode(der: &[u8], label: &str) -> String {
     let b64 = STANDARD.encode(der);
     let mut out = format!("-----BEGIN {label}-----\n");
     for chunk in b64.as_bytes().chunks(64) {
@@ -216,7 +228,7 @@ fn pem_encode(der: &[u8], label: &str) -> String {
     out
 }
 
-fn pem_decode(pem: &str, label: &str) -> Result<Vec<u8>, TokenError> {
+pub(crate) fn pem_decode(pem: &str, label: &str) -> Result<Vec<u8>, TokenError> {
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");
     let body = pem

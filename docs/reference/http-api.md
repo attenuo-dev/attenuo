@@ -681,6 +681,19 @@ A JWT names its kind in the header `typ`, and one kind is not taken as another (
 
 In this table a `typ` is compared as RFC 7515 section 4.1.9 says: letter case does not matter, and `application/` may stand in front. A delegation token, an approval token and a DPoP proof are checked where they are used, against exactly the `typ` above. The SDKs' offline checks do the same: `verify_token` / `verifyToken` for a delegation token and `verify_approval_token` / `verifyApprovalToken` for an approval token. No place in attenuo takes a statement of who the user is.
 
+### Keys and algorithms of tokens
+
+This server signs delegation and approval tokens with Ed25519 (`alg` `EdDSA`), and lists only such keys in its JWKS. The verifiers (the server, the proxy, the CLI and both SDKs) also accept a P-256 key (`ES256`) from the keys they trust, so that they are ready before a server signs with one ([ADR-0047](../decisions/0047-tokens-signed-with-es256.md)). They share these rules, and so should any other verifier of these tokens:
+
+| Key | Members in the JWKS | `alg` of its tokens | Signature |
+| --- | --- | --- | --- |
+| Ed25519 | `kty` `OKP`, `crv` `Ed25519`, `alg` `EdDSA`, `use` `sig`, `kid`, `x` | `EdDSA` | 64 bytes |
+| P-256 | `kty` `EC`, `crv` `P-256`, `alg` `ES256`, `use` `sig`, `kid`, `x`, `y` | `ES256` | `R` and `S`, 32 bytes each, `S` at most half the order |
+
+- The kind of the key fixes the algorithm. The header's `kid` names the key, and a token whose `alg` is not that key's algorithm is refused. A token without a `kid` is tried under each key of its `alg`. `jwk`, `jku`, `x5c` and `x5u` in the header are not read.
+- A reader of the JWKS skips keys of other kinds, and keys it cannot use: `alg` or `use` says something else than the table, or a coordinate is missing, is not 32 bytes in base64url without padding, or is not on the curve. The other keys still verify.
+- Each part of the token is base64url without padding, with the unused bits of its last character zero. Any other spelling is refused.
+
 ## Decision
 
 The three AuthZEN endpoints echo a request's `X-Request-ID` header on the response, whatever its status (AuthZEN 1.0 section 10.1.3). What of the AuthZEN specification is implemented, extended and left out, with the conformance fixtures that check it: [AuthZEN conformance](authzen.md).
@@ -814,7 +827,7 @@ An approval:
 
 ### Approval tokens
 
-`approval_token` is a JWT signed with the issuer key that signs delegation tokens (same `kid`, same `/.well-known/jwks.json`), header `typ: attenuo-approval+jwt`, `alg: EdDSA`. Claims:
+`approval_token` is a JWT signed with the issuer key that signs delegation tokens (same `kid`, same `/.well-known/jwks.json`), header `typ: attenuo-approval+jwt`, `alg: EdDSA`. A verifier follows [the rules for keys and algorithms](#keys-and-algorithms-of-tokens). Claims:
 
 | Claim | Value |
 |---|---|

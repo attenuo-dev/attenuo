@@ -1,15 +1,17 @@
 /**
- * Delegation tokens: decoding without verification, and local Ed25519 verification.
+ * Delegation tokens: decoding without verification, and local verification.
  *
- * A delegation token is a compact JWS (`typ` `attenuo+jwt`, `alg` `EdDSA`) whose claims carry
- * the delegation `chain`: the originating user and one hop per agent, each with its
+ * A delegation token is a compact JWS (`typ` `attenuo+jwt`, `alg` `EdDSA` or `ES256`) whose claims
+ * carry the delegation `chain`: the originating user and one hop per agent, each with its
  * capabilities, expiry and lease id. `decodeToken` reads those claims and checks nothing. Use
  * `verifyToken` (or `client.inspect(jwt, { verify: true })`) to check the signature against the
  * server's JWKS.
  */
 
+import { b64urlDecode } from "./b64.js";
 import { type Capability } from "./capability.js";
 import { AttenuoError, VerificationError } from "./errors.js";
+import { checkSignature, type Jwks, type TokenAlgorithm } from "./jws.js";
 
 /** Header and claim `typ` of a delegation token. */
 export const TOKEN_TYPE = "attenuo+jwt";
@@ -35,40 +37,12 @@ export interface Chain {
   hops: Hop[];
 }
 
-export interface Jwks {
-  keys?: Array<{ kty?: string; crv?: string; kid?: string; x?: string }>;
-}
-
 /** Parse an RFC 3339 timestamp, including the 9-digit fractions the server writes. */
 export function parseTime(text: string): Date {
   const t = text.trim().replace(/\.(\d+)/, (_m, d: string) => `.${d.slice(0, 3).padEnd(3, "0")}`);
   const ms = Date.parse(t);
   if (Number.isNaN(ms)) throw new AttenuoError(`not a timestamp: ${text}`);
   return new Date(ms);
-}
-
-export function b64urlDecode(part: string): Uint8Array<ArrayBuffer> {
-  if (!/^[A-Za-z0-9_-]*$/.test(part)) throw new AttenuoError("not base64url");
-  const b64 = part.replace(/-/g, "+").replace(/_/g, "/");
-  const bin = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-/** Strict unpadded base64url: no padding, no stray characters, no non-zero trailing bits. */
-export function b64urlStrict(text: string): Uint8Array | undefined {
-  if (!/^[A-Za-z0-9_-]*$/.test(text) || text.length % 4 === 1) return undefined;
-  let raw: Uint8Array;
-  try {
-    raw = b64urlDecode(text);
-  } catch {
-    return undefined;
-  }
-  let binary = "";
-  for (const b of raw) binary += String.fromCharCode(b);
-  const again = btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  return again === text ? raw : undefined;
 }
 
 function decodeJsonPart(part: string): Record<string, unknown> {
@@ -241,6 +215,12 @@ export interface VerifyOptions {
    * `Token.resources` itself.
    */
   ignoreResources?: boolean;
+  /**
+   * The signature algorithms to accept, by default both `EdDSA` (Ed25519 keys) and `ES256` (P-256
+   * keys). `["EdDSA"]` accepts Ed25519 alone. Anything else in it, or none at all, is a
+   * `TypeError`.
+   */
+  algorithms?: readonly TokenAlgorithm[];
 }
 
 /** Most RFC 8707 resources one token may be bound to, as the server allows. */
@@ -264,47 +244,6 @@ export function checkResources(resources: readonly unknown[]): asserts resources
       throw new TypeError(`resource is over ${MAX_RESOURCE_BYTES} bytes`);
     }
   }
-}
-
-/**
- * Check that `alg` is `EdDSA` and the Ed25519 signature of `jwt` verifies under the JWKS key its
- * `kid` names (the first Ed25519 key without a `kid`). Throws `VerificationError`.
- */
-export async function checkEd25519Signature(
-  jwt: string,
-  header: Record<string, unknown>,
-  jwks: Jwks,
-): Promise<void> {
-  if (header.alg !== "EdDSA") {
-    throw new VerificationError(`unsupported alg ${JSON.stringify(header.alg)}, expected EdDSA`);
-  }
-  const kid = header.kid;
-  const keys = (jwks.keys ?? []).filter(
-    (k) => k.kty === "OKP" && k.crv === "Ed25519" && (kid === undefined || k.kid === kid),
-  );
-  const key = keys[0];
-  if (!key) {
-    throw new VerificationError(
-      `JWKS has no Ed25519 key${kid === undefined ? "" : ` with kid ${JSON.stringify(kid)}`}`,
-    );
-  }
-  const [head, payload, sig] = jwt.split(".") as [string, string, string];
-  let ok: boolean;
-  try {
-    const raw = b64urlDecode(key.x ?? "");
-    if (raw.length !== 32) throw new VerificationError(`JWK x is ${raw.length} bytes, expected 32`);
-    const pub = await crypto.subtle.importKey("raw", raw, "Ed25519", false, ["verify"]);
-    ok = await crypto.subtle.verify(
-      "Ed25519",
-      pub,
-      b64urlDecode(sig),
-      new TextEncoder().encode(`${head}.${payload}`),
-    );
-  } catch (e) {
-    if (e instanceof VerificationError) throw e;
-    throw new VerificationError(`bad JWKS key or signature: ${(e as Error).message}`);
-  }
-  if (!ok) throw new VerificationError("signature does not match the server's key");
 }
 
 /**
@@ -338,14 +277,19 @@ function audienceOf(aud: unknown): [unknown, string[]] {
 /**
  * Verify `jwt` against a JWKS document and return the decoded, verified token.
  *
- * Checks: `alg` is `EdDSA`, the Ed25519 signature (key chosen by `kid` when the header has one,
- * else the first Ed25519 key), `typ`, `exp`, `iss`/`aud` (see below), and that `sub` and `act`
- * agree with `chain`. `typ` must be exactly `attenuo+jwt` both in the header and in the claims, so
+ * Checks: the signature, by an Ed25519 key (`EdDSA`) or a P-256 key (`ES256`) of `jwks`, `typ`,
+ * `exp`, `iss`/`aud` (see below), and that `sub` and `act` agree with `chain`. `typ` must be exactly `attenuo+jwt` both in the header and in the claims, so
  * another kind of JWT signed with the same key is refused. A token bound to MCP endpoints has an
  * array `aud`: the audience first, then its `Token.resources`; `audience` pins the first member.
  * Such a token is refused unless `resource` names one of its resources (or `ignoreResources` is
  * set by a caller that checks them itself). Rejects with `VerificationError` when a check fails or
  * `jwt` cannot be read as a delegation token.
+ *
+ * **Key and algorithm.** The kind of a key fixes its algorithm. The header's `kid` names the key,
+ * and `alg` must be the algorithm of that key; without a `kid`, each key of the header's `alg` is
+ * tried. A key in `jwks` that cannot be used is skipped: of another kind, with an `alg` or `use`
+ * for something else, or malformed. The three parts of `jwt` must be base64url without padding,
+ * spelled in the one canonical way. `algorithms` narrows what is accepted.
  *
  * **Issuer and audience are checked only when you pass them.** With `issuer` the `iss` claim
  * must equal it, and with `audience` the audience must equal it. Without them the claims only
@@ -369,7 +313,7 @@ export async function verifyToken(
     if (e instanceof AttenuoError) throw new VerificationError(e.message);
     throw e;
   }
-  await checkEd25519Signature(jwt.trim(), tok.header, jwks);
+  await checkSignature(jwt.trim(), tok.header, jwks, opts.algorithms);
 
   if (tok.header.typ !== TOKEN_TYPE) {
     throw new VerificationError(

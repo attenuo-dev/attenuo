@@ -246,3 +246,14 @@ The owner answered the four open questions, each with its recommendation. The ru
 2. **A signature with a high `S` is refused.** That is stricter than the RFC. It costs nothing, since only attenuo issues these tokens and it always writes the low one.
 3. **No ES384 for now.** It is added when a customer's rules ask for it.
 4. **No P-256 keys in a file in these steps.** They can come later as a small addition.
+
+### Step 13a as built, 2026-12-23
+
+The verifiers are built; no server signs with a P-256 key. `algorithms` in section 7 exists under that name. The rules above left these points open:
+
+1. **A key of a JWKS is trusted under the `kid` listed with it.** The reader does not compute the `kid` from the key and compare. Whoever writes the JWKS chooses the keys, so a comparison would add no safety, and other issuers and tests list names of their own.
+2. **When two usable keys have one `kid`, the first is the one it names.** No other is tried. A key that cannot be used does not take the name from a usable one after it.
+3. **`use` is read as `alg` is.** Both may be left out. A `use` other than `sig` makes the key unusable.
+4. **Every part of a token has one spelling**, not only the signature: the SDKs refuse padding, other characters and unused bits in the header and the payload as well, as the Rust verifier already did.
+5. **A null `kid` in the header is no `kid`**, in all three languages. A `kid` that is not a string is refused.
+6. **A weak Ed25519 key in a JWKS is unusable in the SDKs too**, as it was in Rust and in the SDKs' checks of the audit log.

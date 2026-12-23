@@ -11,6 +11,9 @@ on:
       # The chains of tenants: files and verdicts the SDK tests share with the Rust verifier.
       - "testdata/tenant-chains/**"
       - "crates/attenuo-audit/tests/tenant_exports.rs"
+      # Tokens, good and bad, that the SDK tests share with the Rust verifier.
+      - "testdata/es256-tokens/**"
+      - "crates/attenuo-token/src/token_vectors.rs"
       - ".github/workflows/sdk-python.yml"
   pull_request:
     paths:
@@ -22,6 +25,9 @@ on:
       # The chains of tenants: files and verdicts the SDK tests share with the Rust verifier.
       - "testdata/tenant-chains/**"
       - "crates/attenuo-audit/tests/tenant_exports.rs"
+      # Tokens, good and bad, that the SDK tests share with the Rust verifier.
+      - "testdata/es256-tokens/**"
+      - "crates/attenuo-token/src/token_vectors.rs"
       - ".github/workflows/sdk-python.yml"
 
 permissions:

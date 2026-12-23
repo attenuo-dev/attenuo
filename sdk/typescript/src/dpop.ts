@@ -20,7 +20,7 @@
 import type { webcrypto } from "node:crypto";
 
 import { AttenuoError, TransportError } from "./errors.js";
-import { b64urlDecode } from "./token.js";
+import { b64urlDecode } from "./b64.js";
 
 /** `typ` of a DPoP proof. */
 export const PROOF_TYPE = "dpop+jwt";

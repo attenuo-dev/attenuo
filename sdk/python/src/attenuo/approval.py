@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import EllipsisType
@@ -38,8 +39,9 @@ from typing import Any
 
 import rfc8785
 
+from ._jws import ALGORITHMS, check_signature
 from .errors import AttenuoError, VerificationError
-from .token import _b64url_decode, _check_ed25519_signature
+from .token import _b64url_decode
 
 APPROVAL_TOKEN_TYPE = "attenuo-approval+jwt"
 """Header ``typ`` of an approval token."""
@@ -109,11 +111,13 @@ def verify_approval_token(
     issuer: str | None = None,
     audience: str | None = None,
     now: float | None = None,
+    algorithms: Collection[str] = ALGORITHMS,
 ) -> ApprovalClaims:
     """Verify an approval token offline against the issuer's JWKS and return its claims.
 
-    Checks the EdDSA signature (key chosen by ``kid``), header ``typ``, ``exp`` against ``now``
-    (default: the clock), ``iss``/``aud`` when given, and each binding that is given:
+    Checks the signature (the key and ``algorithms`` are as in :func:`~attenuo.verify_token`),
+    header ``typ``, ``exp`` against ``now`` (default: the clock), ``iss``/``aud`` when given,
+    and each binding that is given:
     ``chain_id`` (the call's run), ``lease`` (the calling hop's lease), ``call_hash`` (see
     :func:`call_hash`) and ``jkt`` (the calling hop's key thumbprint; pass ``None`` for a bearer
     hop, whose token must then carry no ``cnf``; leave it out to skip the check), or instead
@@ -132,7 +136,7 @@ def verify_approval_token(
         claims = _decode(parts[1], "payload")
     except AttenuoError as e:
         raise VerificationError(str(e)) from e
-    _check_ed25519_signature(token.strip(), header, jwks)
+    check_signature(token.strip(), header, jwks, algorithms)
     if header.get("typ") != APPROVAL_TOKEN_TYPE:
         raise VerificationError(f"typ is {header.get('typ')!r}, expected {APPROVAL_TOKEN_TYPE!r}")
     expires_at = _time(claims.get("exp"), "exp")
