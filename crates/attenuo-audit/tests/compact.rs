@@ -1195,3 +1195,41 @@ fn a_column_named_like_the_rowid() {
         "{detail}"
     );
 }
+
+/// The delegated token keys are in a compacted file and in a backup, row for row: a withdrawn
+/// key stays withdrawn in both, and a key in force keeps its certificate.
+#[test]
+fn a_compaction_and_a_backup_carry_the_delegated_token_keys() {
+    use attenuo_audit::DelegatedKeysIn;
+    let dir = tempfile::tempdir().unwrap();
+    let issuer = issuer();
+    let path = small_file(dir.path(), &issuer);
+    let tenant = attenuo_core::TenantId::default_tenant();
+    let kids: Vec<String> = {
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        (0..2)
+            .map(|n| {
+                let row = common::delegated::row(&issuer, &tenant, t0());
+                assert!(store.insert_delegated_key(&tenant, &row).unwrap());
+                if n == 0 {
+                    store.withdraw_delegated_keys(&tenant, t0()).unwrap();
+                }
+                row.kid
+            })
+            .collect()
+    };
+    let rows = |path: &Path| {
+        let store = SqliteLeaseStore::open(path).unwrap();
+        [0, 1].map(|i| store.delegated_key(&tenant, &kids[i]).unwrap().unwrap())
+    };
+    let before = rows(&path);
+    assert_eq!(
+        before.each_ref().map(|r| r.withdrawn_at),
+        [Some(t0()), None]
+    );
+    let copy = dir.path().join("copy.sqlite");
+    attenuo_audit::sqlite::backup(&path, &copy).unwrap();
+    assert_eq!(rows(&copy), before, "the backup");
+    compact(&path, options()).unwrap();
+    assert_eq!(rows(&path), before, "the compacted file");
+}

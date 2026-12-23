@@ -48,7 +48,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 21;
+pub const SCHEMA_VERSION: u32 = crate::delegated_keys::DELEGATED_KEYS_SCHEMA;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -252,6 +252,15 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       are; a sealed audit row refused in a form the schema does not know, \
                       before min_reader_version is 3, or under a key the file does not hold; no row of a chain is written",
         apply: v21_customer_keys,
+    },
+    Migration {
+        version: crate::delegated_keys::DELEGATED_KEYS_SCHEMA,
+        description: "delegated token keys (ADR-0041 section 2): `delegated_keys`, empty, one \
+                      row per key of a tenant with the certificate of the authority, and the \
+                      index `delegated_keys_in_force_idx`; triggers keep a row as it was \
+                      written but for `withdrawn_at`, which is set once, and refuse a \
+                      delete; no other table is read or written",
+        apply: v22_delegated_keys,
     },
 ];
 
@@ -1209,6 +1218,142 @@ fn v21_customer_keys(conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
+/// The check of a column that holds an RFC 3339 time, as [`ENCRYPTION_SCHEMA`] writes it out for
+/// each of its times.
+macro_rules! rfc3339_check {
+    ($c:literal) => {
+        concat!(
+            "(typeof(",
+            $c,
+            ") = 'text' AND length(",
+            $c,
+            ") BETWEEN 20 AND 35
+        AND substr(",
+            $c,
+            ", 1, 19) GLOB
+            '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
+        AND substr(",
+            $c,
+            ", 1, 4) <> '0000'
+        AND strftime('%Y-%m-%d', substr(",
+            $c,
+            ", 1, 10)) IS substr(",
+            $c,
+            ", 1, 10)
+        AND substr(",
+            $c,
+            ", 12, 2) <= '23'
+        AND (substr(",
+            $c,
+            ", 20) = 'Z'
+             OR (substr(",
+            $c,
+            ", 20) GLOB '[+-][01][0-9]:[0-5][0-9]' AND substr(",
+            $c,
+            ", 21, 2) <= '15')
+             OR (substr(",
+            $c,
+            ", 20) GLOB '.[0-9]*Z' AND length(",
+            $c,
+            ") <= 30
+                 AND substr(",
+            $c,
+            ", 21, length(",
+            $c,
+            ") - 21) NOT GLOB '*[^0-9]*')
+             OR (substr(",
+            $c,
+            ", 20) GLOB '.[0-9]*[+-][01][0-9]:[0-5][0-9]'
+                 AND substr(",
+            $c,
+            ", -5, 2) <= '15'
+                 AND substr(",
+            $c,
+            ", 21, length(",
+            $c,
+            ") - 26) NOT GLOB '*[^0-9]*')))"
+        )
+    };
+}
+
+/// `delegated_keys` holds the certificate of each delegated token key, one row per
+/// `(tenant, kid)`, for every tenant but the platform, which signs no tokens. The forms are
+/// those of [`DelegatedKeyRow::check`](crate::delegated_keys::DelegatedKeyRow::check); that the
+/// certificate says the same as the columns is checked there only. The three times are Unix
+/// seconds from 1970 to the end of the year 9999.
+///
+/// A row is written once: only `withdrawn_at` changes, from null to a time and never again,
+/// and no row is deleted. As for `encryption_state`, a second insert of a key is refused
+/// before SQLite resolves the conflict, since a `REPLACE` runs no delete trigger. A row may be
+/// inserted with `withdrawn_at` set, as a copy of a store does. On SQLite a writer of the file
+/// can do all of that itself; the triggers stop mistakes. The table is `WITHOUT ROWID`.
+const DELEGATED_KEYS_TABLE: &str = concat!(
+    r#"
+CREATE TABLE delegated_keys (
+    tenant       TEXT    NOT NULL CHECK (typeof(tenant) = 'text'
+                                         AND length(tenant) BETWEEN 1 AND 40
+                                         AND tenant GLOB '[a-z]*'
+                                         AND tenant NOT GLOB '*[^a-z0-9-]*'
+                                         AND tenant <> 'platform'),
+    kid          TEXT    NOT NULL CHECK (typeof(kid) = 'text'
+                                         AND length(kid) BETWEEN 1 AND 64
+                                         AND kid NOT GLOB '*[^A-Za-z0-9_-]*'),
+    node         TEXT    NOT NULL CHECK (typeof(node) = 'text'
+                                         AND length(node) BETWEEN 1 AND 97
+                                         AND node NOT GLOB '*[^!-~]*'),
+    epoch        INTEGER NULL CHECK (epoch IS NULL
+                                     OR (typeof(epoch) = 'integer' AND epoch >= 0)),
+    certified_by TEXT    NOT NULL CHECK (typeof(certified_by) = 'text'
+                                         AND length(certified_by) BETWEEN 1 AND 64
+                                         AND certified_by NOT GLOB '*[^A-Za-z0-9_-]*'),
+    not_before   INTEGER NOT NULL CHECK (typeof(not_before) = 'integer' AND not_before >= 0),
+    not_after    INTEGER NOT NULL CHECK (typeof(not_after) = 'integer'),
+    verify_until INTEGER NOT NULL CHECK (typeof(verify_until) = 'integer'
+                                         AND verify_until <= 253402300799),
+    certificate  TEXT    NOT NULL CHECK (typeof(certificate) = 'text'
+                                         AND length(CAST(certificate AS BLOB)) <= 4096
+                                         AND CASE WHEN json_valid(certificate)
+                                             THEN json_type(certificate) = 'object' ELSE 0 END),
+    created_at   TEXT    NOT NULL CHECK ("#,
+    rfc3339_check!("created_at"),
+    r#"),
+    withdrawn_at TEXT    NULL CHECK (withdrawn_at IS NULL OR "#,
+    rfc3339_check!("withdrawn_at"),
+    r#"),
+    PRIMARY KEY (tenant, kid),
+    CHECK (not_after > not_before),
+    CHECK (verify_until >= not_after)
+) WITHOUT ROWID;
+CREATE INDEX delegated_keys_in_force_idx ON delegated_keys (tenant, verify_until);
+CREATE TRIGGER delegated_keys_once BEFORE INSERT ON delegated_keys
+WHEN EXISTS (SELECT 1 FROM delegated_keys d WHERE d.tenant = NEW.tenant AND d.kid = NEW.kid)
+BEGIN
+    SELECT RAISE(ABORT, 'attenuo: the row of a delegated key is written once');
+END;
+CREATE TRIGGER delegated_keys_no_delete BEFORE DELETE ON delegated_keys BEGIN
+    SELECT RAISE(ABORT, 'attenuo: delegated_keys rows are never deleted');
+END;
+CREATE TRIGGER delegated_keys_update BEFORE UPDATE ON delegated_keys BEGIN
+    SELECT RAISE(ABORT, 'attenuo: only withdrawn_at of a delegated key changes')
+        WHERE NEW.tenant IS NOT OLD.tenant OR NEW.kid IS NOT OLD.kid
+           OR NEW.node IS NOT OLD.node OR NEW.epoch IS NOT OLD.epoch
+           OR NEW.certified_by IS NOT OLD.certified_by
+           OR NEW.not_before IS NOT OLD.not_before OR NEW.not_after IS NOT OLD.not_after
+           OR NEW.verify_until IS NOT OLD.verify_until
+           OR NEW.certificate IS NOT OLD.certificate OR NEW.created_at IS NOT OLD.created_at;
+    SELECT RAISE(ABORT, 'attenuo: a delegated key is withdrawn; withdrawn_at never changes')
+        WHERE OLD.withdrawn_at IS NOT NULL AND NEW.withdrawn_at IS NOT OLD.withdrawn_at;
+END;
+"#
+);
+
+/// The migration of the delegated token keys (ADR-0041 section 2), as Postgres's of the same
+/// version: [`DELEGATED_KEYS_TABLE`], empty. No server writes it yet.
+fn v22_delegated_keys(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(DELEGATED_KEYS_TABLE)?;
+    Ok(())
+}
+
 /// The file's `min_reader_version` (`audit_meta`), read on `conn`: the record format gate of
 /// an append.
 ///
@@ -1253,6 +1398,23 @@ fn read_reader_version(conn: &Connection) -> Result<Option<String>, AuditError> 
 /// [`AuditError::Storage`], saying what was found.
 pub(super) fn check_reader_version(conn: &Connection, reader: u32) -> Result<(), AuditError> {
     crate::log::check_reader_version(read_reader_version(conn)?.as_deref(), reader)
+}
+
+/// The SQL of [`undo_delegated_keys_sql`].
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_delegated_keys {
+    () => {
+        "DROP TABLE delegated_keys; "
+    };
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to version 21, before
+/// the migration of the delegated token keys: its table dropped, with its index and triggers.
+/// The other `undo_` SQL of this module, which go back further, do this first.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_delegated_keys_sql() -> &'static str {
+    undo_delegated_keys!()
 }
 
 /// The SQL of [`undo_customer_keys_sql`] but for the export cursor tables: the encryption
@@ -1338,6 +1500,7 @@ macro_rules! undo_tenant_cursors_wrapped {
 macro_rules! undo_customer_keys {
     () => {
         concat!(
+            undo_delegated_keys!(),
             undo_customer_keys_tables!(),
             " ",
             undo_audit_cursors_wrapped!(),
@@ -1348,9 +1511,10 @@ macro_rules! undo_customer_keys {
 }
 
 /// Tests only (`testing` feature): SQL that takes a current file back to version 20, before
-/// migration 21: the encryption tables dropped, `entry_hash_sealed` deleted, the record id
-/// indexes made again not unique, and the export cursor tables made again without
-/// `blind_key_wrapped`, their rows copied (it fails on a cursor whose blind key is wrapped).
+/// migration 21 (after [`undo_delegated_keys_sql`]): the encryption tables dropped,
+/// `entry_hash_sealed` deleted, the record id indexes made again not unique, and the export
+/// cursor tables made again without `blind_key_wrapped`, their rows copied (it fails on a
+/// cursor whose blind key is wrapped).
 /// The other `undo_` SQL of this module, which go back further, do this first.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
@@ -1680,6 +1844,8 @@ pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
             |r| r.get(0),
         )
     };
+    // The table of the delegated token keys, where the copy has it.
+    conn.execute_batch("DROP TABLE IF EXISTS delegated_keys;")?;
     // Migration 21's tables, key, unique indexes and cursor columns, where the copy has them.
     if table_exists_rusqlite(conn, "encryption_keys")? {
         conn.execute_batch(undo_customer_keys_tables!())?;

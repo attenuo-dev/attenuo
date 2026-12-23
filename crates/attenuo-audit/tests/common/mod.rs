@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod delegated;
+
 use std::collections::BTreeMap;
 
 use attenuo_core::chain::DEFAULT_MAX_DEPTH;

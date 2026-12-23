@@ -17,11 +17,11 @@ use attenuo_audit::postgres::{
 };
 use attenuo_audit::{
     Approval, ApprovalState, ApprovalStore, AuditChainsIn, AuditExportCursors, AuditLog,
-    AuditRetention, AuditSink, ChainOptions, ClusterStore, Durability, ExportSinkSpec, ExportStart,
-    Fence, HopLimit, LeaderConfig, LeaderLease, LeaderRole, LeaseRegistry, NewNotice, NodeMarker,
-    NoticeOutbox, PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, PruneLimits,
-    ReplayStore, RunLabel, RunLimits, RunState, SqliteAudit, SqliteLeaseStore, TenantScoped,
-    WriterFence,
+    AuditRetention, AuditSink, ChainOptions, ClusterStore, DelegatedKeyRow, DelegatedKeysIn,
+    Durability, ExportSinkSpec, ExportStart, Fence, HopLimit, LeaderConfig, LeaderLease,
+    LeaderRole, LeaseRegistry, NewNotice, NodeMarker, NoticeOutbox, PasswordSource, PostgresAudit,
+    PostgresConfig, PostgresLeaseStore, PruneLimits, ReplayStore, RunLabel, RunLimits, RunState,
+    SqliteAudit, SqliteLeaseStore, TenantScoped, WriterFence,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::windows::window_charges;
@@ -176,7 +176,8 @@ fn fp(text: &str) -> Fingerprint {
 /// (the deletes done) when it is not 0, a checkpoint every 10, entries after the prune;
 /// leases with bindings, subjects, sessions, resources, `cnf`, hop limits; run labels and
 /// spans; approvals with gaps in their positions; counters, charges and windows; credential
-/// markers; outbox notices; an export cursor; the DPoP marker. Every store is closed on
+/// markers; outbox notices; delegated token keys ([`delegated_rows`]); an export cursor; the
+/// DPoP marker. Every store is closed on
 /// return.
 pub(crate) fn populated(dir: &Path, issuer: &Issuer, entries: usize, through: u64) -> PathBuf {
     let path = dir.join("attenuo.db");
@@ -322,6 +323,7 @@ pub(crate) fn populated(dir: &Path, issuer: &Issuer, entries: usize, through: u6
         )
         .unwrap();
     store.extend_dpop_max_iat(4_000_000_000).unwrap();
+    delegated_rows(&store, issuer, &TenantId::default_tenant());
     store
         .with_connection(|c| {
             c.execute_batch(
@@ -333,6 +335,29 @@ pub(crate) fn populated(dir: &Path, issuer: &Issuer, entries: usize, through: u6
         })
         .unwrap();
     path
+}
+
+/// Three delegated token keys of `tenant`: one past its time, one withdrawn and one in force at
+/// [`now`]. Answers them in that order.
+fn delegated_rows(
+    store: &SqliteLeaseStore,
+    issuer: &Issuer,
+    tenant: &TenantId,
+) -> [DelegatedKeyRow; 3] {
+    let old = now() - Duration::hours(5);
+    let mut kids = Vec::new();
+    for (from, withdraw) in [(old, false), (now(), true), (now(), false)] {
+        let row = crate::common::delegated::row(issuer, tenant, from);
+        assert!(store.insert_delegated_key(tenant, &row).unwrap());
+        if withdraw {
+            assert_eq!(
+                store.withdraw_delegated_keys(tenant, now()).unwrap(),
+                std::slice::from_ref(&row.kid)
+            );
+        }
+        kids.push(row.kid);
+    }
+    [0, 1, 2].map(|i| store.delegated_key(tenant, &kids[i]).unwrap().unwrap())
 }
 
 /// A sign-in in progress and a session in the SQLite file at `path`.
@@ -440,7 +465,7 @@ fn a_pruned_store_round_trips() {
     assert_eq!(report.dpop_max_iat.as_deref(), Some("4000000000"));
     let head = report.head.clone().expect("a head");
     // Every table the import copies holds rows.
-    assert_eq!(report.tables.len(), 22, "{:?}", report.tables);
+    assert_eq!(report.tables.len(), 23, "{:?}", report.tables);
     for t in &report.tables {
         assert!(t.rows > 0, "table {} is empty in the test store", t.table);
     }
@@ -518,6 +543,10 @@ fn a_pruned_store_round_trips() {
         store.dpop_max_iat().unwrap(),
         sstore.dpop_max_iat().unwrap()
     );
+    let tenant = TenantId::default_tenant();
+    let in_force = |s: &dyn DelegatedKeysIn| s.delegated_keys_in_force(&tenant, now()).unwrap();
+    assert_eq!(in_force(&store), in_force(&sstore));
+    assert_eq!(in_force(&store).len(), 1);
     // Numbers given out after the import follow the source's, gaps included.
     store.create_approval(&approval(20)).unwrap();
     assert_eq!(
@@ -641,6 +670,7 @@ fn import_another_tenant(test: &str, role: Option<&str>) {
             .unwrap();
         a.create_approval(&theirs_approval).unwrap();
     }
+    let theirs_keys = delegated_rows(&SqliteLeaseStore::open(&path).unwrap(), &issuer, &team);
     let target = Target::new(&config);
     let mut as_role = target.config.clone();
     as_role.session_role = role.map(str::to_owned);
@@ -674,6 +704,7 @@ fn import_another_tenant(test: &str, role: Option<&str>) {
         ("approvals", 1),
         ("budget_counters", 1),
         ("budget_charges", 3),
+        ("delegated_keys", 3),
     ] {
         assert_eq!(
             target.int(&format!(
@@ -692,6 +723,20 @@ fn import_another_tenant(test: &str, role: Option<&str>) {
     // Each tenant's handle reads its own rows only.
     let fence = lead_for_tests(&target.config).unwrap();
     let raw = Arc::new(PostgresLeaseStore::open(&as_role, &fence).unwrap());
+    // Its delegated token keys are there as they were, and only for it: the one in force, the
+    // withdrawn one with its mark, and the one past its time.
+    for key in &theirs_keys {
+        assert_eq!(
+            raw.delegated_key(&team, &key.kid).unwrap().as_ref(),
+            Some(key)
+        );
+        let mine = raw.delegated_key(&TenantId::default_tenant(), &key.kid);
+        assert_eq!(mine.unwrap(), None);
+    }
+    assert_eq!(
+        raw.delegated_keys_in_force(&team, now()).unwrap(),
+        theirs_keys[2..]
+    );
     let theirs = TenantScoped::new(team, raw.clone());
     let mine = TenantScoped::new(TenantId::default_tenant(), raw);
     let t = time::OffsetDateTime::now_utc();
@@ -1153,6 +1198,16 @@ fn a_source_this_build_cannot_read_is_refused() {
         Some("PRAGMA user_version = 99"),
         "schema_version",
     );
+    // A file of the version before this one is refused until it is migrated.
+    try_copy(
+        "version-before.db",
+        Some(&format!(
+            "{}; PRAGMA user_version = {}",
+            attenuo_audit::sqlite::undo_delegated_keys_sql(),
+            POSTGRES_SCHEMA_VERSION - 1
+        )),
+        "schema_version",
+    );
     // A `tenant` that is not a tenant name (schema 11, ADR-0039): no server writes one, so
     // the file is refused, with the table. A file with rows of another tenant copies
     // (`another_tenant_keeps_its_rows_and_its_tenant`).
@@ -1310,6 +1365,32 @@ fn a_source_this_build_cannot_read_is_refused() {
         let why = try_copy(name, Some(sql), "bad_value");
         assert!(why.contains(column), "{why}");
     }
+    // A delegated token key whose certificate says something else than its columns, one of
+    // another tenant's certificate, and values its checks refuse: refused before the marker,
+    // with the table and the key. The copy is changed past its triggers.
+    let update = |change: &str| {
+        format!(
+            "PRAGMA ignore_check_constraints = ON; DROP TRIGGER delegated_keys_update; \
+             UPDATE delegated_keys SET {change}"
+        )
+    };
+    for (name, change, why_not) in [
+        ("key-tenant.db", "tenant = 'acme'", "another tenant"),
+        (
+            "key-until.db",
+            "verify_until = verify_until + 1",
+            "another verify_until",
+        ),
+        ("key-epoch.db", "epoch = -1", "epoch"),
+        ("key-time.db", "created_at = 'yesterday'", "delegated_keys"),
+        ("key-mark.db", "withdrawn_at = 'today'", "delegated_keys"),
+    ] {
+        let why = try_copy(name, Some(&update(change)), "bad_value");
+        assert!(
+            why.contains("delegated_keys") && why.contains(why_not),
+            "{name}: {why}"
+        );
+    }
     let junk = dir.path().join("junk.db");
     std::fs::write(&junk, vec![7u8; 8192]).unwrap();
     refused(
@@ -1445,6 +1526,13 @@ fn a_target_that_is_not_empty_is_refused() {
     let why = refused(import(&signed_in), "not_empty");
     assert!(why.contains("console_sessions"), "{why}");
 
+    let keyed = Target::new(&config);
+    keyed
+        .batch(&crate::common::delegated::insert_sql(&[]))
+        .unwrap();
+    let why = refused(import(&keyed), "not_empty");
+    assert!(why.contains("delegated_keys"), "{why}");
+
     let logged = Target::new(&config);
     {
         let fence = lead_for_tests(&logged.config).unwrap();
@@ -1466,7 +1554,7 @@ fn a_target_that_is_not_empty_is_refused() {
         import_sqlite(&path, &bare, &keys(&issuer), ImportOptions::default()),
         "schema_version",
     );
-    for t in [&led, &leased, &signed_in, &logged, &odd] {
+    for t in [&led, &leased, &signed_in, &keyed, &logged, &odd] {
         assert_ne!(t.marker(), "pending");
     }
 }

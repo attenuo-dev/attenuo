@@ -1323,7 +1323,6 @@ fn migration_21_rewrites_no_table() {
         (done.version, done.migrated_from),
         (attenuo_audit::postgres::POSTGRES_SCHEMA_VERSION, Some(20))
     );
-    assert_eq!(done.version, 21);
     assert_eq!(filenodes(), nodes, "migration 21 rewrote a table");
     let mut want = rows.clone();
     want[4] += 1; // `entry_hash_sealed`
@@ -1344,7 +1343,7 @@ fn migration_21_rewrites_no_table() {
         1
     );
     let fence = attenuo_audit::postgres::lead_for_tests(&config).unwrap();
-    PostgresLeaseStore::open(&config, &fence).expect("the store opens at version 21");
+    PostgresLeaseStore::open(&config, &fence).expect("the store opens after the migration");
     crate::drop_schema(admin, &config);
 
     // A record id twice in a tenant's chain: the step stops, naming the index, and changes

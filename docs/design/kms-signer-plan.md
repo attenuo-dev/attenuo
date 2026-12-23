@@ -215,6 +215,64 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
       | A root, an exchange or an approval outlives the key that signs it | `a_lifetime_ends_with_the_key`, `an_exchange_ends_with_the_key` |
       | Without a `kid` a key past its time is tried too | `a_key_past_its_time_is_not_tried` |
       | A dropped key is not overwritten | `a_dropped_key_is_overwritten` |
+- **As built (3b).** The table `delegated_keys` on SQLite and Postgres (schema version 22, one new table, no other table read or changed) and the trait `DelegatedKeysIn` for the memory, SQLite and Postgres lease stores, in `attenuo-audit`: `src/delegated_keys.rs`, `src/sqlite/delegated_keys.rs`, `src/postgres/delegated_keys.rs`, and the two `migrations.rs`. No server reads or writes the table: no server makes a delegated key yet. No decision of ADR-0041 changed. Choices, and what 3c has to know:
+  1. **The number of the schema** is one constant, `DELEGATED_KEYS_SCHEMA`, which the versions of both stores, both lists of migrations and the start-up checks use. The names `v22_delegated_keys` and `V22` and the documents say it too.
+  2. **A row is not trusted.** `DelegatedKeyRow::check` runs before every insert and after every read. It holds the row to the forms of the schema and to its own certificate, which must read strictly and name the same tenant, key, node, authority and times. It does not check the signature: the store has no key of the authority, and a row it accepts may be forged. 3c must pass every certificate to `Issuer::trust_delegated_key` or `KeyCertificate::verify`.
+  3. **One bad row fails the read** of all the rows in force, so that a server does not go on with a part of its keys without a sign of it. 3c decides what a start does then. The withdrawal does not read the certificates, so a bad row does not stop it.
+  4. **A withdrawal marks what is there.** A key whose row is inserted later is in force. 3c has to stop making keys, withdraw, and then make the next key. It has to do this on the leader; both writes are fenced by the leader epoch on Postgres.
+  5. **The rows in force** include a key whose `not_before` is still ahead, which 3c publishes ahead of its use.
+  6. **`node`** takes 1 to 97 printable ASCII characters without a space, so the name of a node or its full id. `kid` and `certified_by` take 1 to 64 of `A-Z a-z 0-9 - _`. The certificate must be a JSON object in the schema of both stores; that it is a certificate, and the one of the row, is checked in Rust only.
+  7. **The platform has no rows.** It signs no tokens. The schema and the check refuse its name.
+  8. **An insert through the trait refuses a row that is withdrawn already.** The schema takes one, since the import of a store has to write it.
+  9. **The time of a withdrawal is not held to be after `created_at`.** A clock that was set back must not stop a withdrawal.
+  10. **`first_delegated_at`** reads the earliest row of the authority, checks it, and answers its `not_before`. There is no index for it: it reads the rows of the tenant once, at a start. No row may be deleted without keeping that time elsewhere.
+  11. **Rows are kept**, since the audit record of a key names only a digest of its certificate. A node adds about one row an hour, of less than 1 KB. Nothing prunes them, and no role of Postgres may delete them.
+  12. **SQLite's insert asks first** whether the `kid` is there. The trigger that refuses a second insert of a row, which `INSERT OR REPLACE` needs, runs before `ON CONFLICT` would.
+  13. **`attenuo store import`** copies the rows, all of them, and refuses a file with a row that does not check (`bad_value`) before it writes anything. It also refuses a target that holds rows.
+  14. **`READER_VERSION` is not changed.** It is the format of the audit records, and the table changes none. `compatible_from` is 22 on Postgres, because the start-up check of an older build refuses a login with grants on a table it does not know.
+  15. **To decide before a server writes rows: `attenuo tenant import`.** It copies the tables it lists and does not look at this one, so the rows of a single-tenant store stay behind without a word. To copy them would be wrong too, because the certificates name the tenant `default` and the issuer of the old store. After such a move the certificates that the imported audit records name are only in the old file, and `first_delegated_at` starts anew. 3c, or a step before it, has to refuse such a source or to say what is left behind. This step does not change that command. A tenant of a Postgres store that holds rows of this table is refused as a target already.
+  16. **To decide: the removal of a tenant.** Section 6 of [ADR-0043](../decisions/0043-removing-a-tenants-data.md) lists the tables a removal empties and the ones it keeps, and does not name this one. The certificates belong with the audit log that names them. The list test that ADR asks for will fail until the table is in one of the two lists.
+  17. Each mutation was applied, the tests run, and the change reverted. Tests with no file named are cases of the conformance suite (`tests/conformance/cases/delegated_keys.rs`), which run on each store; a mutation of a store's code was made in each store that has it.
+
+      | Mutation | Tests that fail |
+      |---|---|
+      | `check` leaves out a form of a column, an order of the times, the size of the certificate, or a time that cannot be stored (11 mutations) | `a_row_of_the_stored_form_passes_and_each_column_is_checked` (unit) |
+      | `check` does not compare one member of the certificate with its column (7) | the same |
+      | A certificate with an unknown member, or one given twice, is read | the same |
+      | The platform may have a row | `the_platform_has_no_delegated_keys` (unit) |
+      | A row is inserted without its check, or withdrawn already | `insert_and_read_back` |
+      | A row is read without its check | `a_row_that_does_not_check_is_a_store_error` |
+      | A second insert answers `true`, or changes the row | `insert_and_read_back`, `a_withdrawal_takes_every_row_in_force_once` |
+      | A `kid` of another tenant stops an insert | `each_tenant_keeps_its_rows` |
+      | A row past `verify_until`, or just at it, is in force | `the_rows_in_force_by_time_and_in_order` |
+      | A withdrawn row is in force | `a_withdrawal_takes_every_row_in_force_once` |
+      | The rows in force come in no order, by `kid` only, or on Postgres by the collation of the database | `the_rows_in_force_by_time_and_in_order` |
+      | A withdrawal marks a row that has ended, or one withdrawn before, or answers in another order | `a_withdrawal_takes_every_row_in_force_once` |
+      | `first_delegated_at` counts another authority, leaves out the withdrawn rows, or does not take the earliest | `the_first_delegation_of_an_authority` |
+      | A statement does not name the tenant | `each_tenant_keeps_its_rows` (memory, SQLite); on Postgres row-level security still holds, and the scan of the sources fails: `every_postgres_statement_on_a_lease_store_table_names_the_tenant` (`tests/tenant_sql.rs`), as its twin for SQLite does |
+      | SQLite: the writes are committed without `synchronous=FULL` | `an_insert_and_a_withdrawal_are_synced` (unit) |
+      | SQLite: a failed withdrawal is committed | `a_withdrawal_is_all_or_nothing` (unit) |
+      | Postgres: a transaction does not set `synchronous_commit`; the rows are withdrawn one transaction at a time | `the_writes_are_durable_and_whole` (`tests/postgres/delegated_keys.rs`) |
+      | Postgres: the writes are not fenced | `a_node_that_was_replaced_writes_nothing` (the same file) |
+      | A check of a column or of two times is taken out of the schema (SQLite 53, Postgres 14) | `every_check_of_a_row_holds` (`tests/delegated_keys.rs` and `tests/postgres/delegated_keys.rs`) |
+      | Postgres: the guard does not cast a time, or takes a certificate that is no JSON, or no object (4) | the same, and for `withdrawn_at` `a_row_is_kept_but_for_its_withdrawal` |
+      | One of the ten columns that never change may change (10 on each store) | `a_row_is_kept_but_for_its_withdrawal` (both files) |
+      | `withdrawn_at` goes back to null, or changes to another time | the same |
+      | A delete, a truncate (Postgres), or a second insert (SQLite) passes the triggers | the same |
+      | The guard does not run on an insert, an update or a delete (3, Postgres) | the same, `every_check_of_a_row_holds` |
+      | The index is missing, or is on `tenant` only | `the_rows_in_force_are_read_by_the_index`; `the_migration_adds_one_table_and_rewrites_none` (Postgres) |
+      | The runtime role gets `DELETE`, `TRUNCATE` or `UPDATE` of every column, or does not get what it needs; the prune role gets the table (6) | `the_runtime_role_inserts_and_withdraws_only`, `a_runtime_login_has_what_the_store_needs_and_no_more` |
+      | The start-up check of the login takes a privilege too many for granted, or a granted one for one too many (4) | `a_runtime_login_has_what_the_store_needs_and_no_more` |
+      | Row-level security is not enabled, or not forced | `raw_sql_as_the_runtime_role_stays_in_its_tenant` and thirteen more (the start-up check refuses the schema) |
+      | The guard is not compared with the migration's at start | `a_replaced_guard_function_is_refused_at_open`, `the_delegated_keys_migration_covers_its_table_and_nothing_more` (unit) |
+      | The triggers are not in the list of the start-up check | the unit test above, and every test that opens a store |
+      | A build of version 21 runs on the new schema | the unit test above, `the_migration_adds_one_table_and_rewrites_none` |
+      | The import does not know the table | `a_pruned_store_round_trips`, `another_tenant_keeps_its_rows_and_its_tenant` and four more (`tests/postgres`) |
+      | The import copies a row that does not check | `a_source_this_build_cannot_read_is_refused` |
+      | The import takes a target that holds rows of the table for empty | `a_target_that_is_not_empty_is_refused` |
+      | The undo that makes a file of an older version for the tests leaves the table | `the_undo_of_migration_21_gives_the_schema_of_version_20` and fifteen more (`tests/migrations.rs`) |
+
+      Two things can be changed with no test failing. The `typeof` of the two times on SQLite: the check of the date refuses a blob too, and the check is kept as schema 21 writes it. And the `kid` in the order of `first_delegated_at`: rows with the same `not_before` give the same answer. The fence and the durability are not code of this step: every write transaction of the store starts with them, and the mutations were made there.
 
 ### PR 4. The audit key and the rollback guard. Security review.
 

@@ -36,6 +36,7 @@ pub mod chain_share;
 pub mod chains;
 pub mod checkpoint;
 pub mod console;
+pub mod delegated_keys;
 pub mod enable;
 pub mod error;
 pub mod export;
@@ -93,6 +94,7 @@ pub use console::{
     ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo,
     CONSOLE_PRUNE_BATCH, TAKEN_CLIENT,
 };
+pub use delegated_keys::{DelegatedKeyRow, DelegatedKeysIn};
 pub use enable::{
     complete_enable, AuditTenancy, EnableCommand, EnableCommandError, EnableOutcome, EnablePoint,
     EnableReport, ImportRows, InForceMark, TenancyFacts, TenancyMarker, TenancyProgress,

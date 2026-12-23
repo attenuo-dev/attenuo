@@ -47,7 +47,7 @@ fn read_row(r: &Row) -> Result<KeyRow, AuditError> {
     Ok(row)
 }
 
-fn utc_text(at: OffsetDateTime) -> Result<String, AuditError> {
+pub(super) fn utc_text(at: OffsetDateTime) -> Result<String, AuditError> {
     fmt_time(at.to_offset(time::UtcOffset::UTC))
 }
 
