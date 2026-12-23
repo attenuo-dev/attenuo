@@ -26,6 +26,7 @@ mod compact_cmd;
 mod connect;
 mod dpop_key;
 mod enable_cmd;
+mod encryption_cmd;
 mod health;
 mod init_cmd;
 mod jwt;
@@ -57,8 +58,8 @@ use time::OffsetDateTime;
 
 use cli::{
     AdminCmd, AdminKeyCmd, AdminTlsCmd, AgentCmd, ApprovalCmd, AuditCmd, AuthzenCmd, BudgetCmd,
-    Cli, Command, ExportFormat, Field, HealthArgs, KeyCmd, LeaseCmd, OperatorCmd, PolicyCmd,
-    TenantCmd, TokenCmd,
+    Cli, Command, EncryptionCmd, ExportFormat, Field, HealthArgs, KeyCmd, LeaseCmd, OperatorCmd,
+    PolicyCmd, TenantCmd, TokenCmd,
 };
 use client::{query_escape, Client};
 use prune_cmd::{audit_prune, PruneArgs};
@@ -707,6 +708,10 @@ async fn run(cli: Cli) -> Result<Outcome> {
                 reuse_archive,
             };
             audit_prune(&client?, &args, json).await
+        }
+        Command::Encryption(EncryptionCmd::ExportKeys { out, tenant }) => {
+            let chain = AuditChain::of(tenant.as_deref(), false)?;
+            encryption_cmd::export_keys(&client?, &chain, &out, json).await
         }
         // Works on the file, talks to no server; the server may be running.
         Command::Audit(AuditCmd::Backup { db, out }) => backup_cmd::audit_backup(&db, &out, json),

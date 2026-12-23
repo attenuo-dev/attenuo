@@ -181,6 +181,9 @@ pub(crate) enum Command {
     /// Read and verify the audit log.
     #[command(subcommand)]
     Audit(AuditCmd),
+    /// Customer-held encryption keys (ADR-0040).
+    #[command(subcommand)]
+    Encryption(EncryptionCmd),
     /// Administer the policy set.
     #[command(subcommand)]
     Policy(PolicyCmd),
@@ -232,6 +235,28 @@ pub(crate) enum Command {
     /// Bring a tenant into a store offline, with every server stopped. Not available yet.
     #[command(subcommand)]
     Tenant(TenantCmd),
+}
+
+/// `attenuo encryption`.
+#[derive(Debug, Subcommand)]
+pub(crate) enum EncryptionCmd {
+    /// Write the tenant's encryption keys, each wrapped under its KEK, to a new file.
+    ///
+    /// The file is a key bundle (`attenuo-key-bundle-v1`): what an auditor gives to `audit
+    /// verify --open --keys` beside the exports. No key is in it in the clear, and it opens
+    /// nothing without the use of the key encryption key (KEK). Fetches `GET
+    /// /admin/encryption/keys` (role `viewer`), checks the answer, and writes the file with
+    /// mode 0600 on Unix, never over an existing one. A tenant without encryption keys has no
+    /// bundle: the command says so and exits 1. That is every tenant of a released server.
+    ExportKeys {
+        /// The file to write. Must not exist.
+        #[arg(long, value_name = "PATH")]
+        out: std::path::PathBuf,
+        /// The keys of this tenant (`GET /t/<tenant>/admin/encryption/keys`, with a token of
+        /// the tenant's operators), not the default tenant's.
+        #[arg(long)]
+        tenant: Option<String>,
+    },
 }
 
 /// `attenuo tenant`.
