@@ -259,6 +259,7 @@ export const REASONS = {
   token_issued: 'A token was issued (root mint or exchange).',
   lease_renewed: 'A lease was renewed.',
   admin_action: 'An action taken with the admin token.',
+  admin_action_unfinished: 'An action taken with the admin token that did a part of its work and then failed.',
   search_answered: 'An AuthZEN action search was answered. Not a decision: nothing was allowed, charged or approved.',
   policy_invalid: 'A policy reload was refused because the file did not load.',
   // Approvals (ADR-0009).

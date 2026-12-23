@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use attenuo_core::tenant::{TenantId, PLATFORM};
 use zeroize::Zeroizing;
 
-use super::{ReadySealer, TenantSealer, ValueSealing, ValueTag};
+use super::{IndexTag, ReadySealer, TenantSealer, ValueSealing, ValueTag};
 use crate::error::{AuditError, SealingFault};
 use crate::seal::{Cell, IndexKey, SealError, SealingDek, TagField, ValueEnvelope};
 
@@ -44,9 +44,9 @@ pub enum Call {
     Open(String, String),
     /// [`TenantSealer::tag_under`].
     Tag,
-    /// [`TenantSealer::lookup_tags`].
+    /// [`TenantSealer::lookup_tags`], or [`TenantSealer::lookup_each`].
     Lookup {
-        /// Its `fresh`.
+        /// Its `fresh`; that of `lookup_each` is `true`.
         fresh: bool,
     },
 }
@@ -103,12 +103,33 @@ struct Keys {
     tenant: String,
     dek: SealingDek,
     indexes: Mutex<Vec<Arc<IndexKey>>>,
+    /// The index keys that cannot be used, and why ([`TestSealer::break_index`]).
+    broken: Mutex<BTreeMap<String, SealingFault>>,
     watch: Arc<Watch>,
 }
 
 impl Keys {
     fn index(&self) -> Arc<IndexKey> {
         lock(&self.indexes).last().expect("an index key").clone()
+    }
+
+    /// The tag of `value` under the index key `key`, unless that one is broken.
+    fn tag(&self, key: &IndexKey, field: TagField, value: &str) -> Result<String, AuditError> {
+        match lock(&self.broken).get(key.id()) {
+            Some(kind) => Err(AuditError::Sealing {
+                kind: *kind,
+                detail: format!("the index key `{}` is broken", key.id()),
+            }),
+            None => Ok(key.tag(field, value)),
+        }
+    }
+
+    /// The end of a lookup: what [`TestSealing::after_next_lookup`] asked for.
+    fn looked_up(&self) {
+        let after = lock(&self.watch.after_lookup).take();
+        if let Some(f) = after {
+            f();
+        }
     }
 }
 
@@ -127,6 +148,7 @@ impl TestSealer {
             tenant: tenant.to_owned(),
             dek: SealingDek::generate(tenant, "dek-1").expect("a test key").0,
             indexes: Mutex::default(),
+            broken: Mutex::default(),
             watch,
         }));
         sealer.rotate_index();
@@ -139,6 +161,16 @@ impl TestSealer {
         let id = format!("ix-{}", indexes.len() + 1);
         let (key, _) = IndexKey::generate(&self.0.tenant, &id).expect("a test key");
         indexes.push(Arc::new(key));
+    }
+
+    /// The index key `id` alone cannot be used from now on, for the reason `fault`, or can
+    /// again with `None`: no value is looked up or checked under it. A ready sealer still tags.
+    pub fn break_index(&self, id: &str, fault: Option<SealingFault>) {
+        let mut broken = lock(&self.0.broken);
+        match fault {
+            Some(kind) => broken.insert(id.to_owned(), kind),
+            None => broken.remove(id),
+        };
     }
 
     /// The id of the index key in use.
@@ -178,11 +210,8 @@ impl TenantSealer for TestSealer {
 
     fn tag_under(&self, ix: &str, field: TagField, value: &str) -> Result<String, AuditError> {
         self.0.watch.call(&self.0.tenant, &Call::Tag)?;
-        lock(&self.0.indexes)
-            .iter()
-            .find(|k| k.id() == ix)
-            .map(|k| k.tag(field, value))
-            .ok_or_else(|| no_key(ix))
+        let key = lock(&self.0.indexes).iter().find(|k| k.id() == ix).cloned();
+        self.0.tag(&*key.ok_or_else(|| no_key(ix))?, field, value)
     }
 
     fn lookup_tags(
@@ -199,12 +228,23 @@ impl TenantSealer for TestSealer {
         let tags = lock(&self.0.indexes)
             .iter()
             .take(known)
-            .map(|k| k.tag(field, value))
+            .map(|k| self.0.tag(k, field, value))
+            .collect::<Result<_, _>>()?;
+        self.0.looked_up();
+        Ok(tags)
+    }
+
+    fn lookup_each(&self, field: TagField, value: &str) -> Result<Vec<IndexTag>, AuditError> {
+        let call = Call::Lookup { fresh: true };
+        self.0.watch.call(&self.0.tenant, &call)?;
+        let tags = lock(&self.0.indexes)
+            .iter()
+            .map(|k| IndexTag {
+                ix: k.id().to_owned(),
+                tag: self.0.tag(k, field, value),
+            })
             .collect();
-        let after = lock(&self.0.watch.after_lookup).take();
-        if let Some(f) = after {
-            f();
-        }
+        self.0.looked_up();
         Ok(tags)
     }
 }
