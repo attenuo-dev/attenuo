@@ -1508,9 +1508,13 @@ impl Inner {
             let sealed = self.sealing.sealer(&default_chain).is_some();
             let drained = super::pending::drain_in(&mut ctx, every, sealed)
                 .map_err(|e| not(e, &mut records))?;
-            let appended =
-                chain_engine::append_in(&mut ctx, records.take().unwrap_or_default(), every, slack)
-                    .map_err(CommitFailure::from)?;
+            let appended = chain_engine::append_in(
+                &mut ctx,
+                records.take().unwrap_or_default(),
+                every,
+                chain_engine::Bound::of(slack),
+            )
+            .map_err(CommitFailure::from)?;
             if let Err(e) = ctx.flush() {
                 return Err(CommitFailure::NotCommitted(e, appended.into_items()));
             }

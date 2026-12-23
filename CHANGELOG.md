@@ -50,6 +50,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 - The keys, policy, operators and agents reloads wait at most 10 s for the config file, the policy file or the key files; a keys reload waits at most 20 s for `[issuer.vault]` (its files, the key's versions and the self-test), and an agents reload at most 20 s for the CA and CRL files its lists name. A wait that is over ends the reload with an error (`config_unreadable`, `key_file_unreadable`, `keys_signer_failed`, `agents_invalid`; `server_error` for the policy file). What is in force stays, and the next reload can run at once. At most 8 reads of the same files are under way at a time.
 - A signer's thread that cannot be started refuses the start or the keys reload with an error.
 - The error for a CA file (`ca_pem_path`) over 1 MiB says to keep only the CA certificates the setting needs, whether the setting also trusts the built-in roots or not.
+- SQLite with the single-writer latch ([ADR-0038](docs/decisions/0038-single-writer-latch.md)): the record of an acknowledgement is handed to the checkpoint signer like any other append, and `audit_unsigned_tail` counts from the newest checkpoint once it is written, not from the start of the log.
 
 ## [0.6.0] - 2026-12-22
 
