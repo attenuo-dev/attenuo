@@ -269,13 +269,13 @@ impl SessionRows for SqliteLeaseStore {
     }
 
     fn values(&self) -> Result<TenantValues, AuditError> {
-        TenantValues::platform(self.sealing.platform(), || {
+        TenantValues::of_platform(self.sealing.platform(), || {
             Ok(self.sealed_since_of(PLATFORM)?.is_some())
         })
     }
 
     fn ready(&self) -> Result<Ready, AuditError> {
-        Ready::platform(self.sealing.platform())
+        Ready::of_platform(self.sealing.platform())
     }
 
     fn row(&self, id_sha256: &[u8; 32]) -> Result<Option<StoredSession>, AuditError> {

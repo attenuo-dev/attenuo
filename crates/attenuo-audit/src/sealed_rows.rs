@@ -82,7 +82,7 @@ impl TenantValues {
     }
 
     /// [`new`](Self::new) for the platform's own rows, whose sealer is `sealer`.
-    pub(crate) fn platform(
+    pub(crate) fn of_platform(
         sealer: Option<Arc<dyn TenantSealer>>,
         values_sealed: impl FnOnce() -> Result<bool, AuditError>,
     ) -> Result<Self, AuditError> {
@@ -526,7 +526,7 @@ impl Ready {
     }
 
     /// [`prepare`](Self::prepare) for the platform's own rows.
-    pub(crate) fn platform(sealer: Option<Arc<dyn TenantSealer>>) -> Result<Self, AuditError> {
+    pub(crate) fn of_platform(sealer: Option<Arc<dyn TenantSealer>>) -> Result<Self, AuditError> {
         Self::named(PLATFORM, sealer)
     }
 
