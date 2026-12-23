@@ -10,6 +10,14 @@
 //! verifier or a key of the tenant's JWKS. A marker that does not read leaves the chain with no
 //! keys (fail closed).
 //!
+//! **The pin.** The store cannot say which marker is the one the import wrote, so the
+//! platform's config names each marker by its digest (`[tenancy.imports.<tenant>]`), and every
+//! judging here takes those pins ([`Imports::read`], [`source_keys`]). A marker with no pin
+//! holds its tenant (`tenant_import_unpinned`), and so does one that is not the marker pinned
+//! (`tenant_import_mismatch`). A pin whose marker is gone refuses a start ([`check_pins`]) and
+//! holds the tenant at every later judging, so deleting a marker is no way round its pin. The
+//! pins are read at a start, and every node needs the same: one with no pin holds the tenant.
+//!
 //! **The tenant's own keys.** A tenant whose keys hold a key of its own import is refused
 //! (`tenant_key_imported`): a copy of the source's key must sign nothing the tenant serves. A
 //! tenant whose keys hold a key of another tenant's import is refused as for any key another
@@ -28,20 +36,19 @@
 //!   ([`finish_takeover`]) writes the records before the node serves.
 //!
 //! A tenant whose records cannot be written or do not agree with its marker is held with no
-//! keys (`tenant_import_pending`, `tenant_import_mismatch`, `tenant_import_unrecorded`): no
-//! route and no worker. The hold keeps the digest of the keys read, so nodes with the same key
-//! files report the same digests whether they hold the tenant or serve it
-//! (`crate::cluster_status::tenant_keys_digest`). The next tenants reload, takeover or start
-//! checks it again (its own keys reload cannot be reached: a tenant with no keys has no
-//! routes). A tenants reload checks the tenants it finds with keys too, and holds one whose
-//! import no longer agrees or cannot be read, at once, so the hold stays when that reload is
-//! refused after. The keys reload of a served tenant holds it when its import does not agree
-//! under the new keys and under those in force ([`Imports::check_new`]), or has no marker. So
-//! does the step that puts keys on a chain
-//! ([`crate::tenancy::hold_refused`]), for an import that changed after the check. The store
+//! keys (`tenant_import_pending`, `tenant_import_mismatch`, `tenant_import_unpinned`,
+//! `tenant_import_unrecorded`): no route and no worker. The hold keeps the digest of the keys read,
+//! so nodes with the same key files report the same digests whether they hold the tenant or serve
+//! it (`crate::cluster_status::tenant_keys_digest`). The next tenants reload, takeover or start
+//! checks it again (its own keys reload cannot be reached: a tenant with no keys has no routes). A
+//! tenants reload checks the tenants it finds with keys too, and holds one whose import no longer
+//! agrees or cannot be read, at once, so the hold stays when that reload is refused after. The keys
+//! reload of a served tenant holds it when its import does not agree under the new keys and under
+//! those in force ([`Imports::check_new`]), or has no marker. So does the step that puts keys on a
+//! chain ([`crate::tenancy::hold_refused`]), for an import that changed after the check. The store
 //! itself refuses every other first record of an imported chain, so a held tenant's import can
-//! always still be finished. It checks the marker for that first record only: for the later
-//! ones the server asks before it writes one of its own in a chain it does not serve
+//! always still be finished. It checks the marker for that first record only: for the later ones
+//! the server asks before it writes one of its own in a chain it does not serve
 //! ([`finish_before_record`]).
 //!
 //! **A record that is gone.** An import record missing below later rows counts as pruned only
@@ -70,8 +77,9 @@ use std::sync::Arc;
 
 use attenuo_audit::tenant_import::{
     complete_import, drops_anchor_key, import_in_facts, import_progress, imports_named,
-    progress_in, ImportProgress, TenantImportMarker, IMPORT_MARKER_PREFIX, TENANT_IMPORT_MISMATCH,
-    TENANT_IMPORT_PENDING, TENANT_IMPORT_UNJUDGED, TENANT_IMPORT_UNRECORDED, TENANT_KEY_IMPORTED,
+    progress_in, ImportPins, ImportProgress, TenantImportMarker, IMPORT_MARKER_PREFIX,
+    TENANT_IMPORT_MISMATCH, TENANT_IMPORT_PENDING, TENANT_IMPORT_UNJUDGED, TENANT_IMPORT_UNPINNED,
+    TENANT_IMPORT_UNRECORDED, TENANT_KEY_IMPORTED,
 };
 use attenuo_audit::{
     key_step, AuditError, AuditStore, AuditTenancy, CheckpointKeys, CheckpointTrust, TenancyFacts,
@@ -92,19 +100,20 @@ pub(crate) struct SourceKeys {
     pub(crate) keys: CheckpointKeys,
 }
 
-/// The keys of the import of `tenant`, from its marker, once its chain, its marker and its
-/// records agree; `None` for a tenant that was not imported. An import whose records are only
-/// not written yet has its keys: its chain holds nothing of its own to sign. `keys` are the
-/// tenant's own, as its chain is about to be given them: a prune anchor over the import record
-/// counts only when it verifies under them.
+/// The keys of the import of `tenant`, from its marker, once that marker is the one `pins`
+/// names and its chain, its marker and its records agree; `None` for a tenant that was not
+/// imported. An import that lacks only its two records has its keys: its chain holds nothing of its
+/// own to sign. `keys` are the tenant's own, as its chain is about to be given them: a prune
+/// anchor over the import record counts only when it verifies under them.
 ///
 /// # Errors
 ///
-/// [`AuditError::Tenancy`] (`tenant_import_mismatch`, `tenant_import_unrecorded`) for an import
-/// that does not agree; a store fault, a store too busy only past the tries of [`key_step`].
-/// The chain then gets no keys.
+/// [`AuditError::Tenancy`] (`tenant_import_mismatch`, `tenant_import_unpinned`,
+/// `tenant_import_unrecorded`) for an import that does not agree; a store fault, a store too busy
+/// only past the tries of [`key_step`]. The chain then gets no keys.
 pub(crate) fn source_keys<A: AuditTenancy + ?Sized>(
     audit: &A,
+    pins: &ImportPins,
     tenant: &TenantId,
     keys: &CheckpointKeys,
 ) -> Result<Option<SourceKeys>, AuditError> {
@@ -112,7 +121,7 @@ pub(crate) fn source_keys<A: AuditTenancy + ?Sized>(
         return Ok(None);
     }
     let own = CheckpointTrust::of_keys(keys);
-    let progress = key_step(|| import_progress(audit, tenant, Some(&own)))?;
+    let progress = key_step(|| import_progress(audit, pins, tenant, Some(&own)))?;
     let Some(marker) = progress.marker() else {
         return Ok(None);
     };
@@ -135,10 +144,37 @@ pub(crate) enum Unwritten<'a> {
     Hold,
 }
 
+/// The pins of `[tenancy.imports]` against the imports `audit` holds, at a start: a pin for a
+/// name with no import marker is a mistake in the config, or the store is not the one the
+/// tenant was imported into. A read any node makes.
+///
+/// # Errors
+///
+/// The first such name; a store fault.
+pub(crate) fn check_pins(audit: &dyn AuditStore, pins: &ImportPins) -> anyhow::Result<()> {
+    if pins.tenants().next().is_none() {
+        return Ok(());
+    }
+    let facts = key_step(|| audit.tenancy_facts())
+        .map_err(|e| anyhow::anyhow!("the tenants' imports at start: {e}"))?;
+    if let Some(tenant) = pins.without_marker(&facts) {
+        anyhow::bail!(
+            "[tenancy.imports.{tenant}] pins an import marker, but the store has no import for \
+             that name: remove the lines if the name is a mistake; if `{tenant}` was imported, \
+             this is not the store it was imported into, or its marker was deleted"
+        );
+    }
+    Ok(())
+}
+
 /// The imports of a store, read once for one pass over the tenants.
 pub(crate) struct Imports {
     facts: TenancyFacts,
-    /// The source's `kid`s of each import, by tenant; `Err` for a marker that does not read.
+    /// The markers the platform's config pins.
+    pins: ImportPins,
+    /// The source's `kid`s of each import whose marker is the one pinned, by tenant; `Err` for
+    /// a marker that does not read. One that is not pinned says nothing: its tenant is held,
+    /// and it takes no key from another tenant.
     sources: BTreeMap<String, Result<BTreeSet<String>, AuditError>>,
     /// Tests: [`crate::tenancy::Tenancy::before_import_read`], in a tenant's keys reload.
     #[cfg(test)]
@@ -168,18 +204,25 @@ pub(crate) enum NotTaken {
 }
 
 impl Imports {
-    /// The imports `audit` holds: a plain read, made by any node.
+    /// The imports `audit` holds, judged against `pins`: a plain read, made by any node.
     ///
     /// # Errors
     ///
     /// A store fault.
-    pub(crate) fn read<A: AuditTenancy + ?Sized>(audit: &A) -> Result<Self, AuditError> {
+    pub(crate) fn read<A: AuditTenancy + ?Sized>(
+        audit: &A,
+        pins: &ImportPins,
+    ) -> Result<Self, AuditError> {
         let facts = key_step(|| audit.tenancy_facts())?;
         let sources = facts
             .import_markers
             .iter()
             .filter_map(|(key, text)| {
                 let name = key.strip_prefix(IMPORT_MARKER_PREFIX)?;
+                let tenant = TenantId::parse(name).ok()?;
+                if pins.matches(&tenant, text) != Some(true) {
+                    return None;
+                }
                 let kids =
                     TenantImportMarker::parse(text).map(|m| m.source_kids.into_iter().collect());
                 Some((name.to_owned(), kids))
@@ -187,6 +230,7 @@ impl Imports {
             .collect();
         Ok(Self {
             facts,
+            pins: pins.clone(),
             sources,
             #[cfg(test)]
             hook: None,
@@ -200,7 +244,7 @@ impl Imports {
     /// As [`read`](Self::read).
     pub(crate) fn read_for_reload(s: &AppState) -> Result<Self, AuditError> {
         #[allow(unused_mut)]
-        let mut imports = Self::read(&**s.unscoped_audit())?;
+        let mut imports = Self::read(&**s.unscoped_audit(), crate::state::import_pins_of(s))?;
         #[cfg(test)]
         {
             imports.hook = s.tenancy().and_then(|t| {
@@ -312,8 +356,10 @@ impl Imports {
                     return Ok(());
                 }
                 let next = CheckpointTrust::of_keys(&new.checkpoint_keys);
-                let drops = key_step(|| drops_anchor_key(audit, &self.facts, &tenant, &now, &next))
-                    .map_err(refused)?;
+                let drops = key_step(|| {
+                    drops_anchor_key(audit, &self.facts, &self.pins, &tenant, &now, &next)
+                })
+                .map_err(refused)?;
                 if drops {
                     // The anchor was stored after the check above: ask what it says now. The
                     // records are not written here, whatever `unwritten` says.
@@ -350,7 +396,7 @@ impl Imports {
         own: Option<&CheckpointTrust>,
         unwritten: Unwritten<'_>,
     ) -> Result<ImportProgress, AuditError> {
-        let progress = key_step(|| progress_in(audit, &self.facts, tenant, own))?;
+        let progress = key_step(|| progress_in(audit, &self.facts, &self.pins, tenant, own))?;
         let (ImportProgress::Pending { .. }, Unwritten::Write(now, writes)) =
             (&progress, unwritten)
         else {
@@ -362,7 +408,8 @@ impl Imports {
         let _writing = writes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let done = key_step(|| complete_import(audit, tenant, own, now, &mut |_| Ok(())))?;
+        let done =
+            key_step(|| complete_import(audit, &self.pins, tenant, own, now, &mut |_| Ok(())))?;
         if let ImportProgress::Done(marker) = &done {
             tracing::info!(
                 tenant = %tenant,
@@ -434,12 +481,14 @@ impl Imports {
         audit: &dyn AuditStore,
         keyring: &Keyring,
     ) -> BTreeMap<String, Fault> {
-        imports_named(&self.facts)
+        imports_named(&self.facts, &self.pins)
             .into_iter()
             .filter(|name| !keyring.get(*name).is_some_and(|k| k.keys().is_ok()))
             .filter_map(|name| {
                 let found = match TenantId::parse(name) {
-                    Ok(t) => key_step(|| progress_in(audit, &self.facts, &t, None)).err()?,
+                    Ok(t) => {
+                        key_step(|| progress_in(audit, &self.facts, &self.pins, &t, None)).err()?
+                    }
                     Err(_) => AuditError::Tenancy {
                         code: TENANT_IMPORT_MISMATCH,
                         detail: "an import is stored for a name that is no tenant's".into(),
@@ -613,8 +662,8 @@ pub(crate) fn finish_takeover(s: &AppState) -> Result<(), String> {
     let pass = attenuo_audit::KeyPass::default();
     let _pass = pass.enter();
     let audit = &**s.unscoped_audit();
-    let imports =
-        Imports::read(audit).map_err(|e| format!("the tenants' imports could not be read: {e}"))?;
+    let imports = Imports::read(audit, tenancy.import_pins())
+        .map_err(|e| format!("the tenants' imports could not be read: {e}"))?;
     // Outside the keyring lock: an append may wait on its chain.
     let checked = s.tenants().keyring();
     let write = Unwritten::Write(s.now(), &tenancy.import_writes);
@@ -667,8 +716,8 @@ pub(crate) fn finish_before_record(
     let audit = &**s.unscoped_audit();
     let write = Unwritten::Write(now, &tenancy.import_writes);
     let mut later = false;
-    let finished = Imports::read(audit).and_then(|imports| {
-        let Some(marker) = import_in_facts(&imports.facts, tenant)? else {
+    let finished = Imports::read(audit, tenancy.import_pins()).and_then(|imports| {
+        let Some(marker) = import_in_facts(&imports.facts, &imports.pins, tenant)? else {
             return Ok(ImportProgress::NotImported);
         };
         match own_keys() {
@@ -759,9 +808,9 @@ pub(crate) struct KeysUnread {
 /// ([`finish_before_record`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NoRecord {
-    /// `tenant_import_mismatch` or `tenant_import_unrecorded` for an import that does not
-    /// agree, `tenant_chain_unjudged` for one that cannot be judged without the tenant's keys,
-    /// `tenant_import_pending` for one that could not be read or finished now.
+    /// `tenant_import_mismatch`, `tenant_import_unpinned` or `tenant_import_unrecorded` for an
+    /// import that does not agree, `tenant_chain_unjudged` for one that cannot be judged without
+    /// the tenant's keys, `tenant_import_pending` for one that could not be read or finished now.
     pub(crate) code: &'static str,
     /// Whether the same call may do later: the store failed or was too busy, or Vault did not
     /// give the tenant's keys.
@@ -773,10 +822,15 @@ fn is_unjudged(e: &AuditError) -> bool {
     matches!(e, AuditError::Tenancy { code, .. } if *code == TENANT_IMPORT_UNJUDGED)
 }
 
-/// Whether `code` says that an import does not agree with its marker or has none, and not only
-/// that it is not finished or could not be read.
+/// Whether `code` says that an import does not agree with its marker, has none, or has one the
+/// platform's config does not pin, and not only that it is not finished or could not be read.
 pub(crate) fn disagrees(code: &str) -> bool {
-    [TENANT_IMPORT_MISMATCH, TENANT_IMPORT_UNRECORDED].contains(&code)
+    [
+        TENANT_IMPORT_MISMATCH,
+        TENANT_IMPORT_UNPINNED,
+        TENANT_IMPORT_UNRECORDED,
+    ]
+    .contains(&code)
 }
 
 /// [`disagrees`] for an answer of the store.
