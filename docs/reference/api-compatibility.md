@@ -59,6 +59,7 @@ These constructions carry a version, and a verifier refuses any other value:
 | Genesis of a tenant's chain | tag `attenuo-genesis-v2`: the first entry's `prev_hash` is SHA-256 of `["attenuo-genesis-v2","<tenant>"]`; `chain_meta.genesis_version` = 2 | `crates/attenuo-audit/src/chain.rs` (`genesis_v2`, `CHAIN_GENESIS_VERSION`) |
 | Audit export | header `format: attenuo-audit-export-v2` for the default chain; `attenuo-audit-export-v3`, with a `chain` member naming the chain and its form, for any other chain (tenancy on); a `v1` export is refused with a message saying why | `crates/attenuo-audit/src/export.rs` |
 | Shipped checkpoint | `format: attenuo-shipped-checkpoint-v1` | `crates/attenuo-audit/src/shipped.rs` |
+| Certificate of a delegated token key | domain string `attenuo-delegation-v1`; no server makes one yet | `crates/attenuo-token/src/delegation.rs` (`DELEGATION_CONTEXT`) |
 | Token type | `typ: attenuo+jwt`, `typ: attenuo-approval+jwt` | `crates/attenuo-token` |
 | AuthZEN routes | `/access/v1/evaluation(s)`, `/access/v1/search/action` | prefix from AuthZEN 1.0 |
 

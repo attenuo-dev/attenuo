@@ -904,6 +904,66 @@ fn an_acknowledged_latch_writes_the_import_record_first() {
     assert!(again.chain_verify(&a).unwrap().ok);
 }
 
+/// The same in a store of sealed records, which writes no acknowledgement when it opens: the
+/// chain takes its `tenant.import` record, in the clear, while the acknowledgement waits, and
+/// after it the records of its keys and the acknowledgement, sealed. Nothing else could go
+/// first: the acknowledgement needs the keys, and no key's record starts an imported chain.
+#[test]
+fn an_imported_chain_takes_its_import_record_before_an_acknowledgement() {
+    use super::{Acknowledged, SingleWriterAck};
+    use crate::record_seal::testing::TestRecordSealing;
+    use crate::record_seal::ChainKeyRecords;
+    use crate::sealed_log::{DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attenuo.sqlite");
+    let (source_issuer, import) = source(false);
+    let a = t("chain-a");
+    let head = import.entries.last().unwrap().seq;
+    let first = {
+        let log = SqliteAudit::open(&path).unwrap();
+        log.chain_import(&a, &import, &checkpoint_keys(&[&source_issuer]))
+            .unwrap();
+        exec(
+            &log,
+            "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'",
+        )
+        .unwrap();
+        the_import_record(&log, &a, &source_issuer)
+    };
+    crate::read_as_sealed_build_for_tests(&path.to_string_lossy());
+    plant_latch(&path, &a, head);
+    let r = super::single_writer_latch(&path, SingleWriterAck::Head(head)).unwrap();
+    assert_eq!(r.outcome, Acknowledged::Acknowledged);
+    let log = Arc::new(
+        SqliteAudit::open(&path)
+            .unwrap()
+            .with_single_writer()
+            .unwrap(),
+    );
+    let rows = crate::SqliteLeaseStore::open(&path).unwrap();
+    let of: Arc<dyn ChainKeyRecords> = log.clone();
+    let keys = TestRecordSealing::new(std::slice::from_ref(&a), &rows, Arc::downgrade(&of));
+    log.set_record_sealing(keys).unwrap();
+    let own = || log.chain_range(&a, head + 1, 10).unwrap();
+
+    let e = log.chain_append(&a, record(1), PLAIN).unwrap_err();
+    assert!(matches!(e, AuditError::Tenancy { .. }), "{e:?}");
+    assert!(own().is_empty());
+    assert_eq!(log.inner.single.ack_keys_kept(), 0);
+    let e = log.chain_append(&a, first.clone(), PLAIN).unwrap();
+    assert_eq!((e.is_sealed(), e.record.id), (false, first.id));
+    log.chain_append(&a, record(2), PLAIN).unwrap();
+    let own = own();
+    let sealed: Vec<bool> = own.iter().map(|e| e.is_sealed()).collect();
+    assert_eq!(sealed, [false, false, false, true, true]);
+    assert_eq!(own[1].record.tool, INDEX_KEY_CREATED_TOOL);
+    assert_eq!(own[2].record.tool, DEK_CREATED_TOOL);
+    let r = super::single_writer_latch(&path, SingleWriterAck::Show).unwrap();
+    assert_eq!(r.pending_acknowledgements, 0);
+    assert!(log.chain_verify(&a).unwrap().ok);
+}
+
 /// An acknowledgement that names an imported chain with no import marker, whose own section
 /// takes no record: the other chains go on, their acknowledgements written, their records and
 /// checkpoints too. That chain takes nothing, its acknowledgement stays pending, and it is
@@ -965,7 +1025,7 @@ fn one_imports_acknowledgement_stops_no_other_chain() {
         let batch = [None, Some(&a), Some(&b)].map(|t| {
             let chain = t.map_or_else(crate::ChainRef::default_chain, crate::ChainRef::of);
             let stamped = chain.stamp(record(7)).unwrap();
-            (chain, vec![stamped], vec![false])
+            (chain, vec![stamped.into()], vec![false])
         });
         let conn = ours.inner.conn.lock().unwrap();
         let out = ours.inner.append_chains(conn, batch.into(), false);

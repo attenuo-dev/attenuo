@@ -37,6 +37,9 @@ use crate::checkpoint::{
 use crate::error::AuditError;
 use crate::log::{canonical_record_json, entry_hash_from_json, AuditEntry};
 use crate::prune::{AnchorState, PruneExpect, PruneGuard, PruneLimits, PruneOutcome, StoredAnchor};
+use crate::record_seal::is_key_record;
+use crate::seal::{entry_hash_sealed, RecordEnvelope};
+use crate::sealed_log::header_record;
 
 #[cfg(test)]
 pub(crate) mod memory;
@@ -72,7 +75,9 @@ pub fn ordinary_tail_limit(every: u64) -> u64 {
 /// With automatic checkpoints every `every` entries (not 0), the log never holds this many or
 /// more entries past its newest checkpoint: `every + 2 x min(64, every)`. Only a batch made of
 /// [`slack_eligible`] records appended with the slack may go past [`ordinary_tail_limit`], and
-/// only up to this. At the default `every` of 1000 that is at most 1,127 unsigned entries.
+/// only up to this; and in an encrypted chain the record of a key taken into use
+/// ([`crate::record_seal`]), whichever append the key was needed for. The record of an
+/// acknowledgement, and in an encrypted chain what goes before it, is held to no bound. At the default `every` of 1000 that is at most 1,127 unsigned entries.
 pub fn slack_tail_limit(every: u64) -> u64 {
     ordinary_tail_limit(every).saturating_add(checkpoint_slack(every))
 }
@@ -249,7 +254,7 @@ pub(crate) fn awaits_import_record<T: ChainTx + ?Sized>(tx: &mut T) -> Result<bo
 /// The refusals of [`crate::tenant_import::check_first_own_record`]; a store fault.
 fn import_gate<T: ChainTx + ?Sized>(
     tx: &mut T,
-    records: &[DecisionRecord],
+    records: &[Item],
     head: (u64, &str),
 ) -> Result<(), AuditError> {
     let first_own = tx.first_signed_seq()?;
@@ -259,10 +264,13 @@ fn import_gate<T: ChainTx + ?Sized>(
     let mut later = records;
     if head.0 < first_own {
         let by = tx.imported_by()?;
-        crate::tenant_import::check_first_own_record(by.as_ref(), &records[0], head, first_own)?;
+        let first = &records[0].record;
+        crate::tenant_import::check_first_own_record(by.as_ref(), first, head, first_own)?;
         later = &records[1..];
     }
-    crate::tenant_import::refuse_another_import_record(later)
+    later.iter().try_for_each(|i| {
+        crate::tenant_import::refuse_another_import_record(std::slice::from_ref(&i.record))
+    })
 }
 
 /// What the signer needs beyond [`ChainTx`]: the entries it signs and the newest anchor.
@@ -475,14 +483,156 @@ pub(crate) fn store_checkpoint<T: ChainTx + ?Sized>(
     }
 }
 
+/// One record on its way into a chain: in the clear, or sealed already. A store seals before it
+/// takes a lock or opens a transaction (`record_seal.rs`), so nothing here seals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Item {
+    /// The record as its writer made it. The rules that look at a record (the slack, an
+    /// import's first record) look at this one, also when what is stored is sealed. Of a sealed
+    /// record read back from `audit_pending`, only what its header says.
+    pub(crate) record: DecisionRecord,
+    sealed: Option<Sealed>,
+}
+
+/// What is stored of a sealed record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Sealed {
+    envelope: Box<RecordEnvelope>,
+    /// The envelope's header, as a record.
+    header: DecisionRecord,
+}
+
+impl From<DecisionRecord> for Item {
+    /// An item stored in the clear.
+    fn from(record: DecisionRecord) -> Self {
+        Self {
+            record,
+            sealed: None,
+        }
+    }
+}
+
+impl Item {
+    /// `record`, stored as `envelope`.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] when the header does not read, or is not of that record.
+    pub(crate) fn sealed(
+        record: DecisionRecord,
+        envelope: RecordEnvelope,
+    ) -> Result<Self, AuditError> {
+        let mut item = Self::of_envelope(envelope)?;
+        if (item.record.id, &item.record.tenant) != (record.id, &record.tenant) {
+            return Err(AuditError::Storage(
+                "a sealed record's header names another record".into(),
+            ));
+        }
+        item.record = record;
+        Ok(item)
+    }
+
+    /// A record of which only the envelope is known.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] when its header does not read.
+    pub(crate) fn of_envelope(envelope: RecordEnvelope) -> Result<Self, AuditError> {
+        let header = header_record(envelope.header())
+            .map_err(|e| AuditError::Storage(format!("a sealed record's header: {e}")))?;
+        Ok(Self {
+            record: header.clone(),
+            sealed: Some(Sealed {
+                envelope: Box::new(envelope),
+                header,
+            }),
+        })
+    }
+
+    /// Whether what is stored is sealed.
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.sealed.is_some()
+    }
+
+    /// Whether it is the record of a key taken into use.
+    pub(crate) fn is_key_record(&self) -> bool {
+        !self.is_sealed() && is_key_record(&self.record)
+    }
+
+    /// The canonical JSON the store keeps, which the chain hashes.
+    pub(crate) fn stored_json(&self) -> String {
+        match &self.sealed {
+            Some(s) => s.envelope.to_json(),
+            None => canonical_record_json(&self.record),
+        }
+    }
+
+    /// Whether the record may use the slack: as [`slack_eligible`], and the record of a key
+    /// taken into use, which goes before a sealed record that may.
+    fn may_slack(&self) -> bool {
+        slack_eligible(&self.record) || self.is_key_record()
+    }
+
+    /// The record format its readers need.
+    pub(crate) fn format_version(&self) -> u32 {
+        if self.is_sealed() {
+            attenuo_core::RECORD_FORMAT_SEALED
+        } else {
+            self.record.format_version()
+        }
+    }
+
+    /// The entry of this item at `seq`, its stored text, and what [`Item::back`] needs beside
+    /// the entry.
+    fn chain(self, seq: u64, prev_hash: String) -> (AuditEntry, String, Option<DecisionRecord>) {
+        let json = self.stored_json();
+        match self.sealed {
+            None => {
+                let hash = entry_hash_from_json(seq, &prev_hash, &json);
+                (
+                    AuditEntry::clear(seq, prev_hash, self.record, hash),
+                    json,
+                    None,
+                )
+            }
+            Some(Sealed { envelope, header }) => {
+                let hash = entry_hash_sealed(seq, &prev_hash, &envelope);
+                (
+                    AuditEntry::sealed_with(seq, prev_hash, header, envelope, hash),
+                    json,
+                    Some(self.record),
+                )
+            }
+        }
+    }
+
+    /// The item an entry was made of; `record` is what [`Item::chain`] gave beside it.
+    fn back(entry: AuditEntry, record: Option<DecisionRecord>) -> Self {
+        let (stored, envelope) = entry.into_parts();
+        match envelope {
+            None => stored.into(),
+            Some(envelope) => Self {
+                record: record.unwrap_or_else(|| stored.clone()),
+                sealed: Some(Sealed {
+                    envelope,
+                    header: stored,
+                }),
+            },
+        }
+    }
+}
+
 /// A batch [`append_in`] left in the transaction, ready to commit.
 pub(crate) struct Appended {
     /// One entry per record taken, in order: the longest prefix of the batch that fits under
     /// the bound.
     pub(crate) entries: Vec<AuditEntry>,
+    /// For each entry, its record as its writer made it when the entry is sealed: for
+    /// [`Appended::into_items`].
+    unsealed: Vec<Option<DecisionRecord>>,
     /// The records past that prefix, in order, of which nothing was written: they would have
     /// taken the log to its bound ([`ordinary_tail_limit`], [`slack_tail_limit`]).
-    pub(crate) rest: Vec<DecisionRecord>,
+    pub(crate) rest: Vec<Item>,
     /// The seq of the head after the batch (the head before it when nothing was taken).
     pub(crate) head: u64,
     /// A checkpoint is owed after this commit (a multiple of `every` past the newest
@@ -496,9 +646,19 @@ pub(crate) struct Appended {
     pub(crate) boundary: Option<(u64, String)>,
 }
 
+impl Appended {
+    /// The whole batch back, in order, for a store that rolled the transaction back.
+    pub(crate) fn into_items(self) -> Vec<Item> {
+        let taken = self.entries.into_iter().zip(self.unsealed);
+        let mut back: Vec<Item> = taken.map(|(e, r)| Item::back(e, r)).collect();
+        back.extend(self.rest);
+        back
+    }
+}
+
 /// Why [`append_in`] left nothing to commit: the error, and the records back, in order. The
 /// store rolls the transaction back.
-pub(crate) type AppendFailure = (AuditError, Vec<DecisionRecord>);
+pub(crate) type AppendFailure = (AuditError, Vec<Item>);
 
 /// Chain onto the head of `tx` and insert the longest prefix of `records` that keeps the log
 /// under its bound; the store then commits. Signs nothing.
@@ -511,18 +671,18 @@ pub(crate) type AppendFailure = (AuditError, Vec<DecisionRecord>);
 /// bounded.
 ///
 /// The record format gate comes first: when a record needs readers of a later format than the
-/// first ([`DecisionRecord::format_version`]), the store's `min_reader_version` is read and a
+/// first ([`DecisionRecord::format_version`], and every sealed one), the store's `min_reader_version` is read and a
 /// record above it refuses the whole batch ([`AuditError::FormatGate`]), before anything is
 /// read or written for it. So no store holds a record that a build it still lets open cannot
 /// read.
 ///
 /// Then, in order: the head link is read, and an imported chain's first own record is held to
 /// its import marker ([`import_gate`]); then the newest checkpoint seq (only with `every`);
-/// each record taken is serialized once, canonically (the same text is hashed and stored),
-/// chained and inserted. The first error ends the batch.
+/// each record taken is serialized once, canonically (the same text is hashed and stored; of a
+/// sealed record, its envelope), chained and inserted. The first error ends the batch.
 pub(crate) fn append_in<T: ChainTx + ?Sized>(
     tx: &mut T,
-    mut records: Vec<DecisionRecord>,
+    mut records: Vec<Item>,
     every: Option<u64>,
     slack: bool,
 ) -> Result<Appended, AppendFailure> {
@@ -547,7 +707,7 @@ pub(crate) fn append_in<T: ChainTx + ?Sized>(
     let take = match every {
         None => records.len(),
         Some(every) => {
-            let slack = slack && records.iter().all(slack_eligible);
+            let slack = slack && records.iter().all(Item::may_slack);
             let limit = if slack {
                 slack_tail_limit(every)
             } else {
@@ -560,29 +720,21 @@ pub(crate) fn append_in<T: ChainTx + ?Sized>(
         }
     };
     let rest = records.split_off(take);
-    // Serialize each record once, canonically: the same text is hashed and stored as
-    // `record_json`.
-    let jsons: Vec<String> = records.iter().map(canonical_record_json).collect();
+    let mut jsons: Vec<String> = Vec::with_capacity(records.len());
     let mut entries: Vec<AuditEntry> = Vec::with_capacity(records.len());
-    for (record, json) in records.into_iter().zip(&jsons) {
+    let mut unsealed = Vec::with_capacity(records.len());
+    for record in records {
         seq += 1;
-        let entry_hash = entry_hash_from_json(seq, &prev_hash, json);
-        entries.push(AuditEntry::clear(
-            seq,
-            std::mem::replace(&mut prev_hash, entry_hash.clone()),
-            record,
-            entry_hash,
-        ));
+        let (entry, json, kept) = record.chain(seq, prev_hash);
+        prev_hash = entry.entry_hash.clone();
+        jsons.push(json);
+        entries.push(entry);
+        unsealed.push(kept);
     }
     let written = entries
         .iter()
         .zip(&jsons)
         .try_for_each(|(entry, json)| tx.insert_entry(entry, json));
-    if let Err(e) = written {
-        let mut back = records_of(entries);
-        back.extend(rest);
-        return Err((e, back));
-    }
     let owes = every.is_some_and(|every| seq - seq % every > last);
     let boundary = every.and_then(|every| {
         entries
@@ -591,22 +743,24 @@ pub(crate) fn append_in<T: ChainTx + ?Sized>(
             .find(|e| e.seq % every == 0)
             .map(|e| (e.seq, e.entry_hash.clone()))
     });
-    Ok(Appended {
+    let appended = Appended {
         entries,
+        unsealed,
         rest,
         head: seq,
         owes,
         last,
         boundary,
-    })
+    };
+    match written {
+        Ok(()) => Ok(appended),
+        Err(e) => Err((e, appended.into_items())),
+    }
 }
 
 /// The format gate of [`append_in`]: nothing is read for a batch of records of the first
 /// format.
-fn format_gate<T: ChainTx + ?Sized>(
-    tx: &mut T,
-    records: &[DecisionRecord],
-) -> Result<(), AuditError> {
+fn format_gate<T: ChainTx + ?Sized>(tx: &mut T, records: &[Item]) -> Result<(), AuditError> {
     if records
         .iter()
         .all(|r| r.format_version() <= attenuo_core::RECORD_FORMAT_FIRST)
@@ -616,11 +770,7 @@ fn format_gate<T: ChainTx + ?Sized>(
     let min = tx.min_reader_version()?;
     records
         .iter()
-        .try_for_each(|r| crate::log::check_format_gate(r, min))
-}
-
-fn records_of(entries: Vec<AuditEntry>) -> Vec<DecisionRecord> {
-    entries.into_iter().map(|e| e.record).collect()
+        .try_for_each(|r| crate::log::check_format(r.format_version(), min))
 }
 
 /// A commit of one record handed back no entry. A commit returns one entry per record, so this
@@ -633,7 +783,7 @@ pub(crate) fn no_entry_for_record() -> AuditError {
 /// What one transaction of [`append_batch`] commits: the entries of the prefix it wrote and
 /// the records refused at the bound (see [`append_in`]), or why it did not commit, or may not
 /// have.
-pub(crate) type Committed = Result<(Vec<AuditEntry>, Vec<DecisionRecord>), CommitFailure>;
+pub(crate) type Committed = Result<(Vec<AuditEntry>, Vec<Item>), CommitFailure>;
 
 /// Why a transaction of [`append_batch`] wrote nothing it can vouch for (ADR-0037 section 10).
 #[derive(Debug)]
@@ -641,7 +791,7 @@ pub(crate) enum CommitFailure {
     /// Nothing of it is in the store: it failed before its commit and rolled back (a
     /// statement, a constraint, a latch, the `BEGIN`), so its records may be committed again.
     /// The error, and the records back, in order.
-    NotCommitted(AuditError, Vec<DecisionRecord>),
+    NotCommitted(AuditError, Vec<Item>),
     /// Its commit was sent and failed: an I/O error, a full disk, a lost connection or a busy
     /// timeout at the commit itself. The store looked the transaction's first record id up
     /// before answering ([`settle_commit`]); it is absent only when the transaction was left
@@ -777,9 +927,9 @@ fn refuse_uncertain(u: Uncertain, out: &mut Vec<Result<AuditEntry, AuditError>>)
 ///   the batch is tried: its records fail with [`AuditError::OutcomeUnknown`], unless the
 ///   store's lookup showed them absent, and every other record left fails as not committed.
 pub(crate) fn append_batch(
-    records: Vec<DecisionRecord>,
+    records: Vec<Item>,
     slack: &[bool],
-    mut commit: impl FnMut(Vec<DecisionRecord>, bool) -> Committed,
+    mut commit: impl FnMut(Vec<Item>, bool) -> Committed,
     wait: impl FnMut() -> Result<(), AuditError>,
 ) -> Vec<Result<AuditEntry, AuditError>> {
     let n = records.len();
@@ -919,6 +1069,10 @@ pub(crate) fn copy_error(e: &AuditError) -> AuditError {
         },
         AuditError::OutcomeUnknown { found } => AuditError::OutcomeUnknown { found: *found },
         AuditError::LeaderFenced { epoch } => AuditError::LeaderFenced { epoch: *epoch },
+        AuditError::Sealing { kind, detail } => AuditError::Sealing {
+            kind: *kind,
+            detail: detail.clone(),
+        },
         AuditError::NotLeader { epoch } => AuditError::NotLeader { epoch: *epoch },
         other => AuditError::Storage(other.to_string()),
     }
@@ -933,10 +1087,10 @@ pub(crate) fn copy_error(e: &AuditError) -> AuditError {
 /// too: that record fails as [`refuse_uncertain`] says, and every record after it fails as
 /// not committed, untried.
 fn one_by_one<F: FnMut() -> Result<(), AuditError>>(
-    records: Vec<DecisionRecord>,
+    records: Vec<Item>,
     from: usize,
     flag: &dyn Fn(usize) -> bool,
-    commit: &mut impl FnMut(Vec<DecisionRecord>, bool) -> Committed,
+    commit: &mut impl FnMut(Vec<Item>, bool) -> Committed,
     gate: &mut WaitGate<F>,
     out: &mut Vec<Result<AuditEntry, AuditError>>,
 ) {
@@ -2140,6 +2294,54 @@ mod copy_tests {
                 "{copy:?}"
             );
             assert!(copy.may_be_in_log());
+        }
+    }
+}
+
+#[cfg(test)]
+mod item_tests {
+    use super::Item;
+
+    /// A batch given back holds each record as its writer made it, beside the envelope it was
+    /// sealed into, so that it is tried again as it was; and an envelope goes only with the
+    /// record it was made of.
+    #[test]
+    fn a_sealed_item_comes_back_as_it_was() {
+        use crate::record_seal::testing::TestRecordSealing;
+        use crate::record_seal::{ChainKeyRecords, RecordSealing};
+        let tenant = attenuo_core::TenantId::default_tenant();
+        let log: std::sync::Weak<dyn ChainKeyRecords> =
+            std::sync::Weak::<crate::SqliteAudit>::new();
+        let rows = crate::MemoryLeaseStore::default();
+        let sealing = TestRecordSealing::new(std::slice::from_ref(&tenant), &rows, log);
+        let skip = &sealing.sealer(&tenant).skip_records;
+        skip.store(true, std::sync::atomic::Ordering::SeqCst);
+        let keys = sealing.tenant(&tenant).unwrap().prepare().unwrap();
+
+        let mut record = crate::sealed_log::header_only_revocation(
+            "urn:attenuo:admin:ops",
+            Vec::new(),
+            uuid::Uuid::new_v4(),
+            time::OffsetDateTime::UNIX_EPOCH,
+        );
+        record.session_id = Some("s".into());
+        let item = Item::sealed(record.clone(), keys.seal(&record).unwrap()).unwrap();
+        assert!(item.may_slack() && item.is_sealed());
+        let (entry, json, kept) = item.clone().chain(1, crate::GENESIS_HASH.into());
+        assert_eq!(json, item.stored_json());
+        assert!(entry.is_sealed() && entry.record.session_id.is_none());
+        assert_eq!(Item::back(entry, kept), item);
+
+        let clear = Item::from(record.clone());
+        let (entry, _, kept) = clear.clone().chain(1, crate::GENESIS_HASH.into());
+        assert_eq!(Item::back(entry, kept), clear);
+
+        let mut other = record.clone();
+        other.id = uuid::Uuid::new_v4();
+        let mut of_tenant = record.clone();
+        of_tenant.tenant = Some("acme".into());
+        for changed in [other, of_tenant] {
+            assert!(Item::sealed(changed, keys.seal(&record).unwrap()).is_err());
         }
     }
 }

@@ -448,6 +448,15 @@ Plan PR 9 (`crates/attenuo-kms/src/vault/`, `src/cache.rs`) fixed these details 
 6. **The policy** the token needs: `read` on `<mount>/keys/<key>`, `update` on `<mount>/encrypt/<key>` and `<mount>/decrypt/<key>`, and `auth/token/lookup-self`, which Vault's `default` policy gives. Not `create` on `encrypt`: with it, an `encrypt` to a key that does not exist makes one.
 7. **One call per key, and a pause.** This replaces item 9 of the amendment of 2026-12-09. Requests that find the same key due share one call. After a failure of the service or credential class the key service is left alone for 5 seconds for that tenant, then one call is let through; an answer that is not valid (`bad_response`) does the same for its own row only, not for the tenant; a kept key is used meanwhile, within `max_unavailable_seconds`, which the pause does not extend.
 
+### Amendment (2026-12-23): sealed records as they are written
+
+The writer (plan PR 5, `crates/attenuo-audit/src/record_seal.rs`) fixed these details of sections 2 and 3.
+
+1. **A key's record says when the key went into use** (`encryption.made_at`), apart from the time the record was written. The limit on a data key's age counts from it, and a record written a second time says the same as the first.
+2. **A key's record is appended by itself**, and is durable before anything is sealed under the key, not in one batch with the first sealed record. A column value sealed under the key waits for the same record. The chain can hold the record of one key more than once; the copies must agree, or the key is refused.
+3. **A pending record on Postgres is sealed when it is written**, not when it reaches the chain.
+4. **`tenant.import` stays in the clear where it starts an imported chain's own section**, before any key of the tenant is in that chain. Its copy in the platform's chain is sealed as any other record there.
+
 ### 10. Out of scope
 
 - Encrypting configuration, policy or key files (the issuer key has ADR-0035).

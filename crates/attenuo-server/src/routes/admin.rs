@@ -2313,28 +2313,33 @@ pub async fn reload_policies(
     // its size checked before anything is read, and a read that stops one byte past the
     // bound, so the file is never read whole when it is too large. Without tenancy, as before.
     let bounds = crate::state::PolicyBounds::of_default(&state);
-    let unreadable =
-        |e: std::io::Error| ApiError::internal(format!("reading {}: {e}", path.display()));
-    let text = match bounds.max_bytes {
-        None => tokio::fs::read_to_string(path).await.map_err(unreadable)?,
-        Some(max) => {
-            let reading = path.clone();
-            let read = state
-                .blocking(move |_| crate::state::read_policy_bounded(&reading, max))
+    let reading = path.clone();
+    let what = path.display().to_string();
+    let reader = Arc::clone(&state);
+    let read = state
+        .reload_reads
+        .within(&what, crate::reload_reads::READ_LIMIT, async move {
+            reader
+                .blocking(move |_| match bounds.max_bytes {
+                    None => std::fs::read_to_string(&reading).map(crate::state::BoundedRead::Text),
+                    Some(max) => crate::state::read_policy_bounded(&reading, max),
+                })
                 .await
-                .map_err(unreadable)?;
-            match read {
-                crate::state::BoundedRead::Text(text) => text,
-                crate::state::BoundedRead::TooLarge(len) => {
-                    let e = bounds
-                        .check_size("[policy] policies_path", len)
-                        .err()
-                        .unwrap_or_else(|| {
-                            anyhow::anyhow!("[policy] policies_path is above max_policy_bytes")
-                        });
-                    return Err(policy_too_large(&state, &tenant, who, path, e, now).await);
-                }
-            }
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .and_then(|read| read)
+        .map_err(|e| ApiError::internal(format!("reading {what}: {e}")))?;
+    let text = match read {
+        crate::state::BoundedRead::Text(text) => text,
+        crate::state::BoundedRead::TooLarge(len) => {
+            let e = bounds
+                .check_size("[policy] policies_path", len)
+                .err()
+                .unwrap_or_else(|| {
+                    anyhow::anyhow!("[policy] policies_path is above max_policy_bytes")
+                });
+            return Err(policy_too_large(&state, &tenant, who, path, e, now).await);
         }
     };
     let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
@@ -2614,10 +2619,11 @@ pub(crate) async fn reload_operators_with(
     // With tenancy on, the tenants reload's lock too: the tenants' operators checked below
     // stay those in force until the swap.
     let tenants_reloading = crate::tenancy::lock_tenants_reload(&state).await;
-    let text = tokio::fs::read_to_string(&path).await.map_err(|e| {
-        ApiError::internal(format!("reading {}: {e}", path.display()))
-            .with_code("config_unreadable")
-    })?;
+    let text = state
+        .reload_reads
+        .text(&path)
+        .await
+        .map_err(|e| ApiError::internal(e).with_code("config_unreadable"))?;
     let now = state.now();
     let current = state.admin_credentials.snapshot();
     // With console sign-in on: the role mappings of the file, checked as at start.
@@ -2890,10 +2896,11 @@ pub async fn reload_agents(
     // One reload at a time, from reading the file to the swap. The guard is handed to the
     // blocking task that records and swaps (below).
     let reloading = Arc::clone(&tenant.agents_reload).lock_owned().await;
-    let text = tokio::fs::read_to_string(&path).await.map_err(|e| {
-        ApiError::internal(format!("reading {}: {e}", path.display()))
-            .with_code("config_unreadable")
-    })?;
+    let text = state
+        .reload_reads
+        .text(&path)
+        .await
+        .map_err(|e| ApiError::internal(e).with_code("config_unreadable"))?;
     let now = state.now();
     let unchanged = "the agents and peps in force are unchanged";
     let file = match crate::config::Config::reparse(&text, std::env::vars_os()) {
@@ -2966,17 +2973,35 @@ pub async fn reload_agents(
     let own_rules = crate::clientauth::ClientRules::from_config(&file);
     let (agents_in, peps_in) = (file.agents.clone(), file.peps.clone());
     let rules = tenant.clone();
-    let (own_check, checked) = state
-        .blocking(move |s| {
-            let now = s.now();
-            let own_check = (own_rules != rules.client_rules)
-                .then(|| own_rules.check(&agents_in, &peps_in, now).map(|_| ()));
-            (
-                own_check,
-                rules.client_rules.check(&agents_in, &peps_in, now),
-            )
+    let checker = Arc::clone(&state);
+    let checks = crate::reload_reads::of_file("[[agents]] and [[peps]]", &text);
+    let checked = state
+        .reload_reads
+        .within(&checks, crate::reload_reads::CHECK_LIMIT, async move {
+            checker
+                .blocking(move |s| {
+                    let now = s.now();
+                    let own_check = (own_rules != rules.client_rules)
+                        .then(|| own_rules.check(&agents_in, &peps_in, now).map(|_| ()));
+                    (
+                        own_check,
+                        rules.client_rules.check(&agents_in, &peps_in, now),
+                    )
+                })
+                .await
         })
         .await;
+    let (own_check, checked) = match checked {
+        Ok(checks) => checks,
+        Err(e) => {
+            let refusal = ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "agents_invalid",
+                format!("reading the files that [[agents]] and [[peps]] name: {e}; {unchanged}"),
+            );
+            return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
+        }
+    };
     let (new, mut warnings) = match checked {
         Ok(checked) => checked,
         Err(e) => {

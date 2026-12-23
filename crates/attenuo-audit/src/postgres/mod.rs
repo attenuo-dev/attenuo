@@ -138,6 +138,7 @@ pub(crate) mod digest;
 mod enable;
 mod export_cursor;
 pub(crate) mod import;
+mod key_records;
 mod key_rows;
 mod leases;
 mod liveness;

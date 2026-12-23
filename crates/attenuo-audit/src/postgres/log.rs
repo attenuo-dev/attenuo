@@ -47,14 +47,14 @@ use super::pool::Deadline;
 use super::{big, get, limit, PostgresConfig, PostgresLeaseStore, ServerError, Tx};
 use crate::audit_store::{AuditLog, StorageFlush};
 use crate::chain_engine::{
-    self, ChainTx, CheckpointTx, CommitFailure, Committed, Uncertain, SIGNING_BUDGET,
+    self, ChainTx, CheckpointTx, CommitFailure, Committed, Item, Uncertain, SIGNING_BUDGET,
 };
 use crate::checkpoint::{verify_with_checkpoints, Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
 use crate::export::RecordFilter;
 use crate::log::{
-    canonical_record_json, entry_from_columns, AuditEntry, AuditSink, EntryColumns, VerifyReport,
-    ENTRY_HASH_VERSION, GENESIS_HASH, SEALED_MEMBER,
+    entry_from_columns, AuditEntry, AuditSink, EntryColumns, VerifyReport, ENTRY_HASH_VERSION,
+    GENESIS_HASH, SEALED_MEMBER,
 };
 use crate::prune::StoredAnchor;
 use crate::query::{like_contains, EntryFilter, Order};
@@ -69,6 +69,8 @@ macro_rules! entry_columns {
          policy_ids, record_json, kind, chain_id"
     };
 }
+
+pub(super) use entry_columns;
 
 /// The condition every read of `audit` adds: above the floor (the parameter named, the
 /// `through_seq` of the newest anchor this handle trusts, [`Inner::floor`]: a row a prune has
@@ -197,6 +199,7 @@ pub enum CommitFault {
 #[derive(Default)]
 pub(super) struct TestHooks {
     pub(super) commit_fault: Mutex<Option<(CommitFault, bool)>>,
+    pub(super) tenant_commit_fault: Mutex<Option<CommitFault>>,
     pub(super) prune_fail_at: std::sync::atomic::AtomicU8,
     pub(super) on_prune_signed: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(super) on_pending_insert: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -289,6 +292,8 @@ pub(super) struct Inner {
     pub(super) shares: crate::chain_share::ChainShares,
     /// One turn per tenant chain: one append of a chain at a time holds a connection.
     pub(super) turns: crate::chain_share::ChainTurns,
+    /// What the records are sealed with ([`PostgresAudit::set_record_sealing`]).
+    pub(super) sealing: crate::record_seal::SealingSlot,
     #[cfg(any(test, feature = "testing"))]
     pub(super) hooks: TestHooks,
 }
@@ -414,6 +419,7 @@ impl PostgresAudit {
                 delivery_sink: None,
                 shares,
                 turns: crate::chain_share::ChainTurns::default(),
+                sealing: crate::record_seal::SealingSlot::default(),
                 #[cfg(any(test, feature = "testing"))]
                 hooks: TestHooks::default(),
             }),
@@ -567,8 +573,32 @@ impl PostgresAudit {
             .request_and_wait(deadline, head_request, self.inner.signer_backend())
     }
 
-    fn append_with(&self, record: DecisionRecord, slack: bool) -> Result<AuditEntry, AuditError> {
+    /// Seal the records of the tenants `sealing` has a sealer for, from now on
+    /// ([`crate::record_seal`]). Given once, after the log is open: the tenants' key rings read
+    /// this log.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] when it was given before.
+    pub fn set_record_sealing(
+        &self,
+        sealing: Arc<dyn crate::record_seal::RecordSealing>,
+    ) -> Result<(), AuditError> {
+        self.inner.sealing.set(sealing)
+    }
+
+    pub(super) fn append_with(
+        &self,
+        record: DecisionRecord,
+        slack: bool,
+    ) -> Result<AuditEntry, AuditError> {
         self.ensure_threads();
+        // Sealed before any connection is taken: getting the keys ready may call the key
+        // service, read the key rows and append the keys' own records.
+        let record = self
+            .inner
+            .sealing
+            .item(&crate::ChainRef::default_chain(), record)?;
         let deadline = Instant::now() + SIGNING_BUDGET;
         let mut out = chain_engine::append_batch(
             vec![record],
@@ -844,6 +874,17 @@ impl PostgresAudit {
             .commit_fault
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((fault, lookup_answers));
+    }
+
+    /// Tests: as [`Self::fail_next_commit`], for the next append to any tenant's own chain.
+    #[doc(hidden)]
+    pub fn fail_next_tenant_commit(&self, fault: CommitFault) {
+        *self
+            .inner
+            .hooks
+            .tenant_commit_fault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fault);
     }
 
     /// Tests: make step `step` (1 to 6) of the next prune transactions fail; 0 turns it off.
@@ -1362,7 +1403,7 @@ impl Inner {
 
     /// One append transaction (see the module docs): the pending records drained first, then
     /// the longest prefix of `records` under the bound.
-    pub(super) fn commit(&self, records: Vec<DecisionRecord>, slack: bool) -> Committed {
+    pub(super) fn commit(&self, records: Vec<Item>, slack: bool) -> Committed {
         #[cfg(any(test, feature = "testing"))]
         let _gate = match self.gate.try_read() {
             Ok(g) => g,
@@ -1390,6 +1431,7 @@ impl Inner {
         // rows of `audit_pending`, under row-level security (schema 15). The default chain's
         // own tables have none.
         let default = attenuo_core::TenantId::default_tenant();
+        let default_chain = crate::ChainRef::default_chain();
         let mut tx = match store.begin(
             &mut conn,
             deadline,
@@ -1402,7 +1444,7 @@ impl Inner {
         let every = self.every();
         let mut records = Some(records);
         let body = (|| -> Result<_, CommitFailure> {
-            let not = |e: AuditError, r: &mut Option<Vec<DecisionRecord>>| {
+            let not = |e: AuditError, r: &mut Option<Vec<Item>>| {
                 CommitFailure::NotCommitted(e, r.take().unwrap_or_default())
             };
             store
@@ -1414,22 +1456,17 @@ impl Inner {
             self.signer
                 .check_head(&head)
                 .map_err(|e| not(e, &mut records))?;
-            let drained =
-                super::pending::drain_in(&mut ctx, every).map_err(|e| not(e, &mut records))?;
+            let sealed = self.sealing.sealer(&default_chain).is_some();
+            let drained = super::pending::drain_in(&mut ctx, every, sealed)
+                .map_err(|e| not(e, &mut records))?;
             let appended =
                 chain_engine::append_in(&mut ctx, records.take().unwrap_or_default(), every, slack)
                     .map_err(CommitFailure::from)?;
-            let back = |appended: chain_engine::Appended| {
-                let mut r: Vec<DecisionRecord> =
-                    appended.entries.into_iter().map(|e| e.record).collect();
-                r.extend(appended.rest);
-                r
-            };
             if let Err(e) = ctx.flush() {
-                return Err(CommitFailure::NotCommitted(e, back(appended)));
+                return Err(CommitFailure::NotCommitted(e, appended.into_items()));
             }
             if let Err(e) = super::pending::delete_drained(&mut ctx, &drained.ids) {
-                return Err(CommitFailure::NotCommitted(e, back(appended)));
+                return Err(CommitFailure::NotCommitted(e, appended.into_items()));
             }
             #[cfg(any(test, feature = "testing"))]
             take_hook(&self.hooks.before_append_commit);
@@ -1439,7 +1476,7 @@ impl Inner {
                 let e = AuditError::LeaderFenced {
                     epoch: store.leader_fence().held_epoch(),
                 };
-                return Err(CommitFailure::NotCommitted(e, back(appended)));
+                return Err(CommitFailure::NotCommitted(e, appended.into_items()));
             }
             #[cfg(any(test, feature = "testing"))]
             let fault = self
@@ -1507,6 +1544,28 @@ impl Inner {
             written: appended.entries.len(),
             rest: appended.rest.len(),
         }))
+    }
+
+    /// Tests: how the commit on `tenant`'s chain is to fail. Its refusal is the head of that
+    /// chain moved past its newest row, as the default chain's in [`Self::send_commit`].
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn tenant_commit_fault(
+        &self,
+        tx: &mut Tx<'_>,
+        tenant: &TenantId,
+    ) -> Option<(CommitFault, bool)> {
+        let hook = &self.hooks.tenant_commit_fault;
+        let fault = hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()?;
+        if fault == CommitFault::ServerRefused {
+            let moved = "UPDATE tenant_audit_heads SET seq = seq + 1 WHERE tenant";
+            tx.batch(&format!("{moved} = '{tenant}'"))
+                .expect("the head moves");
+            return None;
+        }
+        Some((fault, true))
     }
 
     /// Send `COMMIT`; on failure, whether the server ended the transaction itself with an
@@ -2342,11 +2401,6 @@ pub(super) fn contiguous(entries: &[AuditEntry], first: u64, floor: u64) -> Resu
         }
     }
     Ok(())
-}
-
-/// The canonical JSON of `record` and its id, as a pending row stores them.
-pub(super) fn pending_json(record: &DecisionRecord) -> (String, String) {
-    (record.id.to_string(), canonical_record_json(record))
 }
 
 #[cfg(test)]

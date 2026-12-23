@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::{
     append_batch, append_in, owed_in, prune_commit, prune_prepare, prune_sign, sign_target,
-    store_signed, ChainTx, CheckpointTx, PruneStart, PruneTx,
+    store_signed, ChainTx, CheckpointTx, Item, PruneStart, PruneTx,
 };
 use crate::checkpoint::{Anchor, Checkpoint};
 use crate::error::AuditError;
@@ -197,7 +197,7 @@ impl MemoryChain {
         }
         let chain = std::cell::RefCell::new(self);
         append_batch(
-            records,
+            records.into_iter().map(Item::from).collect(),
             slack,
             |records, slack| {
                 let mut chain = chain.borrow_mut();
@@ -314,7 +314,7 @@ mod format_gate_tests {
     use time::OffsetDateTime;
 
     use super::*;
-    use crate::chain_engine::append_in;
+    use crate::chain_engine::{append_in, Item};
 
     fn plain(i: u128) -> DecisionRecord {
         let chain = attenuo_core::DelegationChain {
@@ -373,7 +373,7 @@ mod format_gate_tests {
     #[test]
     fn a_v2_member_is_refused_below_reader_version_2() {
         for v2 in [with_tenancy(10), with_access(10)] {
-            let batch = vec![plain(1), v2.clone(), plain(2)];
+            let batch = [plain(1), v2.clone(), plain(2)].map(Item::from).to_vec();
             let mut chain = MemoryChain::default();
             let (err, back) = match append_in(&mut chain, batch.clone(), None, false) {
                 Err(failure) => failure,
@@ -425,7 +425,13 @@ mod format_gate_tests {
             }
         }
         let mut tx = NoGate(MemoryChain::default());
-        let appended = append_in(&mut tx, vec![plain(1), plain(2)], Some(10), false).unwrap();
+        let appended = append_in(
+            &mut tx,
+            [plain(1), plain(2)].map(Item::from).to_vec(),
+            Some(10),
+            false,
+        )
+        .unwrap();
         assert_eq!(appended.head, 2);
     }
 }

@@ -175,9 +175,9 @@ pub(crate) fn read_ca_pem(path: &std::path::Path) -> Result<Vec<reqwest::Certifi
     ca_pem_certs(&read_ca_file(path)?)
 }
 
-/// Largest `ca_pem_path` file read: 1 MiB. The file adds roots to the built-in ones, so it
-/// needs only the private CAs, but a whole system bundle (about 250 KiB) still fits, so a
-/// file that worked before this limit keeps working.
+/// Largest `ca_pem_path` file read: 1 MiB. A file needs only the CAs of its own setting, but a
+/// whole system bundle (about 250 KiB) still fits, so a file that worked before this limit
+/// keeps working.
 pub(crate) const MAX_CA_FILE_BYTES: u64 = 1024 * 1024;
 
 /// The bytes of a `ca_pem_path` file: a regular file of at most [`MAX_CA_FILE_BYTES`],
@@ -191,8 +191,7 @@ fn read_ca_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
     let unreadable = |e: std::io::Error| format!("cannot read the file ({e})");
     let too_big = || {
         format!(
-            "the file is larger than {} MiB; list only the private CA certificates (the \
-             built-in web PKI roots are trusted already)",
+            "the file is larger than {} MiB; keep only the CA certificates this setting needs",
             MAX_CA_FILE_BYTES / (1024 * 1024)
         )
     };
@@ -1771,6 +1770,8 @@ mod tests {
         std::fs::write(&path, vec![b' '; limit + 1]).unwrap();
         let e = read_ca_pem(&path).unwrap_err();
         assert!(e.contains("larger than 1 MiB"), "{e}");
+        // Some settings trust the file's CAs and no built-in one: the text fits both.
+        assert!(!e.contains("built-in"), "{e}");
         let shared = reqwest::Client::new();
         let e = entry_client(&shared, Some(&path), Duration::from_secs(1)).unwrap_err();
         assert!(

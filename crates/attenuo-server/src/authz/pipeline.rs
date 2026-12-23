@@ -981,6 +981,8 @@ impl Pipeline {
         );
         match appended {
             Ok(entry) => {
+                // Of a sealed entry the record is its clear header: the kind, the decision and
+                // the reason. What else is told below comes from the call itself.
                 let record = entry.record;
                 if let Some(hit) = limit
                     .as_ref()
@@ -1003,7 +1005,7 @@ impl Pipeline {
                 tracing::info!(
                     decision = ?record.decision,
                     reason = ?record.reason,
-                    subject = ?self.subject_log.show(&record.originating_subject),
+                    subject = ?self.subject_log.show(&chain.originating_user.subject),
                     agent = ?chain.current_agent().map(|a| a.0.as_str()).unwrap_or(""),
                     server = ?call.server,
                     tool = ?call.tool,
@@ -1030,8 +1032,8 @@ impl Pipeline {
                     reason: record.reason,
                     decision_id,
                     audit_seq: Some(entry.seq),
-                    policy_ids: record.policy_ids,
-                    policy_source: record.policy_source,
+                    policy_ids,
+                    policy_source,
                     diagnostics,
                     approval,
                     declined,

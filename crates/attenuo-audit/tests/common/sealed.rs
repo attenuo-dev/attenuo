@@ -1,0 +1,405 @@
+//! The writing of sealed records, checked the same way on every store: the default chain and
+//! the tenant `acme`'s are encrypted, the tenant `globex`'s is not.
+
+use std::sync::{Arc, Barrier};
+
+use attenuo_audit::record_seal::testing::{unavailable, TestRecordSealing};
+use attenuo_audit::record_seal::ChainKeyRecords;
+use attenuo_audit::sealed_log::{header_only_denial, DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL};
+use attenuo_audit::{
+    AuditChainsIn, AuditEntry, AuditError, AuditLog, AuditRetention, ChainOptions, KeyRowsIn,
+    SealingFault,
+};
+use attenuo_core::{Decision, DecisionRecord, RecordKind, TenantId};
+use time::Duration;
+
+use super::{dt, record, t0};
+
+pub fn acme() -> TenantId {
+    TenantId::parse("acme").unwrap()
+}
+
+pub fn globex() -> TenantId {
+    TenantId::parse("globex").unwrap()
+}
+
+/// The tenants whose records are sealed.
+pub fn encrypted() -> [TenantId; 2] {
+    [dt(), acme()]
+}
+
+/// A store under test, with the keys its records are sealed with.
+pub struct Sealed<L> {
+    pub log: Arc<L>,
+    pub sealing: Arc<TestRecordSealing>,
+}
+
+pub const PLAIN: ChainOptions = ChainOptions {
+    synced: false,
+    slack: false,
+};
+pub const SLACK: ChainOptions = ChainOptions {
+    synced: true,
+    slack: true,
+};
+
+/// Keys for the encrypted tenants over `log`, their rows in `rows`.
+pub fn sealing_of<L: ChainKeyRecords + 'static>(
+    log: &Arc<L>,
+    rows: &dyn KeyRowsIn,
+) -> Arc<TestRecordSealing> {
+    let log: Arc<dyn ChainKeyRecords> = log.clone();
+    TestRecordSealing::new(&encrypted(), rows, Arc::downgrade(&log))
+}
+
+/// A lease revocation by an operator, which may use the slack.
+pub fn revocation(i: usize) -> DecisionRecord {
+    let mut r = record(i);
+    r.kind = RecordKind::LeaseRevoke;
+    r.decision = Decision::Allow;
+    r.reason = "admin_action".into();
+    r.originating_subject = "urn:attenuo:admin:ops".into();
+    r.server = "attenuo".into();
+    r.tool = "admin.lease.revoke".into();
+    r
+}
+
+impl<L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static> Sealed<L> {
+    pub fn append(
+        &self,
+        tenant: &TenantId,
+        r: DecisionRecord,
+        opts: ChainOptions,
+    ) -> Result<AuditEntry, AuditError> {
+        if !tenant.is_default() {
+            return self.log.chain_append(tenant, r, opts);
+        }
+        match opts {
+            ChainOptions { slack: true, .. } => self.log.append_with_slack(r),
+            ChainOptions { synced: true, .. } => self.log.append_synced(r),
+            _ => self.log.append(r),
+        }
+    }
+
+    pub fn entries(&self, tenant: &TenantId) -> Vec<AuditEntry> {
+        if tenant.is_default() {
+            self.log.range(1, 10_000).unwrap()
+        } else {
+            self.log.chain_range(tenant, 1, 10_000).unwrap()
+        }
+    }
+
+    pub fn verifies(&self, tenant: &TenantId) {
+        let report = if tenant.is_default() {
+            self.log.verify_chain().unwrap()
+        } else {
+            self.log.chain_verify(tenant).unwrap()
+        };
+        assert!(report.ok, "{tenant}: {report:?}");
+    }
+
+    /// The records of `tenant`'s chain past the first `clear` entries: every one is sealed,
+    /// under the tenant's keys.
+    pub fn opened(&self, tenant: &TenantId, clear: usize) -> Vec<DecisionRecord> {
+        let keys = self.sealing.sealer(tenant).keys();
+        self.entries(tenant)
+            .iter()
+            .skip(clear)
+            .map(|e| {
+                let envelope = e.envelope().expect("a sealed entry");
+                keys.dek.open_record(&keys.index, envelope).unwrap()
+            })
+            .collect()
+    }
+}
+
+/// `r` as `tenant`'s chain holds it.
+pub fn stamped(tenant: &TenantId, mut r: DecisionRecord) -> DecisionRecord {
+    r.tenant = (!tenant.is_default()).then(|| tenant.to_string());
+    r
+}
+
+fn tools(entries: &[AuditEntry]) -> Vec<&str> {
+    entries.iter().map(|e| e.record.tool.as_str()).collect()
+}
+
+/// Every record of an encrypted tenant is stored sealed, however it is appended, after the
+/// records of its keys, which are written once; what comes back is the entry as it is stored.
+/// A record that holds its header only is stored in the clear, and a tenant with no sealer is
+/// written clear.
+pub fn records_are_sealed_after_their_keys<L>(s: &Sealed<L>)
+where
+    L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,
+{
+    for t in encrypted() {
+        let records = [record(0), record(1), revocation(2), record(3)];
+        let synced = ChainOptions {
+            synced: true,
+            slack: false,
+        };
+        for (r, opts) in records.iter().zip([PLAIN, synced, SLACK, PLAIN]) {
+            let e = s.append(&t, r.clone(), opts).unwrap();
+            assert!(e.is_sealed(), "{t}");
+            assert_eq!(e.record.id, r.id);
+            assert_ne!(e.record.tool, r.tool, "{t}: a tag stands for the tool");
+            assert_eq!(s.entries(&t).last(), Some(&e));
+        }
+        let all = s.entries(&t);
+        assert_eq!(all.len(), 6, "{t}");
+        assert_eq!(
+            tools(&all[..2]),
+            [INDEX_KEY_CREATED_TOOL, DEK_CREATED_TOOL],
+            "{t}"
+        );
+        assert!(all[..2].iter().all(|e| !e.is_sealed()));
+        assert_eq!(s.opened(&t, 2), records.map(|r| stamped(&t, r)), "{t}");
+        for e in &all[2..] {
+            let text = e.stored_json();
+            assert!(
+                ["mudit", "create_issue", "acme/x", "admin.lease"]
+                    .iter()
+                    .all(|content| !text.contains(content)),
+                "{t}: {text}"
+            );
+        }
+        let kind = RecordKind::Decision;
+        let denial = header_only_denial(kind, None, Vec::new(), record(4).id, t0());
+        let e = s.append(&t, denial.clone(), PLAIN).unwrap();
+        assert_eq!((e.is_sealed(), &e.record), (false, &stamped(&t, denial)));
+        s.append(&t, record(5), PLAIN).unwrap();
+        s.verifies(&t);
+    }
+    let e = s.append(&globex(), record(0), PLAIN).unwrap();
+    assert!(!e.is_sealed());
+    assert_eq!(e.record, stamped(&globex(), record(0)).with_id(&e));
+    assert_eq!(s.entries(&globex()).len(), 1, "no key records");
+}
+
+trait WithId {
+    fn with_id(self, e: &AuditEntry) -> Self;
+}
+
+impl WithId for DecisionRecord {
+    fn with_id(mut self, e: &AuditEntry) -> Self {
+        self.id = e.record.id;
+        self
+    }
+}
+
+/// A record that cannot be sealed is not written, and its caller is told that it was not: the
+/// keys cannot be had, the outcome of the keys' own record is open, or the keys are dropped
+/// each time they are got ready. Keys dropped once are got ready again. Other tenants go on.
+pub fn a_record_that_cannot_be_sealed_is_not_written<L>(s: &Sealed<L>)
+where
+    L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,
+{
+    let is_unavailable = |r: Result<AuditEntry, AuditError>| {
+        assert!(
+            matches!(
+                r,
+                Err(AuditError::Sealing {
+                    kind: SealingFault::Unavailable,
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
+    };
+    for (t, other) in [(dt(), acme()), (acme(), dt())] {
+        let sealer = s.sealing.sealer(&t);
+        s.append(&t, record(0), PLAIN).unwrap();
+        let before = s.entries(&t);
+        for opts in [PLAIN, SLACK] {
+            sealer.fail_prepare(unavailable());
+            is_unavailable(s.append(&t, revocation(1), opts));
+            sealer.fail_prepare(AuditError::OutcomeUnknown { found: false });
+            let e = s.append(&t, revocation(1), opts).unwrap_err();
+            assert!(matches!(e, AuditError::Storage(_)), "{e:?}");
+            assert!(!e.may_be_in_log());
+            sealer.fail_seal(unavailable());
+            sealer.fail_seal(unavailable());
+            is_unavailable(s.append(&t, revocation(1), opts));
+        }
+        assert_eq!(s.entries(&t), before, "{t}");
+        s.append(&other, record(2), PLAIN).unwrap();
+        let prepared = sealer.prepared();
+        sealer.fail_seal(unavailable());
+        s.append(&t, record(3), PLAIN).unwrap();
+        assert_eq!(sealer.prepared(), prepared + 2, "{t}: got ready once more");
+        assert_eq!(s.entries(&t).len(), before.len() + 1);
+        s.verifies(&t);
+    }
+}
+
+/// Appends of many threads to all three chains, with records the store refuses among them (one
+/// record id twice): each chain links, holds every record that was answered, and of the
+/// encrypted ones no record in the clear but the keys'.
+pub fn chains_link_under_load<L>(s: &Sealed<L>)
+where
+    L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,
+{
+    const THREADS: usize = 8;
+    const EACH: usize = 12;
+    let tenants = [dt(), acme(), globex()];
+    let start = Barrier::new(THREADS);
+    let twice = record(7777);
+    let written: usize = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..THREADS)
+            .map(|n| {
+                let (start, tenants, twice) = (&start, &tenants, &twice);
+                scope.spawn(move || {
+                    start.wait();
+                    let mut written = 0;
+                    for i in 0..EACH {
+                        let t = &tenants[(n + i) % 3];
+                        s.append(t, record(1000 * n + i), PLAIN).unwrap();
+                        written += 1;
+                        written += usize::from(s.append(t, twice.clone(), PLAIN).is_ok());
+                    }
+                    written
+                })
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).sum()
+    });
+    assert_eq!(
+        written,
+        THREADS * EACH + 3,
+        "the doubled record is once in each chain"
+    );
+    let mut found = 0;
+    for t in &tenants {
+        s.verifies(t);
+        let keys = if *t == globex() { 0 } else { 2 };
+        if keys > 0 {
+            assert_eq!(s.opened(t, keys).len() + keys, s.entries(t).len());
+        }
+        found += s.entries(t).len() - keys;
+    }
+    assert_eq!(found, written);
+}
+
+/// The key records of a chain are found, and only they: in its own chain, of the tool asked
+/// for, in their order.
+pub fn the_key_records_of_a_chain_are_read_back<L>(s: &Sealed<L>)
+where
+    L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,
+{
+    for t in encrypted() {
+        assert!(s.log.key_records(&t, DEK_CREATED_TOOL).unwrap().is_empty());
+        for i in 0..3 {
+            s.append(&t, record(i), PLAIN).unwrap();
+        }
+        let sealer = s.sealing.sealer(&t);
+        let again = sealer.key_records(t0() + Duration::hours(1));
+        for r in &again {
+            let e = s.log.append_key_record(&t, r.clone()).unwrap();
+            assert_eq!(e.record, stamped(&t, r.clone()));
+        }
+        for (tool, id, second) in [
+            (DEK_CREATED_TOOL, sealer.keys().dek.id(), &again[1]),
+            (INDEX_KEY_CREATED_TOOL, sealer.keys().index.id(), &again[0]),
+        ] {
+            let found = s.log.key_records(&t, tool).unwrap();
+            assert_eq!(found.len(), 2, "{t} {tool}");
+            assert!(found
+                .iter()
+                .all(|r| r.tool == tool && r.encryption.as_ref().unwrap().key_id == id));
+            assert_eq!(found[1], stamped(&t, second.clone()));
+        }
+        // What is no key record is not taken as one, and nothing else is looked up.
+        let mut edited = again[0].clone();
+        edited.reason = "a text".into();
+        for r in [record(9), edited] {
+            assert!(matches!(
+                s.log.append_key_record(&t, r),
+                Err(AuditError::Storage(_))
+            ));
+        }
+        assert!(s.log.key_records(&t, "encryption.rewrap").is_err());
+        s.verifies(&t);
+    }
+    assert!(s
+        .log
+        .key_records(&globex(), DEK_CREATED_TOOL)
+        .unwrap()
+        .is_empty());
+}
+
+/// A commit that fails: `refused` arms one the store takes back, `answer_lost` one that goes
+/// through and whose answer is lost. The caller of a sealed record learns what the caller of a
+/// clear one does. When it is the commit of a key's own record, the caller's record was not
+/// written in either case, and the next append writes the key's record again.
+pub fn a_failed_commit_of_a_sealed_record_is_told_apart<L>(
+    s: &Sealed<L>,
+    refused: impl Fn(&TenantId),
+    answer_lost: impl Fn(&TenantId),
+) where
+    L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,
+{
+    let len = |t: &TenantId| s.entries(t).len();
+    for t in encrypted() {
+        for (arm, keys) in [(&refused as &dyn Fn(&TenantId), 0), (&answer_lost, 1)] {
+            arm(&t);
+            let e = s.append(&t, record(0), PLAIN).unwrap_err();
+            assert!(matches!(e, AuditError::Storage(_)), "{t}: {e:?}");
+            assert!(!e.may_be_in_log());
+            assert_eq!(len(&t), keys, "{t}");
+        }
+        s.append(&t, record(0), PLAIN).unwrap();
+        assert_eq!(len(&t), 4, "{t}: the index key's record twice");
+
+        refused(&t);
+        let e = s.append(&t, record(1), PLAIN).unwrap_err();
+        assert!(!e.may_be_in_log(), "{t}: {e:?}");
+        assert_eq!(len(&t), 4, "{t}");
+        answer_lost(&t);
+        let r = record(2);
+        let e = s.append(&t, r.clone(), PLAIN).unwrap_err();
+        assert!(
+            matches!(e, AuditError::OutcomeUnknown { found: true }),
+            "{t}: {e:?}"
+        );
+        assert_eq!(s.opened(&t, 3)[1..], [stamped(&t, r)], "{t}");
+        s.verifies(&t);
+    }
+}
+
+/// A chain with a sealer is not pruned, also when it holds clear entries only: the record of
+/// the prune would be written in the clear. A chain with none is pruned as ever. `s` is over a
+/// log that signs, whose three chains hold more than four entries each.
+pub fn a_chain_with_a_sealer_is_not_pruned<L>(s: &Sealed<L>, limits: &attenuo_audit::PruneLimits)
+where
+    L: AuditLog + AuditRetention + AuditChainsIn + ChainKeyRecords + 'static,
+{
+    let expect = Default::default();
+    let by = |arguments: &serde_json::Value| {
+        let call = attenuo_core::ToolCall::new("attenuo", "admin.audit.prune", arguments.clone());
+        let mut r = revocation(9);
+        r.kind = RecordKind::Admin;
+        r.tool = call.tool.clone();
+        r.arguments_digest = call.arguments_digest();
+        r
+    };
+    for t in encrypted().into_iter().chain([globex()]) {
+        let before = s.entries(&t);
+        let prune =
+            |log: &dyn AuditRetention| log.prune_through_expecting(4, None, &expect, limits, &by);
+        let made = match t.is_default() {
+            true => prune(&*s.log),
+            false => prune(&*s.log.chain_retention(&t).unwrap()),
+        };
+        if t == globex() {
+            made.unwrap();
+            assert_ne!(s.entries(&t), before);
+            continue;
+        }
+        let e = made.unwrap_err();
+        assert!(
+            matches!(&e, AuditError::Storage(why) if why.contains("the records of this log are sealed")),
+            "{t}: {e}"
+        );
+        assert_eq!(s.entries(&t), before, "{t}");
+        assert_eq!(s.sealing.sealer(&t).prepared(), 0, "{t}");
+    }
+}

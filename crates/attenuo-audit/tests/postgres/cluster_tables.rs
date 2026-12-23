@@ -19,7 +19,7 @@ use crate::common::record;
 use crate::{base, Schema};
 
 /// A leader of a fresh schema at epoch 1 (lease of 30 s), with its cluster store.
-fn led(db: &Bare, name: &str) -> (attenuo_audit::LeaderLease, ClusterStore) {
+pub(crate) fn led(db: &Bare, name: &str) -> (attenuo_audit::LeaderLease, ClusterStore) {
     let mut lease = db.lease(name, 30_000, 1_000, 1_000);
     assert_eq!(lease.tick().unwrap(), leader(1));
     let store = ClusterStore::open(&db.config, &lease.fence(), lease.node_id()).unwrap();

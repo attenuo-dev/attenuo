@@ -39,7 +39,7 @@ _STRINGS = frozenset(
 _LISTS = frozenset({"agents", "leases"})
 _OPTIONAL = frozenset({"chain_id", "tenant"})
 _KEY_INFO = frozenset(
-    {"key_id", "commitment", "kek_backend", "kek_ref", "kek_version", "node", "epoch"}
+    {"key_id", "commitment", "kek_backend", "kek_ref", "kek_version", "node", "epoch", "made_at"}
 )
 _KEY_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _TAG = re.compile(r"t1:[0-9a-f]{32}")
@@ -154,6 +154,8 @@ def _is_key_info(v: Any) -> bool:
         and not _SURROGATE.search(ref)
         and _uint(v["kek_version"], 1, 2**32 - 1)
         and _uint(v["epoch"], 0, _MAX_SAFE)
+        and isinstance(v["made_at"], str)
+        and _is_time(v["made_at"])
     )
 
 

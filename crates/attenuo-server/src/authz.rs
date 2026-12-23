@@ -128,6 +128,8 @@ mod recheck_tests;
 #[cfg(test)]
 mod run_lock_tests;
 #[cfg(test)]
+mod sealed_records_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod undo_tests;
