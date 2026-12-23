@@ -8,7 +8,9 @@ name: CI
 # - every push to main: the same, plus the nightly fuzz build and the docker compose demo.
 # - weekly (Monday) and on manual dispatch: everything, including the macOS tests.
 # macOS minutes are billed at 10x on a private repository and the hosted macOS arm64 pool often
-# cannot start the job within 15 minutes, so macOS is weekly, not per push.
+# cannot start the job within 15 minutes, so macOS is weekly, not per push. The install script's
+# macOS leg follows the same rule: it runs on a pull request that changes the script or its
+# test, weekly and on manual dispatch, and not on a push to main.
 on:
   push:
     branches: [main]
@@ -480,6 +482,9 @@ jobs:
 
   # scripts/install.sh: its test against a fake release (every target, every refusal), then
   # a real install of the published release 0.6.0 on this runner, and the binaries run.
+  # A push to main runs the Linux leg only: a macOS job that the hosted pool does not start
+  # within 15 minutes is cancelled, and `ci-ok` would then show main as failed for a change
+  # that broke nothing. The pull request that changes the script has run both legs.
   install-script:
     name: install script (${{ matrix.os }})
     needs: changes
@@ -487,7 +492,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
