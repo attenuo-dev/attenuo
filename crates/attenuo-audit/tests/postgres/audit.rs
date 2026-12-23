@@ -339,10 +339,11 @@ fn a_pending_row_goes_only_with_its_record_in_the_chain() {
 /// held to the end of the batch's transaction. The tests run at once, and on a new cluster
 /// several of them find no roles; without the lock two runs of the script could each find a
 /// role missing and both create it. Roles belong to the whole cluster, so the key is a fixed
-/// number, the one the conformance suite takes for the same script.
+/// number, the one the conformance suite takes for the same script. An advisory lock belongs
+/// to one database: the tests of a cluster share theirs.
 const ROLE_SCRIPT_LOCK: &str = "SELECT pg_advisory_xact_lock(4174410012);";
 
-/// Run the role script `script` on `admin`, one run at a time on the cluster.
+/// Run the role script `script` on `admin`, one run at a time on the tests' database.
 pub(crate) fn run_role_script(
     admin: &attenuo_audit::PostgresLeaseStore,
     script: &str,
