@@ -107,7 +107,7 @@ pub use console_accounts::{
     ConsoleGroupWithMembers, GroupChange, GroupChanged, GroupCreate, GroupDeleted, GroupProblem,
     JoinSettings, MemberOp, NewAccount, NewGroup, Page, UnknownAccounts, MAX_ACCOUNT_TEXT_BYTES,
 };
-pub use delegated_keys::{DelegatedKeyRow, DelegatedKeysIn};
+pub use delegated_keys::{DelegatedKeyRow, DelegatedKeys, DelegatedKeysIn};
 pub use enable::{
     complete_enable, AuditTenancy, EnableCommand, EnableCommandError, EnableOutcome, EnablePoint,
     EnableReport, ImportRows, InForceMark, TenancyFacts, TenancyMarker, TenancyProgress,

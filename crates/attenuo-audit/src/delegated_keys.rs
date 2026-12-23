@@ -21,7 +21,8 @@
 //! [`DelegatedKeysIn`] is what a store implements. Every method names its tenant and reads or
 //! changes only that tenant's rows. The memory, SQLite and Postgres lease stores implement it;
 //! the conformance suite runs the same cases on each
-//! (`tests/conformance/cases/delegated_keys.rs`). No server uses it yet.
+//! (`tests/conformance/cases/delegated_keys.rs`). [`DelegatedKeys`] is the same for one tenant,
+//! on a [`TenantScoped`](crate::TenantScoped) handle, which is what a server uses.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -227,6 +228,45 @@ impl DelegatedKeyRow {
         }
         Ok(())
     }
+}
+
+/// [`DelegatedKeysIn`] for one tenant: what a [`TenantScoped`](crate::TenantScoped) handle on
+/// a store offers, so that its holder cannot name another tenant.
+///
+/// # Errors
+///
+/// As the method of the same name of [`DelegatedKeysIn`].
+pub trait DelegatedKeys: Send + Sync {
+    /// [`DelegatedKeysIn::insert_delegated_key`] for the handle's tenant.
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn insert_delegated_key(&self, row: &DelegatedKeyRow) -> Result<bool, AuditError>;
+
+    /// [`DelegatedKeysIn::delegated_key`] for the handle's tenant.
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn delegated_key(&self, kid: &str) -> Result<Option<DelegatedKeyRow>, AuditError>;
+
+    /// [`DelegatedKeysIn::delegated_keys_in_force`] for the handle's tenant.
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn delegated_keys_in_force(
+        &self,
+        now: OffsetDateTime,
+    ) -> Result<Vec<DelegatedKeyRow>, AuditError>;
+
+    /// [`DelegatedKeysIn::withdraw_delegated_keys`] for the handle's tenant.
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn withdraw_delegated_keys(&self, at: OffsetDateTime) -> Result<Vec<String>, AuditError>;
 }
 
 /// The delegated token keys of the tenants (module docs). A method reads or changes only the

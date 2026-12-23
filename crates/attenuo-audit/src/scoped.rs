@@ -6,7 +6,7 @@
 //!
 //! - on the lease store: [`LeaseRegistry`], [`RunState`], [`ApprovalStore`], [`RunLimits`],
 //!   [`LeaseTree`] and [`NoticeOutbox`] (so a scoped lease store is a [`TenantLeaseStore`] and a
-//!   [`TenantServerStore`]);
+//!   [`TenantServerStore`]), and [`DelegatedKeys`];
 //! - on the audit log: [`AuditSink`], [`AuditLog`], [`AuditRetention`] and
 //!   [`AuditExportCursors`] (so a scoped log is a [`TenantAuditStore`]): each reads or writes
 //!   the handle's own chain (ADR-0039 section 6). The default tenant's handle forwards to the
@@ -60,6 +60,7 @@ use crate::audit_store::{AuditExportCursors, AuditLog, AuditRetention, SignerSwa
 use crate::budget::{ChargeOutcome, CounterSummary, HopLimit};
 use crate::chains::AuditChainsIn;
 use crate::checkpoint::{Checkpoint, CheckpointKeys, SignedVerifyReport};
+use crate::delegated_keys::{DelegatedKeyRow, DelegatedKeys, DelegatedKeysIn};
 use crate::error::AuditError;
 use crate::export::RecordFilter;
 use crate::lease::{
@@ -610,6 +611,27 @@ impl<S: NoticeOutboxIn + ?Sized> NoticeOutbox for TenantScoped<S> {
 
     fn outbox_prune_of(&self, prefix: &str, before: OffsetDateTime) -> Result<u64, AuditError> {
         self.inner.outbox_prune_of(&self.tenant, prefix, before)
+    }
+}
+
+impl<S: DelegatedKeysIn + ?Sized> DelegatedKeys for TenantScoped<S> {
+    fn insert_delegated_key(&self, row: &DelegatedKeyRow) -> Result<bool, AuditError> {
+        self.inner.insert_delegated_key(&self.tenant, row)
+    }
+
+    fn delegated_key(&self, kid: &str) -> Result<Option<DelegatedKeyRow>, AuditError> {
+        self.inner.delegated_key(&self.tenant, kid)
+    }
+
+    fn delegated_keys_in_force(
+        &self,
+        now: OffsetDateTime,
+    ) -> Result<Vec<DelegatedKeyRow>, AuditError> {
+        self.inner.delegated_keys_in_force(&self.tenant, now)
+    }
+
+    fn withdraw_delegated_keys(&self, at: OffsetDateTime) -> Result<Vec<String>, AuditError> {
+        self.inner.withdraw_delegated_keys(&self.tenant, at)
     }
 }
 
@@ -1170,6 +1192,7 @@ impl<S: RecordedChangesIn + ?Sized> PendingRecords for TenantScoped<S> {
 
 #[cfg(test)]
 mod tests {
+    use crate::delegated_keys::{DelegatedKeyRow, DelegatedKeys};
     use std::sync::Arc;
 
     use attenuo_core::{LeaseId, TenantId};
@@ -1249,6 +1272,7 @@ mod tests {
             (include_str!("store.rs"), "RunLimits"),
             (include_str!("store.rs"), "LeaseTree"),
             (include_str!("store.rs"), "NoticeOutbox"),
+            (include_str!("delegated_keys.rs"), "DelegatedKeys"),
             (include_str!("log.rs"), "AuditSink"),
             (include_str!("audit_store.rs"), "AuditLog"),
             (include_str!("audit_store.rs"), "AuditRetention"),
@@ -1314,6 +1338,46 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(TenantScoped::new(tenant.clone(), store).tenant(), &tenant);
+    }
+
+    /// The delegated token keys a handle inserts, reads and withdraws are its tenant's.
+    #[test]
+    fn the_delegated_keys_of_a_handle_are_its_tenants() {
+        let from = OffsetDateTime::from_unix_timestamp(1_780_000_000).unwrap();
+        let authority = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
+            issuer: "https://attenuo.test".into(),
+            audience: "attenuo".into(),
+            max_depth: 4,
+            default_ttl: Duration::minutes(5),
+        });
+        let store = Arc::new(MemoryLeaseStore::new());
+        let (a, b) = (
+            TenantId::parse("team-a").unwrap(),
+            TenantId::parse("team-b").unwrap(),
+        );
+        let row = |tenant: &TenantId| {
+            let key = attenuo_token::DelegatedKey::generate().unwrap();
+            let (to, until) = (from + Duration::hours(1), from + Duration::hours(2));
+            let certificate = authority.certify(&key, tenant.as_str(), "node", from, to, until);
+            DelegatedKeyRow::new(tenant, &certificate.unwrap(), None, from).unwrap()
+        };
+        let (of_a, of_b) = (row(&a), row(&b));
+        let (in_a, in_b) = (
+            TenantScoped::new(a.clone(), Arc::clone(&store)),
+            TenantScoped::new(b.clone(), Arc::clone(&store)),
+        );
+        assert!(in_a.insert_delegated_key(&of_a).unwrap());
+        assert!(in_b.insert_delegated_key(&of_b).unwrap());
+        assert!(!in_a.insert_delegated_key(&of_a).unwrap(), "it is there");
+        assert_eq!(in_a.delegated_key(&of_a.kid).unwrap(), Some(of_a.clone()));
+        assert_eq!(in_a.delegated_key(&of_b.kid).unwrap(), None);
+        assert_eq!(
+            in_a.delegated_keys_in_force(from).unwrap(),
+            std::slice::from_ref(&of_a)
+        );
+        assert_eq!(in_a.withdraw_delegated_keys(from).unwrap(), [of_a.kid]);
+        assert_eq!(in_a.delegated_keys_in_force(from).unwrap(), []);
+        assert_eq!(in_b.delegated_keys_in_force(from).unwrap(), [of_b]);
     }
 
     /// A change begun through a handle commits to the store, for the handle's tenant.
