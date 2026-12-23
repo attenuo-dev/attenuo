@@ -161,7 +161,7 @@ const MIGRATION_22_OBJECTS: &[&str] = &[
 ];
 
 /// What migration 23 adds to the schema, as [`objects`] names it: one index.
-const MIGRATION_23_OBJECTS: &[&str] = &["index tenant_audit_names_idx"];
+const MIGRATION_23_OBJECTS: &[&str] = &["index tenant_audit_admin_idx"];
 
 /// The number of tables migrations 21 (`encryption_keys`, `encryption_state`,
 /// `encryption_forget`) and 22 ([`ACCOUNT_TABLES`]) add, new and empty in every migrated file.

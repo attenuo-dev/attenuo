@@ -60,9 +60,22 @@ pub struct Ask<'a> {
     pub hint: u64,
 }
 
-/// What the sink answered for one chain: its newest checkpoint, `None` when it holds none, or
-/// why it could not be read.
-pub type Answer = Result<Option<ShippedCheckpoint>, String>;
+/// What the sink answered for one chain ([`ReadReference::newest_of`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// The chain's newest checkpoint, `None` when the sink holds none.
+    Read(Option<ShippedCheckpoint>),
+    /// It could not be read, and why.
+    NotRead(String),
+    /// The time was over before the sink answered.
+    Late,
+}
+
+impl From<Result<Option<ShippedCheckpoint>, String>> for Answer {
+    fn from(read: Result<Option<ShippedCheckpoint>, String>) -> Self {
+        read.map_or_else(Self::NotRead, Self::Read)
+    }
+}
 
 /// What can read the sink's newest checkpoint back.
 pub trait ReadReference: Send + Sync {
@@ -91,32 +104,26 @@ pub trait ReadReference: Send + Sync {
         hint: u64,
     ) -> Result<Option<ShippedCheckpoint>, String>;
 
-    /// [`newest_in`](Self::newest_in) of each of `asks`, in their order whatever answered
-    /// first, by `until` in all. Blocks. This one reads them one after another; a sink over
-    /// the network reads [`READS_AT_ONCE`] at a time.
-    ///
-    /// # Errors
-    ///
-    /// When `until` passed before every chain was read: there is no answer then, not for any
-    /// of them. A chain that could not be read is an error of its own [`Answer`].
-    fn newest_of(&self, asks: &[Ask<'_>], until: Instant) -> Result<Vec<Answer>, TimeOver> {
-        let mut out = Vec::with_capacity(asks.len());
-        for a in asks {
-            if Instant::now() >= until {
-                return Err(TimeOver);
-            }
-            out.push(self.newest_in(a.tenant, a.hint));
-        }
-        Ok(out)
+    /// [`newest_in`](Self::newest_in) of each of `asks`: one answer for each, in their order
+    /// whatever came first. The call ends at `until`, and a chain not read by then is
+    /// [`Answer::Late`]. Blocks. This one reads them one after another; a sink over the
+    /// network reads [`READS_AT_ONCE`] at a time, and gives one chain a third of the time at
+    /// most, so that one that never answers does not use up the time of the others.
+    fn newest_of(&self, asks: &[Ask<'_>], until: Instant) -> Vec<Answer> {
+        asks.iter()
+            .map(|a| {
+                if Instant::now() >= until {
+                    Answer::Late
+                } else {
+                    self.newest_in(a.tenant, a.hint).into()
+                }
+            })
+            .collect()
     }
 
     /// What is read, for logs: `s3` or `webhook`.
     fn kind(&self) -> &'static str;
 }
-
-/// The time for a call of [`ReadReference::newest_of`] passed before every chain was read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimeOver;
 
 /// The reader of `cfg`, when its kind can be read back: S3 always, a webhook with
 /// `reference_url`; `None` otherwise.
@@ -208,27 +215,37 @@ fn block<T: Send>(
     })
 }
 
-/// Wait for every one of `reads`, [`READS_AT_ONCE`] at a time, until `until`: the answers in
-/// the order of `reads`.
-async fn all_by<F>(reads: Vec<F>, until: Instant) -> Result<Vec<Answer>, TimeOver>
+/// The answers of `reads`, in their order, [`READS_AT_ONCE`] at a time, until `until` in all
+/// and for a third of the time that is left now each.
+async fn all_by<F>(reads: Vec<F>, until: Instant) -> Vec<Answer>
 where
-    F: std::future::Future<Output = Answer>,
+    F: std::future::Future<Output = Result<Option<ShippedCheckpoint>, String>>,
 {
-    let all = futures_util::stream::iter(reads)
-        .buffered(READS_AT_ONCE)
-        .collect::<Vec<_>>();
-    tokio::time::timeout_at(until.into(), all)
-        .await
-        .map_err(|_| TimeOver)
+    let mut out = vec![Answer::Late; reads.len()];
+    let each = until.saturating_duration_since(Instant::now()) / 3;
+    let reads = reads
+        .into_iter()
+        .enumerate()
+        .map(|(i, read)| async move { (i, tokio::time::timeout(each, read).await) });
+    let mut reads =
+        std::pin::pin!(futures_util::stream::iter(reads).buffer_unordered(READS_AT_ONCE));
+    while Instant::now() < until {
+        match tokio::time::timeout_at(until.into(), reads.next()).await {
+            Ok(Some((i, Ok(read)))) => out[i] = read.into(),
+            Ok(Some((_, Err(_late)))) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    out
 }
 
 /// [`all_by`] on a runtime of its own ([`block`]), for `n` chains. A client or a runtime that
 /// could not be made is each chain's error.
 fn block_all(
     n: usize,
-    fut: impl std::future::Future<Output = Result<Result<Vec<Answer>, TimeOver>, String>> + Send,
-) -> Result<Vec<Answer>, TimeOver> {
-    block(fut).unwrap_or_else(|why| Ok(vec![Err(why); n]))
+    fut: impl std::future::Future<Output = Result<Vec<Answer>, String>> + Send,
+) -> Vec<Answer> {
+    block(fut).unwrap_or_else(|why| vec![Answer::NotRead(why); n])
 }
 
 /// Read at most `max` bytes of `resp`.
@@ -273,7 +290,11 @@ impl WebhookReference {
     }
 
     /// The newest checkpoint of the chain of `tenant`, asked with `client`.
-    async fn read(&self, client: &reqwest::Client, tenant: Option<&str>) -> Answer {
+    async fn read(
+        &self,
+        client: &reqwest::Client,
+        tenant: Option<&str>,
+    ) -> Result<Option<ShippedCheckpoint>, String> {
         let mut req = client.get(self.url_for(tenant));
         if let Some(t) = &self.bearer {
             req = req.bearer_auth(t);
@@ -303,7 +324,7 @@ impl ReadReference for WebhookReference {
         })
     }
 
-    fn newest_of(&self, asks: &[Ask<'_>], until: Instant) -> Result<Vec<Answer>, TimeOver> {
+    fn newest_of(&self, asks: &[Ask<'_>], until: Instant) -> Vec<Answer> {
         block_all(asks.len(), async {
             let client = sink_client(self.timeout, &self.roots).map_err(request_failed)?;
             let reads: Vec<_> = asks.iter().map(|a| self.read(&client, a.tenant)).collect();
@@ -433,7 +454,12 @@ impl S3Reference {
 
     /// The newest checkpoint of the chain of `tenant`, listed from `hint` and fetched with
     /// `client`.
-    async fn read(&self, client: &reqwest::Client, tenant: Option<&str>, hint: u64) -> Answer {
+    async fn read(
+        &self,
+        client: &reqwest::Client,
+        tenant: Option<&str>,
+        hint: u64,
+    ) -> Result<Option<ShippedCheckpoint>, String> {
         // A tenant's objects are under a prefix of their own; the default chain's listing
         // passes over them (they sort after every checkpoint key, as the anchors do).
         let prefix = super::chain_prefix(&self.prefix, tenant);
@@ -478,7 +504,7 @@ impl ReadReference for S3Reference {
         })
     }
 
-    fn newest_of(&self, asks: &[Ask<'_>], until: Instant) -> Result<Vec<Answer>, TimeOver> {
+    fn newest_of(&self, asks: &[Ask<'_>], until: Instant) -> Vec<Answer> {
         block_all(asks.len(), async {
             let client = sink_client(self.timeout, &self.roots).map_err(request_failed)?;
             let reads: Vec<_> = asks
@@ -835,12 +861,8 @@ mod tests {
             r.newest_of(&asks, Instant::now() + Duration::from_secs(60))
         })
         .await
-        .unwrap()
         .unwrap();
-        let seqs: Vec<Option<u64>> = many
-            .into_iter()
-            .map(|a| a.unwrap().map(|s| s.checkpoint.seq))
-            .collect();
+        let seqs: Vec<Option<u64>> = many.iter().map(seq_of).collect();
         assert_eq!(seqs, vec![Some(50), None, Some(7)]);
         let listed = bucket.listings.lock().unwrap().clone();
         assert_eq!(listed.len(), 3);
@@ -1074,14 +1096,12 @@ mod tests {
             reader.newest_of(&asks, Instant::now() + Duration::from_secs(60))
         })
         .await
-        .unwrap()
         .unwrap();
         assert_eq!(answers.len(), 100);
-        assert!(answers[0].as_ref().unwrap_err().contains("500"));
-        assert!(answers[1].as_ref().unwrap_err().contains("larger than"));
+        assert!(matches!(&answers[0], Answer::NotRead(why) if why.contains("500")));
+        assert!(matches!(&answers[1], Answer::NotRead(why) if why.contains("larger than")));
         for (n, answer) in (3..=100).zip(&answers[2..]) {
-            let seq = answer.as_ref().unwrap().as_ref().unwrap().checkpoint.seq;
-            assert_eq!(seq, n);
+            assert_eq!(seq_of(answer), Some(n));
         }
         let most = state.most.load(SeqCst);
         assert!(most > 1 && most <= READS_AT_ONCE, "{most} at once");
@@ -1098,24 +1118,73 @@ mod tests {
         );
     }
 
-    /// One chain the sink never answers for: the call ends at its time, long before the
-    /// request's own, and gives no answer for any chain.
+    /// The seq of the checkpoint read; `None` when the sink holds none.
+    fn seq_of(a: &Answer) -> Option<u64> {
+        match a {
+            Answer::Read(s) => s.as_ref().map(|s| s.checkpoint.seq),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Chains the sink never answers for are late, each after a third of the time, long before
+    /// the request's own limit; the chains beside and behind them are read. When the time is
+    /// over the call ends, and what was not read is late too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_call_for_many_chains_ends_at_its_time() {
-        let reader = receiver(std::sync::Arc::default()).await;
-        let (out, took) = tokio::task::spawn_blocking(move || {
-            let asks = ["t9", "t0", "t8"].map(|t| Ask {
-                tenant: Some(t),
-                hint: 0,
-            });
-            let start = Instant::now();
-            let out = reader.newest_of(&asks, start + Duration::from_millis(500));
-            (out, start.elapsed())
-        })
-        .await
-        .unwrap();
-        assert_eq!(out, Err(TimeOver));
+    async fn a_chain_that_never_answers_is_late_and_the_others_are_read() {
+        async fn ask(names: Vec<&'static str>, time: Duration) -> (Vec<Answer>, Duration) {
+            let reader = receiver(std::sync::Arc::default()).await;
+            tokio::task::spawn_blocking(move || {
+                let asks: Vec<Ask<'_>> = names
+                    .iter()
+                    .map(|t| Ask {
+                        tenant: Some(t),
+                        hint: 0,
+                    })
+                    .collect();
+                let start = Instant::now();
+                (reader.newest_of(&asks, start + time), start.elapsed())
+            })
+            .await
+            .unwrap()
+        }
+        // As many as are read at once never answer, and stand before two that do.
+        let mut names = vec!["t0"; READS_AT_ONCE];
+        names.extend(["t9", "t8"]);
+        let (out, took) = ask(names, Duration::from_secs(9)).await;
+        assert_eq!(out[..READS_AT_ONCE], vec![Answer::Late; READS_AT_ONCE]);
+        assert_eq!(
+            out[READS_AT_ONCE..].iter().map(seq_of).collect::<Vec<_>>(),
+            [Some(9), Some(8)]
+        );
+        assert!(took >= Duration::from_secs(3), "{took:?}");
+        // Four rounds of them do not fit: what was answered before stays.
+        let mut names = vec!["t9"];
+        names.extend(vec!["t0"; 4 * READS_AT_ONCE]);
+        names.push("t8");
+        let (out, took) = ask(names, Duration::from_millis(1500)).await;
+        assert_eq!(seq_of(&out[0]), Some(9));
+        assert_eq!(out[1..], vec![Answer::Late; 4 * READS_AT_ONCE + 1]);
         assert!(took < Duration::from_secs(20), "{took:?}");
+        // No time at all: nothing is read.
+        let (out, _) = ask(vec!["t9"], Duration::ZERO).await;
+        assert_eq!(out, [Answer::Late]);
+    }
+
+    /// What a read left on the runtime's blocking threads, such as a name lookup that hangs,
+    /// does not hold the caller up.
+    #[test]
+    fn a_read_does_not_wait_for_what_it_left_behind() {
+        let start = Instant::now();
+        let (done, hangs) = std::sync::mpsc::channel::<()>();
+        block(async move {
+            tokio::task::spawn_blocking(move || {
+                let _ = hangs.recv_timeout(Duration::from_secs(30));
+            });
+            Ok(())
+        })
+        .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(20));
+        drop(done);
     }
 
     #[test]

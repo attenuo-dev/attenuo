@@ -558,11 +558,11 @@ impl PostgresAudit {
         })
     }
 
-    /// [`delivered_through_in`](Self::delivered_through_in) of the chain of each of `tenants`
-    /// (none the default), in their order: one statement for [`CHAINS_PER_READ`] chains, read
-    /// under the platform scope. The rows of a chain whose newest row does not verify are read
-    /// on their own, as [`delivered_through_in`](Self::delivered_through_in) reads them, and an
-    /// error of that read is that chain's alone.
+    /// [`delivered_through_in`](Self::delivered_through_in) of the chain of each of `tenants`,
+    /// in their order: one statement for [`CHAINS_PER_READ`] chains, read under the platform
+    /// scope. The rows of the default chain, and of a chain whose newest row does not verify,
+    /// are read on their own, as [`delivered_through_in`](Self::delivered_through_in) reads
+    /// them, and an error of that read is that chain's alone.
     ///
     /// # Errors
     ///
@@ -585,24 +585,27 @@ impl PostgresAudit {
             })?;
             for t in page {
                 let chain = ChainRef::of(t);
-                out.push(
-                    match settled(&self.inner.trust, &chain, newest.get(t.as_str())) {
-                        Some(seq) => Ok(seq),
-                        None => self.delivered_through_in(&chain),
-                    },
-                );
+                // The rows of the default chain name no tenant: the shared read has none of it.
+                let seq = (!t.is_default())
+                    .then(|| settled(&self.inner.trust, &chain, newest.get(t.as_str())))
+                    .flatten();
+                out.push(match seq {
+                    Some(seq) => Ok(seq),
+                    None => self.delivered_through_in(&chain),
+                });
             }
         }
         Ok(out)
     }
 
-    /// [`rollback_view_in`](Self::rollback_view_in) of the chain of each of `asked` (a tenant,
-    /// none the default, and the reference seq), in their order: five statements in one
-    /// snapshot for [`CHAINS_PER_READ`] chains, read under the platform scope. Each row is put
-    /// with its chain by the tenant it names, and is judged under that chain's own keys. A
-    /// chain whose newest anchor or newest delivery does not verify is read on its own, as
-    /// [`rollback_view_in`](Self::rollback_view_in) reads it, and an error of that read is that
-    /// chain's alone.
+    /// [`rollback_view_in`](Self::rollback_view_in) of the chain of each of `asked` (a tenant
+    /// and the reference seq), in their order: five statements in one snapshot for
+    /// [`CHAINS_PER_READ`] chains, read under the platform scope. Each row is put with its chain
+    /// by the tenant it names, and is judged under that chain's own keys. Some chains are read
+    /// on their own, as [`rollback_view_in`](Self::rollback_view_in) reads them, and an error
+    /// of that read is that chain's alone: one whose newest anchor or newest delivery does not
+    /// verify, one whose row at the reference does not decode, one named twice, and the
+    /// default chain.
     ///
     /// # Errors
     ///
@@ -635,7 +638,8 @@ impl PostgresAudit {
         tx: &mut Tx<'_>,
         page: &[(TenantId, Option<u64>)],
     ) -> Result<Vec<Option<super::RollbackView>>, AuditError> {
-        let names: Vec<&str> = page.iter().map(|(t, _)| t.as_str()).collect();
+        let tenants: Vec<&TenantId> = page.iter().map(|(t, _)| t).collect();
+        let names: Vec<&str> = tenants.iter().map(|t| t.as_str()).collect();
         let heads: BTreeMap<String, (u64, String)> = tx
             .query(
                 "SELECT tenant, seq, entry_hash FROM tenant_audit_heads WHERE tenant = ANY($1)",
@@ -645,34 +649,34 @@ impl PostgresAudit {
             .map(|r| Ok((get(r, 0)?, (seq_of(get(r, 1)?)?, get(r, 2)?))))
             .collect::<Result<_, AuditError>>()?;
         // A seq past `bigint` is on no row.
-        let at: Vec<(&str, i64)> = page
+        let at: Vec<(&TenantId, i64)> = page
             .iter()
-            .filter_map(|(t, seq)| Some((t.as_str(), i64::try_from((*seq)?).ok()?)))
+            .filter_map(|(t, seq)| Some((t, i64::try_from((*seq)?).ok()?)))
             .collect();
-        let (at_names, at_seqs): (Vec<&str>, Vec<i64>) = at.into_iter().unzip();
-        let entries: BTreeMap<String, String> = tx
-            .query(
-                "SELECT e.tenant, e.entry_hash FROM unnest($1::text[], $2::bigint[]) AS r(t, s) \
-                 CROSS JOIN LATERAL (SELECT tenant, entry_hash FROM tenant_audit \
-                 WHERE tenant = r.t AND seq = r.s LIMIT 1) e",
-                &[&at_names, &at_seqs],
-            )?
-            .iter()
-            .map(|r| Ok((get(r, 0)?, get(r, 1)?)))
-            .collect::<Result<_, AuditError>>()?;
+        let entries = super::tenant_chain::tenant_entries_at(tx, &at)?;
         let mut checkpoints =
-            super::trust::tenant_checkpoint_rows_at(tx, &at_names, &at_seqs, |t| {
-                self.inner.trust_of(t)
-            })?;
-        let mut anchors = super::trust::tenant_newest_anchors(tx, &names)?;
+            super::trust::tenant_checkpoint_rows_at(tx, &at, |t| self.inner.trust_of(t))?;
+        let mut anchors = super::trust::tenant_newest_anchors(tx, &tenants)?;
         let deliveries = match &self.inner.delivery_sink {
             Some(sink) => newest_of_each(tx, &names, sink, DeliveryKind::Checkpoint)?,
             None => BTreeMap::new(),
         };
+        let mut named = BTreeMap::new();
+        for name in &names {
+            *named.entry(*name).or_insert(0_usize) += 1;
+        }
         Ok(page
             .iter()
             .map(|(t, _)| {
                 let (name, chain) = (t.as_str(), ChainRef::of(t));
+                if t.is_default() || named.get(name) != Some(&1) {
+                    return None;
+                }
+                let entry_at_reference = match entries.get(name) {
+                    None => None,
+                    Some(Ok(hash)) => Some(hash.clone()),
+                    Some(Err(_)) => return None,
+                };
                 let delivered_seq = settled(&self.inner.trust, &chain, deliveries.get(name))?;
                 let anchor = match anchors.remove(name) {
                     None => None,
@@ -688,7 +692,7 @@ impl PostgresAudit {
                 Some(super::RollbackView {
                     head_seq,
                     head_hash,
-                    entry_at_reference: entries.get(name).cloned(),
+                    entry_at_reference,
                     checkpoint_at_reference: checkpoints.remove(name),
                     anchor,
                     delivered_seq,

@@ -36,6 +36,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use attenuo_core::TenantId;
 use tokio_postgres::Row;
 
 use super::log::{bound, seq_of};
@@ -2114,18 +2115,20 @@ pub(super) fn tenant_checkpoint_row_at(
 }
 
 /// [`tenant_checkpoint_row_at`] for many chains in one statement, by the tenant the row names:
-/// the row of `tenants[i]` at `seqs[i]`, judged under `trust_of` that tenant. A chain with no
-/// such row is not in the answer.
+/// the row of each tenant of `asked` at the seq beside it, judged under `trust_of` that tenant.
+/// A chain with no such row is not in the answer.
 ///
 /// # Errors
 ///
-/// A store fault; a row that names no tenant this version accepts.
+/// A store fault; a row that names a tenant not asked for.
 pub(super) fn tenant_checkpoint_rows_at(
     tx: &mut Tx<'_>,
-    tenants: &[&str],
-    seqs: &[i64],
-    trust_of: impl Fn(&attenuo_core::TenantId) -> std::sync::Arc<Trust>,
-) -> Result<std::collections::BTreeMap<String, (String, String)>, AuditError> {
+    asked: &[(&TenantId, i64)],
+    trust_of: impl Fn(&TenantId) -> std::sync::Arc<Trust>,
+) -> Result<BTreeMap<String, (String, String)>, AuditError> {
+    let (tenants, seqs): (Vec<&str>, Vec<i64>) =
+        asked.iter().map(|(t, seq)| (t.as_str(), *seq)).unzip();
+    let asked = by_name(asked.iter().map(|(t, _)| *t));
     tx.query(
         concat!(
             "SELECT k.* FROM unnest($1::text[], $2::bigint[]) AS r(t, s) CROSS JOIN LATERAL \
@@ -2137,15 +2140,15 @@ pub(super) fn tenant_checkpoint_rows_at(
     )?
     .iter()
     .map(|row| {
-        let (name, tenant) = named_tenant(row, 5)?;
-        let chain = ChainRef::of(&tenant);
+        let tenant = named(&asked, row, 5)?;
+        let chain = ChainRef::of(tenant);
         let cp = tenant_checkpoint_of(&chain, row)?;
-        let found = if trust_of(&tenant).tenant_checkpoint_as_reference(&chain, &cp) {
+        let found = if trust_of(tenant).tenant_checkpoint_as_reference(&chain, &cp) {
             (cp.head_hash, cp.signature)
         } else {
             (String::new(), String::new())
         };
-        Ok((name, found))
+        Ok((tenant.as_str().to_owned(), found))
     })
     .collect()
 }
@@ -2160,8 +2163,10 @@ pub(super) fn tenant_checkpoint_rows_at(
 /// As [`tenant_checkpoint_rows_at`].
 pub(super) fn tenant_newest_anchors(
     tx: &mut Tx<'_>,
-    tenants: &[&str],
-) -> Result<std::collections::BTreeMap<String, StoredAnchor>, AuditError> {
+    tenants: &[&TenantId],
+) -> Result<BTreeMap<String, StoredAnchor>, AuditError> {
+    let names: Vec<&str> = tenants.iter().map(|t| t.as_str()).collect();
+    let asked = by_name(tenants.iter().copied());
     tx.query(
         concat!(
             "SELECT a.* FROM unnest($1::text[]) AS c(name) CROSS JOIN LATERAL (SELECT ",
@@ -2169,26 +2174,32 @@ pub(super) fn tenant_newest_anchors(
             ", tenant FROM tenant_audit_anchors WHERE tenant = c.name \
              ORDER BY through_seq DESC LIMIT 1) a"
         ),
-        &[&tenants],
+        &[&names],
     )?
     .iter()
     .map(|row| {
-        let (name, tenant) = named_tenant(row, 11)?;
-        Ok((name, tenant_anchor_of(&ChainRef::of(&tenant), row)?))
+        let tenant = named(&asked, row, 11)?;
+        let anchor = tenant_anchor_of(&ChainRef::of(tenant), row)?;
+        Ok((tenant.as_str().to_owned(), anchor))
     })
     .collect()
 }
 
-/// The tenant that column `i` of `row` names, as stored and parsed.
-fn named_tenant(row: &Row, i: usize) -> Result<(String, attenuo_core::TenantId), AuditError> {
+/// `tenants` by their names.
+fn by_name<'a>(tenants: impl Iterator<Item = &'a TenantId>) -> BTreeMap<&'a str, &'a TenantId> {
+    tenants.map(|t| (t.as_str(), t)).collect()
+}
+
+/// The one of `asked` that column `i` of `row` names.
+fn named<'a>(
+    asked: &BTreeMap<&str, &'a TenantId>,
+    row: &Row,
+    i: usize,
+) -> Result<&'a TenantId, AuditError> {
     let name: String = get(row, i)?;
-    let tenant = if name == attenuo_core::TenantId::platform().as_str() {
-        attenuo_core::TenantId::platform()
-    } else {
-        attenuo_core::TenantId::parse(&name)
-            .map_err(|e| AuditError::Storage(format!("a row of a tenant's chain: {e}")))?
-    };
-    Ok((name, tenant))
+    asked.get(name.as_str()).copied().ok_or_else(|| {
+        AuditError::Storage("a row of a tenant's chain that was not asked for".into())
+    })
 }
 
 /// Names on rows that do not verify that [`named_kids`] reports, at most, from each table (they

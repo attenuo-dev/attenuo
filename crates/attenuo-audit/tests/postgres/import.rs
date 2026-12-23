@@ -1573,7 +1573,7 @@ fn a_source_this_build_cannot_read_is_refused() {
     assert_eq!(target.rows(), 0);
 }
 
-/// A source file one schema version older than this build, from before the accounts of console
+/// A source file of an older schema version than this build, from before the accounts of console
 /// operators, is refused with both versions and is not changed: the import never migrates a
 /// source. Once a server of this version (here its store) has opened the file, it copies.
 #[test]
@@ -1601,7 +1601,11 @@ fn a_source_of_the_version_before_is_refused_until_it_is_migrated() {
         )
     };
     let why = refused(import(), "schema_version");
-    assert!(why.contains("21") && why.contains("22"), "{why}");
+    assert!(
+        why.contains("schema version 21")
+            && why.contains(&format!("version {} only", attenuo_audit::SCHEMA_VERSION)),
+        "{why}"
+    );
     assert_eq!(file_digest(&path), before, "the source is not migrated");
     assert_eq!((target.marker().as_str(), target.rows()), ("none", 0));
 

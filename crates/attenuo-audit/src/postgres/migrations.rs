@@ -1743,16 +1743,18 @@ CREATE TABLE console_scim_state (
 ///   place, and each row is in one of them: the default chain's rows, which name no chain (an
 ///   index that begins with `chain` gives no order under `chain IS NULL`), and the tenants',
 ///   by chain.
-/// - `tenant_audit_names_idx`: the records that retired a tenant's name or served it again
-///   ([`crate::names`]), which most chains do not have. An append of any other record does not
-///   touch it.
+/// - `tenant_audit_admin_idx`: the allowed admin records of each tenant's chain by tool, for the
+///   read of the last one that retired a tenant's name or served it again ([`crate::names`]):
+///   most chains have none, and without the index a read finds that out only at the end of the
+///   chain. The tool is that of the column, which in a sealed chain is a keyed tag. An append of
+///   any other record does not touch it. No statement uses it yet; one that shall must name both
+///   conditions as they stand here (not as parameters), or a general plan passes it by.
 ///
 /// The index of `tenant_audit` is made first: it reads that table once, which on a large log
 /// is most of the step's time, and the other table is not locked for it. The old index goes
 /// last, since dropping it also holds up reads of the deliveries until the step commits.
-const V23: &str = "CREATE INDEX tenant_audit_names_idx ON tenant_audit (tenant, tool, seq)
-    WHERE kind = 'admin' AND decision = 'allow'
-      AND tool IN ('tenant.retired', 'tenant.name_reused');
+const V23: &str = "CREATE INDEX tenant_audit_admin_idx ON tenant_audit (tenant, tool, seq)
+    WHERE kind = 'admin' AND decision = 'allow';
 CREATE INDEX checkpoint_deliveries_default_idx ON checkpoint_deliveries (sink, kind, seq, id)
     WHERE chain IS NULL;
 CREATE INDEX checkpoint_deliveries_chain_idx ON checkpoint_deliveries (chain, sink, kind, seq, id)
@@ -2022,8 +2024,8 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         description: "indexes for many tenants: the newest deliveries of a chain \
                       (`checkpoint_deliveries_default_idx` and \
                       `checkpoint_deliveries_chain_idx`, in place of \
-                      `checkpoint_deliveries_newest_idx`) and the records that retired a \
-                      tenant's name or served it again (`tenant_audit_names_idx`); no row is \
+                      `checkpoint_deliveries_newest_idx`) and the allowed admin records of a \
+                      tenant's chain by tool (`tenant_audit_admin_idx`); no row is \
                       written",
         // A build of version 22 would run on this schema as it is. The step has a number of
         // its own as every step does, so the two builds never write one schema side by side.

@@ -1546,9 +1546,17 @@ pub(crate) async fn judge_before_keys(
                         due(name, &t, k).then(|| (t, k.checkpoint_keys.clone()))
                     })
                     .collect();
+                // Unjudged until its outcome says otherwise: a tenant asked for never goes on
+                // without one.
+                let nothing = || {
+                    Err(attenuo_audit::RollbackVerdict::Unavailable(
+                        "nothing was judged".into(),
+                    ))
+                };
                 let names: Vec<String> = asked.iter().map(|(t, _)| t.as_str().into()).collect();
                 let mut verdicts: BTreeMap<String, _> =
-                    names.into_iter().zip(check.judge_tenants(asked)).collect();
+                    names.iter().map(|n| (n.clone(), nothing())).collect();
+                verdicts.extend(names.into_iter().zip(check.judge_tenants(asked)));
                 read.into_iter()
                     .map(|(name, (url, keys))| {
                         let keys = keys.and_then(|k| match verdicts.remove(&name) {

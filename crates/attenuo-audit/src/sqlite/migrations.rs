@@ -265,10 +265,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 23,
-        description: "an index of the records that retired a tenant's name or served it again \
-                      (`tenant_audit_names_idx`), as on Postgres, whose step also indexes the \
+        description: "an index of the allowed admin records of a tenant's chain by tool \
+                      (`tenant_audit_admin_idx`), as on Postgres, whose step also indexes the \
                       deliveries of a chain (SQLite keeps no such table); no row is written",
-        apply: v23_names_index,
+        apply: v23_admin_index,
     },
 ];
 
@@ -1233,14 +1233,16 @@ fn v22_console_accounts(conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
-/// Migration 23: `tenant_audit_names_idx`, the records that retired a tenant's name or served
-/// it again ([`crate::names`]). Most chains have none, and a read of the last one went through
-/// the whole chain to find that out. An append of any other record does not touch the index.
-fn v23_names_index(conn: &Connection) -> Result<(), AuditError> {
+/// Migration 23: `tenant_audit_admin_idx`, the allowed admin records of each tenant's chain by
+/// tool, for the read of the last one that retired a tenant's name or served it again
+/// ([`crate::names`]): most chains have none, and without the index a read finds that out only
+/// at the end of the chain. The tool is that of the column, which in a sealed chain is a keyed
+/// tag. An append of any other record does not touch the index. No statement uses it yet; one
+/// that shall must name both conditions as they stand here.
+fn v23_admin_index(conn: &Connection) -> Result<(), AuditError> {
     conn.execute_batch(
-        "CREATE INDEX tenant_audit_names_idx ON tenant_audit(tenant, tool, seq)
-             WHERE kind = 'admin' AND decision = 'allow'
-               AND tool IN ('tenant.retired', 'tenant.name_reused');",
+        "CREATE INDEX tenant_audit_admin_idx ON tenant_audit(tenant, tool, seq)
+             WHERE kind = 'admin' AND decision = 'allow';",
     )?;
     Ok(())
 }
@@ -1295,7 +1297,7 @@ pub(super) fn check_reader_version(conn: &Connection, reader: u32) -> Result<(),
 #[cfg(any(test, feature = "testing"))]
 macro_rules! undo_console_accounts {
     () => {
-        "DROP INDEX tenant_audit_names_idx; \
+        "DROP INDEX tenant_audit_admin_idx; \
          DROP TABLE console_scim_state; DROP TABLE console_group_members; \
          DROP TABLE console_groups; DROP TABLE console_accounts; \
          DROP INDEX console_sessions_account_idx; \
