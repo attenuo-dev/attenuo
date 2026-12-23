@@ -335,6 +335,21 @@ fn a_pending_row_goes_only_with_its_record_in_the_chain() {
     assert!(log.verify_chain().unwrap().ok);
 }
 
+/// First statement of every batch of this binary that runs the role script: an advisory lock
+/// held to the end of the batch's transaction. The tests run at once, and on a new cluster
+/// several of them find no roles; without the lock two runs of the script could each find a
+/// role missing and both create it. Roles belong to the whole cluster, so the key is a fixed
+/// number, the one the conformance suite takes for the same script.
+const ROLE_SCRIPT_LOCK: &str = "SELECT pg_advisory_xact_lock(4174410012);";
+
+/// Run the role script `script` on `admin`, one run at a time on the cluster.
+pub(crate) fn run_role_script(
+    admin: &attenuo_audit::PostgresLeaseStore,
+    script: &str,
+) -> Result<(), AuditError> {
+    admin.execute_batch(&format!("{ROLE_SCRIPT_LOCK} {script}"))
+}
+
 /// Whether the roles of `roles.sql` exist (made here on a throwaway cluster); `false` after
 /// saying why `test` is skipped.
 pub(crate) fn roles_ready(test: &str, config: &attenuo_audit::PostgresConfig) -> bool {
@@ -350,7 +365,7 @@ pub(crate) fn roles_ready(test: &str, config: &attenuo_audit::PostgresConfig) ->
         return true;
     }
     if std::env::var("ATTENUO_TEST_POSTGRES_THROWAWAY").as_deref() == Ok("1") {
-        probe.admin.execute_batch(ROLES_SQL).unwrap();
+        run_role_script(&probe.admin, ROLES_SQL).unwrap();
         return true;
     }
     eprintln!(

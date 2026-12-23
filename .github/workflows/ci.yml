@@ -266,6 +266,13 @@ jobs:
           done
           echo "ATTENUO_TEST_PGBOUNCER_URL=postgres://attenuo@127.0.0.1:6433/attenuo_tx" >> "$GITHUB_ENV"
           echo "ATTENUO_TEST_PGBOUNCER_SESSION_URL=postgres://attenuo@127.0.0.1:6433/attenuo_session" >> "$GITHUB_ENV"
+      # The roles of the cluster, made before the tests of the next step start: those run at
+      # once on a cluster that has just been made, and many of them need the roles. As one
+      # transaction, the way the tests run the script.
+      - name: Create the store's roles
+        run: >-
+          psql -v ON_ERROR_STOP=1 --single-transaction -h localhost -U attenuo -d attenuo_test
+          -f crates/attenuo-audit/src/postgres/roles.sql
       - run: cargo test -p attenuo-audit --features postgres --test postgres --locked
       # Sizes of the messages a Postgres store signs; needs no database.
       - run: cargo test -p attenuo-audit --features postgres --test signed_message_sizes --locked
