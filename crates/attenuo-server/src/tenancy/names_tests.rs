@@ -981,10 +981,19 @@ async fn a_reused_names_key_that_hangs_holds_no_reload() {
     let spec = s.state.tenants().others().entries["beta"].spec.clone();
     let held_beta = hold_own_keys(&s.state, "beta");
     let tenancy = Arc::clone(s.state.tenancy().unwrap());
-    let unread = tokio::task::block_in_place(|| {
-        crate::tenancy::names::own_keys_of(&s.state, &tenancy, &spec.unwrap()).unwrap_err()
-    });
-    assert!(unread.retry, "{}", unread.why);
+    let spec = spec.unwrap();
+    // Two reads that hang are all there are of one name: the next is refused at once.
+    for why in [
+        "not done within 0.3 s",
+        "not done within 0.3 s",
+        "2 earlier reads have not ended",
+    ] {
+        let unread = tokio::task::block_in_place(|| {
+            crate::tenancy::names::own_keys_of(&s.state, &tenancy, &spec).unwrap_err()
+        });
+        assert!(unread.retry, "{}", unread.why);
+        assert!(unread.why.contains(why), "{}", unread.why);
+    }
     drop(held_beta);
     drop(release);
     s.reload().await;

@@ -36,13 +36,10 @@ use std::sync::Arc;
 
 use axum::extract::{Request, State};
 use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::Router;
 
 use super::routes::{dispatch, Inner};
-use crate::error::ApiError;
-use crate::operators::AdminIdentity;
 use crate::state::AppState;
-use crate::tenant::TenantCtx;
 
 /// The outer templates of the tenants' admin routes, each to [`dispatch`] with [`handlers`].
 pub(crate) fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
@@ -97,32 +94,11 @@ pub(crate) fn routes_to(handlers: Router) -> Router<Arc<AppState>> {
         ))
 }
 
-/// `POST /t/{tenant}/admin/keys/reload` ([`key_reload::reload_own_keys`]), within
-/// `[limits] tenant_keys_reloads_per_minute`. A handler, so it runs once the gate in front of
-/// it let the caller in as an admin of the tenant: a request without a credential, or not
-/// allowed, uses up nothing. The admin API and the console both mount this one.
-///
-/// # Errors
-///
-/// As [`crate::limits::Limits::admit_keys_reload`] and [`key_reload::reload_own_keys`].
-///
-/// [`key_reload::reload_own_keys`]: crate::tenancy::key_reload::reload_own_keys
-pub(crate) async fn reload_own_keys(
-    state: State<Arc<AppState>>,
-    tenant: TenantCtx,
-    who: Extension<AdminIdentity>,
-    body: crate::routes::extract::Body,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let now = std::time::Instant::now();
-    state.limits.admit_keys_reload(tenant.id(), now)?;
-    crate::tenancy::key_reload::reload_own_keys(state, tenant, who, body).await
-}
-
 /// The router of the tenants' admin handlers at their unprefixed paths, which [`dispatch`]
 /// calls with the tenant in the request. Any other path is `404` with an empty body.
 fn handlers(state: &Arc<AppState>) -> Router {
     use crate::routes::{admin, approvals, policies};
-    use crate::tenancy::{policy_reload, readiness};
+    use crate::tenancy::{key_reload, policy_reload, readiness};
 
     Router::new()
         .route("/admin/whoami", get(admin::whoami))
@@ -149,7 +125,7 @@ fn handlers(state: &Arc<AppState>) -> Router {
             "/admin/policies/reload",
             post(policy_reload::reload_own_policies),
         )
-        .route("/admin/keys/reload", post(reload_own_keys))
+        .route("/admin/keys/reload", post(key_reload::reload_own_keys))
         .route("/admin/approvals", get(approvals::admin_list))
         .route(
             "/admin/approvals/{id}",

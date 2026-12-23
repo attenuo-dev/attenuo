@@ -42,7 +42,7 @@
 //! keys in force stay (a tenant with none still has none), the lock is free again, and what the
 //! read gives later is dropped.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -55,7 +55,9 @@ use time::OffsetDateTime;
 
 use crate::error::ApiError;
 use crate::issuer_keys::IssuerKeys;
+use crate::limits::TenantReload;
 use crate::operators::AdminIdentity;
+use crate::reload_reads::NotRead;
 use crate::state::AppState;
 use crate::tenancy::imports::{Imports, NotTaken, Unwritten};
 use crate::tenancy::keys::{
@@ -94,17 +96,21 @@ pub struct TenantKeysReloadBody {
 /// `POST /t/{tenant}/admin/keys/reload` (role `admin`, a tenant route, mounted only with
 /// tenancy on; ADR-0039 sections 3 and 4): [`reload_tenant_keys`] for the tenant of the
 /// request's context, which the dispatch of the tenant routes resolved from the path. The body
-/// is empty or a [`TenantKeysReloadBody`].
+/// is empty or a [`TenantKeysReloadBody`]. The gate in front of it let the caller in as an admin
+/// of the tenant, so only such a request counts against `[limits] tenant_reloads_per_minute`,
+/// before anything else: the admin API and the console both mount this handler.
 ///
 /// # Errors
 ///
-/// 400 `invalid_request` for a body that is not the expected JSON; as [`reload_tenant_keys`].
+/// As [`crate::limits::Limits::admit_reload`] (not recorded); 400 `invalid_request` for a body that is not the expected JSON; as [`reload_tenant_keys`].
 pub(crate) async fn reload_own_keys(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     tenant: crate::tenant::TenantCtx,
     axum::Extension(who): axum::Extension<AdminIdentity>,
     crate::routes::extract::Body(body): crate::routes::extract::Body,
 ) -> Result<axum::Json<Value>, ApiError> {
+    let (reload, now) = (TenantReload::Keys, std::time::Instant::now());
+    state.limits.admit_reload(tenant.id(), reload, now)?;
     let opts: TenantKeysReloadBody = if body.is_empty() {
         TenantKeysReloadBody::default()
     } else {
@@ -221,7 +227,7 @@ async fn keyless_claims(
     }
     let platform = platform_kids(state);
     let (read, late) =
-        read_keys_noting_late(state, tenancy, specs, Missing::Claim, &BTreeSet::new()).await;
+        read_keys_noting_late(state, tenancy, specs, KeyReads::Claims, &BTreeSet::new()).await;
     if let Some(name) = late.first() {
         // A tenants reload could read it and find a claim: no claim is left out for being
         // slow. The other tenant is not named to this tenant's admin.
@@ -1368,18 +1374,53 @@ pub(crate) async fn read_reloaded_keys<T: Send + 'static>(
     })
 }
 
-/// Read the keys of the tenants of `specs` (a missing key answered as `missing` says), with no lock
-/// held, at most [`KEY_READS_AT_ONCE`] at a time, each within [`KEY_READ_DEADLINE`] and all
-/// within [`KEY_READS_TOTAL`]. A tenant whose read is late gets an error (it fails closed),
-/// logged and counted (`tenant_key_reads_late_total`). A read that is late goes on on its
-/// thread; what it reads is not used.
+/// What the keys of many tenants are read for ([`read_keys_noting_late`]). The reads of each
+/// that have not ended count apart ([`crate::reload_reads`]).
+#[derive(Debug, Clone, Copy)]
+enum KeyReads {
+    /// The keys reload of another tenant, for its claims ([`keyless_claims`]).
+    Claims,
+    /// A tenants reload, for the tenants that have none ([`read_first_keys`]).
+    First,
+    /// A takeover ([`reread_for_takeover`]).
+    Takeover,
+}
+
+impl KeyReads {
+    /// The name of the read of the keys of the tenant `name`.
+    fn of(self, name: &str) -> String {
+        match self {
+            Self::Claims => crate::reload_reads::claimed_keys_of(name),
+            Self::First => crate::reload_reads::first_keys_of(name),
+            Self::Takeover => crate::reload_reads::takeover_keys_of(name),
+        }
+    }
+
+    /// What a missing signing key answers.
+    fn missing(self) -> Missing {
+        match self {
+            Self::Claims => Missing::Claim,
+            Self::First => Missing::Make,
+            Self::Takeover => Missing::Fail,
+        }
+    }
+}
+
+/// Read the keys of the tenants of `specs` for a takeover (a missing key is an error), with no
+/// keyring lock held, at most [`KEY_READS_AT_ONCE`] at a time, each within
+/// [`KEY_READ_DEADLINE`] and all within [`KEY_READS_TOTAL`]. A tenant whose read is late gets an
+/// error (it fails closed), logged and counted (`tenant_key_reads_late_total`). A read that is
+/// late goes on on its thread; what it reads is not used.
+///
+/// Two late reads of one tenant's keys and 64 of all may go on; a further one is not run and
+/// counts as late. So the tenants whose earlier reads have not ended are read last: the others
+/// have their keys before those use up what is left of the reads and of the time.
 pub(crate) async fn read_keys(
     state: &Arc<AppState>,
     tenancy: &Arc<crate::tenancy::Tenancy>,
     specs: Vec<Arc<crate::tenancy::spec::TenantSpec>>,
-    missing: Missing,
 ) -> BTreeMap<String, KeyRead> {
-    read_keys_noting_late(state, tenancy, specs, missing, &BTreeSet::new())
+    read_keys_noting_late(state, tenancy, specs, KeyReads::Takeover, &BTreeSet::new())
         .await
         .0
 }
@@ -1394,18 +1435,18 @@ pub(crate) async fn read_first_keys(
     specs: Vec<Arc<crate::tenancy::spec::TenantSpec>>,
     never_make: &BTreeSet<String>,
 ) -> BTreeMap<String, KeyRead> {
-    read_keys_noting_late(state, tenancy, specs, Missing::Make, never_make)
+    read_keys_noting_late(state, tenancy, specs, KeyReads::First, never_make)
         .await
         .0
 }
 
-/// [`read_keys`], with the tenants whose read was late; the tenants of `never_make` are read
-/// with [`Missing::Fail`] whatever `missing` says.
+/// [`read_keys`] for `reads_for`, with the tenants whose read was late; the tenants of `never_make`
+/// are read with [`Missing::Fail`] whatever `reads_for` says.
 async fn read_keys_noting_late(
     state: &Arc<AppState>,
     tenancy: &Arc<crate::tenancy::Tenancy>,
-    specs: Vec<Arc<crate::tenancy::spec::TenantSpec>>,
-    missing: Missing,
+    mut specs: Vec<Arc<crate::tenancy::spec::TenantSpec>>,
+    reads_for: KeyReads,
     never_make: &BTreeSet<String>,
 ) -> (BTreeMap<String, KeyRead>, BTreeSet<String>) {
     #[cfg(not(test))]
@@ -1428,15 +1469,10 @@ async fn read_keys_noting_late(
     let mut out: BTreeMap<String, KeyRead> = BTreeMap::new();
     let mut pending: BTreeSet<String> = BTreeSet::new();
     let mut was_late: BTreeSet<String> = BTreeSet::new();
-    let permits = Arc::new(tokio::sync::Semaphore::new(KEY_READS_AT_ONCE));
-    let mut reads = tokio::task::JoinSet::new();
+    specs.sort_by_cached_key(|s| state.reload_reads.unended(&reads_for.of(s.id.as_str())));
+    let mut waiting = VecDeque::new();
     for spec in specs {
         let name = spec.id.as_str().to_owned();
-        let missing = if never_make.contains(&name) {
-            Missing::Fail
-        } else {
-            missing
-        };
         let url = crate::tenancy::keys::issuer_config(tenancy.platform(), &spec)
             .map(|c| c.issuer)
             .unwrap_or_default();
@@ -1452,61 +1488,67 @@ async fn read_keys_noting_late(
             ),
         );
         pending.insert(name.clone());
-        let (state, tenancy, permits) =
-            (Arc::clone(state), Arc::clone(tenancy), Arc::clone(&permits));
-        reads.spawn(async move {
-            let _permit = permits.acquire_owned().await;
-            #[cfg(test)]
-            let hook = tenancy
-                .before_key_read
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let reading = name.clone();
-            let read = tokio::time::timeout(
-                deadline,
-                state.blocking(move |s| {
-                    #[cfg(test)]
-                    if let Some(h) = hook {
-                        h(&reading);
-                    }
-                    #[cfg(not(test))]
-                    let _ = &reading;
-                    crate::tenancy::keys::read_key(
-                        tenancy.key_source(),
-                        tenancy.platform(),
-                        &spec,
-                        &s.metrics,
-                        missing,
-                    )
-                }),
-            )
-            .await;
-            (name, url, read)
-        });
+        waiting.push_back((name, url, spec));
     }
+    let mut reads = tokio::task::JoinSet::new();
     let until = tokio::time::Instant::now() + total;
     loop {
+        while reads.len() < KEY_READS_AT_ONCE {
+            let Some((name, url, spec)) = waiting.pop_front() else {
+                break;
+            };
+            let missing = if never_make.contains(&name) {
+                Missing::Fail
+            } else {
+                reads_for.missing()
+            };
+            let (state, tenancy) = (Arc::clone(state), Arc::clone(tenancy));
+            reads.spawn(async move {
+                #[cfg(test)]
+                let hook = tenancy
+                    .before_key_read
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                #[cfg(test)]
+                let reading = name.clone();
+                let reader = Arc::clone(&state);
+                let read = async move {
+                    let read = move |s: &AppState| {
+                        #[cfg(test)]
+                        if let Some(h) = hook {
+                            h(&reading);
+                        }
+                        let (from, platform) = (tenancy.key_source(), tenancy.platform());
+                        crate::tenancy::keys::read_key(from, platform, &spec, &s.metrics, missing)
+                    };
+                    reader.blocking(read).await
+                };
+                let what = reads_for.of(&name);
+                let read = state.reload_reads.try_within(&what, deadline, read).await;
+                (name, url, read)
+            });
+        }
         match tokio::time::timeout_at(until, reads.join_next()).await {
             Ok(Some(Ok((name, url, read)))) => {
                 pending.remove(&name);
-                let read = read.unwrap_or_else(|_| {
+                let read = read.unwrap_or_else(|not| {
                     was_late.insert(name.clone());
                     tracing::warn!(
                         tenant = %name,
                         deadline_ms = deadline.as_millis(),
+                        reason = %not,
                         "a tenant's key was not read within its deadline: it has no keys and \
                          fails closed until its keys reload"
                     );
                     state.metrics.tenant_key_read_late();
-                    (
-                        url,
-                        late(format!(
-                            "its key was not read within {} ms; it has no keys until its keys \
-                             reload",
-                            deadline.as_millis()
-                        )),
-                    )
+                    let why = match not {
+                        NotRead::Late(_) => format!("within {} ms", deadline.as_millis()),
+                        NotRead::Refused(why) => format!("({why})"),
+                    };
+                    let why =
+                        format!("its key was not read {why}; it has no keys until its keys reload");
+                    (url, late(why))
                 });
                 out.insert(name, read);
             }
@@ -1766,7 +1808,7 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
                 .and_then(|e| e.spec.clone())
         })
         .collect();
-    let read = read_keys(state, &tenancy, specs, Missing::Fail).await;
+    let read = read_keys(state, &tenancy, specs).await;
     // A tenant whose chain the takeover's full check did not judge under the keys read (it
     // had none, they changed since, or the check held it) is judged under them before they
     // go in force.

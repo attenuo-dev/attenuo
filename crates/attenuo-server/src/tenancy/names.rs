@@ -832,7 +832,7 @@ fn own_keys_within(
     );
     let reading = spec.clone();
     let read = s.reload_reads.within_blocking(
-        &format!("the keys of tenant `{}`", spec.id),
+        &crate::reload_reads::named_keys_of(spec.id.as_str()),
         left.min(crate::tenancy::reads::TENANT_READ_LIMIT),
         move || {
             #[cfg(test)]

@@ -2022,8 +2022,8 @@ async fn a_guard_reload_does_not_judge_files_that_changed() {
 }
 
 /// Each read of a tenant's policy reload has the limit: one that does not end answers
-/// `server_error` (the server log says what was not read), is recorded as a `deny` in the tenant's chain,
-/// and leaves the tenant's engine and the lock as they were.
+/// `503 tenant_files_not_read` with `Retry-After`, is recorded as a `deny` in the tenant's
+/// chain, and leaves the tenant's engine and the lock as they were.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenants_policy_reload_whose_read_hangs_changes_nothing() {
     let f = Fixture::new(None);
@@ -2054,11 +2054,19 @@ async fn a_tenants_policy_reload_whose_read_hangs_changes_nothing() {
             .reload_reads
             .set_limit("tenant `alpha`", std::time::Duration::from_millis(300));
         let err = in_time(reload_tenant(&state, "alpha")).await.unwrap_err();
-        assert_eq!(err.stable_code(), "server_error", "read {held}");
+        assert_eq!(err.stable_code(), "tenant_files_not_read", "read {held}");
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.retry_after, Some(5));
+        assert!(
+            err.detail.contains("not done within 0.3 s") && err.detail.contains("are unchanged"),
+            "{}",
+            err.detail
+        );
         let recorded = records_of(&alpha, crate::tenancy::policy_reload::TOOL);
         assert_eq!(recorded.len(), held + 1, "each refusal is recorded");
         let last = recorded.last().unwrap();
         assert_eq!(last.decision, attenuo_core::Decision::Deny);
+        assert_eq!(last.reason, "tenant_files_not_read");
         assert!(Arc::ptr_eq(&alpha, &tenant(&state, "alpha").await));
         drop(release);
         in_time(state.reload_reads.all_ended()).await;
@@ -2069,6 +2077,57 @@ async fn a_tenants_policy_reload_whose_read_hangs_changes_nothing() {
     let good = format!("{}// changed\n", policy("alpha"));
     std::fs::write(f.policy_file("alpha"), good).unwrap();
     in_time(reload_tenant(&state, "alpha")).await.unwrap();
+}
+
+/// The reads of one policy reload have a limit together: files that answer each read just in
+/// time end the reload by it all the same, with what is in force unchanged, and the lock is
+/// free. The time runs while a read does only, so a set that takes long to check is no reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_reads_of_a_tenants_policy_reload_have_a_limit_together() {
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    let alpha = tenant(&state, "alpha").await;
+    let changed = format!("{}// changed\n", policy("alpha"));
+    std::fs::write(f.policy_file("alpha"), changed).unwrap();
+    let ms = std::time::Duration::from_millis;
+    let (own, together) = (ms(5_000), ms(1_000));
+    state.reload_reads.set_limits(&[
+        ("the files of tenant `alpha`", own),
+        ("every read of a policy reload", together),
+    ]);
+    let began = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&began);
+    let slow: crate::tenancy::TestHook = Arc::new(move |_: &str| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(ms(400));
+    });
+    *state.tenancy().unwrap().before_files_read.lock().unwrap() = Some(slow);
+    let err = in_time(reload_tenant(&state, "alpha")).await.unwrap_err();
+    assert_eq!(err.stable_code(), "tenant_files_not_read", "{}", err.detail);
+    assert!(
+        err.detail
+            .contains("not done within 1 s, the limit for all the reads of one reload"),
+        "{}",
+        err.detail
+    );
+    assert!(began.load(std::sync::atomic::Ordering::SeqCst) <= 3);
+    let recorded = records_of(&alpha, crate::tenancy::policy_reload::TOOL);
+    let last = recorded.last().unwrap();
+    assert_eq!(last.decision, attenuo_core::Decision::Deny);
+    assert_eq!(last.reason, "tenant_files_not_read");
+    assert!(Arc::ptr_eq(&alpha, &tenant(&state, "alpha").await));
+    // The lock the operators reload takes, and the tenants reload.
+    drop(in_time(crate::tenancy::lock_tenants_reload(&state)).await);
+
+    *state.tenancy().unwrap().before_files_read.lock().unwrap() = None;
+    in_time(state.reload_reads.all_ended()).await;
+    before_checks(&state, move |_| std::thread::sleep(together * 2));
+    let answer = in_time(reload_tenant(&state, "alpha")).await.unwrap();
+    assert_eq!(answer["changed"], true, "{answer}");
+    // A policy file that does not parse is read once more after the check.
+    std::fs::write(f.policy_file("alpha"), "permit (").unwrap();
+    let err = in_time(reload_tenant(&state, "alpha")).await.unwrap_err();
+    assert_eq!(err.stable_code(), "policy_invalid", "{}", err.detail);
 }
 
 /// Run `hook` before each check of what a tenant's files gave.

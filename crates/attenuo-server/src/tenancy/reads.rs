@@ -15,7 +15,7 @@
 //! | tenants | the first keys of the tenants added | `key_reload::KEY_READ_DEADLINE` each, `key_reload::KEY_READS_TOTAL` for all | that tenant has no keys, and is named in `without_keys` |
 //! | guard | `[tenancy] guard_policies` | [`TENANT_READ_LIMIT`] | `500 guard_unreadable`: nothing changes |
 //! | guard | each enabled tenant's files, checked with the new guard | as at a tenants reload | that tenant is named in `not_checked`, apart from those the guard does not fit: it is checked when its state is built again, before it serves |
-//! | a tenant's policies | its files | [`TENANT_READ_LIMIT`] each time they are read | `500 server_error`: nothing changes |
+//! | a tenant's policies | its files, up to five times | [`TENANT_READ_LIMIT`] each time, [`POLICY_READS_LIMIT`] for all of one reload | `503 tenant_files_not_read`: nothing changes |
 //! | each of them | the files of the tenants whose notifiers or export sinks changed ([`super::workers`]) | [`TENANT_READ_LIMIT`] each, [`TENANTS_READ_LIMIT`] for all | that tenant keeps the workers it has until the next change |
 //! | operators | the config file | `reload_reads::READ_LIMIT` | `500 config_unreadable`: nothing changes |
 //!
@@ -37,6 +37,15 @@
 //! | a tenant's keys | its key files or its Vault key, under the tenant's lock, which a takeover waits for | `422 key_file_unreadable` (`keys_signer_failed` for a Vault key): the keys in force stay |
 //! | platform keys | the platform chain's, under the lock of that reload | the same |
 //!
+//! Two more read the keys of many tenants, `key_reload::KEY_READS_AT_ONCE` at a time, with
+//! `key_reload::KEY_READ_DEADLINE` for each and `key_reload::KEY_READS_TOTAL` for all: a tenant's
+//! keys reload, the claims of the tenants with no keys (a late one refuses the reload for now),
+//! and a takeover, every tenant's keys (a late one leaves its tenant with none).
+//!
+//! The reads that no reload waits for any more go on, two of one tenant and 64 of all at most,
+//! counted apart for the files and for each use of the keys ([`crate::reload_reads`]). Nothing
+//! else counts with a takeover's reads of keys.
+//!
 //! Not under any of these locks, and with [`TENANT_READ_LIMIT`] too: the files of a tenant whose state is
 //! built for a request ([`super::runtime`]). Late ones fail the build, and the tenant answers
 //! `404 tenant_unknown`.
@@ -57,6 +66,9 @@ pub(crate) const TENANT_READ_LIMIT: Duration = Duration::from_secs(5);
 
 /// The longest a reload waits for the files of all the tenants.
 pub(crate) const TENANTS_READ_LIMIT: Duration = Duration::from_secs(10);
+
+/// The longest a tenant's policy reload waits for all its reads together ([`OneAfterAnother`]).
+pub(crate) const POLICY_READS_LIMIT: Duration = Duration::from_secs(10);
 
 /// How many tenants' files a reload reads at once, so that a few whose files hang do not use
 /// up the time of the others.
@@ -121,6 +133,51 @@ pub(crate) async fn one<T: Send + 'static>(
                 .await
         })
         .await
+}
+
+/// The name of all the reads of one policy reload of a tenant, for a test's limit.
+const EVERY_POLICY_READ: &str = "every read of a policy reload";
+
+/// The reads of one policy reload of a tenant, one after another: each has its own limit
+/// ([`one`]), and all have [`POLICY_READS_LIMIT`] together. That time stands still between two
+/// reads, while what the last one gave is checked.
+pub(crate) struct OneAfterAnother {
+    limit: Duration,
+    left: Duration,
+}
+
+impl OneAfterAnother {
+    pub(crate) fn start(state: &AppState) -> Self {
+        let limit = state
+            .reload_reads
+            .limit(EVERY_POLICY_READ, POLICY_READS_LIMIT);
+        Self { limit, left: limit }
+    }
+
+    /// The next read ([`one`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`one`]; or the time for all is up, before this read or while it was under way.
+    pub(crate) async fn one<T: Send + 'static>(
+        &mut self,
+        state: &Arc<AppState>,
+        what: &str,
+        read: impl FnOnce(&AppState) -> T + Send + 'static,
+    ) -> Result<T, String> {
+        let began = Instant::now();
+        if !self.left.is_zero() {
+            if let Ok(done) = tokio::time::timeout(self.left, one(state, what, read)).await {
+                self.left = self.left.saturating_sub(began.elapsed());
+                return done;
+            }
+            self.left = Duration::ZERO;
+        }
+        Err(format!(
+            "not done within {} s, the limit for all the reads of one reload",
+            self.limit.as_secs_f64()
+        ))
+    }
 }
 
 /// How many tenants' files are checked at once: as many as there are processors to do it.

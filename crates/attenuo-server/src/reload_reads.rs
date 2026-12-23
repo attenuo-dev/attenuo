@@ -7,8 +7,10 @@
 //! fixed time, then answers with an error and frees its lock; what the read gives later is
 //! dropped. The next reload starts a read of its own, up to [`MAX_UNENDED`] of one file, up to
 //! [`MAX_UNENDED_OF_TENANT`] of one tenant's files, and up to [`MAX_UNENDED_TENANTS`] of all the
-//! tenants' files. The keys that the tenants' own keys reloads read are counted apart from
-//! their files, with the same two bounds ([`keys_of_tenant`]).
+//! tenants' files. The keys of tenants are counted apart from their files, with the same two
+//! bounds, and by who asks for them: the tenants' own keys reloads ([`keys_of_tenant`],
+//! [`claimed_keys_of`]), a tenants reload ([`first_keys_of`], [`named_keys_of`]) or a takeover
+//! ([`takeover_keys_of`]).
 //!
 //! The limits are of the reads only: what is made of the bytes (a policy set parsed and
 //! validated, a client list built) takes the processor's time, ends by itself, and is waited
@@ -47,11 +49,18 @@ pub(crate) const CHECK_LIMIT: Duration = Duration::from_secs(20);
 /// same time (keys, operators and agents read the config file).
 pub(crate) const MAX_UNENDED: usize = 8;
 
-/// How many reads of tenants' files may be under way at once, whichever tenants they are of,
-/// for the reloads, as many for the routes, and as many of the keys their own keys reloads
-/// read: a mount that is gone keeps the files of all of them, and the reads have to leave most
-/// of the server's blocking threads (512) to its store.
+/// How many reads of one kind ([`GROUPS`]) may be under way at once, whichever tenants they are
+/// of: a mount that is gone keeps the files or the keys of all of them, and the reads of every
+/// kind together have to leave the store enough of the server's blocking threads.
 pub(crate) const MAX_UNENDED_TENANTS: usize = 64;
+
+/// The blocking threads of the server's runtime (tokio's default), and how many of them are
+/// left to the store when every kind of read has as many that hang as it may. The reads of
+/// [`named_keys_of`] run on threads of their own ([`ReloadReads::within_blocking`]).
+const _: () = {
+    let (threads, left_to_the_store) = (512, 128);
+    assert!((GROUPS.len() - 1) * MAX_UNENDED_TENANTS + left_to_the_store <= threads);
+};
 
 /// How many reads of one tenant's files may be under way at once: a second one is started while
 /// the first hangs, by the reload or the request after it, and then none until one ends, so
@@ -59,18 +68,30 @@ pub(crate) const MAX_UNENDED_TENANTS: usize = 64;
 pub(crate) const MAX_UNENDED_OF_TENANT: usize = 2;
 
 /// How the name of a read of a tenant's files starts, for a reload and for its routes, and the
-/// one of a read of its keys for its own keys reload.
+/// one of a read of its keys: for its own keys reload, for the keys reload of another tenant,
+/// for a tenants reload that has none for it, for a takeover, and for its name.
 const TENANT_FILES: &str = "the files of tenant `";
 const ROUTE_FILES: &str = "the files for the routes of `";
 const RELOADED_KEYS: &str = "the reloaded keys of tenant `";
+const CLAIMED_KEYS: &str = "the claimed keys of tenant `";
+const FIRST_KEYS: &str = "the first keys of tenant `";
+const TAKEOVER_KEYS: &str = "the keys at a takeover of tenant `";
+const NAMED_KEYS: &str = "the keys of tenant `";
 
 /// The reads that are bounded together ([`MAX_UNENDED_TENANTS`]): how their names start, and
 /// what they are called. Each kind is counted apart, so the reads that hang of the one never
 /// refuse the other.
-const GROUPS: [(&str, &str); 3] = [
+const GROUPS: [(&str, &str); 7] = [
     (TENANT_FILES, "tenants' files"),
     (ROUTE_FILES, "tenants' files for their routes"),
     (RELOADED_KEYS, "tenants' keys"),
+    (
+        CLAIMED_KEYS,
+        "tenants' keys for another tenant's keys reload",
+    ),
+    (FIRST_KEYS, "tenants' first keys"),
+    (TAKEOVER_KEYS, "tenants' keys at a takeover"),
+    (NAMED_KEYS, "the keys of tenants' names"),
 ];
 
 /// The name of a read of the platform chain's key for its reload. It has the bound of one file
@@ -90,6 +111,32 @@ pub(crate) fn of_tenant(name: &str) -> String {
 /// serve again: an admin of the tenant could use up the platform's.
 pub(crate) fn keys_of_tenant(name: &str) -> String {
     format!("{RELOADED_KEYS}{name}`")
+}
+
+/// The name of a read of the keys of the tenant `name`, which has none in force, for the keys
+/// reload of another tenant that settles its own against them. The admins of any tenant can
+/// start these, so they count with no read of the platform's.
+pub(crate) fn claimed_keys_of(name: &str) -> String {
+    format!("{CLAIMED_KEYS}{name}`")
+}
+
+/// The name of a read of the first keys of the tenant `name`, for a tenants reload.
+pub(crate) fn first_keys_of(name: &str) -> String {
+    format!("{FIRST_KEYS}{name}`")
+}
+
+/// The name of a read of the keys of the tenant `name` for a takeover, which takes the keys of a
+/// tenant away when it cannot read them. So nothing else counts with these: neither what the
+/// admins of tenants start ([`keys_of_tenant`], [`claimed_keys_of`]) nor the reloads of the
+/// platform's admins ([`first_keys_of`]) can use up the reads of a takeover.
+pub(crate) fn takeover_keys_of(name: &str) -> String {
+    format!("{TAKEOVER_KEYS}{name}`")
+}
+
+/// The name of a read of the keys of the tenant `name` to judge its name or its import by
+/// ([`crate::tenancy::names`]), for a tenants reload or a retire.
+pub(crate) fn named_keys_of(name: &str) -> String {
+    format!("{NAMED_KEYS}{name}`")
 }
 
 /// The name of a read of the files of the tenant `name` for its routes, as the tenants reload
@@ -124,6 +171,24 @@ impl Running {
     }
 }
 
+/// Why there is no result of a read, as text that follows the name of what was read.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NotRead {
+    /// It did not end within this time.
+    Late(Duration),
+    /// It was not run, since earlier ones have not ended, or it was stopped.
+    Refused(String),
+}
+
+impl std::fmt::Display for NotRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Late(limit) => write!(f, "not done within {} s", limit.as_secs_f64()),
+            Self::Refused(why) => f.write_str(why),
+        }
+    }
+}
+
 /// The reads of a server's reloads that have not ended.
 #[derive(Debug, Default)]
 pub(crate) struct ReloadReads {
@@ -148,17 +213,41 @@ impl ReloadReads {
         limit: Duration,
         read: impl Future<Output = T> + Send + 'static,
     ) -> Result<T, String> {
+        let done = self.try_within(what, limit, read).await;
+        done.map_err(|not| not.to_string())
+    }
+
+    /// [`within`](Self::within), for a caller that tells a late read from one that was not run.
+    ///
+    /// # Errors
+    ///
+    /// As [`within`](Self::within).
+    pub(crate) async fn try_within<T: Send + 'static>(
+        &self,
+        what: &str,
+        limit: Duration,
+        read: impl Future<Output = T> + Send + 'static,
+    ) -> Result<T, NotRead> {
         let limit = self.limit(what, limit);
-        let running = self.start(what, || {
+        let started = self.start(what, || {
             let running = tokio::spawn(tracing::Instrument::in_current_span(read));
             (Some(Running::Task(running.abort_handle())), running)
-        })?;
+        });
+        let running = started.map_err(NotRead::Refused)?;
         match tokio::time::timeout(limit, running).await {
             Ok(Ok(read)) => Ok(read),
             Ok(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            Ok(Err(e)) => Err(format!("the read was stopped: {e}")),
-            Err(_) => Err(format!("not done within {} s", limit.as_secs_f64())),
+            Ok(Err(e)) => Err(NotRead::Refused(format!("the read was stopped: {e}"))),
+            Err(_) => Err(NotRead::Late(limit)),
         }
+    }
+
+    /// How many reads of `what` have not ended.
+    pub(crate) fn unended(&self, what: &str) -> usize {
+        let under_way = self.under_way.lock();
+        let under_way = under_way.unwrap_or_else(PoisonError::into_inner);
+        let of_it = under_way.iter().filter(|(w, _)| w == what);
+        of_it.filter(|(_, read)| !read.is_finished()).count()
     }
 
     /// [`within`](Self::within) for a caller on a thread that may block, with no runtime to
@@ -190,9 +279,7 @@ impl ReloadReads {
             return Err(why);
         }
         result.recv_timeout(limit).map_err(|e| match e {
-            std::sync::mpsc::RecvTimeoutError::Timeout => {
-                format!("not done within {} s", limit.as_secs_f64())
-            }
+            std::sync::mpsc::RecvTimeoutError::Timeout => NotRead::Late(limit).to_string(),
             std::sync::mpsc::RecvTimeoutError::Disconnected => "the read was stopped".into(),
         })
     }
@@ -319,35 +406,48 @@ mod tests {
         );
     }
 
-    /// The reads of the keys that the tenants' own keys reloads make are two of one tenant and
-    /// 64 of all; they count with no other read, and the platform chain's with none of them.
+    /// The reads of tenants' keys are two of one tenant and 64 of all for each of what they are
+    /// for; they count with no other read, and the platform chain's with none of them.
     #[tokio::test(start_paused = true)]
-    async fn unended_reads_of_reloaded_keys_are_bounded_apart() {
-        let reads = ReloadReads::default();
-        let hang = async |what: String| {
-            let read = reads.within(&what, READ_LIMIT, std::future::pending::<()>());
-            read.await.unwrap_err()
-        };
-        for i in 0..MAX_UNENDED_TENANTS / MAX_UNENDED_OF_TENANT {
-            for _ in 0..MAX_UNENDED_OF_TENANT {
-                let late = hang(keys_of_tenant(&format!("t{i}"))).await;
-                assert_eq!(late, "not done within 10 s");
+    async fn unended_reads_of_tenants_keys_are_bounded_apart() {
+        type Of = fn(&str) -> String;
+        let kinds: [(Of, &str); 5] = [
+            (keys_of_tenant, "tenants' keys"),
+            (
+                claimed_keys_of,
+                "tenants' keys for another tenant's keys reload",
+            ),
+            (first_keys_of, "tenants' first keys"),
+            (takeover_keys_of, "tenants' keys at a takeover"),
+            (named_keys_of, "the keys of tenants' names"),
+        ];
+        for (at, (of, called)) in kinds.iter().enumerate() {
+            let reads = ReloadReads::default();
+            let hang = async |what: String| {
+                let read = reads.within(&what, READ_LIMIT, std::future::pending::<()>());
+                read.await.unwrap_err()
+            };
+            for i in 0..MAX_UNENDED_TENANTS / MAX_UNENDED_OF_TENANT {
+                for _ in 0..MAX_UNENDED_OF_TENANT {
+                    assert_eq!(hang(of(&format!("t{i}"))).await, "not done within 10 s");
+                }
             }
-        }
-        assert_eq!(
-            hang(keys_of_tenant("t0")).await,
-            "2 earlier reads have not ended"
-        );
-        assert_eq!(
-            hang(keys_of_tenant("new")).await,
-            "64 earlier reads of tenants' keys have not ended"
-        );
-        for other in [
-            of_tenant("t0"),
-            for_routes("t0", None),
-            PLATFORM_KEYS.into(),
-        ] {
-            assert_eq!(reads.within(&other, READ_LIMIT, async { 1 }).await, Ok(1));
+            assert_eq!(reads.unended(&of("t0")), MAX_UNENDED_OF_TENANT);
+            assert_eq!(hang(of("t0")).await, "2 earlier reads have not ended");
+            assert_eq!(
+                hang(of("new")).await,
+                format!("64 earlier reads of {called} have not ended")
+            );
+            let of_keys = kinds.iter().enumerate().filter(|(i, _)| *i != at);
+            let others = of_keys.map(|(_, (of, _))| of("t0"));
+            for other in others.chain([
+                of_tenant("t0"),
+                for_routes("t0", None),
+                PLATFORM_KEYS.into(),
+            ]) {
+                let read = reads.within(&other, READ_LIMIT, async { 1 }).await;
+                assert_eq!(read, Ok(1), "{called}: {other}");
+            }
         }
     }
 

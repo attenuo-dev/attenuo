@@ -1749,6 +1749,59 @@ async fn a_tenant_keys_reload_ends_by_its_limit_when_its_read_hangs() {
     assert_eq!(keys_of(&state, "alpha").issuer.key_id(), next.key_id());
 }
 
+/// Ends the reads that hang on a FIFO at one of these paths when dropped, also in a test that
+/// fails, whose threads would never end: a writer that comes and goes is the end of the file.
+#[cfg(unix)]
+struct EndsReads([PathBuf; 2]);
+
+#[cfg(unix)]
+impl Drop for EndsReads {
+    fn drop(&mut self) {
+        use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
+        for path in &self.0 {
+            if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_fifo()) {
+                let flags = rustix::fs::OFlags::NONBLOCK.bits().cast_signed();
+                let mut writer = std::fs::OpenOptions::new();
+                let _ = writer.write(true).custom_flags(flags).open(path);
+            }
+        }
+    }
+}
+
+/// The same with a file that hangs, not a hook: a FIFO that nothing writes to in the place of
+/// the tenant's `signing.pem`. The next keys reload has the lock and reads the key that is there
+/// by then.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fifo_in_the_place_of_a_tenants_key_ends_its_keys_reload_in_time() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    let old = keys_of(&state, "alpha").issuer.key_id();
+    let next = Issuer::generate(tenant_config(&state, "alpha"));
+    rotate_to(&f, "alpha", &next);
+    let signing = f.key_dir("alpha").join(SIGNING_FILE);
+    std::fs::remove_file(&signing).unwrap();
+    crate::test_mkfifo(&signing);
+    let what = crate::reload_reads::keys_of_tenant("alpha");
+    state.reload_reads.set_limit(&what, SHORT);
+    let hung = f.key_dir("beta").with_extension("fifo");
+    let release = EndsReads([signing.clone(), hung.clone()]);
+    let refused = reload_in_time(&state, "alpha").await.unwrap_err();
+    assert_eq!(refused.stable_code(), "key_file_unreadable");
+    assert_eq!(state.reload_reads.unended(&what), 1);
+    assert_eq!(keys_of(&state, "alpha").issuer.key_id(), old);
+
+    std::fs::rename(&signing, &hung).unwrap();
+    std::fs::write(&signing, next.private_key_pem()).unwrap();
+    state.reload_reads.set_limits(&[]);
+    let answer = reload_in_time(&state, "alpha").await.unwrap();
+    assert_eq!(answer["signing_kid"], json!(next.key_id()), "{answer}");
+
+    drop(release);
+    state.reload_reads.all_ended().await;
+    assert_eq!(keys_of(&state, "alpha").issuer.key_id(), next.key_id());
+}
+
 /// Two reads of a tenant's keys that hang are all it gets: the next keys reload is refused at
 /// once, and starts none. Another tenant's keys reload and the tenants reload, which reads the
 /// same tenant's other files, are not refused for them, nor is a keys reload for the tenant's
@@ -1798,6 +1851,151 @@ async fn key_reads_that_hang_refuse_only_the_same_tenants_keys_reload() {
     let answer = reload_in_time(&state, "alpha").await;
     drop(end);
     answer.unwrap();
+}
+
+/// Hold the first `held` reads of `tenant`'s keys until the answer is dropped, whatever they are
+/// for, with 300 ms for a read of each kind; how many of its reads began.
+fn hold_keys(
+    state: &AppState,
+    tenant: &'static str,
+    held: usize,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let release = crate::tenancy::key_reload::hold_reloaded_keys(state, &[tenant], held, SHORT);
+    let began = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&began);
+    let tenancy = state.tenancy().unwrap();
+    let mut hook = tenancy.before_key_read.lock().unwrap();
+    let hold = hook.take().unwrap();
+    *hook = Some(Arc::new(move |name: &str| {
+        if name == tenant {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        hold(name);
+    }));
+    drop(hook);
+    *tenancy.key_read_deadline.lock().unwrap() = Some(SHORT);
+    (release, began)
+}
+
+fn late_key_reads(state: &AppState) -> String {
+    let text = state.metrics.render();
+    let mut lines = text.lines();
+    let line = lines.find(|l| l.starts_with("attenuo_tenant_key_reads_late_total "));
+    line.unwrap().rsplit(' ').next().unwrap().to_owned()
+}
+
+/// The keys of a tenant with none, which another tenant's keys reload reads to settle its own
+/// against: two such reads that hang are all there are, and the next reload is refused at once
+/// as one that could not read them. Whatever the tenants' own admins left hanging this way, or
+/// with keys reloads of their own tenant, a takeover reads the same keys, and so do a tenants
+/// reload and the tenant's own keys reload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_reads_that_tenants_admins_left_hanging_refuse_no_takeover() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let own = ["alpha", "beta"].map(|t| keys_of(&f.state(), t).issuer.key_id());
+    let file = f.key_dir("beta").join(SIGNING_FILE);
+    let pem = std::fs::read(&file).unwrap();
+    for reader in ["takeover", "tenants reload", "beta's keys reload"] {
+        std::fs::write(&file, "no key").unwrap();
+        let state = f.state();
+        std::fs::write(&file, &pem).unwrap();
+        let (of_beta, began) = hold_keys(&state, "beta", 2);
+        for reads in [1, 2, 2] {
+            let refused = reload_in_time(&state, "alpha").await.unwrap_err();
+            assert_eq!(refused.stable_code(), "tenant_keys_unsettled");
+            assert_eq!(began.load(std::sync::atomic::Ordering::SeqCst), reads);
+        }
+        assert_eq!(late_key_reads(&state), "3");
+        let (of_alpha, _) = hold_keys(&state, "alpha", 2);
+        for _ in 0..2 {
+            let refused = reload_in_time(&state, "alpha").await.unwrap_err();
+            assert_eq!(refused.stable_code(), "key_file_unreadable");
+        }
+        match reader {
+            "takeover" => crate::tenancy::key_reload::reread_for_takeover(&state)
+                .await
+                .unwrap(),
+            "tenants reload" => drop(reload_tenants(&state).await),
+            _ => drop(reload_in_time(&state, "beta").await.unwrap()),
+        }
+        for (tenant, own) in ["alpha", "beta"].into_iter().zip(&own) {
+            let kid = keys_of(&state, tenant).issuer.key_id();
+            assert_eq!(kid, *own, "{tenant}, {reader}");
+        }
+        drop((of_alpha, of_beta));
+        state.reload_reads.all_ended().await;
+    }
+}
+
+/// Two reads of a new tenant's first keys that hang are all that tenants reloads start: the
+/// next one answers as they did, with the tenant in `without_keys`. A takeover reads its keys
+/// all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_key_reads_that_hang_are_bounded_and_refuse_no_takeover() {
+    let f = Fixture::new(&["alpha"]);
+    let state = f.state();
+    f.tenant("beta");
+    let (release, began) = hold_keys(&state, "beta", 2);
+    for reads in [1, 2, 2] {
+        let body = reload_tenants(&state).await;
+        assert!(body["without_keys"].to_string().contains("beta"), "{body}");
+        assert_eq!(began.load(std::sync::atomic::Ordering::SeqCst), reads);
+    }
+    assert_eq!(late_key_reads(&state), "3");
+    let entry = state.tenants().tenant_keys("beta").unwrap();
+    let why = entry.keys().unwrap_err().to_string();
+    assert!(
+        why.contains("its key was not read (2 earlier reads have not ended)"),
+        "{why}"
+    );
+    // A takeover makes no key: beta gets one as its first reload would have made it.
+    std::fs::create_dir_all(f.key_dir("beta")).unwrap();
+    let key = Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    let file = f.key_dir("beta").join(SIGNING_FILE);
+    crate::state::write_private_key(&file, &key.private_key_pem()).unwrap();
+    crate::tenancy::key_reload::reread_for_takeover(&state)
+        .await
+        .unwrap();
+    assert_eq!(keys_of(&state, "beta").issuer.key_id(), key.key_id());
+    drop(release);
+    state.reload_reads.all_ended().await;
+}
+
+/// A takeover reads the keys of the tenants whose earlier reads hang after those of the others,
+/// so they do not use up the reads there may be: with room for one more of 64, the tenant whose
+/// keys answer gets it and keeps its keys. One tenant's hanging reads are two at most.
+#[tokio::test]
+async fn a_takeover_reads_the_keys_that_hung_before_last() {
+    let f = Fixture::new(&["alpha", "beta"]);
+    let state = f.state();
+    let beta = keys_of(&state, "beta").issuer.key_id();
+    for i in 0..crate::reload_reads::MAX_UNENDED_TENANTS - 2 {
+        let what = crate::reload_reads::takeover_keys_of(&format!("gone-{i}"));
+        let hangs = std::future::pending::<()>();
+        let no_time = std::time::Duration::ZERO;
+        let late = state.reload_reads.within(&what, no_time, hangs).await;
+        assert!(late.is_err());
+    }
+    let (release, began) = hold_keys(&state, "alpha", usize::MAX);
+    for _ in 0..3 {
+        crate::tenancy::key_reload::reread_for_takeover(&state)
+            .await
+            .unwrap();
+        assert!(state
+            .tenants()
+            .tenant_keys("alpha")
+            .unwrap()
+            .keys()
+            .is_err());
+        assert_eq!(keys_of(&state, "beta").issuer.key_id(), beta);
+        let began = began.load(std::sync::atomic::Ordering::SeqCst);
+        assert!((1..=2).contains(&began), "{began}");
+    }
+    assert_eq!(late_key_reads(&state), "3");
+    drop(release);
 }
 
 /// A tenant with no keys whose keys reload is late still has none, and nothing the read gives

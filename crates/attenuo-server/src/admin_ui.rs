@@ -480,7 +480,7 @@ fn tenant_reads() -> Router<Arc<AppState>> {
 /// the tenant's writes with `allow_write`, else the selector dry run alone and a 404 for a
 /// decision, as on the unprefixed routes.
 fn tenant_posts(allow_write: bool) -> Router<Arc<AppState>> {
-    use crate::tenancy::{admin_routes, policy_reload};
+    use crate::tenancy::{key_reload, policy_reload};
     if allow_write {
         Router::new()
             .route(
@@ -494,7 +494,7 @@ fn tenant_posts(allow_write: bool) -> Router<Arc<AppState>> {
                 "/admin/policies/reload",
                 post(policy_reload::reload_own_policies),
             )
-            .route("/admin/keys/reload", post(admin_routes::reload_own_keys))
+            .route("/admin/keys/reload", post(key_reload::reload_own_keys))
             .route(
                 "/admin/approvals/{id}",
                 get(approvals::admin_get).post(approvals::admin_decide),
