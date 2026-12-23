@@ -41,9 +41,9 @@
 //! - a write of an account or a group: `console_sessions`, groups, accounts, the state row,
 //!   sessions;
 //! - a change of the join settings: both advisory locks, sign-ins, groups, sessions, and the
-//!   state row last. That is the one place out of the order. It is safe because the state row
-//!   is only ever written under the lock `console_sessions`, which this path holds from its
-//!   start, so no other path waits for a session while it holds that row;
+//!   state row last. That is the one place out of the order. It is safe because a running
+//!   server writes the state row only under the lock `console_sessions`, and this path holds
+//!   that lock from its start: while it runs, no other path can hold the state row;
 //! - a take: one sign-in; a touch, a logout, the undo of a step-up: one session.
 //!
 //! A statement that deletes several sessions of a revocation, an account or everyone comes after

@@ -4,16 +4,16 @@
 //!
 //! Every write is a fenced write transaction that takes the advisory lock `console_sessions`
 //! first, so of two account writes, and of an account write and a callback or a step-up with an
-//! account rule, one runs after the other. Then rows, in the one order that every console path
-//! keeps: groups by id, accounts by id, the state row, sessions by `id_sha256`. The sessions are
-//! locked in that order by a statement of their own and deleted by the next one, because a
-//! `DELETE` takes its rows in an order of its own choice. Two paths that end several sessions do
-//! not take the lock, and they keep the same order: a revocation of one account (sessions) and
-//! [`console_revoke_all`](crate::ConsoleSessionStore::console_revoke_all) (groups, then
-//! sessions). The other paths without it cannot be part of a circle: a touch, a logout, a
-//! step-up without an account rule and the undo of a step-up lock one session row and wait for
-//! nothing after it, and the cleanup of ended rows skips a locked row. A sign-in in progress is
-//! never touched here.
+//! account rule, one runs after the other. Then rows, in the order of `postgres/console.rs`, which
+//! every console path keeps but a change of the join settings: groups by id, accounts by id, the
+//! state row, sessions by `id_sha256`. The sessions are locked in that order by a statement of
+//! their own and deleted by the next one, because a `DELETE` takes its rows in an order of its own
+//! choice. Two paths that end several sessions do not take the lock, and they keep the same order:
+//! a revocation of one account (sessions) and
+//! [`console_revoke_all`](crate::ConsoleSessionStore::console_revoke_all) (groups, then sessions).
+//! The other paths without it cannot be part of a circle: a touch, a logout, a step-up without an
+//! account rule and the undo of a step-up lock one session row and wait for nothing after it, and
+//! the cleanup of ended rows skips a locked row. A sign-in in progress is never touched here.
 
 use std::collections::{BTreeMap, BTreeSet};
 
