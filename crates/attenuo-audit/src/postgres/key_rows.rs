@@ -179,4 +179,44 @@ impl KeyRowsIn for PostgresLeaseStore {
             Ok(n == 1)
         })
     }
+
+    fn values_sealed_at(&self, tenant: &TenantId) -> Result<Option<OffsetDateTime>, AuditError> {
+        self.sealed_since.get_or(tenant, || {
+            let t = tenant.as_str();
+            let at: Option<Option<String>> = self.tenant_snapshot(tenant, |tx| {
+                tx.query_opt(
+                    "SELECT values_sealed_at FROM encryption_state WHERE tenant = $1",
+                    &[&t],
+                )?
+                .map(|r| get(&r, 0))
+                .transpose()
+            })?;
+            at.flatten().as_deref().map(parse_time).transpose()
+        })
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl crate::key_rows::SetValuesSealed for PostgresLeaseStore {
+    fn set_values_sealed_at_for_tests(
+        &self,
+        tenant: &TenantId,
+        at: Option<OffsetDateTime>,
+    ) -> Result<(), AuditError> {
+        let at = at.map(utc_text).transpose()?;
+        let t = tenant.as_str();
+        self.tenant_write(tenant, |tx| {
+            let n = tx.execute(
+                "UPDATE encryption_state SET values_sealed_at = $2 WHERE tenant = $1",
+                &[&t, &at],
+            )?;
+            if n == 0 {
+                tx.execute(
+                    "INSERT INTO encryption_state (tenant, values_sealed_at) VALUES ($1, $2)",
+                    &[&t, &at],
+                )?;
+            }
+            Ok(())
+        })
+    }
 }

@@ -86,6 +86,24 @@
 //!   read from its row is asked for once), then fails that use with [`RingError::NotKept`]
 //!   and keeps its own key: it is as good as before.
 //!
+//! # Column values: keys got ready, then used with no I/O
+//!
+//! A store seals column values under its own lock or inside a transaction, and the key rows
+//! are in that same store, so a seal there may not call the ring's store, chain or KEK. So
+//! the work is in two steps. [`KeyRing::prepare_values`] gets or makes the DEK and the index
+//! key and gives [`ReadyKeys`]; [`KeyRing::seal_value_ready`] and [`KeyRing::tag_ready`] use
+//! them from memory: no I/O and no wait for the lock that makes keys. They fail, and never
+//! ask for a key again, when a key left the cache, was withdrawn or was dropped by a forget
+//! since; the caller then prepares again. The keys got ready are for one operation: a DEK
+//! that reaches its age, or `max_seals_per_dek`, meanwhile still seals for that operation
+//! (never past [`MAX_SEALS_PER_DEK`]), also when its row was retired by then.
+//!
+//! A value looked up by its tag can have been stored under any index key of the tenant, so
+//! [`KeyRing::lookup_tags`] makes one tag under each index key the chain vouches for
+//! ([`ChainCommitments::index_keys`]). The ring keeps their ids once read; ids are only added
+//! (the chain read again, a key of this ring whose record is confirmed, a key read from its
+//! row to seal with), never the keys themselves.
+//!
 //! # The cache's bounds hold for what the ring keeps
 //!
 //! Every key object the ring keeps (sealing DEKs, opened DEKs, index keys) is kept with its
@@ -131,7 +149,7 @@
 //! that does not lead, the insert is refused after that call (plan PR 7 checks leadership
 //! first).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -139,7 +157,7 @@ use std::time::{Duration, Instant};
 
 use attenuo_audit::seal::{
     Cell, Commitment, IndexKey, KeyMaterial, OpenOnlyDek, RecordEnvelope, SealError, SealingDek,
-    ValueEnvelope, MAX_SEALS_PER_DEK,
+    TagField, ValueEnvelope, MAX_SEALS_PER_DEK,
 };
 use attenuo_audit::{AuditError, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn};
 use attenuo_core::{DecisionRecord, TenantId};
@@ -321,6 +339,16 @@ pub trait ChainCommitments: Send + Sync {
         purpose: KeyRowPurpose,
         id: &str,
     ) -> Result<Option<ChainKey>, AuditError>;
+
+    /// The id of every index key the chain of `tenant` vouches for, in any order. A lookup by
+    /// tag covers exactly these, so a key left out would hide the rows stored under it: a key
+    /// whose record a prune took from the chain must still be listed while a row can hold a
+    /// tag made under it.
+    ///
+    /// # Errors
+    ///
+    /// A store fault reading the chain.
+    fn index_keys(&self, tenant: &TenantId) -> Result<Vec<String>, AuditError>;
 }
 
 /// Which key record a [`KeyRecord`] is.
@@ -415,6 +443,36 @@ pub struct SealedValue {
     pub envelope: ValueEnvelope,
 }
 
+/// The keys to seal and tag the values of one operation with, got ready by
+/// [`KeyRing::prepare_values`]. They hold no more than the ring does: a use fails once a
+/// forget or a refusal dropped them, or they left the cache.
+pub struct ReadyKeys {
+    ix: Arc<HeldIndex>,
+    dek: Arc<HeldDek>,
+    generation: u64,
+}
+
+impl fmt::Debug for ReadyKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadyKeys")
+            .field("dek", &self.dek_id())
+            .field("index_key", &self.index_key_id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReadyKeys {
+    /// The id of the DEK.
+    pub fn dek_id(&self) -> &str {
+        self.dek.kept.key.id()
+    }
+
+    /// The id of the index key.
+    pub fn index_key_id(&self) -> &str {
+        self.ix.kept.key.id()
+    }
+}
+
 /// What [`KeyRing::maintain`] did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Maintenance {
@@ -439,8 +497,8 @@ pub enum RingError {
     #[error("the tenant's key was withdrawn ({0})")]
     Withdrawn(WrapErrorKind),
     /// The KEK gave a key back, but it left the cache again before its use, in every attempt
-    /// the ring makes (one for a key read from its row, else two): other keys pushed it out, or the KEK refused another key of the tenant,
-    /// which drops them all from the cache. The ring keeps its own key, and a retry works once
+    /// the ring makes (one for a key read from its row, else two): other keys pushed it out, or the KEK
+    /// refused another key of the tenant, which drops them all from the cache. The ring keeps its own key, and a retry works once
     /// no other key is refused at the same moment.
     #[error("a key left the cache before it could be used")]
     NotKept,
@@ -552,6 +610,12 @@ struct State {
     index: Option<Arc<HeldIndex>>,
     opened: HashMap<(KeyRowPurpose, String), Arc<Kept<OpenKey>>>,
     uses: u64,
+    /// The ids of the index keys known to be in the chain, for lookups by tag. Only added to:
+    /// a key the chain vouches for stays vouched for. Not cleared by a drop of all the keys,
+    /// since it holds none.
+    vouched_index: BTreeSet<String>,
+    /// Whether the chain's own list was read into `vouched_index`.
+    vouched_read: bool,
     /// When making a key last failed, and how ([`MAKE_BACKOFF`]).
     make_failed: Option<(ClockReading, MakeFailure)>,
     /// Sealing DEKs the ring let go of whose rows are not retired yet
@@ -1790,7 +1854,10 @@ impl KeyRing {
                             record: None,
                             recorded: AtomicBool::new(true),
                         });
-                        return if self.install(generation, |st| st.index = Some(held.clone())) {
+                        return if self.install(generation, |st| {
+                            st.vouched_index.insert(row.id.clone());
+                            st.index = Some(held.clone());
+                        }) {
                             Ok(held)
                         } else {
                             Err(RingError::Dropped)
@@ -1951,9 +2018,188 @@ impl KeyRing {
         Err(last)
     }
 
+    /// Get the keys ready to seal and tag the values of one operation with: the DEK and the
+    /// index key as [`KeyRing::seal_record`] gets them, with every call to the KEK and the
+    /// store that takes. The key records not yet confirmed as written come with them, the
+    /// index key's first: they must be in the tenant's chain before a value sealed or tagged
+    /// with these keys is stored.
+    ///
+    /// # Errors
+    ///
+    /// As [`KeyRing::seal_record`]; [`RingError::Seal`] only when a key cannot be made.
+    pub fn prepare_values(&self) -> Result<(ReadyKeys, Vec<KeyRecord>), RingError> {
+        self.retire_deferred();
+        let generation = self.generation();
+        let mut last = RingError::NotKept;
+        for _ in 0..ATTEMPTS {
+            let ix = self.sealing_index(generation)?;
+            let dek = self.sealing_dek(generation)?;
+            let handles = [dek.kept.handle(), ix.kept.handle()];
+            self.before_use();
+            let current = self.cache.with_current(&[&handles[0], &handles[1]], || {
+                self.generation() == generation
+            });
+            match current {
+                Some(true) => {
+                    let records = Self::pending(Some(&ix), &dek);
+                    let ready = ReadyKeys {
+                        ix,
+                        dek,
+                        generation,
+                    };
+                    return Ok((ready, records));
+                }
+                Some(false) => return Err(RingError::Dropped),
+                None => last = self.worth_another_attempt()?,
+            }
+        }
+        Err(last)
+    }
+
+    /// After a key was found not current between its refresh and its use: the error to give
+    /// when no attempt is left, for one that asking for the key again may clear.
+    ///
+    /// # Errors
+    ///
+    /// The error of a KEK out of reach, which another attempt does not clear.
+    fn worth_another_attempt(&self) -> Result<RingError, RingError> {
+        match self.not_current() {
+            e @ RingError::NotKept => Ok(e),
+            e => Err(e),
+        }
+    }
+
+    /// Run `f` while the key under `handle`, held by an operation that started at
+    /// `generation`, is current: in memory only.
+    fn use_ready<R>(
+        &self,
+        handle: &KeyHandle,
+        generation: u64,
+        f: impl FnOnce() -> R,
+    ) -> Result<R, RingError> {
+        self.cache
+            .with_current(&[handle], || (self.generation() == generation).then(f))
+            .ok_or_else(|| match self.live(generation) {
+                Ok(()) => self.not_current(),
+                Err(dropped) => dropped,
+            })?
+            .ok_or(RingError::Dropped)
+    }
+
+    /// Seal `plaintext` for `cell` under the DEK of `ready`, from memory: no call to the KEK
+    /// or the store, and no wait for a key being made. For use under a store's lock or
+    /// inside a transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`RingError::Dropped`], [`RingError::NotKept`] or [`RingError::Unavailable`] when the
+    /// keys got ready may no longer be used (whether the KEK refuses them is for the next
+    /// [`KeyRing::prepare_values`] to find), and [`SealError::UseLimitReached`] when the
+    /// DEK makes no more encryptions: get the keys ready again. [`SealError::WrongTenant`]
+    /// for a cell of another tenant.
+    pub fn seal_value_ready(
+        &self,
+        ready: &ReadyKeys,
+        cell: &Cell<'_>,
+        plaintext: &[u8],
+    ) -> Result<ValueEnvelope, RingError> {
+        let dek = &ready.dek.kept;
+        self.use_ready(&dek.handle(), ready.generation, || {
+            dek.key.seal_value(cell, plaintext)
+        })?
+        .map_err(RingError::Seal)
+    }
+
+    /// The tag of `value` for `field` under the index key of `ready`, from memory as
+    /// [`KeyRing::seal_value_ready`]. The key's id is [`ReadyKeys::index_key_id`].
+    ///
+    /// # Errors
+    ///
+    /// As [`KeyRing::seal_value_ready`], without [`RingError::Seal`].
+    pub fn tag_ready(
+        &self,
+        ready: &ReadyKeys,
+        field: TagField,
+        value: &str,
+    ) -> Result<String, RingError> {
+        let ix = &ready.ix.kept;
+        self.use_ready(&ix.handle(), ready.generation, || ix.key.tag(field, value))
+    }
+
+    /// The tag of `value` for `field` under the index key `ix`, from the ring or its row, as
+    /// [`KeyRing::open_record`] has it.
+    ///
+    /// # Errors
+    ///
+    /// As [`KeyRing::open_record`], without [`RingError::Seal`].
+    pub fn tag_under(&self, ix: &str, field: TagField, value: &str) -> Result<String, RingError> {
+        self.tag_at(ix, field, value, self.generation())
+    }
+
+    fn tag_at(
+        &self,
+        ix: &str,
+        field: TagField,
+        value: &str,
+        generation: u64,
+    ) -> Result<String, RingError> {
+        let mut last = RingError::NotKept;
+        for _ in 0..ATTEMPTS {
+            let held = self.index_for_open(ix, generation)?;
+            let Some(key) = held.key() else {
+                return Err(RingError::WrongPurpose(ix.to_owned()));
+            };
+            let handle = held.handle();
+            self.before_use();
+            let out = self.cache.with_current(&[&handle], || {
+                (self.generation() == generation).then(|| key.tag(field, value))
+            });
+            match out {
+                Some(Some(tag)) => return Ok(tag),
+                Some(None) => return Err(RingError::Dropped),
+                None => last = self.worth_another_attempt()?,
+            }
+        }
+        Err(last)
+    }
+
+    /// The tag of `value` for `field` under each index key the tenant's chain vouches for:
+    /// what a stored tag of `value` can be. With `fresh` the chain's list is read again;
+    /// without, the ids kept in memory are used, which hold every index key this ring sealed
+    /// values with and may miss one another process made since. A row whose key no chain
+    /// record vouches for has no part in it.
+    ///
+    /// # Errors
+    ///
+    /// As [`KeyRing::open_record`], without [`RingError::Seal`], for any one of the keys: a
+    /// key that cannot be used is never left out of the answer.
+    pub fn lookup_tags(
+        &self,
+        field: TagField,
+        value: &str,
+        fresh: bool,
+    ) -> Result<Vec<String>, RingError> {
+        let generation = self.generation();
+        let read = fresh || !self.state().vouched_read;
+        let listed = if read {
+            self.chain.index_keys(&self.tenant)?
+        } else {
+            Vec::new()
+        };
+        let ids = {
+            let mut st = self.state();
+            st.vouched_index.extend(listed);
+            st.vouched_read |= read;
+            st.vouched_index.clone()
+        };
+        ids.iter()
+            .map(|ix| self.tag_at(ix, field, value, generation))
+            .collect()
+    }
+
     /// The caller wrote `records` (in a batch that committed): they are not handed out again.
     pub fn confirm_recorded(&self, records: &[KeyRecord]) {
-        let st = self.state();
+        let mut st = self.state();
         for r in records {
             match r.event {
                 KeyEvent::DekCreated => {
@@ -1964,6 +2210,8 @@ impl KeyRing {
                     }
                 }
                 KeyEvent::IndexKeyCreated => {
+                    // Also when the ring let the key go since: values may be stored under it.
+                    st.vouched_index.insert(r.key_id.clone());
                     if let Some(ix) = &st.index {
                         if ix.record.as_ref() == Some(r) {
                             ix.recorded.store(true, Ordering::SeqCst);
@@ -2220,6 +2468,12 @@ impl KeyRing {
     #[cfg(test)]
     pub(crate) fn drop_all_for_tests(&self) {
         self.drop_all();
+    }
+
+    /// Test only: hold the lock that a key is made under.
+    #[cfg(test)]
+    pub(crate) fn hold_making_for_tests(&self) -> MutexGuard<'_, ()> {
+        lock(&self.making)
     }
 
     /// Test only: what the ring holds.

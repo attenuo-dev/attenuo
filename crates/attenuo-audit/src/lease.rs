@@ -2992,6 +2992,21 @@ impl crate::key_rows::KeyRowsIn for MemoryLeaseStore {
     ) -> Result<bool, AuditError> {
         self.key_rows.retire_spare_row(tenant, id, at)
     }
+
+    fn values_sealed_at(&self, tenant: &TenantId) -> Result<Option<OffsetDateTime>, AuditError> {
+        self.key_rows.values_sealed_at(tenant)
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl crate::key_rows::SetValuesSealed for MemoryLeaseStore {
+    fn set_values_sealed_at_for_tests(
+        &self,
+        tenant: &TenantId,
+        at: Option<OffsetDateTime>,
+    ) -> Result<(), AuditError> {
+        self.key_rows.set_values_sealed_at_for_tests(tenant, at)
+    }
 }
 
 impl crate::console::ConsoleSessionStore for MemoryLeaseStore {

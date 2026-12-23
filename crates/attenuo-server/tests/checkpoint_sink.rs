@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use attenuo_audit::{cross_check, parse_export, parse_shipped, ShippedCheckpoint};
-use attenuo_proxy::testing::{spawn_router, Spawned};
+use attenuo_proxy::testing::{refused_addr, spawn_router, Spawned};
 use attenuo_server::config::{SinkKind, SinkSection};
 use attenuo_server::{AppState, Config};
 use axum::body::Bytes;
@@ -215,9 +215,8 @@ async fn webhook_sink_ships_each_checkpoint_with_retries_sr21() {
 #[tokio::test]
 async fn a_failing_sink_degrades_readyz_and_counts_drops_sr21() {
     // Nothing listens here: every delivery fails.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/hook", closed.local_addr().unwrap());
-    drop(closed);
+    let closed = refused_addr();
+    let url = closed.url("/hook");
     let make = |fail_readiness: bool| {
         let mut sink = fast(SinkSection::new(SinkKind::Webhook));
         sink.url = Some(url.clone());
