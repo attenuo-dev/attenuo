@@ -50,11 +50,12 @@ pub struct Pkcs11SignerSection {
     /// listed, or the start and the reload are refused. Required and not empty. The module is
     /// not trusted to say which key is the issuer's.
     pub expected_kids: Vec<String>,
-    /// How long one signature may take, in milliseconds (default 1000).
+    /// How long one signature may take, in milliseconds (default 1000), the wait for a session
+    /// included.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     /// How many times one signature is asked for when the HSM cannot be reached or does not
-    /// answer in time (default 2: one retry).
+    /// answer in time (default 2: one retry). A session that was lost costs an attempt.
     #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
     /// How many signatures this server asks the HSM for each second, retries included (at
@@ -63,7 +64,7 @@ pub struct Pkcs11SignerSection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_signatures_per_second: Option<u32>,
     /// How many sessions sign at the same time, each on a thread of its own (default 4, at
-    /// most 32).
+    /// most 32). With two or more, tokens use all but one, which is kept for the audit log.
     #[serde(default = "default_max_sessions")]
     pub max_sessions: u32,
     /// The longest message the HSM signs, in bytes, when it has such a limit (at least 1024).

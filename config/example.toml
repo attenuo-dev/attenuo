@@ -116,7 +116,7 @@ private_key_pem_path = "data/issuer.pem"
 # expected_kids = ["<kid of the key>"]     # required; [] refuses to start and names the kid
 # timeout_ms = 1000                        # timeout_ms x max_attempts + pauses <= 2500 ms
 # max_attempts = 2
-# max_sessions = 4                         # 1 to 32
+# max_sessions = 4                         # 1 to 32; tokens use all but one, kept for the audit log
 # # max_signatures_per_second = 50         # at least 5; a fifth is kept for the audit log; default none
 # # max_message_bytes = 16000              # only for an HSM with a limit; default none
 
