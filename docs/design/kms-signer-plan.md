@@ -19,7 +19,7 @@ Section 1 lists what the work touches, read from the code. Section 2 lists the r
 | Checkpoint keys, audit `kid` check | `IssuerKeys::checkpoint_keys`, `check_external_audit_kids` (skips file keys) | The audit key set; key history for every source (PR 4) |
 | JWKS | `IssuerKeys::jwks`, from the snapshot | Plus delegated keys from the store (PR 3) |
 | SigV4, S3 credentials | `sink.rs` (`sigv4_authorization`; `S3Deliver::from_config`) | `cloud/aws/sigv4.rs`, `cloud/aws/creds.rs` (PR 5) |
-| Tenant keys | `tenancy/keys.rs`: section cloned, one client, thread and window per tenant | Per-tenant rate shares in the limiter (PR 2b); shared provider, and the limiter wired to the tenants (PR 9a, PR 9b) |
+| Tenant keys | `tenancy/keys.rs`: section cloned, one client, thread and window per tenant | Per-tenant rate shares in the limiter (PR 2b); the limiter wired to the tenants (PR 2c); shared provider (PR 9a, PR 9b) |
 | Egress | `tenancy/egress.rs` (`is_public` refuses `169.254.0.0/16`) | Start refused when `egress_allow` covers a credential endpoint (PR 5) |
 | Approval tokens | signed each time a granted approval is shown | Cached (PR 11) |
 
@@ -49,6 +49,7 @@ PR 0 (live probe) --+
 PR 1 (sizes) -------+--> decision gate (ADR section 2, section 5)
 PR 2a (move) --> PR 2b (classes, limiter) --+--> PR 3 (delegated keys) --+
                                             +--> PR 4 (audit key) -------+
+                                            +--> PR 2c (tenants' limits), before PR 9a and PR 9b
 PR 5 (AWS creds) ---------------------------+--> PR 6 (AWS KMS) ---------+--> PR 9a (AWS tenants)
 PR 7 (GCP token) ---------------------------+--> PR 8 (GCP KMS) ---------+--> PR 9b (GCP tenants)
 PR 2b --> PR 10 (PKCS#11)
@@ -110,12 +111,12 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 - **As built.** `SignatureClass` is in `attenuo-token`; `external_signer/limiter.rs` holds the limiter and `external_signer/secret.rs` the secret from a file. The Vault suite had no `429` case, so none changed; one test changed because of the split windows (`vault_down_mints_nothing_fails_fast_and_the_server_recovers`: the first checkpoint after a failed token signature now asks Vault). Choices, and where the build differs from the scope above:
   1. **The class.** `ExternalSigner::sign_class(class, message, deadline)` has a default body that calls `sign` or `sign_by`, so a signer written before it works. `DetachedSigner` signs as audit: it is what signs the checkpoints and anchors of every chain (the default one, the tenants', the platform's) and, on Postgres, the delivery rows, the key ceilings and the records of the digests in force. `Issuer` signs everything else, as token. A signature with no class is a token's.
   2. **The order.** The message's length, then the window of the class, then the limiter, then the call. What one of them refuses was never asked, so it counts nothing as a failure and opens no window. A probe that finds no slot leaves the window as it was, and the next request is the probe.
-  3. **The bucket** holds one second's worth, so in any `t` seconds at most `rate` x (1 + `t`) requests are sent. An operator who sets the limit equal to a hard quota can pass it by a burst: the guide says to stay below. Each node has its own bucket, and a keys reload starts a new one, full. Reading the key at start and at a reload takes no slot.
+  3. **The bucket** holds one second's worth, so in any `t` seconds at most `rate` x (1 + `t`) requests are sent. An operator who sets the limit equal to a hard quota can pass it by a burst: the guide says to stay below. Each node has its own bucket. (A keys reload started a new one, full, until PR 2c, which also lets the self-test of the platform's signer owe two slots.) Reading the key at start and at a reload takes no slot.
   4. **The minimum is 5.** The reserve is a fifth, at least 2, so 5 leaves 3 slots for tokens: what a start signs at once (the self-test's two signatures and the secret material), none of which waits. At 2 the token class would have nothing, and at 3 or 4 no server could start.
   5. **Every request takes a slot**, a retry and the request after a credential read again included. When there is none for a retry, the signature ends with the error the service gave.
   6. **The limiter's wait is inside the bound** of one signature (2,500 ms, and the audit log's signing budget). When the wait left less than one attempt's `timeout_ms` and no answer came in it, the result is `throttled` and opens no window: too little time was given to say that the service failed. The requests sent then are not in `signer_requests_total`.
   7. **Tenant shares.** Each tenant earns credit at (unreserved rate) / tenants, up to one second of it, at least one slot. It starts with none, so registering again gains nothing. A tenant without credit may take only what the others' credit leaves, and gives up the part of a slot it had saved. The promise needs at least as many unreserved slots a second as tenants, and an audit log that signs no more than its reserve; above that, tenants with credit compete for what there is.
-  8. **Wiring the tenants is left to PR 9a** (or an earlier step that turns tenancy on). A tenant's signer is made by `state::external_issuer(config, section, metrics)`, called from `tenancy/keys.rs`, which passes neither the tenant's name nor anything shared but the metrics, so each would get a limiter, and the whole rate, of its own. Until then `max_signatures_per_second` is refused with `[tenancy.vault]`, at the start of tenancy (`TenancySection::check_enabled`) and by `POST /admin/keys/reload`. The step must: make one `Limiter` per connection and keep it over keys reloads; pass it and the tenant's name to `external_signer::vault::connect`, which takes `Limiter::share(name)`; give the default tenant's and the platform chain's signers shares of the same limiter; refuse, or warn about, a limit whose unreserved part is below the number of tenants; and then remove `config::check_signature_limit` and its two calls.
+  8. **Wiring the tenants: done in PR 2c.** Until then each tenant's signer would have had a limiter, and the whole rate, of its own, so `max_signatures_per_second` was refused with `[tenancy.vault]`.
   9. **`secret_material_path` has no config key yet.** `external_signer::secret::key_secret(issuer, path)` is the seam, and `state.rs` calls it with `None`. The first backend that PR 0 finds not deterministic adds the key to its own section (PR 6, PR 8 or PR 10) by setting `Backend::DETERMINISTIC` to `false`. The file is read by the rules of a private key file, holds 32 to 4,096 bytes, and is used as it is. A file set for a deterministic key is refused, as it would not be read.
   10. **`signer_message_too_large`** is `400 invalid_scope` for a token, as the other tokens that would be too large (`ChainError::TooLarge`), and the exchange is recorded as refused. For a message of the audit log it is `500 server_error`: nobody's request can mend it. It is not a value of `signer_requests_total`, since the service is never asked.
   11. `Retry-After: 1` is new on every `503 signer_unavailable`; there was no such header before.
@@ -148,14 +149,144 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
       | A request the window refuses takes a slot | `a_probe_without_a_slot_leaves_the_next_one_to_probe` and seven more |
       | A signer that is not deterministic is accepted without the file | `a_hedged_signer_needs_the_file` |
       | A signer that says it is deterministic and is not passes the self-test | `a_hedged_signer_must_say_so_and_gives_no_secret_material` (`attenuo-token`) |
-      | The limit is accepted with `[tenancy.vault]`, at start | `the_enabled_checks` (`config::tenancy`) |
-      | The same, by a keys reload | `a_limit_the_tenants_do_not_share_is_refused` (`routes::keys`) |
       | A limit below 5 is accepted | `the_section_is_checked_before_anything_is_read` |
       | A field of `Pinned` is open to the other modules, or `Signer::new` takes bare versions | `a_pinned_key_is_made_by_pin_alone` |
       | `pin` does not hold the signing version to `expected_kids` | `only_expected_kids_are_pinned`, `only_pinned_versions_are_trusted_and_the_signing_one_must_be` |
       | `pin` trusts the other versions it does not find in `expected_kids` | the same two |
       | The core starts with any wait | `no_backend_starts_with_a_longer_wait` |
       | `/readyz` and the metrics take one class for the other | `signer_metrics_are_kept_by_class`, `an_outage_of_one_class_leaves_the_other_signing` (`tests/vault_signer.rs`) and three more |
+
+### PR 2c. One limit for every signer, time limits under the tenants reload lock, a limit on a tenant's own reloads
+
+- **Scope.** The limiter of PR 2b shared by the default tenant, the platform chain and every tenant (`[tenancy.vault]`); the reads of files that the reloads of tenants make under their common lock, each with a time limit; the same for the reads of tenants' keys; `[limits] tenant_reloads_per_minute`. `[tenancy] enabled = true` stays refused at a real start.
+- **As built, the limit.**
+  1. **One `Limiter` for each server** (`AppState::signature_limiter`), made at the start from `[issuer.vault]` before any signer and never replaced. The rate is a value inside it, and may be none. So a signer that a request still holds, the one that replaces it and those of the tenants, whose connection settings are the ones of the start, all go by the rate in force. The alternative, a new limiter at each change, would leave the signers that are there on the old one.
+  2. **Every signer of a Vault key takes a share by name** (`default`, `platform`, or the tenant's), also when there is no limit, so that a limit added later holds for it. Two signers of one name have one part.
+  3. **A change of the rate adds no slots** (`Limiter::set_rate`). What came in before it came in at the old rate, and what is there is held to a second's worth of the new one, so no span of time gets more than the higher of the two rates allows. A limit where there was none starts full, as at a start. The change is made in the same step as the swap of the default tenant's keys (`change_memory`), so a refused reload changes nothing, and a failed takeover puts the rate back with the keys.
+  4. **Who has a part follows the keys in force, not the signers in memory** (`AppState::signers_changed`, after each change of the tenants served or of the default tenant's keys). A tenant that is removed, disabled or left with no keys has none from that reload on, though a request may still hold its signer. Tenants with key files never have one. The platform chain signs only its checkpoints and anchors, which use the part of the audit log, so it does not count in the division.
+  5. **A limit that is too low warns and refuses nothing.** Too low means that less than one signature a second is left for each tenant. Every enabled tenant whose key is in Vault counts here, those without keys now too: a tenant that got none for lack of slots must not make the limit look high enough. The reserve of the audit log holds all the same and the tenants compete for the rest, while a refusal would stop a server, or keep a new tenant out, over a number that may do for the load there is. The log says it when it begins and when it ends; the answers of the keys reload and of the tenants reload have it in `warnings`, with the lowest limit that is enough and with what it means for a takeover.
+  6. **A keys reload whose file has no `[issuer.vault]`** leaves the limit as it is: the tenants still sign through the connection of the start.
+  7. **The platform's own signer never waits for its self-test** (`Share::connecting` of `default` and `platform`: a start, a takeover, a keys reload by an admin). The reload may be what raises a limit that is too low, or what replaces a key that must go, so it cannot depend on what the audit log asks for. A slot that is not there is owed, and the next ones that come in pay for it before anyone gets another. Trying the new key at the higher of the two rates was the alternative; it does nothing for a rotation at the same limit. The debt is at most the two signatures of a self-test, and that line comes back at half the rate. So:
+     - in any `t` seconds at most `rate` x (1 + `t`) + 2 requests are sent;
+     - after one reload an audit signature waits for at most three slots, 0.6 s at the lowest limit of 5; with reloads sent one after another without end they take at most half of what comes in, and it waits at most 1.2 s;
+     - one signature may take 2.1 s with the default `timeout_ms` and `max_attempts`, so no checkpoint fails for a reload. Only settings that leave a signature less than that wait can make one fail, and a checkpoint is tried again.
+  8. **A tenant's signer that is being connected waits for its slots** as long as the read of the tenant's key may take (5 s, `key_reload::KEY_READ_DEADLINE`), and may take from the reserve all but one slot. It takes the slots of its two signatures together: of many tenants read at once, each would otherwise take one, and fail for the other. They come off the tenant's own credit first. The time one signature may take begins after the wait. What still does not fit, at a start, at a tenants reload and at a **takeover**, which connects every tenant again: in each 5 s about 2.5 x the limit of tenants get their keys, and 10 x the limit in the 20 s there are for all. A limit that gives no warning is enough for all of them. Below it, the tenants that got none are in `without_keys` (after a takeover: in the log, and in `GET /admin/tenants`), have no routes, and get their keys at the next tenants reload that has slots for them.
+  9. **The answer of a keys reload names the limit when it changed**: `max_signatures_per_second` and `previous_max_signatures_per_second`, `null` for none, in the answer, in the arguments of the audit record and in a log line. The names follow `signing_kid` and `previous_signing_kid`. When it did not change, both are left out, so the record of a reload that is about keys alone is as before.
+  10. **`signer_rate_limited_total` has no tenant label.** Who is refused at a given moment depends on what the others leave, so the series would name a tenant for the load of another; `tenant_requests_rate_limited_total` counts what a tenant is refused by limits of its own.
+- **As built, the time limits.**
+  11. The table in the module `tenancy::reads` has every read under the lock that the tenants reload, the guard reload, a tenant's policy reload, a retire and the operators reload share, and the ones of the two keys reloads under their own locks (20), each with its limit and what happens when it is late. A read goes on after its limit, on a thread nothing waits for. At most 64 reads of tenants' files may be under way for the reloads and 64 for the tenants' routes, so that a mount that is gone cannot take the threads the store works on, and at most two of one tenant's in each, so that a few tenants whose files hang leave room for the others.
+  12. **Only reads are under the limits.** A tenant's files are read first (`spec::read`), then checked from those bytes with no limit (`ReadTenant::check`): a policy set that takes long to validate is no file that hangs, its size is capped, and a start does the same work. The time of all the tenants together stands still while any check runs. One thing is parsed with the reads: `tenant.toml`, which names the other files. It is bounded in size and refers to nothing outside itself.
+  13. **5 s for one tenant, 10 s for all with the list of the directory, 16 at once.** When the time for all is up, the next reload begins with the first tenant that did not get its own 5 s, so under a mount where many hang it is not always the last by name that go without. A tenant that is late at a tenants reload is refused as one whose files do not load, and keeps what it had.
+  14. **A guard reload names the tenants it could not read in `not_checked`**, apart from `stopped`, which holds those the new guard does not fit. Nothing is known of them yet: each is checked with the new guard when its state is built again, before it answers a request (`TenantRegistry::built` hands out no state whose engine has another guard than the one in force, and `routes::resolve` looks once more after a build), and `complete` is false.
+  15. **The limits do not add up to the 60 s of a takeover**, and none was made shorter for that: a limit that lets all of them together fit would refuse files that are only slow, on every reload, for a case where nearly every file is late at the same time. One read that hangs costs the takeover its own limit or fails it with an error that names it. A takeover in which many are late fails at its 60 s: nothing of it stays in force, the node steps down, and a takeover is tried again, by this node or another.
+  16. **A tenant's routes** wait for its files too, when its state is built at a request. That read has the 5 s of a tenant's read, and a late one fails the build: `404 tenant_unknown` on every route, as for files that do not load, with the wait before the next try that every failed build has. A tenants reload lets the files be read again at once. The requests that come meanwhile wait for the one build.
+  17. **The notifiers and export sinks of the tenants** are brought in line after a change, under the same lock. A tenant whose sections and files are as they were (the digests of the last tenants reload say so) is not read at all; the others have 5 s each and 10 s together, and a late one keeps the workers it had until the next change.
+  18. **The names confirmed to be served again**: their keys have 5 s each, and 10 s together. A name past that is refused, says so, and is tried again at the next tenants reload.
+  19. A tenants reload that cannot read its directory writes no audit record, as before, whether the read fails or is late. The guard reload and a tenant's policy reload record a late read as a `deny`, as their other refusals. A tenant's policy reload answers it `503 tenant_files_not_read` with `Retry-After: 5`, the time of one read, and not `500`: nothing is wrong with the request or the server, and the same request may pass once the files answer.
+  20. **The keys reloads read under locks of their own, for 10 s at most** (`RELOADED_KEYS_LIMIT`): a tenant's keys reload (`tenancy::key_reload`) its keys, under that tenant's lock, and the platform keys reload (`tenancy::platform_keys`) the platform chain's, under its own. It is the time the default tenant's keys reload gives its key files, and twice what a takeover gives one tenant, since a keys reload is how a key goes that must go at once. A late read is refused as a key that cannot be read, `422` `key_file_unreadable`, or `keys_signer_failed` for a key in Vault, with the `deny` record of every refusal; the keys in force stay, a tenant with none still has none, and what the read gives later is dropped. A tenant's late read is logged and counted (`tenant_key_reads_late_total`), the platform chain's is logged. After the read, the steps on the store have the store's own limits.
+     - **A takeover** takes each tenant's lock before it reads the tenants' keys again, so it waits for a keys reload of an earlier term. That reload holds the lock for 10 s when its read hangs, or, when its read ends just in time, for up to 20 s more while it reads the keys of the tenants that have none. With the 20 s of the takeover's own reads that makes 50 s of its 60. Reloads that wait in line do not add up: after two reads that hang the next reload is refused at once, which makes 40 s. The build fails when these numbers no longer fit. A takeover does not take the lock of the platform keys reload.
+     - **The reads that have not ended** are counted apart from a tenant's files: two for one tenant, 64 for all, and eight for the platform chain. The keys are kept in another place than the files a tenants reload reads, so with one count either reload would be refused for files that it does not read.
+  21. **Every other read of tenants' keys has the same two bounds, by who asks for it** (`reload_reads::GROUPS`): the claims a tenant's keys reload is settled against, which the admins of any tenant can start; the first keys a tenants reload reads; the keys of a name to serve again or to retire; and the keys a **takeover** reads. Nothing else counts with a takeover's, because a takeover takes the keys away from a tenant that it cannot read, so no read that an admin left hanging, of a tenant or of the platform, may cost it one. The limits of these reads stay as they were: 5 s for each, 16 at once, 20 s for all.
+     - A read that is not run, because two of the same tenant's or 64 of all have not ended, counts as late: the tenant has no keys, the log and `tenant_key_reads_late_total` say so, and a keys reload that needs the claim is refused for now.
+     - **The tenants whose earlier reads have not ended are read last**, so that they do not use up the 64, the 16 or the 20 s before the others were read.
+     - Only a takeover's own earlier reads can refuse it one: 64 of them that hang, from takeovers of the same process under a mount that keeps the keys of 32 tenants or more, leave no read for any tenant until one ends.
+     - Six kinds of reads with 64 each leave 128 of the 512 blocking threads to the store when all of them hang. The build fails when that no longer holds. The keys of names are read on threads of their own.
+  22. **All the reads of one policy reload of a tenant have 10 s together** (`reads::POLICY_READS_LIMIT`), and each still 5 s at most. There are up to five, so with a limit each the reload could hold the lock that every tenant's reloads wait for five times as long. The time stands still between two reads, while the policies are checked, as for the files of all tenants (12).
+  23. **What a tenants reload of many healthy tenants takes**, measured with an optimised build, four processors, a local disk, and tenants with 5 KB of policies each (three runs; the first reading of each has the files out of the cache):
+
+      | Tenants | Reading the files alone | The whole reload | The most of the 10 s used |
+      |---|---|---|---|
+      | 64 | 6 to 15 ms | 1.0 to 1.1 s | 6 ms |
+      | 256 | 24 to 65 ms | 3.3 to 3.8 s | 11 ms |
+      | 894 | 57 to 106 ms | 11.7 to 16.5 s | 16 ms |
+      | 256, each tenant's read 100 ms slower | 1.6 s | 3.6 to 4.9 s | 1.6 s |
+      | 894, each tenant's read 100 ms slower | 5.7 to 5.8 s | 11.1 to 14.5 s | 5.6 s |
+      | 256, each tenant's read 500 ms slower | 8.0 to 8.1 s | 9.8 to 10.5 s | 8.0 s |
+
+      The 10 s for all are safe for a healthy disk by a factor of several hundred: nearly all of the time is the checks, which do not count. No number of tenants is stated as the most a server takes; with the default shares of `[limits]` a server starts with 896 at most. Read 16 at once, the limit is reached when the mean read of a tenant's files takes more than 2.5 s for 64 tenants, 0.6 s for 256 or 0.18 s for 896; those left out keep what they had and come first the next time. A limit that grew with the number of tenants would let a mount that is gone hold the lock for longer the more tenants there are. The checks are what a takeover's 60 s have to allow for with many tenants.
+- **As built, the limit on a tenant's own reloads.**
+  24. **A key of `[limits]`**, `tenant_reloads_per_minute`, as the other rate limits have, on by default: the work is the platform's, so a server without the key needs the bound too. Ten: a rotation is two or three reloads, and each may first be refused and sent again with a flag. It holds for the keys reload and for the policy reload of a tenant, each counted apart, so that a script that reloads policies all day does not keep a key from being replaced.
+  25. **One count of each for each tenant**, on the main listener, `[admin] listen` and the console together, whichever admin of the tenant asks. It is taken first in the two handlers, before a lock or a read, so that a refused reload costs the others nothing, and so after the gate: a request that is not signed in, whose role is too low, or that belongs to another tenant uses up nothing. A tenant that used its ten up waits a minute at most, also with a key that must go at once; the operator of the server can take away the operator whose script does it and is not counted.
+  26. A takeover and the reloads of the platform and of the default tenant do not pass these handlers and are not counted.
+  27. The answer is `429` `rate_limited` with `Retry-After`, logged once a minute for the tenant, counted in both rate limit series, and not recorded in the audit log, as the other limits.
+- **Mutations.** Each guard was broken by itself, the tests run, and the change taken back. Tests with no file named are unit tests of `attenuo-server`:
+
+  | Mutation | Tests that fail |
+  |---|---|
+  | The tenants' signers have a limiter of their own | `one_limit_holds_for_every_signer_and_over_every_reload` and all but one of the other tests in `tenancy/signature_limit_tests.rs` |
+  | A keys reload leaves the rate as it was | `a_keys_reload_changes_the_limit_for_every_tenant`, `a_limit_too_low_for_the_tenants_is_said_and_stops_nobody` |
+  | A keys reload changes the rate before its checks | `a_keys_reload_changes_the_limit_for_every_tenant`, `a_default_tenant_with_a_key_file_leaves_the_limit_to_the_tenants` |
+  | A file without `[issuer.vault]` takes the limit away | `a_default_tenant_with_a_key_file_leaves_the_limit_to_the_tenants` |
+  | A failed takeover keeps the new rate | `a_failed_takeover_puts_the_signature_limit_back` |
+  | A changed rate fills the bucket | `a_changed_rate_hands_out_no_slots`, `no_change_of_the_rate_gives_a_burst_above_the_higher_one` and three more |
+  | A bucket keeps more than a second of the limit in force | `a_changed_rate_hands_out_no_slots` and seven more |
+  | The time before a change is counted at the new rate | `a_changed_rate_hands_out_no_slots` |
+  | A change of the rate takes the tenants' credit away | `a_changed_rate_keeps_every_tenants_credit` |
+  | Every signer in memory has a part | `a_share_ends_with_its_tenant`, `only_the_tenants_that_sign_now_count` and four more |
+  | The parts do not follow a tenants reload | `a_share_ends_with_its_tenant`, `one_limit_holds_for_every_signer_and_over_every_reload` and one more |
+  | The parts do not follow the default tenant's keys reload | `a_default_tenant_with_a_key_file_leaves_the_limit_to_the_tenants` |
+  | A limit too low is not found, or not in the answer of the keys reload | `a_limit_too_low_for_the_tenants_is_said_and_stops_nobody` |
+  | A tenant's signer being connected does not wait | `a_signer_being_connected_waits_and_leaves_the_audit_log_a_slot`, `a_limit_too_low_for_the_tenants_is_said_and_stops_nobody` |
+  | It may take the last slot | `a_signer_being_connected_waits_and_leaves_the_audit_log_a_slot` |
+  | It takes the slots of its self-test one by one | `signers_connected_together_share_the_time_there_is` and three more |
+  | It waits for the bound of one signature, not for the time of the key's read | `the_read_of_a_tenants_key_waits_for_its_slots` |
+  | The time of its signature runs while it waits | `the_wait_of_a_signer_being_connected_is_no_part_of_the_bound` |
+  | What it takes is not taken off the tenant's own credit | `a_signer_being_connected_spends_its_tenants_credit` |
+  | The platform's signer waits as a tenant's does | `a_keys_reload_passes_whatever_the_audit_log_asks_for`, `a_keys_reload_of_the_platform_signs_at_once_and_owes_its_slots`, `reloads_sent_one_after_another_leave_the_audit_log_its_slots` |
+  | What it owes is not paid | `a_keys_reload_of_the_platform_signs_at_once_and_owes_its_slots` |
+  | What it may owe comes back at the full rate | `reloads_sent_one_after_another_leave_the_audit_log_its_slots` |
+  | The tenants without keys do not count in the warning | `a_tenant_without_its_keys_counts_in_the_warning` |
+  | What the platform's signer may owe grows with the time in which nobody reloads | `no_more_than_one_self_test_is_owed_after_a_quiet_time` |
+  | What the platform's signer owes outlives a limit that was taken away | `a_limit_set_anew_begins_with_nothing_owed` |
+  | A failed takeover leaves the parts to the tenants it found | `a_failed_takeover_puts_back_who_shares_the_limit` |
+  | The limit is named when it did not change, or is not in the answer or the record when it did | `a_keys_reload_changes_the_limit_for_every_tenant` |
+  | What came in before a tenant goes is divided without it | `a_tenant_that_goes_leaves_the_others_no_part_of_its_time` |
+  | Nearly equivalent: `set_signing` does not cut the credits to the new parts at once | `only_the_tenants_that_sign_now_count`, which looks at the credit itself; the next use of the bucket cuts them before it takes a slot |
+  | Equivalent: `share` does not either | none: the next use of the bucket cuts them before it takes a slot, with the same result |
+  | The reads under the lock have no limit | `a_tenant_whose_files_hang_fails_alone_at_a_tenants_reload`, `a_guard_file_that_hangs_changes_nothing_and_frees_both_locks`, `a_tenants_directory_that_hangs_changes_nothing`, `a_tenants_policy_reload_whose_read_hangs_changes_nothing` |
+  | The files of all tenants have no limit together | `the_files_of_all_the_tenants_have_a_limit_together` |
+  | Tenants are read one at a time | `the_files_of_all_the_tenants_have_a_limit_together` |
+  | Any number of tenants is read at once | `few_tenants_files_are_read_at_once`, `the_tenants_left_out_come_first_the_next_time` |
+  | The time for all begins after the list of the directory | `the_list_of_the_directory_is_part_of_the_time_of_all` |
+  | The time for all runs while a check does | `the_time_of_all_stands_still_while_files_are_checked` |
+  | A check is inside the limit of its tenant's read | `a_check_that_takes_long_makes_no_tenant_late` |
+  | Every reading begins with the first tenant by name | `the_tenants_left_out_come_first_the_next_time` |
+  | A tenant that is late at a guard reload is not named | `a_tenant_whose_files_hang_does_not_hold_a_guard_reload` |
+  | It is named in `stopped`, or `complete` is true with it | `a_tenant_whose_files_hang_does_not_hold_a_guard_reload` |
+  | A tenant whose files changed since its tenants reload is named in `stopped` | `a_guard_reload_does_not_judge_files_that_changed` |
+  | The fourth or the fifth read of a tenant's policy reload has no limit | `a_tenants_policy_reload_whose_read_hangs_changes_nothing` |
+  | Each read of a tenant's policy reload has a limit, and all of them none together | `the_reads_of_a_tenants_policy_reload_have_a_limit_together` |
+  | The time for all of them runs while the policies are checked | `the_reads_of_a_tenants_policy_reload_have_a_limit_together` |
+  | The files a tenant's routes are built from have no limit | `a_request_to_a_tenant_whose_files_hang_is_answered` |
+  | A build reads a SPIFFE state file, or its directory, from the disk again | `every_file_a_build_reads_is_the_checked_one` |
+  | The files for the notifiers and sinks have no limit, or none together, or are read when nothing changed | `a_reconcile_does_not_wait_for_files_that_hang` |
+  | A changed file does not start its notifier again | `a_changed_secret_file_starts_its_notifier_again` |
+  | The keys of the confirmed names have no limit together | `the_keys_of_all_the_reused_names_have_a_limit_together` |
+  | A tenant's policy reload does not record a late read | `a_tenants_policy_reload_whose_read_hangs_changes_nothing` |
+  | The keys of a name served again have no limit, or a late read may not be tried again | `a_reused_names_key_that_hangs_holds_no_reload` |
+  | The reads of tenants' files that have not ended have no bound | `unended_reads_of_all_the_tenants_files_are_bounded` |
+  | A tenant's keys reloads, or its policy reloads, are not counted | `a_tenants_own_reloads_have_a_limit_that_only_its_admins_use_up`, `a_takeover_is_not_limited_by_a_tenants_reloads` |
+  | Both have one count | `a_tenants_reloads_have_a_limit_of_their_own_by_route`, `a_tenants_own_reloads_have_a_limit_that_only_its_admins_use_up`, `a_takeover_is_not_limited_by_a_tenants_reloads` |
+  | They are counted once their lock is free, the tenant's or the one of all tenants | `a_tenants_own_reloads_have_a_limit_that_only_its_admins_use_up` |
+  | A takeover counts as a keys reload of each tenant | `a_takeover_is_not_limited_by_a_tenants_reloads` |
+  | They are counted before the gate | `a_tenants_own_reloads_have_a_limit_that_only_its_admins_use_up` |
+  | All tenants have one count | `a_tenants_reloads_have_a_limit_of_their_own_by_route`, `a_tenants_own_reloads_have_a_limit_that_only_its_admins_use_up` |
+  | A refused reload is not in the metrics | `a_tenants_reloads_have_a_limit_of_their_own_by_route` |
+  | The read of a tenant's keys reload has no limit | `a_tenant_keys_reload_ends_by_its_limit_when_its_read_hangs`, `a_fifo_in_the_place_of_a_tenants_key_ends_its_keys_reload_in_time`, `a_takeover_is_not_held_by_a_keys_reload_whose_read_hangs`, `a_takeover_is_not_held_by_the_keys_reloads_of_an_earlier_term` and four more |
+  | The read of the platform keys reload has no limit | `a_platform_keys_reload_ends_by_its_limit_when_its_read_hangs`, `a_takeover_is_not_held_by_the_keys_reloads_of_an_earlier_term` and one more |
+  | What a late read gives is put in force, a tenant's or the platform chain's | `a_tenant_keys_reload_ends_by_its_limit_when_its_read_hangs`, `a_late_keys_reload_leaves_a_tenant_with_no_keys_without_any`; `a_platform_keys_reload_ends_by_its_limit_when_its_read_hangs` |
+  | The reads of reloaded keys that have not ended have no bound, or a tenant's have that of one file | `unended_reads_of_tenants_keys_are_bounded_apart`, `key_reads_that_hang_refuse_only_the_same_tenants_keys_reload` and, for the platform chain's, `a_platform_keys_reload_ends_by_its_limit_when_its_read_hangs` |
+  | They count with the reads of the tenant's files | `unended_reads_of_tenants_keys_are_bounded_apart`, `key_reads_that_hang_refuse_only_the_same_tenants_keys_reload` |
+  | A tenant's late read is not counted | `a_tenant_keys_reload_ends_by_its_limit_when_its_read_hangs` |
+  | The reads of a takeover, of the first keys, of the claims and of the names have no bound together | `unended_reads_of_tenants_keys_are_bounded_apart`, `key_reads_that_tenants_admins_left_hanging_refuse_no_takeover`, `first_key_reads_that_hang_are_bounded_and_refuse_no_takeover`, `a_takeover_reads_the_keys_that_hung_before_last`, `a_reused_names_key_that_hangs_holds_no_reload` |
+  | One tenant's have that of one file | `unended_reads_of_tenants_keys_are_bounded_apart`, `key_reads_that_tenants_admins_left_hanging_refuse_no_takeover`, `first_key_reads_that_hang_are_bounded_and_refuse_no_takeover`, `a_reused_names_key_that_hangs_holds_no_reload` and two more |
+  | The claims count with the reads of a takeover | `key_reads_that_tenants_admins_left_hanging_refuse_no_takeover` |
+  | They count with the reads of a tenant's own keys reload | `key_reads_that_tenants_admins_left_hanging_refuse_no_takeover` |
+  | The first keys count with the reads of a takeover | `first_key_reads_that_hang_are_bounded_and_refuse_no_takeover` |
+  | The keys of names count with nothing, or with the reads of a takeover | `a_reused_names_key_that_hangs_holds_no_reload`, `the_keys_of_all_the_reused_names_have_a_limit_together` |
+  | The tenants whose reads hang are not read last | `a_takeover_reads_the_keys_that_hung_before_last` |
+  | A read that was not run is not counted as late | `key_reads_that_tenants_admins_left_hanging_refuse_no_takeover`, `first_key_reads_that_hang_are_bounded_and_refuse_no_takeover`, `a_takeover_reads_the_keys_that_hung_before_last` |
+  | A claim that was not read is taken as none | `key_reads_that_tenants_admins_left_hanging_refuse_no_takeover` |
 
 ### PR 3. Delegated token keys. Security review.
 
@@ -388,7 +519,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 
 ### PR 9a. Tenant keys on AWS. Security review.
 
-- **Scope.** `[tenancy.aws_kms.tenants.<tenant>]`; the shared provider and limiter; tenancy accepted with `[issuer.aws_kms]`.
+- **Scope.** `[tenancy.aws_kms.tenants.<tenant>]`; the shared provider, and shares of the one limiter as PR 2c gives them; tenancy accepted with `[issuer.aws_kms]`.
 - **Tests.** Two tenants with the same agent, user and IdP names: own delegated keys, own JWKS, own audit key or the platform's as configured; a tenant with no pin has no keys; `tenant_key_shared`; one tenant at its rate share does not slow the other or the audit class.
 - **Mutations.** Use the platform's key where the tenant's belongs; drop the per-tenant pin; one rate share for all tenants.
 - **Must not break.** `[tenancy.vault]` and `keys_directory`.

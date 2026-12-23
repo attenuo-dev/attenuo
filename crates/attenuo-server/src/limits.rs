@@ -1,6 +1,6 @@
 //! `[limits]`: the in-flight cap, the request body and handler deadlines, and the per-caller
 //! rate limits of `POST /token`, `/mcp/{server}` (audit finding S-4) and AuthZEN action search
-//! (SR-117).
+//! (SR-117), and the one per tenant of a tenant's own keys reload.
 //!
 //! All of it is in-process and per server: with more than one replica each counts on its own
 //! (one replica is the supported deployment, see the deploy guide). None of it is a security
@@ -39,7 +39,8 @@
 //! `POST /token` is the exception: requests that authenticate an agent never enter it, so a
 //! new address with client credentials is let through to authenticate, and refused only if it
 //! does not ([`token_peer_limit`], SR-109). Action search has its own per-run table, apart from
-//! the MCP one ([`Limits::admit_search`]). Keys are run ids (root lease ids), agent ids and
+//! the MCP one ([`Limits::admit_search`]). A tenant's own keys reload has one count for the
+//! whole tenant, and its own policy reload another ([`Limits::admit_reload`]). Keys are run ids (root lease ids), agent ids and
 //! peer addresses, never a user subject. Each tenant has its own per-run and per-agent tables
 //! ([`RateTables`], [`Limits::tables_of`]), each tracking at most the tenant's
 //! `rate_limit_max_keys`, so a tenant that fills one is refused `table_full` and no other
@@ -149,6 +150,8 @@ impl std::fmt::Debug for RateTables {
             .field("mcp", &self.mcp.is_some())
             .field("authzen_search", &self.authzen_search.is_some())
             .field("upstream_messages", &self.upstream_messages.is_some())
+            .field("keys_reload", &self.keys_reload.is_some())
+            .field("policies_reload", &self.policies_reload.is_some())
             .finish()
     }
 }
@@ -160,6 +163,7 @@ struct Rates {
     mcp: u64,
     authzen_search: u64,
     upstream_messages: u64,
+    tenant_reloads: u64,
     max_keys: usize,
 }
 
@@ -175,6 +179,8 @@ impl Rates {
             mcp: limiter(self.mcp),
             authzen_search: limiter(self.authzen_search),
             upstream_messages: limiter(self.upstream_messages),
+            keys_reload: limiter(self.tenant_reloads),
+            policies_reload: limiter(self.tenant_reloads),
         }
     }
 }
@@ -358,6 +364,21 @@ pub(crate) struct RateTables {
     /// Messages an upstream sends on its own that are recorded, per run and upstream
     /// ([`Limits::admit_upstream_message`]).
     upstream_messages: Option<RateLimiter>,
+    /// `POST /t/{tenant}/admin/keys/reload`, one key for the tenant. Unused by the default
+    /// tenant, whose keys reload is the platform's.
+    keys_reload: Option<RateLimiter>,
+    /// `POST /t/{tenant}/admin/policies/reload`, as `keys_reload`: a table of its own, so the
+    /// reloads of the one route do not use up the other's.
+    policies_reload: Option<RateLimiter>,
+}
+
+/// A reload that a tenant other than the default asks for itself ([`Limits::admit_reload`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TenantReload {
+    /// `POST /t/{tenant}/admin/keys/reload`.
+    Keys,
+    /// `POST /t/{tenant}/admin/policies/reload`.
+    Policies,
 }
 
 impl RateTables {
@@ -374,6 +395,8 @@ impl RateTables {
             &self.mcp,
             &self.authzen_search,
             &self.upstream_messages,
+            &self.keys_reload,
+            &self.policies_reload,
         ]
         .into_iter()
         .flatten()
@@ -402,6 +425,7 @@ impl Limits {
             mcp: section.mcp_requests_per_minute,
             authzen_search: section.authzen_search_requests_per_minute,
             upstream_messages: section.upstream_messages_per_minute,
+            tenant_reloads: section.tenant_reloads_per_minute,
             max_keys,
         };
         // With the global cap off, the tenants' total is bounded as their shares are
@@ -767,6 +791,54 @@ impl Limits {
                 }
                 Err(rate_limited(
                     "too many action searches for this run; retry later",
+                    retry,
+                ))
+            }
+        }
+    }
+
+    /// Count one `reload` that `tenant` asked for itself, at `now`, once its caller was let in as
+    /// an admin of the tenant and before any lock is waited for and any file is read: the
+    /// reload reads the tenant's files or keys and writes in the store every tenant shares, and
+    /// the policy reload holds a lock of all the tenants meanwhile. One count of each route for
+    /// the tenant, whoever of its admins asks; a refused request does not count, so the tenant
+    /// waits at most until the minute ends.
+    ///
+    /// # Errors
+    ///
+    /// `429` `rate_limited` with `Retry-After` when the tenant is over
+    /// `tenant_reloads_per_minute` with this route.
+    pub(crate) fn admit_reload(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        reload: TenantReload,
+        now: Instant,
+    ) -> Result<(), ApiError> {
+        let tables = self.tables_or_refuse(tenant)?;
+        let (limiter, what) = match reload {
+            TenantReload::Keys => (&tables.keys_reload, "keys"),
+            TenantReload::Policies => (&tables.policies_reload, "policy"),
+        };
+        let Some(limiter) = limiter else {
+            return Ok(());
+        };
+        match limiter.admit(tenant.as_str(), now) {
+            Verdict::Admit => Ok(()),
+            refused => {
+                let by = RateLimitedBy::TenantReload;
+                let retry = self.refused(by, &refused, tables.tenant());
+                if refused.first() {
+                    tracing::warn!(
+                        limit = "tenant_reloads_per_minute",
+                        tenant = tenant.as_str(),
+                        reload = what,
+                        retry_after_seconds = retry,
+                        "rate limit reached; further reloads of this kind by this tenant are \
+                         refused until the minute ends"
+                    );
+                }
+                Err(rate_limited(
+                    &format!("too many {what} reloads for this tenant; retry later"),
                     retry,
                 ))
             }
@@ -1918,6 +1990,8 @@ mod tests {
             l.admit_agent(None, &alpha, "a"),
             l.check_agent(None, &alpha, "a"),
             l.admit_search(&alpha, "run"),
+            l.admit_reload(&alpha, TenantReload::Keys, Instant::now()),
+            l.admit_reload(&alpha, TenantReload::Policies, Instant::now()),
         ] {
             let e = refused.unwrap_err();
             assert_eq!(e.status, axum::http::StatusCode::NOT_FOUND);
@@ -1971,6 +2045,59 @@ mod tests {
         assert!(
             m.contains("attenuo_requests_rate_limited_total{limit=\"mcp\",cause=\"limit\"} 1\n")
         );
+    }
+
+    /// `tenant_reloads_per_minute`: ten a minute of each route for each tenant by default,
+    /// whichever admin asks; the next is `429` `rate_limited` until the minute ends, however
+    /// often it is asked meanwhile, and then the tenant has its ten again. The other route and
+    /// another tenant are not touched, the refusals are counted by tenant and in all, and 0
+    /// turns the limit off.
+    #[test]
+    fn a_tenants_reloads_have_a_limit_of_their_own_by_route() {
+        use TenantReload::{Keys, Policies};
+        let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+        let beta = attenuo_core::TenantId::parse("beta").unwrap();
+        for (route, other) in [(Keys, Policies), (Policies, Keys)] {
+            let (l, metrics) = limits(|_| {});
+            metrics.serve_tenants(&["alpha", "beta"].map(|name| crate::metrics::TenantShares {
+                name: name.to_owned(),
+                audit: None,
+                sessions: None,
+            }));
+            let start = Instant::now();
+            for _ in 0..10 {
+                l.admit_reload(&alpha, route, start).unwrap();
+            }
+            for second in [0_u32, 20, 40, 59] {
+                let now = start + Duration::from_secs(second.into());
+                let e = l.admit_reload(&alpha, route, now).unwrap_err();
+                assert_eq!(e.status, StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(e.stable_code(), RATE_LIMITED);
+                let retry = e.retry_after.unwrap();
+                assert!((1..=60 - second).contains(&retry), "{second}: {retry}");
+            }
+            for _ in 0..10 {
+                l.admit_reload(&alpha, other, start).unwrap();
+                l.admit_reload(&beta, route, start).unwrap();
+            }
+            let m = metrics.render();
+            for line in [
+                "attenuo_requests_rate_limited_total{limit=\"tenant_reload\",cause=\"limit\"} 4\n",
+                "attenuo_tenant_requests_rate_limited_total{tenant=\"alpha\",\
+                 limit=\"tenant_reload\",cause=\"limit\"} 4\n",
+                "attenuo_tenant_requests_rate_limited_total{tenant=\"beta\",\
+                 limit=\"tenant_reload\",cause=\"limit\"} 0\n",
+            ] {
+                assert!(m.contains(line), "{line}: {m}");
+            }
+            for _ in 0..10 {
+                l.admit_reload(&alpha, route, start + RATE_WINDOW).unwrap();
+            }
+            let (off, _) = limits(|s| s.tenant_reloads_per_minute = 0);
+            for _ in 0..1_000 {
+                off.admit_reload(&alpha, route, start).unwrap();
+            }
+        }
     }
 
     fn limits(f: impl FnOnce(&mut LimitsSection)) -> (Arc<Limits>, Arc<Metrics>) {

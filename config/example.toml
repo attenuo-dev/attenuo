@@ -98,6 +98,7 @@ private_key_pem_path = "data/issuer.pem"
 # timeout_ms = 1000                        # timeout_ms x max_attempts + pauses <= 2500 ms
 # max_attempts = 2
 # # max_signatures_per_second = 50         # at least 5; a fifth is kept for the audit log; default none
+#                                          # one limit for the whole server, tenants included
 
 [policy]
 # Cedar policies. POST /admin/policies/reload re-reads this file.
@@ -645,6 +646,10 @@ token_unauthenticated_requests_per_minute = 1200
 admin_failed_auth_per_minute = 60
 mcp_requests_per_minute = 0
 authzen_search_requests_per_minute = 0
+# The reloads a tenant's own admins send (POST /t/{tenant}/admin/keys/reload and
+# /t/{tenant}/admin/policies/reload) per minute, per tenant, this many of each; only with
+# tenancy on. Over: 429 with Retry-After. 0 turns it off.
+tenant_reloads_per_minute = 10
 # Callers each rate limit tracks; when all are inside their minute a new one is refused.
 rate_limit_max_keys = 10000
 

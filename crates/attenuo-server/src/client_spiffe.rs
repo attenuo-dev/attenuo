@@ -512,6 +512,15 @@ pub(crate) struct BundleSource {
     pub(crate) inner: Arc<Inner>,
 }
 
+impl BundleSource {
+    /// [`crate::client_spiffe_endpoint::Endpoint::set_aside_stale_state`] of this source.
+    pub(crate) fn set_aside_stale_state(&self) {
+        if let Some(ep) = &self.inner.endpoint {
+            ep.set_aside_stale_state(&self.inner.key, &self.inner.trust_domain);
+        }
+    }
+}
+
 impl std::fmt::Debug for BundleSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BundleSource")

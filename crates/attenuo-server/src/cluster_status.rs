@@ -4012,6 +4012,7 @@ mod tests {
             pins: [("acme".to_owned(), pin)].into(),
             platform: None,
             connection: None,
+            limiter: crate::external_signer::limiter::Limiter::of(None),
         };
         let from_vault = |k: &crate::issuer_keys::IssuerKeys| {
             let again = attenuo_token::Issuer::from_pem(
@@ -4084,6 +4085,7 @@ mod tests {
             pins: [("acme".to_owned(), pin.clone())].into(),
             platform,
             connection: None,
+            limiter: crate::external_signer::limiter::Limiter::of(None),
         };
         let digest = |out: &BTreeMap<String, Result<String, &'static str>>, name: &str| {
             out[name].clone().unwrap()
