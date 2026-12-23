@@ -1072,6 +1072,7 @@ pub async fn reload_tenant_keys(
                         }
                     }
                 });
+                let digest = crate::cluster_status::keys_digest(&new);
                 if let (Some(_), Some(text)) = (&settled, hold_text) {
                     // Held: the tenant's entry has no keys and its chain neither signs nor
                     // trusts, so nothing the dropped keys signed counts, and the new keys go
@@ -1090,6 +1091,7 @@ pub async fn reload_tenant_keys(
                         );
                         s.tenants().replace_keyring(c, Arc::new(next));
                     })?;
+                    crate::cluster_status::note_enforced(s, &name, digest);
                     crate::state::close_chain(s, &name);
                     holders_changed = true;
                 } else if let Some(losers) = settled {
@@ -1099,6 +1101,7 @@ pub async fn reload_tenant_keys(
                     // checkpoint signed with the new key is never checked against a set
                     // without it. A tenant with no keys gets them in force only once its
                     // chain has them: it is not routable before.
+                    let served = entry.shared().is_some();
                     let (swap, fresh) = match entry.shared() {
                         Some(shared) => (Some((shared, new)), None),
                         None => (None, Some(Arc::new(entry.with_keys(new)))),
@@ -1121,6 +1124,9 @@ pub async fn reload_tenant_keys(
                             s.tenants().note_reload();
                         }
                     })?;
+                    if served {
+                        crate::cluster_status::note_enforced(s, &name, digest);
+                    }
                     holders_changed |= !losers.is_empty();
                     for (lost, why) in &losers {
                         tracing::warn!(

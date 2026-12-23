@@ -417,13 +417,11 @@ pub(crate) async fn reload_tenants(
             // On a leader on Postgres: the last keys of the tenants this reload turns off, in
             // the same record, so that a later enable with other keys is refused in every term.
             let mut off = std::collections::BTreeMap::new();
-            let mut had = None;
             let (in_force, audit_id) = crate::cluster_status::record_reload_with(
                 s,
                 "tenants",
                 |d| {
-                    off = crate::cluster_status::turned_off(s, d, &next, &retired);
-                    had = Some(crate::cluster_status::had_keys(d));
+                    off = crate::cluster_status::turned_off(s, &next, &retired);
                     d.set_tenants(&next);
                     d.set_tenant_keys(keys_of.key_source(), &next, &keyring);
                     // A tenant's keys reload recorded ahead of its swap stays named.
@@ -466,9 +464,6 @@ pub(crate) async fn reload_tenants(
             imports.note_others(&**s.unscoped_audit(), &keyring, &keys_of.import_faults);
             // A tenant given keys keeps no last digest: its keys are the ones in force.
             crate::cluster_status::prune_kept(s);
-            if let Some(had) = &had {
-                crate::cluster_status::note_never_in_force(s, had);
-            }
             crate::tenancy::forget_unserved(s);
             if let Some(w) = in_force {
                 w.done();

@@ -612,7 +612,8 @@ fn retired_of<'a>(rows: impl Iterator<Item = &'a attenuo_audit::TenantName>) -> 
 ///
 /// The store's.
 #[cfg(feature = "postgres")]
-pub(crate) fn retired_names(audit: &dyn AuditStore) -> Result<BTreeSet<String>, AuditError> {
+pub(crate) fn retired_names(s: &AppState) -> Result<BTreeSet<String>, AuditError> {
+    let audit = &**s.unscoped_audit();
     let rows = attenuo_audit::platform_work(|| attenuo_audit::key_step(|| audit.tenant_names()))?;
     Ok(retired_of(rows.iter()))
 }

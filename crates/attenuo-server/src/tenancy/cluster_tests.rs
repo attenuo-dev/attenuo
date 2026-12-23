@@ -4035,6 +4035,15 @@ async fn a_tenant_that_never_had_keys_in_force_is_held_to_none() {
         assert_eq!(held(&a), None, "{how}");
         assert_eq!(chain_signer(&a, "beta"), Some(own.key_id()), "{how}");
 
+        // Those were in force: turned off, it is held to them.
+        turn_off(&db, how);
+        reload_tenants_on(&a).await.unwrap();
+        let last = json!(digest_of(&own));
+        assert_eq!(last_keys_of(&db, "beta").await, last, "{how}");
+        db.write_tenant("beta", "");
+        reload_tenants_on(&a).await.unwrap();
+        assert_eq!(held(&a), None, "{how}");
+
         // Served, then held by an operator's keys reload: turned off, it keeps its digest.
         reference.plant("beta", &own, 1);
         db.write_key("beta", &new_key());
@@ -4044,6 +4053,137 @@ async fn a_tenant_that_never_had_keys_in_force_is_held_to_none() {
         turn_off(&db, how);
         reload_tenants_on(&a).await.unwrap();
         assert_eq!(last_keys_of(&db, "beta").await, last, "{how}");
+    }
+}
+
+/// A tenant that had keys in force keeps their digest when it is turned off, whatever became of
+/// it in the same term: held, with keys that cannot be read since, held again, or with a key
+/// that is another tenant's now. The digests in force name that digest while its keys cannot
+/// be read, so the next leader compares its files with it. Other keys are refused afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_that_had_keys_in_force_keeps_them_through_every_hold() {
+    for how in ["unreadable", "held again", "shared"] {
+        let Some(db) =
+            Db::new("a_tenant_that_had_keys_in_force_keeps_them_through_every_hold").await
+        else {
+            return;
+        };
+        let (reference, _sink, url) = Reference::start().await;
+        db.write_tenant("acme", "");
+        db.write_tenant("beta", "");
+        let first = new_key();
+        db.write_key("beta", &first);
+        let a = db.start_with("a", &url, false).await.expect("a starts");
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert_eq!(a.ready().await, Some(1));
+        let code = |node: &Node| {
+            let entry = node.state().tenants().tenant_keys("beta").unwrap();
+            entry.keys().err().map(|e| e.code())
+        };
+
+        let last = if how == "shared" {
+            // acme signs with beta's retired key.
+            let k = new_key();
+            let previous = db.keys().join("beta").join(super::keys::PREVIOUS_DIR);
+            std::fs::create_dir_all(&previous).unwrap();
+            std::fs::write(previous.join("1.pem"), k.private_key_pem()).unwrap();
+            reload_in_term(&a, "beta", Default::default())
+                .await
+                .unwrap();
+            let last = in_force_on(&db).await["tenant-keys:beta"].clone();
+            db.write_key("acme", &k);
+            reload_in_term(&a, "acme", every_flag()).await.unwrap();
+            assert_eq!(code(&a), Some("tenant_key_shared"));
+            reload_tenants_on(&a).await.unwrap();
+            last
+        } else {
+            // Held by an operator's keys reload, then its key cannot be read.
+            reference.plant("beta", &first, 1);
+            let second = new_key();
+            db.write_key("beta", &second);
+            reload_in_term(&a, "beta", every_flag()).await.unwrap();
+            assert_eq!(code(&a), Some("tenant_chain_unjudged"));
+            let last = in_force_on(&db).await["tenant-keys:beta"].clone();
+            assert_eq!(last, json!(digest_of(&second)));
+            db.spoil_key("beta");
+            for _ in 0..2 {
+                reload_tenants_on(&a).await.unwrap();
+                assert_eq!(code(&a), Some("key_file_unreadable"), "{how}");
+                assert_eq!(in_force_on(&db).await["tenant-keys:beta"], last, "{how}");
+            }
+            if how == "held again" {
+                db.write_key("beta", &second);
+                reload_tenants_on(&a).await.unwrap();
+                assert_eq!(code(&a), Some("tenant_chain_unjudged"));
+            }
+            last
+        };
+        assert_eq!(last.as_str().map(str::len), Some(64), "{how}: {last}");
+        turn_off(&db, "disabled");
+        reload_tenants_on(&a).await.unwrap();
+        assert_eq!(last_keys_of(&db, "beta").await, last, "{how}");
+
+        reference.planted.lock().unwrap().remove("beta");
+        let _ = std::fs::remove_dir_all(db.keys().join("beta"));
+        db.write_key("beta", &new_key());
+        db.write_tenant("beta", "");
+        reload_tenants_on(&a).await.unwrap();
+        assert_eq!(code(&a), Some("tenant_keys_not_in_force"), "{how}");
+    }
+}
+
+/// A tenants reload that turns a tenant off while the tenant's own keys reload waits, its new
+/// keys named in the digests in force already, keeps the digest of the keys in force: the
+/// keys reload is refused, and the tenant turned on again is served with the keys it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tenant_turned_off_during_its_keys_reload_keeps_the_keys_in_force() {
+    for how in ["disabled", "removed"] {
+        let Some(db) =
+            Db::new("a_tenant_turned_off_during_its_keys_reload_keeps_the_keys_in_force").await
+        else {
+            return;
+        };
+        db.write_tenant("acme", "");
+        db.write_tenant("beta", "");
+        let (own, other) = (new_key(), new_key());
+        db.write_key("beta", &own);
+        let a = db.node_with_key_files("a").await;
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert_eq!(a.ready().await, Some(1));
+        let last = in_force_on(&db).await["tenant-keys:beta"].clone();
+        assert_eq!(last, json!(digest_of(&own)));
+
+        let (reached, at_record) = tokio::sync::oneshot::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let once = std::sync::Mutex::new(Some((reached, wait)));
+        let hook: super::TestHook = Arc::new(move |_: &str| {
+            if let Some((reached, wait)) = once.lock().unwrap().take() {
+                reached.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(60)).unwrap();
+            }
+        });
+        let tenancy = Arc::clone(a.state().tenancy().unwrap());
+        *tenancy.before_tenant_record.lock().unwrap() = Some(hook);
+        db.write_key("beta", &other);
+        let (refused, ()) = tokio::join!(reload_in_term(&a, "beta", every_flag()), async {
+            at_record.await.unwrap();
+            assert_eq!(
+                in_force_on(&db).await["tenant-keys:beta"],
+                json!(digest_of(&other)),
+                "{how}: named ahead"
+            );
+            turn_off(&db, how);
+            reload_tenants_on(&a).await.unwrap();
+            go.send(()).unwrap();
+        });
+        assert_eq!(refused.unwrap_err().stable_code(), "tenant_unknown");
+        assert_eq!(last_keys_of(&db, "beta").await, last, "{how}");
+
+        db.write_key("beta", &own);
+        db.write_tenant("beta", "");
+        reload_tenants_on(&a).await.unwrap();
+        assert_eq!(chain_signer(&a, "beta"), Some(own.key_id()), "{how}");
+        assert_eq!(in_force_on(&db).await["tenant-keys:beta"], last, "{how}");
     }
 }
 
