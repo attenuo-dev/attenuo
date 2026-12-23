@@ -3308,7 +3308,7 @@ mod tests {
             ("client_spiffe_endpoint.rs", 1, "fetches a SPIFFE bundle: no store"),
             ("client_spiffe.rs", 2, "fetches and writes a SPIFFE bundle file: no store"),
             ("issuer_keys.rs", 1, "on_blocking_pool: reads key files, no store"),
-            ("reload_reads.rs", 1, "a reload's read of its files, or its connection to Vault: no store"),
+            ("reload_reads.rs", 1, "a reload's or a cluster report's read of its files, or a reload's connection to Vault: no store"),
             ("listen.rs", 1, "the accept loop: each request goes through the gate"),
             ("telemetry.rs", 2, "the OpenTelemetry exporter: no store"),
             ("idp/jwks.rs", 1, "the IdP key fetch: no store"),
