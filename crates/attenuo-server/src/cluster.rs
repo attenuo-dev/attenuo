@@ -3317,10 +3317,12 @@ mod tests {
             ("tenancy/readiness.rs", 1, "the read of a tenant's chain head for its readiness: a task under the Scope of the request that started it (cluster::scoped), whose result every request that asks meanwhile shares"),
             (
                 "console_oidc/mod.rs",
-                1,
-                "the audit record of a console sign-in or logout, on the default tenant's \
-                 handle, awaited by its request on the leader: Carry takes the request's scope \
-                 along",
+                2,
+                "the audit record of a console sign-in, step-up, logout or revocation, on the \
+                 default tenant's handle, awaited by its request or by its to_the_end task: \
+                 Carry takes the scope of either along; what such a request writes and records \
+                 (to_the_end): a task under the Scope of the request that started it \
+                 (cluster::scoped)",
             ),
             (
                 "console_oidc/sessions.rs",

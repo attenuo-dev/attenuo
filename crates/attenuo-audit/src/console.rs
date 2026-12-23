@@ -460,7 +460,8 @@ pub trait ConsoleSessionStore: Send + Sync {
     /// while the session still holds what that step-up wrote (`undo.raised_auth_time`,
     /// `up.acr` and `up.grant`'s claims and role). Leaves `last_seen` as it is. Whether it was
     /// put back: `false` when the session is gone or was changed since (a later step-up, say),
-    /// and then nothing changed. With no `up.grant`, `false`.
+    /// and then nothing changed. With no `up.grant`, `false`. After `false` the caller must end
+    /// the session, as after an error.
     ///
     /// # Errors
     ///

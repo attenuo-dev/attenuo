@@ -3,7 +3,10 @@
 //! its record (a trigger refuses the record), and a commit whose outcome the store could not
 //! report is recorded as what it did; a store fault while a sign-in makes its session is
 //! audited; a sign-in with an `auth_time` ahead of the clock is refused; revocations are rate
-//! limited per caller.
+//! limited per caller; a session that a step-up may have raised with no record ends; what a
+//! route writes is recorded when the client goes away.
+
+use axum::response::Response;
 
 use super::*;
 
@@ -179,6 +182,36 @@ async fn a_step_up_without_its_record_is_undone() {
     assert_step_up_required(st, &v, "auth_time_too_old", "after the undo");
 }
 
+/// The record of a step-up cannot be written, and another step-up of the session wrote it since
+/// (a trigger gives it a later `auth_time`): it cannot be put back, and the session ends.
+#[tokio::test]
+async fn a_step_up_without_its_record_ends_a_session_that_changed_since() {
+    let h = H::start().await;
+    let (session, other) = (h.sign_in().await, h.sign_in().await);
+    h.clock.advance(Duration::from_secs(301));
+    add_trigger(
+        &h,
+        "refuse_step_up",
+        &refuse_record_of("admin.console.step_up"),
+    );
+    add_trigger(
+        &h,
+        "later_step_up",
+        "AFTER UPDATE OF auth_time ON console_sessions WHEN NEW.auth_time > OLD.auth_time \
+         BEGIN UPDATE console_sessions SET auth_time = NEW.auth_time + 1 \
+         WHERE id_sha256 = NEW.id_sha256; END;",
+    );
+    let r = h.step_up(&session).await;
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["code"], "admin_action_not_audited", "{v}");
+    let (st, v) = h.whoami(&session).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{v}");
+    assert_eq!(h.whoami(&other).await.0, StatusCode::OK);
+    assert_eq!(h.live().await, 1);
+    assert!(h.records_of("admin.console.step_up").is_empty());
+}
+
 /// Round 2, item 3: the record of a sign-in cannot be written, so its session is deleted
 /// before its cookie is sent: no session, and `admin_action_not_audited`.
 #[tokio::test]
@@ -216,6 +249,154 @@ async fn a_step_up_whose_commit_is_unknown_records_what_happened() {
     assert_eq!(up[0].decision, attenuo_core::Decision::Allow);
     let (st, v) = h.post_with(&session, "/admin/keys/reload", "{}").await;
     assert_ran(st, &v, "after the unknown commit");
+}
+
+/// A step-up whose commit the store could not report, and whose session does not hold what it
+/// wrote (a trigger writes another `acr`, as another step-up would): the session ends, and the
+/// refusal is recorded.
+#[tokio::test]
+async fn a_step_up_of_unknown_outcome_that_is_not_found_ends_the_session() {
+    let h = H::start().await;
+    let (session, other) = (h.sign_in().await, h.sign_in().await);
+    h.clock.advance(Duration::from_secs(301));
+    add_trigger(
+        &h,
+        "another_step_up",
+        "AFTER UPDATE OF auth_time ON console_sessions WHEN NEW.auth_time > OLD.auth_time \
+         BEGIN UPDATE console_sessions SET acr = 'urn:test:another' \
+         WHERE id_sha256 = NEW.id_sha256; END;",
+    );
+    h.oidc.sessions().fail_after_commit("step_up");
+    let (st, code) = refused_step_up(&h, &session).await;
+    assert_eq!(
+        (st, code.as_str()),
+        (StatusCode::INTERNAL_SERVER_ERROR, "server_error")
+    );
+    assert_eq!(h.whoami(&session).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(h.whoami(&other).await.0, StatusCode::OK);
+    let up = h.records_of("admin.console.step_up");
+    assert_eq!(up.len(), 1, "{up:?}");
+    assert_eq!(up[0].decision, attenuo_core::Decision::Deny);
+    assert_eq!(up[0].reason, "server_error");
+}
+
+/// The task that finishes what a route writes runs in the scope and under the span of the
+/// request that started it.
+#[tokio::test]
+async fn work_to_the_end_keeps_the_scope_and_the_span_of_its_request() {
+    use crate::cluster::{scoped, Scope};
+    use tracing::Instrument;
+    let scope = Some(Scope::Term { term: 3, epoch: 7 });
+    let _log = tracing::subscriber::set_default(tracing_subscriber::registry());
+    let span = tracing::info_span!("a_request");
+    let seen = super::super::super::to_the_end(async {
+        tokio::task::yield_now().await;
+        (Scope::current(), tracing::Span::current().id())
+    });
+    let seen = scoped(scope, seen.instrument(span.clone())).await;
+    assert!(span.id().is_some());
+    assert_eq!(seen, (scope, span.id()));
+    assert_eq!(Scope::current(), None);
+}
+
+/// Poll the handler `work` until the value `sql` reads is `want`, then drop it, as the server
+/// does when the client goes away, and wait for the record of `tool`. The handler is polled
+/// only from here, so it is dropped with its write made and its record not begun by it.
+async fn dropped_after_its_write(
+    h: &H,
+    work: impl std::future::Future<Output = Response>,
+    sql: &str,
+    want: i64,
+    tool: &str,
+) -> attenuo_core::DecisionRecord {
+    let conn = rusqlite::Connection::open(h.dir.path().join("audit.sqlite")).unwrap();
+    let written = || conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap() == want;
+    let before = h.records_of(tool).len();
+    assert!(!written(), "{tool}: nothing to wait for");
+    let mut work = Box::pin(work);
+    while !written() {
+        let polled =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(work.as_mut().poll(cx))).await;
+        assert!(polled.is_pending(), "{tool}: answered with nothing written");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    drop(work);
+    for _ in 0..500 {
+        let mut records = h.records_of(tool);
+        if records.len() > before {
+            return records.pop().unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{tool}: no record");
+}
+
+/// A sign-in, a step-up, a logout and a revocation of sessions are recorded also when the
+/// client goes away before the answer.
+#[tokio::test]
+async fn what_the_console_writes_is_recorded_when_the_client_goes_away() {
+    use super::super::super as console;
+    use axum::extract::{Extension, State};
+
+    use crate::routes::extract::Query;
+
+    const LIVE: &str = "SELECT count(*) FROM console_sessions";
+    let h = H::start().await;
+    let ctx = || console::Ctx {
+        state: h.state.clone(),
+        oidc: h.oidc.clone(),
+    };
+    let callback = |s: &Started| {
+        let mut headers = axum::http::HeaderMap::new();
+        let cookie = format!("{}={}", console::LOGIN_COOKIE, s.login_cookie);
+        headers.insert("cookie", cookie.parse().unwrap());
+        let q = console::CallbackQuery {
+            code: Some(h.idp.authorize(&s.location)),
+            state: Some(s.state.clone()),
+            ..Default::default()
+        };
+        console::callback(State(ctx()), headers, Query(q))
+    };
+    let allowed = |r: &attenuo_core::DecisionRecord| {
+        assert_eq!(r.decision, attenuo_core::Decision::Allow, "{r:?}");
+    };
+
+    let started = h.start_login().await;
+    allowed(&dropped_after_its_write(&h, callback(&started), LIVE, 1, "admin.console.login").await);
+
+    let session = h.sign_in().await;
+    h.clock.advance(Duration::from_secs(301));
+    let started = h.start_step_up(&session).await;
+    let raised = format!(
+        "SELECT count(*) FROM console_sessions WHERE auth_time > {}",
+        h.auth_time(&session).await
+    );
+    let work = callback(&started);
+    allowed(&dropped_after_its_write(&h, work, &raised, 1, "admin.console.step_up").await);
+
+    let request = axum::http::Request::post("/admin/ui/logout")
+        .header("origin", &h.origin)
+        .header("content-type", "application/json")
+        .header("cookie", format!("{}={session}", console::SESSION_COOKIE))
+        .header(console::CSRF_HEADER, h.csrf(&session).await)
+        .body(axum::body::Body::from("{}"))
+        .unwrap();
+    let work = console::logout(State(ctx()), request);
+    allowed(&dropped_after_its_write(&h, work, LIVE, 1, "admin.console.logout").await);
+
+    let body = json!({ "sub": "alice-0001" }).to_string();
+    let work = async {
+        axum::response::IntoResponse::into_response(
+            console::revoke_sessions(
+                State(h.state.clone()),
+                Extension(crate::operators::AdminIdentity::unknown_sso()),
+                crate::routes::extract::Body(body.into()),
+            )
+            .await,
+        )
+    };
+    let tool = "admin.console.sessions.revoke";
+    allowed(&dropped_after_its_write(&h, work, LIVE, 0, tool).await);
 }
 
 /// Round 2, item 3: a sign-in whose commit the store could not report finds its session and

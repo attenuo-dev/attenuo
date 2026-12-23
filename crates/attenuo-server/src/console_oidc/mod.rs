@@ -1086,6 +1086,24 @@ async fn audit_record(
     })
 }
 
+/// Run `work`, what a route writes to the session store and then records, to its end: it is a
+/// task of its own, under the scope and the span of the request, so it goes on when the
+/// request's handler is dropped (the client went away). A panic of it is the caller's.
+async fn to_the_end<T: Send + 'static>(
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    let scope = crate::cluster::Scope::current();
+    let work = tracing::Instrument::in_current_span(crate::cluster::scoped(scope, work));
+    match tokio::spawn(work).await {
+        Ok(done) => done,
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // Nothing cancels the task but the end of the runtime, which ends this one too.
+            Err(_) => std::future::pending().await,
+        },
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Routes
 // ---------------------------------------------------------------------------------------------
@@ -1312,6 +1330,24 @@ async fn finish_login(
                 Refusal::IdTokenInvalid(e.description())
             }
         })?;
+    let ctx = ctx.clone();
+    to_the_end(
+        async move { finish_verified(&ctx, &pending, step_up, &verified, &nonce, now).await },
+    )
+    .await
+}
+
+/// The rest of a callback, once the ID token verified: what it writes and records. No call to
+/// the provider is made from here on.
+async fn finish_verified(
+    ctx: &Ctx,
+    pending: &ConsoleLogin,
+    step_up: Option<[u8; 32]>,
+    verified: &crate::idp::VerifiedAssertion,
+    nonce: &str,
+    now: time::OffsetDateTime,
+) -> Result<Response, Refusal> {
+    let oidc = &ctx.oidc;
     let claims = &verified.claims;
     let nonce_ok = claims
         .get("nonce")
@@ -1352,7 +1388,7 @@ async fn finish_login(
         return Err(refuse(Refusal::IdTokenInvalid("nonce_mismatch")).await);
     }
     if let Some(session) = step_up {
-        return finish_step_up(ctx, session, &pending, &verified, operator.clone()).await;
+        return finish_step_up(ctx, session, pending, verified, operator.clone()).await;
     }
     let auth_time = crate::idp::numeric_date(claims, "auth_time");
     let now_s = now.unix_timestamp();
@@ -1628,8 +1664,11 @@ async fn finish_step_up(
         Ok(StepUp::SignInGone) => return Err(refuse(Refusal::StateInvalid).await),
         Err(SessionStoreError::Store(detail) | SessionStoreError::Unreadable(detail)) => {
             // The commit may have happened all the same (an error at the commit, on Postgres):
-            // never a deny for a raise that may stand. Look at the session and record what is
-            // true; what cannot be known is removed, and what cannot be removed has no record.
+            // never a deny for a raise that may stand. Look at the session: one that holds
+            // this raise is recorded, and any other ends, whatever it holds. Another step-up
+            // may have written over this raise and put it back when it is undone itself, and
+            // a commit still under way is not seen yet, so what is there now cannot say that
+            // this raise will not stand. What cannot be ended has no record.
             tracing::error!(detail = ?detail, "console step-up: the session store failed");
             let ours = |s: &ConsoleSession| {
                 s.issuer == verified.issuer
@@ -1642,8 +1681,8 @@ async fn finish_step_up(
             };
             match oidc.sessions.touch(session, now).await {
                 Ok(Some(s)) if ours(&s) => None,
-                Ok(_) => return Err(refuse(Refusal::Store).await),
-                Err(_) => {
+                Ok(None) => return Err(refuse(Refusal::Store).await),
+                Ok(Some(_)) | Err(_) => {
                     if oidc.sessions.delete(session).await.is_err() {
                         tracing::error!(
                             "console step-up: whether the session was raised is unknown and it \
@@ -1666,10 +1705,15 @@ async fn finish_step_up(
                     .await
                 {
                     Ok(true) => {}
-                    Ok(false) => tracing::info!(
-                        "console step-up without its record: the session ended or changed \
-                         since, so there was nothing to undo"
-                    ),
+                    Ok(false) => {
+                        // Gone, or another step-up wrote over this raise, and would put it
+                        // back when it is undone itself: the session is not kept.
+                        tracing::warn!(
+                            "console step-up without its record: the session ended or changed \
+                             since, so it cannot be put back; ending the session"
+                        );
+                        end_unrecorded(oidc, session).await;
+                    }
                     Err(u) => {
                         tracing::error!(error = %u, "console step-up without its record: the undo failed; ending the session");
                         end_unrecorded(oidc, session).await;
@@ -1744,18 +1788,24 @@ pub async fn logout(State(ctx): State<Ctx>, req: Request) -> Response {
             )
         }
     };
-    if let Err(r) = ctx.oidc.sessions.delete(sha256(&id)).await {
-        return Refusal::from(r).into_api().into_response();
-    }
-    audit_event(
-        &ctx.state,
-        who,
-        "admin.console.logout",
-        attenuo_core::Decision::Allow,
-        crate::routes::REASON_ADMIN_ACTION,
-        account,
-    )
+    let writing = ctx.clone();
+    let ended = to_the_end(async move {
+        writing.oidc.sessions.delete(sha256(&id)).await?;
+        audit_event(
+            &writing.state,
+            who,
+            "admin.console.logout",
+            attenuo_core::Decision::Allow,
+            crate::routes::REASON_ADMIN_ACTION,
+            account,
+        )
+        .await;
+        Ok::<_, SessionStoreError>(())
+    })
     .await;
+    if let Err(e) = ended {
+        return Refusal::from(e).into_api().into_response();
+    }
     let end = match ctx.oidc.discovery().await {
         Ok(d) => d.end_session_endpoint.as_deref().and_then(|e| {
             let mut url = reqwest::Url::parse(e).ok()?;
@@ -2282,41 +2332,44 @@ pub async fn revoke_sessions(
             retry,
         ));
     }
-    let now = state.now().unix_timestamp();
-    let done = oidc
-        .sessions
-        .revoke_subject(issuer.clone(), body.sub.clone(), now)
-        .await
-        .map_err(|e| Refusal::from(e).into_api())?;
-    tracing::warn!(
-        operator = %who.name,
-        issuer = %issuer,
-        sub = ?body.sub,
-        revoked = done.sessions,
-        sign_ins_cancelled = done.sign_ins,
-        "console sessions revoked"
-    );
-    let audit_id = audit_event(
-        &state,
-        who,
-        "admin.console.sessions.revoke",
-        attenuo_core::Decision::Allow,
-        crate::routes::REASON_ADMIN_ACTION,
-        json!({
+    to_the_end(async move {
+        let now = state.now().unix_timestamp();
+        let done = oidc
+            .sessions
+            .revoke_subject(issuer.clone(), body.sub.clone(), now)
+            .await
+            .map_err(|e| Refusal::from(e).into_api())?;
+        tracing::warn!(
+            operator = %who.name,
+            issuer = %issuer,
+            sub = ?body.sub,
+            revoked = done.sessions,
+            sign_ins_cancelled = done.sign_ins,
+            "console sessions revoked"
+        );
+        let audit_id = audit_event(
+            &state,
+            who,
+            "admin.console.sessions.revoke",
+            attenuo_core::Decision::Allow,
+            crate::routes::REASON_ADMIN_ACTION,
+            json!({
+                "issuer": issuer,
+                "sub": body.sub,
+                "revoked": done.sessions,
+                "sign_ins_cancelled": done.sign_ins,
+            }),
+        )
+        .await;
+        Ok(Json(json!({
             "issuer": issuer,
             "sub": body.sub,
             "revoked": done.sessions,
             "sign_ins_cancelled": done.sign_ins,
-        }),
-    )
-    .await;
-    Ok(Json(json!({
-        "issuer": issuer,
-        "sub": body.sub,
-        "revoked": done.sessions,
-        "sign_ins_cancelled": done.sign_ins,
-        "audit_id": audit_id,
-    })))
+            "audit_id": audit_id,
+        })))
+    })
+    .await
 }
 
 #[cfg(test)]
