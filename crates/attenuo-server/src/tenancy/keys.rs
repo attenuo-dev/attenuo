@@ -124,7 +124,7 @@ pub enum KeySource {
         /// `None` when the platform has none, and then no tenant has a key.
         connection: Option<Box<VaultSignerSection>>,
         /// The limit on how often that connection is asked for signatures: the server's one
-        /// ([`crate::tenancy::Tenancy::with_signature_limiter`]), so the platform's and every
+        /// (`crate::tenancy::Tenancy::with_signature_limiter`), so the platform's and every
         /// tenant's signer take their slots from the same place.
         limiter: Arc<Limiter>,
     },
@@ -368,6 +368,21 @@ impl KeySource {
             }
             Self::Vault { .. } => text.to_owned(),
         }
+    }
+
+    /// The keys of `tenant` were not read in time, or not at all because earlier reads of them
+    /// have not ended (`why`): the error of a key file that cannot be read, or of a Vault key
+    /// that cannot be used, as in the default tenant's keys reload.
+    pub(crate) fn not_read(&self, tenant: &TenantId, why: &str) -> KeyLoadError {
+        let Some(path) = self.dir_of(tenant) else {
+            return KeyLoadError::Signer(format!("connecting to Vault for its key: {why}"));
+        };
+        let shown = self.scrub(&format!(
+            "reading the key files in {}: {why}",
+            path.display()
+        ));
+        let why = why.to_owned();
+        KeyLoadError::File(KeyFileError::Unreadable { path, why }, shown)
     }
 
     /// The Vault key of `tenant`: its connection, name and pin.

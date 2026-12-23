@@ -29,7 +29,15 @@
 //! it is; when many are late it fails at its 60 s, and is tried again
 //! ([`crate::reload_reads`]).
 //!
-//! Not under that lock, and with [`TENANT_READ_LIMIT`] too: the files of a tenant whose state is
+//! The keys reloads read under locks of their own, with
+//! [`RELOADED_KEYS_LIMIT`](super::key_reload::RELOADED_KEYS_LIMIT):
+//!
+//! | Reload | Read | When it is late |
+//! |---|---|---|
+//! | a tenant's keys | its key files or its Vault key, under the tenant's lock, which a takeover waits for | `422 key_file_unreadable` (`keys_signer_failed` for a Vault key): the keys in force stay |
+//! | platform keys | the platform chain's, under the lock of that reload | the same |
+//!
+//! Not under any of these locks, and with [`TENANT_READ_LIMIT`] too: the files of a tenant whose state is
 //! built for a request ([`super::runtime`]). Late ones fail the build, and the tenant answers
 //! `404 tenant_unknown`.
 

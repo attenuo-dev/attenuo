@@ -3618,6 +3618,129 @@ fn rotate_platform_key_files(f: &Fixture) -> String {
     second
 }
 
+/// A platform keys reload whose read hangs answers within its limit, as for a key file that
+/// cannot be read: the platform chain's keys stay, its `deny` is in the platform chain, and its
+/// lock is free. What the read gives later changes nothing and is not recorded; the next reload
+/// reads the files again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_keys_reload_ends_by_its_limit_when_its_read_hangs() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let platform = attenuo_core::TenantId::platform();
+    let first = state.unscoped_audit().chain_signer_kid(&platform).unwrap();
+    let second = rotate_platform_key_files(&f);
+    let token = platform_op("admin");
+    let short = std::time::Duration::from_millis(300);
+    let hold = |reads| {
+        crate::tenancy::key_reload::hold_reloaded_keys(
+            &state,
+            &[attenuo_core::tenant::PLATFORM],
+            reads,
+            short,
+        )
+    };
+    let reload = || async {
+        let sent = post(&app, "/admin/platform/keys/reload", &token, json!({}));
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(20), sent).await;
+        answer.expect("a platform keys reload waits for a read that hangs")
+    };
+    let in_force = || {
+        (
+            crate::tenancy::key_reload::platform_kids_held(&state),
+            state.unscoped_audit().chain_signer_kid(&platform),
+            platform_records_of(&state, crate::tenancy::platform_keys::TOOL).len(),
+        )
+    };
+    let release = hold(1);
+    let (status, body) = reload().await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "key_file_unreadable", "{body}");
+    let detail = body["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("reading the key files in <keys>/platform: not done within 0.3 s")
+            && detail.contains("verifying keys are unchanged"),
+        "{detail}"
+    );
+    assert!(state.platform_chain().reload.try_lock().is_ok());
+    let records = platform_records_of(&state, crate::tenancy::platform_keys::TOOL);
+    let [deny] = records.as_slice() else {
+        panic!("{records:?}");
+    };
+    assert_eq!(deny.decision, attenuo_core::Decision::Deny);
+    assert_eq!(deny.reason, "key_file_unreadable");
+    let after = in_force();
+    assert_eq!(after.0.iter().collect::<Vec<_>>(), [&first]);
+    assert_eq!(after.1.as_ref(), Some(&first));
+
+    // The read ends, with the new key in its hands.
+    drop(release);
+    state.reload_reads.all_ended().await;
+    assert_eq!(in_force(), after, "a read nobody waited for did something");
+
+    // It has the bound of one file on the reads that have not ended.
+    let release = hold(usize::MAX);
+    for _ in 0..crate::reload_reads::MAX_UNENDED {
+        assert_eq!(reload().await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let (_, body) = reload().await;
+    let detail = body["detail"].as_str().unwrap();
+    assert!(detail.contains("8 earlier reads have not ended"), "{body}");
+    drop(release);
+    state.reload_reads.all_ended().await;
+
+    state.reload_reads.set_limits(&[]);
+    let (status, body) = reload().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["signing_kid"], json!(second), "{body}");
+    assert_eq!(
+        state.unscoped_audit().chain_signer_kid(&platform),
+        Some(second)
+    );
+}
+
+/// A whole takeover that finds a tenant's keys reload of the term before under way, its read
+/// hanging, waits for it no longer than the read's limit, and the node serves with the tenant's
+/// keys in force.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_is_not_held_by_a_keys_reload_whose_read_hangs() {
+    let f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, state, _) = f.takeover_server(dir.path(), &fixture_operators());
+    state.leadership.ensure_ready().await;
+    let kid = || {
+        let entry = state.tenants().tenant_keys("alpha").unwrap();
+        let keys = entry.keys().unwrap_or_else(|e| panic!("{e}"));
+        keys.issuer.key_id()
+    };
+    let own = kid();
+    let limit = std::time::Duration::from_secs(1);
+    let release = crate::tenancy::key_reload::hold_reloaded_keys(&state, &["alpha"], 1, limit);
+    let sent = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let admin = tenant_op("alpha", "admin");
+            post(&app, "/t/alpha/admin/keys/reload", &admin, json!({})).await
+        })
+    };
+    let lock = Arc::clone(&state.tenants().tenant_keys("alpha").unwrap().reload);
+    let in_time = std::time::Duration::from_secs(20);
+    tokio::time::timeout(in_time, async {
+        while lock.try_lock().is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the keys reload takes its lock");
+    let took = tokio::time::timeout(in_time, take_over(&state)).await;
+    assert!(took.expect("a takeover waits for a read that hangs"));
+    let (status, body) = sent.await.unwrap();
+    assert!(!status.is_success(), "{body}");
+    assert_eq!(kid(), own);
+    drop(release);
+    state.reload_reads.all_ended().await;
+    assert_eq!(kid(), own);
+}
+
 /// A store fault at the platform key's swap (after the new signer is
 /// set, before the trust) leaves the platform chain with the signer it had, not with none,
 /// and answers `500 platform_keys_swap_failed`, not a `422 tenant_key_shared` that says

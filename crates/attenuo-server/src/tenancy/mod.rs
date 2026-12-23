@@ -93,8 +93,9 @@ pub struct Tenancy {
     #[cfg(test)]
     pub(crate) before_import_read: std::sync::Mutex<Option<TestHook>>,
     /// Tests: run with the tenant's name on the blocking thread that reads a tenant's key at a
-    /// takeover or a tenants reload ([`key_reload::read_keys`]), before it reads, so a test
-    /// can hold a read past its deadline.
+    /// takeover or a tenants reload ([`key_reload::read_keys`]) or at a keys reload
+    /// ([`key_reload::read_reloaded_keys`], with `platform` for the platform chain's), before
+    /// it reads, so a test can hold a read past its deadline.
     #[cfg(test)]
     pub(crate) before_key_read: std::sync::Mutex<Option<TestHook>>,
     /// Tests: the deadline of one tenant's key read in place of

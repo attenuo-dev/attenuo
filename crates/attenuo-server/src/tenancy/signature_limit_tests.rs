@@ -553,3 +553,52 @@ async fn a_failed_takeover_puts_back_who_shares_the_limit() {
     assert_eq!(during, ["alpha", "default"]);
     assert_eq!(s.counted(), ["alpha", "beta", "default"]);
 }
+
+/// A key in Vault that a keys reload does not get in time is refused as one Vault does not give,
+/// a tenant's and the platform chain's: the key in force stays, and the signer that a late read
+/// makes is dropped, so it holds no place among those that share the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_in_vault_that_is_not_read_in_time_is_refused_as_one_that_cannot_be_used() {
+    let f = Fixture::new(&["alpha"], None);
+    let server = f.start();
+    let state = &server.state;
+    let limit = std::time::Duration::from_millis(300);
+    let counted = server.counted();
+    let release = super::key_reload::hold_reloaded_keys(state, &["alpha"], 1, limit);
+    let reload = super::key_reload::reload_tenant_keys(
+        state,
+        "alpha",
+        AdminIdentity::legacy(),
+        Default::default(),
+    );
+    let in_time = std::time::Duration::from_secs(20);
+    let answer = tokio::time::timeout(in_time, reload).await;
+    let refused = answer.expect("the reload answers").unwrap_err();
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(refused.stable_code(), "keys_signer_failed");
+    assert!(
+        refused
+            .detail
+            .contains("connecting to Vault for its key: not done within 0.3 s"),
+        "{}",
+        refused.detail
+    );
+    drop(release);
+    state.reload_reads.all_ended().await;
+    assert_eq!(server.counted(), counted);
+    server.reload_own_keys("alpha").await;
+
+    let platform = attenuo_core::tenant::PLATFORM;
+    let release = super::key_reload::hold_reloaded_keys(state, &[platform], 1, limit);
+    let reload = super::platform_keys::reload_platform_keys(
+        axum::extract::State(Arc::clone(state)),
+        axum::Extension(AdminIdentity::legacy()),
+        crate::routes::extract::Body(axum::body::Bytes::new()),
+    );
+    let answer = tokio::time::timeout(in_time, reload).await;
+    let refused = answer.expect("the reload answers").unwrap_err();
+    assert_eq!(refused.stable_code(), "keys_signer_failed");
+    drop(release);
+    state.reload_reads.all_ended().await;
+    assert_eq!(server.counted(), counted);
+}

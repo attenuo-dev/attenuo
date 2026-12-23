@@ -11,8 +11,8 @@
 //! `kid` with the platform's keys or another tenant's is refused (`tenant_key_shared`).
 //!
 //! **The order.** A reload first asks whether the node may still change anything (a node that
-//! no longer leads answers `not_leader` and writes nothing), then reads the key with no lock
-//! held, checks it, and writes its `allow` record, all outside the keyring lock. Only then
+//! no longer leads answers `not_leader` and writes nothing), then reads the key without the
+//! keyring lock, checks it, and writes its `allow` record, all outside the keyring lock. Only then
 //! does it take the lock, check again what other owners could have changed, and swap. A
 //! check that fails under the lock writes a `deny` that names the `allow` record, after the
 //! lock is released. A reload whose keys are unchanged still puts a changed `[issuer]`
@@ -34,6 +34,13 @@
 //! tenant's or the platform's keys holds from its last check to its swap: two reloads that
 //! read the same key cannot both put it in force, and a tenant removed or disabled meanwhile
 //! gets nothing.
+//!
+//! **The time the read has.** A reload reads the key while it holds the lock that keeps two
+//! reloads of the tenant apart, and a takeover takes that lock of every tenant before it reads
+//! their keys again (`reread_for_takeover`). So the read has a limit,
+//! `RELOADED_KEYS_LIMIT`. A read that is late is refused as a key that cannot be read, the
+//! keys in force stay (a tenant with none still has none), the lock is free again, and what the
+//! read gives later is dropped.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -451,7 +458,9 @@ fn hold_refusal(tenant: &str, why: &KeyLoadError, after: &str) -> ApiError {
 /// disabled, or the default, whose keys reload is `POST /admin/keys/reload`), also when a
 /// tenants reload removed, disabled or loaded it again while this one ran; 422 `key_file_unreadable`,
 /// `key_file_invalid`, `key_duplicate` or `keys_signer_failed` when the key cannot be read
-/// (or a missing signing key, which a reload never makes); 422 `tenant_key_shared` for a key
+/// (or a missing signing key, which a reload never makes), or not within
+/// `RELOADED_KEYS_LIMIT` (`key_file_unreadable`, or `keys_signer_failed` for a key in
+/// Vault); 422 `tenant_key_shared` for a key
 /// of the platform or of another tenant; 422 `tenant_keys_not_in_force` for keys of another
 /// digest than the one in force, for a tenant whose keys this node could not read at its
 /// takeover; 422 `keys_reload_drops_current` and
@@ -526,17 +535,16 @@ pub async fn reload_tenant_keys(
     };
     let source = tenancy.key_source().clone();
     let reading = id.clone();
-    let read = state
-        .blocking(move |s| {
-            source
-                .load(&reading, config, &s.metrics, false)
-                .and_then(|issuer| {
-                    IssuerKeys::new(issuer)
-                        .map(|k| k.with_max_ttl(max_ttl))
-                        .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
-                })
-        })
-        .await;
+    let read = read_reloaded_keys(state, &tenancy, &id, move |s| {
+        source
+            .load(&reading, config, &s.metrics, false)
+            .and_then(|issuer| {
+                IssuerKeys::new(issuer)
+                    .map(|k| k.with_max_ttl(max_ttl))
+                    .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
+            })
+    })
+    .await;
     // A tenant whose keys this node could not read at its takeover gets only the keys the
     // digests in force name for it, before its chain is judged under any
     // (`crate::cluster_status::kept_refusal`, `tenant_keys_not_in_force`).
@@ -1280,6 +1288,86 @@ pub const KEY_READS_AT_ONCE: usize = 16;
 /// 60 s limit, so a slow Vault cannot make the takeover itself time out.
 pub const KEY_READS_TOTAL: Duration = Duration::from_secs(20);
 
+/// The longest a tenant's keys reload waits for the tenant's key, and the platform keys reload
+/// for the platform chain's, in files or in Vault: as long as the keys reload of the default
+/// tenant waits for its key files. What Vault is asked for (the key's versions and two test
+/// signatures) has limits of its own, 2.5 s each, so it is a file that uses this one up.
+///
+/// It is longer than the [`KEY_READ_DEADLINE`] a takeover gives one tenant, since a reload is
+/// how a key is replaced that must go at once, and it leaves a takeover room in its 60 s. The
+/// takeover waits for the lock of a tenant whose reload is under way. That reload holds it for
+/// this limit when its read hangs, or, when its read ends just in time, up to
+/// [`KEY_READS_TOTAL`] more for the keys of the tenants that have none ([`keyless_claims`]).
+/// Then the takeover's own reads take up to [`KEY_READS_TOTAL`]. That is 50 s. Reloads that
+/// wait for the lock too do not add up either: once
+/// [`MAX_UNENDED_OF_TENANT`](crate::reload_reads::MAX_UNENDED_OF_TENANT) reads of a tenant's
+/// keys hang, the next reload is refused at once, which makes 40 s.
+pub(crate) const RELOADED_KEYS_LIMIT: Duration = crate::reload_reads::READ_LIMIT;
+
+const _: () = {
+    let (limit, reads) = (RELOADED_KEYS_LIMIT.as_secs(), KEY_READS_TOTAL.as_secs());
+    let hung = crate::reload_reads::MAX_UNENDED_OF_TENANT as u64 * limit;
+    let takeover = crate::cluster::RELOAD_TIMEOUT.as_secs();
+    assert!(limit + 2 * reads < takeover && hung + reads < takeover);
+};
+
+/// Run `read`, the read of the keys of `whose` (a tenant, or the platform chain) that its keys
+/// reload makes while it holds its lock, on the blocking pool, and wait for it at most
+/// [`RELOADED_KEYS_LIMIT`].
+///
+/// # Errors
+///
+/// As `read`; or it was late, or not run because earlier ones have not ended
+/// ([`crate::tenancy::keys::KeySource::not_read`]), which is logged, and counted for a tenant
+/// (`tenant_key_reads_late_total`). What a late read gives is dropped.
+pub(crate) async fn read_reloaded_keys<T: Send + 'static>(
+    state: &Arc<AppState>,
+    tenancy: &crate::tenancy::Tenancy,
+    whose: &TenantId,
+    read: impl FnOnce(&AppState) -> Result<T, KeyLoadError> + Send + 'static,
+) -> Result<T, KeyLoadError> {
+    let what = if whose.is_platform() {
+        crate::reload_reads::PLATFORM_KEYS.to_owned()
+    } else {
+        crate::reload_reads::keys_of_tenant(whose.as_str())
+    };
+    #[cfg(test)]
+    let (hook, reading) = (
+        tenancy
+            .before_key_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        whose.clone(),
+    );
+    let reader = Arc::clone(state);
+    let done = state
+        .reload_reads
+        .within(&what, RELOADED_KEYS_LIMIT, async move {
+            reader
+                .blocking(move |s| {
+                    #[cfg(test)]
+                    if let Some(h) = hook {
+                        h(reading.as_str());
+                    }
+                    read(s)
+                })
+                .await
+        })
+        .await;
+    done.unwrap_or_else(|late| {
+        tracing::warn!(
+            whose = %whose,
+            reason = %late,
+            "a keys reload did not get the keys in time: what is in force stays"
+        );
+        if !whose.is_platform() {
+            state.metrics.tenant_key_read_late();
+        }
+        Err(tenancy.key_source().not_read(whose, &late))
+    })
+}
+
 /// Read the keys of the tenants of `specs` (a missing key answered as `missing` says), with no lock
 /// held, at most [`KEY_READS_AT_ONCE`] at a time, each within [`KEY_READ_DEADLINE`] and all
 /// within [`KEY_READS_TOTAL`]. A tenant whose read is late gets an error (it fails closed),
@@ -1588,6 +1676,39 @@ fn unjudged(v: &attenuo_audit::RollbackVerdict) -> String {
     }
 }
 
+/// Tests: hold the first `held` reads of the keys of each of `whose` until the answer is
+/// dropped, and give every read of a keys reload `limit`. A held read blocks its thread, so the
+/// clock cannot be paused.
+#[cfg(test)]
+pub(crate) fn hold_reloaded_keys(
+    state: &AppState,
+    whose: &[&str],
+    held: usize,
+    limit: Duration,
+) -> std::sync::mpsc::Sender<()> {
+    use std::sync::{Mutex, PoisonError};
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let left: BTreeMap<String, usize> = whose.iter().map(|w| ((*w).to_owned(), held)).collect();
+    let left = Mutex::new(left);
+    let hook: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+        let mut left = left.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(more) = left.get_mut(name).filter(|n| **n > 0) else {
+            return;
+        };
+        *more -= 1;
+        drop(left);
+        let _ = wait.lock().unwrap_or_else(PoisonError::into_inner).recv();
+    });
+    if let Some(t) = state.tenancy() {
+        *t.before_key_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+    state.reload_reads.set_limit("the reloaded keys of", limit);
+    release
+}
+
 /// Tests: run [`crate::tenancy::Tenancy::before_tenant_record`].
 #[cfg(test)]
 fn record_hook(state: &AppState, tenant: &str) {
@@ -1618,7 +1739,8 @@ fn record_hook(state: &AppState, tenant: &str) {
 /// or not in time, is held with no keys and keeps the digest in force: the takeover goes on.
 ///
 /// The keys are read under every tenant's reload lock but with no keyring lock held; the
-/// keyring lock is taken only for the checks and the swap. Each re-read entry is a new one, so
+/// keyring lock is taken only for the checks and the swap. A tenant's lock is waited for no
+/// longer than a keys reload may hold it, whatever its files do ([`RELOADED_KEYS_LIMIT`]). Each re-read entry is a new one, so
 /// a failed takeover that puts the old keyring back puts the old keys back with it.
 ///
 /// # Errors

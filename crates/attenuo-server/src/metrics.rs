@@ -1481,7 +1481,8 @@ impl Metrics {
         self.tenant_keys_shared.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Count one tenant's key not read within its deadline (plan PR 7).
+    /// Count one tenant's key not read within its deadline (plan PR 7), at a takeover, a tenants
+    /// reload or its own keys reload.
     pub fn tenant_key_read_late(&self) {
         self.tenant_key_reads_late.fetch_add(1, Ordering::Relaxed);
     }
@@ -2705,7 +2706,9 @@ impl Metrics {
             out,
             "tenant_key_reads_late_total",
             "Tenant keys not read within the deadline of a takeover or a tenants reload (a slow \
-             Vault): the tenant has no keys and fails closed until its keys reload.",
+             Vault): the tenant has no keys and fails closed until its keys reload. Also a \
+             tenant's own keys reload that did not get the keys in time: the tenant keeps what \
+             it had.",
             &self.tenant_key_reads_late,
         );
         simple_counter(

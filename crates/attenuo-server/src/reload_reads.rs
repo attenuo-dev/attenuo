@@ -7,7 +7,8 @@
 //! fixed time, then answers with an error and frees its lock; what the read gives later is
 //! dropped. The next reload starts a read of its own, up to [`MAX_UNENDED`] of one file, up to
 //! [`MAX_UNENDED_OF_TENANT`] of one tenant's files, and up to [`MAX_UNENDED_TENANTS`] of all the
-//! tenants' files.
+//! tenants' files. The keys that the tenants' own keys reloads read are counted apart from
+//! their files, with the same two bounds ([`keys_of_tenant`]).
 //!
 //! The limits are of the reads only: what is made of the bytes (a policy set parsed and
 //! validated, a client list built) takes the processor's time, ends by itself, and is waited
@@ -20,6 +21,9 @@
 //! of it stays in force, the node steps down, and a takeover is tried again, by this node or
 //! another. One file that does not answer costs it at most the limit of that read, or the
 //! takeover fails with the reload whose file it is.
+//!
+//! It also waits for the keys reload of a tenant that is under way when it begins. The read of
+//! that reload has a limit for this reason too ([`crate::tenancy::key_reload`]).
 //!
 //! The reads of the reloads that hold the tenants reload's lock are listed in
 //! [`crate::tenancy::reads`].
@@ -44,8 +48,9 @@ pub(crate) const CHECK_LIMIT: Duration = Duration::from_secs(20);
 pub(crate) const MAX_UNENDED: usize = 8;
 
 /// How many reads of tenants' files may be under way at once, whichever tenants they are of,
-/// for the reloads and as many for the routes: a mount that is gone keeps the files of all of
-/// them, and the reads have to leave most of the server's blocking threads (512) to its store.
+/// for the reloads, as many for the routes, and as many of the keys their own keys reloads
+/// read: a mount that is gone keeps the files of all of them, and the reads have to leave most
+/// of the server's blocking threads (512) to its store.
 pub(crate) const MAX_UNENDED_TENANTS: usize = 64;
 
 /// How many reads of one tenant's files may be under way at once: a second one is started while
@@ -53,21 +58,38 @@ pub(crate) const MAX_UNENDED_TENANTS: usize = 64;
 /// that a few tenants whose files hang leave room for the reads of the others.
 pub(crate) const MAX_UNENDED_OF_TENANT: usize = 2;
 
-/// How the name of a read of a tenant's files starts, for a reload and for its routes.
+/// How the name of a read of a tenant's files starts, for a reload and for its routes, and the
+/// one of a read of its keys for its own keys reload.
 const TENANT_FILES: &str = "the files of tenant `";
 const ROUTE_FILES: &str = "the files for the routes of `";
+const RELOADED_KEYS: &str = "the reloaded keys of tenant `";
 
 /// The reads that are bounded together ([`MAX_UNENDED_TENANTS`]): how their names start, and
-/// what they are called. The reloads' and the routes' are apart, so the reads that hang of the
-/// one never refuse the other.
-const GROUPS: [(&str, &str); 2] = [
+/// what they are called. Each kind is counted apart, so the reads that hang of the one never
+/// refuse the other.
+const GROUPS: [(&str, &str); 3] = [
     (TENANT_FILES, "tenants' files"),
     (ROUTE_FILES, "tenants' files for their routes"),
+    (RELOADED_KEYS, "tenants' keys"),
 ];
+
+/// The name of a read of the platform chain's key for its reload. It has the bound of one file
+/// ([`MAX_UNENDED`]): only an operator of the platform starts these.
+pub(crate) const PLATFORM_KEYS: &str = "the reloaded keys of the platform chain";
 
 /// The name of a read of the files of the tenant `name`.
 pub(crate) fn of_tenant(name: &str) -> String {
     format!("{TENANT_FILES}{name}`")
+}
+
+/// The name of a read of the keys of the tenant `name`, for the keys reload an admin of that
+/// tenant asks for. It is no read of [`of_tenant`]: the keys are kept elsewhere (the platform's
+/// keys directory, or Vault) than the files that a tenants reload reads, so the ones that hang
+/// say nothing of the others. A tenant whose keys hang still has its files reloaded, and the
+/// reverse. Nor does it count with the reads a tenants reload makes of the keys of a name to
+/// serve again: an admin of the tenant could use up the platform's.
+pub(crate) fn keys_of_tenant(name: &str) -> String {
+    format!("{RELOADED_KEYS}{name}`")
 }
 
 /// The name of a read of the files of the tenant `name` for its routes, as the tenants reload
@@ -295,6 +317,38 @@ mod tests {
             Ok(1),
             "a request is not refused for what the reloads left"
         );
+    }
+
+    /// The reads of the keys that the tenants' own keys reloads make are two of one tenant and
+    /// 64 of all; they count with no other read, and the platform chain's with none of them.
+    #[tokio::test(start_paused = true)]
+    async fn unended_reads_of_reloaded_keys_are_bounded_apart() {
+        let reads = ReloadReads::default();
+        let hang = async |what: String| {
+            let read = reads.within(&what, READ_LIMIT, std::future::pending::<()>());
+            read.await.unwrap_err()
+        };
+        for i in 0..MAX_UNENDED_TENANTS / MAX_UNENDED_OF_TENANT {
+            for _ in 0..MAX_UNENDED_OF_TENANT {
+                let late = hang(keys_of_tenant(&format!("t{i}"))).await;
+                assert_eq!(late, "not done within 10 s");
+            }
+        }
+        assert_eq!(
+            hang(keys_of_tenant("t0")).await,
+            "2 earlier reads have not ended"
+        );
+        assert_eq!(
+            hang(keys_of_tenant("new")).await,
+            "64 earlier reads of tenants' keys have not ended"
+        );
+        for other in [
+            of_tenant("t0"),
+            for_routes("t0", None),
+            PLATFORM_KEYS.into(),
+        ] {
+            assert_eq!(reads.within(&other, READ_LIMIT, async { 1 }).await, Ok(1));
+        }
     }
 
     /// The reads for the routes of one tenant leave room for those of the others, and a tenants
