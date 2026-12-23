@@ -4,7 +4,8 @@ name: CI
 # - every pull request: everything below except the macOS tests, the nightly fuzz build and
 #   the docker compose demo (those two run on a pull request that changes their files); a pull
 #   request that only touches documentation (see the `changes` job) runs only the link check,
-#   and the getting-started check when it changes that guide.
+#   the getting-started check when it changes that guide, and the HSM tests (`test-pkcs11`) when
+#   it changes the deploying guide, whose commands they run.
 # - every push to main: the same, plus the nightly fuzz build and the docker compose demo.
 # - weekly (Monday) and on manual dispatch: everything, including the macOS tests.
 # macOS minutes are billed at 10x on a private repository and the hosted macOS arm64 pool often
@@ -61,6 +62,7 @@ jobs:
       lean: ${{ github.event_name != 'pull_request' || steps.filter.outputs.lean == 'true' }}
       install: ${{ github.event_name != 'pull_request' || steps.filter.outputs.install == 'true' }}
       helm: ${{ github.event_name != 'pull_request' || steps.filter.outputs.helm == 'true' }}
+      hsm-guide: ${{ github.event_name != 'pull_request' || steps.filter.outputs.hsm-guide == 'true' }}
       seal: ${{ github.event_name != 'pull_request' || steps.filter.outputs.seal == 'true' }}
     steps:
       - id: filter
@@ -93,6 +95,10 @@ jobs:
             # out, but their commands are checked by running them (the `getting-started` job).
             guide:
               - "{docs/guides/getting-started.md,docs/guides/walkthrough.md,scripts/check-getting-started.sh,scripts/check-doc-commands.sh}"
+            # The same for the deploying guide's commands that move a key file into an HSM: a test
+            # of the `test-pkcs11` job compares them with the ones it runs.
+            hsm-guide:
+              - "docs/guides/deploying.md"
             # The Lean proof of the covering rule, its checks, and the Rust code and test the
             # differential check runs against it.
             lean:
@@ -179,10 +185,12 @@ jobs:
 
   # `[issuer.pkcs11]` (ADR-0041): the server built with the feature `pkcs11`, against SoftHSM.
   # ATTENUO_REQUIRE_SOFTHSM=1 turns a missing module or tool into a failure, not a skip.
+  # A pull request that changes the deploying guide and no code runs the last step only, which
+  # has the test of the guide's commands.
   test-pkcs11:
     name: test-pkcs11
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.hsm-guide == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -200,17 +208,20 @@ jobs:
       # target that cannot load one stops with a sentence that says so. Only the standard library
       # of those two targets is needed.
       - name: What a build has of the feature
+        if: needs.changes.outputs.rust == 'true'
         env:
           ATTENUO_REQUIRE_TARGETS: "1"
         run: |
           rustup target add x86_64-unknown-linux-musl x86_64-apple-darwin
           scripts/check-pkcs11-build.sh
-      - run: cargo clippy -p attenuo-server --features pkcs11 --all-targets --locked -- -D warnings
+      - if: needs.changes.outputs.rust == 'true'
+        run: cargo clippy -p attenuo-server --features pkcs11 --all-targets --locked -- -D warnings
       - name: Install SoftHSM and OpenSC
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends softhsm2 opensc
-      - run: cargo test -p attenuo-server --features pkcs11 --locked --lib external_signer
+      - if: needs.changes.outputs.rust == 'true'
+        run: cargo test -p attenuo-server --features pkcs11 --locked --lib external_signer
       - run: cargo test -p attenuo-server --features pkcs11 --locked --test pkcs11_signer
 
   # The store conformance suite (crates/attenuo-audit/tests/conformance) with the Postgres cases
