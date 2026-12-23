@@ -163,6 +163,58 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 - **Tests.** Tokens signed by the delegated key verify through the JWKS alone (both SDKs' tests, `attenuo audit verify` unaffected); the next key is listed `jwks_publish_ahead_seconds` before it signs; a key leaves the JWKS only after `not_after` plus the longest token lifetime; a restart and a takeover keep listing the old keys; the private key never appears in any output; a certification that does not verify is refused and nothing is published.
 - **Mutations.** Standard 8; sign with the next key before its publish time; drop a key from the JWKS at `not_after`; skip the certification check.
 - **Must not break.** Direct signing for Vault.
+- **Three steps.** 3a, the keys, their certificates and the issuer with two keys, in `attenuo-token`. 3b, the store table. 3c, the server: making, publishing, rotating and withdrawing keys, takeover, the JWKS, the certificate list and the audit record.
+- **As built (3a).** `crates/attenuo-token/src/delegation.rs`. Library code only: no store holds a delegated key, no server makes one and no setting turns it on, so nothing here can be reached from a running server. The decisions are in the [amendment of ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md#amendment-the-delegated-key-as-built). Choices, and what 3b and 3c have to know:
+  1. **Two sets of keys.** `Issuer::trusted_public_keys` keeps its meaning, the keys of the audit chain, so a caller that was not changed cannot publish or trust a delegated key as an audit key. `Issuer::token_public_keys(now)` and `Issuer::verifier` are the token set. 3c has to build the JWKS from the first of these two, and the checkpoint keys from `trusted_public_keys`. Until then a JWKS would list the authority and no token would verify with it, which fails closed.
+  2. **No key is in both sets by a mistake of the caller.** A delegated key is refused as a retired key, also after it was withdrawn, and a retired key or the authority as a delegated one, whichever comes first. This holds for one `Issuer`. A new one, as a reload or a restart makes it, knows only what it is given, so 3c has to check `previous_key_paths` against the rows of the store, the withdrawn ones included.
+  3. **The tenant** of a certificate is compared with the one the caller names in `use_delegated_key` and `trust_delegated_key`, since an `Issuer` does not know its tenant.
+  4. **Times.** A certificate has whole seconds, and `certify` cuts off a fraction. The key signs at `not_before` and not at `not_after`; it verifies before `verify_until` and not at it. The verifier compares with the `now` of each call. A server that keeps verified tokens does not ask the verifier again, so 3c must not serve a kept token past the `verify_until` of its keys. A token whose key is past its time is refused with `UnknownKeyId` and not `Expired`, though it has expired too: 3c decides which code the client sees, and must not let the ways that take an expired token accept one whose key is past its time.
+  5. **`verify_until` is signed.** The authority signs it with the certificate, so a changed row or a certificate that was published cannot make a key trusted for longer. 3c has to add the longest lifetime of a token and of an approval to `not_after`, whichever is longer. A token or an approval that would live longer gets a shorter lifetime. `expires_at` of `IssuedToken` and `IssuedApproval` says which, and 3c has to use that one in the answer and in the cache of approval tokens, whose entries are kept by the `kid` of the issuer key today and need `token_key_id`. A second certificate with another `verify_until` for a key that is trusted already is refused; one with other times to sign is not, so a `kid` may have more than one certificate.
+  6. **An issuer is made for one way to sign.** `Issuer::with_delegated_tokens` makes one that signs with delegated keys only. Until it has a key it signs nothing, and `use_delegated_key` is refused by any other issuer, so a rebuild that forgets a step cannot fall back to signing tokens with the authority. An issuer that signs with the issuer key may still trust delegated keys, which a change back needs. An issuer keeps every key it was given, so 3c makes a new one from the rows still in force at each change of keys, as a keys reload does.
+  7. **Approvals.** `issue_approval` has no time to hold a delegated key to, so it is refused by such an issuer. 3c calls `issue_approval_at`.
+  8. **A signature outside the time**, or while there is no key, is `TokenError::Signer` of the kind `Unavailable` and the backend `delegated`, which the server answers with `503 signer_unavailable` as it is.
+  9. **Withdrawing.** Withdrawing the key that signs leaves the issuer without one, and a withdrawn key is not trusted again by the same issuer. A token of one key can be exchanged for one of another, so after a leak 3c has to withdraw all of them. The store keeps the mark, and 3c must leave out the rows that have it.
+  10. **A change from direct to delegated signing** with the same key service key refuses the direct tokens still in use, since the authority leaves the token set. 3c adds the overlap to the issuer: the authority stays trusted for tokens until a time the server gives, the first delegated key's `not_before` plus the longest token or approval lifetime, and only when the store says that the same key signed tokens directly before. The time is kept in the store, so a restart does not make it longer. With AWS the case cannot arise.
+  11. **A retired authority** in `previous_key_paths` is trusted for tokens too, because that setting serves both sets. The audit-only list of PR 4 (`previous_audit_key_paths`) is where a delegated deployment puts it; `token_signing = "delegated"` is not accepted by a backend before that setting exists.
+  12. **The private key.** The 32 random bytes are wiped as soon as the key is made, and `ring`'s form of them is overwritten when it is dropped. Copies that `ring` leaves on the stack are not. `jsonwebtoken` never gets the key.
+  13. **Size.** The statement is 263 bytes with the names of a small deployment and 351 with the longest tenant and node name of letters (`tests/signing_input_sizes.rs`), so it is over the 256 bytes of PR 1.
+  14. The certificate is checked again before `certify` returns it. No test fails without that check: for an external signer the check of every signature comes first, and a file key does not sign wrongly.
+  15. **For 3c, besides.** `use_delegated_key` refuses a key outside its times, so a swap that comes early fails and the old key goes on. A certificate of an earlier authority must be refused when its times go past the change of the authority by more than one key lifetime. `certify` waits as long as the signer does, so it belongs on a thread of its own. The published list of certificates names its format, as the other published documents do. The JWKS must be filtered by the time of each request (`token_public_keys(now)`), since whoever verifies with it does not see `verify_until`. `not_before` lies a little before the first use of a key and the swap before the `not_after` of the old one, so that a request that took its time before the swap still gets a token. A withdrawal has no signed form: whoever can write the store can undo it until the key's `verify_until`, which belongs into the threat model with 3b.
+  16. Each mutation was applied, the tests run, and the change reverted. The tests are the unit tests of `delegation.rs`, and `delegation_contexts_are_reserved` in `detached.rs`:
+
+      | Mutation | Tests that fail |
+      |---|---|
+      | The certificate is signed in the token class | `a_certificate_is_an_audit_signature_of_the_authority` |
+      | The certificate's signature is not checked | `a_changed_member_is_refused`, `a_signature_of_another_context_certifies_nothing` and two more |
+      | `kid` is not compared with the key, or `certified_by` with the authority | `a_changed_member_is_refused` |
+      | A weak key is taken from `x` | `weak_keys_are_refused_on_both_sides` |
+      | `iss`, `tenant` or `verify_until` is left out of the statement | `the_statement_is_pinned`, `a_changed_member_is_refused` |
+      | The context is not in the statement | `the_statement_is_pinned`, `a_signature_of_another_context_certifies_nothing` |
+      | A caller may use a context that starts with `attenuo-delegation-` | `delegation_contexts_are_reserved` |
+      | An unknown member of a certificate is accepted | `the_json_of_a_certificate_is_strict` |
+      | A certificate for another issuer, tenant or key is accepted | `a_certificate_for_something_else_is_refused` |
+      | An earlier authority need not be named | `an_earlier_authority_must_be_named`, `a_certificate_for_something_else_is_refused` |
+      | The key signs before `not_before`, or at `not_after` | `the_key_signs_within_its_time_only` |
+      | An approval is signed without a time | `an_approval_needs_the_time_with_a_delegated_key` |
+      | The verifier trusts a key at or past `verify_until` | `a_key_verifies_until_its_time` and two more |
+      | The key of `ou_sig` is not held to `verify_until` | `a_rotation_keeps_the_tokens_of_the_old_key` |
+      | The token set ignores `verify_until` | `a_key_verifies_until_its_time` and one more |
+      | The authority stays in the token set | `neither_key_signs_what_is_the_others`, `the_authority_and_the_delegated_key_are_in_different_sets` and five more |
+      | A delegated key joins the audit set | `neither_key_signs_what_is_the_others`, `the_authority_and_the_delegated_key_are_in_different_sets` and two more |
+      | A delegated key is accepted as a retired one, or the reverse | `a_delegated_key_is_never_a_retired_one` |
+      | `ou_sig`, or the token, is signed by the authority in delegated mode | `the_external_signer_is_asked_for_no_token` and five or more |
+      | The old key is dropped at a rotation | `a_rotation_keeps_the_tokens_of_the_old_key`, `a_withdrawn_key_is_gone_at_once` |
+      | The authority signs before there is a delegated key | `without_a_key_nothing_is_signed` and twenty more |
+      | The authority signs after the delegated key was withdrawn | `a_withdrawn_key_is_gone_at_once` and one more |
+      | An issuer that signs with the issuer key takes a delegated one | `a_certificate_for_something_else_is_refused` |
+      | A key is put in use outside its times | `a_certificate_for_something_else_is_refused` |
+      | A second certificate gives a trusted key another time | `a_certificate_for_something_else_is_refused` |
+      | A withdrawn key is trusted or certified again, or taken as a retired key | `a_withdrawn_key_does_not_come_back` |
+      | A delegated key certifies another one | `a_delegated_key_certifies_nothing` |
+      | An earlier authority is accepted as a delegated key | `an_earlier_authority_must_be_named` |
+      | A root, an exchange or an approval outlives the key that signs it | `a_lifetime_ends_with_the_key`, `an_exchange_ends_with_the_key` |
+      | Without a `kid` a key past its time is tried too | `a_key_past_its_time_is_not_tried` |
+      | A dropped key is not overwritten | `a_dropped_key_is_overwritten` |
 
 ### PR 4. The audit key and the rollback guard. Security review.
 

@@ -31,13 +31,15 @@ use crate::keys::{PublicKey, SigningKey};
 /// callers, as many as they like (ADR-0041 section 3).
 ///
 /// The issuer signs a checkpoint, an anchor and every other signature of a
-/// [`crate::DetachedSigner`] as [`SignatureClass::Audit`], and everything else (tokens, the
+/// [`crate::DetachedSigner`] as [`SignatureClass::Audit`], the certificates of delegated keys
+/// too ([`crate::Issuer::certify`]), and everything else (tokens, the
 /// originating-user signature, approval tokens, the self-test, the secret material) as
 /// [`SignatureClass::Token`]. A signature whose class nobody states counts as `Token`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SignatureClass {
     /// The audit log's own signatures: checkpoints, prune anchors and the records that say
-    /// which keys and configuration are in force.
+    /// which keys and configuration are in force. Also the certificate of a delegated key,
+    /// which is as rare and must not wait for tokens.
     Audit,
     /// Everything else.
     Token,
