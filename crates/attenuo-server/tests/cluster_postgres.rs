@@ -3652,9 +3652,17 @@ async fn a_node_whose_files_are_in_error_reports_every_set_as_drift() {
     std::fs::write(&config, &good).unwrap();
     rename("cluster_in_force", "cluster_in_force_away");
     let state = b.state.as_ref().unwrap();
-    let _ = attenuo_server::cluster_status::report_now(state).await;
+    attenuo_server::cluster_status::report_now(state)
+        .await
+        .unwrap();
     assert_eq!(drift_gauges(&b), sets.len());
     rename("cluster_in_force_away", "cluster_in_force");
+    let v = cluster(&b).await;
+    let id = b.state().leadership.node_id();
+    let rows = v["nodes"].as_array().unwrap();
+    let row = rows.iter().find(|n| n["node_id"].as_str() == id).unwrap();
+    assert_eq!(row["files"]["error"], Value::Null, "{v}");
+    assert_eq!(row["drift"], Value::Null, "{v}");
     assert_eq!(shows(&b, false, &[]).await, true);
 }
 

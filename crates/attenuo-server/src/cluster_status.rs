@@ -3434,7 +3434,7 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Option<Vec<String>>) {
             "combined": memory.combined(),
             "tls_certificate": own_certificate(state),
         },
-        "drift": drift.as_deref().unwrap_or_default(),
+        "drift": drift,
         "in_force_verified": verified,
         "in_force_unrecorded": state
             .leadership
