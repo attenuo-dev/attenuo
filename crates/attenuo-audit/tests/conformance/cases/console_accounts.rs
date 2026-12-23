@@ -398,6 +398,71 @@ pub fn an_account_of_another_issuer_keeps_its_sessions(f: &dyn Factory) {
     assert_eq!(live(&db, 2), [2], "{name}: everyone");
 }
 
+/// Two issuers with the same names: a search, the cap of the members and a sign-out of everyone
+/// each stay with the issuer of the call.
+pub fn a_name_the_cap_and_a_sign_out_stay_with_one_issuer(f: &dyn Factory) {
+    let name = f.name();
+    let db = f.open();
+    let all = people(&db, &["ann", "bob"]);
+    let there = accounts(&db)
+        .console_create_account(OTHER_ISSUER, &new_account("ann", true), &BOUNDS, NOW)
+        .unwrap();
+    let AccountCreate::Created { account: away, .. } = there else {
+        panic!("{name}: {there:?}");
+    };
+    // Each issuer has room for two members, and the other one has used its own.
+    let two = AccountBounds {
+        max_members: 2,
+        ..BOUNDS
+    };
+    let theirs = ["admins", "operators"].map(|n| {
+        let made = accounts(&db)
+            .console_create_group(OTHER_ISSUER, &new_group(n, &[&away]), &two, NOW)
+            .unwrap();
+        let GroupCreate::Created { group, problems } = made else {
+            panic!("{name}: {made:?}");
+        };
+        assert!(problems.is_empty(), "{name}: {problems:?}");
+        group
+    });
+    let made = create_group(&db, &new_group("admins", &[&all[0], &all[1]]), &two);
+    let GroupCreate::Created { group: ours, .. } = made else {
+        panic!("{name}: {made:?}");
+    };
+    assert_eq!(members(&db, &ours.id), ["ann", "bob"], "{name}: they fit");
+    assert!(!ours.incomplete, "{name}");
+    for (issuer, group) in [(ISSUER, &ours), (OTHER_ISSUER, &theirs[0])] {
+        let found = accounts(&db)
+            .console_groups_by_display_name(issuer, "Admins")
+            .unwrap();
+        assert_eq!(found, std::slice::from_ref(group), "{name}: {issuer}");
+    }
+    // Everyone of this issuer is signed out, by a rename of a marked group and by a list that
+    // completes one. A sign-in in progress at the other issuer goes on.
+    let marked = marked_group(&db, "marked", &[]);
+    let state = start(&db, 3, NOW);
+    let before = any_state(&db, "ann").last_change;
+    change(&db, &marked.id, &rename("other"));
+    let done = change(&db, &marked.id, &ops(vec![set(ids(&[&all[1]]))]));
+    assert!(!done.after.incomplete, "{name}");
+    assert!(any_state(&db, "ann").last_change > before, "{name}");
+    let now = accounts(&db)
+        .console_account(OTHER_ISSUER, &away.id)
+        .unwrap();
+    assert_eq!(now, Some(away), "{name}: not touched");
+    let external_id = ext("ann");
+    let put = sessions(&db)
+        .console_finish_sign_in(
+            &state,
+            &session(3, OTHER_ISSUER, "ann", NOW),
+            Some(&rule(&external_id, UnknownAccounts::Refuse)),
+            &LIMITS,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(put, CREATED, "{name}: at the other issuer");
+}
+
 pub fn a_deleted_account_stays_blocked_until_it_is_created_again(f: &dyn Factory) {
     let name = f.name();
     let db = f.open();
@@ -444,6 +509,14 @@ pub fn a_deleted_account_stays_blocked_until_it_is_created_again(f: &dyn Factory
         None,
         "{name}: deleted twice"
     );
+    // Only a create may bring her back: her id is unknown to a change, whatever it says.
+    for u in [active(true), active(false), AccountUpdate::default()] {
+        let done = accounts(&db)
+            .console_update_account(ISSUER, &ann.id, &u, &BOUNDS, NOW)
+            .unwrap();
+        assert_eq!(done, None, "{name}: {u:?}");
+        assert_eq!(any_state(&db, "ann"), row, "{name}: {u:?}");
+    }
     // Her user name is free, and while another has it she cannot come back with it.
     let cat = NewAccount {
         user_name: Some(ann.user_name.clone()),
@@ -2254,6 +2327,21 @@ pub fn an_incomplete_group_signs_everyone_out_when_it_cannot_say_who_left(f: &dy
         assert!(done.problems.is_empty() && !done.after.incomplete, "{name}");
         assert_eq!(live(&db, 4), [1][..keep], "{name}: whole list of {keep}");
     }
+    // Someone on that list whom the same call then takes out goes with everyone else.
+    let (db, g, all) = setup();
+    let done = change(
+        &db,
+        &g.id,
+        &ops(vec![
+            set(ids(&[&all[0], &all[1]])),
+            MemberOp::Remove {
+                ids: ids(&[&all[0]]),
+            },
+        ]),
+    );
+    assert!(done.problems.is_empty() && !done.after.incomplete, "{name}");
+    assert_eq!(members(&db, &g.id), ["bob"], "{name}");
+    assert_eq!((done.sessions, live(&db, 4)), (3, vec![2]), "{name}");
 }
 
 pub fn a_refused_patch_of_a_group_stores_nothing_and_signs_out(f: &dyn Factory) {

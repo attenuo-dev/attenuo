@@ -424,6 +424,40 @@ fn two_writes_that_end_the_same_sessions_do_not_deadlock() {
     }
 }
 
+/// A revocation of everyone that has marked the group and has not committed: a rename of the
+/// group waits for it, and keeps the mark. The two share no advisory lock, so this is the lock on
+/// the row of the group. Without it, the rename writes back the mark it read before.
+#[test]
+fn a_rename_waits_for_a_revocation_of_everyone_and_keeps_the_mark() {
+    let Some(base) = base("a_rename_waits_for_a_revocation_of_everyone_and_keeps_the_mark") else {
+        return;
+    };
+    let schema = Schema::new(base);
+    let store = &schema.admin;
+    let (_, group) = ann(store);
+    let ((), renamed, waited) = overlap(
+        &schema,
+        ("console_groups", "UPDATE"),
+        |s| {
+            s.console_revoke_all(&LIMITS, NOW).unwrap();
+        },
+        |s| {
+            let name = GroupChange {
+                display_name: Some("operators".into()),
+                ..GroupChange::default()
+            };
+            s.console_change_group(ISSUER, &group, &name, &BOUNDS, NOW)
+                .unwrap()
+                .unwrap()
+        },
+    );
+    assert!(waited, "the rename did not wait");
+    assert!(renamed.before.incomplete, "it read the mark");
+    let now = store.console_group(ISSUER, &group).unwrap().unwrap().group;
+    assert_eq!(now.display_name, "operators");
+    assert!(now.incomplete, "the mark is lost");
+}
+
 /// Migration 22 from version 21: the sign-ins and sessions stay, the new columns say nothing
 /// about them, the new tables are empty, no table is rewritten, and the store works.
 #[test]

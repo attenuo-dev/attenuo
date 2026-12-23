@@ -321,6 +321,7 @@ macro_rules! with_cases {
             // The accounts and groups of console operators (ADR-0045).
             console_accounts_a_block_ends_every_session_of_the_account_and_no_other => cases::console_accounts::a_block_ends_every_session_of_the_account_and_no_other, [];
             console_accounts_an_account_of_another_issuer_keeps_its_sessions => cases::console_accounts::an_account_of_another_issuer_keeps_its_sessions, [];
+            console_accounts_a_name_the_cap_and_a_sign_out_stay_with_one_issuer => cases::console_accounts::a_name_the_cap_and_a_sign_out_stay_with_one_issuer, [];
             console_accounts_a_deleted_account_stays_blocked_until_it_is_created_again => cases::console_accounts::a_deleted_account_stays_blocked_until_it_is_created_again, [];
             console_accounts_an_account_is_created_once_and_a_create_can_block => cases::console_accounts::an_account_is_created_once_and_a_create_can_block, [];
             console_accounts_the_account_cap_refuses_a_create_and_never_a_block => cases::console_accounts::the_account_cap_refuses_a_create_and_never_a_block, [];
