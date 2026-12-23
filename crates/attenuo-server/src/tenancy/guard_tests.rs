@@ -1861,6 +1861,7 @@ async fn a_tenant_whose_files_hang_fails_alone_at_a_tenants_reload() {
     assert_eq!(refused(&again), ["alpha"], "{again}");
     drop(in_time(crate::tenancy::lock_tenants_reload(&state)).await);
     drop(release);
+    in_time(state.reload_reads.all_ended()).await;
     let answer = in_time(reload_tenants(&state)).await;
     assert!(refused(&answer).is_empty(), "{answer}");
     assert_eq!(display_name(&state, "alpha").as_deref(), Some("Alpha 2"));
@@ -1911,6 +1912,7 @@ async fn a_tenants_directory_that_hangs_changes_nothing() {
         "the tenants in force changed"
     );
     drop(release);
+    in_time(state.reload_reads.all_ended()).await;
     let answer = in_time(reload_tenants(&state)).await;
     assert!(refused(&answer).is_empty(), "{answer}");
     assert_eq!(display_name(&state, "alpha").as_deref(), Some("Alpha 2"));
@@ -1942,6 +1944,7 @@ async fn a_guard_file_that_hangs_changes_nothing_and_frees_both_locks() {
     let answer = in_time(reload_tenants(&state)).await;
     assert!(refused(&answer).is_empty(), "{answer}");
     drop(release);
+    in_time(state.reload_reads.all_ended()).await;
     let answer = in_time(reload_guard(&state)).await.unwrap();
     assert_eq!(answer["stopped"][0]["tenant"], "beta", "{answer}");
 }
@@ -1989,8 +1992,33 @@ async fn a_tenant_whose_files_hang_does_not_hold_a_guard_reload() {
         &guard
     ));
     drop(release);
+    in_time(state.reload_reads.all_ended()).await;
     let answer = in_time(reload_guard(&state)).await.unwrap();
     assert_eq!(answer["complete"], true, "{answer}");
+}
+
+/// A tenant whose files changed since its tenants reload is not checked either: what the guard
+/// would be checked with is not what the tenant is served from. It is served again, checked
+/// with the guard in force, after a tenants reload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guard_reload_does_not_judge_files_that_changed() {
+    let f = Fixture::new(Some(GUARD));
+    let (_, state) = f.server();
+    let changed = format!("{}// changed\n", policy("alpha"));
+    std::fs::write(f.policy_file("alpha"), changed).unwrap();
+    // Beta does not declare the action this guard names.
+    std::fs::write(f.guard_file(), GUARD_NAMES_ACTION).unwrap();
+    let answer = reload_guard(&state).await.unwrap();
+    assert_eq!(answer["complete"], false, "{answer}");
+    let names = |list: &str| -> Vec<Value> {
+        let named = answer[list].as_array().unwrap();
+        named.iter().map(|t| t["tenant"].clone()).collect()
+    };
+    assert_eq!(names("stopped"), [json!("beta")], "{answer}");
+    assert_eq!(names("not_checked"), [json!("alpha")], "{answer}");
+    assert!(built(&state, "alpha").await.is_none());
+    reload_tenants(&state).await;
+    assert!(built(&state, "alpha").await.is_some());
 }
 
 /// Each read of a tenant's policy reload has the limit: one that does not end answers
@@ -2033,6 +2061,7 @@ async fn a_tenants_policy_reload_whose_read_hangs_changes_nothing() {
         assert_eq!(last.decision, attenuo_core::Decision::Deny);
         assert!(Arc::ptr_eq(&alpha, &tenant(&state, "alpha").await));
         drop(release);
+        in_time(state.reload_reads.all_ended()).await;
     }
     *state.tenancy().unwrap().before_files_read.lock().unwrap() = None;
     let err = reload_tenant(&state, "alpha").await.unwrap_err();
@@ -2218,6 +2247,7 @@ async fn a_request_to_a_tenant_whose_files_hang_is_answered() {
     let (status, _) = ask("GET", "/t/beta/.well-known/jwks.json").await;
     assert_eq!(status, StatusCode::OK);
     drop(release);
+    in_time(state.reload_reads.all_ended()).await;
     // Built again after its wait, or at once after a tenants reload.
     let answer = in_time(reload_tenants(&state)).await;
     assert!(refused(&answer).is_empty(), "{answer}");

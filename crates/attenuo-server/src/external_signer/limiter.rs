@@ -1164,6 +1164,25 @@ mod tests {
         }
     }
 
+    /// What is owed under one limit is not asked for under one set after there was none.
+    #[test]
+    fn a_limit_set_anew_begins_with_nothing_owed() {
+        let (l, time) = limiter(5);
+        let audit = l.share("default");
+        assert_eq!(drain(&audit, Audit), 5);
+        let new = l.share("default").connecting(READ);
+        for _ in 0..SELF_TEST {
+            assert_eq!(new.take(Token, time.now()), Some(Duration::ZERO));
+        }
+        l.set_rate(None);
+        l.set_rate(Some(5));
+        assert_eq!(drain(&audit, Audit), 5);
+        assert_eq!(
+            audit.take(Audit, time.now() + BOUND),
+            Some(Duration::from_millis(200))
+        );
+    }
+
     /// Reloads of the platform sent one after another take half of what comes in at most: the
     /// audit log's signatures still all come inside their bound.
     #[test]

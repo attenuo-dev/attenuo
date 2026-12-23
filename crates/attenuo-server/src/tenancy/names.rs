@@ -679,7 +679,24 @@ pub(crate) fn at_reload(
         .as_ref()
         .map(|t| t.reuse_names.clone())
         .unwrap_or_default();
-    let keys_of: KeysOf<'_> = &|spec| own_keys_of(s, tenancy, spec).map_err(|e| e.why);
+    // All the confirmed names share one limit, from the first read on: they are read one after
+    // another, while the reload holds its lock.
+    let until = std::cell::OnceCell::new();
+    let total = s
+        .reload_reads
+        .limit(KEYS_OF_NAMES, crate::tenancy::reads::TENANTS_READ_LIMIT);
+    let keys_of: KeysOf<'_> = &|spec| {
+        let until = until.get_or_init(|| std::time::Instant::now() + total);
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(format!(
+                "its keys were not read: the keys of the names confirmed before it took the \
+                 {} s there are for all; the next tenants reload tries again",
+                total.as_secs_f64()
+            ));
+        }
+        own_keys_within(s, tenancy, spec, left).map_err(|e| e.why)
+    };
     let reuse_records: ReuseRecords<'_> = &|tenant, counts, digest, keys| {
         let record = crate::routes::admin_record(
             who,
@@ -736,6 +753,20 @@ pub(super) fn own_keys_of(
     tenancy: &crate::tenancy::Tenancy,
     spec: &TenantSpec,
 ) -> Result<attenuo_audit::CheckpointKeys, crate::tenancy::imports::KeysUnread> {
+    own_keys_within(s, tenancy, spec, crate::tenancy::reads::TENANT_READ_LIMIT)
+}
+
+/// The name of the reads of the keys of all the names one tenants reload serves again, for a
+/// test's limit.
+const KEYS_OF_NAMES: &str = "the keys of the confirmed names";
+
+/// [`own_keys_of`], waiting no longer than `left` when that is less than the limit of one read.
+fn own_keys_within(
+    s: &AppState,
+    tenancy: &crate::tenancy::Tenancy,
+    spec: &TenantSpec,
+    left: std::time::Duration,
+) -> Result<attenuo_audit::CheckpointKeys, crate::tenancy::imports::KeysUnread> {
     let source = tenancy.key_source();
     #[cfg(test)]
     let hook = tenancy
@@ -751,7 +782,7 @@ pub(super) fn own_keys_of(
     let reading = spec.clone();
     let read = s.reload_reads.within_blocking(
         &format!("the keys of tenant `{}`", spec.id),
-        crate::tenancy::reads::TENANT_READ_LIMIT,
+        left.min(crate::tenancy::reads::TENANT_READ_LIMIT),
         move || {
             #[cfg(test)]
             if let Some(h) = hook {

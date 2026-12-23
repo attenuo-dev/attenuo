@@ -238,6 +238,19 @@ impl ReloadReads {
         found.map(|(_, limit)| *limit)
     }
 
+    /// Wait until every read that a test held has ended, once the test let them go.
+    #[cfg(test)]
+    pub(crate) async fn all_ended(&self) {
+        let running = || {
+            let reads = self.under_way.lock();
+            let reads = reads.unwrap_or_else(PoisonError::into_inner);
+            reads.iter().any(|(_, read)| !read.is_finished())
+        };
+        while running() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// From now on, wait at most `limit` for the reads whose name contains `name`, and the
     /// usual time for every other.
     #[cfg(test)]

@@ -240,10 +240,17 @@ pub(crate) fn same_workers(state: &TenantState, current: Option<Arc<TenantWorker
     ) && same(&state.audit_export, c.and_then(TenantWorkers::audit_export))
 }
 
-/// The key of a part: SHA-256 over a label, the section as it is serialized, and the bytes
-/// of each file it names as the tenants reload checked them. A part whose key is unchanged is
-/// kept running; one whose key changed is started again.
-fn key_of(label: &str, section: &impl serde::Serialize, files: &[&std::path::Path]) -> [u8; 32] {
+/// The key of a part of the tenant of `spec`: SHA-256 over a label, the section as it is
+/// serialized, and the digest of each file it names as the tenants reload checked it
+/// ([`TenantSpec::files`]), so nothing is read for it. A part whose key is unchanged is kept
+/// running; one whose key changed is started again.
+fn key_of(
+    tenancy: &crate::tenancy::Tenancy,
+    spec: &TenantSpec,
+    label: &str,
+    section: &impl serde::Serialize,
+    files: &[&std::path::Path],
+) -> [u8; 32] {
     let mut h = sha2::Sha256::new();
     h.update(label.as_bytes());
     h.update(b"\0");
@@ -252,10 +259,11 @@ fn key_of(label: &str, section: &impl serde::Serialize, files: &[&std::path::Pat
         h.update(b"\0");
         h.update(path.as_os_str().as_encoded_bytes());
         h.update(b"\0");
-        match crate::tenancy::files::checked(path, u64::MAX) {
-            Some(Ok(bytes)) => h.update(sha2::Sha256::digest(&bytes)),
-            _ => h.update(b"unread"),
-        }
+        let name = crate::tenancy::policy_reload::relative_name(tenancy, &spec.id, path);
+        let known = spec.files.iter().find(|(n, _)| *n == name);
+        // Every file a section names is among them; for one that was not, any change of the
+        // tenant's files is a change of it.
+        h.update(known.map_or(&spec.digest, |(_, sha)| sha));
     }
     h.finalize().into()
 }
@@ -296,19 +304,19 @@ fn paths(p: &Option<std::path::PathBuf>) -> Vec<&std::path::Path> {
     p.iter().map(std::path::PathBuf::as_path).collect()
 }
 
-fn wanted(spec: &TenantSpec) -> Wanted {
+fn wanted(tenancy: &crate::tenancy::Tenancy, spec: &TenantSpec) -> Wanted {
     let f = &spec.file;
     Wanted {
         approval: f
             .approvals
             .notify
             .as_ref()
-            .map(|n| key_of("approvals.notify", n, &paths(&n.secret_path))),
+            .map(|n| key_of(tenancy, spec, "approvals.notify", n, &paths(&n.secret_path))),
         lease: f
             .leases
             .notify
             .as_ref()
-            .map(|n| key_of("leases.notify", n, &paths(&n.secret_path))),
+            .map(|n| key_of(tenancy, spec, "leases.notify", n, &paths(&n.secret_path))),
         export: (!f.audit.export.is_empty()).then(|| {
             let files: Vec<&std::path::Path> = f
                 .audit
@@ -325,7 +333,7 @@ fn wanted(spec: &TenantSpec) -> Wanted {
                 })
                 .filter_map(|p| p.as_deref())
                 .collect();
-            key_of("audit.export", &f.audit.export, &files)
+            key_of(tenancy, spec, "audit.export", &f.audit.export, &files)
         }),
     }
 }
@@ -432,7 +440,7 @@ fn reconcile_in(
         if !names_any && current.is_none() {
             continue;
         }
-        if unchanged(spec, current.as_deref()) {
+        if unchanged(tenancy, spec, current.as_deref()) {
             continue;
         }
         let files = match read_in_time(state, tenancy, spec, until) {
@@ -571,8 +579,12 @@ async fn retry_held_every(
 
 /// Whether every worker the files of `spec` name runs in `current` with their settings, and no
 /// other: nothing changes, and no file has to be read.
-fn unchanged(spec: &TenantSpec, current: Option<&TenantWorkers>) -> bool {
-    let want = wanted(spec);
+fn unchanged(
+    tenancy: &crate::tenancy::Tenancy,
+    spec: &TenantSpec,
+    current: Option<&TenantWorkers>,
+) -> bool {
+    let want = wanted(tenancy, spec);
     let keys_now = (
         current.and_then(|c| c.approval.as_ref().and_then(Part::running_key)),
         current.and_then(|c| c.lease.as_ref().and_then(Part::running_key)),
@@ -629,7 +641,7 @@ fn next_workers(
     spec: &TenantSpec,
     current: Option<&TenantWorkers>,
 ) -> TenantWorkers {
-    let want = wanted(spec);
+    let want = wanted(tenancy, spec);
     let id = spec.id.clone();
     let name = id.as_str().to_owned();
     // The handles of a tenant are the same whichever state holds them; the log the export

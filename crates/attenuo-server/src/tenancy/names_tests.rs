@@ -971,6 +971,68 @@ async fn a_reused_names_key_that_hangs_holds_no_reload() {
     assert!(s.serves("acme"));
 }
 
+/// The keys of all the names one reload serves again share one limit: when the files of the
+/// first ones hang, the rest are refused with why, and the reload ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_keys_of_all_the_reused_names_have_a_limit_together() {
+    let names = ["n1", "n2", "n3"];
+    let mut f = Fixture::new();
+    for name in names {
+        f.tenant(name, true);
+    }
+    let s = f.start();
+    for name in names {
+        s.activity(name, 4);
+        s.signed(name);
+        f.tenant(name, false);
+    }
+    s.reload().await;
+    for name in names {
+        assert_eq!(s.retire(name).await.0, StatusCode::OK);
+        f.tenant(name, true);
+    }
+    drop(s);
+    let first = f.start();
+    let confirms = names.map(|n| confirm_in(&first.last_error(n).unwrap()));
+    drop(first);
+    let reuse: Vec<(&str, &str)> = names
+        .into_iter()
+        .zip(confirms.iter().map(String::as_str))
+        .collect();
+    f.reuse(&reuse);
+    // Other keys while the server starts, so the names wait for a reload.
+    let keys = names.map(|n| std::fs::read(f.key_file(n)).unwrap());
+    for name in names {
+        std::fs::write(f.key_file(name), "no key").unwrap();
+    }
+    let s = f.start();
+    for (name, key) in names.iter().zip(&keys) {
+        assert!(!s.serves(name));
+        std::fs::write(f.key_file(name), key).unwrap();
+    }
+    let release = hold_own_keys(&s.state, "n1");
+    let ms = std::time::Duration::from_millis(300);
+    s.state.reload_reads.set_limits(&[("the keys of", ms)]);
+    let reload = tokio::time::timeout(std::time::Duration::from_secs(20), s.reload());
+    let body = reload.await.expect("the reload waits for a held read");
+    let refused = body["changes"]["refused"].as_array().unwrap();
+    let why = |i: usize| refused[i]["reason"].as_str().unwrap();
+    assert_eq!(refused.len(), 3, "{body}");
+    assert!(why(0).contains("not done within 0.3 s"), "{}", why(0));
+    for i in [1, 2] {
+        assert!(
+            why(i).contains("took the 0.3 s there are for all"),
+            "{}",
+            why(i)
+        );
+    }
+    drop(release);
+    s.reload().await;
+    for name in names {
+        assert!(s.serves(name), "{name}");
+    }
+}
+
 /// A chain with no signed checkpoint and no anchor proves no key: the reuse is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reuse_of_a_chain_nothing_signed_is_refused() {

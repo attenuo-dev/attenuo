@@ -978,12 +978,27 @@ async fn a_reconcile_does_not_wait_for_files_that_hang() {
     let now = crate::tenancy::workers::of(&state, &alpha).unwrap();
     assert!(Arc::ptr_eq(&before, &now), "it runs as it did");
     drop(release);
+    state.reload_reads.all_ended().await;
+    // All of them together have a limit too: here none is left for this one.
+    let of_all = "notifiers and sinks of every tenant";
+    state.reload_reads.set_limit(of_all, Duration::ZERO);
     reload().await;
     let now = crate::tenancy::workers::of(&state, &alpha).unwrap();
-    assert!(
-        !Arc::ptr_eq(&before, &now),
-        "the next reload puts it in line"
-    );
+    assert!(Arc::ptr_eq(&before, &now), "read past the limit of all");
+    state.reload_reads.set_limits(&[]);
+    reload().await;
+    let now = crate::tenancy::workers::of(&state, &alpha).unwrap();
+    assert!(!Arc::ptr_eq(&before, &now), "the reload puts it in line");
+    // From here on the settings are the ones that run: the reload reads, the reconcile not.
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let count: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+        let of_alpha = usize::from(name.contains("tenant `alpha`"));
+        counted.fetch_add(of_alpha, Ordering::SeqCst);
+    });
+    *state.tenancy().unwrap().before_files_read.lock().unwrap() = Some(count);
+    reload().await;
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
 }
 
 /// The timer of the retries starts a held notifier once its wait is over.
