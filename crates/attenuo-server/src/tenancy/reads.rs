@@ -4,17 +4,19 @@
 //! That lock keeps the tenants reload, the guard reload (which then takes the lock of the
 //! default tenant's policy reload too), a tenant's policy reload and a retire apart, and an
 //! operators reload waits for it. A file on a network mount whose server is gone can keep a
-//! read for ever, so no read under it is waited for without a limit:
+//! read for ever, so no read under it is waited for without a limit. Only the reads have one:
+//! what they gave is checked after them ([`super::spec`]), in the time that takes.
 //!
 //! | Reload | Read | Limit | When it is late |
 //! |---|---|---|---|
 //! | tenants | the list of `[tenancy] directory` | [`TENANT_READ_LIMIT`] | `500 tenants_directory_unreadable`: nothing changes |
 //! | tenants | each tenant's files, [`READS_AT_ONCE`] tenants at once | [`TENANT_READ_LIMIT`] each, [`TENANTS_READ_LIMIT`] for all with the list | that tenant is named in `refused` and keeps what it had, as one whose files do not load |
-//! | tenants, retire | the key files or the Vault key of a name served again, or retired with an import to judge ([`super::names`]) | [`TENANT_READ_LIMIT`] | that name is refused; a retire answers `503` |
+//! | tenants, retire | the key files or the Vault key of a name served again, or retired with an import to judge ([`super::names`]) | [`TENANT_READ_LIMIT`] each, [`TENANTS_READ_LIMIT`] for all of one reload | that name is refused; a retire answers `503` |
 //! | tenants | the first keys of the tenants added | `key_reload::KEY_READ_DEADLINE` each, `key_reload::KEY_READS_TOTAL` for all | that tenant has no keys, and is named in `without_keys` |
 //! | guard | `[tenancy] guard_policies` | [`TENANT_READ_LIMIT`] | `500 guard_unreadable`: nothing changes |
-//! | guard | each enabled tenant's files, checked with the new guard | as at a tenants reload | that tenant is named in `stopped`, as one the guard does not fit |
+//! | guard | each enabled tenant's files, checked with the new guard | as at a tenants reload | that tenant is named in `not_checked`, apart from those the guard does not fit: it is checked when its state is built again, before it serves |
 //! | a tenant's policies | its files | [`TENANT_READ_LIMIT`] each time they are read | `500 server_error`: nothing changes |
+//! | each of them | the files of the tenants whose notifiers or export sinks changed ([`super::workers`]) | [`TENANT_READ_LIMIT`] each, [`TENANTS_READ_LIMIT`] for all | that tenant keeps the workers it has until the next change |
 //! | operators | the config file | `reload_reads::READ_LIMIT` | `500 config_unreadable`: nothing changes |
 //!
 //! The policy reload of the default tenant, whose lock the guard reload also holds, reads its
@@ -22,9 +24,14 @@
 //! store (its statements and the wait for its writer have time limits of their own) and, on
 //! Postgres, the rollback reference in the checkpoint sink, whose requests have theirs.
 //!
-//! A takeover runs these reloads too, inside its 60 s. [`TENANTS_READ_LIMIT`] and the two
-//! readings of every tenant's keys that follow it there (`key_reload::KEY_READS_TOTAL` each)
-//! leave it 10 s.
+//! A takeover runs these reloads too, one after another. Their limits do not add up to its
+//! 60 s: one read that hangs costs it that read's limit, or fails it with the reload whose file
+//! it is; when many are late it fails at its 60 s, and is tried again
+//! ([`crate::reload_reads`]).
+//!
+//! Not under that lock, and with [`TENANT_READ_LIMIT`] too: the files of a tenant whose state is
+//! built for a request ([`super::runtime`]). Late ones fail the build, and the tenant answers
+//! `404 tenant_unknown`.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, PoisonError};
