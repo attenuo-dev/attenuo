@@ -116,9 +116,32 @@ pub(super) struct SingleWriter {
     /// The chains an acknowledgement found at open is not yet written into: none of them is
     /// signed, pruned or appended to until it is (`latch_marker.rs`, "Acknowledged").
     acks: Mutex<Acks>,
-    /// The keys the next acknowledgements' records are sealed with
+    /// What the acknowledgements' records are sealed with
     /// ([`Inner::ready_acknowledgements`](super::log::Inner::ready_acknowledgements)).
-    ack_keys: Mutex<BTreeMap<crate::ChainRef, Result<Ready, AuditError>>>,
+    ack_keys: Mutex<AckKeys>,
+}
+
+/// The keys of the chains that wait for an acknowledgement's record, or why they cannot be had,
+/// as the newest append that asked for them got them. Kept only while an append that asked is
+/// on its way ([`AckKeysHold`]).
+#[derive(Debug, Default)]
+struct AckKeys {
+    appends: usize,
+    ready: BTreeMap<crate::ChainRef, Result<Ready, AuditError>>,
+}
+
+/// Held by an append that got the acknowledgements' keys ready, until it returns: the last one
+/// to go drops the keys.
+pub(super) struct AckKeysHold<'a>(&'a SingleWriter);
+
+impl Drop for AckKeysHold<'_> {
+    fn drop(&mut self) {
+        let mut keys = self.0.ack_keys();
+        keys.appends -= 1;
+        if keys.appends == 0 {
+            keys.ready.clear();
+        }
+    }
 }
 
 /// Which chains wait for an acknowledgement's record.
@@ -163,9 +186,14 @@ impl Drop for SingleWriter {
 }
 
 impl SingleWriter {
-    /// The keys got ready for the acknowledgements, which are not kept after this.
-    pub(super) fn take_ack_keys(&self) -> BTreeMap<crate::ChainRef, Result<Ready, AuditError>> {
-        std::mem::take(&mut *self.ack_keys.lock().unwrap_or_else(PoisonError::into_inner))
+    fn ack_keys(&self) -> MutexGuard<'_, AckKeys> {
+        self.ack_keys.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tests: the chains whose keys are kept for an acknowledgement.
+    #[cfg(test)]
+    pub(super) fn ack_keys_kept(&self) -> usize {
+        self.ack_keys().ready.len()
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -574,17 +602,12 @@ impl super::log::Inner {
         let mut done = Vec::with_capacity(groups.len());
         let mut held = BTreeMap::new();
         let mut kept = Vec::new();
-        // Taken out, so that no key is kept here longer than for this try.
-        let mut keys = self.single.take_ack_keys();
         for (chain, infos) in groups {
             // One tenant's chain that cannot take its records (an import that does not agree
             // with its marker, a row that does not read) stops no other chain: what it wrote
             // is undone, its acknowledgements stay in the row, and it alone takes nothing.
             let sp = tx.savepoint()?;
-            let failed = match (
-                self.acknowledge_in(&sp, &chain, &infos, keys.remove(&chain)),
-                chain.tenant(),
-            ) {
+            let failed = match (self.acknowledge_in(&sp, &chain, &infos), chain.tenant()) {
                 (Ok(appended), _) => {
                     sp.commit()?;
                     done.push((chain, appended));
@@ -672,10 +695,12 @@ impl super::log::Inner {
     /// Get the keys ready that the records of the acknowledgements found at open are sealed
     /// with, for the append of `record` to `chain` that writes them first. Nothing to do when
     /// none waits, or for a record that goes before them ([`Self::precedes_acknowledgements`]).
-    /// No lock is held when the keys are asked for.
+    /// No lock is held when the keys are asked for. The append keeps what comes back until it
+    /// returns.
     ///
-    /// A chain whose keys cannot be had keeps its acknowledgement and takes no record
-    /// ([`Self::acknowledge_in`]); the others go on.
+    /// A tenant's chain whose keys cannot be had keeps its acknowledgement and takes no record,
+    /// and the others go on; when it is the default chain, every chain waits
+    /// ([`Self::acknowledge_in`]).
     ///
     /// # Errors
     ///
@@ -684,28 +709,41 @@ impl super::log::Inner {
         &self,
         chain: &crate::ChainRef,
         record: &attenuo_core::DecisionRecord,
-    ) -> Result<(), AuditError> {
+    ) -> Result<Option<AckKeysHold<'_>>, AuditError> {
         if !self.sealing.is_set()
             || !self.single.ack_pending(chain.tenant())
             || self.precedes_acknowledgements(chain, record)
         {
-            return Ok(());
+            return Ok(None);
         }
         let acks = latch_marker::read_acknowledgements(&*self.conn.lock()?)?;
-        let mut keys = BTreeMap::new();
+        let mut ready = BTreeMap::new();
         for info in &acks {
             let chain = chain_of(info)?;
-            if self.sealing.sealer(&chain).is_some() && !keys.contains_key(&chain) {
-                let ready = self.sealing.ready(&chain);
-                keys.insert(chain, ready);
+            if self.sealing.sealer(&chain).is_some() && !ready.contains_key(&chain) {
+                let keys = self.sealing.ready(&chain);
+                ready.insert(chain, keys);
             }
         }
-        *self
-            .single
-            .ack_keys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = keys;
-        Ok(())
+        let mut keys = self.single.ack_keys();
+        keys.appends += 1;
+        keys.ready = ready;
+        Ok(Some(AckKeysHold(&self.single)))
+    }
+
+    /// The keys [`Self::ready_acknowledgements`] got for `chain`.
+    fn ready_for_acknowledgement(&self, chain: &crate::ChainRef) -> Result<Ready, AuditError> {
+        match self.single.ack_keys().ready.get(chain) {
+            Some(Ok(ready)) => Ok(ready.clone()),
+            Some(Err(e)) => Err(crate::chain_engine::copy_error(e)),
+            None if self.sealing.sealer(chain).is_none() => Ok(Ready::default()),
+            None => Err(AuditError::Sealing {
+                kind: SealingFault::Unavailable,
+                detail: "the keys of the chain's acknowledgement are not ready; the next append \
+                         asks for them"
+                    .into(),
+            }),
+        }
     }
 
     /// Whether `record` is taken by `chain` while an acknowledgement waits there: in a chain
@@ -730,21 +768,9 @@ impl super::log::Inner {
         conn: &rusqlite::Connection,
         chain: &crate::ChainRef,
         infos: &[attenuo_core::SingleWriterInfo],
-        keys: Option<Result<Ready, AuditError>>,
     ) -> Result<crate::chain_engine::Appended, AuditError> {
         use crate::chain_engine;
-        let keys = match keys {
-            Some(ready) => ready?,
-            None if self.sealing.sealer(chain).is_none() => Ready::default(),
-            None => {
-                return Err(AuditError::Sealing {
-                    kind: SealingFault::Unavailable,
-                    detail: "the keys of the chain's acknowledgement are not ready; the next \
-                                 append asks for them"
-                        .into(),
-                })
-            }
-        };
+        let keys = self.ready_for_acknowledgement(chain)?;
         let mut chain_tx = super::tenant_chain::AnyTx::new(conn, chain);
         let mut records = Vec::with_capacity(infos.len() + 1);
         // An imported chain's own section starts with its `tenant.import` record: put it

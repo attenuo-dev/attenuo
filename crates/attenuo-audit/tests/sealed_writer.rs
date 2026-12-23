@@ -108,6 +108,43 @@ fn a_prune_is_refused_where_records_are_sealed() {
     a_chain_with_a_sealer_is_not_pruned(&s, &limits);
 }
 
+/// An acknowledgement that accepts more rows than the bound of unsigned entries is written,
+/// with the records of its keys before it: nothing is signed until it is, so neither may wait
+/// for the signer.
+#[test]
+fn an_acknowledgement_of_a_long_range_is_sealed() {
+    const EVERY: u64 = 5;
+    const FOREIGN: usize = 40;
+    assert!(FOREIGN as u64 > slack_tail_limit(EVERY));
+    let issuer = attenuo_token::Issuer::generate(issuer_config());
+    for t in encrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.sqlite");
+        let clear = SqliteAudit::open(&path).unwrap();
+        for i in 0..FOREIGN {
+            match t.is_default() {
+                true => clear.append(record(i)).unwrap(),
+                false => clear.chain_append(&t, record(i), PLAIN).unwrap(),
+            };
+        }
+        drop(clear);
+        plant_latch(&path, &t);
+        let head = u64::try_from(FOREIGN).unwrap();
+        single_writer_latch(&path, SingleWriterAck::Head(head)).unwrap();
+        let s = sealed_as(&path, |log| {
+            log.with_checkpointing(issuer.detached_signer(), EVERY)
+                .with_single_writer()
+                .unwrap()
+        });
+        // The record itself is held to the bound, and may have to wait for the signer.
+        let _ = s.append(&t, record(80), PLAIN);
+        let r = single_writer_latch(&path, SingleWriterAck::Show).unwrap();
+        assert_eq!(r.pending_acknowledgements, 0, "{t}");
+        assert_eq!(s.opened(&t, FOREIGN + 2)[0].tool, ACKNOWLEDGE_TOOL, "{t}");
+        s.verifies(&t);
+    }
+}
+
 /// A signer that never answers, so that a chain grows to its bound of unsigned entries.
 struct Down;
 
@@ -255,6 +292,22 @@ fn the_platform_chain_is_sealed_only_with_a_sealer_of_its_own() {
     });
 }
 
+/// Write the latch another process's row in `t`'s chain closed into the file.
+fn plant_latch(path: &Path, t: &TenantId) {
+    let marker = serde_json::json!({
+        "expected_seq": 0, "expected_hash": "00".repeat(32), "found_seq": 1,
+        "found_hash": "00".repeat(32), "at": "2026-12-01T00:00:00Z",
+        "chain": (!t.is_default()).then_some(t.as_str()),
+    });
+    Connection::open(path)
+        .unwrap()
+        .execute(
+            "INSERT INTO audit_meta (key, value) VALUES ('single_writer_latch', ?1)",
+            [marker.to_string()],
+        )
+        .unwrap();
+}
+
 /// The acknowledgement of a single-writer latch, in a store of sealed records: opened, the
 /// store waits, because the keys come later; the next append of any chain writes it first,
 /// sealed, after the records of its keys. A tenant whose keys cannot be had keeps its
@@ -275,18 +328,7 @@ fn an_acknowledgement_is_sealed_with_the_next_append() {
         }
     }
     for t in &chains {
-        let marker = serde_json::json!({
-            "expected_seq": 0, "expected_hash": "00".repeat(32), "found_seq": 1,
-            "found_hash": "00".repeat(32), "at": "2026-12-01T00:00:00Z",
-            "chain": (!t.is_default()).then_some(t.as_str()),
-        });
-        Connection::open(&path)
-            .unwrap()
-            .execute(
-                "INSERT INTO audit_meta (key, value) VALUES ('single_writer_latch', ?1)",
-                [marker.to_string()],
-            )
-            .unwrap();
+        plant_latch(&path, t);
         let r = single_writer_latch(&path, SingleWriterAck::Head(1)).unwrap();
         assert_eq!(r.outcome, Acknowledged::Acknowledged, "{t}");
     }

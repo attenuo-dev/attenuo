@@ -1348,6 +1348,10 @@ impl Inner {
         let mut groups = groups.into_iter();
         let mut failed = None;
         for g in groups.by_ref() {
+            // What goes before an acknowledgement is not held to the bound, as the
+            // acknowledgement is not (`acknowledge_in`): the rows it accepts may be more than
+            // the bound, and nothing is signed before it is written.
+            let every = every.filter(|_| !self.single.ack_pending(g.chain.tenant()));
             match chain_engine::append_in(&mut AnyTx::new(&tx, &g.chain), g.records, every, g.slack)
             {
                 Ok(appended) => done.push((g.chain, appended)),
@@ -3202,10 +3206,8 @@ impl SqliteAudit {
         let _share = self.inner.shares.hold(chain, slack)?;
         // Sealed here, on the caller's thread and with no lock held: getting the keys ready may
         // call the key service, read the key rows and append the keys' own records.
-        self.inner.ready_acknowledgements(chain, &record)?;
-        let record = self.inner.sealing.item(chain, record).inspect_err(|_| {
-            drop(self.inner.single.take_ack_keys());
-        })?;
+        let _ack_keys = self.inner.ready_acknowledgements(chain, &record)?;
+        let record = self.inner.sealing.item(chain, record)?;
         // A record that may use the slack (an operator's revocation or reload) never queues
         // behind the writer: a batch at the bound may be waiting there for the signer, with
         // the connection let go. It takes the connection itself and commits at once (ADR-0037

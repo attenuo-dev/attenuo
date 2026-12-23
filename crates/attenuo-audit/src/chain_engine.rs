@@ -76,7 +76,8 @@ pub fn ordinary_tail_limit(every: u64) -> u64 {
 /// more entries past its newest checkpoint: `every + 2 x min(64, every)`. Only a batch made of
 /// [`slack_eligible`] records appended with the slack may go past [`ordinary_tail_limit`], and
 /// only up to this; and in an encrypted chain the record of a key taken into use
-/// ([`crate::record_seal`]), whichever append the key was needed for. At the default `every` of 1000 that is at most 1,127 unsigned entries.
+/// ([`crate::record_seal`]), whichever append the key was needed for. The record of an
+/// acknowledgement, and in an encrypted chain what goes before it, is held to no bound. At the default `every` of 1000 that is at most 1,127 unsigned entries.
 pub fn slack_tail_limit(every: u64) -> u64 {
     ordinary_tail_limit(every).saturating_add(checkpoint_slack(every))
 }

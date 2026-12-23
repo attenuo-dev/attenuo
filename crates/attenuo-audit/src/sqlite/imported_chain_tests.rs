@@ -950,6 +950,7 @@ fn an_imported_chain_takes_its_import_record_before_an_acknowledgement() {
     let e = log.chain_append(&a, record(1), PLAIN).unwrap_err();
     assert!(matches!(e, AuditError::Tenancy { .. }), "{e:?}");
     assert!(own().is_empty());
+    assert_eq!(log.inner.single.ack_keys_kept(), 0);
     let e = log.chain_append(&a, first.clone(), PLAIN).unwrap();
     assert_eq!((e.is_sealed(), e.record.id), (false, first.id));
     log.chain_append(&a, record(2), PLAIN).unwrap();

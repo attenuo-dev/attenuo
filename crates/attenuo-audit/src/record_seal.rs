@@ -230,7 +230,7 @@ impl SealingSlot {
             None => Ok(()),
             Some(_) => Err(AuditError::Storage(
                 "the records of this log are sealed, and this build cannot seal the record of a \
-                 prune; nothing was pruned"
+                 prune: the prune is refused"
                     .into(),
             )),
         }
