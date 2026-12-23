@@ -983,6 +983,8 @@ async fn a_tenants_reload_keeps_the_keys_of_every_tenant_that_has_them() {
         audit.chain_signer_kid(&td),
         Some(keys_of(&state, "delta").issuer.key_id())
     );
+    // SQLite has no digests in force to hold a tenant to, so it notes no last keys.
+    assert!(crate::cluster_status::tenants_with_last_keys(&state).is_empty());
 }
 
 /// Two tenants whose keys reloads read the same key at once cannot both put it in force: the

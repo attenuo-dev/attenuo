@@ -1170,8 +1170,8 @@ Behind the test seams, like the rest of part three: a start still refuses `[tena
 - A retire drops the entry with the tenant's others. When its commit gave no answer the entry may stay: the next tenants reload or takeover, which finds the name retired in `tenant_names`, takes it out.
 - The digest kept is that of the last keys in force, from the leader's own memory (`KeptKeys::enforced`): noted when a tenant gets keys, when its own keys reload puts keys in force and leaves it held (with `allow_hold_unjudged`, or because its chain did not take them), and at a takeover. The digests in force cannot tell it: they may say `unreadable` or `nokey` for a tenant that had keys, or name keys that are held, or that a keys reload under way is about to put in force. So a tenant that was served and then held, unreadable or refused a key as another's keeps its last keys when it is turned off.
 - While a leader cannot read the keys of a tenant it knows the last keys of, the digests in force name those (in `tenant-keys:<name>`), as after a takeover, so the next leader's files are compared with them.
-- A keys reload names its new keys in the digests in force before it puts them in force. A tenants reload that turns the tenant off meanwhile takes that name out again, since the keys reload is then refused. So a node with the same files takes over also when the leader is lost at that moment.
-- No reload makes a key for a tenant the leader knows the last keys of. One whose key file is missing has no keys until the file is back.
+- A keys reload names its new keys in the digests in force before it puts them in force. A tenants reload that turns the tenant off meanwhile takes that name out again, for good: the keys reload is then refused, also when the tenant is on again by then. So a node with the same files takes over also when the leader is lost at that moment.
+- No reload makes a key for a tenant the leader knows the last keys of. One whose key file is missing has no keys until the file is back. A start does make one, as at every first load, and that node is then refused its takeover.
 - A tenant held since a tenants reload loaded it first never had keys in force, so turning it off keeps no digest. After a takeover the leader cannot tell that from the record: a tenant held by then counts as one that had keys, and once it is turned off it gets other keys only at a takeover an operator accepts.
 
 **Dropping a key of a tenant's audit chain on Postgres.**
@@ -1233,6 +1233,10 @@ Mutations (each made, a test seen to fail, then put back; compiled in together b
 | A keys reload that holds the tenant does not note its keys | `a_tenant_that_had_keys_in_force_keeps_them_through_every_hold` |
 | The digests in force say `unreadable` for a tenant whose last keys the leader knows | the same test |
 | A record made after a tenant is turned off still names the new keys of its keys reload under way | `a_tenant_turned_off_during_its_keys_reload_keeps_the_keys_in_force` |
+| A tenants reload that turns a tenant off leaves the digest named ahead for it | the same test (the tenant is on again when the leader is lost) |
+| The end of a change takes out the digest a later one named ahead | `a_change_named_ahead_stays_named_when_another_of_the_same_name_ends` |
+| A change that cannot be recorded takes out the digest an earlier one named ahead | the same test |
+| SQLite notes the last keys in force | `a_tenants_reload_keeps_the_keys_of_every_tenant_that_has_them` |
 | Keys that go in force and that the chain does not take are not noted | `keys_a_chain_did_not_take_are_the_last_ones_of_a_tenant_that_is_off` |
 | A key is made for a held tenant that had keys | `no_key_is_made_for_a_held_tenant_that_had_keys` |
 | A takeover notes no last keys in force | `a_tenant_that_is_off_is_held_to_its_last_keys_in_later_terms` |

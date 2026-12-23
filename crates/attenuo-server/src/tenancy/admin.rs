@@ -444,6 +444,7 @@ pub(crate) async fn reload_tenants(
             )?;
             // Before the swap: from here on every record of the digests in force names them.
             crate::cluster_status::keep_last_keys(s, off);
+            crate::cluster_status::drop_ahead_of_tenants_off(s, &next);
             for name in &retired {
                 crate::cluster_status::forget_kept(s, name);
             }

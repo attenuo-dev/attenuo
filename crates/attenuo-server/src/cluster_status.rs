@@ -646,7 +646,7 @@ pub(crate) fn settle_keys(state: &AppState, tenants: &crate::tenancy::Tenants, d
             .in_force_ahead
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (name, digest) in ahead.iter() {
+        for (name, (_, digest)) in ahead.iter() {
             let off = name
                 .strip_prefix(TENANT_KEYS_PREFIX)
                 .is_some_and(|tenant| !is_on(tenants, tenant));
@@ -732,6 +732,22 @@ fn kept_digests(state: &AppState) -> std::sync::MutexGuard<'_, KeptKeys> {
 /// leader turns off: from its record of the digests in force, which names them, on.
 pub(crate) fn keep_last_keys(state: &AppState, off: BTreeMap<String, String>) {
     kept_digests(state).last.extend(off);
+}
+
+/// Take out the digests recorded ahead ([`record_ahead`]) for the keys of the tenants that are
+/// not on in `tenants`, those of a tenants reload, once its record is made and while it holds
+/// the in-force lock. The keys reload of such a tenant is refused, also when the tenant is on
+/// again by then, so no later record names its keys.
+pub(crate) fn drop_ahead_of_tenants_off(state: &AppState, tenants: &crate::tenancy::Tenants) {
+    state
+        .leadership
+        .in_force_ahead
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|set, _| {
+            set.strip_prefix(TENANT_KEYS_PREFIX)
+                .is_none_or(|name| is_on(tenants, name))
+        });
 }
 
 /// The digest kept for the tenant `name` ([`settle_keys`]), if any.
@@ -2602,6 +2618,7 @@ async fn record_in_force_again(state: &Arc<AppState>) {
 pub(crate) struct InForceAhead<'a> {
     state: &'a AppState,
     name: String,
+    id: uuid::Uuid,
 }
 
 impl Drop for InForceAhead<'_> {
@@ -2613,12 +2630,16 @@ impl Drop for InForceAhead<'_> {
                 .in_force_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.state
+            let mut ahead = self
+                .state
                 .leadership
                 .in_force_ahead
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&self.name);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Only its own: a later change may have named the digest since.
+            if ahead.get(&self.name).is_some_and(|(id, _)| *id == self.id) {
+                ahead.remove(&self.name);
+            }
         }
         record_in_force_now(self.state);
     }
@@ -2662,18 +2683,23 @@ pub(crate) fn record_ahead<'a>(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
-        ahead().insert(name.to_owned(), digest);
+        let id = uuid::Uuid::new_v4();
+        let before = ahead().insert(name.to_owned(), (id, digest));
         let digests = in_memory(state).json();
         if let Err(e) = in_force_signer(state, None)
             .map_err(attenuo_audit::AuditError::Storage)
             .and_then(|signer| store.record_in_force(epoch, &digests, &signer))
         {
-            ahead().remove(name);
+            let mut ahead = ahead();
+            ahead.remove(name);
+            // The one an earlier change named stays named until that change ends.
+            ahead.extend(before.map(|b| (name.to_owned(), b)));
             return Err(in_force_refused(name, &digests, &e));
         }
         return Ok(Some(InForceAhead {
             state,
             name: name.to_owned(),
+            id,
         }));
     }
     let _ = (state, name, digest);

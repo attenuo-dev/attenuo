@@ -41,6 +41,7 @@ const NAME_TABLES: &[(&str, Option<&str>)] = &[
     ("policy.catalog.*", Some("<tool>")),
     ("tenancy.vault.tenants", Some("<tenant>")),
     ("tenancy.overrides", Some("<tenant>")),
+    ("tenancy.imports", Some("<tenant>")),
     ("policy.catalog.*.*.inputs", None),
     ("policy.user_attributes", None),
     ("telemetry.resource_attributes", None),

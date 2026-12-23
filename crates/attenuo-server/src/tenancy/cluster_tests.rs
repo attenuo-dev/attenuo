@@ -4316,10 +4316,17 @@ async fn a_tenant_that_had_keys_in_force_keeps_them_through_every_hold() {
 /// keys named in the digests in force already, keeps the digest of the keys in force, and no
 /// record names the new ones from then on: the keys reload is refused, and the tenant turned on
 /// again is served with the keys it had. So it is when the leader is lost before the keys
-/// reload ends: a node with the same files takes over with no operator.
+/// reload ends, with the tenant off or on again by then: a node with the same files takes over
+/// with no operator.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tenant_turned_off_during_its_keys_reload_keeps_the_keys_in_force() {
-    for (how, lost) in [("disabled", false), ("removed", false), ("disabled", true)] {
+    for (how, lost, on_again) in [
+        ("disabled", false, false),
+        ("removed", false, false),
+        ("disabled", true, false),
+        ("disabled", true, true),
+        ("removed", true, true),
+    ] {
         let Some(db) =
             Db::new("a_tenant_turned_off_during_its_keys_reload_keeps_the_keys_in_force").await
         else {
@@ -4363,6 +4370,13 @@ async fn a_tenant_turned_off_during_its_keys_reload_keeps_the_keys_in_force() {
                 assert_eq!(recorded["tenant-keys:beta"].as_str().unwrap_or(""), off);
                 assert_eq!(recorded["tenant-keys-kept:beta"], last, "{how}: {recorded}");
             }
+            if on_again {
+                db.write_key("beta", &own);
+                db.write_tenant("beta", "");
+                reload_tenants_on(&a).await.unwrap();
+                assert_eq!(chain_signer(&a, "beta"), Some(own.key_id()), "{how}");
+                assert_eq!(in_force_on(&db).await["tenant-keys:beta"], last, "{how}");
+            }
             let next = if lost {
                 a.state().leadership.pause_ticks(true);
                 db.run_out();
@@ -4381,7 +4395,8 @@ async fn a_tenant_turned_off_during_its_keys_reload_keeps_the_keys_in_force() {
             lost || refused.stable_code() == "tenant_unknown",
             "{refused:?}"
         );
-        assert_eq!(last_keys_of(&db, "beta").await, last, "{how}");
+        let of = ["tenant-keys-kept:beta", "tenant-keys:beta"][usize::from(on_again)];
+        assert_eq!(in_force_on(&db).await[of], last, "{how}");
 
         let a = b.unwrap_or(a);
         db.write_key("beta", &own);
@@ -4390,6 +4405,42 @@ async fn a_tenant_turned_off_during_its_keys_reload_keeps_the_keys_in_force() {
         assert_eq!(chain_signer(&a, "beta"), Some(own.key_id()), "{how}");
         assert_eq!(in_force_on(&db).await["tenant-keys:beta"], last, "{how}");
     }
+}
+
+/// Two changes that name the same digest ahead: the end of the first, and a third that cannot
+/// be recorded, leave the second named in the digests in force until it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_named_ahead_stays_named_when_another_of_the_same_name_ends() {
+    let Some(db) =
+        Db::new("a_change_named_ahead_stays_named_when_another_of_the_same_name_ends").await
+    else {
+        return;
+    };
+    db.write_tenant("beta", "");
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let own = in_force_on(&db).await["tenant-keys:beta"].clone();
+    let state = Arc::clone(a.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    let scope = crate::cluster::Scope::Term { term, epoch };
+    let named = crate::cluster::scoped(Some(scope), async {
+        let ahead = |digest: String| {
+            crate::cluster_status::record_ahead(&state, "tenant-keys:beta", digest)
+        };
+        let first = ahead("1".repeat(64)).unwrap();
+        let second = ahead("2".repeat(64)).unwrap();
+        drop(first);
+        let after_first = in_force_on(&db).await["tenant-keys:beta"].clone();
+        let long = "3".repeat(attenuo_audit::IN_FORCE_DIGESTS_MAX);
+        assert!(ahead(long).is_err(), "too long to be recorded");
+        let now = crate::cluster_status::in_memory(&state).0["tenant-keys:beta"].clone();
+        drop(second);
+        (after_first, now)
+    })
+    .await;
+    assert_eq!(named, (json!("2".repeat(64)), "2".repeat(64)));
+    assert_eq!(in_force_on(&db).await["tenant-keys:beta"], own);
 }
 
 /// Keys that a tenant's keys reload put in force and its chain then did not take are the last
