@@ -80,6 +80,11 @@ pub struct Tenancy {
     /// The imports in the store that no served tenant stands for and that do not agree with
     /// their marker or were not judged, as the last pass over them found ([`imports::Imports::note_others`]).
     pub(crate) import_faults: std::sync::Mutex<BTreeMap<String, imports::Fault>>,
+    /// The names whose retire ended as not known on this node, each with the record id of that
+    /// retire, until a tenants reload has judged them. Written and read only under `reload`'s
+    /// lock, which the retire and the reload hold. In memory only: a start reads every name
+    /// afresh.
+    pub(crate) open_retires: std::sync::Mutex<BTreeMap<attenuo_core::TenantId, String>>,
     /// Tests: run by a tenant's keys reload with the tenant's name once it has read and
     /// checked the key, right before it takes the keyring lock, so a test can make another
     /// reload run in between.
@@ -226,6 +231,7 @@ impl Tenancy {
             reload: Arc::new(tokio::sync::Mutex::new(())),
             import_writes: std::sync::Mutex::default(),
             import_faults: std::sync::Mutex::default(),
+            open_retires: std::sync::Mutex::default(),
             #[cfg(test)]
             before_keyring_lock: std::sync::Mutex::new(None),
             #[cfg(test)]

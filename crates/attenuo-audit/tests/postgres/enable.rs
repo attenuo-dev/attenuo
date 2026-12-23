@@ -418,6 +418,32 @@ fn a_lock_wait_that_times_out_is_in_use() {
     }
 }
 
+/// A dry run asks for no lock on the lease's row. When its plain read of it is too slow, the
+/// answer is the statement's own error, not that another session holds the lease.
+#[test]
+fn a_slow_read_of_a_dry_run_is_not_a_held_lease() {
+    let Some(base) = base("a_slow_read_of_a_dry_run_is_not_a_held_lease") else {
+        return;
+    };
+    let db = Stopped::new(&base, 1);
+    db.dropper
+        .with_raw_tx(|tx| {
+            tx.batch(
+                "ALTER TABLE cluster_lease RENAME TO cluster_lease_away; \
+                 CREATE VIEW cluster_lease AS SELECT l.* FROM cluster_lease_away l, \
+                 LATERAL (SELECT pg_sleep(20)) s",
+            )
+        })
+        .unwrap();
+    let mut config = db.config.clone();
+    config.statement_timeout = std::time::Duration::from_millis(500);
+    let e = enable_tenancy(&config, &ask(true)).unwrap_err();
+    assert!(matches!(e, EnableCommandError::Failed(_)), "{e:?}");
+    let text = e.to_string();
+    assert!(text.contains("statement timeout"), "{text}");
+    assert!(!text.contains("still holds"), "{text}");
+}
+
 /// With the default timeouts, 5 s each, which of the two ends a wait for one lock: the
 /// statement's (`57014`), whose timer starts first. Either is answered alike above.
 #[test]

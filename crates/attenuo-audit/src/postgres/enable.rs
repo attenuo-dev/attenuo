@@ -661,7 +661,9 @@ fn checks(tx: &mut Tx<'_>, lock: bool) -> Result<(), EnableCommandError> {
     let row = match tx.query_one(lease, &[]) {
         Ok(row) => row,
         Err(e) if super::retryable(&e) => return Err(in_use()),
-        Err(e) => return Err(still_held(e)),
+        Err(e) if lock => return Err(still_held(e)),
+        // A dry run's plain read waits for no row: a timeout there is a slow statement.
+        Err(e) => return Err(e.into()),
     };
     let held: bool = get(&row, 0)?;
     if held {

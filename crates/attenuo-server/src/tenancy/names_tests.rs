@@ -1012,8 +1012,14 @@ async fn only_keys_vault_may_give_later_are_worth_another_try() {
         ("429", said(429), Reply::Never, true),
         ("no answer in time", Reply::Never, Reply::Never, true),
         ("401", said(401), Reply::Never, false),
+        // A redirect is not followed: a standby answers so, and a wrong address may too.
+        ("307", said(307), Reply::Never, true),
         ("403", said(403), Reply::Never, false),
         ("404", said(404), Reply::Never, false),
+        // These three may pass, but read as an answer that is not what was asked for.
+        ("412", said(412), Reply::Never, false),
+        ("472", said(472), Reply::Never, false),
+        ("473", said(473), Reply::Never, false),
         ("another type", other_type, Reply::Never, false),
         ("not JSON", not_json, Reply::Never, false),
         ("a signature: 503", key(), said(503), true),
@@ -1186,6 +1192,11 @@ async fn a_retire_that_was_not_committed_leaves_the_tenant_as_it_was() {
     }
 }
 
+/// The names whose retire ended as not known on `s`.
+fn open_names(s: &Server) -> Vec<String> {
+    crate::tenancy::names::open_names(s.state.tenancy().unwrap())
+}
+
 /// What the commit came to cannot be read: the tenant is dropped, the answer says to run a
 /// tenants reload, and that reload finds the name as the store has it, retired or served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1206,7 +1217,20 @@ async fn a_retire_whose_outcome_cannot_be_read_waits_for_a_reload() {
         assert!(detail.contains("Run a tenants reload"), "{detail}");
         assert!(!still_loaded(&s), "{fault:?}");
         assert_eq!(retires(&s, Decision::Deny), [1, 1], "{fault:?}");
+        // Until a reload has read the name, the list says that the outcome is not known.
+        assert_eq!(open_names(&s), ["acme"], "{fault:?}");
+        let (status, list) = s.send("GET", "/admin/tenants", &platform(), "").await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let shown = list["tenants"][0]["last_error"].as_str().unwrap();
+        assert!(shown.contains("tenant_retire_unknown"), "{shown}");
+        assert!(shown.contains("outcome is not known"), "{shown}");
+        assert!(shown.contains("reads the name again"), "{shown}");
+        assert!(!shown.contains("tenant_name_retired"), "{shown}");
         s.reload().await;
+        assert!(open_names(&s).is_empty(), "{fault:?}");
+        let why = s.last_error("acme").unwrap_or_default();
+        assert_eq!(why.contains("tenant_name_retired"), committed, "{why}");
+        assert!(!why.contains("tenant_retire_unknown"), "{why}");
         assert_eq!(still_loaded(&s), !committed, "{fault:?}");
         let state = if committed {
             NameState::Retired
@@ -1246,6 +1270,34 @@ async fn a_retire_not_found_with_no_commit_after_it_is_not_taken_as_served() {
     assert!(still_loaded(&s));
 }
 
+/// The row of `acme`'s name is gone from the file of `f`, as someone who can write the file
+/// takes it away: with the table's guards off, and on again after it.
+fn forget(f: &Fixture) {
+    let db = rusqlite::Connection::open(&f.config.audit.sqlite_path).unwrap();
+    let guards: Vec<String> = db
+        .prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'tenant_names'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let sql = |name: &str| -> String {
+        let text = "SELECT sql FROM sqlite_schema WHERE name = ?1";
+        db.query_row(text, [name], |r| r.get(0)).unwrap()
+    };
+    let back: Vec<String> = guards.iter().map(|g| sql(g)).collect();
+    for g in &guards {
+        db.execute_batch(&format!("DROP TRIGGER \"{g}\"")).unwrap();
+    }
+    let gone = "DELETE FROM tenant_names WHERE tenant = 'acme'";
+    assert_eq!(db.execute(gone, []).unwrap(), 1);
+    for sql in back {
+        db.execute_batch(&sql).unwrap();
+    }
+}
+
 /// The row of a retired name is gone from the file and its chain is still there: the name is
 /// not a new one. It is refused at a start and at a tenants reload, its row is back as the
 /// retire left it, and a confirmed reuse finds it. A name with no chain is new, and served.
@@ -1262,29 +1314,6 @@ async fn a_retired_name_with_no_row_is_refused_by_its_chain() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let id = body["audit_id"].as_str().unwrap().to_owned();
     f.tenant("acme", true);
-    let forget = |f: &Fixture| {
-        let db = rusqlite::Connection::open(&f.config.audit.sqlite_path).unwrap();
-        let guards: Vec<String> = db
-            .prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'tenant_names'")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        let sql = |name: &str| -> String {
-            let text = "SELECT sql FROM sqlite_schema WHERE name = ?1";
-            db.query_row(text, [name], |r| r.get(0)).unwrap()
-        };
-        let back: Vec<String> = guards.iter().map(|g| sql(g)).collect();
-        for g in &guards {
-            db.execute_batch(&format!("DROP TRIGGER \"{g}\"")).unwrap();
-        }
-        let gone = "DELETE FROM tenant_names WHERE tenant = 'acme'";
-        assert_eq!(db.execute(gone, []).unwrap(), 1);
-        for sql in back {
-            db.execute_batch(&sql).unwrap();
-        }
-    };
     let refused = |s: &Server, at: &str| {
         let why = s.last_error("acme").expect(at);
         assert!(why.contains("tenant_name_retired"), "{at}: {why}");
@@ -1316,6 +1345,68 @@ async fn a_retired_name_with_no_row_is_refused_by_its_chain() {
     let s = f.start();
     s.reload().await;
     assert!(s.serves("acme"));
+}
+
+/// A pass that finds a retired name with no row puts the row back as `served` and then retires
+/// it. A stop between the two leaves a `served` row: the next reload, and the next start, still
+/// refuse the name by its chain and retire the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_between_putting_a_row_back_and_retiring_it_still_refuses_the_name() {
+    let f = Fixture::new();
+    f.tenant("acme", false);
+    let s = f.start();
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["audit_id"].as_str().unwrap().to_owned();
+    f.tenant("acme", true);
+    let stopped = |s: &Server| {
+        forget(&f);
+        let (audit, now) = (s.state.unscoped_audit(), s.state.now());
+        audit.tenant_names_serve(&[tenant_id("acme")], now).unwrap();
+        assert_eq!(s.row("acme"), Some(NameState::Served));
+        assert_eq!(s.row_record("acme"), None);
+    };
+    let refused = |s: &Server, at: &str| {
+        let why = s.last_error("acme").expect(at);
+        assert!(why.contains("tenant_name_retired"), "{at}: {why}");
+        assert!(!s.serves("acme"), "{at}");
+        assert_eq!(s.row("acme"), Some(NameState::Retired), "{at}");
+        assert_eq!(s.row_record("acme").as_deref(), Some(id.as_str()), "{at}");
+    };
+    stopped(&s);
+    s.reload().await;
+    refused(&s, "a reload");
+    stopped(&s);
+    drop(s);
+    let s = f.start();
+    refused(&s, "a start");
+}
+
+/// An entry of `reuse_names` for a name that is not retired is logged. One whose name this pass
+/// finds retired by its chain, its row gone, is not: the entry is not stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reuse_entry_of_a_name_refused_by_its_chain_is_not_logged_as_stale() {
+    let mut f = Fixture::new();
+    f.tenant("acme", false);
+    f.tenant("beta", true);
+    let s = f.start();
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    drop(s);
+    let none = "0".repeat(64);
+    f.reuse(&[("acme", &none), ("beta", &none)]);
+    let stale = |f: &Fixture, at: &str| {
+        let (s, log) = crate::tenancy::platform::platform_tests::logged(|| f.start());
+        let why = s.last_error("acme").expect(at);
+        assert!(why.contains("tenant_name_retired"), "{at}: {why}");
+        log.lines()
+            .filter(|l| l.contains("reuse_names") && l.contains("not retired"))
+            .map(|l| l.contains("tenant=beta"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(stale(&f, "with its row"), [true]);
+    forget(&f);
+    assert_eq!(stale(&f, "with no row"), [true]);
 }
 
 /// A stop between a retire's records and its row: the next start reads the records back,

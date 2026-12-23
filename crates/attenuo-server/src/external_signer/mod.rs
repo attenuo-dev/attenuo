@@ -31,7 +31,17 @@ impl std::error::Error for KeyNotRead {}
 /// could not be reached or answered that it cannot serve now, did not answer in time, or
 /// limits the rate. False for what it refused (the credential, the key's name), for an answer
 /// that is not what was asked for, for a pin or a signature that does not match, and for every
-/// fault of the config or of a file.
+/// other fault of the config or of a file.
+///
+/// A service that cannot be reached counts as one that may answer later, whatever the cause: a
+/// wrong `address`, a certificate that the configured CA does not cover and a redirect look
+/// from here as an outage or a standby does.
+///
+/// The other way round, Vault's `412` (a node that is not up to date yet), `472` and `473` (a
+/// standby that does not serve) read as an answer that is not what was asked for
+/// ([`SignerErrorKind::BadResponse`]), so they are false here though they may pass. The kind is
+/// the signer's own, which also decides whether a start and a signature ask Vault again and what
+/// they say, so it is not changed for this.
 pub(crate) fn may_pass(e: &anyhow::Error) -> bool {
     let kind = if let Some(read) = e.downcast_ref::<KeyNotRead>() {
         read.kind

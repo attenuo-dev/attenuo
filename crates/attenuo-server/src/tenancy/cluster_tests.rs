@@ -4888,6 +4888,466 @@ async fn a_retire_that_may_not_be_replicated_is_not_answered_as_made() {
     retire_with_a_failed_commit(NotReplicated, true, false, retired).await;
 }
 
+/// The commit of the next retire, held open by the database of `db` until it is let go: a
+/// deferred trigger of the names' table waits, inside the `COMMIT`, for an advisory lock that
+/// another session holds. The server's client gives the commit up at its own timeout, and the
+/// transaction stays open: it may still commit.
+struct HeldCommit {
+    lock: i32,
+    release: std::sync::mpsc::Sender<()>,
+    holder: std::thread::JoinHandle<()>,
+}
+
+/// How a held commit ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ends {
+    Commits,
+    RolledBack,
+}
+
+impl HeldCommit {
+    fn of_the_next_retire(db: &Db) -> Self {
+        let lock = i32::from_be_bytes(uuid::Uuid::new_v4().as_bytes()[..4].try_into().unwrap());
+        let lock = lock.checked_abs().unwrap_or(1);
+        let mut patient = db.config.clone();
+        let long = Duration::from_secs(120);
+        patient.idle_in_transaction_timeout = long;
+        patient.transaction_timeout = long;
+        patient.io_timeout = long;
+        // Before the trigger is there: a store does not open on a schema with one of ours.
+        let holder = PostgresLeaseStore::open(&patient, &Fence::new()).unwrap();
+        db.admin
+            .execute_batch(&format!(
+                "CREATE FUNCTION hold_a_retire() RETURNS trigger LANGUAGE plpgsql \
+                     SET lock_timeout = 0 AS $$ BEGIN \
+                     PERFORM pg_catalog.pg_advisory_xact_lock({lock}); RETURN NULL; END $$; \
+                 CREATE CONSTRAINT TRIGGER hold_a_retire AFTER UPDATE ON tenant_names \
+                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_a_retire()"
+            ))
+            .unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (holds, held) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            holder
+                .with_raw_tx(|tx| {
+                    tx.batch(&format!("SELECT pg_advisory_xact_lock({lock})"))?;
+                    holds.send(()).unwrap();
+                    let _ = released.recv();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        held.recv().unwrap();
+        Self {
+            lock,
+            release,
+            holder,
+        }
+    }
+
+    /// The backend whose commit waits.
+    fn waiting(&self) -> String {
+        format!(
+            "SELECT l.pid FROM pg_locks l WHERE l.locktype = 'advisory' AND NOT l.granted \
+             AND l.classid = 0 AND l.objid = {}",
+            self.lock
+        )
+    }
+
+    /// Wait until a locked read of a name waits for this transaction; false when `done` first.
+    async fn is_waited_for(&self, db: &Db, done: impl Fn() -> bool) -> bool {
+        let sql = format!(
+            "SELECT count(*) FROM pg_stat_activity a WHERE a.query LIKE \
+             '%FROM tenant_names%FOR UPDATE%' AND EXISTS (SELECT 1 FROM ({}) w \
+             WHERE w.pid = ANY (pg_blocking_pids(a.pid)))",
+            self.waiting()
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && !done() {
+            if tokio::task::block_in_place(|| db.count(&sql)) > 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        false
+    }
+
+    /// End the transaction as `ends` says; no later one is held.
+    fn end(self, db: &Db, ends: Ends) {
+        assert_eq!(
+            db.count(&format!("SELECT count(*) FROM ({}) w", self.waiting())),
+            1,
+            "the commit waits"
+        );
+        if ends == Ends::RolledBack {
+            let stop = format!(
+                "SELECT count(pg_terminate_backend(w.pid)) FROM ({}) w",
+                self.waiting()
+            );
+            assert_eq!(db.count(&stop), 1);
+        }
+        drop(self.release);
+        self.holder.join().unwrap();
+        // Taken once the transaction is over: it holds a lock on the table till then.
+        db.admin
+            .execute_batch("DROP TRIGGER hold_a_retire ON tenant_names")
+            .unwrap();
+    }
+}
+
+/// The names whose retire ended as not known on `node`.
+fn open_names_on(node: &Node) -> Vec<String> {
+    super::names::open_names(node.state().tenancy().unwrap())
+}
+
+/// A leader with the tenants `acme` (disabled) and `beta`, whose retire of `acme` ended as not
+/// known: its transaction is still open.
+async fn leader_with_an_open_retire(db: &mut Db, url: &str) -> (Node, HeldCommit) {
+    db.config.lock_timeout = Duration::from_secs(2);
+    db.config.statement_timeout = Duration::from_secs(2);
+    db.config.io_timeout = Duration::from_secs(4);
+    db.config.transaction_timeout = Duration::from_secs(120);
+    db.write_tenant("acme", "enabled = false\n");
+    db.write_tenant("beta", "");
+    db.write_key("acme", &new_key());
+    db.write_key("beta", &new_key());
+    let a = db.start_with("a", url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let held = HeldCommit::of_the_next_retire(db);
+    let e = retire_on(&a, "acme").await.expect_err("no answer");
+    assert_eq!(e.stable_code(), "admin_action_not_audited");
+    assert!(e.detail.contains("Run a tenants reload"), "{}", e.detail);
+    assert!(e.detail.contains("before any other reload"), "{}", e.detail);
+    shows_an_open_retire(&a).await;
+    (a, held)
+}
+
+/// `acme` is dropped on `node`, in the set of open retires, and `GET /admin/tenants` says so.
+async fn shows_an_open_retire(node: &Node) {
+    assert_eq!(open_names_on(node), ["acme"]);
+    assert!(node.state().tenants().others().entries["acme"]
+        .spec
+        .is_none());
+    let state = Arc::clone(node.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    let list = crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        super::admin::list_tenants(axum::extract::State(state)),
+    )
+    .await
+    .unwrap()
+    .0;
+    let shown = list["tenants"][0]["last_error"].as_str().unwrap();
+    assert!(shown.contains("tenant_retire_unknown"), "{shown}");
+    assert!(shown.contains("outcome is not known"), "{shown}");
+    assert!(shown.contains("reads the name again"), "{shown}");
+}
+
+/// A tenants reload on `a` that waits for the open transaction of `held`, which ends meanwhile.
+async fn reload_while_it_ends(db: &Db, a: &Node, held: HeldCommit, ends: Ends) -> Value {
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let reload = async {
+        let body = reload_tenants_on(a).await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        body
+    };
+    let end = async {
+        let over = || done.load(std::sync::atomic::Ordering::SeqCst);
+        let waited = held.is_waited_for(db, over).await;
+        tokio::task::block_in_place(|| held.end(db, ends));
+        waited
+    };
+    let (body, waited) = tokio::join!(reload, end);
+    assert!(waited, "the reload reads the name under its lock: {body:?}");
+    body.expect("the tenants reload")
+}
+
+/// A retire whose outcome is not known and whose transaction is still open: the next tenants
+/// reload waits for it. It commits then, so the reload refuses the name as retired, loads
+/// nothing under it, and the name is not open any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_waits_for_an_open_retire_that_then_commits() {
+    let Some(mut db) = Db::new("a_reload_waits_for_an_open_retire_that_then_commits").await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let (a, held) = leader_with_an_open_retire(&mut db, &url).await;
+    let body = reload_while_it_ends(&db, &a, held, Ends::Commits).await;
+    assert_eq!(body["changes"]["refused"][0]["name"], "acme", "{body}");
+    let why = last_error_on(&a, "acme").expect("refused");
+    assert!(why.contains("tenant_name_retired"), "{why}");
+    assert!(a.state().tenants().others().entries["acme"].spec.is_none());
+    assert_eq!(chain_signer(&a, "acme"), None);
+    assert!(open_names_on(&a).is_empty());
+    let named = newest_in_force(&db).await.digests.contains("tenant:acme");
+    assert!(!named, "the digests in force leave it out");
+    let e = retire_on(&a, "acme").await.expect_err("it is made");
+    assert_eq!(e.stable_code(), "tenant_name_retired");
+}
+
+/// The same with a transaction that is rolled back: the name was never retired, so the reload
+/// loads the tenant again, and a second request retires it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_waits_for_an_open_retire_that_is_then_rolled_back() {
+    let test = "a_reload_waits_for_an_open_retire_that_is_then_rolled_back";
+    let Some(mut db) = Db::new(test).await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let (a, held) = leader_with_an_open_retire(&mut db, &url).await;
+    let body = reload_while_it_ends(&db, &a, held, Ends::RolledBack).await;
+    assert_eq!(body["changes"]["refused"], json!([]), "{body}");
+    assert_eq!(last_error_on(&a, "acme"), None);
+    assert!(a.state().tenants().others().entries["acme"].spec.is_some());
+    assert!(open_names_on(&a).is_empty());
+    let named = newest_in_force(&db).await.digests.contains("tenant:acme");
+    assert!(named, "the digests in force have it");
+    retire_on(&a, "acme").await.expect("a second request");
+    let why = last_error_on(&a, "acme").expect("retired");
+    assert!(why.contains("tenant_name_retired"), "{why}");
+    assert!(open_names_on(&a).is_empty());
+}
+
+/// The transaction is still open when the reload's wait for the row ends: the reload fails and
+/// changes nothing, and the name stays open for the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_that_cannot_settle_an_open_retire_changes_nothing() {
+    let Some(mut db) = Db::new("a_reload_that_cannot_settle_an_open_retire_changes_nothing").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let (a, held) = leader_with_an_open_retire(&mut db, &url).await;
+    let before = newest_in_force(&db).await;
+    let loaded = a.state().tenants().others().entries["beta"].spec.clone();
+    db.write_tenant("beta", "display_name = \"Other\"\n");
+    let e = reload_tenants_on(&a).await.expect_err("the row is locked");
+    assert_eq!(e.stable_code(), "tenant_names_unavailable", "{e:?}");
+    let after = newest_in_force(&db).await;
+    assert_eq!((after.epoch, after.seq), (before.epoch, before.seq));
+    let still = a.state().tenants().others().entries["beta"].spec.clone();
+    assert!(Arc::ptr_eq(&loaded.unwrap(), &still.unwrap()));
+    shows_an_open_retire(&a).await;
+    tokio::task::block_in_place(|| held.end(&db, Ends::Commits));
+    let body = reload_tenants_on(&a).await.expect("the tenants reload");
+    assert_eq!(body["changes"]["changed"], json!(["beta"]), "{body}");
+    let why = last_error_on(&a, "acme").expect("refused");
+    assert!(why.contains("tenant_name_retired"), "{why}");
+    assert!(open_names_on(&a).is_empty());
+}
+
+/// The name's row holds the record of another retire: this one's outcome cannot be told from
+/// it, so it is not known. The tenants reload then finds the name retired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_with_another_retires_record_does_not_settle_this_one() {
+    let Some(db) = Db::new("a_row_with_another_retires_record_does_not_settle_this_one").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.write_tenant("acme", "enabled = false\n");
+    db.write_key("acme", &new_key());
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let other = PostgresLeaseStore::open(&db.config, &Fence::new()).unwrap();
+    let sql = format!(
+        "UPDATE tenant_names SET state = 'retired', changed_at = now(), record_id = '{}' \
+         WHERE tenant = 'acme'",
+        uuid::Uuid::new_v4()
+    );
+    unit_log(&a).before_next_lookup(move || {
+        let made = std::thread::spawn(move || other.execute_batch(&sql));
+        made.join().unwrap().unwrap();
+    });
+    unit_log(&a).fail_next_commit(
+        attenuo_audit::postgres::CommitFault::LostBeforeCommit,
+        false,
+    );
+    let e = retire_on(&a, "acme").await.expect_err("not this one's");
+    assert!(e.detail.contains("Run a tenants reload"), "{}", e.detail);
+    shows_an_open_retire(&a).await;
+    reload_tenants_on(&a).await.expect("the tenants reload");
+    let why = last_error_on(&a, "acme").expect("refused");
+    assert!(why.contains("tenant_name_retired"), "{why}");
+    assert!(open_names_on(&a).is_empty());
+}
+
+/// `POST /admin/operators/reload` on the leader `node`, as a request of the term it serves.
+async fn reload_operators_on(node: &Node) -> Result<Value, crate::error::ApiError> {
+    let state = Arc::clone(node.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    let tenant = crate::tenant::TenantCtx::of(Arc::clone(state.tenants().default_tenant()));
+    crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        crate::routes::admin::reload_operators(
+            axum::extract::State(state),
+            tenant,
+            axum::Extension(crate::operators::AdminIdentity::legacy()),
+        ),
+    )
+    .await
+    .map(|j| j.0)
+}
+
+/// After a retire whose outcome is not known, another reload records the digests in force from
+/// memory, where the tenant is dropped. When the retire was not made, the next node still loads
+/// the tenant, so its takeover is refused for that digest (fail closed). When it was made, the
+/// digests agree; and so they do when a tenants reload runs before the other one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_after_an_open_retire_and_another_reload_fails_closed() {
+    use attenuo_audit::postgres::CommitFault::{ErrorAfterCommit, LostBeforeCommit};
+    for (fault, tenants_first, refused) in [
+        (LostBeforeCommit, false, true),
+        (LostBeforeCommit, true, false),
+        (ErrorAfterCommit, false, false),
+    ] {
+        let case = format!("{fault:?}, a tenants reload first {tenants_first}");
+        let test = "a_takeover_after_an_open_retire_and_another_reload_fails_closed";
+        let Some(db) = Db::new(test).await else {
+            return;
+        };
+        let (_reference, _sink, url) = Reference::start().await;
+        db.write_tenant("acme", "enabled = false\n");
+        db.write_key("acme", &new_key());
+        let a = db.start_with("a", &url, false).await.expect("a starts");
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert!(a.eventually_serving().await.is_some());
+        let release = hold_the_name_after_the_commit(&db, &a, "acme");
+        unit_log(&a).fail_next_commit(fault, false);
+        let e = retire_on(&a, "acme").await.expect_err(&case);
+        drop(release);
+        assert!(e.detail.contains("before any other reload"), "{case}");
+        if tenants_first {
+            reload_tenants_on(&a).await.expect(&case);
+        }
+        reload_operators_on(&a).await.expect(&case);
+        let named = newest_in_force(&db).await.digests.contains("tenant:acme");
+        assert_eq!(named, tenants_first, "{case}");
+
+        a.state().leadership.pause_ticks(true);
+        drop(a);
+        db.run_out();
+        let b = db.start_with("b", &url, false).await.expect("b starts");
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+        if refused {
+            assert_eq!(b.ready().await, None, "{case}");
+            let computed = crate::cluster_status::in_memory(b.state()).json();
+            assert!(computed.contains("tenant:acme"), "{case}: {computed}");
+            // The operator accepts these files: the tenant was never retired.
+            accept_the_new_files(&b).await;
+        } else {
+            assert!(b.eventually_serving().await.is_some(), "{case}");
+        }
+        let loaded = b.state().tenants().others().entries["acme"].spec.is_some();
+        assert_eq!(loaded, fault == LostBeforeCommit, "{case}");
+    }
+}
+
+/// The one step that commits a change with its records says when the commit may not have
+/// reached a synchronous standby.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorded_commit_says_that_it_may_not_be_replicated() {
+    use attenuo_audit::postgres::CommitFault::{ErrorAfterCommit, NotReplicated};
+    use attenuo_audit::RecordedChanges as _;
+    let Some(db) = Db::new("a_recorded_commit_says_that_it_may_not_be_replicated").await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let (term, epoch) = a.state().leadership.serving().expect("a serves");
+    for (fault, not_replicated) in [(NotReplicated, true), (ErrorAfterCommit, false)] {
+        let state = Arc::clone(a.state());
+        unit_log(&a).fail_next_commit(fault, true);
+        let commit = async move {
+            state
+                .blocking(move |s| {
+                    let record = crate::routes::admin_record(
+                        &crate::operators::AdminIdentity::legacy(),
+                        "admin.test.activity",
+                        attenuo_core::Decision::Allow,
+                        crate::routes::REASON_ADMIN_ACTION,
+                        Vec::new(),
+                        json!({}),
+                        s.now(),
+                    );
+                    let unit = s.tenants().default_tenant().stores.recorded.begin_change();
+                    let opts = attenuo_audit::ChainOptions::default();
+                    crate::routes::commit_recorded(s, unit, vec![record], opts).map(drop)
+                })
+                .await
+        };
+        let scope = Some(crate::cluster::Scope::Term { term, epoch });
+        let failed = crate::cluster::scoped(scope, commit).await.unwrap_err();
+        assert_eq!(failed.not_replicated, not_replicated, "{fault:?}");
+        assert!(failed.applied, "{fault:?}");
+    }
+}
+
+/// A served tenant's keys reload has a moment between its two steps, when the second one fails:
+/// the new keys are in force for tokens and the tenant is routable until it is held a few steps
+/// later. When the store fails as the signer is set, the chain has no signer in that moment, so
+/// a record written then waits unsigned. When the signer is set and the trust is refused, the
+/// new key signs, which is the tenant's own. After it the tenant is held and its chain closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_moment_between_the_two_steps_of_a_keys_reload_signs_with_no_other_key() {
+    let test = "the_moment_between_the_two_steps_of_a_keys_reload_signs_with_no_other_key";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let (a, _, _) = leader_with_gamma(&db, &url, &[]).await;
+    let audit = unit_log(&a);
+    let place = db.keys().join("gamma");
+    let retired = place.join(super::keys::PREVIOUS_DIR);
+    std::fs::create_dir_all(&retired).unwrap();
+    for (n, trust) in [false, true].into_iter().enumerate() {
+        let gamma = attenuo_core::TenantId::parse("gamma").unwrap();
+        let key = new_key();
+        let kid = key.key_id();
+        // The key it had stays among the retired ones: it signed checkpoints not yet delivered.
+        let old = std::fs::read(place.join(super::keys::SIGNING_FILE)).unwrap();
+        std::fs::write(retired.join(format!("{n}.pem")), old).unwrap();
+        db.write_key("gamma", &key);
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let (kept, arm, t) = (Arc::clone(&seen), Arc::clone(&audit), gamma.clone());
+        let hook: crate::tenancy::TestHook = Arc::new(move |_: &str| {
+            if trust {
+                arm.fail_next_chain_trusts(1);
+            } else {
+                arm.fail_next_chain_signers(1);
+            }
+            let (kept, t) = (Arc::clone(&kept), t.clone());
+            super::before_keys_in_force(Box::new(move |s| {
+                let keys = s.tenants().tenant_keys("gamma").unwrap();
+                let tokens = keys.keys().unwrap().issuer.key_id();
+                let signer = s.unscoped_audit().chain_signer_kid(&t);
+                let routable = s.tenants().routable(&t).is_some();
+                *kept.lock().unwrap() = Some((routable, tokens, signer));
+            }));
+        });
+        let tenancy = a.state().tenancy().unwrap();
+        *tenancy.before_keyring_lock.lock().unwrap() = Some(hook);
+        let refused = reload_in_term(&a, "gamma", every_flag())
+            .await
+            .expect_err("the chain does not take the keys");
+        *tenancy.before_keyring_lock.lock().unwrap() = None;
+        assert!(refused.detail.contains("held"), "{refused:?}");
+        let expected = (true, kid.clone(), trust.then_some(kid));
+        assert_eq!(*seen.lock().unwrap(), Some(expected), "trust {trust}");
+        assert!(held_on(&a).is_some(), "trust {trust}");
+        assert!(a.state().tenants().routable(&gamma).is_none());
+        assert_eq!(chain_signer(&a, "gamma"), None, "trust {trust}");
+        assert!(chain_trust_is_empty(&a, "gamma"), "trust {trust}");
+        let body = reload_tenants_on(&a).await.expect("the tenants reload");
+        assert_eq!(body["held"], json!([]), "{body}");
+        serves_gamma(&a, "the next tenants reload");
+    }
+}
+
 /// A retire whose record the tenant's own chain does not take writes nothing for the digests
 /// in force: none changed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

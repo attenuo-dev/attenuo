@@ -67,6 +67,10 @@ use crate::tenancy::spec::TenantSpec;
 /// The code of a directory refused because its name is retired.
 pub(crate) const NAME_RETIRED: &str = "tenant_name_retired";
 
+/// The code of a tenant dropped because the outcome of its name's retire is not known: the name
+/// may be retired or not, until a tenants reload has read it again.
+pub(crate) const RETIRE_UNKNOWN: &str = "tenant_retire_unknown";
+
 /// The code of a reuse refused because the tenant's keys do not verify the old chain.
 pub(crate) const REUSE_KEYS: &str = "tenant_name_reuse_keys";
 
@@ -274,7 +278,6 @@ impl Guard<'_> {
             .into_iter()
             .map(|r| (r.tenant.as_str().to_owned(), r))
             .collect();
-        self.warn_stale_entries(&rows);
         let mut verdict = Verdict::default();
         let mut new = Vec::new();
         for dir in dirs {
@@ -360,6 +363,7 @@ impl Guard<'_> {
                 .tenant_names_serve(&new, self.now)
                 .map_err(|e| format!("the tenant names cannot be written: {e}"))?;
         }
+        self.warn_stale_entries(&rows, &verdict);
         for (name, reason) in &verdict.refused {
             tracing::warn!(tenant = %name, reason = %reason, "tenant directory refused: its name is retired");
         }
@@ -367,12 +371,18 @@ impl Guard<'_> {
     }
 
     /// Log each entry of `reuse_names` whose name is not retired: the list must not stay a
-    /// standing bypass.
-    fn warn_stale_entries(&self, rows: &BTreeMap<String, attenuo_audit::TenantName>) {
+    /// standing bypass. A name is retired when its row said so as this pass began (`rows`), or
+    /// when the pass refused it: its last act retired it, with no row or a `served` one.
+    fn warn_stale_entries(
+        &self,
+        rows: &BTreeMap<String, attenuo_audit::TenantName>,
+        verdict: &Verdict,
+    ) {
         for entry in self.reuse {
-            let retired = rows
-                .get(&entry.name)
-                .is_some_and(|r| r.state == NameState::Retired);
+            let retired = verdict.refused.contains_key(&entry.name)
+                || rows
+                    .get(&entry.name)
+                    .is_some_and(|r| r.state == NameState::Retired);
             if !retired {
                 tracing::warn!(
                     tenant = %entry.name,
@@ -766,15 +776,73 @@ pub(crate) fn at_start(
     Ok(verdict)
 }
 
+/// The names of [`Tenancy::open_retires`](crate::tenancy::Tenancy::open_retires).
+fn open_retires(
+    tenancy: &crate::tenancy::Tenancy,
+) -> std::sync::MutexGuard<'_, BTreeMap<TenantId, String>> {
+    tenancy
+        .open_retires
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Tests: the names of [`open_retires`].
+#[cfg(test)]
+pub(crate) fn open_names(tenancy: &crate::tenancy::Tenancy) -> Vec<String> {
+    open_retires(tenancy)
+        .keys()
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Wait, on a Postgres leader, until each retire of [`open_retires`] has ended, before the guard
+/// judges its name. The name's row is read under its lock
+/// ([`attenuo_audit::ClusterStore::name_settled`]), as the retire's own read back does: a plain
+/// read would give the row as it was before a commit that is still to land, and the reload
+/// would go on with that. Once the transaction has ended, what the guard reads is what it left.
+///
+/// On SQLite there is nothing to wait for: one writer, and the guard judges every name by its
+/// last act in the chains, not by its row alone.
+///
+/// # Errors
+///
+/// The row could not be read, or its lock not be had in time: the outcome is still open.
+fn settle_open_retires(s: &AppState, tenancy: &crate::tenancy::Tenancy) -> Result<(), String> {
+    #[cfg(feature = "postgres")]
+    if let Some(store) = s.leadership.cluster_store() {
+        let open = open_retires(tenancy).clone();
+        return attenuo_audit::platform_work(|| {
+            for (tenant, record) in &open {
+                let row = attenuo_audit::key_step(|| store.name_settled(tenant)).map_err(|e| {
+                    format!(
+                        "the name `{tenant}`, whose retire `{record}` had no known outcome, \
+                         cannot be read: {e}"
+                    )
+                })?;
+                tracing::warn!(
+                    tenant = %tenant,
+                    record = %record,
+                    row = ?row,
+                    "the outcome of a retire that was not known is read from the name's row"
+                );
+            }
+            Ok(())
+        });
+    }
+    let _ = (s, tenancy);
+    Ok(())
+}
+
 /// A tenants reload's pass over `scan`, on the blocking pool under the reload's lock: only
-/// on the node that leads (a node that lost its term writes nothing). A confirmed reuse
+/// on the node that leads (a node that lost its term writes nothing). The names whose retire
+/// ended as not known are settled first ([`settle_open_retires`]). A confirmed reuse
 /// writes its two records as `who`.
 ///
 /// # Errors
 ///
 /// `503 not_leader` (and the other refusals of [`crate::cluster::Leadership::may_change`]);
-/// `500 tenant_names_unavailable` when the guard could not read or write the store: the
-/// reload changes nothing.
+/// `500 tenant_names_unavailable` when the guard could not read or write the store, or could
+/// not settle such a name: the reload changes nothing.
 pub(crate) fn at_reload(
     s: &AppState,
     tenancy: &crate::tenancy::Tenancy,
@@ -813,7 +881,7 @@ pub(crate) fn at_reload(
         Ok(id)
     };
     let dirs = dirs_of(scan);
-    let verdict = Guard {
+    let guard = Guard {
         audit: &**s.unscoped_audit(),
         records: records_of(s),
         writes: writes_of(s),
@@ -823,12 +891,15 @@ pub(crate) fn at_reload(
         // A takeover may still be refused for its digests: its reload writes no record, and
         // the reuse waits for the next tenants reload.
         reuse_records: (!crate::cluster_status::holding(s)).then_some(reuse_records),
-    }
-    .run(&dirs)
-    .map_err(|why| {
-        tracing::error!(why = %why, "tenants reload: the tenant names cannot be checked");
-        names_unavailable()
-    })?;
+    };
+    let verdict = settle_open_retires(s, tenancy)
+        .and_then(|()| guard.run(&dirs))
+        .map_err(|why| {
+            tracing::error!(why = %why, "tenants reload: the tenant names cannot be checked");
+            names_unavailable()
+        })?;
+    // Every such retire has ended, and its name is judged.
+    open_retires(tenancy).clear();
     s.metrics.name_reuse_refused(verdict.refused.len());
     Ok(verdict)
 }
@@ -1111,14 +1182,14 @@ fn retire_under_lock(
             Err(f) => settle_unit(store, f, tenant, &id_text),
         };
         if settled == Settled::Retired {
-            drop_retired(s, tenant);
+            drop_retired(s, tenancy, tenant, None);
             crate::cluster_status::forget_kept(s, tenant.as_str());
             in_force_settled(in_force);
             return Ok(id_text);
         }
         if settled == Settled::Unknown {
             // The tenant is dropped as retired (fail closed), under the in-force lock.
-            drop_retired(s, tenant);
+            drop_retired(s, tenancy, tenant, Some(&id_text));
         }
         in_force_settled(in_force);
         follow_up(&tenant_chain);
@@ -1157,14 +1228,14 @@ fn retire_under_lock(
                 return Err(refused(e));
             }
             // Fail closed.
-            drop_retired(s, tenant);
+            drop_retired(s, tenancy, tenant, Some(&id_text));
             return Err(not_confirmed(refused(e)));
         }
     }
     // Both records are written: the name is retired. Elsewhere than in a leader's change
     // unit (SQLite; Postgres before the store is enabled for tenancy) the digests in force,
     // when there are any, are recorded from memory as `in_force` drops.
-    drop_retired(s, tenant);
+    drop_retired(s, tenancy, tenant, None);
     crate::cluster_status::forget_kept(s, tenant.as_str());
     if let Err(e) = s.unscoped_audit().tenant_name_retire(tenant, &id_text, now) {
         // Both records are written: the name is retired, and the next start or tenants
@@ -1188,7 +1259,7 @@ enum Settled {
     Retired,
     /// The name is served as before.
     Served,
-    /// It could not be told.
+    /// It could not be told: the tenant is dropped and the name goes in [`open_retires`].
     Unknown,
 }
 
@@ -1311,24 +1382,48 @@ fn settle_record(s: &AppState, e: &AuditError, id: &str) -> Settled {
 fn not_confirmed(mut refused: ApiError) -> ApiError {
     refused.detail = "the store did not confirm the retire, so the name may be retired; the \
          tenant is not served until that is known. Run a tenants reload (POST \
-         /admin/tenants/reload): it reads the name again"
+         /admin/tenants/reload) before any other reload: it reads the name again"
         .to_owned();
     refused
 }
 
 /// After a retire: `tenant` keeps nothing it had, as a tenants reload that refuses its
 /// directory leaves it (no spec, no grant; its `last_error` says the name is retired), so the
-/// registry and the digests in force no longer name it before the next reload.
-fn drop_retired(s: &AppState, tenant: &TenantId) {
+/// registry and the digests in force no longer name it before the next reload. With `open`, the
+/// record id of a retire that ended as not known, the name is remembered in [`open_retires`] and
+/// its `last_error` says that instead, also for a tenant with no directory, which has no other
+/// place that shows it.
+fn drop_retired(
+    s: &AppState,
+    tenancy: &crate::tenancy::Tenancy,
+    tenant: &TenantId,
+    open: Option<&str>,
+) {
+    let name = tenant.as_str();
     let mut next = (*s.tenants().others()).clone();
-    let Some(e) = next.entries.get_mut(tenant.as_str()) else {
+    let why = if let Some(record) = open {
+        open_retires(tenancy).insert(tenant.clone(), record.to_owned());
+        let none = crate::tenancy::TenantEntry {
+            spec: None,
+            loaded_at: None,
+            last_error: None,
+        };
+        next.entries.entry(name.to_owned()).or_insert(none);
+        format!(
+            "{RETIRE_UNKNOWN}: the store did not confirm the retire of the name, so its outcome \
+             is not known and the tenant is not served; a tenants reload (POST \
+             /admin/tenants/reload) reads the name again"
+        )
+    } else {
+        open_retires(tenancy).remove(tenant);
+        format!("{NAME_RETIRED}: the name was retired and is not served")
+    };
+    let Some(e) = next.entries.get_mut(name) else {
         return;
     };
     e.spec = None;
     e.loaded_at = None;
-    e.last_error = Some(format!(
-        "tenant `{tenant}`: {NAME_RETIRED}: the name was retired and is not served"
-    ));
+    e.last_error = Some(format!("tenant `{tenant}`: {why}"));
     let changed = s.leadership.change_memory(|c| {
         s.tenants().replace_others(c, next);
         s.admin_access.forget_tenant(tenant.as_str());

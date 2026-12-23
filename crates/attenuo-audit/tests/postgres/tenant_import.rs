@@ -2145,6 +2145,57 @@ fn an_import_that_cannot_lock_the_lease_is_in_use() {
     ));
 }
 
+/// A session that changed the lease's row and commits while the import waits for it: a node is
+/// taking over. The import answers `in_use` as for a held lease, not an error, and writes
+/// nothing.
+#[test]
+fn an_import_whose_lease_row_changes_during_the_wait_is_in_use() {
+    let test = "an_import_whose_lease_row_changes_during_the_wait_is_in_use";
+    let Some(base) = crate::base(test) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let target = postgres_target(&base, dir.path(), &k);
+    attenuo_audit::read_as_tenancy_build_for_tests(&target.config.schema);
+    let holder = PostgresLeaseStore::open(&target.config, &Fence::new()).unwrap();
+    let watcher = PostgresLeaseStore::open(&target.config, &Fence::new()).unwrap();
+    let r = std::thread::scope(|scope| {
+        let command = holder
+            .with_raw_tx(|tx| {
+                tx.batch(
+                    "UPDATE cluster_lease SET node_id = 'n9', epoch = epoch + 1, \
+                     lease_until = now() + interval '30 seconds' WHERE id = 1; \
+                     UPDATE cluster_epoch SET epoch = epoch + 1, node_id = 'n9'",
+                )?;
+                let pid = tx.value_i64("SELECT pg_backend_pid()")?;
+                let command = scope.spawn(|| {
+                    tenant_import(
+                        TenantImportTarget::Postgres(&target.config),
+                        &ask("gamma", &source, &[&src_key]),
+                    )
+                });
+                let pid = i32::try_from(pid).unwrap();
+                let waits = crate::wait_blocked(&watcher, pid, 1, || command.is_finished());
+                assert!(waits, "the import waits for the row");
+                Ok(command)
+            })
+            .unwrap();
+        command.join().unwrap()
+    });
+    let why = refused(r, codes::IN_USE);
+    assert!(!why.contains("still holds"), "{why}");
+    for sql in [
+        "SELECT count(*) FROM audit_meta WHERE key = 'tenant_import:gamma'",
+        "SELECT count(*) FROM tenant_audit WHERE tenant = 'gamma'",
+        "SELECT count(*) FROM chain_meta WHERE tenant = 'gamma'",
+    ] {
+        assert_eq!(target.int(sql), 0, "{sql}");
+    }
+}
+
 /// A tenant whose `tenant.import` record was pruned with the rows after it reads as done: the
 /// record was written before them. Read as not written, the tenant would be held for good.
 #[test]
