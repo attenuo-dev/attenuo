@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: accepted (amended 2026-12-23, see [More Information](#more-information))
 date: 2026-11-05
 decision-makers: [7Mudit]
 consulted: []
@@ -33,7 +33,7 @@ At every exchange after hop 0, a caller asks `POST /token` for a child token in 
 Chosen option: "RFC 8693 `actor_token` alongside client secrets, with `may_act`", because it is the mechanism RFC 8693 defines for exactly this, it accepts the JWTs SPIRE and other workload-identity systems already issue, and it composes with the existing secret path.
 
 - `[[actor_trust]]` lists trusted issuers: a SPIFFE trust domain with an explicitly configured bundle endpoint URL, or an `issuer` with a `jwks_url`. Nothing is discovered. Keys are cached with the `[[idps]]` JWKS cache (kid lookup, one refetch on an unknown kid, fail closed).
-- The token is checked for `typ` (absent, `JWT`, `JOSE`, or a type the entry lists in `token_types`, which a SPIFFE entry cannot; amended 2026-12-23), `alg` (asymmetric, allowed), signature, `iss` (when configured), `aud`, `exp` (required), `nbf`, `iat` and a strictly parsed SPIFFE ID `sub`. `subject_to_agent` (`sub`, the SPIFFE path, or a table) turns `sub` into the agent id, which must equal `actor`.
+- The token is checked for `typ` (not another token kind), `alg` (asymmetric, allowed), signature, `iss` (when configured), `aud`, `exp` (required), `nbf`, `iat` and a strictly parsed SPIFFE ID `sub`. `subject_to_agent` (`sub`, the SPIFFE path, or a table) turns `sub` into the agent id, which must equal `actor`.
 - `[token] actor_auth = "secret" | "actor_token" | "either"`, default `either`. `require_actor_auth = true` keeps meaning one accepted method is mandatory; when both are sent, both are checked.
 - An actor token authenticates one exchange (replay cache, keyed by entry and `jti`, or the hash of the signing input), and the child token never outlives it.
 - A token may carry `may_act` (`{"sub": [agent ids]}`), set from the exchange request or, at hop 0, from the request within `[[root_grants]] may_act`. When the parent carries it, an unlisted actor is refused with `actor_not_permitted`. It is not inherited.
@@ -80,4 +80,5 @@ Server integration tests in `crates/attenuo-server/tests/actor_token.rs` and, fo
 - RFC 8693 §2.1 (`actor_token`), §4.4 (`may_act`); SPIFFE JWT-SVID specification; [standards note](../research/standards.md) (SPIFFE, WIMSE).
 - [Security review 2026-10-22](../research/security-review-2026-10-22.md), SR-10.
 - [RFC-0001](../spec/rfc-0001-attenuo.md) section 4, "Actor authentication" and "`may_act`".
+- Amended 2026-12-23: the header `typ` of an actor token must be absent, `JWT` or `JOSE`, or a type that its `[[actor_trust]]` entry lists in `token_types`; an entry with `spiffe_trust_domain` lists none. This narrows the `typ` rule of the Decision Outcome ([config](../reference/config.md#actortrust)).
 - Revisit when sender-constrained hop tokens (`cnf`) are designed.
