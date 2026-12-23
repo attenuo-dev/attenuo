@@ -114,6 +114,20 @@ token_path = "/run/secrets/vault-token"
 ca_pem_path = "vault-ca.pem"
 max_signatures_per_second = 50
 
+[issuer.pkcs11]
+module_path = "/usr/lib/hsm.so"
+module_sha256 = "00"
+slot_label = "attenuo"
+slot_serial = "1"
+key_label = "issuer"
+key_id = "01"
+mechanism = "eddsa"
+token_signing = "direct"
+pin_path = "pin"
+expected_kids = ["AAAAAAAAAAAAAAAAAAAAAA"]
+max_signatures_per_second = 50
+max_message_bytes = 16000
+
 [policy]
 policies_path = "policies.cedar"
 catalog_path = "catalog.json"

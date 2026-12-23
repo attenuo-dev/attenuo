@@ -99,6 +99,27 @@ private_key_pem_path = "data/issuer.pem"
 # max_attempts = 2
 # # max_signatures_per_second = 50         # at least 5; a fifth is kept for the audit log; default none
 
+# Hold the signing key in a hardware security module instead, through the vendor's PKCS#11
+# module (ADR-0041). Needs a Linux server built with `--features pkcs11`; the release binaries
+# refuse the section. Remove private_key_pem_path and [issuer.vault]: one source only.
+# Tested with SoftHSM 2.6.1 only. See docs/guides/deploying.md.
+# [issuer.pkcs11]
+# module_path = "/usr/lib/softhsm/libsofthsm2.so"   # absolute; code that runs in the server
+# module_sha256 = "<sha256sum of that file>"
+# slot_label = "attenuo"                   # the token's label
+# # slot_serial = "<serial>"               # too, when several tokens have that label
+# key_label = "issuer-2026"                # key_label, key_id or both; one key must match
+# key_id = "01"                            # CKA_ID, in hex
+# mechanism = "eddsa"                      # required; never guessed
+# token_signing = "direct"                 # required; the HSM signs every token
+# pin_path = "/etc/attenuo/hsm-pin"        # mode 0600; a refused PIN is not tried again
+# expected_kids = ["<kid of the key>"]     # required; [] refuses to start and names the kid
+# timeout_ms = 1000                        # timeout_ms x max_attempts + pauses <= 2500 ms
+# max_attempts = 2
+# max_sessions = 4                         # 1 to 32
+# # max_signatures_per_second = 50         # at least 5; a fifth is kept for the audit log; default none
+# # max_message_bytes = 16000              # only for an HSM with a limit; default none
+
 [policy]
 # Cedar policies. POST /admin/policies/reload re-reads this file.
 policies_path = "config/policies/default.cedar"

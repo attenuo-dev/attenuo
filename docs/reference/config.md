@@ -51,10 +51,10 @@ The names reserved for the server's own audit records are refused at start: `att
 | `default_ttl_seconds` | `900` | Token lifetime when the exchange does not ask for one. Must be positive. A token never outlives its parent, the credential or actor token it was minted from, or, when it is bound to a TLS client certificate, that certificate's `notAfter`. |
 | `max_ttl_seconds` | `default_ttl_seconds` | The longest lifetime a root token (hop 0) can have, whatever the request asks for. A longer request is cut down to it, not refused, and `expires_in` in the answer gives the lifetime granted. It applies to every first mint: an ID token or an ID-JAG at `POST /token`, a Workload Authorization Grant (whose `max_token_ttl_seconds` and `default_ttl_seconds` also apply: the lowest wins) and `POST /admin/root-token`. Unset, it is `default_ttl_seconds`, so a request for more gets the default. A value below `default_ttl_seconds` is refused at start. An exchanged token never outlives its parent, so no token of a chain lives longer than this. |
 | `lease_interval_seconds` | `300` | How long a lease lives after issuance or renewal. Must be positive. |
-| `private_key_pem_path` | ephemeral key | Ed25519 PKCS#8 key. Created with mode 0600 on first start if missing. Not with `[issuer.vault]`. |
+| `private_key_pem_path` | ephemeral key | Ed25519 PKCS#8 key. Created with mode 0600 on first start if missing. Not with `[issuer.vault]` or `[issuer.pkcs11]`. |
 | `previous_key_paths` | none | Retired keys (PEM) that stay trusted for verification and in the JWKS. They never sign. |
 
-`POST /admin/keys/reload` (`attenuo admin key reload`) re-reads these two keys (or `[issuer.vault]`) from the config file and the key files they name, and swaps in the new signing key and verifying keys without a restart. The other keys of `[issuer]` take a restart. A reload is stricter than startup: it never generates a key, so `private_key_pem_path` must be set and the file must exist, and each key may be listed once. It refuses to drop the current signing key, or a key that signed the audit log, unless asked. See [Keys reload](http-api.md#keys-reload) and [Key rotation](../guides/deploying.md#key-rotation).
+`POST /admin/keys/reload` (`attenuo admin key reload`) re-reads these two keys (or `[issuer.vault]` or `[issuer.pkcs11]`) from the config file and the key files they name, and swaps in the new signing key and verifying keys without a restart. The other keys of `[issuer]` take a restart. A reload is stricter than startup: it never generates a key, so `private_key_pem_path` must be set and the file must exist, and each key may be listed once. It refuses to drop the current signing key, or a key that signed the audit log, unless asked. See [Keys reload](http-api.md#keys-reload) and [Key rotation](../guides/deploying.md#key-rotation).
 
 ### `[issuer.vault]`
 
@@ -96,6 +96,53 @@ key_version = 1
 expected_kids = ["<kid of version 1>"]
 token_path = "/vault/secrets/token"
 ca_pem_path = "/etc/attenuo/vault-ca.pem"
+```
+
+### `[issuer.pkcs11]`
+
+The signing key is an Ed25519 key in a hardware security module (HSM), reached through the vendor's PKCS#11 module ([ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md)). The private key never exists in the server's memory or on its disk. The HSM signs every token, originating-user signature, approval token, audit checkpoint and prune anchor, and each signature is checked against the key's public half before it is used. The tokens and the JWKS are the same as with a key file. Set it in place of `private_key_pem_path` and `[issuer.vault]`: two of them together refuse to start. See [Holding the signing key in an HSM](../guides/deploying.md#holding-the-signing-key-in-an-hsm) for how to make the key, the digest and the PIN file.
+
+It needs a server built with the cargo feature `pkcs11` for Linux with glibc: `cargo build --release --locked -p attenuo-server --features pkcs11`. The release binaries and the container image do not have it, and a server without it refuses the section at start. The project tests it with SoftHSM 2.6.1 only.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `module_path` | required | The vendor's PKCS#11 module, a shared library, as an absolute path. It is code that runs inside the server, with everything the server can read. The file must be a regular file, owned by root or by the server's account, and not writable by its group or by others; a link to it is followed once. |
+| `module_sha256` | required | The SHA-256 of that file, 64 lower-case hex digits, as `sha256sum` prints it. The file is opened once, checked and hashed through that descriptor and loaded from it, so a file put in its place meanwhile is not run. Another digest refuses to start. A process loads one module and never unloads it, so a keys reload with another digest is refused: restart the server. |
+| `slot_label` | required | The label of the token that holds the key. Exactly one token of the module must have it. No slot is ever chosen by its number. |
+| `slot_serial` | unset | The serial number of that token as well, when several tokens have the same label. |
+| `key_label` | unset | The private key's `CKA_LABEL`. Set this, `key_id` or both; exactly one private key of the token must match. |
+| `key_id` | unset | The private key's `CKA_ID` in hex, such as `"01"`. The public key object with the same `CKA_ID` gives the public key, unless the private key object holds it. |
+| `mechanism` | required | How the HSM makes an Ed25519 signature: `"eddsa"`, which is `CKM_EDDSA` of PKCS#11 3.0. It is never guessed. `"cloudhsm_eddsa"`, for AWS CloudHSM, is refused: not supported yet. |
+| `token_signing` | required | What signs the tokens: `"direct"`, the HSM signs each one. `"delegated"`, where the HSM certifies short-lived keys that sign them, is refused: not built yet. |
+| `pin_path` | required | The file that holds the PIN of the token's user, and nothing else but one newline at its end. It follows the rule of a private key file (a regular file of the server's account or of root, not open to others). Read at start and at each keys reload, and again when the HSM refuses the PIN. A PIN the HSM refused is not tried again by this process until the file holds another one. |
+| `expected_kids` | required | The `kid`s that may sign (22 characters each). The HSM's key must have one of them, or the start and the reload are refused. With `expected_kids = []` the refusal names the `kid` of the key found, so that you can check it and copy it here. |
+| `timeout_ms` | `1000` | How long one signature may take. A call that is not back by then is given up. |
+| `max_attempts` | `2` | How many times one signature is asked for, 1 to 5, when the HSM cannot be reached, answers with an error that may pass, or does not answer in time, with a pause of at most 100 ms between attempts. A refused PIN, a refused key or mechanism, and a signature that does not verify are not retried. `timeout_ms` x `max_attempts` plus the pauses may be at most 2500 ms, or the server refuses to start, for the reason `[issuer.vault] max_attempts` gives. |
+| `max_signatures_per_second` | unset | The most signatures this server asks the HSM for in a second, at least 5; no limit when unset. It works as `[issuer.vault] max_signatures_per_second` does: a fifth of it, at least 2 a second, is kept for the audit log. |
+| `max_sessions` | `4` | The most sessions the server signs with at a time, 1 to 32, each on a thread of its own. A signature waits for a free one, within its time. During a keys reload the old and the new signer each have theirs. |
+| `max_message_bytes` | unset | The longest message the HSM signs, at least 1024, when it has a limit. A longer one is refused before the HSM is asked (`signer_message_too_large`). |
+
+No key of this section can be set from an environment override, also when the file has the section, and the section is refused with `[tenancy] enabled = true`.
+
+At start the server loads the module and initializes it (at most 10 s), opens a session, logs in and finds the key (at most 5 s), and signs a self-test message twice. The private key must be a `CKK_EC_EDWARDS` key with `CKA_SIGN` true, `CKA_SENSITIVE` true and `CKA_EXTRACTABLE` false, and must not ask for the PIN at each signature (`CKA_ALWAYS_AUTHENTICATE`). One that the token does not give counts as wrong. The start is refused when any of this fails, when two signatures of one message differ (an HSM that mixes randomness into Ed25519 cannot be used yet), and when the audit log holds checkpoints or anchors signed by a `kid` that is not among the verifying keys. A key that was imported or could once be read out (`CKA_LOCAL`, `CKA_ALWAYS_SENSITIVE` or `CKA_NEVER_EXTRACTABLE` not true) is used, with a warning in the log that names the attribute.
+
+While the server runs, a closed session, a lost login or a token that was taken out and put back costs one new session and one login within the signature's time. What a failure means for requests, the fail-fast window, the bound of the audit log, `/readyz` and the metrics are as [with Vault](#issuervault). A call into the module that never comes back holds its thread. The server puts another in its place, up to 8 lost threads; from then on signatures fail at once with a message that says so, until one comes back or the server is started again. The DPoP nonces and the subject digests are keyed by the key's signature over a fixed message, as with Vault.
+
+```toml
+[issuer]
+issuer = "https://attenuo.example.com"
+previous_key_paths = ["/etc/attenuo/issuer-old.pub"]
+
+[issuer.pkcs11]
+module_path = "/usr/lib/softhsm/libsofthsm2.so"
+module_sha256 = "<sha256sum of that file>"
+slot_label = "attenuo"
+key_label = "issuer-2026"
+key_id = "01"
+mechanism = "eddsa"
+token_signing = "direct"
+pin_path = "/etc/attenuo/hsm-pin"
+expected_kids = ["<kid of the key>"]
 ```
 
 ## `[policy]`
@@ -1421,6 +1468,7 @@ The rules:
 - **`[dev]` is refused.** `ATTENUO__DEV__ALLOW_ROOT_MINT` and every other `[dev]` key refuse to start, whatever the value. The unverified root mint is switched on in the file, where a review sees it, and never by a variable that can come in from a shared environment file, an orchestrator default or a CI job.
 - **`[server.tls]` and `[admin_ui.tls]` are refused.** `ATTENUO__SERVER__TLS__CLIENT_CERTIFICATES` and every other `[server.tls]` or `[admin_ui.tls]` key refuse to start, whatever the value, also when the file has the section. The certificate, the key and whether clients are asked for certificates are set in the file, where a review sees them.
 - **`[tenancy]` is refused.** `ATTENUO__TENANCY__ENABLED` and every other key of `[tenancy]`, `[tenancy.overrides]` and `[tenancy.vault]` refuse to start, also when the file has the section. Whether the server serves tenants, from which directory, and where they may connect are set in the file.
+- **`[issuer.pkcs11]` is refused.** `ATTENUO__ISSUER__PKCS11__MODULE_PATH` and every other key of the section refuse to start, also when the file has the section. Which library the server loads and runs, and which key signs, are set in the file, where a review sees them.
 - **`[encryption]` is refused.** `ATTENUO__ENCRYPTION__KEY_PATH` and every other key of `[encryption]` and `[encryption.vault]` refuse to start, also when the file has the section. Where the key that wraps the stored data's keys is, and how long keys are used, are set in the file.
 - **`[server.forwarded_client_cert]` is refused.** `ATTENUO__SERVER__FORWARDED_CLIENT_CERT__LISTEN` and every other key of the section refuse to start, also when the file has the section. Whether a listener trusts forwarded certificate headers, and from which peers, is set in the file.
 - **The older variables.** `ATTENUO_ADMIN_TOKEN` keeps replacing `[admin] token` and `ATTENUO_LOG_FORMAT` keeps overriding `[logging] format`, as before. Setting one of them together with the matching override (`ATTENUO__ADMIN__TOKEN`, `ATTENUO__LOGGING__FORMAT`) refuses to start, so two sources never disagree silently. The `*_env` keys (`secret_env` and `headers` of `[approvals.notify]` and `[leases.notify]`), `ATTENUO_AUDIT_SINK_TOKEN`, the `AWS_*` fallbacks of an S3 sink and the `OTEL_*` variables of `[telemetry]` work as they did; they are applied after the overrides, to the values the overrides produced.
