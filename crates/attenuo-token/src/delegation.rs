@@ -462,8 +462,8 @@ impl Issuer {
         Ok(certificate)
     }
 
-    /// Sign tokens with `key` from `now` on: delegation tokens, the originating-user signature
-    /// and approval tokens. The issuer must be one that signs with delegated keys
+    /// Sign tokens with `key` from `now` on: delegation tokens, the originating-user signature,
+    /// approval tokens and user statements. The issuer must be one that signs with delegated keys
     /// ([`Issuer::with_delegated_tokens`]).
     ///
     /// The key signs only within the times of `certificate`, by the `now` the caller of each

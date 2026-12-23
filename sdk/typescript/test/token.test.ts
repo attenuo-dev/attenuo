@@ -98,6 +98,28 @@ describe("verifyToken", () => {
     ).rejects.toThrow(/act/);
   });
 
+  // The server signs it with the same key and issuer. It is refused with a fitting `aud`.
+  it("refuses the statement for a token broker (ADR-0046)", async () => {
+    const opts = { issuer: "http://ob.test", audience: "attenuo" };
+    const typ = "attenuo-user+jwt";
+    const statement = await signer.mint({
+      expDelta: 60,
+      header: { typ },
+      claims: {
+        typ: undefined,
+        ou_sig: undefined,
+        chain: undefined,
+        sub_id: { format: "iss_sub", iss: "https://idp.example", sub: "alice" },
+      },
+    });
+    await expect(verifyToken(statement, signer.jwks, opts)).rejects.toThrow(AttenuoError);
+    // The type alone is enough: everything else here is a good token's.
+    const typed = await signer.mint({ header: { typ }, claims: { typ } });
+    await expect(verifyToken(typed, signer.jwks, opts)).rejects.toThrow(
+      /token type "attenuo-user\+jwt"/,
+    );
+  });
+
   it("reads an aud array: the audience, then the resources (ADR-0032)", async () => {
     const files = "https://a.example/mcp/files";
     const gh = "https://a.example/mcp/github";

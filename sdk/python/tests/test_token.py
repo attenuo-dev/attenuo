@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import time
+
 import pytest
 
 from attenuo import AttenuoError, VerificationError, decode_token, verify_token
@@ -82,6 +85,33 @@ def test_verify_claims() -> None:
         verify_token(s.mint(("a", "b"), claims={"act": {"sub": "b"}}), s.jwks)
     with pytest.raises(VerificationError, match="alg"):
         verify_token(s.mint(header={"alg": "HS256"}), s.jwks)
+
+
+def test_verify_refuses_the_statement_for_a_token_broker_adr0046() -> None:
+    """The server signs it with the same key and issuer. It is refused with a fitting ``aud``."""
+    s = Signer()
+    now = int(time.time())
+    parts = [
+        {"alg": "EdDSA", "typ": "attenuo-user+jwt", "kid": "k1"},
+        {
+            "iss": "http://ob.test",
+            "sub": "alice",
+            "aud": "attenuo",
+            "iat": now,
+            "exp": now + 60,
+            "jti": "jti-1",
+            "sub_id": {"format": "iss_sub", "iss": "https://idp.example", "sub": "alice"},
+            "act": {"sub": "planner"},
+        },
+    ]
+    signing = ".".join(b64(json.dumps(p).encode()) for p in parts)
+    statement = f"{signing}.{b64(s.key.sign(signing.encode()))}"
+    with pytest.raises(AttenuoError):
+        verify_token(statement, s.jwks, issuer="http://ob.test", audience="attenuo")
+    # The type alone is enough: everything else here is a good token's.
+    typed = s.mint(header={"typ": "attenuo-user+jwt"}, claims={"typ": "attenuo-user+jwt"})
+    with pytest.raises(VerificationError, match="token type 'attenuo-user\\+jwt'"):
+        verify_token(typed, s.jwks, issuer="http://ob.test", audience="attenuo")
 
 
 def test_verify_key_selection() -> None:

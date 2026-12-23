@@ -266,6 +266,82 @@ mod tests {
             .token
     }
 
+    /// `token`, signed again by the key of `issuer` with the header `typ` of a user statement.
+    fn as_statement(issuer: &Issuer, token: &str) -> String {
+        let pem = issuer.private_key_pem();
+        let der: String = pem.lines().filter(|l| !l.starts_with("---")).collect();
+        let mut jwk = jwks_for(issuer)["keys"][0].take();
+        // PKCS#8 of an Ed25519 key: 16 bytes, then the 32 of the seed.
+        jwk["d"] = json!(URL_SAFE_NO_PAD.encode(&STANDARD.decode(der).unwrap()[16..48]));
+        let (mut header, claims) = decode_approval_unverified(token).unwrap();
+        header["typ"] = json!(attenuo_token::USER_STATEMENT_TYPE);
+        attenuo_token::DpopKey::from_jwk(&jwk)
+            .unwrap()
+            .sign_jws(&header, &claims)
+    }
+
+    /// The statement attenuo signs for a token broker (ADR-0046) is no token for the CLI, also
+    /// with the `aud` of one, and neither is a token under the statement's `typ`.
+    #[test]
+    fn a_user_statement_is_not_taken_for_a_token_or_an_approval() {
+        let issuer = issuer();
+        let jwks = jwks_for(&issuer);
+        let now = OffsetDateTime::now_utc();
+        let verify = |token: &str| {
+            let decoded = decode_unverified(token)?;
+            verify_with_jwks(token, &decoded, &jwks, None, None, now).map(drop)
+        };
+        let approve = |token: &str| {
+            let binding = ApprovalBinding::default();
+            verify_approval_with_jwks(token, &jwks, None, None, &binding, now).map(drop)
+        };
+        let wrong_type = |error: anyhow::Error| {
+            matches!(
+                error.downcast_ref::<attenuo_token::TokenError>(),
+                Some(attenuo_token::TokenError::WrongType)
+            )
+        };
+
+        let token = mint(&issuer);
+        let statement = issuer
+            .issue_user_statement(
+                &attenuo_token::UserStatement {
+                    provider: "https://idp.test",
+                    user_key: "alice",
+                    user_key_claim: attenuo_token::UserKeyClaim::Sub,
+                    agents: &[AgentId::new("planner")],
+                    audience: "attenuo",
+                },
+                now,
+            )
+            .unwrap();
+        assert!(verify(&statement).is_err());
+        assert!(approve(&statement).is_err());
+
+        verify(&token).unwrap();
+        assert!(wrong_type(
+            verify(&as_statement(&issuer, &token)).unwrap_err()
+        ));
+        let approval = issuer
+            .issue_approval(&attenuo_token::ApprovalGrant {
+                approval_id: "a",
+                approver: "op",
+                by: "operator",
+                chain_id: "c",
+                lease: "l",
+                call_hash: "h",
+                granted_at: now,
+                expires_at: now + Duration::minutes(2),
+                jkt: None,
+                x5t_s256: None,
+            })
+            .unwrap();
+        approve(&approval).unwrap();
+        assert!(wrong_type(
+            approve(&as_statement(&issuer, &approval)).unwrap_err()
+        ));
+    }
+
     /// `approval verify --jkt` / `--x5t-s256` (ADR-0027): each checks its own `cnf` member,
     /// and `none` requires no `cnf` at all.
     #[test]

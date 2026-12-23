@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 pub const CRIT: &str = "crit";
 
 /// Every header `typ` of a JWT that attenuo, its CLI or its SDKs sign: a delegation token, an
-/// approval token, a DPoP proof and a client assertion.
+/// approval token, a DPoP proof, a client assertion and a statement of who the user is.
 ///
 /// A verifier of a JWT that another issuer signs refuses each of these that it does not expect
 /// (RFC 8725 section 3.11). A new kind of signed JWT belongs here. In debug builds the issuer
@@ -25,6 +25,7 @@ pub const SIGNED_TYPES: &[&str] = &[
     crate::approval::APPROVAL_TOKEN_TYPE,
     crate::dpop::DPOP_PROOF_TYPE,
     crate::client_assertion::CLIENT_ASSERTION_TYP,
+    crate::user_statement::USER_STATEMENT_TYPE,
 ];
 
 /// Does the JWT header `typ` value `typ` name the media type `expected` (given without its

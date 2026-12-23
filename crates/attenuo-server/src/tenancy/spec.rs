@@ -12,6 +12,8 @@
 //! - `[policy]`, `[[idps]]`, `[[agents]]`, `[[peps]]`, `[[actor_trust]]`, `[[root_grants]]`,
 //!   `[[upstreams]]`, `[[ext_authz]]`, `[approvals]` with `[approvals.notify]`,
 //!   `[leases.notify]` and `[[audit.export]]`, each with the platform's own keys and checks;
+//! - `[[token_brokers]]` (ADR-0046), checked and then refused, as at the platform's start: a
+//!   tenant with one does not load yet;
 //! - `[limits]` with the caps of ADR-0039 section 8, each at most the platform's;
 //! - `[[operators]]`, the tenant's own admin operators (ADR-0039 section 4): `name`,
 //!   `token_sha256`, `role` and `expires_at`, as `[[admin.operators]]`, each in the scope of
@@ -68,6 +70,7 @@ pub const ALLOWED: &[&str] = &[
     "issuer",
     "policy",
     "idps",
+    "token_brokers",
     "agents",
     "peps",
     "actor_trust",
@@ -212,6 +215,9 @@ pub struct TenantFile {
     /// `[[idps]]`.
     #[serde(default)]
     pub idps: Vec<IdpConfig>,
+    /// `[[token_brokers]]`. Refused after its checks until a later release accepts it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub token_brokers: Vec<crate::config::TokenBroker>,
     /// `[[agents]]`.
     #[serde(default)]
     pub agents: Vec<AgentConfig>,
@@ -892,6 +898,14 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
             ));
         }
     }
+    for b in &mut file.token_brokers {
+        let at = |key: &str| format!("[[token_brokers]] `{}` {key}", b.name);
+        let (secret, ca) = (at("client_secret_path"), at("ca_pem_path"));
+        out.push((secret, &mut b.client_secret_path, Use::Read));
+        if let Some(v) = b.ca_pem_path.as_mut() {
+            out.push((ca, v, Use::Read));
+        }
+    }
     for (section, list) in [
         ("[[agents]]", &mut file.agents),
         ("[[peps]]", &mut file.peps),
@@ -1018,6 +1032,12 @@ pub(crate) fn urls(file: &TenantFile) -> Vec<(String, String)> {
             )),
         }
     }
+    for b in &file.token_brokers {
+        out.push((
+            format!("[[token_brokers]] `{}` token_url", b.name),
+            b.token_url.clone(),
+        ));
+    }
     for (section, list) in [("[[agents]]", &file.agents), ("[[peps]]", &file.peps)] {
         for a in list {
             if let Some(u) = &a.jwks_url {
@@ -1071,6 +1091,7 @@ pub(crate) fn as_config(platform: &Config, file: &TenantFile) -> Config {
     // A tenant file cannot hold `[[wag_issuers]]` yet (`LATER`): the platform's entries are
     // the platform's alone, never a tenant's.
     c.wag_issuers = Vec::new();
+    c.token_brokers = file.token_brokers.clone();
     c.agents = file.agents.clone();
     c.peps = file.peps.clone();
     c.actor_trust = file.actor_trust.clone();
@@ -1116,6 +1137,9 @@ fn check_sections(
         c.check_ext_authz()?;
         c.check_upstream_credentials()?;
         check_credential_headers(&c)?;
+        // `c` has the platform's own `[issuer]`, so the tenant's names are given beside it.
+        c.check_token_brokers_of(Some(id))?;
+        c.refuse_user_credentials_at_start()?;
         // The secret files only: no variable of the platform is read.
         crate::upstream_credentials::resolve(&c, |_| None)?;
         c.approvals.check()?;

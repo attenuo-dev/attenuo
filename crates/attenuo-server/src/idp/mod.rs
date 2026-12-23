@@ -71,6 +71,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use attenuo_token::jose::typ_is;
+pub(crate) use attenuo_token::subject::check_subject;
 use axum::http::StatusCode;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -824,39 +825,6 @@ fn peek(token: &str) -> Result<(JsonObject, JsonObject), IntakeError> {
     Ok((part(h, "header")?, part(p, "payload")?))
 }
 
-/// The most bytes the `sub` of a hop-0 credential (an ID token, an ID-JAG, a Workload
-/// Authorization Grant) may have. OpenID Connect Core 1.0 section 2 caps an ID token's `sub` at
-/// 255 ASCII characters.
-pub(crate) const MAX_SUBJECT_BYTES: usize = 255;
-
-/// The `sub` rules of every hop-0 credential: not empty, at most [`MAX_SUBJECT_BYTES`] bytes,
-/// no control character, no invisible formatting character (bidirectional controls,
-/// zero-width characters, line and paragraph separators, and the rest of
-/// `crate::tenancy::access`'s list), and no white space at either end, so that a subject reads
-/// as what it is in logs, records and policies.
-///
-/// # Errors
-///
-/// The rule `sub` breaks, as fixed text.
-pub(crate) fn check_subject(sub: &str) -> Result<(), &'static str> {
-    if sub.is_empty() {
-        return Err("empty");
-    }
-    if sub.len() > MAX_SUBJECT_BYTES {
-        return Err("longer than 255 bytes");
-    }
-    if sub.chars().any(char::is_control) {
-        return Err("holds a control character");
-    }
-    if sub.chars().any(crate::tenancy::access::is_invisible) {
-        return Err("holds an invisible formatting character");
-    }
-    if sub.trim() != sub {
-        return Err("starts or ends with white space");
-    }
-    Ok(())
-}
-
 /// A NumericDate claim as whole seconds.
 ///
 /// RFC 7519 §2 allows a NumericDate to be a non-integer: a float is rounded down to the whole
@@ -1078,6 +1046,7 @@ mod tests {
             client_ids: Default::default(),
             id_jag_ceiling: None,
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            user_key_claim: None,
         };
         assert!(IdpRegistry::from_config(std::slice::from_ref(&cfg), "me").is_err());
         let good = IdpConfig {
@@ -1102,6 +1071,7 @@ mod tests {
             client_ids: Default::default(),
             id_jag_ceiling: None,
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            user_key_claim: None,
         };
         for ok in [None, Some("acme")] {
             IdpRegistry::from_config(&[idp(ok)], "me").unwrap();
@@ -1131,6 +1101,7 @@ mod tests {
             client_ids: Default::default(),
             id_jag_ceiling: Some(toml::from_str(ceiling).unwrap()),
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            user_key_claim: None,
         };
         let reg =
             IdpRegistry::from_config(&[idp(r#"scopes = { "s" = ["github:*"] }"#)], "me").unwrap();
@@ -1337,6 +1308,7 @@ mod tests {
             client_ids: Default::default(),
             id_jag_ceiling: None,
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            user_key_claim: None,
         };
         for ok in [
             idp("https://idp.example", None),
@@ -1384,6 +1356,7 @@ mod tests {
             client_ids: Default::default(),
             id_jag_ceiling: None,
             credentials: crate::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
+            user_key_claim: None,
         };
         let reg = IdpRegistry::from_config(&[cfg], "https://attenuo.example").unwrap();
         for typ in [wag::WAG_TYP, "application/oauth-wag+jwt"] {
@@ -1458,6 +1431,7 @@ mod tests {
     /// The `sub` rules every hop-0 credential follows.
     #[test]
     fn the_subject_rules() {
+        use attenuo_token::subject::MAX_SUBJECT_BYTES;
         for ok in [
             "alice".to_string(),
             "a".repeat(MAX_SUBJECT_BYTES),

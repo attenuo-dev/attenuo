@@ -99,6 +99,7 @@ impl Harness {
             tenant: None,
             id_jag_ceiling: None,
             credentials: DEFAULT_IDP_CREDENTIALS.to_vec(),
+            user_key_claim: None,
             ca_pem_path: None,
         }];
         cfg.root_grants = ["planner", "desk"]
