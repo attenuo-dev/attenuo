@@ -13,7 +13,7 @@ use attenuo_core::{DecisionRecord, TenantId};
 use attenuo_kms::testing::{FakeWrapper, ManualClock};
 use attenuo_kms::{
     CacheConfig, Clock, KeyCache, KeyPurpose, KeyWrapper, WrapContext, WrapError, WrapErrorKind,
-    Wrapped, KEY_LEN,
+    Wrapped, KEY_LEN, RETRY_PAUSE,
 };
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
@@ -387,6 +387,13 @@ impl Fx {
     /// A new cache, as a new process has.
     pub(super) fn restart(&mut self) {
         self.cache = Arc::new(KeyCache::new(self.cache_config, self.clock.clone()));
+    }
+
+    /// The KEK works again, and the cache's pause after its last failure is over.
+    fn kek_answers_again(&self) {
+        self.wrapper.fail_all(None);
+        self.wrapper.refuse_unwrap(None);
+        self.clock.advance(RETRY_PAUSE);
     }
 
     /// The wall time now.
@@ -1690,7 +1697,7 @@ fn after_an_outage_past_the_bound_the_next_seal_makes_a_new_dek_and_reads_the_in
     assert_eq!(ring.held_for_tests(), HeldView::default());
     // The KEK answers again: a new DEK, the same index key read from its row, and what was
     // sealed before still opens.
-    fx.wrapper.fail_all(None);
+    fx.kek_answers_again();
     let after = fx.seal_and_write(&ring, ACME);
     assert_ne!(dek_of(&after), dek_of(&first));
     assert_eq!(index_of(&after), index_of(&first));
@@ -2254,7 +2261,7 @@ fn one_failed_call_for_a_key_pushed_out_of_the_cache_keeps_the_key() {
     assert_eq!(ring.held_for_tests().index, held.index);
     assert!(fx.rows.all(ACME) == rows, "no row made or retired");
     // The next good call seals under the same DEK.
-    fx.wrapper.fail_all(None);
+    fx.kek_answers_again();
     assert_eq!(
         ring.seal_value(&cell(ACME), b"value")
             .unwrap()
@@ -2265,6 +2272,44 @@ fn one_failed_call_for_a_key_pushed_out_of_the_cache_keeps_the_key() {
     assert_eq!(dek_of(&fx.seal_and_write(&ring, ACME)), dek);
     assert_eq!(fx.rows.row(ACME, &dek).state, KeyRowState::Active);
     assert_eq!(fx.rows.all(ACME).len(), rows.len(), "no key made");
+}
+
+/// The cache's pause after a failed unwrap does not cost a new key: the wrap that worked
+/// shows that the KEK answers, so the key is asked for back at once.
+#[test]
+fn a_new_key_is_had_back_although_an_unwrap_failed_just_before() {
+    let mut fx = Fx::new();
+    let theirs = records_of_other_processes(&mut fx, 1);
+    let ring = fx.ring(ACME);
+    fx.wrapper.fail_all(Some(WrapErrorKind::Unavailable));
+    assert!(matches!(
+        ring.open_record(theirs[0].envelope()),
+        Err(RingError::Unavailable(_))
+    ));
+    fx.wrapper.fail_all(None);
+    // In the pause: a value seal makes a DEK.
+    let sealed = ring.seal_value(&cell(ACME), b"value").unwrap();
+    let id = sealed.key_records[0].key_id.clone();
+    assert_eq!(ring.active_dek(), Some(id.clone()));
+    assert_eq!(fx.rows.row(ACME, &id).state, KeyRowState::Active);
+}
+
+/// A minute of an outage with ten opens and seals a second makes one call per pause, not one
+/// per use.
+#[test]
+fn an_outage_does_not_turn_every_use_into_a_call() {
+    let mut fx = Fx::new();
+    let (ring, ours, theirs) = full_ring(&mut fx);
+    fx.wrapper.fail_all(Some(WrapErrorKind::CredentialRefused));
+    past_cache(&fx);
+    let calls = fx.wrapper.calls();
+    for _ in 0..600 {
+        ring.seal_value(&cell(ACME), b"value").unwrap();
+        ring.open_record(ours.envelope()).unwrap();
+        ring.open_record(theirs.envelope()).unwrap();
+        fx.clock.advance(Duration::from_millis(100));
+    }
+    assert_eq!(fx.wrapper.calls() - calls, 60 / RETRY_PAUSE.as_secs());
 }
 
 #[test]
@@ -2515,7 +2560,7 @@ fn a_kek_out_of_reach_for_an_index_row_ends_the_search() {
     assert_eq!(fx.wrapper.wraps(), 2, "the first process's two keys only");
     assert_eq!(fx.rows.all(ACME).len(), rows, "no key made");
     // The KEK answers again; the search is tried once the back-off has passed.
-    fx.wrapper.refuse_unwrap(None);
+    fx.kek_answers_again();
     fx.clock.advance(MAKE_BACKOFF);
     assert_eq!(index_of(&fx.seal_and_write(&ring, ACME)), ix);
 }
@@ -2710,7 +2755,7 @@ fn one_failed_call_within_the_bound_keeps_the_index_key_and_the_spare_for_every_
     let index = fx.rows.row(ACME, held.index.as_deref().unwrap());
     assert_eq!(index.state, KeyRowState::Active);
     // The KEK answers: the spare and the same index key seal.
-    fx.wrapper.fail_all(None);
+    fx.kek_answers_again();
     let sealed = fx.seal_and_write(&ring, ACME);
     assert_eq!(dek_of(&sealed), spare);
     assert_eq!(index_of(&sealed), index_of(&ours));

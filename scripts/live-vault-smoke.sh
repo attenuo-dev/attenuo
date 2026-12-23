@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The issuer key held by a real HashiCorp Vault (`[issuer.vault]`, ADR-0035), following
-# "Holding the signing key outside the host" in docs/guides/deploying.md.
+# "Holding the signing key outside the host" in docs/guides/deploying.md, and the `vault` key
+# wrapper of attenuo-kms (ADR-0040), which no server uses yet.
 #
 #   scripts/live-vault-smoke.sh
 #
@@ -20,7 +21,16 @@
 #   4. an audit checkpoint is signed by Vault and `GET /admin/audit/verify` passes;
 #   5. a rotation in Vault: the new version is left out until its kid is pinned, is published
 #      after a reload, signs after `key_version = 2` and another reload, and the log and the
-#      old token still verify.
+#      old token still verify;
+#   6. the key wrapper, run by the example `vault_wrap` of attenuo-kms with a key
+#      `attenuo-kek` (aes256-gcm96) and a policy of its own: the start check, wrap and unwrap,
+#      the binding to the tenant, a rotation and a rewrap, a version switched off, and the
+#      kind of each refusal (a key the policy does not cover, a revoked token, a token that
+#      cannot be looked up, keys of the wrong sort, a deleted key, a sealed Vault). It also
+#      checks the facts of Vault the design rests on: Vault's own `rewrap` refuses a key
+#      bound with associated data, and a key is deleted only after `deletion_allowed`.
+#      This part needs Vault 1.13 or later: an older one ignores `associated_data`, and the
+#      start check refuses it.
 #
 # Not part of CI. Needs `vault` (or VAULT_BIN), curl, python3 and openssl 3. Skips with exit
 # status 0 when no vault binary is found. The root token, the signer token and the admin token
@@ -29,7 +39,8 @@
 #
 # Environment:
 #   VAULT_BIN=PATH       the vault binary (default: `vault` on PATH)
-#   ATTENUO_BIN_DIR=DIR  prebuilt attenuo-server and attenuo (default: cargo build)
+#   ATTENUO_BIN_DIR=DIR  prebuilt attenuo-server and attenuo, and examples/vault_wrap
+#                        (default: cargo build)
 #   KEEP=1               keep the temp dir (logs, config)
 
 set -euo pipefail
@@ -96,9 +107,12 @@ if [ -n "${ATTENUO_BIN_DIR:-}" ]; then
 else
   echo "building..." >&2
   cargo build -q -p attenuo-server -p attenuo-cli
+  cargo build -q -p attenuo-kms --example vault_wrap
   BIN="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug"
 fi
 CLI="$BIN/attenuo"
+WRAP="$BIN/examples/vault_wrap"
+[ -x "$WRAP" ] || fail "no $WRAP (cargo build -p attenuo-kms --example vault_wrap)"
 
 V_PORT="$(free_port)"; OB_PORT="$(free_port)"
 export VAULT_ADDR="http://127.0.0.1:$V_PORT"
@@ -252,6 +266,76 @@ ok "key_version 2: the new token verifies under version 2"
 admin "$ATTENUO_SERVER/admin/audit/checkpoint" >/dev/null
 [ "$(admin "$ATTENUO_SERVER/admin/audit/verify" | jq_py 'd["ok"]')" = True ] || fail "audit verify after rotation"
 ok "the version 1 token renews; audit verify ok across the rotation"
+
+say "6. the vault key wrapper"
+kek_policy() {  # the operations on attenuo-kek the token may use
+  { printf 'path "transit/keys/attenuo-kek" { capabilities = ["read"] }\n'
+    for op in "$@"; do
+      printf 'path "transit/%s/attenuo-kek" { capabilities = ["update"] }\n' "$op"
+    done
+    for key in kek-chacha kek-exportable kek-derived; do
+      printf 'path "transit/keys/%s" { capabilities = ["read"] }\n' "$key"
+    done
+  } | as_root policy write attenuo-kek - >/dev/null
+}
+wrapping() {  # key, arguments
+  local key="$1"; shift
+  VAULT_TOKEN_PATH="$WORK/kek-token" VAULT_KEY="$key" "$WRAP" "$@" 2>"$WORK/wrap.err"
+}
+expect() {  # what, wanted word, key, arguments
+  local what="$1" want="$2" got; shift 2
+  got="$(wrapping "$@" || true)"
+  [ "$got" = "$want" ] || fail "$what: wanted $want, got $got ($(cat "$WORK/wrap.err"))"
+  ok "$what: $want"
+}
+as_root write -f transit/keys/attenuo-kek type=aes256-gcm96 >/dev/null
+kek_policy encrypt decrypt rewrap
+( umask 077; as_root token create -policy=attenuo-kek -field=token > "$WORK/kek-token" )
+expect "the start check" "latest_version=1 deletion_allowed=false" attenuo-kek check
+read -r V1 W1 SHA1 <<<"$(wrapping attenuo-kek wrap acme)"
+[ "$V1" = 1 ] || fail "wrap: $V1 $(cat "$WORK/wrap.err")"
+case "$W1" in vault:v1:*) ;; *) fail "the wrapped key is not vault:v1:..." ;; esac
+expect "the same key comes back" "$SHA1" attenuo-kek unwrap acme "$V1" "$W1"
+expect "for another tenant" unwrap_refused attenuo-kek unwrap globex "$V1" "$W1"
+STATUS="$(curl -s -o "$WORK/rewrap.json" -w '%{http_code}' -H "X-Vault-Token: $(cat "$WORK/kek-token")" \
+  -d "{\"ciphertext\":\"$W1\"}" "$VAULT_ADDR/v1/transit/rewrap/attenuo-kek")"
+[ "$STATUS" = 400 ] || fail "Vault's own rewrap answered HTTP $STATUS, so a rewrap could leave the key in Vault"
+ok "Vault's own rewrap refuses it: HTTP 400 $(jq_py 'd["errors"][0]' < "$WORK/rewrap.json")"
+as_root write -f transit/keys/attenuo-kek/rotate >/dev/null
+read -r V2 W2 <<<"$(wrapping attenuo-kek rewrap acme "$V1" "$W1")"
+[ "$V2" = 2 ] || fail "rewrap: $V2 $(cat "$WORK/wrap.err")"
+expect "rewrapped under version 2, the same key" "$SHA1" attenuo-kek unwrap acme "$V2" "$W2"
+expect "version 1 still unwraps" "$SHA1" attenuo-kek unwrap acme "$V1" "$W1"
+as_root write transit/keys/attenuo-kek/config min_decryption_version=2 >/dev/null
+expect "version 1 switched off" key_disabled attenuo-kek unwrap acme "$V1" "$W1"
+kek_policy encrypt
+expect "a policy without decrypt" key_denied attenuo-kek unwrap acme "$V2" "$W2"
+kek_policy encrypt decrypt
+expect "restored" "$SHA1" attenuo-kek unwrap acme "$V2" "$W2"
+as_root write -f transit/keys/kek-chacha type=chacha20-poly1305 >/dev/null
+as_root write transit/keys/kek-exportable type=aes256-gcm96 exportable=true >/dev/null
+as_root write transit/keys/kek-derived type=aes256-gcm96 derived=true >/dev/null
+for key in kek-chacha kek-exportable kek-derived; do
+  expect "the start check of $key" unsuitable "$key" check
+done
+mv "$WORK/kek-token" "$WORK/kek-token.good"
+( umask 077; as_root token create -policy=attenuo-kek -no-default-policy -field=token > "$WORK/kek-token" )
+expect "the start check with a token that cannot be looked up" unsuitable attenuo-kek check
+tr -d '\n' < "$WORK/kek-token" | as_root write auth/token/revoke token=- >/dev/null
+expect "a revoked token" credential_refused attenuo-kek unwrap acme "$V2" "$W2"
+mv "$WORK/kek-token.good" "$WORK/kek-token"
+if as_root delete transit/keys/attenuo-kek >/dev/null 2>&1; then
+  fail "Vault deleted a key without deletion_allowed"
+fi
+as_root write transit/keys/attenuo-kek/config deletion_allowed=true >/dev/null
+expect "the start check" "latest_version=2 deletion_allowed=true" attenuo-kek check
+as_root delete transit/keys/attenuo-kek >/dev/null
+expect "a deleted key" key_not_found attenuo-kek unwrap acme "$V2" "$W2"
+expect "a wrap with a deleted key" key_not_found attenuo-kek wrap acme
+as_root read transit/keys/attenuo-kek >/dev/null 2>&1 && fail "the wrap made the key again"
+ok "the wrap did not make the key again"
+as_root operator seal >/dev/null
+expect "a sealed Vault" unavailable attenuo-kek unwrap acme "$V2" "$W2"
 
 echo
 echo "vault smoke test passed"

@@ -1,5 +1,5 @@
 ---
-status: accepted (amended 2026-11-05, 2026-11-06, 2026-12-09 and 2026-12-13, see [More Information](#more-information))
+status: accepted (amended 2026-11-05, 2026-11-06, 2026-12-09, 2026-12-13 and 2026-12-22, see [More Information](#more-information))
 date: 2026-10-22
 decision-makers: [7Mudit]
 consulted: []
@@ -161,3 +161,9 @@ The decision still stands. With plan PR 4 of ADR-0040, `attenuo-server` depends 
 ```text
 top      attenuo-server  ──► core, token, policy, audit, proxy, kms
 ```
+
+### Amendment 2026-12-22: the Vault client in `attenuo-kms`
+
+The decision still stands. With plan PR 9 of ADR-0040, the HTTP client for Vault's Transit engine moved from `attenuo-server/src/external_signer/vault.rs` into `attenuo-kms`, beside the `vault` key wrapper that also uses it. The external signer (ADR-0035) stays in the server and uses the client. Two small helpers it needs, whether a URL's host is loopback and the text of an error with its causes, moved with it (`attenuo_kms::net`); the server re-exports them, so there is one copy of each. No edge between the crates changes.
+
+`attenuo-kms` now also depends on `reqwest`, `tokio`, `bytes`, `serde` and `serde_json`, at the versions and with the features the workspace already uses, so no new external crate enters the workspace. A program that wants only the key file and the cache builds the HTTP client too; a feature to leave it out can come when such a program exists.

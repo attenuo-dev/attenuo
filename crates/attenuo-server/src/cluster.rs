@@ -3308,6 +3308,7 @@ mod tests {
             ("client_spiffe_endpoint.rs", 1, "fetches a SPIFFE bundle: no store"),
             ("client_spiffe.rs", 2, "fetches and writes a SPIFFE bundle file: no store"),
             ("issuer_keys.rs", 1, "on_blocking_pool: reads key files, no store"),
+            ("reload_reads.rs", 1, "a reload's read of its files, or its connection to Vault: no store"),
             ("listen.rs", 1, "the accept loop: each request goes through the gate"),
             ("telemetry.rs", 2, "the OpenTelemetry exporter: no store"),
             ("idp/jwks.rs", 1, "the IdP key fetch: no store"),
@@ -3582,6 +3583,12 @@ mod tests {
             ("telemetry.rs", ".swap(", 1, "the exporter's state"),
         ];
         // (file, interior-mutable fields, what they hold)
+        //
+        // Only this crate and attenuo-proxy are scanned. attenuo-kms is not: its Vault client's
+        // token says which credential attenuo presents to Vault, not what this node allows or
+        // refuses, and every node reads its own token file. Its key cache (`cache.rs`) is not a
+        // set in force either: it drops keys by its own bounds, in any term. No running server
+        // builds one yet; byok plan PR 7, which does, decides again for the cache.
         const FIELDS: &[(&str, usize, &str)] = &[
             ("approval_tokens.rs", 1, "approval tokens already signed, each tied to the keys generation and the grant it was signed from: read only after the approval's state was read from the store"),
             ("routes/authzen.rs", 1, "one request's own state"),
@@ -3618,6 +3625,7 @@ mod tests {
             ("issuer_keys.rs", 3, "the keys in force (changed through change_memory) and their generation counter"),
             ("limits.rs", 17, "the size of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the two fields a share made for a tenant served before its caps were set starts with (its table size and that it is served); rate windows and in-flight counts, each tenant's rate tables (made at its first request, kept while the tenant is served), each served tenant's share of the in-flight cap, admin share and table size (set from the tenants in force after each change of them, kept while a request still holds a place), the size of each in-flight count and the places it still owes after a shrink, and the check of the tenants served, set once at start: a count made late refuses more, never less"),
             ("metrics.rs", 146, "metrics, read by no decision (the tenants' notifier, export and egress series, each tenant's session share gauges, whether the tenancy digest sets are written, the count of directories refused for a retired name, the failed sign-in counters and the count of malformed client messages among them)"),
+            ("reload_reads.rs", 2, "the reads of the reloads that have not ended, which only refuse one more read; and the limit its tests set"),
             ("replay.rs", 4, "the cap of the share a tenant served before its own is set gets (set from the tenants in force after each change of them); the check of the tenants served, set once at start (a tenant served before its share is set gets a default one, never none); each served tenant's count of live replay markers and its generation (set from the tenants in force after each change of them, read again from the store at each seeding): a count made late refuses more, never less"),
             ("notify.rs", 12, "the notifier threads' state: the outbox cursor names its term (Workers), and a new term drops what an earlier one queued and reads the outbox again; the count of backlog reads refused for now, which only sets when the outbox is read again; the rows queued now, which a read of the outbox skips, and when the next sweep reads it again; a held notifier's backlog, set to drain for good, so it only stores; and the tests' shorter sweep and lower cap of open notices (cfg(test))"),
             (
@@ -3641,7 +3649,7 @@ mod tests {
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
             ("external_signer/core.rs", 1, "an external signer's fail-fast state, one per class of signature"),
             ("external_signer/limiter.rs", 2, "the slots of an external signer's rate limit and the tenants that share them: they only refuse a signature or make it wait; and the clock its tests move by hand"),
-            ("external_signer/vault.rs", 1, "the Vault client's token"),
+            ("external_signer/vault.rs", 1, "the last refusal of the Vault token: with which token a signature was refused and how long it may wait for the token file; it decides nothing this node allows"),
             ("cloud/refresh.rs", 2, "a cloud signer's temporary credentials (AWS or Google Cloud) and how their last refresh went, held by the provider and by its refresh thread: what the server signs in with at the key service, never what the node enforces"),
             ("proxy/label.rs", 6, "requests forwarded (calls allowed, list requests and the rest) whose answers may still arrive, the counter that names the POST holding them, and those one body has answered, claimed, or taken and not relayed yet: they pass on the answer of a call decided in its own term, and decide nothing new"),
             ("proxy/listed.rs", 1, "the tool names each upstream listed: they only narrow what is allowed"),

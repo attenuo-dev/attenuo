@@ -18,11 +18,20 @@ use super::Slack;
 use crate::error::ApiError;
 use crate::issuer_keys::{IssuerKeys, KeyFileError, KeyPaths};
 use crate::operators::AdminIdentity;
+use crate::reload_reads::{of_file, CHECK_LIMIT, READ_LIMIT};
 use crate::state::AppState;
 use crate::tenant::TenantCtx;
 
 /// The audit record's tool.
 const TOOL: &str = "admin.keys.reload";
+
+/// What the new signing key is read from, the external signer already connected.
+enum Signing {
+    /// The issuer of `[issuer.vault]`.
+    External(Box<attenuo_token::Issuer>),
+    /// `[issuer] private_key_pem_path`, with the settings in force.
+    File(attenuo_token::IssuerConfig, std::path::PathBuf),
+}
 
 /// The body of `POST /admin/keys/reload`: empty, or overrides of three refusals.
 #[derive(Debug, Default, Deserialize)]
@@ -80,7 +89,8 @@ pub(crate) fn drop_flags_need_record(who: &AdminIdentity, drop_flag: bool) -> bo
 /// `[issuer] private_key_pem_path` and no `[issuer.vault]` (a reload never generates a key),
 /// or sets both; 422 `keys_signer_failed` when `[issuer.vault]` cannot be used; 422
 /// `config_file_mismatch` without `allow_mismatch`; 422 `key_file_unreadable`,
-/// `key_file_invalid` or `key_duplicate` for a key file that cannot be read, holds no Ed25519
+/// `key_file_invalid` or `key_duplicate` for a key file that cannot be read (the reads have a
+/// time limit of 10 s), holds no Ed25519
 /// key of the kind wanted, or holds the same key as another; 422 `tenant_key_shared` for a key
 /// that is a tenant's or the platform chain's (with tenancy on; checked under the keyring
 /// lock); 404 `tenant_unknown`
@@ -117,10 +127,11 @@ pub async fn reload_keys(
     let reloading = std::sync::Arc::clone(&tenant.keys_reload)
         .lock_owned()
         .await;
-    let text = tokio::fs::read_to_string(&path).await.map_err(|e| {
-        ApiError::internal(format!("reading {}: {e}", path.display()))
-            .with_code("config_unreadable")
-    })?;
+    let text = state
+        .reload_reads
+        .text(&path)
+        .await
+        .map_err(|e| ApiError::internal(e).with_code("config_unreadable"))?;
     let now = state.now();
     let unchanged = "the signing key and the verifying keys in force are unchanged";
     let (file, env_set) =
@@ -188,37 +199,73 @@ pub async fn reload_keys(
     }
 
     let current = tenant.keys();
+    // The files a keys reload reads, by name: an error about their reading says which.
+    let key_files = file
+        .issuer
+        .private_key_pem_path
+        .iter()
+        .chain(&file.issuer.previous_key_paths)
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     // The `iss`, `aud` and lifetimes in force: only the keys change.
-    let read = match source {
+    let config = current.issuer.config().clone();
+    let signing = match source {
         Source::Vault(vault) => {
             // Connecting and the self-test wait on Vault: off the async workers.
-            let config = current.issuer.config().clone();
+            let connecting = std::sync::Arc::clone(&state);
             let connected = state
-                .blocking(move |s| crate::state::external_issuer(config, &vault, &s.metrics))
-                .await;
-            let issuer = match connected {
-                Ok(issuer) => issuer,
+                .reload_reads
+                .within(&of_file("[issuer.vault]", &text), CHECK_LIMIT, async move {
+                    connecting
+                        .blocking(move |s| {
+                            crate::state::external_issuer(config, &vault, &s.metrics)
+                        })
+                        .await
+                        .map_err(|e| format!("{e:#}"))
+                })
+                .await
+                .map_err(|e| format!("connecting to [issuer.vault]: {e}"))
+                .and_then(|connected| connected);
+            match connected {
+                Ok(issuer) => Signing::External(Box::new(issuer)),
                 Err(e) => {
                     let refusal = ApiError::new(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "keys_signer_failed",
-                        format!("{e:#}; {unchanged}"),
+                        format!("{e}; {unchanged}"),
                     );
                     return Err(
                         audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await,
                     );
                 }
-            };
-            crate::issuer_keys::read_previous_key_files(issuer, &file.issuer.previous_key_paths)
-                .await
+            }
         }
-        Source::File(signing_path) => {
-            crate::issuer_keys::read_key_files(
-                current.issuer.config().clone(),
-                &signing_path,
-                &file.issuer.previous_key_paths,
-            )
-            .await
+        Source::File(path) => Signing::File(config, path),
+    };
+    let previous = file.issuer.previous_key_paths.clone();
+    let read = state
+        .reload_reads
+        .within(&key_files, READ_LIMIT, async move {
+            match signing {
+                Signing::External(issuer) => {
+                    crate::issuer_keys::read_previous_key_files(*issuer, &previous).await
+                }
+                Signing::File(config, path) => {
+                    crate::issuer_keys::read_key_files(config, &path, &previous).await
+                }
+            }
+        })
+        .await;
+    let read = match read {
+        Ok(read) => read,
+        Err(e) => {
+            let refusal = ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "key_file_unreadable",
+                format!("reading the key files {key_files}: {e}; {unchanged}"),
+            );
+            return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
         }
     };
     let issuer = match read {
@@ -683,5 +730,232 @@ mod tests {
             assert!(body.contains(want), "{body}");
             assert_eq!(body.contains("keys_config_invalid"), !limit.is_empty());
         }
+    }
+
+    /// A FIFO nobody writes to: an open for reading waits until [`Fifo`] is dropped.
+    #[cfg(unix)]
+    struct Fifo(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Fifo {
+        fn at(path: std::path::PathBuf) -> Self {
+            crate::test_mkfifo(&path);
+            Self(path)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Fifo {
+        /// End the reads that wait, or the test's runtime waits for their threads for ever.
+        fn drop(&mut self) {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+                .open(&self.0);
+        }
+    }
+
+    /// A server started from a config file with file keys and policies, and its admin's calls.
+    #[cfg(unix)]
+    struct Server {
+        dir: tempfile::TempDir,
+        config: std::path::PathBuf,
+        base: String,
+        admin: String,
+        state: Arc<AppState>,
+        app: axum::Router,
+    }
+
+    #[cfg(unix)]
+    impl Server {
+        fn start() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let at = |name: &str| dir.path().join(name);
+            let admin = uuid::Uuid::new_v4().simple().to_string();
+            std::fs::write(at("policies.cedar"), "").unwrap();
+            let base = format!(
+                "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
+                 [admin]\ntoken = \"{admin}\"\n[policy]\npolicies_path = \"{}\"\n",
+                at("policies.cedar").display()
+            );
+            let config_path = at("attenuo.toml");
+            let issuer = format!(
+                "[issuer]\nprivate_key_pem_path = \"{}\"\n",
+                at("k.pem").display()
+            );
+            let base = format!("{base}{issuer}");
+            std::fs::write(&config_path, &base).unwrap();
+            let config = Config::load(&config_path).unwrap();
+            let state = Arc::new(AppState::from_config(&config).unwrap());
+            let app = crate::router(Arc::clone(&state), config.upstreams.clone(), &config);
+            Self {
+                dir,
+                config: config_path,
+                base,
+                admin,
+                state,
+                app,
+            }
+        }
+
+        /// Wait 0.3 s for the reads whose name contains `name`, the ones that must not end.
+        /// Every other read has its usual time, so a busy machine does not fail it.
+        fn hurry(&self, name: &str) {
+            self.state
+                .reload_reads
+                .set_limit(name, std::time::Duration::from_millis(300));
+        }
+
+        /// Give every read its usual time again.
+        fn usual_time(&self) {
+            self.state
+                .reload_reads
+                .set_limit("no such read", std::time::Duration::ZERO);
+        }
+
+        /// The number of the newest audit record.
+        fn records(&self) -> u64 {
+            use attenuo_audit::AuditSink as _;
+            let tenant = self.state.tenants().default_tenant();
+            tenant.stores.audit.head().unwrap().map_or(0, |e| e.seq)
+        }
+
+        /// The status and the body of a reload. It must answer: its reads have a limit.
+        async fn reload(&self, what: &str) -> (StatusCode, String) {
+            let request = axum::http::Request::post(format!("/admin/{what}/reload"))
+                .header("authorization", format!("Bearer {}", self.admin))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let answered = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                self.app.clone().oneshot(request),
+            );
+            let resp = answered.await.expect("the reload answers").unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+    }
+
+    /// A config file whose read does not end: the reload answers `config_unreadable`, and
+    /// the next one, with the file readable again, is not held up by it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_config_file_that_cannot_be_read_in_time_ends_the_reload() {
+        for what in ["keys", "operators", "agents"] {
+            let server = Server::start();
+            let fifo = Fifo::at(server.dir.path().join("fifo"));
+            std::fs::remove_file(&server.config).unwrap();
+            std::os::unix::fs::symlink(&fifo.0, &server.config).unwrap();
+            server.hurry("attenuo.toml");
+            let (status, body) = server.reload(what).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{what}: {body}");
+            assert!(body.contains("config_unreadable"), "{what}: {body}");
+            std::fs::remove_file(&server.config).unwrap();
+            std::fs::write(&server.config, &server.base).unwrap();
+            server.usual_time();
+            let (status, body) = server.reload(what).await;
+            assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        }
+    }
+
+    /// The same for the policy file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_policy_file_that_cannot_be_read_in_time_ends_the_reload() {
+        let server = Server::start();
+        let policies = server.dir.path().join("policies.cedar");
+        let fifo = Fifo::at(server.dir.path().join("fifo"));
+        std::fs::remove_file(&policies).unwrap();
+        std::os::unix::fs::symlink(&fifo.0, &policies).unwrap();
+        server.hurry("policies.cedar");
+        let (status, body) = server.reload("policies").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        std::fs::remove_file(&policies).unwrap();
+        std::fs::write(&policies, "").unwrap();
+        server.usual_time();
+        let (status, body) = server.reload("policies").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// The same for a CA file that an agent of the config file names.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agents_ca_file_that_cannot_be_read_in_time_ends_the_reload() {
+        let server = Server::start();
+        let fifo = Fifo::at(server.dir.path().join("fifo"));
+        let agent = format!(
+            "[[agents]]\nid = \"a\"\njwks_url = \"https://127.0.0.1:1/jwks\"\nca_pem_path = \"{}\"\n",
+            fifo.0.display()
+        );
+        std::fs::write(&server.config, format!("{}{agent}", server.base)).unwrap();
+        server.hurry("[[agents]]");
+        let (status, body) = server.reload("agents").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body.contains("agents_invalid") && body.contains("not done within 0.3 s"),
+            "{body}"
+        );
+        std::fs::write(&server.config, &server.base).unwrap();
+        server.usual_time();
+        let (status, body) = server.reload("agents").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// The same for the key files and for the files of `[issuer.vault]`: a refusal that names
+    /// what was read, the keys in force unchanged.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_key_file_that_cannot_be_read_in_time_ends_the_reload() {
+        let server = Server::start();
+        let kids = server.state.tenants().default_tenant().keys().kids();
+        let fifo = Fifo::at(server.dir.path().join("fifo"));
+        let at = fifo.0.display().to_string();
+        let own = server.dir.path().join("k.pem").display().to_string();
+        let token = server.dir.path().join("vault-token");
+        std::fs::write(&token, "t").unwrap();
+        std::fs::set_permissions(&token, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let vault = format!(
+            "[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\n\
+             key_version = 1\nexpected_kids = []\ntoken_path = \"{}\"\nca_pem_path = \"{at}\"\n",
+            token.display()
+        );
+        let signing_line = format!("private_key_pem_path = \"{own}\"\n");
+
+        for (file, code, named) in [
+            (
+                server.base.replace(&own, &at),
+                "key_file_unreadable",
+                at.as_str(),
+            ),
+            (
+                format!("{}previous_key_paths = [\"{at}\"]\n", server.base),
+                "key_file_unreadable",
+                at.as_str(),
+            ),
+            (
+                server.base.replace(&signing_line, "") + &vault,
+                "keys_signer_failed",
+                "[issuer.vault]",
+            ),
+        ] {
+            std::fs::write(&server.config, file).unwrap();
+            server.hurry(named);
+            let records = server.records();
+            let (status, body) = server.reload("keys").await;
+            assert_eq!(server.records(), records + 1, "the refusal is audited");
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert!(body.contains(code) && body.contains(named), "{body}");
+            assert!(body.contains("not done within 0.3 s"), "{body}");
+        }
+        std::fs::write(&server.config, &server.base).unwrap();
+        server.usual_time();
+        let (status, body) = server.reload("keys").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(server.state.tenants().default_tenant().keys().kids(), kids);
     }
 }

@@ -196,10 +196,15 @@ version = "0.6.0"
 dependencies = [
  "attenuo-core",
  "base64 0.23.1",
+ "bytes",
+ "reqwest",
  "ring",
  "rustix",
+ "serde",
+ "serde_json",
  "subtle",
  "thiserror",
+ "tokio",
  "tracing",
  "zeroize",
 ]
@@ -308,6 +313,7 @@ dependencies = [
  "thiserror",
  "time",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
