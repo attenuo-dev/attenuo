@@ -1,0 +1,515 @@
+//! The checks of a key and of an entry, each broken alone, with a KEK that is a map.
+
+use std::cell::{Cell, RefCell};
+
+use attenuo_core::DecisionRecord;
+use time::macros::datetime;
+use time::OffsetDateTime;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::*;
+use crate::export::ExportHeader;
+use crate::key_rows::KeyRowState;
+use crate::seal::SealingDek;
+use crate::sealed_log::{header_only_denial, key_record, INDEX_KEY_CREATED_TOOL};
+
+const LONG: Duration = Duration::from_secs(60);
+const AT: OffsetDateTime = datetime!(2026-12-23 09:00 UTC);
+
+fn acme() -> TenantId {
+    TenantId::parse("acme").unwrap()
+}
+
+/// A KEK that gives the keys it was told, for exactly the tenant, id and purpose told.
+#[derive(Default)]
+struct Kek {
+    keys: BTreeMap<(String, String, KeyRowPurpose), [u8; 32]>,
+    /// What the calls for this id answer in place of the key.
+    refuse: BTreeMap<String, KeyRefusal>,
+    asked: RefCell<Vec<String>>,
+    slow: Cell<Duration>,
+}
+
+impl KeyUnwrap for Kek {
+    fn unwrap_key(&self, tenant: &TenantId, row: &KeyRow) -> Result<KeyMaterial, KeyRefusal> {
+        self.asked.borrow_mut().push(row.id.clone());
+        std::thread::sleep(self.slow.get());
+        if let Some(e) = self.refuse.get(&row.id) {
+            return Err(e.clone());
+        }
+        let name = (tenant.as_str().to_owned(), row.id.clone(), row.purpose);
+        let key = self.keys.get(&name).ok_or(KeyRefusal::NotUnwrapped)?;
+        Ok(KeyMaterial::from_bytes(Zeroizing::new(*key)))
+    }
+}
+
+/// The log of `acme`, sealed under two data keys and one index key, in two files: the first
+/// has the records of `ix-1` and `dek-1` and two entries under them, the second the record of
+/// `dek-2` and two entries under that.
+struct Fx {
+    kek: Kek,
+    rows: Vec<KeyRow>,
+    index: IndexKey,
+    deks: [SealingDek; 2],
+    files: Vec<Vec<AuditEntry>>,
+}
+
+fn row(id: &str, purpose: KeyRowPurpose, commitment: String) -> KeyRow {
+    KeyRow {
+        id: id.into(),
+        purpose,
+        kek_backend: "file".into(),
+        kek_ref: "keys/kek".into(),
+        kek_version: 1,
+        wrapped: vec![7; 60],
+        commitment,
+        state: KeyRowState::Active,
+        claimed_by: None,
+        claimed_epoch: None,
+        created_at: AT,
+        retired_at: None,
+    }
+}
+
+fn info(id: &str, commitment: &str) -> EncryptionInfo {
+    EncryptionInfo {
+        key_id: id.into(),
+        commitment: commitment.into(),
+        kek_backend: "file".into(),
+        kek_ref: "keys/kek".into(),
+        kek_version: 1,
+        node: format!("node-a/{}", "0".repeat(32)),
+        epoch: 1,
+        made_at: AT,
+    }
+}
+
+fn of(tenant: &str, record: DecisionRecord) -> DecisionRecord {
+    DecisionRecord {
+        tenant: Some(tenant.into()),
+        ..record
+    }
+}
+
+fn record_of(tenant: &str, tool: &str, id: &str, commitment: &str) -> DecisionRecord {
+    let subject = "urn:attenuo:admin:key-ring";
+    let record = key_record(tool, info(id, commitment), subject, Uuid::new_v4(), AT);
+    of(tenant, record)
+}
+
+/// A call, to be sealed.
+fn call() -> DecisionRecord {
+    let kind = attenuo_core::RecordKind::Decision;
+    let denial = header_only_denial(kind, None, Vec::new(), Uuid::new_v4(), AT);
+    DecisionRecord {
+        originating_subject: "user:alice".into(),
+        server: "github".into(),
+        tool: "delete_repo".into(),
+        ..of("acme", denial)
+    }
+}
+
+impl Fx {
+    fn new() -> Self {
+        let mut kek = Kek::default();
+        let mut keep = |id: &str, purpose, material: &KeyMaterial| {
+            let name = ("acme".to_owned(), id.to_owned(), purpose);
+            kek.keys.insert(name, *material.expose());
+        };
+        let (index, material) = IndexKey::generate("acme", "ix-1").unwrap();
+        keep("ix-1", KeyRowPurpose::Index, &material);
+        let deks = ["dek-1", "dek-2"].map(|id| {
+            let (dek, material) = SealingDek::generate("acme", id).unwrap();
+            keep(id, KeyRowPurpose::Dek, &material);
+            dek
+        });
+        let mut rows = vec![row(
+            "ix-1",
+            KeyRowPurpose::Index,
+            index.commitment().to_string(),
+        )];
+        rows.extend(
+            deks.iter()
+                .map(|d| row(d.id(), KeyRowPurpose::Dek, d.commitment().to_string())),
+        );
+        let mut fx = Self {
+            kek,
+            rows,
+            index,
+            deks,
+            files: vec![Vec::new(), Vec::new()],
+        };
+        let commitments: Vec<_> = fx.rows.iter().map(|r| r.commitment.clone()).collect();
+        fx.clear(0, INDEX_KEY_CREATED_TOOL, "ix-1", &commitments[0]);
+        fx.clear(0, DEK_CREATED_TOOL, "dek-1", &commitments[1]);
+        fx.seal(0, 0);
+        fx.seal(0, 0);
+        fx.clear(1, DEK_CREATED_TOOL, "dek-2", &commitments[2]);
+        fx.seal(1, 1);
+        fx.seal(1, 1);
+        fx
+    }
+
+    fn last(&self) -> Option<AuditEntry> {
+        self.files.iter().flatten().max_by_key(|e| e.seq).cloned()
+    }
+
+    fn push(&mut self, file: usize, record: DecisionRecord) {
+        let last = self.last();
+        let entry = AuditEntry::next_in(&ChainRef::of(&acme()), last.as_ref(), record);
+        self.files[file].push(entry);
+    }
+
+    fn clear(&mut self, file: usize, tool: &str, id: &str, commitment: &str) {
+        self.push(file, record_of("acme", tool, id, commitment));
+    }
+
+    fn push_envelope(&mut self, file: usize, envelope: RecordEnvelope) {
+        let (chain, last) = (ChainRef::of(&acme()), self.last());
+        let entry = AuditEntry::next_sealed_in(&chain, last.as_ref(), envelope).unwrap();
+        self.files[file].push(entry);
+    }
+
+    fn seal(&mut self, file: usize, dek: usize) {
+        let envelope = self.deks[dek].seal_record(&self.index, &call()).unwrap();
+        self.push_envelope(file, envelope);
+    }
+
+    fn bundle(&self) -> KeyBundle {
+        KeyBundle::new(acme(), AT, self.rows.clone()).unwrap()
+    }
+
+    fn exports(&self) -> Vec<Export> {
+        let file = |entries: &Vec<AuditEntry>| Export {
+            header: Some(ExportHeader::new_in(
+                &ChainRef::of(&acme()),
+                1,
+                9,
+                String::new(),
+            )),
+            entries: entries.clone(),
+            checkpoints: Vec::new(),
+        };
+        self.files.iter().map(file).collect()
+    }
+
+    fn open_within(&self, budget: Duration) -> Result<OpenReport, WrongBundle> {
+        let exports = self.exports();
+        let refs: Vec<&Export> = exports.iter().collect();
+        open_exports(&acme(), &refs, &self.bundle(), &self.kek, budget)
+    }
+
+    fn open(&self) -> OpenReport {
+        self.open_within(LONG).unwrap()
+    }
+
+    /// Two entries opened and the two of the second file not, for `class` and `key`; `asked`
+    /// is every key the KEK was asked for.
+    #[track_caller]
+    fn second_file_fails(&self, class: NotOpened, key: &str, asked: &[&str]) {
+        let r = self.open();
+        assert!(!r.ok, "{r:?}");
+        assert_eq!((r.sealed_entries, r.opened), (4, 2), "{r:?}");
+        let want = NotOpenedEntries {
+            class,
+            entries: 2,
+            first_seq: 6,
+            first_key: key.into(),
+        };
+        assert_eq!(r.not_opened, [want]);
+        assert_eq!(*self.kek.asked.borrow(), asked);
+        assert_eq!(r.keys_asked, asked.len() as u64);
+    }
+}
+
+const TWO: [&str; 2] = ["dek-1", "ix-1"];
+const ALL: [&str; 3] = ["dek-1", "ix-1", "dek-2"];
+
+#[test]
+fn every_entry_opens_and_each_key_is_asked_for_once() {
+    let fx = Fx::new();
+    let r = fx.open();
+    assert_eq!(
+        r,
+        OpenReport {
+            ok: true,
+            sealed_entries: 4,
+            opened: 4,
+            not_opened: Vec::new(),
+            keys_asked: 3,
+        }
+    );
+    assert_eq!(*fx.kek.asked.borrow(), ALL);
+    // Nothing of what was opened is in what comes out.
+    let text = format!("{r:?}{}", serde_json::to_string(&r).unwrap());
+    assert!(!text.contains("alice") && !text.contains("delete_repo"));
+}
+
+#[test]
+fn files_with_nothing_sealed_ask_for_no_key() {
+    let mut fx = Fx::new();
+    for file in &mut fx.files {
+        file.retain(|e| !e.is_sealed());
+    }
+    let r = fx.open();
+    assert!(r.ok && r.sealed_entries == 0 && r.keys_asked == 0, "{r:?}");
+}
+
+#[test]
+fn a_key_that_is_not_in_the_bundle() {
+    let mut fx = Fx::new();
+    fx.rows.retain(|r| r.id != "dek-2");
+    fx.second_file_fails(NotOpened::NotInBundle, "dek-2", &TWO);
+}
+
+/// The record of a key may be in any of the files, before or after what it sealed. In none of
+/// them, the key is not asked for whatever the bundle says of it.
+#[test]
+fn a_key_whose_record_is_in_no_file() {
+    let mut fx = Fx::new();
+    let record = fx.files[1].remove(0);
+    fx.second_file_fails(NotOpened::NoKeyRecord, "dek-2", &TWO);
+    fx.files.push(vec![record]);
+    assert!(fx.open().ok);
+
+    // The index key's record gone, nothing opens, and the answer names the index key.
+    let mut fx = Fx::new();
+    fx.files[0].remove(0);
+    let r = fx.open();
+    assert_eq!((r.ok, r.opened), (false, 0), "{r:?}");
+    assert_eq!(r.not_opened[0].class, NotOpened::NoKeyRecord);
+    assert_eq!(r.not_opened[0].first_key, "ix-1");
+    assert_eq!(r.not_opened[0].first_seq, 3);
+}
+
+/// A record that is not one of this chain vouches for no key: of another tenant's chain, one
+/// that does not match its hash, one with a member more, or one of the other purpose.
+#[test]
+fn a_record_that_is_no_key_record_of_this_chain_vouches_for_nothing() {
+    let commitment = |fx: &Fx| fx.rows[2].commitment.clone();
+    let replace = |fx: &mut Fx, record: DecisionRecord| {
+        let chain = ChainRef::of(&acme());
+        fx.files[1][0] = AuditEntry::next_in(&chain, fx.files[0].last(), record);
+    };
+    let mut fx = Fx::new();
+    let of_globex = record_of("globex", DEK_CREATED_TOOL, "dek-2", &commitment(&fx));
+    replace(&mut fx, of_globex);
+    fx.second_file_fails(NotOpened::NoKeyRecord, "dek-2", &TWO);
+
+    let mut fx = Fx::new();
+    let of_default = DecisionRecord {
+        tenant: None,
+        ..record_of("acme", DEK_CREATED_TOOL, "dek-2", &commitment(&fx))
+    };
+    replace(&mut fx, of_default);
+    fx.second_file_fails(NotOpened::NoKeyRecord, "dek-2", &TWO);
+
+    let mut fx = Fx::new();
+    fx.files[1][0].entry_hash = "0".repeat(64);
+    fx.second_file_fails(NotOpened::NoKeyRecord, "dek-2", &TWO);
+
+    let mut fx = Fx::new();
+    let more = DecisionRecord {
+        session_id: Some("s".into()),
+        ..record_of("acme", DEK_CREATED_TOOL, "dek-2", &commitment(&fx))
+    };
+    replace(&mut fx, more);
+    fx.second_file_fails(NotOpened::NoKeyRecord, "dek-2", &TWO);
+
+    let mut fx = Fx::new();
+    let of_index = record_of("acme", INDEX_KEY_CREATED_TOOL, "dek-2", &commitment(&fx));
+    replace(&mut fx, of_index);
+    fx.second_file_fails(NotOpened::NoKeyRecord, "dek-2", &TWO);
+}
+
+/// A bundle made up whole: another key under the id, wrapped, with a commitment that fits it,
+/// and an entry sealed under it in the place of the real one. Only the record in the files
+/// says that it is not the key.
+#[test]
+fn a_bundle_whose_commitment_fits_its_own_key_only() {
+    let mut fx = Fx::new();
+    let (other, material) = SealingDek::generate("acme", "dek-2").unwrap();
+    let name = ("acme".into(), "dek-2".into(), KeyRowPurpose::Dek);
+    fx.kek.keys.insert(name, *material.expose());
+    fx.rows[2].commitment = other.commitment().to_string();
+    fx.deks[1] = other;
+    fx.files[1].truncate(1);
+    fx.seal(1, 1);
+    fx.seal(1, 1);
+    fx.second_file_fails(NotOpened::DoesNotMatch, "dek-2", &TWO);
+
+    // With the real commitment beside the other key, the key itself says it.
+    fx.rows[2].commitment = fx.commitment_in_files();
+    fx.kek.asked.borrow_mut().clear();
+    fx.second_file_fails(NotOpened::DoesNotMatch, "dek-2", &ALL);
+}
+
+impl Fx {
+    fn commitment_in_files(&self) -> String {
+        let info = self.files[1][0].record.encryption.as_ref().unwrap();
+        info.commitment.clone()
+    }
+}
+
+/// The index key is held to its record as the data key is.
+#[test]
+fn an_index_key_that_is_not_the_recorded_one() {
+    let mut fx = Fx::new();
+    let name = ("acme".into(), "ix-1".into(), KeyRowPurpose::Index);
+    fx.kek.keys.insert(name, [9; 32]);
+    let r = fx.open();
+    assert_eq!(r.opened, 0);
+    assert_eq!(r.not_opened.len(), 1);
+    assert_eq!(r.not_opened[0].class, NotOpened::DoesNotMatch);
+    assert_eq!(r.not_opened[0].first_key, "ix-1");
+}
+
+#[test]
+fn a_row_of_the_other_purpose_and_records_that_disagree() {
+    let mut fx = Fx::new();
+    fx.rows[2].purpose = KeyRowPurpose::Index;
+    fx.second_file_fails(NotOpened::DoesNotMatch, "dek-2", &TWO);
+
+    // The same record again is no harm; one that differs in anything is.
+    let mut fx = Fx::new();
+    let commitment = fx.rows[2].commitment.clone();
+    fx.clear(1, DEK_CREATED_TOOL, "dek-2", &commitment);
+    assert!(fx.open().ok);
+    fx.kek.asked.borrow_mut().clear();
+    let mut other = record_of("acme", DEK_CREATED_TOOL, "dek-2", &commitment);
+    let info = EncryptionInfo {
+        epoch: 2,
+        ..other.encryption.take().unwrap()
+    };
+    let subject = other.originating_subject.clone();
+    let other = key_record(DEK_CREATED_TOOL, info, &subject, Uuid::new_v4(), AT);
+    fx.push(1, of("acme", other));
+    fx.second_file_fails(NotOpened::DoesNotMatch, "dek-2", &TWO);
+}
+
+#[test]
+fn a_kek_that_refuses_is_not_one_that_is_away() {
+    let other_kek = KeyRefusal::OtherKek {
+        backend: "vault".into(),
+        reference: "x".into(),
+    };
+    for refusal in [KeyRefusal::NotUnwrapped, other_kek] {
+        let mut fx = Fx::new();
+        fx.kek.refuse.insert("dek-2".into(), refusal);
+        fx.second_file_fails(NotOpened::KekRefused, "dek-2", &ALL);
+    }
+    let mut fx = Fx::new();
+    let away = KeyRefusal::Unavailable;
+    fx.kek.refuse.insert("dek-2".into(), away.clone());
+    fx.second_file_fails(NotOpened::KeyServiceAway, "dek-2", &ALL);
+
+    // Away for the first key: no other key is asked for. A key that is refused does not stop
+    // the next one.
+    let mut fx = Fx::new();
+    fx.kek.refuse.insert("dek-1".into(), away);
+    let r = fx.open();
+    assert_eq!((r.opened, r.keys_asked), (0, 1), "{r:?}");
+    assert_eq!(r.not_opened.len(), 1);
+    assert_eq!(r.not_opened[0].class, NotOpened::KeyServiceAway);
+    let mut fx = Fx::new();
+    let refused = KeyRefusal::NotUnwrapped;
+    fx.kek.refuse.insert("dek-1".into(), refused);
+    let r = fx.open();
+    assert_eq!((r.opened, r.keys_asked), (2, 3), "{r:?}");
+    assert_eq!(r.not_opened[0].first_seq, 3);
+}
+
+#[test]
+fn the_calls_together_have_a_bound() {
+    let fx = Fx::new();
+    let r = fx.open_within(Duration::ZERO).unwrap();
+    assert_eq!((r.opened, r.keys_asked), (0, 0));
+    assert_eq!(r.not_opened[0].class, NotOpened::KeyServiceAway);
+    // Used up by the first call: the key it gave is not enough, and no other is asked for.
+    let fx = Fx::new();
+    fx.kek.slow.set(Duration::from_millis(60));
+    let r = fx.open_within(Duration::from_millis(50)).unwrap();
+    assert_eq!((r.opened, r.keys_asked), (0, 1), "{r:?}");
+}
+
+/// The keys are right and the entry is not: its ciphertext is another's, or the tags in its
+/// header were not made with the index key it names.
+#[test]
+fn an_entry_that_does_not_hold_what_its_header_says() {
+    let mut fx = Fx::new();
+    let (forged, _) = IndexKey::generate("acme", "ix-1").unwrap();
+    let envelope = fx.deks[1].seal_record(&forged, &call()).unwrap();
+    fx.push_envelope(1, envelope);
+    let r = fx.open();
+    assert_eq!((r.ok, r.sealed_entries, r.opened), (false, 5, 4), "{r:?}");
+    let want = NotOpenedEntries {
+        class: NotOpened::DoesNotOpen,
+        entries: 1,
+        first_seq: 8,
+        first_key: "dek-2".into(),
+    };
+    assert_eq!(r.not_opened, [want]);
+
+    let mut fx = Fx::new();
+    let [a, b] = [(); 2].map(|()| fx.deks[1].seal_record(&fx.index, &call()).unwrap());
+    let (mut mixed, b): (serde_json::Value, serde_json::Value) = (
+        serde_json::from_str(&a.to_json()).unwrap(),
+        serde_json::from_str(&b.to_json()).unwrap(),
+    );
+    for member in ["ct", "nonce"] {
+        mixed[member] = b[member].clone();
+    }
+    let text = String::from_utf8(attenuo_core::jcs::to_vec(&mixed).unwrap()).unwrap();
+    fx.push_envelope(1, RecordEnvelope::parse(&text).unwrap());
+    let r = fx.open();
+    assert_eq!((r.sealed_entries, r.opened), (5, 4), "{r:?}");
+    assert_eq!(r.not_opened[0].class, NotOpened::DoesNotOpen);
+}
+
+/// Several causes at once stay apart, each with the lowest seq of its own, whatever the order
+/// of the files.
+#[test]
+fn the_classes_are_counted_apart() {
+    let mut fx = Fx::new();
+    fx.kek
+        .refuse
+        .insert("dek-1".into(), KeyRefusal::NotUnwrapped);
+    fx.rows.retain(|r| r.id != "dek-2");
+    for turned in [false, true] {
+        if turned {
+            fx.files.reverse();
+        }
+        let r = fx.open();
+        assert_eq!((r.ok, r.opened), (false, 0));
+        let found: Vec<_> = r
+            .not_opened
+            .iter()
+            .map(|n| (n.class, n.entries, n.first_seq, n.first_key.as_str()))
+            .collect();
+        let want = [
+            (NotOpened::NotInBundle, 2, 6, "dek-2"),
+            (NotOpened::KekRefused, 2, 3, "dek-1"),
+        ];
+        assert_eq!(found, want);
+    }
+}
+
+#[test]
+fn a_bundle_of_another_log_is_an_error_before_any_key_is_asked_for() {
+    let fx = Fx::new();
+    let exports = fx.exports();
+    let refs: Vec<&Export> = exports.iter().collect();
+    let globex = TenantId::parse("globex").unwrap();
+    let of_globex = KeyBundle::new(globex, AT, fx.rows.clone()).unwrap();
+    let e = open_exports(&acme(), &refs, &of_globex, &fx.kek, LONG).unwrap_err();
+    assert!(matches!(e, WrongBundle::OtherTenant { .. }), "{e}");
+    assert!(e.to_string().contains("`globex`"), "{e}");
+    let mut rows = fx.rows.clone();
+    rows[1].id = "dek-8".into();
+    rows[2].id = "dek-9".into();
+    let of_another_store = KeyBundle::new(acme(), AT, rows).unwrap();
+    let e = open_exports(&acme(), &refs, &of_another_store, &fx.kek, LONG).unwrap_err();
+    assert_eq!(e, WrongBundle::NoKeyOfTheFiles { keys: 2 });
+    assert!(fx.kek.asked.borrow().is_empty());
+}

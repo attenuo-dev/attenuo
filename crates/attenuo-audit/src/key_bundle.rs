@@ -19,7 +19,7 @@
 //!
 //! **What a bundle proves: nothing.** It is not signed, and the rows it was made from are not
 //! in the hash chain. Its `commitment` says what the store's row says. A reader checks each key
-//! against the commitment in the tenant's audit chain.
+//! against the commitment in the tenant's audit chain ([`crate::open_check`]).
 //!
 //! The reader ([`KeyBundle::parse`]) is strict: a member twice, an unknown member, a key id
 //! twice, keys out of order, a row that is not of the stored form, base64 or a time written
