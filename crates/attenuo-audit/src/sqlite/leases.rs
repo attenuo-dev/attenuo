@@ -38,8 +38,8 @@ use crate::sealed_approvals::{
     Twins,
 };
 use crate::sealed_rows::{
-    open_subjects, revoke_until_stable, wanted, with_ready, with_user, Ready, Reason, StoreSealing,
-    StoredLease, StoredReason, StoredReasons, TenantValues, UserWrite, Wanted,
+    open_rows, open_subjects, revoke_until_stable, wanted, with_ready, with_user, Ready, Reason,
+    StoreSealing, StoredLease, StoredReason, StoredReasons, TenantValues, UserWrite, Wanted,
 };
 use crate::spans::{
     distinct_hashes, evictions, message_room, SpanHit, SpanKey, MAX_SEQS_PER_PROBE,
@@ -391,13 +391,33 @@ impl SqliteLeaseStore {
 
 impl LeaseTreeIn for SqliteLeaseStore {
     fn get(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
-        let stored = {
+        Ok(self.rows(tenant, &[lease])?.remove(lease))
+    }
+
+    fn rows(
+        &self,
+        tenant: &TenantId,
+        leases: &[&LeaseId],
+    ) -> Result<BTreeMap<LeaseId, LeaseRow>, AuditError> {
+        let mut stored = Vec::new();
+        {
             let conn = self.conn.lock()?;
-            stored_in(&conn, tenant.as_str(), lease)?
-        };
-        stored
-            .map(|s| s.open(lease, || self.values(tenant)))
-            .transpose()
+            for lease in leases {
+                if let Some(row) = stored_in(&conn, tenant.as_str(), lease)? {
+                    stored.push(((*lease).clone(), row));
+                }
+            }
+        }
+        open_rows(stored, || self.values(tenant))
+    }
+
+    fn expires_at(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+    ) -> Result<Option<OffsetDateTime>, AuditError> {
+        let conn = self.conn.lock()?;
+        Ok(get_in(&conn, tenant.as_str(), lease)?.map(|r| r.expires_at))
     }
 
     fn parents(
@@ -440,7 +460,7 @@ impl LeaseTreeIn for SqliteLeaseStore {
         let Some((mut tree, reasons)) = read else {
             return Ok(None);
         };
-        reasons.open_into(&mut tree, || self.values(tenant))?;
+        reasons.open_tree(&mut tree, || self.values(tenant))?;
         Ok(Some(tree))
     }
 }
@@ -951,6 +971,7 @@ fn subtree_in(
         ancestors,
         would_revoke: u64::try_from(would_revoke).unwrap_or(0),
         truncated,
+        keys_unavailable: false,
     };
     Ok(Some((tree, reasons)))
 }

@@ -175,9 +175,9 @@ pub(crate) fn read_ca_pem(path: &std::path::Path) -> Result<Vec<reqwest::Certifi
     ca_pem_certs(&read_ca_file(path)?)
 }
 
-/// Largest `ca_pem_path` file read: 1 MiB. The file adds roots to the built-in ones, so it
-/// needs only the private CAs, but a whole system bundle (about 250 KiB) still fits, so a
-/// file that worked before this limit keeps working.
+/// Largest `ca_pem_path` file read: 1 MiB. A file needs only the CAs of its own setting, but a
+/// whole system bundle (about 250 KiB) still fits, so a file that worked before this limit
+/// keeps working.
 pub(crate) const MAX_CA_FILE_BYTES: u64 = 1024 * 1024;
 
 /// The bytes of a `ca_pem_path` file: a regular file of at most [`MAX_CA_FILE_BYTES`],
@@ -191,8 +191,7 @@ fn read_ca_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
     let unreadable = |e: std::io::Error| format!("cannot read the file ({e})");
     let too_big = || {
         format!(
-            "the file is larger than {} MiB; list only the private CA certificates (the \
-             built-in web PKI roots are trusted already)",
+            "the file is larger than {} MiB; keep only the CA certificates this setting needs",
             MAX_CA_FILE_BYTES / (1024 * 1024)
         )
     };
@@ -404,28 +403,12 @@ pub(crate) fn check_fetch_url(url: &str) -> Result<(), String> {
     }
 }
 
-/// `err` and its causes, outermost first, joined by `: ` (for a failed fetch: `error sending
-/// request: client error (Connect): invalid peer certificate: UnknownIssuer`). A cause whose
-/// text the previous one already contains is left out, as some errors repeat their source.
+/// An error and its causes, outermost first, on one line.
 ///
 /// For the server log only: the HTTP answer to a failed fetch is the stable
 /// `jwks_unavailable` and never this text (SR-17). A key fetch sends no credential, so the
 /// causes of its failure carry none.
-pub(crate) fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
-    let mut out = err.to_string();
-    let mut last = out.clone();
-    let mut next = err.source();
-    while let Some(cause) = next {
-        let text = cause.to_string();
-        if !text.is_empty() && !last.contains(&text) {
-            out.push_str(": ");
-            out.push_str(&text);
-        }
-        last = text;
-        next = cause.source();
-    }
-    out
-}
+pub(crate) use attenuo_kms::net::error_chain;
 
 /// `url` as the fetch error names it: a password in its user info is replaced by `***`, so
 /// a `https://user:secret@host/jwks` cannot put the secret in the log.
@@ -1787,6 +1770,8 @@ mod tests {
         std::fs::write(&path, vec![b' '; limit + 1]).unwrap();
         let e = read_ca_pem(&path).unwrap_err();
         assert!(e.contains("larger than 1 MiB"), "{e}");
+        // Some settings trust the file's CAs and no built-in one: the text fits both.
+        assert!(!e.contains("built-in"), "{e}");
         let shared = reqwest::Client::new();
         let e = entry_client(&shared, Some(&path), Duration::from_secs(1)).unwrap_err();
         assert!(

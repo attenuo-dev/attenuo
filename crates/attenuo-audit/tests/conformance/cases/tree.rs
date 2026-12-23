@@ -43,6 +43,14 @@ pub fn rows_parents_and_subtrees(f: &dyn Factory) {
     );
     assert_eq!(t.get(&id("ghost")).unwrap(), None, "{name}");
 
+    let rows = t.rows(&[&id("a2"), &id("ghost"), &id("root")]).unwrap();
+    assert_eq!(rows.len(), 2, "{name}: unknown ids left out");
+    assert_eq!(rows[&id("a2")].parent, Some(id("a")), "{name}");
+    assert_eq!(rows[&id("root")].parent, None, "{name}");
+    assert!(t.rows(&[]).unwrap().is_empty(), "{name}");
+    assert_eq!(t.expires_at(&id("a2")).unwrap(), Some(exp), "{name}");
+    assert_eq!(t.expires_at(&id("ghost")).unwrap(), None, "{name}");
+
     let got = t.parents(&[&id("a2x"), &id("root"), &id("ghost")]).unwrap();
     let want = BTreeMap::from([(id("a2x"), Some(id("a2"))), (id("root"), None)]);
     assert_eq!(got, want, "{name}: unknown ids left out");
@@ -69,5 +77,16 @@ pub fn rows_parents_and_subtrees(f: &dyn Factory) {
     assert!(
         sub.nodes.iter().all(|n| n.row.revoked_at == Some(now)),
         "{name}"
+    );
+    assert!(!sub.keys_unavailable, "{name}");
+    let rows = t.rows(&[&id("a1"), &id("a2")]).unwrap();
+    for lease in ["a1", "a2"] {
+        let reason = rows[&id(lease)].revoke_reason.as_deref();
+        assert_eq!(reason, Some("x"), "{name}: {lease}");
+    }
+    assert_eq!(
+        t.expires_at(&id("a")).unwrap(),
+        Some(exp),
+        "{name}: revoked"
     );
 }

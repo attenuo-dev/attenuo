@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use attenuo_audit::seal::{SealError, TagField, MAX_SEALS_PER_DEK};
 use attenuo_audit::{KeyRowPurpose, KeyRowState, KeyRowsIn};
-use attenuo_kms::{CacheConfig, KeyPurpose, KeyWrapper, WrapContext, WrapErrorKind};
+use attenuo_kms::{CacheConfig, KeyPurpose, KeyWrapper, WrapContext, WrapErrorKind, RETRY_PAUSE};
 
 use super::ring::{KeyEvent, KeyRing, ReadyKeys, RingConfig, RingError, MAX_INDEX_CANDIDATES};
 use super::ring_tests::{
@@ -186,9 +186,10 @@ fn ready_keys_are_not_used_once_they_were_dropped_or_withdrawn() {
             calls,
             "{name}: a failed use asks for nothing"
         );
-        // Got ready again once the key service answers.
+        // Got ready again once the key service answers and the cache asks it again.
         fx.wrapper.fail_all(None);
         fx.wrapper.fail_tenant(ACME, None);
+        fx.clock.advance(RETRY_PAUSE);
         let again = ready(&fx, &ring);
         ring.seal_value_ready(&again, &cell(ACME), b"value")
             .unwrap();

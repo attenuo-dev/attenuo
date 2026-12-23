@@ -347,8 +347,9 @@ impl IntoResponse for ApiError {
 /// | storage, lock, encoding, `BindingConflict`, `HeldByOtherTenant`, `ChainNotServed`, `KeyOfAnotherChain`, `FormatGate`, `Tenancy`, `NoCheckpointSigner`, `Export`, `Jwks` | 500 | `server_error`, no detail (SR-43) |
 /// | `LeaderFenced`, `NotLeader`, `ReplicationRefused` (Postgres only: this node does not lead) | 503 | `temporarily_unavailable`, code `not_leader`, `Retry-After: 1` |
 /// | `RollbackDetected` (Postgres only: the database lost entries this node saw) | 503 | `temporarily_unavailable`, code `audit_rollback_detected`, `Retry-After: 1` |
-/// | `Sealing` of kind `Unavailable` (the keys of sealed values cannot be had now) | 503 | `temporarily_unavailable`, code `overloaded`, a fixed detail, `Retry-After: 1`; `[encryption]` gets a code of its own when it is turned on |
+/// | `Sealing` of kind `Unavailable` (the keys of sealed values cannot be had now) | 503 | `temporarily_unavailable`, code `encryption_key_unavailable`, a fixed detail, `Retry-After: 5` |
 /// | `Sealing` of another kind | 500 | `server_error`, no detail |
+/// | `RevokedInPart` (a revocation failed after it revoked leases, or may have) | as the error it holds | as that error; for a `Sealing` one the detail is [`REVOKED_IN_PART_DETAIL`] |
 ///
 /// A route whose answer depends on more than the variant keeps its own arm before falling back
 /// to this: `POST /token/renew` refuses a revoked or unknown own lease as `invalid_grant` with
@@ -478,8 +479,7 @@ impl From<attenuo_audit::AuditError> for ApiError {
             .with_description(crate::limits::OVERLOADED)
             .with_retry_after(1),
             // The keys of sealed values cannot be had now (ADR-0040): a later try may succeed.
-            // Nothing reaches this while `[encryption]` is refused at start, so it has no code
-            // of its own yet and takes the one that asks for a retry.
+            // Nothing reaches this while `[encryption]` is refused at start.
             E::Sealing {
                 kind: attenuo_audit::SealingFault::Unavailable,
                 detail,
@@ -490,8 +490,18 @@ impl From<attenuo_audit::AuditError> for ApiError {
                     "temporarily_unavailable",
                     SEALING_UNAVAILABLE_DETAIL,
                 )
-                .with_description(crate::limits::OVERLOADED)
-                .with_retry_after(1)
+                // The literal, as [`ENCRYPTION_KEY_UNAVAILABLE`], so the error-code scan of the
+                // tests sees it.
+                .with_code("encryption_key_unavailable")
+                .with_retry_after(KEY_RETRY_AFTER_SECONDS)
+            }
+            E::RevokedInPart(e) => {
+                let sealing = matches!(*e, E::Sealing { .. });
+                let mut answer = ApiError::from(*e);
+                if sealing {
+                    answer.detail = REVOKED_IN_PART_DETAIL.into();
+                }
+                answer
             }
             // Listed one by one so that a new variant needs a decision here.
             e @ (E::Database(_)
@@ -549,12 +559,49 @@ impl From<attenuo_audit::AuditError> for ApiError {
     }
 }
 
+/// `code` of an answer refused because a key of the sealed values the request needs cannot be
+/// had now (ADR-0040 section 4).
+pub const ENCRYPTION_KEY_UNAVAILABLE: &str = "encryption_key_unavailable";
+
+/// The `Retry-After` of `503 encryption_key_unavailable`. After a failed call the key service is
+/// left alone for [`attenuo_kms::RETRY_PAUSE`], and what needs a key is refused in that time
+/// without asking, so a client that waits this long finds the pause over.
+pub const KEY_RETRY_AFTER_SECONDS: u64 = attenuo_kms::RETRY_PAUSE.as_secs();
+
 /// The `detail` of the `503` sent while the keys of sealed values cannot be had: fixed. It does
 /// not say that nothing was changed: a token request has spent its single-use credential by
-/// then, and a revocation by user can have revoked some of the user's leases.
+/// then. A revocation by user has details of its own ([`REVOKED_NOTHING_DETAIL`],
+/// [`REVOKED_IN_PART_DETAIL`]).
 pub const SEALING_UNAVAILABLE_DETAIL: &str = "the keys of the stored values this request needs \
      cannot be used right now, so it was not completed; a single-use credential it sent may be \
-     used up, and a lease it revoked stays revoked; retry later";
+     used up; retry later";
+
+/// The `detail` of a revocation by user that failed for a key before it revoked anything: fixed.
+pub const REVOKED_NOTHING_DETAIL: &str = "no lease was revoked: a key that the user's leases \
+     are looked up by cannot be used; send the same call again once it can. A revocation by \
+     lease, chain or session needs no key";
+
+/// The `detail` of a revocation by user that failed for a key when it had revoked leases, or may
+/// have: fixed.
+pub const REVOKED_IN_PART_DETAIL: &str = "some of the user's leases may have been revoked, and \
+     those stay revoked; others may still be active: a key that the user's leases are looked up \
+     by cannot be used; send the same call again once it can (see the server log and the audit \
+     log for the leases revoked). A revocation by lease, chain or session needs no key";
+
+/// The answer to a revocation by `selector` that failed with `e`. By user, for a key, it says
+/// whether leases may have been revoked, whatever the status is.
+pub(crate) fn revocation_failed(
+    selector: &attenuo_audit::LeaseSelector,
+    e: attenuo_audit::AuditError,
+) -> ApiError {
+    let by_user = matches!(selector, attenuo_audit::LeaseSelector::Subject(_));
+    let nothing = by_user && matches!(e, attenuo_audit::AuditError::Sealing { .. });
+    let mut answer = ApiError::from(e);
+    if nothing {
+        answer.detail = REVOKED_NOTHING_DETAIL.into();
+    }
+    answer
+}
 
 /// The `detail` of `500 audit_signer_latched`: fixed, with no seq or row content (SR-43).
 pub const AUDIT_SIGNER_LATCHED_DETAIL: &str = "the audit checkpoint signer found an audit row \
@@ -1205,6 +1252,10 @@ mod tests {
                 kind: attenuo_audit::SealingFault::Refused,
                 detail: "hop_limits.limits: the envelope names key `dek-7`".into(),
             },
+            E::RevokedInPart(Box::new(E::Sealing {
+                kind: attenuo_audit::SealingFault::Refused,
+                detail: "index key `ix-7`".into(),
+            })),
         ]
     }
 
@@ -1247,18 +1298,64 @@ mod tests {
         out.debug_check();
         assert_eq!(out.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(out.code, "temporarily_unavailable");
-        assert_eq!(out.stable_code(), crate::limits::OVERLOADED);
+        assert_eq!(out.stable_code(), "encryption_key_unavailable");
         assert_eq!(out.detail, SEALING_UNAVAILABLE_DETAIL);
-        // A revocation by user can have changed something before it fails.
+        // A token request has spent its credential.
         assert!(!out.detail.contains("nothing was changed"));
         let resp = out.into_response();
-        assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "1");
+        assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "5");
         for kind in [F::Withdrawn, F::Refused] {
             let got = answer(kind);
             got.debug_check();
             assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR, "{kind:?}");
             assert_eq!(got.code, "server_error", "{kind:?}");
             assert_eq!(got.detail, INTERNAL_DETAIL, "{kind:?}");
+        }
+    }
+
+    /// A revocation by user that fails for a key says whether leases may have been revoked, under
+    /// the status of its kind. The cause stays in the log. Any other error is answered as ever.
+    #[test]
+    fn a_revocation_by_user_that_fails_for_a_key_says_what_was_revoked() {
+        use attenuo_audit::{AuditError as E, LeaseSelector, SealingFault as F};
+        let user = LeaseSelector::Subject("alice".into());
+        let run = LeaseSelector::Chain(attenuo_core::LeaseId("run".into()));
+        for (kind, status, code) in [
+            (
+                F::Unavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "encryption_key_unavailable",
+            ),
+            (
+                F::Withdrawn,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+            ),
+            (
+                F::Refused,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+            ),
+        ] {
+            let e = || E::Sealing {
+                kind,
+                detail: "index key `ix-7`".into(),
+            };
+            for (e, detail) in [
+                (e(), REVOKED_NOTHING_DETAIL),
+                (e().after_a_revocation(), REVOKED_IN_PART_DETAIL),
+            ] {
+                let got = revocation_failed(&user, e);
+                got.debug_check();
+                assert_eq!((got.status, got.stable_code()), (status, code), "{kind:?}");
+                assert_eq!(got.detail, detail, "{kind:?}");
+                assert!(got.detail.contains("send the same call again"));
+            }
+            assert_ne!(revocation_failed(&run, e()).detail, REVOKED_NOTHING_DETAIL);
+        }
+        let other = || E::Storage("the disk is full".into());
+        for e in [other(), other().after_a_revocation()] {
+            assert_eq!(revocation_failed(&user, e).detail, INTERNAL_DETAIL);
         }
     }
 
@@ -1336,6 +1433,9 @@ mod tests {
                 // A fault, but for `Unavailable`, a 503 to retry
                 // (`a_sealing_fault_is_a_503_only_while_the_keys_are_unavailable`).
                 E::Sealing { .. } => (39, true),
+                // As the error it holds, with a fixed detail for a key (below, and
+                // `a_revocation_by_user_that_fails_for_a_key_says_what_was_revoked`).
+                E::RevokedInPart(_) => (40, true),
             }
         }
         let all = one_of_each_audit_error();
@@ -1352,6 +1452,7 @@ mod tests {
             let latched = matches!(e, E::SignerLatched { .. });
             let unknown = matches!(e, E::OutcomeUnknown { .. });
             let single = matches!(e, E::SingleWriterLatched { .. });
+            let in_part = matches!(e, E::RevokedInPart(_));
             let not_leader = matches!(
                 e,
                 E::LeaderFenced { .. } | E::NotLeader { .. } | E::ReplicationRefused(_)
@@ -1378,6 +1479,12 @@ mod tests {
                 assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE, "{name}");
                 assert_eq!(got.stable_code(), crate::cluster::NOT_LEADER, "{name}");
                 assert_eq!(got.detail, crate::cluster::NOT_LEADER_DETAIL, "{name}");
+                continue;
+            }
+            if in_part {
+                assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR, "{name}");
+                assert_eq!(got.stable_code(), "server_error", "{name}");
+                assert_eq!(got.detail, REVOKED_IN_PART_DETAIL, "{name}");
                 continue;
             }
             if single {
@@ -1609,10 +1716,16 @@ mod tests {
                 "server_error",
                 None,
             ),
+            (
+                E::RevokedInPart(Box::new(E::Storage("the disk is full".into()))),
+                S::INTERNAL_SERVER_ERROR,
+                "server_error",
+                None,
+            ),
         ];
         // One case per variant (the `From` match lists them all, so a new one fails to compile
         // there first).
-        assert_eq!(cases.len(), 26);
+        assert_eq!(cases.len(), 27);
         for (e, status, code, detail) in cases {
             let name = format!("{e:?}");
             let got = ApiError::from(e);

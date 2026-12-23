@@ -1,8 +1,8 @@
 //! The whole server on a store whose values are sealed under a real key ring, with the fake
 //! key service and a chain of key records that is a map (`ring_tests.rs`): a gated call, its
 //! grant and its retry, the approval token, a revocation by user, the lease tree, both
-//! notifiers across a restart, and an outage of the key service. No config reaches this:
-//! `[encryption]` is refused at start.
+//! notifiers across a restart, an outage of the key service, and a server that gets its keys at
+//! a restart. No config reaches this: `[encryption]` is refused at start.
 //!
 //! The ring keeps its keys in the store that uses it, so the two would hold each other and the
 //! database would never close: the ring's side is a [`Weak`] here ([`KeysOf`]).
@@ -12,12 +12,12 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use attenuo_audit::seal::SEALED_VALUE_V1;
-use attenuo_audit::value_seal::{TenantSealer, ValueSealing};
+use attenuo_audit::value_seal::{TenantSealer, ValueSealing, REASON_KEY_UNAVAILABLE};
 use attenuo_audit::{
     AuditError, KeyRow, KeyRowsIn, NewNotice, ServerStore, SetValuesSealed, SqliteLeaseStore,
 };
 use attenuo_core::{ManualClock, TenantId};
-use attenuo_kms::{CacheConfig, KeyCache, WrapErrorKind};
+use attenuo_kms::{CacheConfig, KeyCache, WrapErrorKind, RETRY_PAUSE};
 use attenuo_proxy::testing::{spawn_router, FakeMcpServer, Spawned};
 use attenuo_proxy::UpstreamConfig;
 use axum::body::Bytes;
@@ -144,12 +144,26 @@ impl ValueSealing for Rings {
     }
 }
 
+/// How the next store a [`Deployment`] opens keeps its values.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Values {
+    /// Clear: the server has no keys.
+    Clear,
+    /// Sealed from now on, and the clear ones of before are still read.
+    SealedFromNow,
+    /// Sealed, all of them.
+    #[default]
+    Sealed,
+}
+
 /// What outlives a process: the key service, the chain and the time.
 #[derive(Clone, Default)]
 pub(crate) struct Deployment {
     kek: Arc<Kek>,
     chain: Arc<Chain>,
+    /// The key ring's clock, not the server's.
     clock: Arc<attenuo_kms::testing::ManualClock>,
+    values: Values,
 }
 
 impl Deployment {
@@ -160,14 +174,19 @@ impl Deployment {
         self.clock.advance(Duration::from_secs(7 * 24 * 3600));
     }
 
-    /// The key service answers again.
+    /// The key service answers again, and is asked again: it is left alone for a while after a
+    /// failed call.
     pub(crate) fn find_the_keys(&self) {
         self.kek.fail_all(None);
-        self.clock.advance(Duration::from_secs(3600));
+        self.clock.advance(RETRY_PAUSE);
     }
 
-    /// Seal every value of the next lease store this thread opens, also the platform's.
+    /// Seal the values of the next lease store this thread opens, also the platform's, as `values`
+    /// says.
     pub(crate) fn seal_the_next_store(&self) {
+        if self.values == Values::Clear {
+            return;
+        }
         let deployment = self.clone();
         let share = move |store: SqliteLeaseStore, platform: TenantId| -> Arc<dyn ServerStore> {
             let keys = Arc::new(KeysOf::default());
@@ -179,10 +198,10 @@ impl Deployment {
                 deployment,
                 sealers: Mutex::default(),
             };
+            let all =
+                (rings.deployment.values == Values::Sealed).then_some(OffsetDateTime::UNIX_EPOCH);
             for t in [&TenantId::default_tenant(), &platform] {
-                store
-                    .set_values_sealed_at_for_tests(t, Some(OffsetDateTime::UNIX_EPOCH))
-                    .unwrap();
+                store.set_values_sealed_at_for_tests(t, all).unwrap();
             }
             let store = Arc::new(store.with_value_sealing(Arc::new(rings)));
             keys.0.set(Arc::downgrade(&store)).unwrap();
@@ -195,6 +214,7 @@ impl Deployment {
 struct Server {
     http: Spawned,
     state: Arc<AppState>,
+    clock: Arc<ManualClock>,
     client: reqwest::Client,
     upstream: FakeMcpServer,
     _upstream: Spawned,
@@ -261,11 +281,13 @@ impl Server {
             cfg.approvals.notify = Some(approvals);
         }
         d.seal_the_next_store();
-        let (router, state) = crate::build_with_clock(&cfg, ManualClock::new()).unwrap();
+        let clock = ManualClock::new();
+        let (router, state) = crate::build_with_clock(&cfg, clock.clone()).unwrap();
         assert!(crate::state::SHARE_FOR_TESTS.take().is_none());
         Self {
             http: spawn_router(router).await.unwrap(),
             state,
+            clock,
             client: reqwest::Client::new(),
             upstream,
             _upstream: task,
@@ -366,6 +388,14 @@ impl Server {
         id.as_str().unwrap_or_else(|| panic!("{v}")).to_owned()
     }
 
+    /// The answer to a renewal of the token's lease.
+    async fn renew(&self, token: &str) -> (StatusCode, Value) {
+        let url = self.http.url("/token/renew");
+        let resp = self.client.post(url).bearer_auth(token).send().await;
+        let resp = resp.unwrap();
+        (resp.status(), resp.json().await.unwrap_or(Value::Null))
+    }
+
     async fn grant(&self, id: &str) -> Value {
         let path = format!("/admin/approvals/{id}");
         let (status, v) = self.admin(&path, Some(json!({"decision": "grant"}))).await;
@@ -377,6 +407,12 @@ impl Server {
     fn stored(&self, sql: &str) -> String {
         let db = rusqlite::Connection::open(Self::database(&self.dir)).unwrap();
         db.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// Run `sql` in the server's database, as another process would.
+    fn change(&self, sql: &str) -> usize {
+        let db = rusqlite::Connection::open(Self::database(&self.dir)).unwrap();
+        db.execute(sql, []).unwrap()
     }
 }
 
@@ -526,7 +562,8 @@ async fn both_notifiers_deliver_sealed_notices_across_a_restart() {
 
 /// With the key service gone, or its key disabled, and the keys out of the cache, calls with no
 /// approval are decided and a lease is revoked. What needs a key is refused and stores nothing:
-/// for now while the service is gone, and as a fault of the server for a withdrawn key.
+/// for now while the service is gone, and as a fault of the server for a withdrawn key. A
+/// revocation by user says in both cases that no lease was revoked.
 #[tokio::test]
 async fn an_outage_of_the_key_service_stops_only_what_needs_a_key() {
     for (fault, refused) in [
@@ -555,9 +592,15 @@ async fn what_an_outage_stops(fault: WrapErrorKind, refused: (StatusCode, &str))
     let (token, lease) = s.root("alice").await;
     let id = s.gated(&token, "alice/site").await;
     d.lose_the_keys(fault);
-    let is_refused = |(status, v): (StatusCode, Value)| {
-        assert_eq!((status, v["detail"].as_str().unwrap()), refused, "{v}");
+    let code = match refused.0 {
+        StatusCode::SERVICE_UNAVAILABLE => "encryption_key_unavailable",
+        _ => "server_error",
     };
+    let is_refused_as = |(status, v): (StatusCode, Value), detail: &str| {
+        assert_eq!((status, v["detail"].as_str().unwrap()), (refused.0, detail));
+        assert_eq!(v["code"], code, "{v}");
+    };
+    let is_refused = |answer| is_refused_as(answer, refused.1);
 
     let read = json!({"name": "read_web", "arguments": {"repo": "x"}});
     let v = s.call(&token, read).await;
@@ -574,14 +617,233 @@ async fn what_an_outage_stops(fault: WrapErrorKind, refused: (StatusCode, &str))
     let leases = s.stored("SELECT CAST(count(*) AS TEXT) FROM leases");
     assert_eq!(leases, "1", "a lease of a refused token is stored");
     let user = json!({"user": "alice"});
-    is_refused(s.admin("/admin/leases/revoke", Some(user)).await);
+    let nothing = crate::error::REVOKED_NOTHING_DETAIL;
+    let revoke = "/admin/leases/revoke";
+    is_refused_as(s.admin(revoke, Some(user.clone())).await, nothing);
+    let preview = "/admin/leases/revoke?preview=true";
+    is_refused_as(s.admin(preview, Some(user.clone())).await, nothing);
+    let request = s.client.post(s.http.url(revoke)).bearer_auth(&s.admin);
+    let headers = request.json(&user).send().await.unwrap().headers().clone();
+    let wait = headers.get("retry-after").map(|v| v.to_str().unwrap());
+    let unavailable = refused.0 == StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(wait, unavailable.then_some("5"));
     let (_, v) = s.admin(&format!("/admin/leases/{lease}"), None).await;
     assert_eq!(v["active"], true, "{v}");
     assert_eq!(s.stored(records), before, "a refused change has a record");
+    // The tree is shown without what is sealed in it, also when no reason is.
+    d.clock.advance(RETRY_PAUSE);
+    let asked = d.kek.calls();
+    let (status, v) = s.admin(&format!("/admin/leases/{lease}/tree"), None).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["keys_unavailable"], true, "{v}");
+    assert_eq!(v["nodes"][0]["active"], true, "{v}");
+    assert_eq!(v["nodes"][0]["subject"], Value::Null, "{v}");
+    assert_eq!(d.kek.calls() - asked, 1);
     let path = format!("/admin/leases/{lease}/revoke");
     let (status, v) = s.admin(&path, Some(json!({"reason": "left"}))).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     let reason = s.stored("SELECT coalesce(revoke_reason, 'none') FROM leases");
     assert_eq!(reason, "none");
+    s.stop().await;
+}
+
+/// While the key of a stored reason cannot be used, every view of a revoked lease still says
+/// that it is revoked, with a fixed text in place of the reason, and asks for a key once. Once
+/// the key is back the reason is shown.
+#[tokio::test]
+async fn a_revoked_lease_is_shown_while_its_reason_cannot_be_opened() {
+    for fault in [WrapErrorKind::Unavailable, WrapErrorKind::KeyDisabled] {
+        revoked_leases_are_shown(fault).await;
+    }
+}
+
+async fn revoked_leases_are_shown(fault: WrapErrorKind) {
+    let d = Deployment::default();
+    let s = Server::start(&d, tempfile::tempdir().unwrap(), None).await;
+    let (token, lease) = s.root("alice").await;
+    s.root("alice").await;
+    let body = json!({"user": "alice", "reason": "laptop stolen"});
+    let (status, v) = s.admin("/admin/leases/revoke", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["revoked_count"], 2, "{v}");
+    let seq = s.stored("SELECT CAST(max(seq) AS TEXT) FROM audit");
+    let one = format!("/admin/leases/{lease}");
+    let tree = format!("{one}/tree");
+    let entry = format!("/admin/audit/entries/{seq}");
+
+    let shown = async |reason: &str, asked: u64| {
+        for path in [&one, &tree, &entry] {
+            d.clock.advance(RETRY_PAUSE);
+            let before = d.kek.calls();
+            let (status, v) = s.admin(path, None).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {v}");
+            assert_eq!(d.kek.calls() - before, asked, "{path}");
+            let leases = match v.get("nodes").or_else(|| v.get("lease_states")) {
+                Some(l) => l.as_array().unwrap().clone(),
+                None => vec![v.clone()],
+            };
+            assert_eq!(leases.len(), if *path == entry { 2 } else { 1 }, "{v}");
+            for l in &leases {
+                assert_eq!(l["active"], false, "{path}: {v}");
+                assert!(l["revoked_at"].is_string(), "{path}: {v}");
+                assert_eq!(l["revoke_reason"], reason, "{path}: {v}");
+            }
+            if *path == tree {
+                let missing = (asked > 0).then_some(json!(true));
+                assert_eq!(v.get("keys_unavailable"), missing.as_ref(), "{v}");
+                let subject = (asked == 0).then_some("alice");
+                assert_eq!(leases[0]["subject"].as_str(), subject, "{v}");
+            }
+        }
+    };
+    let is_revoked = async || {
+        let (status, v) = s.renew(&token).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["code"], "lease_revoked", "{v}");
+    };
+    // The first read may load an index key.
+    s.admin(&tree, None).await;
+    shown("laptop stolen", 0).await;
+    d.lose_the_keys(fault);
+    shown(REASON_KEY_UNAVAILABLE, 1).await;
+    is_revoked().await;
+
+    d.find_the_keys();
+    s.admin(&tree, None).await;
+    shown("laptop stolen", 0).await;
+
+    // A reason that is not the lease's own is no key that is missing: the views refuse it. A
+    // renewal does not read it.
+    let moved = s.change(
+        "UPDATE leases SET revoke_reason =
+         (SELECT max(o.revoke_reason) FROM leases o WHERE o.id <> leases.id)",
+    );
+    assert_eq!(moved, 2);
+    for path in [&one, &tree, &entry] {
+        let (status, v) = s.admin(path, None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}: {v}");
+    }
+    is_revoked().await;
+    s.stop().await;
+}
+
+/// Approvals stored by a server without keys, with arguments that look like a sealed value or
+/// are a whole one, are content for the server that has keys: they are listed, granted and
+/// used, and the notifier tells of them and of their expiry.
+#[tokio::test]
+async fn clear_arguments_of_the_form_of_a_sealed_value_are_read_once_there_are_keys() {
+    let whole = {
+        let d = Deployment::default();
+        let s = Server::start(&d, tempfile::tempdir().unwrap(), None).await;
+        let (token, _) = s.root("alice").await;
+        s.gated(&token, "alice/site").await;
+        let sealed = s.stored("SELECT arguments FROM approvals");
+        assert!(sealed.contains(SEALED_VALUE_V1), "{sealed}");
+        s.stop().await;
+        serde_json::from_str::<Value>(&sealed).unwrap()
+    };
+    let forms = [json!({"sealed": "attenuo-sealed-x"}), whole];
+
+    let mut d = Deployment {
+        values: Values::Clear,
+        ..Deployment::default()
+    };
+    let closed = {
+        let (_, gone) = receiver().await;
+        gone.url("/hook")
+    };
+    let s = Server::start(&d, tempfile::tempdir().unwrap(), Some(&closed)).await;
+    let (alice, _) = s.root("alice").await;
+    let (bob, _) = s.root("bob").await;
+    let of = |form: &Value| json!({"name": "delete_repo", "arguments": form});
+    let mut asked = Vec::new();
+    for form in &forms {
+        for token in [&alice, &bob] {
+            let v = s.call(token, of(form)).await;
+            let id = v["error"]["data"]["approval_id"].as_str();
+            asked.push(id.unwrap_or_else(|| panic!("{v}")).to_owned());
+        }
+    }
+    let dir = s.stop().await;
+
+    d.values = Values::SealedFromNow;
+    let (got, hook) = receiver().await;
+    let s = Server::start(&d, dir, Some(&hook.url("/hook"))).await;
+    let stored = s.stored("SELECT group_concat(call_hash) FROM approvals");
+    assert!(
+        !stored.contains(attenuo_audit::seal::TAG_PREFIX),
+        "{stored}"
+    );
+    let (status, list) = s.admin("/admin/approvals", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    for id in &asked {
+        assert!(list.to_string().contains(id.as_str()), "{list}");
+    }
+    for (form, id) in forms.iter().zip([&asked[0], &asked[2]]) {
+        let (_, v) = s.admin(&format!("/admin/approvals/{id}"), None).await;
+        assert_eq!(&v["call"]["arguments"], form, "{v}");
+        s.grant(id).await;
+        let v = s.call(&alice, of(form)).await;
+        assert!(v.get("result").is_some(), "{v}");
+        let calls = s.upstream.recorded_calls();
+        assert_eq!(&calls.last().unwrap().params["arguments"], form);
+    }
+    // Past the end of the other two.
+    s.clock.advance(Duration::from_secs(24 * 3600));
+    let notifier = s.state.tenants().default_tenant();
+    notifier
+        .approval_notifier
+        .as_ref()
+        .unwrap()
+        .clock_advanced();
+    let told = |kind: &str| -> Vec<String> {
+        let got = got.lock().unwrap();
+        let of = got.iter().filter(|v| v["type"] == kind);
+        let mut ids: Vec<_> = of
+            .map(|v| v["approval_id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+    for _ in 0..500 {
+        if told("approval.expired").len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let sorted = |mut ids: Vec<String>| {
+        ids.sort();
+        ids
+    };
+    let left = vec![asked[1].clone(), asked[3].clone()];
+    assert_eq!(told("approval.expired"), sorted(left));
+    assert_eq!(told("approval.pending"), sorted(asked));
+    s.stop().await;
+}
+
+/// With no keys a revocation is not refused for the text of its reason: a text of the form of a
+/// sealed value is left out of the store.
+#[tokio::test]
+async fn a_revocation_without_keys_is_not_refused_for_its_reason() {
+    let d = Deployment {
+        values: Values::Clear,
+        ..Deployment::default()
+    };
+    let s = Server::start(&d, tempfile::tempdir().unwrap(), None).await;
+    let looks = json!({ "sealed": SEALED_VALUE_V1 }).to_string();
+    for by_lease in [true, false] {
+        let (_, lease) = s.root("alice").await;
+        let (path, body) = if by_lease {
+            let path = format!("/admin/leases/{lease}/revoke");
+            (path, json!({ "reason": looks }))
+        } else {
+            let path = "/admin/leases/revoke".to_owned();
+            (path, json!({ "user": "alice", "reason": looks }))
+        };
+        let (status, v) = s.admin(&path, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let (_, v) = s.admin(&format!("/admin/leases/{lease}"), None).await;
+        assert_eq!(v["active"], false, "{v}");
+    }
     s.stop().await;
 }

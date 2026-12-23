@@ -5,10 +5,10 @@
 //!
 //! # Key records before values
 //!
-//! No value is stored under a key the tenant's audit chain does not vouch for. A sealed audit
-//! record carries its keys' records in its own batch; a value is stored in another
-//! transaction, or another database, than the chain, so its keys' records are written first,
-//! through a [`KeyRecorder`]. [`RingSealer::prepare`] gives keys to seal with only once every
+//! No value is stored under a key the tenant's audit chain does not vouch for. A value
+//! is stored in another transaction, or another database, than the chain, so its keys' records
+//! are written first, through a [`KeyRecorder`]; the audit records take the same way
+//! (`record_sealer.rs`). [`RingSealer::prepare`] gives keys to seal with only once every
 //! record of theirs is in the chain. A recorder that fails confirms nothing: no value is
 //! sealed, and the next call hands the same records out again.
 //!
@@ -35,13 +35,13 @@ use zeroize::Zeroizing;
 
 use super::ring::{KeyRecord, KeyRing, ReadyKeys, RingError};
 
-/// Writes key records to a tenant's audit chain. The audit writer implements it (plan PR 7).
+/// Writes key records to a tenant's audit chain. [`super::chain_keys::ChainKeys`]
+/// implements it.
 pub trait KeyRecorder: Send + Sync {
     /// Append `records` to the chain of `tenant`, in their order (an index key's comes before
     /// the data key's), and return only once all of them are durable there. A record whose
-    /// key id the chain already holds is not appended again: the audit writer may have
-    /// written it with a sealed record meanwhile, and a call that failed may have written it
-    /// too.
+    /// key id the chain already holds is not appended again: a call that failed may have
+    /// written it.
     ///
     /// It is called with no lock of the store or the ring held and no transaction open, so it
     /// may use both. It must not call [`RingSealer::prepare`] of the same sealer, which waits
@@ -55,7 +55,7 @@ pub trait KeyRecorder: Send + Sync {
 
 /// [`TenantSealer`] over a tenant's [`KeyRing`]. See the module docs.
 pub struct RingSealer {
-    ring: Arc<KeyRing>,
+    pub(super) ring: Arc<KeyRing>,
     recorder: Arc<dyn KeyRecorder>,
     /// Held while key records are written, so that two operations that find the same records
     /// pending write them once.
@@ -80,11 +80,34 @@ impl RingSealer {
         }
     }
 
-    fn ready(&self, keys: ReadyKeys) -> Arc<dyn ReadySealer> {
-        Arc::new(ReadyRing {
-            ring: self.ring.clone(),
-            keys,
-        })
+    /// Get the keys of one operation ready, their records in the chain (the module docs).
+    ///
+    /// # Errors
+    ///
+    /// As [`TenantSealer::prepare`].
+    pub(super) fn ready_keys(&self) -> Result<ReadyKeys, AuditError> {
+        const WHAT: &str = "the keys to seal with";
+        let (keys, pending) = self
+            .ring
+            .prepare_values()
+            .map_err(|e| self.fault(WHAT, e))?;
+        if pending.is_empty() {
+            return Ok(keys);
+        }
+        let _recording = self
+            .recording
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Asked again under the lock: another operation may have written them meanwhile.
+        let (keys, pending) = self
+            .ring
+            .prepare_values()
+            .map_err(|e| self.fault(WHAT, e))?;
+        if !pending.is_empty() {
+            self.recorder.record(self.ring.tenant(), &pending)?;
+            self.ring.confirm_recorded(&pending);
+        }
+        Ok(keys)
     }
 
     fn fault(&self, what: impl fmt::Display, e: RingError) -> AuditError {
@@ -104,7 +127,7 @@ fn column(cell: &Cell<'_>) -> String {
 }
 
 /// The store's error for `e`, met while doing `what` for `tenant`. See the module docs.
-fn fault(tenant: &TenantId, what: impl fmt::Display, e: RingError) -> AuditError {
+pub(super) fn fault(tenant: &TenantId, what: impl fmt::Display, e: RingError) -> AuditError {
     let (kind, why) = match e {
         RingError::Store(e) => return e,
         RingError::Unavailable(e) => {
@@ -134,28 +157,10 @@ impl TenantSealer for RingSealer {
     }
 
     fn prepare(&self) -> Result<Arc<dyn ReadySealer>, AuditError> {
-        const WHAT: &str = "the keys to seal with";
-        let (keys, pending) = self
-            .ring
-            .prepare_values()
-            .map_err(|e| self.fault(WHAT, e))?;
-        if pending.is_empty() {
-            return Ok(self.ready(keys));
-        }
-        let _recording = self
-            .recording
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        // Asked again under the lock: another operation may have written them meanwhile.
-        let (keys, pending) = self
-            .ring
-            .prepare_values()
-            .map_err(|e| self.fault(WHAT, e))?;
-        if !pending.is_empty() {
-            self.recorder.record(self.ring.tenant(), &pending)?;
-            self.ring.confirm_recorded(&pending);
-        }
-        Ok(self.ready(keys))
+        Ok(Arc::new(ReadyRing {
+            ring: self.ring.clone(),
+            keys: self.ready_keys()?,
+        }))
     }
 
     fn open(&self, cell: &Cell<'_>, text: &str) -> Result<Zeroizing<Vec<u8>>, AuditError> {

@@ -138,6 +138,7 @@ pub(crate) mod digest;
 mod enable;
 mod export_cursor;
 pub(crate) mod import;
+mod key_records;
 mod key_rows;
 mod leases;
 mod liveness;
@@ -1233,7 +1234,11 @@ impl Writer for PostgresLeaseStore {
 /// section 8). Each tenant may hold at most half the pool (at least 1), and all of them
 /// together at most the pool less one eighth of it (at least 1), so one tenant's flood leaves
 /// connections to the others, and all tenants' floods leave some to the default tenant and the
-/// platform's own work. A place is taken before a connection of the pool. A call that finds
+/// platform's own work together. Those two have no bound here and are not counted: a call of the
+/// default tenant or of the platform chain, and the platform's work on a tenant's chain
+/// ([`crate::chain_share::platform_work`], among it the key steps of tenants' keys reloads),
+/// takes a connection of the pool and no place. So the default tenant's load can still fill the
+/// pool, and the platform's own work then waits for it up to the checkout timeout. A place is taken before a connection of the pool. A call that finds
 /// the bound reached waits for a place a short while ([`TenantConns::wait`]: 250 ms, or the
 /// pool's checkout timeout when that is shorter), holding no connection, then is refused
 /// ([`crate::chain_share::CONNECTIONS_FULL`]). A place is given back by a guard ([`ConnSlot`])
@@ -1243,8 +1248,9 @@ impl Writer for PostgresLeaseStore {
 /// the record of a delivery, a tenant's notices, a tenant's export) does not take the tenant's places: each kind has one connection
 /// of its own, for every tenant in turn, and waits for it up to the checkout timeout. The
 /// tenants and the jobs together never hold more than the pool less one connection
-/// ([`TenantConns::outside_default`]), so the default tenant and the platform always keep at
-/// least one, also while every kind of job runs during a flood. With a pool of 16 or more,
+/// ([`TenantConns::outside_default`]), so they always leave at least one to the default
+/// tenant and the platform's own work, which share it, also while every kind of job runs during
+/// a flood. With a pool of 16 or more,
 /// one connection beyond the tenants' total is always left to the jobs; with a smaller pool a
 /// job may wait for a tenant's connection to come back, and the reverse: on a pool of 4 the
 /// tenants and the jobs together hold at most 3, so while three kinds of job hold their
@@ -1427,6 +1433,14 @@ impl Drop for ConnSlot<'_> {
         drop(held);
         self.conns.freed.notify_all();
     }
+}
+
+/// Tests: one place of a tenant, held ([`PostgresLeaseStore::hold_tenant_connections`]).
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct TenantConnectionHold<'a> {
+    _slot: ConnSlot<'a>,
 }
 
 /// Tests: a background job's connection, held ([`PostgresLeaseStore::hold_job_connections`]).
@@ -1844,6 +1858,11 @@ impl PostgresLeaseStore {
         if tenant.is_default() || tenant.is_platform() {
             return Ok(None);
         }
+        // Nor does the platform's own work on a tenant's chain: the step that gives it its
+        // keys must not wait on the tenants' load.
+        if crate::chain_share::is_platform_work() {
+            return Ok(None);
+        }
         match current_job() {
             Some(job) => self.tenant_conns.take_job(job).map(Some),
             None => self.tenant_conns.take(tenant).map(Some),
@@ -1877,6 +1896,16 @@ impl PostgresLeaseStore {
                     _slot: slot,
                 })
             })
+            .collect()
+    }
+
+    /// Tests: take every place `tenant` can still get among the tenants' connections, held
+    /// until dropped: as many calls of that tenant that wait on the database.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn hold_tenant_connections(&self, tenant: &TenantId) -> Vec<TenantConnectionHold<'_>> {
+        std::iter::from_fn(|| self.tenant_conns.take(tenant).ok())
+            .map(|slot| TenantConnectionHold { _slot: slot })
             .collect()
     }
 

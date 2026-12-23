@@ -181,6 +181,7 @@ on_both!(
     no_content_is_stored_in_clear,
     a_sealed_looking_text_is_stored_nowhere_without_keys,
     arguments_of_the_form_of_a_sealed_value_are_read_without_keys,
+    a_clear_approval_is_told_by_its_call_hash_once_there_are_keys,
 );
 
 /// Each column is sealed, answers its content, and refuses the value of another row, of
@@ -217,15 +218,22 @@ fn a_value_opens_in_its_own_cell_only(f: &dyn Factory) {
     }
 }
 
-/// A value or a tag with one character changed, and a value with its start cut off, are errors: neither is
-/// read as clear text, also while clear values are still read.
+/// A value or a tag with one character changed, and a value with its start cut off, are errors:
+/// neither is read as clear text, also while clear values are still read. In that time a call
+/// hash that no longer has the form of a tag says that the arguments beside it are clear.
 fn a_changed_value_or_tag_is_refused(f: &dyn Factory) {
     let bed = written(f);
     for c in columns() {
         let own = cell(&bed, &c, A).unwrap();
         // The last letter or digit is inside the ciphertext, or the tag.
         let at = own.rfind(|ch: char| ch.is_ascii_alphanumeric()).unwrap() - 2;
-        let flip = if &own[at..=at] == "A" { "B" } else { "A" };
+        let flip = match (c.holds, &own[at..=at]) {
+            // Still of the form of a tag.
+            (Holds::Tag, "0") => "1",
+            (Holds::Tag, _) => "0",
+            (_, "A") => "B",
+            _ => "A",
+        };
         let mut changed = own.clone();
         changed.replace_range(at..=at, flip);
         let mut broken = vec![changed];
@@ -236,6 +244,13 @@ fn a_changed_value_or_tag_is_refused(f: &dyn Factory) {
             set(&bed, &c, A, &text);
             let got = read(&bed.db, &c, A);
             assert!(is_refused(&got), "{c} as {text}: {got:?}");
+        }
+        if c.column == "call_hash" {
+            let sealed = cell(&bed, &columns()[0], A).unwrap();
+            set(&bed, &c, A, "not-a-tag");
+            let a = bed.db.leases.approval(&A.approval().id).unwrap().unwrap();
+            let text: serde_json::Value = serde_json::from_str(&sealed).unwrap();
+            assert_eq!((a.call_hash.as_str(), a.arguments), ("not-a-tag", text));
         }
         set(&bed, &c, A, &own);
     }
@@ -397,6 +412,57 @@ fn arguments_of_the_form_of_a_sealed_value_are_read_without_keys(f: &dyn Factory
             matches!(&taken, attenuo_audit::ApprovalTake::Consumed(t) if t.arguments == want.arguments),
             "{taken:?}"
         );
+    }
+}
+
+/// An approval stored before its tenant had keys is clear whatever its arguments look like, also
+/// a whole envelope of the tenant's own: its call hash says so. It is listed with the others,
+/// joined, decided and used after the tenant has keys, until every value is sealed.
+fn a_clear_approval_is_told_by_its_call_hash_once_there_are_keys(f: &dyn Factory) {
+    for own_envelope in [false, true] {
+        let bed = Bed::new(f);
+        A.issue(&bed.db);
+        B.issue(&bed.db);
+        let store = &bed.db.leases;
+        assert!(store.create_approval(&B.approval()).unwrap().1);
+        let like = if own_envelope {
+            cell(&bed, &columns()[0], B).unwrap()
+        } else {
+            r#"{"sealed":"attenuo-sealed-x"}"#.to_owned()
+        };
+        let mut a = A.approval();
+        a.arguments = serde_json::from_str(&like).unwrap();
+        let before = f.open_unsealed(&bed.db);
+        assert!(before.leases.create_approval(&a).unwrap().1);
+        assert_eq!(cell(&bed, &columns()[0], A).as_deref(), Some(&*like));
+
+        let listed = |list: Vec<attenuo_audit::Approval>| {
+            assert_eq!(list.len(), 2);
+            let got = list.iter().find(|x| x.id == a.id).expect("it is listed");
+            assert_eq!(got.arguments, a.arguments);
+        };
+        listed(store.pending_approvals(10).unwrap());
+        let page = store.approvals(None, None, None, 10).unwrap();
+        listed(page.into_iter().map(|(_, a)| a).collect());
+        assert_eq!(store.approval(&a.id).unwrap().as_ref(), Some(&a));
+        let mut again = a.clone();
+        again.id = "00000000-0000-4000-8000-000000000009".into();
+        assert_eq!(store.create_approval(&again).unwrap(), (a.clone(), false));
+        let decided = store.decide_approval(&a.id, true, &A.approver(), t0());
+        assert_eq!(decided.unwrap().arguments, a.arguments);
+        let granted = attenuo_audit::ApprovalState::Granted;
+        let found = store.approvals_for_call(&A.root(), &a.call_hash, granted);
+        assert_eq!(found.unwrap()[0].arguments, a.arguments);
+        let taken = A.take(&bed.db).unwrap();
+        assert!(
+            matches!(&taken, attenuo_audit::ApprovalTake::Consumed(t) if t.arguments == a.arguments),
+            "{taken:?}"
+        );
+
+        bed.all_sealed();
+        let sealed = f.open_second(&bed.db);
+        assert!(is_refused(&sealed.leases.approval(&a.id)));
+        assert!(sealed.leases.approval(&B.approval().id).unwrap().is_some());
     }
 }
 

@@ -84,7 +84,8 @@ pub trait AuditLog: AuditSink {
     /// and any record past the slack, fails as with [`AuditSink::append`]. Only the server's
     /// admin routes of those
     /// actions call this: nothing an agent or an unauthenticated caller can cause may use the
-    /// slack.
+    /// slack, but for the record of an encrypted tenant's key taken into use, which the store
+    /// appends itself ([`crate::record_seal`]).
     ///
     /// # Errors
     ///
@@ -810,6 +811,15 @@ impl dyn AuditStore {
             .downcast_ref::<crate::PostgresAudit>()
             .expect("the hook is the Postgres audit store's")
             .fail_next_chain_trusts(n);
+    }
+
+    /// Tests: the Postgres audit store behind the trait object, for its own hooks. Panics
+    /// when the store is another.
+    #[cfg(feature = "postgres")]
+    pub fn postgres(&self) -> &crate::PostgresAudit {
+        self.as_any()
+            .downcast_ref::<crate::PostgresAudit>()
+            .expect("the hooks are the Postgres audit store's")
     }
 
     /// Tests: [`SqliteAudit::fail_prune_at_step`].

@@ -109,9 +109,23 @@ pub(crate) type KeysOf<'a> =
     &'a dyn Fn(&TenantSpec) -> Result<attenuo_audit::CheckpointKeys, String>;
 
 /// Write the two records of a confirmed reuse of a name (the tenant's chain, then the
-/// platform's records, one id), with the counts and their digest: the id, or why not.
-pub(crate) type ReuseRecords<'a> =
-    &'a dyn Fn(&TenantId, &NameCounts, &str) -> Result<String, String>;
+/// platform's records, one id), with the counts and their digest, for a tenant whose own keys
+/// are the ones given: the id, or why not.
+pub(crate) type ReuseRecords<'a> = &'a dyn Fn(
+    &TenantId,
+    &NameCounts,
+    &str,
+    &attenuo_audit::CheckpointKeys,
+) -> Result<String, NotRecorded>;
+
+/// Why the records of a reuse were not written.
+pub(crate) enum NotRecorded {
+    /// The import of the name's old chain does not agree with its import marker, or could not
+    /// be read: that name is refused, and its chain takes no record.
+    Import(crate::tenancy::imports::NoRecord),
+    /// Any other cause: the whole reload is refused.
+    Failed(String),
+}
 
 /// The guard's inputs.
 pub(crate) struct Guard<'a> {
@@ -152,8 +166,15 @@ impl Guard<'_> {
     /// # Errors
     ///
     /// A read or a write of the store that failed: the caller refuses the start or the reload
-    /// (fail closed), since a name it could not check might be a retired one.
+    /// (fail closed), since a name it could not check might be a retired one. The calls are the
+    /// platform's own work ([`attenuo_audit::platform_work`]): a tenant at its bound of
+    /// connections does not refuse everyone the reload.
     pub(crate) fn run(&self, dirs: &[Dir<'_>]) -> Result<Verdict, String> {
+        attenuo_audit::platform_work(|| self.check(dirs))
+    }
+
+    /// [`run`](Self::run), on the thread as it is.
+    fn check(&self, dirs: &[Dir<'_>]) -> Result<Verdict, String> {
         let rows: BTreeMap<String, attenuo_audit::TenantName> = self
             .audit
             .tenant_names()
@@ -388,17 +409,46 @@ impl Guard<'_> {
                 dir.name
             )));
         };
-        if let Err(why) = (self.keys_of)(spec).and_then(|k| self.keys_verify(tenant, &k)) {
-            return Ok(Some(format!(
-                "tenant `{}`: {REUSE_KEYS}: the confirmation is current but the tenant's keys do \
-                 not verify the newest signed checkpoint or anchor of the name's old chain \
-                 ({why}); the key files under the name must still be the old chain's",
-                dir.name
-            )));
-        }
-        let record = reuse_records(tenant, &counts, &digest).map_err(|why| {
-            format!("the records of serving the name `{tenant}` again cannot be written: {why}")
-        })?;
+        let verified = (self.keys_of)(spec).and_then(|k| self.keys_verify(tenant, &k).map(|()| k));
+        let keys = match verified {
+            Ok(keys) => keys,
+            Err(why) => {
+                return Ok(Some(format!(
+                    "tenant `{}`: {REUSE_KEYS}: the confirmation is current but the tenant's \
+                     keys do not verify the newest signed checkpoint or anchor of the name's old \
+                     chain ({why}); the key files under the name must still be the old chain's",
+                    dir.name
+                )));
+            }
+        };
+        let record = match reuse_records(tenant, &counts, &digest, &keys) {
+            Ok(record) => record,
+            // Only this directory is refused: the import of one name keeps no other tenant
+            // from its reload.
+            Err(NotRecorded::Import(why)) if why.retry => {
+                return Ok(Some(format!(
+                    "tenant `{}`: {}: the confirmation is current but the import of the name's \
+                     old chain could not be read or finished (the cause is in the server log), \
+                     so nothing is written in that chain and the name is not served; the next \
+                     tenants reload tries again",
+                    dir.name, why.code
+                )));
+            }
+            Err(NotRecorded::Import(crate::tenancy::imports::NoRecord { code, .. })) => {
+                return Ok(Some(format!(
+                    "tenant `{}`: {code}: the confirmation is current but the import of the \
+                     name's old chain does not agree with its import marker (what differs is in \
+                     the server log), so nothing is written in that chain and the name is not \
+                     served",
+                    dir.name
+                )));
+            }
+            Err(NotRecorded::Failed(why)) => {
+                return Err(format!(
+                    "the records of serving the name `{tenant}` again cannot be written: {why}"
+                ));
+            }
+        };
         self.audit
             .tenant_name_reuse(tenant, &record, self.now)
             .map_err(|e| format!("the name `{tenant}` cannot be served again: {e}"))?;
@@ -629,19 +679,8 @@ pub(crate) fn at_reload(
         .as_ref()
         .map(|t| t.reuse_names.clone())
         .unwrap_or_default();
-    let keys_of: KeysOf<'_> = &|spec| {
-        crate::tenancy::keys::read_key(
-            tenancy.key_source(),
-            tenancy.platform(),
-            spec,
-            &s.metrics,
-            crate::tenancy::keys::Missing::Fail,
-        )
-        .1
-        .map(|k| k.checkpoint_keys.clone())
-        .map_err(|e| e.code().to_owned())
-    };
-    let reuse_records: ReuseRecords<'_> = &|tenant, counts, digest| {
+    let keys_of: KeysOf<'_> = &|spec| own_keys_of(s, tenancy, spec).map_err(|e| e.why);
+    let reuse_records: ReuseRecords<'_> = &|tenant, counts, digest, keys| {
         let record = crate::routes::admin_record(
             who,
             TOOL_TENANT_NAME_REUSED,
@@ -652,13 +691,15 @@ pub(crate) fn at_reload(
             now,
         );
         let id = record.id.to_string();
-        let platform = crate::routes::platform_audit(s).map_err(|e| e.detail)?;
-        crate::tenancy::imports::finish_before_record(s, tenant, now);
+        let failed = NotRecorded::Failed;
+        let platform = crate::routes::platform_audit(s).map_err(|e| failed(e.detail))?;
+        crate::tenancy::imports::finish_before_record(s, tenant, &|| Ok(keys.clone()), now)
+            .map_err(NotRecorded::Import)?;
         let tenant_chain = s.stores_of(tenant.clone()).audit;
         attenuo_audit::AuditSink::append(&*tenant_chain, record.clone())
-            .map_err(|e| format!("the tenant's chain: {e}"))?;
+            .map_err(|e| failed(format!("the tenant's chain: {e}")))?;
         attenuo_audit::AuditSink::append(&*platform, record)
-            .map_err(|e| format!("the platform's records: {e}"))?;
+            .map_err(|e| failed(format!("the platform's records: {e}")))?;
         Ok(id)
     };
     let dirs = dirs_of(scan);
@@ -680,6 +721,35 @@ pub(crate) fn at_reload(
     })?;
     s.metrics.name_reuse_refused(verdict.refused.len());
     Ok(verdict)
+}
+
+/// The keys the files of `spec` give its tenant now, as a chain trusts them: read, never made
+/// and never put in force.
+///
+/// # Errors
+///
+/// The code of why they cannot be read, and whether that may pass.
+pub(super) fn own_keys_of(
+    s: &AppState,
+    tenancy: &crate::tenancy::Tenancy,
+    spec: &TenantSpec,
+) -> Result<attenuo_audit::CheckpointKeys, crate::tenancy::imports::KeysUnread> {
+    let source = tenancy.key_source();
+    crate::tenancy::keys::read_key(
+        source,
+        tenancy.platform(),
+        spec,
+        &s.metrics,
+        crate::tenancy::keys::Missing::Fail,
+    )
+    .1
+    .map(|k| k.checkpoint_keys.clone())
+    .map_err(|e| crate::tenancy::imports::KeysUnread {
+        why: e.code().to_owned(),
+        // The key is in Vault, and the config says where: what Vault answered may change.
+        retry: matches!(e, crate::tenancy::keys::KeyLoadError::Signer(_))
+            && source.vault_section(&spec.id).is_ok(),
+    })
 }
 
 /// `500 tenant_names_unavailable`.
@@ -729,7 +799,9 @@ struct RetireBody {
 /// reason of 1 to 500 characters with no control or invisible formatting character; `503
 /// not_leader`; `admin_action_not_audited` when a record cannot be written (nothing is
 /// retired, unless the store could not tell whether the record landed: then the name may be
-/// retired, and a `GET` of the tenants or the next reload shows it); `500 tenant_names_unavailable` when the row cannot be read, or cannot be written
+/// retired, and a `GET` of the tenants or the next reload shows it), or when the tenant's import
+/// does not agree or cannot be read (`503` then: [`crate::tenancy::imports::finish_before_record`]);
+/// `500 tenant_names_unavailable` when the row cannot be read, or cannot be written
 /// after the records (on SQLite the next start or tenants reload retires it then).
 pub(crate) async fn retire(
     State(state): State<Arc<AppState>>,
@@ -765,7 +837,7 @@ pub(crate) async fn retire(
         .blocking(move |s| {
             let _reloading = reloading;
             s.leadership.may_change()?;
-            retire_under_lock(s, &who, &t, &reason, now)
+            retire_under_lock(s, &tenancy, &who, &t, &reason, now)
         })
         .await?;
     tracing::warn!(tenant = %tenant, "a tenant's name was retired");
@@ -779,6 +851,7 @@ pub(crate) async fn retire(
 /// [`retire`]'s checks and writes, under the tenants reload's lock.
 fn retire_under_lock(
     s: &AppState,
+    tenancy: &crate::tenancy::Tenancy,
     who: &AdminIdentity,
     tenant: &TenantId,
     reason: &str,
@@ -814,8 +887,36 @@ fn retire_under_lock(
         }
     }
     let platform = crate::routes::platform_audit(s)?;
-    // An imported tenant retired before it was ever served: its import records first.
-    crate::tenancy::imports::finish_before_record(s, tenant, now);
+    // An imported tenant retired before it was ever served: its import records first. One
+    // whose import does not agree with its marker, or cannot be judged or read, is not
+    // retired: its chain takes no record. An import whose record was pruned is judged under
+    // the keys of the tenant's directory; a tenant with no directory has none.
+    let own_keys = || {
+        let spec = s
+            .tenants()
+            .others()
+            .entries
+            .get(tenant.as_str())
+            .and_then(|e| e.spec.clone())
+            .ok_or_else(|| crate::tenancy::imports::KeysUnread {
+                why: "the tenant has no directory to read its keys from".into(),
+                retry: false,
+            })?;
+        own_keys_of(s, tenancy, &spec)
+    };
+    crate::tenancy::imports::finish_before_record(s, tenant, &own_keys, now).map_err(|why| {
+        let detail = format!("the import of tenant `{tenant}`: {}", why.code);
+        let e = if why.retry {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                detail,
+            )
+        } else {
+            ApiError::internal(detail)
+        };
+        crate::routes::not_audited(TOOL_TENANT_RETIRED, &e)
+    })?;
     let args = json!({"tenant": tenant.as_str(), "reason": reason});
     let id = uuid::Uuid::new_v4();
     let record = |decision: Decision, why: &str| {

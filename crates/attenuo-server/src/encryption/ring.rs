@@ -62,8 +62,8 @@
 //!   confirms that the record was written ([`KeyRing::confirm_recorded`]);
 //!   [`SealedRecord::batch`] puts the records before the envelope, so the commitment is in
 //!   the chain before the first entry sealed with the key. Seals that run before the
-//!   confirmation each carry the same record: the writer (plan PR 5) appends a key's record
-//!   once, by key id.
+//!   confirmation each carry the same record: the writer (`chain_keys.rs`) appends a key's
+//!   record once, by key id.
 //! - **Reading.** To open, a key is read from its row, the row's commitment is compared with
 //!   the commitment in the tenant's audit chain ([`ChainCommitments`]), the key is unwrapped
 //!   through the cache and checked against the chain's commitment again
@@ -111,8 +111,8 @@
 //! ([`KeyCache::unwrap`]: a hit within `cache_seconds`, otherwise a call to the KEK, which is
 //! how a withdrawal is found). When the handle is no longer current and the KEK gives the
 //! key back, the object is kept under the new handle; when the KEK cannot be reached, the
-//! object is kept within the bound and dropped past it (above). The timer drops every opened key whose handle is no longer
-//! current, with no call. The use itself runs inside [`KeyCache::with_current`], so the keys
+//! object is kept within the bound and dropped past it (above). The timer drops every opened
+//! key whose handle is no longer current, with no call. The use itself runs inside [`KeyCache::with_current`], so the keys
 //! cannot be withdrawn, reach their bound or be pushed out between that check and the seal
 //! or open. The closure is one seal or one open of one value: no I/O, and short, since every
 //! other use of the cache, for every tenant, waits for it. A key-class refusal of one of the
@@ -192,7 +192,8 @@ pub const MAX_INDEX_CANDIDATES: usize = 8;
 /// retired), refused or could not be reached to wrap one, or could not be reached for an index
 /// row or refused the ring's own keys in that search. A KEK that wraps but does not unwrap so
 /// costs at most one row and two calls per this time, not one of each per seal, and seals
-/// that wait to make a key behind a failed call answer at once. Meanwhile the ring answers the failure that started it.
+/// that wait to make a key behind a failed call answer at once. Meanwhile the ring answers
+/// the failure that started it.
 pub const MAKE_BACKOFF: Duration = Duration::from_secs(30);
 
 /// The node a ring runs on and its epoch, as key rows name them (`claimed_by`,
@@ -426,7 +427,7 @@ impl SealedRecord {
         &self.envelope
     }
 
-    /// What to append, in one batch and in this order: every key record, then the envelope.
+    /// What to append, in this order: every key record, then the envelope.
     pub fn batch(&self) -> Vec<BatchItem<'_>> {
         let mut out: Vec<BatchItem<'_>> = self.key_records.iter().map(BatchItem::Key).collect();
         out.push(BatchItem::Sealed(&self.envelope));
@@ -497,9 +498,10 @@ pub enum RingError {
     #[error("the tenant's key was withdrawn ({0})")]
     Withdrawn(WrapErrorKind),
     /// The KEK gave a key back, but it left the cache again before its use, in every attempt
-    /// the ring makes (one for a key read from its row, else two): other keys pushed it out, or the KEK
-    /// refused another key of the tenant, which drops them all from the cache. The ring keeps its own key, and a retry works once
-    /// no other key is refused at the same moment.
+    /// the ring makes (one for a key read from its row, else two): other keys pushed it out,
+    /// or the KEK refused another key of the tenant, which drops them all from the cache. The
+    /// ring keeps its own key, and a retry works once no other key is refused at the same
+    /// moment.
     #[error("a key left the cache before it could be used")]
     NotKept,
     /// The ring's keys were dropped ([`KeyRing::forget`], or a refusal of one of the ring's own
@@ -1222,10 +1224,13 @@ impl KeyRing {
     }
 
     /// Wrap `material` for `ctx`. A key-class refusal also drops the tenant's keys from the
-    /// cache, which a wrap does not reach otherwise.
+    /// cache, which a wrap does not reach otherwise. A good wrap shows that the key service
+    /// answers again, so the cache need not wait out its pause: the new key is asked for back
+    /// at once.
     fn wrap(&self, material: &KeyMaterial, ctx: &WrapContext) -> Result<Wrapped, RingError> {
         self.wrapper
             .wrap(material.expose(), ctx, self.deadline())
+            .inspect(|_| self.cache.service_answered(self.tenant.as_str()))
             .map_err(|e| {
                 if e.class().withdraws_keys() {
                     self.cache.forget_tenant(self.tenant.as_str());
@@ -1341,8 +1346,8 @@ impl KeyRing {
     }
 
     /// After the wrap of a new key: commit its row and unwrap the key again through the
-    /// cache with `build`, twice at most. When the key does not come back, its row is retired, since
-    /// nothing will use it, and a failure of the KEK holds back the next key for
+    /// cache with `build`, twice at most. When the key does not come back, its row is retired,
+    /// since nothing will use it, and a failure of the KEK holds back the next key for
     /// [`MAKE_BACKOFF`].
     fn commit_and_check<K>(
         &self,
@@ -1864,10 +1869,11 @@ impl KeyRing {
                 Ok(_) => {}
                 // The KEK out of reach ends the search and holds back the next search or key
                 // (seals queued behind this one answer at once); a store fault, a key that did
-                // not stay in the cache or a drop of all the keys ends it; a row whose key does not match is skipped. A row whose
-                // key is refused is skipped once the ring's own keys are given back (only
-                // that row was refused), or did not stay in the cache; a refusal of those, or a KEK that cannot be
-                // reached for them, ends the search.
+                // not stay in the cache or a drop of all the keys ends it; a row whose key does
+                // not match is skipped. A row whose key is refused is skipped once the ring's
+                // own keys are given back (only that row was refused), or did not stay in the
+                // cache; a refusal of those, or a KEK that cannot be reached for them, ends the
+                // search.
                 Err(e @ RingError::Unavailable(_)) => return Err(self.hold_back(e)),
                 Err(e @ (RingError::Store(_) | RingError::NotKept | RingError::Dropped)) => {
                     return Err(e)
@@ -1920,8 +1926,8 @@ impl KeyRing {
     }
 
     /// Seal `record` under the tenant's DEK and index key. The result carries the key
-    /// records that must be appended before the envelope, in the same batch
-    /// ([`SealedRecord::batch`]), until [`KeyRing::confirm_recorded`] says they are written.
+    /// records that must be in the chain before the envelope ([`SealedRecord::batch`] has
+    /// their order), until [`KeyRing::confirm_recorded`] says they are written.
     ///
     /// # Errors
     ///
@@ -2066,21 +2072,40 @@ impl KeyRing {
         }
     }
 
-    /// Run `f` while the key under `handle`, held by an operation that started at
-    /// `generation`, is current: in memory only.
+    /// Run `f` while the keys under `handles`, held by an operation that started at
+    /// `generation`, are current: in memory only.
     fn use_ready<R>(
         &self,
-        handle: &KeyHandle,
+        handles: &[&KeyHandle],
         generation: u64,
         f: impl FnOnce() -> R,
     ) -> Result<R, RingError> {
         self.cache
-            .with_current(&[handle], || (self.generation() == generation).then(f))
+            .with_current(handles, || (self.generation() == generation).then(f))
             .ok_or_else(|| match self.live(generation) {
                 Ok(()) => self.not_current(),
                 Err(dropped) => dropped,
             })?
             .ok_or(RingError::Dropped)
+    }
+
+    /// Seal `record` under the DEK and the index key of `ready`, from memory as
+    /// [`KeyRing::seal_value_ready`].
+    ///
+    /// # Errors
+    ///
+    /// As [`KeyRing::seal_value_ready`]; [`SealError::WrongTenant`] for a record of another
+    /// tenant.
+    pub fn seal_record_ready(
+        &self,
+        ready: &ReadyKeys,
+        record: &DecisionRecord,
+    ) -> Result<RecordEnvelope, RingError> {
+        let (dek, ix) = (&ready.dek.kept, &ready.ix.kept);
+        self.use_ready(&[&dek.handle(), &ix.handle()], ready.generation, || {
+            dek.key.seal_record(&ix.key, record)
+        })?
+        .map_err(RingError::Seal)
     }
 
     /// Seal `plaintext` for `cell` under the DEK of `ready`, from memory: no call to the KEK
@@ -2101,7 +2126,7 @@ impl KeyRing {
         plaintext: &[u8],
     ) -> Result<ValueEnvelope, RingError> {
         let dek = &ready.dek.kept;
-        self.use_ready(&dek.handle(), ready.generation, || {
+        self.use_ready(&[&dek.handle()], ready.generation, || {
             dek.key.seal_value(cell, plaintext)
         })?
         .map_err(RingError::Seal)
@@ -2120,7 +2145,9 @@ impl KeyRing {
         value: &str,
     ) -> Result<String, RingError> {
         let ix = &ready.ix.kept;
-        self.use_ready(&ix.handle(), ready.generation, || ix.key.tag(field, value))
+        self.use_ready(&[&ix.handle()], ready.generation, || {
+            ix.key.tag(field, value)
+        })
     }
 
     /// The tag of `value` for `field` under the index key `ix`, from the ring or its row, as
@@ -2194,7 +2221,7 @@ impl KeyRing {
             .collect()
     }
 
-    /// The caller wrote `records` (in a batch that committed): they are not handed out again.
+    /// The caller wrote `records` (durably): they are not handed out again.
     pub fn confirm_recorded(&self, records: &[KeyRecord]) {
         let mut st = self.state();
         for r in records {

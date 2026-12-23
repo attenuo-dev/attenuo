@@ -1,6 +1,7 @@
 //! Lookups by a value whose tags were made under several index keys, and the revocation of a
 //! user whose leases are issued while an index key is made.
 
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,7 @@ use attenuo_audit::{
 use attenuo_core::tenant::DEFAULT_TENANT;
 use attenuo_core::LeaseId;
 
-use super::{elsewhere, is_refused, is_unavailable, Bed, Mark};
+use super::{elsewhere, in_part, is_refused, is_unavailable, Bed, Mark};
 use crate::common::t0;
 use crate::factory::{Cap, Factory};
 use crate::logs::logged;
@@ -49,6 +50,7 @@ on_both!(
     a_lease_committed_before_or_during_the_revocations_transaction_is_not_missed,
     a_unit_that_misses_a_lease_of_the_user_says_so,
     a_revocation_that_cannot_finish_is_an_error,
+    a_revocation_by_user_looks_the_user_up_before_it_seals,
 );
 
 /// A process that does not know the newest index keys yet reads them before it answers that
@@ -223,10 +225,37 @@ fn a_lease_issued_under_a_new_key_during_a_revocation_is_revoked(f: &dyn Factory
     };
     A.issue(&bed.db);
     issue_at_read(&bed, 2);
+    let made = RefCell::new(Vec::new());
     let out = pending
-        .revoke_selected_recorded(&by_user(A), "left", t0(), &|_| revocation(1))
+        .revoke_selected_recorded(&by_user(A), "left", t0(), &|r| {
+            let record = revocation(1 + r.revoked.len());
+            made.borrow_mut()
+                .push((record.id.to_string(), r.revoked.len()));
+            record
+        })
         .unwrap();
     all_three(&out.value, &bed);
+    // Each pass that revoked has a record of its own, and the answer names the first.
+    let made = made.into_inner();
+    let revoked: Vec<usize> = made.iter().map(|(_, n)| *n).collect();
+    assert_eq!(revoked, [2, 1]);
+    assert_eq!(out.record_id, made[0].0);
+
+    // A new key under which nothing of the user was issued needs no record.
+    let bed = Bed::new(f);
+    A.issue(&bed.db);
+    let sealer = bed.keys.sealer(DEFAULT_TENANT);
+    bed.keys.after_next_lookup(move || sealer.rotate_index());
+    let written = Cell::new(0);
+    let out = bed
+        .db
+        .pending()
+        .revoke_selected_recorded(&by_user(A), "left", t0(), &|r| {
+            written.set(written.get() + 1);
+            revocation(r.revoked.len())
+        })
+        .unwrap();
+    assert_eq!((out.value.revoked.len(), written.get()), (2, 1));
 }
 
 /// When the other process commits its lease, seen from the revocation that read the keys.
@@ -363,6 +392,50 @@ fn a_unit_that_misses_a_lease_of_the_user_says_so(f: &dyn Factory) {
         .unwrap();
 }
 
+/// A revocation by user that cannot look the user up fails before it asks for a key to seal its
+/// reason with: it waits for the key service once, and does not log that leases are revoked
+/// without the reason, since none is. A read that fails after a pass that revoked nothing is not
+/// a revocation in part either.
+fn a_revocation_by_user_looks_the_user_up_before_it_seals(f: &dyn Factory) {
+    let bed = Bed::new(f);
+    A.issue(&bed.db);
+    bed.keys.on_call(|_, _| Err(unavailable("no answer")));
+    let user = by_user(A);
+    type Revoke<'a> = Box<dyn Fn() -> Result<SelectorRevocation, AuditError> + 'a>;
+    let mut each: Vec<Revoke<'_>> = vec![
+        Box::new(|| bed.db.leases.revoke_selected(&user, "left", t0())),
+        Box::new(|| {
+            let unit = bed.db.recorded.begin_change();
+            unit.revoke_selected(&user, "left", t0())
+        }),
+    ];
+    if let Some(p) = &bed.db.pending {
+        each.push(Box::new(|| {
+            p.revoke_selected_recorded(&user, "left", t0(), &|_| revocation(1))
+                .map(|r| r.value)
+        }));
+    }
+    for (i, revoke) in each.iter().enumerate() {
+        let before = bed.keys.calls();
+        let (out, log) = logged(revoke);
+        assert!(is_unavailable(&out), "revocation {i}: {out:?}");
+        assert_eq!(bed.keys.calls() - before, 1, "revocation {i}");
+        assert!(!log.contains("without it"), "revocation {i}: {log}");
+    }
+    assert_eq!(bed.revoked(A), "0");
+
+    let reads = AtomicUsize::new(0);
+    bed.keys.on_call(move |_, call| match call {
+        Call::Lookup { .. } if reads.fetch_add(1, Ordering::SeqCst) > 0 => {
+            Err(unavailable("the key service went away"))
+        }
+        _ => Ok(()),
+    });
+    let nobody = LeaseSelector::Subject("nobody".into());
+    let out = bed.db.leases.revoke_selected(&nobody, "left", t0());
+    assert!(is_unavailable(&out), "{out:?}");
+}
+
 /// When the read after the first pass fails, the call fails, though what it revoked stays
 /// revoked: it never answers that the user has no active lease left. The log names what was
 /// revoked, since the answer and the caller's record do not.
@@ -381,7 +454,8 @@ fn a_revocation_that_cannot_finish_is_an_error(f: &dyn Factory) {
     failing(&bed);
     let revoke = || bed.db.leases.revoke_selected(&by_user(A), "left", t0());
     let (out, log) = logged(revoke);
-    assert!(is_unavailable(&out), "{out:?}");
+    let cause = in_part(out).expect("it says that leases were revoked");
+    assert!(is_unavailable(&Err::<(), _>(cause)));
     assert_eq!(bed.revoked(A), "2");
     let line = log.lines().find(|l| l.contains("did not finish"));
     let line = line.unwrap_or_else(|| panic!("nothing is logged: {log}"));
@@ -402,7 +476,8 @@ fn a_revocation_that_cannot_finish_is_an_error(f: &dyn Factory) {
         failing(&bed);
         let out =
             pending_of.revoke_selected_recorded(&by_user(A), "left", t0(), &|_| revocation(1));
-        assert!(is_unavailable(&out));
+        let cause = in_part(out).expect("it says that leases were revoked");
+        assert!(is_unavailable(&Err::<(), _>(cause)));
         assert_eq!(bed.revoked(A), "2");
 
         let bed = Bed::new(f);

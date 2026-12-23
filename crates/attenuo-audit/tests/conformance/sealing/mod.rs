@@ -8,7 +8,10 @@
 //! - `keys.rs`: lookups across index keys, and revocations by user while a key is made;
 //! - `outage.rs`: what a store does when the key service does not answer, and that it holds
 //!   no lock while it asks;
-//! - `console.rs`: the console's sessions, which are the platform's rows, in all of these.
+//! - `console.rs`: the console's sessions, which are the platform's rows, in all of these;
+//! - `views.rs`: a revoked lease shown while the key of its reason cannot be used;
+//! - `takes.rs`: approvals that change after a store opened them, and the keys of a change
+//!   unit whose transaction is open.
 
 use std::sync::Arc;
 
@@ -51,6 +54,8 @@ mod cells;
 mod console;
 mod keys;
 mod outage;
+mod takes;
+mod views;
 
 /// The time of the console's calls, in Unix seconds.
 const NOW: i64 = 1_800_000_000;
@@ -357,6 +362,15 @@ fn is_refused<T>(r: &Result<T, AuditError>) -> bool {
             ..
         })
     )
+}
+
+/// The error of a revocation by user that had revoked leases and then failed: `None` for any
+/// other answer.
+fn in_part<T>(r: Result<T, AuditError>) -> Option<AuditError> {
+    match r {
+        Err(AuditError::RevokedInPart(e)) => Some(*e),
+        _ => None,
+    }
 }
 
 /// Whether `r` failed because the key service did not answer.

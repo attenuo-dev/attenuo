@@ -761,7 +761,9 @@ pub struct LeaseRow {
     pub expires_at: OffsetDateTime,
     /// When it was revoked, directly or as a descendant of a revoked lease.
     pub revoked_at: Option<OffsetDateTime>,
-    /// The reason given with the revocation.
+    /// The reason given with the revocation. `None` when none could be stored, and
+    /// [`REASON_KEY_UNAVAILABLE`](crate::value_seal::REASON_KEY_UNAVAILABLE) while the key it is
+    /// sealed under cannot be used. For people: nothing may decide on it.
     pub revoke_reason: Option<String>,
 }
 
@@ -798,6 +800,10 @@ pub struct LeaseSubtree {
     pub would_revoke: u64,
     /// `nodes` stops short of the whole subtree because it reached `max_nodes`.
     pub truncated: bool,
+    /// A key that a reason of a revoked lease here is sealed under cannot be used now, so
+    /// reasons were left unopened ([`LeaseRow::revoke_reason`]). A caller that shows other
+    /// sealed values with the tree need not ask for their keys.
+    pub keys_unavailable: bool,
 }
 
 impl LeaseSubtree {
@@ -1371,6 +1377,7 @@ impl MemoryTenant {
             ancestors,
             would_revoke,
             truncated,
+            keys_unavailable: false,
         }))
     }
 }
@@ -2903,6 +2910,27 @@ impl StoreRetention for MemoryLeaseStore {
 impl LeaseTreeIn for MemoryLeaseStore {
     fn get(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
         self.part(tenant)?.get(lease)
+    }
+
+    fn rows(
+        &self,
+        tenant: &TenantId,
+        leases: &[&LeaseId],
+    ) -> Result<BTreeMap<LeaseId, LeaseRow>, AuditError> {
+        let part = self.part(tenant)?;
+        let rows = part.rows.lock()?;
+        Ok(leases
+            .iter()
+            .filter_map(|l| rows.get(*l).map(|r| ((*l).clone(), r.clone())))
+            .collect())
+    }
+
+    fn expires_at(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+    ) -> Result<Option<OffsetDateTime>, AuditError> {
+        Ok(self.part(tenant)?.get(lease)?.map(|r| r.expires_at))
     }
 
     fn parents(

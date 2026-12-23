@@ -59,7 +59,7 @@ use crate::lease::{
     PruneOps, RunLabel, RunSweep, SelectorRevocation, SessionBinding, SessionPrune,
 };
 use crate::sealed_rows::{
-    open_subjects, revoke_until_stable, wanted, with_user, Ready, Reason, StoredLease,
+    open_rows, open_subjects, revoke_until_stable, wanted, with_user, Ready, Reason, StoredLease,
     StoredReason, StoredReasons, UserWrite, Wanted,
 };
 use crate::spans::{
@@ -1558,10 +1558,37 @@ pub(super) fn revoke_selected_in(
 
 impl LeaseTreeIn for PostgresLeaseStore {
     fn get(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
+        Ok(self.rows(tenant, &[lease])?.remove(lease))
+    }
+
+    fn rows(
+        &self,
+        tenant: &TenantId,
+        leases: &[&LeaseId],
+    ) -> Result<BTreeMap<LeaseId, LeaseRow>, AuditError> {
         let t = tenant.as_str();
-        self.tenant_fenced_snapshot(tenant, |tx| stored_row(tx, t, lease))?
-            .map(|s| s.open(lease, || self.values(tenant)))
-            .transpose()
+        let wanted: Vec<&str> = leases.iter().map(|l| l.0.as_str()).collect();
+        let stored = self.tenant_fenced_snapshot(tenant, |tx| {
+            tx.query(
+                "SELECT id, parent, expires_at, revoked_at, revoke_reason FROM leases \
+                 WHERE id = ANY($1) AND tenant = $2",
+                &[&wanted, &t],
+            )?
+            .iter()
+            .map(|r| stored_lease(r, 0))
+            .collect::<Result<Vec<_>, AuditError>>()
+        })?;
+        open_rows(stored, || self.values(tenant))
+    }
+
+    fn expires_at(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+    ) -> Result<Option<OffsetDateTime>, AuditError> {
+        let t = tenant.as_str();
+        let row = self.tenant_fenced_snapshot(tenant, |tx| get_row(tx, t, lease))?;
+        Ok(row.map(|r| r.expires_at))
     }
 
     fn parents(
@@ -1634,13 +1661,14 @@ impl LeaseTreeIn for PostgresLeaseStore {
                 ancestors,
                 would_revoke,
                 truncated,
+                keys_unavailable: false,
             };
             Ok(Some((tree, reasons)))
         })?;
         let Some((mut tree, reasons)) = read else {
             return Ok(None);
         };
-        reasons.open_into(&mut tree, || self.values(tenant))?;
+        reasons.open_tree(&mut tree, || self.values(tenant))?;
         Ok(Some(tree))
     }
 }

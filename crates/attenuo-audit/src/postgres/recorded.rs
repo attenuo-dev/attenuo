@@ -51,11 +51,13 @@ use super::tenant_chain::PgTenantTx;
 use super::{retryable, Connector, End, PostgresLeaseStore, Tx, Writer, MAX_RETRIES};
 use crate::approval::{Approval, ApprovalTake, Approver, Holder};
 use crate::budget::{ChargeOutcome, HopLimit};
-use crate::chain_engine::{self, ChainTx};
+use crate::chain::ChainRef;
+use crate::chain_engine::{self, ChainTx, Item};
 use crate::error::{AuditError, SealingFault};
 use crate::lease::{IssuedLease, LeaseSelector, RunLabel, SelectorRevocation};
 use crate::log::AuditEntry;
 use crate::pending::{ChainOptions, ChangeFailed, ChangeUnit, PendingRecordsIn, RecordedChangesIn};
+use crate::record_seal;
 use crate::sealed_rows::{OwedReread, Ready, TenantValues, Wanted};
 
 impl RecordedChangesIn for PostgresAudit {
@@ -91,6 +93,8 @@ struct UnitState<'a> {
     deadline: Option<Deadline>,
     /// The epoch the fence checked.
     epoch: Option<i64>,
+    /// What the unit's records are sealed with, got ready before the transaction began.
+    seal: record_seal::Ready,
     /// Writes and reads that ran in the transaction: past the first, a write takes a savepoint.
     steps: u32,
     /// The transaction cannot go on (a statement failed with no savepoint to go back to, a
@@ -336,6 +340,16 @@ impl<'a> PgUnit<'a> {
             Some(t) => super::Scope::Tenant(t),
             None => super::Scope::None,
         };
+        // The keys the records are sealed with, before anything is held: getting them ready may
+        // call the key service and append the keys' own records. A unit of no tenant chains to
+        // the default chain. A unit that sealed values asked for the same keys before
+        // ([`Writer::ready`]): the key ring then has them in memory, and after a failed call it
+        // leaves the key service alone for a while.
+        let chain = match &self.tenant {
+            Some(t) => ChainRef::of(t),
+            None => ChainRef::default_chain(),
+        };
+        let seal = self.audit.inner.sealing.ready(&chain)?;
         // The chain's turn first, as an append takes it (`commit_tenant`), then the place,
         // then the connection; the prune gate comes later, at the head's lock.
         let turn = match &self.tenant {
@@ -364,6 +378,7 @@ impl<'a> PgUnit<'a> {
         st.turn = turn;
         st.deadline = Some(deadline);
         st.epoch = epoch;
+        st.seal = seal;
         st.steps = 0;
         Ok(())
     }
@@ -495,7 +510,7 @@ impl<'a> PgUnit<'a> {
     fn chain_records(
         &self,
         st: &mut UnitState<'a>,
-        mut records: Vec<DecisionRecord>,
+        records: Vec<DecisionRecord>,
         opts: ChainOptions,
     ) -> Result<Vec<AuditEntry>, AuditError> {
         let inner: &'a super::log::Inner = &self.audit.inner;
@@ -503,6 +518,20 @@ impl<'a> PgUnit<'a> {
         let deadline = Instant::now() + signer_wait(self.store().io_timeout());
         let other = self.tenant.clone().filter(|t| !t.is_default());
         let unscoped = self.tenant.is_none();
+        let seal = st.seal.clone();
+        let sealed = seal.seals();
+        // From memory: the transaction is open. A key dropped since the unit began ends the
+        // unit, whose change must not commit without its records; it may be run again.
+        let made = records
+            .into_iter()
+            .map(|r| match &other {
+                Some(t) => seal.item(crate::chains::stamped(&ChainRef::of(t), r)?),
+                None => seal.item(r),
+            })
+            .collect::<Result<Vec<Item>, _>>();
+        let mut records = made.inspect_err(|e| {
+            st.broken = Some(format!("its records could not be sealed: {e}"));
+        })?;
         loop {
             st.gate = Some(
                 inner
@@ -518,21 +547,22 @@ impl<'a> PgUnit<'a> {
             let out = self.on_tx(st, |tx| {
                 if let Some(t) = &other {
                     // The tenant's own chain, in the unit's transaction of that tenant.
-                    let chain = crate::chain::ChainRef::of(t);
+                    let chain = ChainRef::of(t);
                     let chain_trust = inner.trust_of(t);
                     let Some(mut ctx) = PgTenantTx::new(tx, &chain, &chain_trust, true) else {
                         return Err(AuditError::ChainNotServed("not a tenant chain".into()));
                     };
                     let head = ctx.head_link()?;
                     inner.signer.check_head_chain(t, (head.0, &head.1))?;
-                    let batch = batch
-                        .into_iter()
-                        .map(|r| crate::chains::stamped(&chain, r))
-                        .collect::<Result<Vec<_>, _>>()?;
                     // The tenant's pending records first, into its own chain only.
-                    let drained = super::pending::drain_in(&mut ctx, every)?;
-                    let appended = chain_engine::append_in(&mut ctx, batch, every, opts.slack)
-                        .map_err(|(e, _)| e)?;
+                    let drained = super::pending::drain_in(&mut ctx, every, sealed)?;
+                    let appended = chain_engine::append_in(
+                        &mut ctx,
+                        batch,
+                        every,
+                        chain_engine::Bound::of(opts.slack),
+                    )
+                    .map_err(|(e, _)| e)?;
                     if !appended.rest.is_empty() {
                         return Ok(Err(appended));
                     }
@@ -551,9 +581,14 @@ impl<'a> PgUnit<'a> {
                     let mut ctx = PgChainTx::new(tx, true, &inner.trust);
                     let head = ctx.head_link()?;
                     inner.signer.check_head(&head)?;
-                    let drained = super::pending::drain_in(&mut ctx, every)?;
-                    let appended = chain_engine::append_in(&mut ctx, batch, every, opts.slack)
-                        .map_err(|(e, _)| e)?;
+                    let drained = super::pending::drain_in(&mut ctx, every, sealed)?;
+                    let appended = chain_engine::append_in(
+                        &mut ctx,
+                        batch,
+                        every,
+                        chain_engine::Bound::of(opts.slack),
+                    )
+                    .map_err(|(e, _)| e)?;
                     if !appended.rest.is_empty() {
                         return Ok(Err(appended));
                     }
@@ -579,12 +614,7 @@ impl<'a> PgUnit<'a> {
                 Ok(Err(at_bound)) => {
                     // At the bound: nothing of the records stays; wait for the signer, then
                     // again.
-                    records = at_bound
-                        .entries
-                        .into_iter()
-                        .map(|e| e.record)
-                        .chain(at_bound.rest)
-                        .collect();
+                    records = at_bound.into_items();
                     self.batch(st, &format!("ROLLBACK TO SAVEPOINT {CHAIN}"))?;
                     st.gate = None;
                     match &other {

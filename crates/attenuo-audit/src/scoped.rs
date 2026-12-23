@@ -539,6 +539,14 @@ impl<S: LeaseTreeIn + ?Sized> LeaseTree for TenantScoped<S> {
         <S as LeaseTreeIn>::get(&self.inner, &self.tenant, lease)
     }
 
+    fn rows(&self, leases: &[&LeaseId]) -> Result<BTreeMap<LeaseId, LeaseRow>, AuditError> {
+        <S as LeaseTreeIn>::rows(&self.inner, &self.tenant, leases)
+    }
+
+    fn expires_at(&self, lease: &LeaseId) -> Result<Option<OffsetDateTime>, AuditError> {
+        <S as LeaseTreeIn>::expires_at(&self.inner, &self.tenant, lease)
+    }
+
     fn parents(
         &self,
         leases: &[&LeaseId],

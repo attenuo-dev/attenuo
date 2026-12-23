@@ -1799,8 +1799,16 @@ fn a_batch_owes_one_checkpoint_at_its_last_boundary_or_its_head_after_a_gap() {
         (u64::MAX, 7, 0, 3, Some(7)),
     ] {
         let mut chain = MemoryChain::default();
-        let records = (1..=i64::try_from(head).unwrap()).map(record).collect();
-        assert!(append_in(&mut chain, records, None, false).is_ok());
+        let records = (1..=i64::try_from(head).unwrap())
+            .map(|i| record(i).into())
+            .collect();
+        assert!(append_in(
+            &mut chain,
+            records,
+            None,
+            crate::chain_engine::Bound::Ordinary
+        )
+        .is_ok());
         if last > 0 {
             let hash = chain.entries[&last].0.entry_hash.clone();
             assert!(chain
