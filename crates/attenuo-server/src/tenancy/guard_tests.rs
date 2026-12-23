@@ -1519,23 +1519,32 @@ async fn look_alike_guard_ids_are_refused_and_the_check_says_so() {
     assert_eq!(check["ok"], true, "{check}");
 }
 
-/// The warnings of a tenant's client lists go to the log at a start and at a tenants reload. The
-/// tenant's own policy reload, which its admin can send at any time, logs none of them.
+/// The warnings of a tenant's client lists and of its console roles go to the log at a start and
+/// at a tenants reload. The tenant's own policy reload, which its admin can send at any time,
+/// logs none of them.
 #[tokio::test]
 async fn a_tenants_policy_reload_logs_no_client_warnings() {
     let f = Fixture::new(None);
-    // No `[[agents]]`: every exchange is refused, which the check warns of.
+    // No `[[agents]]`: every exchange is refused, which the check warns of. And a console role
+    // on a claim the platform does not list, which gives no role.
     let file = f.tenant_file("alpha");
     let text = std::fs::read_to_string(&file).unwrap();
     let agents = text.find("[[agents]]").unwrap();
     let after = text.find("[[upstreams]]").unwrap();
-    std::fs::write(&file, format!("{}{}", &text[..agents], &text[after..])).unwrap();
+    let roles = "[[console_roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nrole = \"admin\"\n\n";
+    std::fs::write(
+        &file,
+        format!("{}{roles}{}", &text[..agents], &text[after..]),
+    )
+    .unwrap();
     let logged = crate::tenancy::routes::routes_tests::proxy_tests::Logged::default();
     let warned = || logged.lines("every token exchange will be rejected").len();
+    let no_role = || logged.lines("console roles give no role").len();
     // The blocking pool logs where the caller does.
     let _guard = tracing::subscriber::set_default(logged.subscriber());
     let (_, state) = f.server();
     assert_eq!(warned(), 1, "a start");
+    assert_eq!(no_role(), 1, "a start");
     for n in 1..=2 {
         let changed = format!("{}// change {n}\n", policy("alpha"));
         std::fs::write(f.policy_file("alpha"), changed).unwrap();
@@ -1543,8 +1552,10 @@ async fn a_tenants_policy_reload_logs_no_client_warnings() {
         assert_eq!(answer["changed"], true, "{answer}");
     }
     assert_eq!(warned(), 1, "the tenant's own reloads");
+    assert_eq!(no_role(), 1, "the tenant's own reloads");
     reload_tenants(&state).await;
     assert_eq!(warned(), 2, "a tenants reload");
+    assert_eq!(no_role(), 2, "a tenants reload");
 }
 
 /// A tenant's policy file that grows past `max_policy_bytes` while the tenant loads (after the

@@ -270,13 +270,15 @@ pub(crate) async fn reload_tenants(
     })?;
     // The name guard (`crate::tenancy::names`), on the leader under this lock: each name
     // found gets its row, and a directory whose name was retired is refused, unless a
-    // current confirmation serves it again for the same party.
+    // current confirmation serves it again for the same party. The task owns the lock and
+    // hands it back when it ends: it goes on when the request is gone, and no other reload or
+    // retire runs meanwhile. An error drops the lock with the task.
     let guarded = Arc::clone(&tenancy);
     let named_by = who.clone();
-    let (mut scan, verdict) = state
+    let (mut scan, verdict, reloading) = state
         .blocking(move |s| {
             let verdict = crate::tenancy::names::at_reload(s, &guarded, &named_by, &scan, now)?;
-            Ok::<_, ApiError>((scan, verdict))
+            Ok::<_, ApiError>((scan, verdict, reloading))
         })
         .await?;
     crate::tenancy::names::refuse_in_scan(&mut scan, &verdict);
@@ -341,9 +343,15 @@ pub(crate) async fn reload_tenants(
     let imports_of = Arc::clone(&tenancy);
     let checking = pass.clone();
     // A tenant that has keys, which this reload leaves as they are, is checked too: one whose
-    // import no longer agrees, or cannot be read, is held.
-    let (read, imports) = state
+    // import no longer agrees, or cannot be read, is held. The task owns the lock, as the name
+    // guard's: it writes in the tenants' chains, and a retire's record is a chain's last one.
+    let (read, imports, reloading) = state
         .blocking(move |s| {
+            #[cfg(test)]
+            crate::tenancy::names::hooks::step(
+                &**s.unscoped_audit(),
+                crate::tenancy::names::hooks::IMPORTS,
+            );
             let _pass = checking.enter();
             s.leadership.may_change()?;
             let audit = &**s.unscoped_audit();
@@ -362,7 +370,7 @@ pub(crate) async fn reload_tenants(
             }
             let before = s.tenants().keyring();
             let read = imports.check_reads(audit, &before, read, unwritten);
-            Ok::<_, ApiError>((read, imports))
+            Ok::<_, ApiError>((read, imports, reloading))
         })
         .await?;
     // The record and the swap: one task on the blocking pool that owns the reload lock, as

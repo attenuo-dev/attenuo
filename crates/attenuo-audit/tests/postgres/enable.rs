@@ -444,6 +444,37 @@ fn a_slow_read_of_a_dry_run_is_not_a_held_lease() {
     assert!(!text.contains("still holds"), "{text}");
 }
 
+/// A dry run's read of the lease waits only for a session that holds the whole table. When that
+/// wait ends as the lock's own timeout (`55P03`), the answer is `in_use`. When the statement's
+/// timeout ends it (`57014`), which a slow read gives too, it stays the statement's error.
+#[test]
+fn a_dry_run_that_waits_for_the_whole_lease_table_is_in_use() {
+    let Some(base) = base("a_dry_run_that_waits_for_the_whole_lease_table_is_in_use") else {
+        return;
+    };
+    let db = Stopped::new(&base, 1);
+    let run = |(lock_ms, statement_ms): (u64, u64)| {
+        let mut config = db.config.clone();
+        config.lock_timeout = std::time::Duration::from_millis(lock_ms);
+        config.statement_timeout = std::time::Duration::from_millis(statement_ms);
+        db.dropper
+            .with_raw_tx(|tx| {
+                tx.batch("LOCK TABLE cluster_lease IN ACCESS EXCLUSIVE MODE")?;
+                Ok(enable_tenancy(&config, &ask(true)))
+            })
+            .unwrap()
+            .unwrap_err()
+    };
+    let [by_lock, by_statement] = WAITS;
+    let e = run(by_lock);
+    let text = e.to_string();
+    assert!(text.contains("still holds"), "{text}");
+    assert_eq!(refused(e), "in_use");
+    let e = run(by_statement);
+    assert!(matches!(e, EnableCommandError::Failed(_)), "{e:?}");
+    assert!(e.to_string().contains("statement timeout"), "{e}");
+}
+
 /// With the default timeouts, 5 s each, which of the two ends a wait for one lock: the
 /// statement's (`57014`), whose timer starts first. Either is answered alike above.
 #[test]

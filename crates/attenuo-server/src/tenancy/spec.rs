@@ -337,15 +337,17 @@ struct LoadMode {
     files_changed: std::cell::Cell<bool>,
     /// A URL the egress rule refuses reads as the fixed text, its reason logged.
     redact_egress: bool,
-    /// The warnings of the client lists are not logged. The tenant's own admin can ask for such
-    /// a load at any time, so its route would write them to the platform's log without a bound.
-    quiet_clients: bool,
+    /// The warnings of the client lists and of the console roles are not logged. The tenant's
+    /// own admin can ask for such a load at any time, so its route would write them to the
+    /// platform's log without a bound.
+    quiet_warnings: bool,
 }
 
 /// Load the tenant `id` for one of its own routes (a policy reload): as [`load`], from the
 /// `tenant.toml` whose SHA-256 is `tenant_file_sha256` (the one the route compared with the
 /// files in force), and with no reason of the egress rule in the answer. The warnings of its
-/// client lists are not logged: a start and a tenants reload log them. The tenant writes
+/// client lists and of its console roles are not logged: a start and a tenants reload log
+/// them, and `GET /admin/tenants` shows `console_roles_refused`. The tenant writes
 /// its files and may change them at any time; this way what it reads back cannot tell it
 /// which of its URLs reach the server's own addresses or the list's ranges.
 ///
@@ -362,7 +364,7 @@ pub(crate) fn load_for_tenant_route(
     let mode = LoadMode {
         tenant_file_sha256: Some(tenant_file_sha256.to_owned()),
         redact_egress: true,
-        quiet_clients: true,
+        quiet_warnings: true,
         ..LoadMode::default()
     };
     load_inner(parent, id, cx, &mode).map_err(|e| {
@@ -532,7 +534,9 @@ fn load_inner(
     check_console_roles(&file.console_roles)?;
     let console_roles_refused = console_roles_refusal(&file.console_roles, cx.platform);
     if let Some(why) = &console_roles_refused {
-        tracing::warn!(tenant = %id, "{why}");
+        if !mode.quiet_warnings {
+            tracing::warn!(tenant = %id, "{why}");
+        }
         file.console_roles.clear();
     }
     // The platform's caps for this tenant: its override when the platform config has one.
@@ -1189,7 +1193,7 @@ fn check_sections(
         }
         let (_clients, warnings) =
             crate::clientauth::ClientRules::from_config(&c).check(&c.agents, &c.peps, cx.now)?;
-        if !mode.quiet_clients {
+        if !mode.quiet_warnings {
             for warning in warnings {
                 tracing::warn!(tenant = %id, "{warning}");
             }

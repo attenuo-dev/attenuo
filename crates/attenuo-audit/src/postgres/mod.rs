@@ -1085,13 +1085,22 @@ pub(crate) fn busy_as(e: AuditError, why: &'static str) -> AuditError {
 /// first, so with the defaults a wait usually ends as `57014`. Only for such a statement:
 /// elsewhere `57014` is a slow statement, a fault.
 pub(crate) fn waited_out(e: &AuditError) -> bool {
+    has_code(e, &SqlState::LOCK_NOT_AVAILABLE) || has_code(e, &SqlState::QUERY_CANCELED)
+}
+
+/// Whether `e` says that a lock was not granted within `lock_timeout` (`55P03`), whatever else
+/// the statement does.
+pub(crate) fn lock_not_granted(e: &AuditError) -> bool {
+    has_code(e, &SqlState::LOCK_NOT_AVAILABLE)
+}
+
+/// Whether `e` is the server's error `code`.
+fn has_code(e: &AuditError, code: &SqlState) -> bool {
     let AuditError::Database(db) = e else {
         return false;
     };
-    db.downcast_ref::<ServerError>().is_some_and(|s| {
-        s.code() == SqlState::LOCK_NOT_AVAILABLE.code()
-            || s.code() == SqlState::QUERY_CANCELED.code()
-    })
+    db.downcast_ref::<ServerError>()
+        .is_some_and(|s| s.code() == code.code())
 }
 
 /// `e`, or [`AuditError::Overloaded`] with `why` when a statement waited for its lock in vain

@@ -82,8 +82,8 @@ pub struct Tenancy {
     pub(crate) import_faults: std::sync::Mutex<BTreeMap<String, imports::Fault>>,
     /// The names whose retire ended as not known on this node, each with the record id of that
     /// retire, until a tenants reload has judged them. Written and read only under `reload`'s
-    /// lock, which the retire and the reload hold. In memory only: a start reads every name
-    /// afresh.
+    /// lock, by the blocking tasks of the retire and of the tenants reload, which own it also
+    /// once their request is gone. In memory only: a start reads every name afresh.
     pub(crate) open_retires: std::sync::Mutex<BTreeMap<attenuo_core::TenantId, String>>,
     /// Tests: run by a tenant's keys reload with the tenant's name once it has read and
     /// checked the key, right before it takes the keyring lock, so a test can make another
@@ -509,7 +509,7 @@ pub struct Scan {
 }
 
 /// What the registry holds for one tenant other than the default.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TenantEntry {
     /// The tenant as loaded last, `None` when it never loaded.
     pub spec: Option<Arc<TenantSpec>>,
@@ -517,6 +517,17 @@ pub struct TenantEntry {
     pub loaded_at: Option<OffsetDateTime>,
     /// Why the last reading of its files was refused, `None` when it loaded.
     pub last_error: Option<String>,
+    /// Set while the outcome of a retire of its name is not known: from that retire until the
+    /// next tenants reload is in force. The tenant is then dropped, with no spec.
+    pub retire_unknown: Option<RetireUnknown>,
+}
+
+/// What a retire whose outcome is not known left of a tenant ([`TenantEntry::retire_unknown`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetireUnknown {
+    /// Whether the last reading found a directory of that name. Without one, the entry is there
+    /// only to show the retire: it is no tenant directory, and is not counted as one.
+    pub had_directory: bool,
 }
 
 impl TenantEntry {
@@ -952,14 +963,19 @@ impl Tenancy {
     }
 }
 
-/// Refuse, in `scan`, each tenant directory that is new to this reload (not in `old`, or
-/// refused by an earlier reload because it did not fit) and does not fit
+/// Refuse, in `scan`, each tenant directory that is new to this reload (not in `old`, in it
+/// only for a retire of a name with no directory, or refused by an earlier reload because it
+/// did not fit) and does not fit
 /// ([`Tenancy::dirs_fit`]), before [`merge`]. The directories counted before stay counted,
 /// whatever their tenants' files now say; the new ones are taken in name order, each refused
 /// (and so not served) if it does not fit beside those counted. A directory gone from the
 /// disk is no longer counted. Nothing else changes: no tenant served is refused here.
 pub(crate) fn refuse_unfit_dirs(scan: &mut Scan, old: &Tenants, tenancy: &Tenancy) {
-    let counted_before = |name: &str| old.entries.get(name).is_some_and(|e| !refused_for_fit(e));
+    let counted_before = |name: &str| {
+        old.entries.get(name).is_some_and(|e| {
+            !refused_for_fit(e) && e.retire_unknown.is_none_or(|r| r.had_directory)
+        })
+    };
     let mut counted: Vec<String> = scan
         .tenants
         .keys()
@@ -1031,12 +1047,14 @@ pub fn merge(old: &Tenants, scan: Scan, now: OffsetDateTime) -> (Tenants, Change
                         spec: before_spec,
                         loaded_at: before.and_then(|e| e.loaded_at),
                         last_error: None,
+                        retire_unknown: None,
                     }
                 } else {
                     TenantEntry {
                         spec: Some(Arc::new(spec)),
                         loaded_at: Some(now),
                         last_error: None,
+                        retire_unknown: None,
                     }
                 };
                 next.entries.insert(name, entry);
@@ -1053,6 +1071,7 @@ pub fn merge(old: &Tenants, scan: Scan, now: OffsetDateTime) -> (Tenants, Change
                         spec: before_spec,
                         loaded_at: before.and_then(|e| e.loaded_at),
                         last_error: Some(reason),
+                        retire_unknown: None,
                     },
                 );
             }

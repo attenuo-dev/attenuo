@@ -5137,6 +5137,156 @@ async fn a_reload_that_cannot_settle_an_open_retire_changes_nothing() {
     assert!(open_names_on(&a).is_empty());
 }
 
+/// The request of a tenants reload that waits for an open retire is gone. The wait goes on and
+/// still owns the reload's lock; once the retire's transaction has ended, the pass ends, the
+/// name is not open any more and the lock is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_whose_request_is_gone_still_owns_the_lock_while_it_waits() {
+    let test = "a_reload_whose_request_is_gone_still_owns_the_lock_while_it_waits";
+    let Some(mut db) = Db::new(test).await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let (a, held) = leader_with_an_open_retire(&mut db, &url).await;
+    {
+        let reload = reload_tenants_on(&a);
+        let waits = held.is_waited_for(&db, || false);
+        tokio::select! {
+            r = reload => panic!("the reload ended: {r:?}"),
+            waited = waits => assert!(waited, "the reload reads the name under its lock"),
+        }
+        // The reload's future is dropped here.
+    }
+    let lock = Arc::clone(&a.state().tenancy().unwrap().reload);
+    assert!(lock.try_lock().is_err(), "the pass owns the lock");
+    assert_eq!(open_names_on(&a), ["acme"]);
+    tokio::task::block_in_place(|| held.end(&db, Ends::Commits));
+    let _free = tokio::time::timeout(Duration::from_secs(20), lock.lock_owned())
+        .await
+        .expect("the pass ends");
+    assert!(open_names_on(&a).is_empty());
+}
+
+/// Two names with an open retire, of which one was made and the other was not: one tenants
+/// reload settles both, refuses the first and loads the second again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_settles_two_open_retires_each_by_its_own_row() {
+    use attenuo_audit::postgres::CommitFault::{ErrorAfterCommit, LostBeforeCommit};
+    let Some(db) = Db::new("a_reload_settles_two_open_retires_each_by_its_own_row").await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    for t in ["acme", "beta"] {
+        db.write_tenant(t, "enabled = false\n");
+        db.write_key(t, &new_key());
+    }
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    for (name, fault) in [("acme", ErrorAfterCommit), ("beta", LostBeforeCommit)] {
+        let release = hold_the_name_after_the_commit(&db, &a, name);
+        unit_log(&a).fail_next_commit(fault, false);
+        let e = retire_on(&a, name).await.expect_err(name);
+        drop(release);
+        assert!(e.detail.contains("Run a tenants reload"), "{}", e.detail);
+    }
+    assert_eq!(open_names_on(&a), ["acme", "beta"]);
+    // The second is still open, so it is not retired again before a reload has read it.
+    let e = retire_on(&a, "beta").await.expect_err("it is open");
+    assert_eq!(e.stable_code(), "tenant_retire_unknown");
+    let body = reload_tenants_on(&a).await.expect("the tenants reload");
+    let refused = body["changes"]["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 1, "{body}");
+    assert_eq!(refused[0]["name"], "acme", "{body}");
+    let why = last_error_on(&a, "acme").expect("refused");
+    assert!(why.contains("tenant_name_retired"), "{why}");
+    assert_eq!(last_error_on(&a, "beta"), None);
+    assert!(a.state().tenants().others().entries["beta"].spec.is_some());
+    assert!(open_names_on(&a).is_empty());
+    let digests = newest_in_force(&db).await.digests;
+    assert!(!digests.contains("tenant:acme") && digests.contains("tenant:beta"));
+}
+
+/// A node that leads again with a name left open in an earlier term of its own: its takeover
+/// reads that name first. While the row cannot be read the takeover fails and the name stays
+/// open; once it can, the takeover goes through and the name is settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_settles_the_open_retires_of_the_nodes_earlier_term_first() {
+    let test = "a_takeover_settles_the_open_retires_of_the_nodes_earlier_term_first";
+    let Some(mut db) = Db::new(test).await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.config.lock_timeout = Duration::from_millis(500);
+    db.write_tenant("acme", "enabled = false\n");
+    db.write_key("acme", &new_key());
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let release = hold_the_name_after_the_commit(&db, &a, "acme");
+    let fault = attenuo_audit::postgres::CommitFault::ErrorAfterCommit;
+    unit_log(&a).fail_next_commit(fault, false);
+    retire_on(&a, "acme").await.expect_err("no answer");
+    assert_eq!(open_names_on(&a), ["acme"]);
+    // Another node leads for a moment, and this one then leads again.
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    a.state().leadership.pause_ticks(true);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    drop(b);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        db.run_out();
+        if a.try_tick().await == Ok(Role::Leader { epoch: 3 }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "a leads again");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(a.ready().await, None, "the name's row cannot be read");
+    assert_eq!(open_names_on(&a), ["acme"], "still open");
+    drop(release);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while a.ready().await.is_none() {
+        assert!(Instant::now() < deadline, "the takeover goes through");
+        db.run_out();
+        let _ = a.try_tick().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(open_names_on(&a).is_empty());
+    let why = last_error_on(&a, "acme").expect("refused");
+    assert!(why.contains("tenant_name_retired"), "{why}");
+}
+
+/// A change unit that says it was applied and answers an error of a later step is not taken as
+/// one that did not happen, whatever the error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_unit_applied_with_another_error_is_not_settled_as_served() {
+    use super::names::{settle_unit, Settled};
+    let Some(db) = Db::new("a_unit_applied_with_another_error_is_not_settled_as_served").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    let state = Arc::clone(a.state());
+    let settled = tokio::task::spawn_blocking(move || {
+        let store = state.leadership.cluster_store().unwrap();
+        let acme = attenuo_core::TenantId::parse("acme").unwrap();
+        [false, true].map(|applied| {
+            let failed = attenuo_audit::ChangeFailed {
+                error: attenuo_audit::AuditError::Storage("a later step".into()),
+                applied,
+                not_replicated: false,
+            };
+            settle_unit(store, &failed, &acme, "record")
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(settled, [Settled::Served, Settled::Unknown]);
+}
+
 /// The name's row holds the record of another retire: this one's outcome cannot be told from
 /// it, so it is not known. The tenants reload then finds the name retired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
