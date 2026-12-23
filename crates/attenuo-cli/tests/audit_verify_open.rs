@@ -74,7 +74,7 @@ impl Auditor {
     /// The row of the key `id` of `tenant`, wrapped by this auditor's KEK for `wrapped_as`.
     /// The golden files' keys have ids that say their purpose: `-i1` and `-d1`.
     fn row(&self, tenant: &str, id: &str, wrapped_as: &str, commitment: String) -> KeyRow {
-        let kek = FileWrapper::open(&self.path("kek")).unwrap();
+        let kek = FileWrapper::open(self.path("kek")).unwrap();
         let (purpose, of) = match id.contains("-i") {
             true => (KeyRowPurpose::Index, KeyPurpose::Index),
             false => (KeyRowPurpose::Dek, KeyPurpose::Dek),

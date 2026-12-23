@@ -624,7 +624,7 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
 
   1. **The bundle is the rows.** `attenuo-key-bundle-v1` holds what a key row holds, for every row, retired and spare ones included, in the order of `created_at` and `key_id`. The reader refuses an unknown or repeated member, a repeated id, another order, another spelling of a time or of base64, and more than 100,000 keys or 64 MiB. The writer holds to the same, so it never writes a bundle the reader refuses.
   2. **Role `viewer`, no audit record**, as `GET /admin/audit/export`, whose files the bundle belongs to. It opens nothing without the KEK, and all but the wrapped bytes is in the clear key records of the export. A stricter role would only split the pair between two operators.
-  3. **Leader only.** The brief of this step would have let a standby answer, since the route only reads rows. Every read of the audit log is the leader's: a standby has not put its operators files into force, and a platform admin's access to a tenant lives on the leader.
+  3. **Leader only.** A standby could answer, since the route only reads rows, but every read of the audit log is the leader's: a standby has not put its operators files into force, and a platform admin's access to a tenant lives on the leader.
   4. **No route for the platform chain.** A handler gets the stores through its tenant's handles, and there is no such handle for the platform's rows. `audit verify --platform --open` takes a bundle whose `tenant` is `platform`; the route that makes one comes when the platform chain can be sealed.
   5. **What says that a key is right.** The key's own record in the files given, for the data key and the index key, by the check the server's signer uses (`record_seal::key_record_of`, `agreed_key`), and never the bundle. A record counts when it is of this chain, is a key record member for member, and matches its hash; the files verified before, so the checkpoints sign it. Records of one key that differ in anything make it a key that does not match.
   6. **The order of a key's checks**: a row in the bundle, its purpose, a record in the files, the two commitments, the unwrap, the unwrapped key against the record's commitment. The key service is asked last, and only about a key that could be used. Each key is asked for once, found or not.
@@ -660,7 +660,7 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
   | a refused key asked for again by the next entry | the same and one more |
   | no bound on the time of all calls | `the_calls_together_have_a_bound` |
   | `ok` true when some entries opened and one did not | `a_key_that_is_not_in_the_bundle` and six more |
-  | the first seq met named, not the lowest | `the_lowest_seq_of_a_class_is_named` (added for this mutation, which no test found before) |
+  | the first seq met named, not the lowest | `the_lowest_seq_of_a_class_is_named` (added for it) |
   | the bundle's tenant not compared, or a bundle with none of the keys taken (two mutations) | `a_bundle_of_another_log_is_an_error_before_any_key_is_asked_for` |
   | an unknown member of the bundle taken | `the_reader_is_strict` |
   | the context's tenant, or its purpose, not bound (two mutations) | `a_key_unwraps_for_its_own_tenant_id_and_purpose_only`, `a_row_is_held_to_the_kek_and_to_its_commitment` |
