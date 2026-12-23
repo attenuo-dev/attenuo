@@ -9,6 +9,7 @@ use attenuo_kms::WrapErrorKind;
 use super::*;
 use crate::encryption::store_tests::Deployment;
 use crate::error::ENCRYPTION_KEY_UNAVAILABLE;
+use crate::operators::SsoOperator;
 
 /// A server whose console sessions are sealed by the keys of `d`.
 async fn sealed(d: &Deployment) -> H {
@@ -224,6 +225,116 @@ async fn an_outage_of_the_key_service_refuses_the_console_sessions() {
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["revoked"], 1, "{v}");
     assert_gone(&h, &session).await;
+}
+
+/// A key that was withdrawn is no outage: a use of a session is a 500 and leaves it, and a
+/// step-up is a 500 that ends it, since the server cannot read what the session holds then.
+#[tokio::test]
+async fn a_step_up_with_a_withdrawn_key_ends_the_session() {
+    let d = Deployment::default();
+    let h = sealed(&d).await;
+    let session = h.sign_in().await;
+    let step_up = h.start_step_up(&session).await;
+    d.lose_the_keys(WrapErrorKind::KeyDisabled);
+    let (st, v) = h.whoami(&session).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    assert_eq!(v["code"], "server_error", "{v}");
+    assert_eq!(h.live().await, 1);
+    let code = h.idp.authorize(&step_up.location);
+    let (st, code, _) = h
+        .refused(
+            &[("code", &code), ("state", &step_up.state)],
+            Some(&step_up.login_cookie),
+        )
+        .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(code, "server_error");
+    assert_eq!(h.live().await, 0);
+    let last = h.records_of("admin.console.step_up").pop().unwrap();
+    assert_eq!(last.decision, attenuo_core::Decision::Deny);
+}
+
+/// `POST /admin/ui/logout` with `session`, from `origin` and with the token `csrf`.
+async fn logout(h: &H, session: &str, origin: &str, csrf: &str) -> (StatusCode, Value) {
+    let r = h
+        .session_req(reqwest::Method::POST, "/admin/ui/logout", session)
+        .header("origin", origin)
+        .header(super::super::super::CSRF_HEADER, csrf)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    let st = r.status();
+    let cleared = cookie_value(
+        &set_cookies(r.headers()),
+        super::super::super::SESSION_COOKIE,
+    );
+    let gone = st == StatusCode::OK || st == StatusCode::UNAUTHORIZED;
+    assert_eq!(cleared.as_deref(), gone.then_some(""), "{st}");
+    (st, r.json().await.unwrap())
+}
+
+/// A logout needs no key: while the keys cannot be used, for now or at all, it ends the session
+/// of its cookie, and only that one, under the same rules as ever, and answers as ever. Its
+/// record names no account, since the session was not opened.
+#[tokio::test]
+async fn a_logout_ends_a_session_that_cannot_be_opened() {
+    for fault in [WrapErrorKind::Unavailable, WrapErrorKind::KeyDisabled] {
+        let d = Deployment::default();
+        let h = sealed(&d).await;
+        h.idp.knobs(|k| k.end_session = true);
+        let (session, other) = (h.sign_in().await, h.sign_in().await);
+        let (csrf, others) = (h.csrf(&session).await, h.csrf(&other).await);
+        d.lose_the_keys(fault);
+
+        for (origin, token, code) in [
+            (
+                "https://elsewhere.example",
+                &csrf,
+                "console_origin_mismatch",
+            ),
+            (h.origin.as_str(), &others, "console_csrf_mismatch"),
+            (h.origin.as_str(), &String::new(), "console_csrf_mismatch"),
+        ] {
+            let (st, v) = logout(&h, &session, origin, token).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+            assert_eq!(v["code"], code, "{v}");
+        }
+        assert_ne!(h.whoami(&session).await.0, StatusCode::OK);
+        assert_eq!(h.live().await, 2);
+        assert!(h.records_of("admin.console.logout").is_empty());
+
+        let (st, v) = logout(&h, &session, &h.origin, &csrf).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let end = v["end_session_url"].as_str().unwrap();
+        assert!(end.starts_with(&format!("{}/logout?", h.idp.issuer)));
+        assert_eq!(h.live().await, 1);
+        let (st, v) = logout(&h, &session, &h.origin, &csrf).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{v}");
+        assert_eq!(v["code"], "console_session_invalid", "{v}");
+        let records = h.records_of("admin.console.logout");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].decision, attenuo_core::Decision::Allow);
+        assert_eq!(
+            records[0].originating_subject,
+            "urn:attenuo:admin:oidc:unknown"
+        );
+        let none = json!({"issuer": null, "sub": null});
+        let none = attenuo_core::ToolCall::new("attenuo", "admin.console.logout", none);
+        assert_eq!(records[0].arguments_digest, none.arguments_digest());
+
+        d.find_the_keys();
+        assert_gone(&h, &session).await;
+        assert_eq!(h.whoami(&other).await.0, StatusCode::OK);
+        let (st, v) = logout(&h, &other, &h.origin, &others).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let who = h.records_of("admin.console.logout").pop().unwrap();
+        let account = SsoOperator::digest(&h.idp.issuer, "alice-0001");
+        assert_eq!(
+            who.originating_subject,
+            format!("urn:attenuo:admin:oidc:{account}")
+        );
+    }
 }
 
 /// When a step-up has no record and its undo cannot tell whether what it wrote still stands,

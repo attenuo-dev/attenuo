@@ -48,6 +48,9 @@ use crate::routes::ADMIN_SUBJECT;
 /// `[[admin.operators]]` entry may use it.
 pub const LEGACY_OPERATOR: &str = "admin";
 
+/// What stands for the account in the subject of [`AdminIdentity::unknown_sso`].
+const UNKNOWN_SSO: &str = "unknown";
+
 /// Longest operator name.
 pub const MAX_OPERATOR_NAME: usize = 64;
 
@@ -266,10 +269,30 @@ impl AdminIdentity {
         }
     }
 
+    /// A console session whose account is not known, for the record of its logout: the session
+    /// could not be opened (ADR-0040 section 4). It has the least role and no scope, and no
+    /// request is made with it.
+    pub(crate) fn unknown_sso() -> Self {
+        Self {
+            name: UNKNOWN_SSO.to_string(),
+            role: AdminRole::Viewer,
+            scope: AdminScope::Unscoped,
+            expires_at: None,
+            sso: Some(Arc::new(SsoOperator {
+                issuer: String::new(),
+                sub: String::new(),
+                display: String::new(),
+            })),
+            credential: None,
+        }
+    }
+
     /// The subject the audit log and approvals record for this operator: `urn:attenuo:admin`
     /// for `[admin] token` (as before operators existed, so old and new records of it read
     /// the same), `urn:attenuo:admin:<name>` for a named operator, and
-    /// `urn:attenuo:admin:oidc:<digest>` for a console sign-in ([`SsoOperator::digest`]). All
+    /// `urn:attenuo:admin:oidc:<digest>` for a console sign-in ([`SsoOperator::digest`]), with
+    /// `unknown` for the digest when its account is not known
+    /// ([`unknown_sso`](Self::unknown_sso)), which no digest is. All
     /// are under the reserved `urn:attenuo:` prefix, which no user can have (SR-34). An
     /// operator name cannot hold `:`, so no named operator has an SSO operator's subject.
     /// An operator of a tenant other than the default (the `[[operators]]` of its
@@ -277,6 +300,10 @@ impl AdminIdentity {
     /// tenant name nor an operator name holds `:`, so it is never another operator's subject.
     pub fn subject(&self) -> String {
         if let Some(sso) = &self.sso {
+            // An ID token with no issuer or an empty `sub` does not verify.
+            if sso.issuer.is_empty() && sso.sub.is_empty() {
+                return format!("{ADMIN_SUBJECT}:oidc:{UNKNOWN_SSO}");
+            }
             return format!(
                 "{ADMIN_SUBJECT}:oidc:{}",
                 SsoOperator::digest(&sso.issuer, &sso.sub)
@@ -2166,6 +2193,17 @@ mod tests {
         };
         assert_eq!(alice.subject(), "urn:attenuo:admin:alice");
         assert!(crate::routes::is_reserved_subject(&alice.subject()));
+    }
+
+    /// The subject of a console session whose account is not known is no account's and no
+    /// operator's, and is reserved as theirs are.
+    #[test]
+    fn an_unknown_console_account_has_a_subject_of_its_own() {
+        let subject = AdminIdentity::unknown_sso().subject();
+        assert_eq!(subject, "urn:attenuo:admin:oidc:unknown");
+        assert!(crate::routes::is_reserved_subject(&subject));
+        let digest = SsoOperator::digest("", "");
+        assert!(digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 
     #[test]

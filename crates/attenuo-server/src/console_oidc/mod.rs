@@ -28,7 +28,8 @@
 //!   key, and the session is made in the transaction that deletes it: a revocation in between
 //!   deleted it, and the callback then makes no session (`console_login_state_invalid`).
 //! - `POST /admin/ui/logout` ([`logout`]): the CSRF rules, then deletes the session, clears the
-//!   cookie and answers the provider's `end_session_endpoint` when it has one.
+//!   cookie and answers the provider's `end_session_endpoint` when it has one. It needs no key
+//!   on an encrypted platform, so it also ends a session that cannot be opened.
 //! - `POST /admin/ui/step-up` ([`step_up`]): the CSRF rules, then a sign-in as `login` makes
 //!   one, with `prompt=login`, `max_age=0` and `acr_values` (`step_up_acr`, when set), whose
 //!   login cookie also names the session (the SHA-256 of its id) after a `.`. The store keeps
@@ -778,7 +779,7 @@ impl From<SessionStoreError> for Refusal {
                 tracing::error!(detail = ?m, "the keys of the console sessions cannot be used");
                 Refusal::KeysUnavailable
             }
-            SessionStoreError::Store(m) => {
+            SessionStoreError::Unreadable(m) | SessionStoreError::Store(m) => {
                 tracing::error!(detail = ?m, "console session store failed");
                 Refusal::Store
             }
@@ -1204,7 +1205,7 @@ pub async fn step_up(State(ctx): State<Ctx>, req: Request) -> Response {
     let (_, session, _) =
         match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now, false).await {
             Ok(s) => s,
-            Err(resp) => return *resp,
+            Err(refused) => return refused.answer,
         };
     match begin_sign_in(&ctx, crate::limits::peer_key(peer), Some(session.id_sha256)).await {
         Ok((url, binding)) => {
@@ -1396,7 +1397,7 @@ async fn finish_login(
         .await
     {
         Ok(ended) => ended,
-        Err(SessionStoreError::Store(detail)) => {
+        Err(SessionStoreError::Store(detail) | SessionStoreError::Unreadable(detail)) => {
             // The commit may have happened all the same (an error at the commit, on Postgres):
             // look, and record what is true. Unknown and not removable: no record at all.
             tracing::error!(detail = ?detail, "console sign-in: the session store failed");
@@ -1620,7 +1621,7 @@ async fn finish_step_up(
             return Err(refuse(Refusal::StepUpNoRole).await);
         }
         Ok(StepUp::SignInGone) => return Err(refuse(Refusal::StateInvalid).await),
-        Err(SessionStoreError::Store(detail)) => {
+        Err(SessionStoreError::Store(detail) | SessionStoreError::Unreadable(detail)) => {
             // The commit may have happened all the same (an error at the commit, on Postgres):
             // never a deny for a raise that may stand. Look at the session and record what is
             // true; what cannot be known is removed, and what cannot be removed has no record.
@@ -1703,17 +1704,41 @@ async fn end_unrecorded(oidc: &ConsoleOidc, session: [u8; 32]) {
 }
 
 /// `POST /admin/ui/logout`: the CSRF rules of [`console_auth`], then the session is deleted
-/// and the cookie cleared. Answers `{"end_session_url": <url> | null}`: the provider's
-/// `end_session_endpoint` with `client_id` and `post_logout_redirect_uri` (the console's
-/// page), when the provider advertises one.
+/// and the cookie cleared. A session that cannot be opened on an encrypted platform is deleted
+/// too, by the digest of its id, with no key ([`Refused::unopened`]): its record then names no
+/// account ([`AdminIdentity::unknown_sso`]). Answers `{"end_session_url": <url> | null}`: the
+/// provider's `end_session_endpoint` with `client_id` and `post_logout_redirect_uri` (the
+/// console's page), when the provider advertises one.
 pub async fn logout(State(ctx): State<Ctx>, req: Request) -> Response {
     let now = ctx.state.now().unix_timestamp();
-    let (id, session, roles) =
-        match session_of(&ctx.state, &ctx.oidc, request_parts(&req), now, false).await {
-            Ok(s) => s,
-            Err(resp) => return *resp,
-        };
-    let who = identity_of(&session, roles.highest().unwrap_or(AdminRole::Viewer));
+    let parts = request_parts(&req);
+    let headers = parts.0.clone();
+    let (id, who, account) = match session_of(&ctx.state, &ctx.oidc, parts, now, false).await {
+        Ok((id, session, roles)) => (
+            id,
+            identity_of(&session, roles.highest().unwrap_or(AdminRole::Viewer)),
+            json!({ "issuer": session.issuer, "sub": session.subject }),
+        ),
+        Err(refused) => {
+            let Some(id) = refused.unopened else {
+                return refused.answer;
+            };
+            // The token is derived from the session id, so the check needs nothing stored.
+            let csrf = sha256(csrf_token_of(&id).as_bytes());
+            if let Err(resp) = check_csrf(&headers, false, &csrf) {
+                return *resp;
+            }
+            tracing::warn!(
+                "console logout: the session is ended though it cannot be opened, so the record \
+                 of its logout names no account"
+            );
+            (
+                id,
+                AdminIdentity::unknown_sso(),
+                json!({ "issuer": null, "sub": null }),
+            )
+        }
+    };
     if let Err(r) = ctx.oidc.sessions.delete(sha256(&id)).await {
         return Refusal::from(r).into_api().into_response();
     }
@@ -1723,7 +1748,7 @@ pub async fn logout(State(ctx): State<Ctx>, req: Request) -> Response {
         "admin.console.logout",
         attenuo_core::Decision::Allow,
         crate::routes::REASON_ADMIN_ACTION,
-        json!({ "issuer": session.issuer, "sub": session.subject }),
+        account,
     )
     .await;
     let end = match ctx.oidc.discovery().await {
@@ -1758,6 +1783,26 @@ fn request_parts(req: &Request) -> (HeaderMap, bool, bool) {
     (req.headers().clone(), read, whoami)
 }
 
+/// The refusal of [`session_of`].
+struct Refused {
+    /// What the request is answered.
+    answer: Response,
+    /// The session id (the cookie's 32 bytes) when there is such a session and only its sealed
+    /// values stand in the way: they cannot be opened, for now or at all. The `Origin` and JSON
+    /// rules have passed then and the CSRF token was not checked. Every use of the session is
+    /// answered with `answer`; [`logout`] needs nothing that is sealed.
+    unopened: Option<[u8; 32]>,
+}
+
+impl From<Response> for Box<Refused> {
+    fn from(answer: Response) -> Self {
+        Box::new(Refused {
+            answer,
+            unopened: None,
+        })
+    }
+}
+
 /// The session the request's cookie names, with the session id (the cookie's 32 bytes) and its
 /// roles under the mappings in force ([`roles::session_roles`]), after the Origin and JSON
 /// rules for its method and, unless `csrf_later`, the CSRF rule ([`check_csrf`]); or the
@@ -1768,9 +1813,9 @@ async fn session_of(
     (headers, read, whoami): (HeaderMap, bool, bool),
     now: i64,
     csrf_later: bool,
-) -> Result<([u8; 32], ConsoleSession, SessionRoles), Box<Response>> {
+) -> Result<([u8; 32], ConsoleSession, SessionRoles), Box<Refused>> {
     let headers = &headers;
-    let refuse = |e: ApiError| Box::new(e.into_response());
+    let refuse = |e: ApiError| Box::<Refused>::from(e.into_response());
     if !read {
         // Before the store is asked: a request from another origin learns nothing.
         let origin_ok = headers
@@ -1791,7 +1836,16 @@ async fn session_of(
     let found = match id {
         Some(id) => match oidc.sessions.touch(sha256(&id), now).await {
             Ok(s) => s.map(|s| (id, s)),
-            Err(e) => return Err(refuse(Refusal::from(e).into_api())),
+            Err(e) => {
+                let sealed = matches!(
+                    e,
+                    SessionStoreError::KeysUnavailable(_) | SessionStoreError::Unreadable(_)
+                );
+                return Err(Box::new(Refused {
+                    answer: Refusal::from(e).into_api().into_response(),
+                    unopened: sealed.then_some(id),
+                }));
+            }
         },
         None => None,
     };
@@ -1823,27 +1877,28 @@ async fn session_of(
         .into_response();
         resp.headers_mut()
             .append(header::SET_COOKIE, clear_session_cookie());
-        return Err(Box::new(resp));
+        return Err(resp.into());
     };
     if !csrf_later {
-        check_csrf(headers, whoami, &session)?;
+        check_csrf(headers, whoami, &session.csrf_sha256)
+            .map_err(|resp| Box::<Refused>::from(*resp))?;
     }
     Ok((id, session, role))
 }
 
-/// 403 `console_csrf_mismatch` unless the request carries the session's CSRF token in
-/// `X-Attenuo-CSRF`; `GET /admin/whoami`, which answers the token, needs none.
+/// 403 `console_csrf_mismatch` unless the request carries in `X-Attenuo-CSRF` the session's CSRF
+/// token, whose SHA-256 is `csrf_sha256`; `GET /admin/whoami`, which answers the token, needs none.
 fn check_csrf(
     headers: &HeaderMap,
     whoami: bool,
-    session: &ConsoleSession,
+    csrf_sha256: &[u8; 32],
 ) -> Result<(), Box<Response>> {
     if whoami {
         return Ok(());
     }
     let csrf_ok = headers
         .get(CSRF_HEADER)
-        .is_some_and(|v| constant_time_eq(&sha256(v.as_bytes()), &session.csrf_sha256));
+        .is_some_and(|v| constant_time_eq(&sha256(v.as_bytes()), csrf_sha256));
     if csrf_ok {
         return Ok(());
     }
@@ -1949,7 +2004,7 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
     // runs for the request before both checks pass.
     let (id, session, roles) = match session_of(&ctx.state, &ctx.oidc, parts, now, true).await {
         Ok(s) => s,
-        Err(resp) => return *resp,
+        Err(refused) => return refused.answer,
     };
     // The identity for this route and the tenant of its path (the default without a prefix),
     // which the gate then checks as it checks a bearer's.
@@ -1974,7 +2029,7 @@ pub async fn console_auth(State(ctx): State<Ctx>, mut req: Request, next: Next) 
     if let Err(resp) = check_scope(&ctx.state, &identity, &req) {
         return *resp;
     }
-    if let Err(resp) = check_csrf(req.headers(), whoami, &session) {
+    if let Err(resp) = check_csrf(req.headers(), whoami, &session.csrf_sha256) {
         return *resp;
     }
     if let Err(resp) = check_role(&identity, &req) {

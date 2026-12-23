@@ -47,6 +47,10 @@ pub enum SessionStoreError {
     /// sessions can have ended some of them, and has to be tried again.
     #[error("the keys of the console sessions cannot be used: {0}")]
     KeysUnavailable(String),
+    /// The stored session does not open, or a value cannot be sealed, and waiting does not help:
+    /// a key was withdrawn, or what is stored is refused. Answered as [`Self::Store`].
+    #[error("a console session cannot be opened or sealed: {0}")]
+    Unreadable(String),
     /// The store failed, or this node does not lead (Postgres).
     #[error("the session store failed: {0}")]
     Store(String),
@@ -59,6 +63,7 @@ impl From<AuditError> for SessionStoreError {
                 kind: SealingFault::Unavailable,
                 ..
             } => SessionStoreError::KeysUnavailable(e.to_string()),
+            AuditError::Sealing { .. } => SessionStoreError::Unreadable(e.to_string()),
             _ => SessionStoreError::Store(e.to_string()),
         }
     }
