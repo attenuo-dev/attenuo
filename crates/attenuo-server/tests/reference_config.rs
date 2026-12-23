@@ -385,6 +385,9 @@ max_pending_approvals = 50
 max_policy_bytes = 65536
 max_sessions = 500
 
+[tenancy.imports.gamma]
+marker = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
 [tenancy.vault]
 key_prefix = "tenant-"
 

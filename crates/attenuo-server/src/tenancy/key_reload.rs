@@ -61,6 +61,12 @@ const TOOL: &str = "admin.keys.reload";
 /// What the answer says is unchanged after a refusal.
 const UNCHANGED: &str = "the tenant's signing key and verifying keys in force are unchanged";
 
+/// What the answer to a reload on Postgres that drops a key of the tenant's audit chain says.
+const NO_AUDIT_KEY_DROP: &str = "Dropping a key of a tenant's audit chain is not available on \
+     Postgres yet: keep it among the tenant's retired keys. Only for a key that must go at once, \
+     such as a stolen one, send {\"allow_drop_audit_key\": true, \"allow_hold_unjudged\": true}: \
+     what it signed in the chain then no longer counts";
+
 /// The body of a tenant's keys reload: empty, or overrides of two refusals, as for the
 /// default tenant (`allow_mismatch` has no meaning here: no config file is read), and the
 /// hold of a tenant whose dropped key the sink cannot rule out.
@@ -415,6 +421,11 @@ fn hold_refusal(tenant: &str, why: &KeyLoadError, after: &str) -> ApiError {
             "tenant_import_mismatch",
             text("its import does not agree with its import marker (what differs is in the server log)"),
         ),
+        import::TENANT_IMPORT_UNPINNED => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "tenant_import_unpinned",
+            text("the platform's config does not pin its import marker ([tenancy.imports])"),
+        ),
         import::TENANT_IMPORT_UNRECORDED => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "tenant_import_unrecorded",
@@ -739,22 +750,35 @@ pub async fn reload_tenant_keys(
         .into_iter()
         .filter(|k| !new_kids.contains(k))
         .collect();
+    let quoted = |kids: &[String]| {
+        let kids: Vec<String> = kids.iter().map(|k| format!("`{k}`")).collect();
+        kids.join(", ")
+    };
+    // On Postgres nothing stores how far a key that a tenant's reload drops still counts: the
+    // chain's verify fails from then on, and so does every prune after an anchor the key
+    // signed.
+    let on_postgres = matches!(
+        crate::tenancy::names::writes_of(state),
+        crate::tenancy::names::Writes::Leader
+    );
     if !dropped_audit.is_empty() && !opts.allow_drop_audit_key {
         let mut args = kid_args();
         args["dropped_audit_kids"] = json!(dropped_audit);
+        let way = if on_postgres {
+            NO_AUDIT_KEY_DROP.to_owned()
+        } else {
+            "Keep it among the tenant's retired keys, or send {\"allow_drop_audit_key\": true} \
+             to drop it"
+                .to_owned()
+        };
         let refusal = ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "keys_reload_drops_audit_key",
             format!(
                 "tenant `{tenant}`: the new verifying keys leave out kid {}, which signed \
                  checkpoints or anchors of the tenant's chain (or signs them now): they would no \
-                 longer count. Keep it among the tenant's retired keys, or send \
-                 {{\"allow_drop_audit_key\": true}} to drop it; {UNCHANGED}",
-                dropped_audit
-                    .iter()
-                    .map(|k| format!("`{k}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                 longer count. {way}; {UNCHANGED}",
+                quoted(&dropped_audit)
             ),
         );
         return Err(refused(state, &id, who, args, refusal, now).await);
@@ -797,6 +821,23 @@ pub async fn reload_tenant_keys(
             None => None,
         }
     };
+    // A key dropped by an earlier reload is not among these: the store names only the kids
+    // whose rows verify under the keys the chain has now.
+    if on_postgres && !dropped_audit.is_empty() && !opts.allow_hold_unjudged {
+        let mut args = kid_args();
+        args["dropped_audit_kids"] = json!(dropped_audit);
+        let refusal = ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "keys_reload_drops_audit_key",
+            format!(
+                "tenant `{tenant}`: the new verifying keys leave out kid {}, which signed \
+                 checkpoints or anchors of the tenant's chain (or signs them now). \
+                 {NO_AUDIT_KEY_DROP}; {UNCHANGED}",
+                quoted(&dropped_audit)
+            ),
+        );
+        return Err(refused(state, &id, who, args, refusal, now).await);
+    }
     // The `iss`, `aud` and lifetimes changed in the tenant's spec in force: put in force too,
     // with the same keys, so a changed `default_ttl_seconds` or `max_ttl_seconds` takes effect
     // at this reload on every node that makes it.
@@ -817,12 +858,16 @@ pub async fn reload_tenant_keys(
     if !dropped_audit.is_empty() {
         warnings.push(format!(
             "checkpoints and anchors of the tenant's chain signed by kid {} no longer count",
-            dropped_audit
-                .iter()
-                .map(|k| format!("`{k}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
+            quoted(&dropped_audit)
         ));
+        if on_postgres {
+            warnings.push(
+                "a verify of the tenant's chain reports them, and a prune of it is refused after \
+                 an anchor signed by a dropped key, until the key is back among the tenant's \
+                 retired keys"
+                    .to_owned(),
+            );
+        }
     }
     if let Some(why) = &hold {
         warnings.push(format!(
@@ -1092,7 +1137,13 @@ pub async fn reload_tenant_keys(
                     // and the answer says so.
                     let audit = &**s.unscoped_audit();
                     let given = fresh.as_ref().unwrap_or(&entry).keys().map_or(Ok(()), |k| {
-                        crate::state::give_chain_key(audit, &name, &k, false)
+                        crate::state::give_chain_key(
+                            audit,
+                            crate::state::import_pins_of(s),
+                            &name,
+                            &k,
+                            false,
+                        )
                     });
                     #[cfg(test)]
                     crate::tenancy::run_before_keys_in_force(s);
@@ -1663,7 +1714,7 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
         .blocking(move |s| {
             let _pass = checking.enter();
             let audit = &**s.unscoped_audit();
-            let imports = Imports::read(audit)?;
+            let imports = Imports::read(audit, crate::state::import_pins_of(s))?;
             // The keys this node has in memory: a tenant whose files leave out the key of the
             // anchor over its import record, which one of those is, is held.
             let before = s.tenants().keyring();

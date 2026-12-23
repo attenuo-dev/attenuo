@@ -65,6 +65,7 @@
 //! first node to start is the first leader. Rows below the newest anchor that a prune had not
 //! deleted yet are not retained and not copied. The schema version history is Postgres's own.
 
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -1023,7 +1024,34 @@ pub struct ImportReport {
     pub tenancy: Option<String>,
     /// The tenancy markers copied (`tenancy`, `tenant_import:<tenant>`).
     pub markers: Vec<String>,
+    /// The SHA-256 (hex) of each import marker copied, by tenant: what
+    /// `[tenancy.imports.<tenant>]` pins in the platform's config.
+    pub import_markers: BTreeMap<String, String>,
 }
+
+impl ImportReport {
+    /// What the output ends with for a store with imported tenants: the exact config lines that
+    /// pin their markers, after a line that says what they are for. Nothing for a store with
+    /// none. The markers are copied byte for byte, so the lines are the ones the config has.
+    pub fn pin_lines(&self) -> Vec<String> {
+        if self.import_markers.is_empty() {
+            return Vec::new();
+        }
+        std::iter::once(COPIED_PINS_NOTE.to_owned())
+            .chain(
+                self.import_markers
+                    .iter()
+                    .flat_map(|(t, d)| crate::tenant_import::pin_lines(t, d)),
+            )
+            .collect()
+    }
+}
+
+/// The line before the config lines of the import markers a copy holds.
+const COPIED_PINS_NOTE: &str =
+    "the platform's config must pin the import markers copied, with these lines on every node. \
+     They are the lines it has already: if they differ, a marker in the file is not the one its \
+     import wrote, so do not take them";
 
 /// What [`import_sqlite`] leaves out, for the report.
 const NOT_COPIED: &[&str] = &[
@@ -2232,6 +2260,15 @@ fn copy(
             chains: chain_reports,
             tenancy: source.tenancy.as_ref().map(|t| t.as_str().to_owned()),
             markers,
+            import_markers: source
+                .import_markers
+                .iter()
+                .filter_map(|(key, text)| {
+                    let tenant = key.strip_prefix(crate::tenant_import::IMPORT_MARKER_PREFIX)?;
+                    let digest = attenuo_core::digest::sha256_bytes(text.as_bytes());
+                    Some((tenant.to_owned(), digest))
+                })
+                .collect(),
         })
     })();
     let commit = out.is_ok() && !options.dry_run;
