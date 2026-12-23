@@ -24,6 +24,7 @@ mod overrides;
 mod store;
 mod tenancy;
 mod token_brokers;
+mod token_signing;
 
 pub use console_oidc::{
     check_roles, claim_name_ok, roles_from_toml, CheckedOidc, ConsoleOidcSection,
@@ -47,6 +48,10 @@ pub(crate) use token_brokers::check_exchange_keys;
 pub use token_brokers::{
     BrokerClientAuth, BrokerGrant, BrokerSecrets, TokenBroker, DEFAULT_MAX_CACHE_SECONDS,
     MAX_CACHE_SECONDS_RANGE,
+};
+pub use token_signing::{
+    DelegatedKeyTimes, TokenSigning, TokenSigningKeys, DEFAULT_DELEGATED_KEY_LIFETIME,
+    DEFAULT_PUBLISH_AHEAD, DELEGATED_KEY_LIFETIME_RANGE, MIN_PUBLISH_AHEAD,
 };
 
 /// Environment variable that names the config file when `--config` is not given.
@@ -1064,6 +1069,18 @@ pub struct VaultSignerSection {
     /// and every tenant sign through it. A keys reload changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_signatures_per_second: Option<u32>,
+    /// Who signs the tokens: this key at each token (`"direct"`, the default), or a short-lived
+    /// key in memory that it certifies (`"delegated"`, which no section takes yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_signing: Option<TokenSigning>,
+    /// With `token_signing = "delegated"`: how long one such key signs (600 to 86,400,
+    /// default 3,600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_key_lifetime_seconds: Option<u64>,
+    /// With `token_signing = "delegated"`: how long the next key is in the JWKS before it signs
+    /// (60 to half of the lifetime, default 300).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_publish_ahead_seconds: Option<u64>,
 }
 
 impl std::fmt::Debug for VaultSignerSection {
@@ -1081,6 +1098,15 @@ impl std::fmt::Debug for VaultSignerSection {
             .field("timeout_ms", &self.timeout_ms)
             .field("max_attempts", &self.max_attempts)
             .field("max_signatures_per_second", &self.max_signatures_per_second)
+            .field("token_signing", &self.token_signing)
+            .field(
+                "delegated_key_lifetime_seconds",
+                &self.delegated_key_lifetime_seconds,
+            )
+            .field(
+                "jwks_publish_ahead_seconds",
+                &self.jwks_publish_ahead_seconds,
+            )
             .finish()
     }
 }
@@ -1102,6 +1128,19 @@ impl VaultSignerSection {
             timeout_ms: default_vault_timeout_ms(),
             max_attempts: default_vault_max_attempts(),
             max_signatures_per_second: None,
+            token_signing: None,
+            delegated_key_lifetime_seconds: None,
+            jwks_publish_ahead_seconds: None,
+        }
+    }
+
+    /// The keys that say who signs the tokens, for the check every key service section has in
+    /// common ([`TokenSigningKeys::check`]).
+    pub fn token_signing_keys(&self) -> TokenSigningKeys {
+        TokenSigningKeys {
+            token_signing: self.token_signing,
+            delegated_key_lifetime_seconds: self.delegated_key_lifetime_seconds,
+            jwks_publish_ahead_seconds: self.jwks_publish_ahead_seconds,
         }
     }
 }

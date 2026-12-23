@@ -113,6 +113,9 @@ token_env = "VAULT_TOKEN"
 token_path = "/run/secrets/vault-token"
 ca_pem_path = "vault-ca.pem"
 max_signatures_per_second = 50
+token_signing = "delegated"
+delegated_key_lifetime_seconds = 3600
+jwks_publish_ahead_seconds = 300
 
 [policy]
 policies_path = "policies.cedar"
