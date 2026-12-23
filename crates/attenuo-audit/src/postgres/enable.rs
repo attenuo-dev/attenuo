@@ -29,11 +29,12 @@ use super::log::entry_of;
 use super::migrations::POSTGRES_SCHEMA_VERSION;
 use super::pool::Deadline;
 use super::tenant_chain::Ceilings;
-use super::{get, lock_id, Connector, PostgresConfig, Scope, Tx};
+use super::{get, lock_id, pooler_sign, Connector, PostgresConfig, Scope, Tx};
 use crate::enable::{
     already, AuditTenancy, EnableCommand, EnableCommandError, EnableReport, InForceMark,
     TenancyFacts, TenancyMarker, REFUSED_CHAIN_BROKEN, REFUSED_IMPORT_PENDING, REFUSED_IN_USE,
-    REFUSED_SCHEMA_NOT_CURRENT, REFUSED_SESSION_MOVED, REFUSED_TENANT_ROWS,
+    REFUSED_NOT_OWNER, REFUSED_PRUNE_UNFINISHED, REFUSED_SCHEMA_NOT_CURRENT, REFUSED_SESSION_MOVED,
+    REFUSED_TENANT_ROWS,
 };
 use crate::error::AuditError;
 use crate::log::AuditEntry;
@@ -471,18 +472,58 @@ impl AuditTenancy for PostgresAudit {
 ///
 /// # Errors
 ///
-/// [`EnableCommandError::Refused`], with nothing written: `schema_not_current`, `in_use`
-/// (a node's lease is in the future by the database's clock, or another session holds the
-/// migration's lock), `import_pending`, `tenant_rows`, `chain_broken`, and the refusals of
+/// [`EnableCommandError::Refused`], with nothing written: `schema_not_current`, `not_owner`
+/// (the login does not have the rights of the role that owns the tables), `in_use` (a node's lease is
+/// in the future by the database's clock, or another session holds the migration's lock),
+/// `session_moved`, `import_pending`, `tenant_rows`, `prune_unfinished`, `chain_broken`, and the refusals of
 /// [`judge`](crate::enable::judge), and `operator_invalid`;
 /// [`EnableCommandError::NotConfirmed`] when the commit's outcome is not known;
 /// [`EnableCommandError::Failed`] for a config this crate refuses, a connection that fails,
-/// and the database's refusal of a login that does not own the schema.
+/// and any other error of the database.
 pub fn enable_tenancy(
     config: &PostgresConfig,
     ask: &EnableCommand,
 ) -> Result<EnableReport, EnableCommandError> {
     crate::enable::check_operator(&ask.operator)?;
+    enable_with(config, ask, None)
+}
+
+/// [`enable_tenancy`] with `between` run on the command's connection after the checks made
+/// before the transaction and before the transaction begins: what a pooler that changes or
+/// resets the server session leaves the command with.
+///
+/// # Errors
+///
+/// As [`enable_tenancy`].
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn enable_tenancy_between_for_tests(
+    config: &PostgresConfig,
+    ask: &EnableCommand,
+    between: &str,
+) -> Result<EnableReport, EnableCommandError> {
+    enable_with(config, ask, Some(between))
+}
+
+fn enable_with(
+    config: &PostgresConfig,
+    ask: &EnableCommand,
+    between: Option<&str>,
+) -> Result<EnableReport, EnableCommandError> {
+    // A pooler in transaction mode can also answer that a statement the connection prepared is
+    // not there. An error of the commit is never mapped: it is `NotConfirmed`.
+    enable_on_one_session(config, ask, between).map_err(|e| match e {
+        EnableCommandError::Failed(e) if pooler_sign(&e) => session_moved(),
+        e => e,
+    })
+}
+
+/// [`enable_with`], with a pooler's own errors left as the database's.
+fn enable_on_one_session(
+    config: &PostgresConfig,
+    ask: &EnableCommand,
+    between: Option<&str>,
+) -> Result<EnableReport, EnableCommandError> {
     let mut marker = TenancyMarker::new(&ask.operator, ask.at)?;
     let mut conn = Connector::new(config)?.connect()?;
     let budget = config.io_timeout.max(std::time::Duration::from_secs(60));
@@ -500,18 +541,21 @@ pub fn enable_tenancy(
     };
     // The migration's lock, held by this session before the transaction begins: the
     // transaction's snapshot is taken after it, so a migration that held it is wholly seen.
-    // The server session that holds it is noted: a pooler in transaction mode may run the
-    // transaction on another one, which the lock does not cover.
+    // A pooler in transaction mode may run the transaction on another server session, which
+    // the lock does not cover: the transaction asks whether its own session holds it.
     let migrate = lock_id(&config.schema, "migrate", &[]);
-    let row = tx.query_one(
-        "SELECT pg_try_advisory_lock($1), pg_backend_pid()",
-        &[&migrate],
+    let locked: bool = get(
+        &tx.query_one("SELECT pg_try_advisory_lock($1)", &[&migrate])?,
+        0,
     )?;
-    let (locked, holder): (bool, i32) = (get(&row, 0)?, get(&row, 1)?);
     if !locked {
-        return Err(in_use());
+        return Err(locked_out());
     }
     let result = (|| -> Result<EnableReport, EnableCommandError> {
+        check_login(&mut tx)?;
+        if let Some(sql) = between {
+            tx.batch(sql)?;
+        }
         // A real run locks `cluster_in_force` against inserts (an insert's `ROW EXCLUSIVE`
         // conflicts with `SHARE`) before any statement takes the transaction's snapshot: `SET
         // LOCAL` and `LOCK TABLE` take none, so the snapshot is taken after the lock is
@@ -523,16 +567,35 @@ pub fn enable_tenancy(
         } else {
             " LOCK TABLE cluster_in_force IN SHARE MODE;"
         };
-        let begin = format!("{mode}{}{lock}", Scope::Platform.settings_sql()?);
+        // The search path is set again for this transaction, so on another server session the
+        // lock names the same table and the check of the session below is what refuses.
+        // As every transaction of the store: the commit waits for the standby, and the warning
+        // that it did not comes through, whatever the login's own defaults are.
+        //
+        // The server's limits for a call of a running store are too short for a page of the walk
+        // and for the commit: a statement has the budget the client gives it, and the
+        // transaction as long as the walk takes.
+        let millis = budget.as_millis().min(i32::MAX as u128);
+        let whole = if tx.conn.server_version >= 170_000 {
+            " SET LOCAL transaction_timeout = 0;"
+        } else {
+            ""
+        };
+        let begin = format!(
+            "{mode} SET LOCAL search_path TO {}; SET LOCAL client_min_messages = warning; \
+             SET LOCAL synchronous_commit = on; SET LOCAL statement_timeout = {millis}; \
+             SET LOCAL idle_in_transaction_session_timeout = {millis};{whole}{}{lock}",
+            config.schema,
+            Scope::Platform.settings_sql()?
+        );
         tx.batch(&begin)?;
         tx.open = true;
         let out = (|| -> Result<Option<EnableReport>, EnableCommandError> {
-            let now: i32 = get(&tx.query_one("SELECT pg_backend_pid()", &[])?, 0)?;
-            if now != holder {
+            if !get::<bool>(&tx.query_one(HOLDS_LOCK, &[&migrate])?, 0)? {
                 return Err(session_moved());
             }
             checks(&mut tx, !ask.dry_run)?;
-            if let Some(report) = checks_report(&mut tx)? {
+            if let Some(report) = checks_report(&mut tx, budget)? {
                 return Ok(Some(report));
             }
             if ask.dry_run {
@@ -593,21 +656,34 @@ fn finish(
     }
 }
 
-/// The refusal while a node leads or another session holds the migration's lock.
+/// The refusal of a connection whose statements reach more than one server session.
 fn session_moved() -> EnableCommandError {
     EnableCommandError::refused(
         REFUSED_SESSION_MOVED,
-        "the command's transaction ran on another server session than the one that took the \
-         migration's lock (a pooler in transaction mode?): connect directly, or through a \
-         pooler in session mode",
+        "the command's statements ran on more than one server session, and the migration's lock \
+         covers only the one that took it (a pooler in transaction mode?): connect directly, or \
+         through a pooler in session mode. If the next run answers `in_use` with every node \
+         stopped, the pooler still keeps the session that holds the lock: make it close its \
+         server connections (for PgBouncer, `RECONNECT`)",
     )
 }
 
+/// The refusal while a node leads.
 fn in_use() -> EnableCommandError {
     EnableCommandError::refused(
         REFUSED_IN_USE,
-        "a node holds the leader lease, or another session holds the migration's lock: stop \
-         every node first",
+        "a node holds the leader lease, or held it moments ago: stop every node first",
+    )
+}
+
+/// The refusal while another session holds the migration's lock.
+fn locked_out() -> EnableCommandError {
+    EnableCommandError::refused(
+        REFUSED_IN_USE,
+        "another session holds the migration's lock: `attenuo store migrate` or another \
+         offline store command runs on this schema, or a pooler in transaction mode kept the \
+         lock of an earlier run of this one (make the pooler close its server connections, for \
+         PgBouncer with `RECONNECT`, and connect directly)",
     )
 }
 
@@ -626,20 +702,80 @@ fn end(tx: &mut Tx<'_>) {
     tx.open = false;
 }
 
+/// Whether the server session of the statement holds the advisory lock `$1`: `pg_locks` has the
+/// high and the low half of its number apart.
+const HOLDS_LOCK: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l \
+     WHERE l.locktype = 'advisory' AND l.granted AND l.pid = pg_backend_pid() \
+     AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d \
+     WHERE d.datname = current_database()) AND l.objsubid = 1 \
+     AND ((l.classid::bigint << 32) | l.objid::bigint) = $1)";
+
+/// Whether the login may act as the owner of the audit tables and has the owner's rights
+/// without a `SET ROLE` (`NULL` when it finds no `audit` table), its name, whether the table
+/// the command locks is there, the search path of the server session that answers, and whether
+/// the login may use the schema `$1` (`NULL` when there is none).
+const LOGIN_CHECK: &str = "SELECT (SELECT pg_catalog.pg_has_role(c.relowner, 'MEMBER') \
+     AND pg_catalog.pg_has_role(c.relowner, 'USAGE') FROM pg_catalog.pg_class c \
+     WHERE c.oid = to_regclass('audit')), current_user::text, \
+     to_regclass('cluster_in_force') IS NOT NULL, current_setting('search_path'), \
+     (SELECT pg_catalog.has_schema_privilege(n.oid, 'USAGE') FROM pg_catalog.pg_namespace n \
+     WHERE n.nspname = $1)";
+
+/// Whether a session's search path is `schema` alone. The server puts a name that is one of its
+/// keywords (`values`) in double quotes; a schema's name holds none of its own.
+fn path_is(path: &str, schema: &str) -> bool {
+    path.strip_prefix('"')
+        .and_then(|p| p.strip_suffix('"'))
+        .unwrap_or(path)
+        == schema
+}
+
+/// Refuse a schema without the tables the command locks and a login that may not act as their
+/// owner, before the command's transaction begins: a dry run would pass where a real run is
+/// refused by the database, and a real run's first statement, the lock on `cluster_in_force`,
+/// would fail in the database's words for either. An answer from a server session
+/// without the search path this connection set when it was made (a pooler in transaction mode)
+/// would be about the tables of another schema: it is `session_moved`.
+fn check_login(tx: &mut Tx<'_>) -> Result<(), EnableCommandError> {
+    let schema = tx.schema;
+    let row = tx.query_one(LOGIN_CHECK, &[&schema])?;
+    let (owner, login): (Option<bool>, String) = (get(&row, 0)?, get(&row, 1)?);
+    let (locks, path): (bool, String) = (get(&row, 2)?, get(&row, 3)?);
+    if !path_is(&path, schema) {
+        return Err(session_moved());
+    }
+    let usable: Option<bool> = get(&row, 4)?;
+    match owner {
+        Some(true) if locks => Ok(()),
+        // A login that may not use the schema finds no table in it.
+        _ if owner == Some(false) || usable == Some(false) => Err(EnableCommandError::refused(
+            REFUSED_NOT_OWNER,
+            format!(
+                "the login {login:?} does not have the rights of the role that owns the schema's \
+                 tables (it is no member of it, or does not inherit its rights): turn tenancy on with the migration login (`attenuo_migrate`), as for `attenuo \
+                 store migrate`, never with the runtime login"
+            ),
+        )),
+        _ => Err(not_current(super::migrations::current(tx)?.map(|(v, _)| v))),
+    }
+}
+
+/// The refusal of a schema that is not at this build's version.
+fn not_current(found: Option<u32>) -> EnableCommandError {
+    EnableCommandError::refused(
+        REFUSED_SCHEMA_NOT_CURRENT,
+        format!(
+            "the schema is at version {}, this build's is {POSTGRES_SCHEMA_VERSION}: run \
+             `attenuo store migrate` first",
+            found.map_or_else(|| "none".to_owned(), |v| v.to_string())
+        ),
+    )
+}
+
 /// The schema, the lease and the import: refused unless current, unheld and finished. With
 /// `lock`, the lease's row stays locked to the end of the transaction, so a node's takeover
 /// waits for the marker's commit and then reads the raised `min_reader_version`.
 fn checks(tx: &mut Tx<'_>, lock: bool) -> Result<(), EnableCommandError> {
-    let not_current = |found: Option<u32>| {
-        EnableCommandError::refused(
-            REFUSED_SCHEMA_NOT_CURRENT,
-            format!(
-                "the schema is at version {}, this build's is {POSTGRES_SCHEMA_VERSION}: run \
-                 `attenuo store migrate` first",
-                found.map_or_else(|| "none".to_owned(), |v| v.to_string())
-            ),
-        )
-    };
     let Some((found, _)) = super::migrations::current(tx)? else {
         return Err(not_current(None));
     };
@@ -687,7 +823,10 @@ fn checks(tx: &mut Tx<'_>, lock: bool) -> Result<(), EnableCommandError> {
 
 /// The marker and the chains: `Some` for a store already pending or enabled; refused for a
 /// tenant chain without a marker and for a default chain that does not verify.
-fn checks_report(tx: &mut Tx<'_>) -> Result<Option<EnableReport>, EnableCommandError> {
+fn checks_report(
+    tx: &mut Tx<'_>,
+    budget: std::time::Duration,
+) -> Result<Option<EnableReport>, EnableCommandError> {
     // The command holds no key: only an anchor the prune role marked done counts.
     let facts = facts_in(tx, &super::trust::Trust::default())?;
     if let Some(report) = already(&facts)? {
@@ -703,27 +842,51 @@ fn checks_report(tx: &mut Tx<'_>) -> Result<Option<EnableReport>, EnableCommandE
             "the store holds a tenant chain but no tenancy marker",
         ));
     }
-    default_chain_verifies(tx)?;
+    default_chain_verifies(tx, budget)?;
     Ok(None)
 }
 
-/// Refuse a default chain that does not verify by hash from its newest anchor (or its
-/// genesis). No keys: the signed verify is the server's.
-fn default_chain_verifies(tx: &mut Tx<'_>) -> Result<(), EnableCommandError> {
+/// Refuse a default chain that does not verify by hash from the anchor the store's facts stand
+/// on ([`facts_in`]), or from its genesis, to the head the store keeps. The command holds no
+/// key, so that is the newest anchor the prune role marked done; a newer one still deleting is passed over,
+/// since the runtime role may insert such a row. The rows below it are then still there and
+/// are walked, or a prune has begun to delete them: that is `prune_unfinished`, not a broken
+/// chain. No keys: the signed verify is the server's.
+fn default_chain_verifies(
+    tx: &mut Tx<'_>,
+    budget: std::time::Duration,
+) -> Result<(), EnableCommandError> {
     const PAGE: i64 = 1000;
-    let anchor = tx.query_opt(
-        "SELECT through_seq, through_hash FROM audit_anchors ORDER BY through_seq DESC LIMIT 1",
-        &[],
-    )?;
-    let first = match anchor {
+    let first = match super::trust::trusted_anchor(tx, &super::trust::Trust::default())? {
         None => (1u64, crate::log::GENESIS_HASH.to_string()),
-        Some(r) => {
-            let through: i64 = get(&r, 0)?;
-            let hash: String = get(&r, 1)?;
-            (u64::try_from(through).unwrap_or(0).saturating_add(1), hash)
-        }
+        Some(a) => (
+            a.anchor.through_seq.saturating_add(1),
+            a.anchor.through_hash,
+        ),
     };
     let mut next = i64::try_from(first.0).unwrap_or(i64::MAX);
+    // A prune deletes the lowest rows first, up to its anchor: the rows it took are missing
+    // from the start of what is walked here.
+    let unfinished: Option<i64> = get(
+        &tx.query_one(
+            "SELECT (SELECT min(a.through_seq) FROM audit_anchors a WHERE a.state = 'deleting' \
+             AND x.low > $1 AND a.through_seq >= x.low - 1) \
+             FROM (SELECT min(seq) AS low FROM audit WHERE seq >= $1) x",
+            &[&next],
+        )?,
+        0,
+    )?;
+    if let Some(through) = unfinished {
+        return Err(EnableCommandError::refused(
+            REFUSED_PRUNE_UNFINISHED,
+            format!(
+                "a prune of the audit log through seq {through} began to delete rows and did \
+                 not finish: start the server, without tenancy, until it has finished the \
+                 prune, stop it, and run this again. A prune the server does not finish is \
+                 named in its log; `attenuo audit verify` then says what is missing"
+            ),
+        ));
+    }
     let mut entries: Vec<Result<AuditEntry, AuditError>> = Vec::new();
     // Paged into memory one page at a time, then walked: the walk needs an iterator, and a
     // page holds at most `PAGE` rows.
@@ -731,6 +894,9 @@ fn default_chain_verifies(tx: &mut Tx<'_>) -> Result<(), EnableCommandError> {
     let mut expected = Some(first);
     let mut after_sealed = crate::sealed_log::AfterSealed::default();
     loop {
+        // Each page has the budget of a whole run, so a long log takes the time it needs while a
+        // database that stops answering still ends the command.
+        tx.deadline = Deadline::after(budget);
         let rows = tx.query(
             concat!(
                 "SELECT ",
@@ -769,6 +935,21 @@ fn default_chain_verifies(tx: &mut Tx<'_>) -> Result<(), EnableCommandError> {
             None => break,
         }
     }
+    tx.deadline = Deadline::after(budget);
+    if report.is_none() {
+        // The last row walked is the head: rows gone from the end link to nothing that is left.
+        let row = tx.query_one("SELECT seq, entry_hash FROM audit_head WHERE id = 1", &[])?;
+        let (seq, hash): (i64, String) = (get(&row, 0)?, get(&row, 1)?);
+        if expected != Some((super::log::seq_of(seq)?.saturating_add(1), hash)) {
+            return Err(EnableCommandError::refused(
+                REFUSED_CHAIN_BROKEN,
+                format!(
+                    "the audit log does not end at its head, seq {seq}: run `attenuo audit \
+                     verify` first"
+                ),
+            ));
+        }
+    }
     match report {
         None => Ok(()),
         Some(r) => Err(EnableCommandError::refused(
@@ -780,5 +961,20 @@ fn default_chain_verifies(tx: &mut Tx<'_>) -> Result<(), EnableCommandError> {
                     .map_or_else(|| "unknown".to_owned(), |s| s.to_string())
             ),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_is;
+
+    #[test]
+    fn a_search_path_is_the_schema_alone() {
+        for path in ["values", "\"values\""] {
+            assert!(path_is(path, "values"), "{path}");
+        }
+        for path in ["\"$user\", public", "", "\"\"", "values, public", "values2"] {
+            assert!(!path_is(path, "values"), "{path}");
+        }
     }
 }
