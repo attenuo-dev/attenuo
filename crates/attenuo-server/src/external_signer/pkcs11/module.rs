@@ -529,22 +529,65 @@ mod tests {
         assert_eq!(registry.state().kept.len(), MAX_TRIES);
     }
 
+    /// SoftHSM's library, or a line that says that it is not there.
+    fn softhsm() -> Option<&'static Path> {
+        let softhsm = Path::new("/usr/lib/softhsm/libsofthsm2.so");
+        if softhsm.exists() {
+            return Some(softhsm);
+        }
+        assert!(
+            std::env::var("ATTENUO_REQUIRE_SOFTHSM").as_deref() != Ok("1"),
+            "ATTENUO_REQUIRE_SOFTHSM=1 and there is no {}",
+            softhsm.display()
+        );
+        eprintln!("skip: no {}", softhsm.display());
+        None
+    }
+
+    /// A module that an earlier try of the process initialized is good. SoftHSM reads its
+    /// configuration then, from the environment or from a file of the system that not every
+    /// user may read. So the test runs itself again, in a process with a configuration of its
+    /// own.
+    #[test]
+    fn a_module_that_is_initialized_already_is_good() {
+        const CHILD: &str = "ATTENUO_TEST_INITIALIZES";
+        let Some(softhsm) = softhsm() else { return };
+        if std::env::var_os(CHILD).is_some() {
+            let file = File::open(softhsm).unwrap();
+            for _ in 0..2 {
+                load_pkcs11(&file).unwrap();
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (conf, tokens) = (dir.path().join("softhsm2.conf"), dir.path().join("tokens"));
+        std::fs::create_dir(&tokens).unwrap();
+        std::fs::write(
+            &conf,
+            format!("directories.tokendir = {}\n", tokens.display()),
+        )
+        .unwrap();
+        // The test's name: that of its thread is not always it.
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!("{module}::a_module_that_is_initialized_already_is_good");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env("SOFTHSM2_CONF", &conf)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&child.stdout);
+        let text = format!("{out}{}", String::from_utf8_lossy(&child.stderr));
+        assert!(child.status.success() && out.contains("1 passed"), "{text}");
+    }
+
     /// The real dynamic loader, with copies of SoftHSM's library that differ in a byte at the
     /// end: what is loaded is the file that was checked, also when garbage is at its path by
     /// then; its descriptor stays open; and a second library, loaded beside it, is not taken
     /// for the first.
     #[test]
     fn the_dynamic_loader_loads_the_checked_file() {
-        let softhsm = Path::new("/usr/lib/softhsm/libsofthsm2.so");
-        if !softhsm.exists() {
-            assert!(
-                std::env::var("ATTENUO_REQUIRE_SOFTHSM").as_deref() != Ok("1"),
-                "ATTENUO_REQUIRE_SOFTHSM=1 and there is no {}",
-                softhsm.display()
-            );
-            eprintln!("skip: no {}", softhsm.display());
-            return;
-        }
+        let Some(softhsm) = softhsm() else { return };
         let bytes = std::fs::read(softhsm).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let copy = |name: &str, last: u8| {
@@ -566,9 +609,7 @@ mod tests {
         let open = std::fs::read_dir("/proc/self/fd").unwrap();
         let mut open = open.filter_map(|e| std::fs::read_link(e.ok()?.path()).ok());
         assert!(open.any(|p| p == Path::new(&deleted)), "it stays open");
-        // The second library is initialized too, twice: a try before this one may have done it.
-        let twice = |file: &File| load_pkcs11(file).and_then(|_| load_pkcs11(file));
-        leaked().load(&b, sha_b, twice).unwrap();
+        leaked().load(&b, sha_b, library).unwrap();
         let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
         assert!(maps.contains(&deleted) && maps.contains(&*b.to_string_lossy()));
         // Something that is no library is an error with the loader's words, on one line.

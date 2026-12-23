@@ -195,8 +195,10 @@ struct State {
     refused: Vec<PinDigest>,
     /// The PIN the token took last.
     taken: Option<PinDigest>,
-    /// The logins with `taken`, since the last good one, whose answer was unclear.
-    unclear: Option<Unclear>,
+    /// Of a PIN the token took: its logins since the last good one whose answer was unclear.
+    /// Only an outcome of that same PIN changes it. What becomes of another says nothing of it,
+    /// so a file that holds another one for a while does not give this one more tries.
+    unclear: HashMap<PinDigest, Unclear>,
     /// The token said that its PIN is locked.
     locked: bool,
 }
@@ -288,26 +290,25 @@ impl Drop for Trying<'_> {
         match self.outcome {
             Outcome::LoggedIn => {
                 state.taken = Some(self.digest);
-                state.unclear = None;
+                state.unclear.remove(&self.digest);
             }
             Outcome::Already | Outcome::NotLookedAt => {}
             Outcome::Unknown
-                if state.taken == Some(self.digest) && state.unclear_so_far() + 1 < MAX_UNCLEAR =>
+                if state.taken == Some(self.digest)
+                    && state.unclear_so_far(&self.digest) + 1 < MAX_UNCLEAR =>
             {
-                state.unclear = Some(Unclear {
-                    times: state.unclear_so_far() + 1,
-                    at: self.login.time.now(),
-                });
+                let times = state.unclear_so_far(&self.digest) + 1;
+                let at = self.login.time.now();
+                state.unclear.insert(self.digest, Unclear { times, at });
             }
             Outcome::Refused | Outcome::Unknown => {
-                state.taken = None;
-                state.unclear = None;
+                if state.taken == Some(self.digest) {
+                    state.taken = None;
+                }
+                state.unclear.remove(&self.digest);
                 state.refused.push(self.digest);
             }
-            Outcome::Locked => {
-                state.taken = None;
-                state.locked = true;
-            }
+            Outcome::Locked => state.locked = true,
         }
         drop(state);
         self.login.ended.notify_all();
@@ -315,8 +316,8 @@ impl Drop for Trying<'_> {
 }
 
 impl State {
-    fn unclear_so_far(&self) -> u32 {
-        self.unclear.map_or(0, |unclear| unclear.times)
+    fn unclear_so_far(&self, digest: &PinDigest) -> u32 {
+        self.unclear.get(digest).map_or(0, |unclear| unclear.times)
     }
 }
 
@@ -382,7 +383,7 @@ impl TokenLogin {
                         .into(),
                 ));
             }
-            if let Some(unclear) = state.unclear.filter(|_| state.taken == Some(digest)) {
+            if let Some(unclear) = state.unclear.get(&digest) {
                 let since = self.time.now().saturating_duration_since(unclear.at);
                 let left = UNCLEAR_PAUSE.saturating_sub(since);
                 if !left.is_zero() {
@@ -403,7 +404,11 @@ impl TokenLogin {
                 outcome: Outcome::NotLookedAt,
             };
         };
-        // From here on this is the one login under way.
+        // From here on this is the one login under way. Another one may have ended since the
+        // session was asked, and then the PIN is not needed.
+        if session.logged_in().map_err(|f| f.signer_error())? {
+            return Ok(());
+        }
         match facts() {
             Err(fault) => return Err(fault.signer_error()),
             Ok(facts) if facts.pin_locked => {
@@ -437,7 +442,7 @@ impl TokenLogin {
         let outcome = trying.outcome;
         drop(trying);
         // An unclear answer: whether this PIN may be tried again.
-        let again = self.state().unclear;
+        let again = self.state().unclear.get(&digest).copied();
         match (outcome, answer) {
             (Outcome::Already, _) | (_, Ok(())) => Ok(()),
             (Outcome::Locked, Err(fault)) => Err(denied(format!(
@@ -469,7 +474,7 @@ impl TokenLogin {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fake::{Call, FakeHsm};
+    use super::super::fake::{Call, FakeHsm, FakeSession};
     use super::super::token::Token as _;
     use super::*;
     use crate::external_signer::limiter::ManualTime;
@@ -479,6 +484,9 @@ mod tests {
 
     struct Hsm {
         hsm: FakeHsm,
+        /// The last session. The next one is opened before it is closed, since the login ends
+        /// with the last session of all.
+        last: Mutex<Option<FakeSession>>,
         login: Arc<TokenLogin>,
         time: Arc<ManualTime>,
     }
@@ -488,6 +496,7 @@ mod tests {
             let time = ManualTime::new();
             Self {
                 hsm: FakeHsm::new(),
+                last: Mutex::default(),
                 login: Arc::new(TokenLogin::new(time.clone())),
                 time,
             }
@@ -500,12 +509,13 @@ mod tests {
         fn login(&self, pin: &str) -> Result<(), String> {
             let session = self.hsm.open(7).unwrap();
             let facts = || self.hsm.facts(7);
-            self.login
-                .ensure(&session, &Pin::new(pin), facts, Instant::now() + SOON)
-                .map_err(|e| {
-                    assert!(!e.to_string().contains(pin), "{e}");
-                    format!("{:?}: {}", e.kind, e.detail)
-                })
+            let by = Instant::now() + SOON;
+            let done = self.login.ensure(&session, &Pin::new(pin), facts, by);
+            *self.last.lock().unwrap() = Some(session);
+            done.map_err(|e| {
+                assert!(!e.to_string().contains(pin), "{e}");
+                format!("{:?}: {}", e.kind, e.detail)
+            })
         }
 
         /// The logins that reached the token.
@@ -523,6 +533,10 @@ mod tests {
         }
         assert_eq!(t.tried(), 1);
         t.hsm.lose_sessions();
+        t.login(&t.right()).unwrap();
+        assert_eq!(t.tried(), 2);
+        // Another session logged in between the question and the login: the PIN is not sent.
+        t.hsm.state().logged_in_late = 1;
         t.login(&t.right()).unwrap();
         assert_eq!(t.tried(), 2);
         // Somebody was faster: that is a login too.
@@ -712,6 +726,55 @@ mod tests {
         t.hsm.state().pin = "another".into();
         t.login("another").unwrap();
         assert_eq!(t.tried(), 3);
+    }
+
+    /// The file holds another PIN for a while. Whatever becomes of that one says nothing of the
+    /// PIN that worked: its pause and its count go on where they were.
+    #[test]
+    fn another_pin_does_not_give_the_old_one_more_tries() {
+        let odd = RvError::VendorDefined(0x8000_0001);
+        // Refused, unclear, and not looked at: none of them is an outcome of the first PIN.
+        let of_other = [None, Some(odd), Some(RvError::UserPinNotInitialized)];
+        for (n, other) in of_other.into_iter().enumerate() {
+            let t = Hsm::new();
+            let right = t.right();
+            t.login(&right).unwrap();
+            for times in [1, 2] {
+                t.hsm.lose_sessions();
+                t.hsm.state().login_answers.push_back(odd);
+                t.login(&right).unwrap_err();
+                t.hsm.state().login_answers.extend(other);
+                t.login(&format!("other {times}")).unwrap_err();
+                let tried = t.tried();
+                let e = t.login(&right).unwrap_err();
+                assert!(e.contains(&format!("({times} of at most 3")), "{n}: {e}");
+                assert_eq!(t.tried(), tried, "{n}");
+                t.time.advance(UNCLEAR_PAUSE);
+            }
+            t.hsm.state().login_answers.push_back(odd);
+            let e = t.login(&right).unwrap_err();
+            assert!(e.contains("not tried again until the file"), "{n}: {e}");
+            t.time.advance(UNCLEAR_PAUSE);
+            t.login(&right).unwrap_err();
+            assert_eq!(t.tried(), 6, "{n}");
+        }
+        // The other one works. The first waits for its pause all the same, and is a PIN like
+        // any other then: one unclear answer is enough.
+        let t = Hsm::new();
+        let right = t.right();
+        t.login(&right).unwrap();
+        t.hsm.lose_sessions();
+        t.hsm.state().login_answers.push_back(odd);
+        t.login(&right).unwrap_err();
+        t.hsm.state().pin = "other".into();
+        t.login("other").unwrap();
+        t.hsm.lose_sessions();
+        assert!(t.login(&right).unwrap_err().contains("(1 of at most 3"));
+        t.time.advance(UNCLEAR_PAUSE);
+        t.hsm.state().login_answers.push_back(odd);
+        let e = t.login(&right).unwrap_err();
+        assert!(e.contains("not tried again until the file"), "{e}");
+        assert_eq!(t.tried(), 4);
     }
 
     /// A PIN that expired was looked at: it is a refusal, also of a PIN that worked.

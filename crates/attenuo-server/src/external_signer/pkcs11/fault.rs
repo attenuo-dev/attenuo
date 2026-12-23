@@ -58,24 +58,6 @@ impl Fault {
         }
     }
 
-    /// Whether the session, the login or the key's handle is gone while the token may be fine:
-    /// a new session and a login may help at once.
-    pub(super) fn lost_session(&self) -> bool {
-        matches!(
-            self.rv(),
-            Some(
-                RvError::SessionClosed
-                    | RvError::SessionHandleInvalid
-                    | RvError::UserNotLoggedIn
-                    | RvError::DeviceRemoved
-                    | RvError::TokenNotPresent
-                    | RvError::KeyHandleInvalid
-                    | RvError::ObjectHandleInvalid
-                    | RvError::OperationActive
-            )
-        )
-    }
-
     /// The category of the failure and, where one cause is usual, what to check.
     fn means(&self) -> (SignerErrorKind, &'static str) {
         use SignerErrorKind::{BadResponse, Denied, MessageTooLarge, Unavailable};
@@ -84,7 +66,9 @@ impl Fault {
         };
         match rv {
             // Unavailable: the HSM cannot be reached, is busy, or lost what the session held.
-            // Asked again within the signature's bound, in a new session.
+            // Asked again within the signature's bound, in a new session, and every other
+            // thread opens a new one too: after a restart of the HSM any of these can be what
+            // the old sessions answer.
             RvError::DeviceError
             | RvError::DeviceMemory
             | RvError::DeviceRemoved
@@ -203,8 +187,33 @@ pub(super) fn clean(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// The codes that may pass, two of nobody's standard among them.
+    pub(in super::super) const PASSING: [RvError; 21] = [
+        RvError::DeviceError,
+        RvError::DeviceMemory,
+        RvError::DeviceRemoved,
+        RvError::HostMemory,
+        RvError::TokenNotPresent,
+        RvError::SlotIdInvalid,
+        RvError::SessionClosed,
+        RvError::SessionHandleInvalid,
+        RvError::UserNotLoggedIn,
+        RvError::KeyHandleInvalid,
+        RvError::ObjectHandleInvalid,
+        RvError::OperationActive,
+        RvError::OperationNotInitialized,
+        RvError::FunctionCanceled,
+        RvError::Cancel,
+        RvError::CryptokiNotInitialized,
+        RvError::SessionCount,
+        RvError::GeneralError,
+        RvError::FunctionFailed,
+        RvError::VendorDefined(0x8000_0123),
+        RvError::UnknownErrorCode(0x777),
+    ];
 
     fn sign(rv: RvError) -> SignerError {
         Fault::new(rv, Function::Sign).signer_error()
@@ -213,21 +222,10 @@ mod tests {
     /// One code of each group, and that a code nobody knows keeps its number.
     #[test]
     fn each_code_has_the_kind_that_says_what_to_do() {
+        for rv in PASSING {
+            assert_eq!(sign(rv).kind, SignerErrorKind::Unavailable, "{rv:?}");
+        }
         for (rv, kind) in [
-            (RvError::DeviceError, SignerErrorKind::Unavailable),
-            (RvError::GeneralError, SignerErrorKind::Unavailable),
-            (RvError::SessionCount, SignerErrorKind::Unavailable),
-            (RvError::UserNotLoggedIn, SignerErrorKind::Unavailable),
-            (RvError::SessionHandleInvalid, SignerErrorKind::Unavailable),
-            (RvError::KeyHandleInvalid, SignerErrorKind::Unavailable),
-            (
-                RvError::VendorDefined(0x8000_0123),
-                SignerErrorKind::Unavailable,
-            ),
-            (
-                RvError::UnknownErrorCode(0x777),
-                SignerErrorKind::Unavailable,
-            ),
             (RvError::PinIncorrect, SignerErrorKind::Denied),
             (RvError::PinLocked, SignerErrorKind::Denied),
             (RvError::DataLenRange, SignerErrorKind::MessageTooLarge),
@@ -251,30 +249,6 @@ mod tests {
             code(RvError::UserPinNotInitialized),
             "CKR_USER_PIN_NOT_INITIALIZED"
         );
-    }
-
-    /// A lost session is worth a new one at once; a device that fails is not.
-    #[test]
-    fn a_lost_session_is_told_from_a_failing_device() {
-        let lost = |rv| Fault::new(rv, Function::Sign).lost_session();
-        for rv in [
-            RvError::SessionHandleInvalid,
-            RvError::SessionClosed,
-            RvError::UserNotLoggedIn,
-            RvError::DeviceRemoved,
-            RvError::TokenNotPresent,
-            RvError::KeyHandleInvalid,
-            RvError::ObjectHandleInvalid,
-            RvError::OperationActive,
-        ] {
-            assert!(lost(rv), "{rv:?}");
-            // So that the core asks again.
-            assert_eq!(sign(rv).kind, SignerErrorKind::Unavailable, "{rv:?}");
-        }
-        for rv in [RvError::DeviceError, RvError::PinIncorrect] {
-            assert!(!lost(rv), "{rv:?}");
-        }
-        assert!(!Fault::Odd("?".into()).lost_session());
     }
 
     /// What the module or the token gives as text can neither break a log line nor fill it.

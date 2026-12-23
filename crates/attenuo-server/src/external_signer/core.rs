@@ -502,6 +502,11 @@ impl<B: Backend> Signer<B> {
         &self.label
     }
 
+    #[cfg(test)]
+    pub(super) fn backend_for_tests(&self) -> &B {
+        &self.link.backend
+    }
+
     /// The fail-fast window of `class`.
     fn window(&self, class: SignatureClass) -> &Mutex<FailFast> {
         match class {
@@ -776,7 +781,7 @@ mod tests {
     /// reload connects there), and not a panic.
     #[tokio::test]
     async fn a_thread_that_cannot_start_is_an_error() {
-        let e = Runner::start_on(&Memory::WORDS, |job| {
+        let e = Runner::start_on(&<Memory>::WORDS, |job| {
             drop(job);
             Err(std::io::Error::other("no more threads"))
         })
@@ -790,7 +795,7 @@ mod tests {
     #[test]
     fn no_backend_starts_with_a_longer_wait() {
         let start = |timeout_ms, attempts| {
-            Link::start(Memory::new(ManualTime::new()), timeout_ms, attempts, None).map(|_| ())
+            Link::start(<Memory>::new(ManualTime::new()), timeout_ms, attempts, None).map(|_| ())
         };
         for (timeout_ms, attempts) in [(2_500, 1), (1_200, 2), (1, 5)] {
             start(timeout_ms, attempts).unwrap();
@@ -809,8 +814,9 @@ mod tests {
         Garbage,
     }
 
-    /// A key in memory with the answers a test asks for, then good signatures.
-    struct Memory {
+    /// A key in memory with the answers a test asks for, then good signatures. With `QUEUE`,
+    /// "too many" is said by a queue of its own.
+    struct Memory<const QUEUE: bool = false> {
         key: ring::signature::Ed25519KeyPair,
         time: Arc<ManualTime>,
         /// How long an answer takes, on the test's clock.
@@ -820,7 +826,7 @@ mod tests {
         refreshed: AtomicUsize,
     }
 
-    impl Memory {
+    impl<const QUEUE: bool> Memory<QUEUE> {
         fn new(time: Arc<ManualTime>) -> Self {
             let rng = ring::rand::SystemRandom::new();
             let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
@@ -838,7 +844,7 @@ mod tests {
     /// The longest message [`Memory`] signs.
     const LONGEST: usize = 100;
 
-    impl Backend for Memory {
+    impl<const QUEUE: bool> Backend for Memory<QUEUE> {
         const NAME: &'static str = "memory";
         const WORDS: Words<u64> = Words {
             thread: "memory-signer",
@@ -850,7 +856,7 @@ mod tests {
             window_closed: "signing again",
         };
         const DETERMINISTIC: bool = true;
-        const OWN_QUEUE: bool = false;
+        const OWN_QUEUE: bool = QUEUE;
         type Version = u64;
 
         async fn read_listing(
@@ -912,7 +918,7 @@ mod tests {
         }
 
         fn with(share: Option<Share>, time: Arc<ManualTime>, attempts: u32) -> Self {
-            let memory = Memory::new(time.clone());
+            let memory: Memory = Memory::new(time.clone());
             let public_key = memory.key.public_key().as_ref().try_into().unwrap();
             let metrics = Metrics::new();
             let millis = u64::try_from(TIMEOUT.as_millis()).unwrap();
@@ -1117,6 +1123,27 @@ mod tests {
             f.answer(&[denied]);
             assert_eq!(f.sign(Token), want, "{used} used");
             assert_eq!(f.memory().refreshed.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// The backend's queue drops the second attempt. The answer is why there was a second: the
+    /// failure of the first, or the refusal after which the credential was read again.
+    #[test]
+    fn what_failed_first_is_the_answer_when_the_queue_drops_the_retry() {
+        for first in [SignerErrorKind::Unavailable, SignerErrorKind::Denied] {
+            let time = ManualTime::new();
+            let memory = Memory::<true>::new(time.clone());
+            let link = Link::start_at(memory, 2_000, 2, None, time.clone()).unwrap();
+            let ask = || {
+                let attempt = |link: Arc<Link<Memory<true>>>, by| async move {
+                    link.backend.sign_once(Token, &1, b"message", by).await
+                };
+                link.call_by(attempt, time.now() + TIMEOUT, || true)
+            };
+            *link.backend.answers.lock().unwrap() = vec![Answer::Fails(first), BUSY, BUSY];
+            assert_eq!(ask().unwrap_err().kind, first);
+            assert_eq!(link.backend.asked.load(Ordering::SeqCst), 2);
+            assert_eq!(ask().unwrap_err().kind, SignerErrorKind::Throttled);
         }
     }
 

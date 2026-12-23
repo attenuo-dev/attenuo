@@ -10,7 +10,13 @@
 //!
 //! [`MAX_LOST`] is where no new thread is started, and not the most that can be lost: the calls
 //! under way when the eighth is lost can hang too. So at most 7 threads and those that all pools
-//! have at that time are lost.
+//! have at that time are lost, the threads of dropped pools that still close included.
+//!
+//! The threads of a pool that is dropped (a keys reload replaced its signer) close their
+//! sessions, and that is no hang: a module may do it one session after the other. They count as
+//! lost only once none of them has closed its session for the time one call has. So a pool that
+//! goes takes no thread from the one that comes, and pools whose sessions do not close stop new
+//! threads all the same, that much later.
 //!
 //! An HSM that is slow is not one that hangs. When more is asked for than it signs, calls wait,
 //! and one that has waited until too little of its time is left ([`time_needed`]) is not made:
@@ -27,7 +33,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use attenuo_token::SignatureClass;
@@ -43,30 +49,88 @@ const RECENT: usize = 16;
 /// How much of its time a call that waited must have left to be made: twice what the slowest of
 /// the last calls took, so that an HSM that signs in 2 ms and one that needs 200 ms are both
 /// asked as late as is safe. At least a tenth of `timeout`, since a thread may be woken late, and
-/// at most three quarters of it, so that a call that did not wait is always made, however slow
-/// the last ones were.
+/// at most three quarters of it, so that one that waited a little is made however slow the last
+/// ones were. A call that did not wait is made whatever is left of its time: nothing here can
+/// give it more, and only its caller knows why it has less.
 fn time_needed(slowest: Duration, timeout: Duration) -> Duration {
     (slowest * 2).clamp(timeout / 10, timeout / 4 * 3)
 }
 
 /// The threads lost to one module, in every pool.
-#[derive(Debug, Default)]
-pub(super) struct Lost(AtomicUsize);
+#[derive(Default)]
+pub(super) struct Lost {
+    /// Those whose call was given up and is not back.
+    given_up: AtomicUsize,
+    /// The pools that were dropped and whose threads close their sessions, by [`Shared::id`].
+    closing: Mutex<HashMap<usize, Closing>>,
+    /// The pools, which are told when a thread is lost or comes back: that decides which calls
+    /// they can make.
+    pools: Mutex<Vec<Weak<dyn Recount>>>,
+    next_pool: AtomicUsize,
+}
+
+/// The threads of a dropped pool that close their sessions.
+struct Closing {
+    threads: usize,
+    /// They count as lost from then on. It moves on with each session that is closed.
+    late: Instant,
+}
+
+/// What a pool does when the count of lost threads changed.
+trait Recount: Send + Sync {
+    fn recount(self: Arc<Self>);
+}
 
 impl Lost {
     pub(super) fn count(&self) -> usize {
-        self.0.load(Ordering::SeqCst)
+        let now = Instant::now();
+        let closing = self.closing();
+        let late = closing.values().filter(|pool| pool.late <= now);
+        self.given_up.load(Ordering::SeqCst) + late.map(|pool| pool.threads).sum::<usize>()
     }
 
     fn room(&self) -> bool {
         self.count() < MAX_LOST
     }
 
-    /// Count this thread as lost while `f` runs: something nobody waits for.
-    fn during(&self, f: impl FnOnce()) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        let _ = catch_unwind(AssertUnwindSafe(f));
-        self.0.fetch_sub(1, Ordering::SeqCst);
+    fn closing(&self) -> MutexGuard<'_, HashMap<usize, Closing>> {
+        self.closing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// As if none of the threads that close now had got there for their time.
+    #[cfg(test)]
+    pub(super) fn closing_took_too_long(&self) {
+        for pool in self.closing().values_mut() {
+            pool.late = Instant::now();
+        }
+    }
+
+    /// Run `close`, which ends what a thread of the dropped pool `id` worked with. `limit` is
+    /// how long that pool may take for its next session.
+    fn while_closing(&self, id: usize, limit: Duration, close: impl FnOnce()) {
+        let late = Instant::now() + limit;
+        let first = Closing { threads: 0, late };
+        self.closing().entry(id).or_insert(first).threads += 1;
+        let _ = catch_unwind(AssertUnwindSafe(close));
+        let mut closing = self.closing();
+        if let Some(pool) = closing.get_mut(&id) {
+            pool.threads -= 1;
+            pool.late = Instant::now() + limit;
+            if pool.threads == 0 {
+                closing.remove(&id);
+            }
+        }
+        drop(closing);
+        self.tell();
+    }
+
+    /// Have every pool look again at the calls that wait. Never with the state of one locked.
+    fn tell(&self) {
+        let pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
+        let pools: Vec<_> = pools.iter().filter_map(Weak::upgrade).collect();
+        for pool in pools {
+            pool.recount();
+        }
     }
 }
 
@@ -124,6 +188,8 @@ struct Waiting<S> {
     id: u64,
     work: Work,
     since: Instant,
+    /// There was no thread for it at once, or another call took it.
+    waited: bool,
     /// When whoever asked stops waiting.
     by: Instant,
     job: Job<S>,
@@ -185,6 +251,8 @@ impl<S> State<S> {
 }
 
 struct Shared<S> {
+    /// Its number among the pools of the module.
+    id: usize,
     state: Mutex<State<S>>,
     /// There may be a call to take, or the pool is closed.
     changed: Condvar,
@@ -227,7 +295,8 @@ impl<S: 'static> Pool<S> {
         lost: Arc<Lost>,
         make: impl Fn() -> S + Send + Sync + 'static,
     ) -> Self {
-        Self(Arc::new(Shared {
+        let shared = Arc::new(Shared {
+            id: lost.next_pool.fetch_add(1, Ordering::SeqCst),
             state: Mutex::new(State {
                 first: VecDeque::new(),
                 tokens: VecDeque::new(),
@@ -243,7 +312,17 @@ impl<S: 'static> Pool<S> {
             most,
             timeout,
             lost,
-        }))
+        });
+        let this: Weak<Shared<S>> = Arc::downgrade(&shared);
+        let mut pools = shared
+            .lost
+            .pools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pools.retain(|pool| pool.strong_count() > 0);
+        pools.push(this);
+        drop(pools);
+        Self(shared)
     }
 
     /// Have `job` run on one of the threads for somebody who waits until `by`. When it cannot be
@@ -269,6 +348,7 @@ impl<S: 'static> Pool<S> {
             id,
             work,
             since: Instant::now(),
+            waited: false,
             by,
             job,
         });
@@ -278,6 +358,7 @@ impl<S: 'static> Pool<S> {
             drop(state);
             return Err(started.err().map_or(Refused::AllLost, Refused::NoThread));
         }
+        shared.note_who_waits(&mut state);
         drop(state);
         shared.changed.notify_one();
         Ok(Ticket {
@@ -285,6 +366,15 @@ impl<S: 'static> Pool<S> {
             id,
             work,
         })
+    }
+}
+
+#[cfg(test)]
+impl<S: 'static> Pool<S> {
+    /// How many calls wait for a thread.
+    pub(super) fn waiting(&self) -> usize {
+        let state = self.0.state();
+        state.first.len() + state.tokens.len()
     }
 }
 
@@ -317,12 +407,18 @@ impl<S: 'static> Ticket<S> {
             let Some(call) = at.and_then(|at| line.remove(at)) else {
                 return GivenUp::Ended;
             };
-            let why = state.behind(&call, shared.timeout);
+            // Threads can be lost without a word: sessions that take too long to close.
+            let why = if shared.has_thread(&state, self.work) {
+                state.behind(&call, shared.timeout)
+            } else {
+                Refused::AllLost
+            };
             drop(state);
             return GivenUp::NotMade(why);
         }
         state.live -= 1;
-        shared.lost.0.fetch_add(1, Ordering::SeqCst);
+        shared.lost.given_up.fetch_add(1, Ordering::SeqCst);
+        drop(state);
         tracing::warn!(
             target: crate::external_signer::core::LOG_TARGET,
             lost = shared.lost.count(),
@@ -330,29 +426,7 @@ impl<S: 'static> Ticket<S> {
             "[issuer.pkcs11]: a call into the module did not come back in time; it is given \
              up, and its thread is lost until it does"
         );
-        if let Err(e) = shared.staff(&mut state) {
-            tracing::warn!(
-                target: crate::external_signer::core::LOG_TARGET,
-                error = %e,
-                "[issuer.pkcs11]: no thread could be started in its place"
-            );
-        }
-        // Those that no thread will ever take.
-        let mut stranded = VecDeque::new();
-        for work in [
-            Work::Sign(SignatureClass::Audit),
-            Work::Sign(SignatureClass::Token),
-        ] {
-            if !shared.has_thread(&state, work) {
-                stranded.append(state.line(work));
-            }
-        }
-        drop(state);
-        // A thread that waits may take a token's call now.
-        shared.changed.notify_one();
-        for call in stranded {
-            refuse(call.job, Refused::AllLost);
-        }
+        shared.lost.tell();
         GivenUp::UnderWay
     }
 }
@@ -394,15 +468,15 @@ impl<S: 'static> Shared<S> {
     }
 
     /// Start a thread when more calls can be taken than threads wait for one, there is a place,
-    /// and not too many are lost.
-    fn staff(self: &Arc<Self>, state: &mut State<S>) -> std::io::Result<()> {
+    /// and not too many are lost. Whether one was started.
+    fn staff(self: &Arc<Self>, state: &mut State<S>) -> std::io::Result<bool> {
         let tokens = state.tokens.len().min(self.token_places(state));
         if state.closed
             || state.first.len() + tokens <= state.idle
             || state.live >= self.most
             || !self.lost.room()
         {
-            return Ok(());
+            return Ok(false);
         }
         let shared = Arc::clone(self);
         std::thread::Builder::new()
@@ -410,7 +484,19 @@ impl<S: 'static> Shared<S> {
             .spawn(move || shared.work())?;
         state.live += 1;
         state.idle += 1;
-        Ok(())
+        Ok(true)
+    }
+
+    /// Mark the calls that no thread takes at once, since there are more of them than threads
+    /// that are free, or than tokens may have.
+    fn note_who_waits(&self, state: &mut State<S>) {
+        let free = state.idle;
+        let for_tokens = free.saturating_sub(state.first.len());
+        let for_tokens = self.token_places(state).min(for_tokens);
+        let first = state.first.iter_mut().skip(free);
+        for call in first.chain(state.tokens.iter_mut().skip(for_tokens)) {
+            call.waited = true;
+        }
     }
 
     /// The call that a thread, which is idle until then, takes now: the oldest of the audit
@@ -424,9 +510,14 @@ impl<S: 'static> Shared<S> {
             return Next::Nothing;
         };
         let behind = state.behind(&call, self.timeout);
-        if call.work != Work::Start
-            && matches!(&behind, Refused::Behind { left, needed, .. } if left < needed)
-        {
+        let late = match &behind {
+            // With nothing left, whoever asked is about to give it up.
+            Refused::Behind { left, needed, .. } => {
+                left.is_zero() || (call.waited && left < needed)
+            }
+            _ => false,
+        };
+        if late && call.work != Work::Start {
             return Next::Refuse(call.job, behind);
         }
         let since = Instant::now();
@@ -447,7 +538,8 @@ impl<S: 'static> Shared<S> {
                     if state.closed {
                         state.live -= 1;
                         drop(state);
-                        return self.lost.during(move || drop(own));
+                        let close = move || drop(own);
+                        return self.lost.while_closing(self.id, self.timeout, close);
                     }
                     match self.next(&mut state) {
                         Next::Nothing => {}
@@ -490,12 +582,52 @@ impl<S: 'static> Shared<S> {
             if state.closed || state.live >= self.most {
                 drop(state);
                 let _ = catch_unwind(AssertUnwindSafe(move || drop(own)));
-                self.lost.0.fetch_sub(1, Ordering::SeqCst);
+                self.lost.given_up.fetch_sub(1, Ordering::SeqCst);
+                self.lost.tell();
                 return;
             }
             state.live += 1;
             state.idle += 1;
-            self.lost.0.fetch_sub(1, Ordering::SeqCst);
+            self.lost.given_up.fetch_sub(1, Ordering::SeqCst);
+            drop(state);
+            self.lost.tell();
+        }
+    }
+}
+
+impl<S: 'static> Recount for Shared<S> {
+    /// Start the threads there is room for, wake those that may take a call now, and tell the
+    /// calls that no thread will ever take.
+    fn recount(self: Arc<Self>) {
+        let mut state = self.state();
+        loop {
+            match self.staff(&mut state) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    tracing::warn!(
+                        target: crate::external_signer::core::LOG_TARGET,
+                        error = %e,
+                        "[issuer.pkcs11]: no thread could be started in place of a lost one"
+                    );
+                    break;
+                }
+            }
+        }
+        self.note_who_waits(&mut state);
+        let mut stranded = VecDeque::new();
+        for work in [
+            Work::Sign(SignatureClass::Audit),
+            Work::Sign(SignatureClass::Token),
+        ] {
+            if !self.has_thread(&state, work) {
+                stranded.append(state.line(work));
+            }
+        }
+        drop(state);
+        self.changed.notify_all();
+        for call in stranded {
+            refuse(call.job, Refused::AllLost);
         }
     }
 }
@@ -604,6 +736,11 @@ mod tests {
 
     fn given(answer: &Answer) -> Result<usize, Refused> {
         answer.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+
+    /// Time for a thread that is free to fall asleep: from then on only a wake-up helps.
+    fn falls_asleep() {
+        std::thread::sleep(Duration::from_millis(50));
     }
 
     fn until(what: &str, done: impl Fn() -> bool) {
@@ -754,10 +891,15 @@ mod tests {
         }
         until("tokens go on", || p.running() == (2, 0));
         assert_eq!(p.made.load(Ordering::SeqCst), 3);
-        // When a token's call is given up, a thread that is there takes the next.
+        // When a token's call is given up, a thread that is there takes the next, while the
+        // call that was given up goes on.
         until("one waits", || p.pool.0.state().idle == 1);
-        drop(tokens.remove(1));
+        falls_asleep();
+        let (ticket, _answer, hangs) = tokens.remove(1);
+        drop(ticket);
         until("two run", || p.running() == (2, 0));
+        assert_eq!((p.lost.count(), p.made.load(Ordering::SeqCst)), (1, 3));
+        hangs.send(()).unwrap();
         for (_, _, go) in &tokens {
             let _ = go.send(());
         }
@@ -780,6 +922,99 @@ mod tests {
         token.2.send(()).unwrap();
         given(&audit.1).unwrap();
         given(&token.1).unwrap();
+    }
+
+    /// The threads that are lost may be another pool's, as after a keys reload. The calls that no
+    /// thread of this one will take then are told, and those that a thread may take once one is
+    /// back are taken.
+    #[test]
+    fn the_calls_of_every_pool_hear_of_a_lost_thread() {
+        let lost = Arc::default();
+        let (hangs, one, two) = (pool(2, &lost), pool(2, &lost), pool(3, &lost));
+        let both = [two.hang().unwrap(), two.hang().unwrap()];
+        for (_, answer, go) in &both {
+            go.send(()).unwrap();
+            given(answer).unwrap();
+        }
+        let lose = || {
+            let (ticket, _, go) = hangs.hang().unwrap();
+            drop(ticket);
+            go
+        };
+        let mut hanging: Vec<_> = (1..MAX_LOST).map(|_| lose()).collect();
+        // One thread, which signs for a token, and one call that waits for the second.
+        let _signs = one.hang_for(Token).unwrap();
+        let (_signs_too, first) = (two.hang_for(Token).unwrap(), two.hang_for(Token).unwrap());
+        let waits = one.submit(Token, TIMEOUT).unwrap();
+        let waits_too = two.submit(Token, TIMEOUT).unwrap();
+        hanging.push(lose());
+        assert!(matches!(given(&waits.1), Err(Refused::AllLost)));
+        // Two threads there: one for the tokens, one for the audit log, which is free now.
+        first.2.send(()).unwrap();
+        given(&first.1).unwrap();
+        until("a thread is free", || two.pool.0.state().idle == 1);
+        falls_asleep();
+        assert_eq!(two.running(), (1, 0));
+        hanging.pop().unwrap().send(()).unwrap();
+        until("it takes the token's call", || two.running() == (2, 0));
+        waits_too.2.send(()).unwrap();
+        given(&waits_too.1).unwrap();
+    }
+
+    /// Threads can become lost with nobody to say so: sessions that do not close. A call that is
+    /// refused then leaves the ones before it alone, and one that is given up says why.
+    #[test]
+    fn a_refused_call_leaves_the_others_in_the_line() {
+        let p = pool(2, &Arc::default());
+        let signs = p.hang_for(Token).unwrap();
+        let [first, second] = [(); 2].map(|()| p.submit(Token, TIMEOUT).unwrap());
+        let late = Instant::now();
+        let threads = MAX_LOST;
+        p.lost.closing().insert(99, Closing { threads, late });
+        assert!(matches!(p.submit(Token, TIMEOUT), Err(Refused::AllLost)));
+        let up = second.0.give_up();
+        assert!(matches!(up, GivenUp::NotMade(Refused::AllLost)));
+        p.lost.closing().clear();
+        signs.2.send(()).unwrap();
+        first.2.send(()).unwrap();
+        given(&first.1).unwrap();
+    }
+
+    /// When there is room for threads again, a pool starts all it needs for the calls that wait.
+    #[test]
+    fn room_for_threads_is_used_at_once() {
+        let p = pool(4, &Arc::default());
+        let _first = p.hang().unwrap();
+        let (threads, late) = (MAX_LOST, Instant::now());
+        p.lost.closing().insert(99, Closing { threads, late });
+        let _waiting = [(); 3].map(|()| p.submit(Audit, TIMEOUT).unwrap());
+        assert_eq!(p.pool.waiting(), 3);
+        p.lost.closing().clear();
+        p.lost.tell();
+        until("all four are made", || p.running() == (0, 4));
+    }
+
+    /// Threads that close their sessions after their pool was dropped are lost once none of them
+    /// got there for the time of a call; each one that does gives the others that time again.
+    #[test]
+    fn closing_is_no_hang_while_it_goes_on() {
+        let lost = Lost::default();
+        // Kept and looked at in the end: a panic while a session is closed goes no further.
+        let counts = Mutex::new(Vec::new());
+        let count = || counts.lock().unwrap().push(lost.count());
+        lost.while_closing(1, TIMEOUT, || {
+            count();
+            lost.closing_took_too_long();
+            count();
+            // Another pool's are counted apart.
+            lost.while_closing(2, TIMEOUT, count);
+            count();
+            // One more of the same pool, which gets there.
+            lost.while_closing(1, TIMEOUT, count);
+            count();
+        });
+        assert_eq!(*counts.lock().unwrap(), [0, 1, 1, 1, 2, 0]);
+        assert!(lost.closing().is_empty());
     }
 
     /// When no new thread may be made, the last one there is stays the audit log's: tokens that
@@ -828,6 +1063,15 @@ mod tests {
             assert!(matches!(late.0.give_up(), GivenUp::Ended));
             assert_eq!(p.lost.count(), 0);
         }
+        // One that did not wait is made, unless nothing at all is left.
+        let p = pool(1, &Arc::default());
+        for class in SignatureClass::ALL {
+            let (_ticket, answer, go) = p.submit(class, TIMEOUT / 20).unwrap();
+            go.send(()).unwrap();
+            given(&answer).unwrap();
+            let (_ticket, answer, _go) = p.submit(class, Duration::ZERO).unwrap();
+            assert!(matches!(given(&answer), Err(Refused::Behind { .. })));
+        }
         // A start is made with whatever is left.
         let p = pool(1, &Arc::default());
         let (send, answer) = sync_channel(1);
@@ -837,6 +1081,77 @@ mod tests {
         });
         let _ticket = p.pool.submit(Work::Start, Instant::now(), job).unwrap();
         assert!(answer.recv_timeout(Duration::from_secs(10)).unwrap());
+    }
+
+    /// A call waits when there are more than threads that are free, or than tokens may have, or
+    /// when one of the audit log's comes and takes its thread.
+    #[test]
+    fn a_call_that_is_overtaken_waited() {
+        let p = pool(4, &Arc::default());
+        let mut state = p.pool.0.state();
+        let waited = |state: &State<Own>| {
+            let line = |calls: &VecDeque<Waiting<Own>>| -> Vec<bool> {
+                calls.iter().map(|call| call.waited).collect()
+            };
+            (line(&state.first), line(&state.tokens))
+        };
+        let comes = |state: &mut State<Own>, class| {
+            let (work, since) = (Work::Sign(class), Instant::now());
+            state.line(work).push_back(Waiting {
+                id: 0,
+                work,
+                since,
+                waited: false,
+                by: since,
+                job: Box::new(|_| Box::new(|| ())),
+            });
+            p.pool.0.note_who_waits(state);
+        };
+        // No thread is there in truth, so nobody takes a call.
+        state.idle = 3;
+        for _ in 0..3 {
+            comes(&mut state, Token);
+        }
+        assert_eq!(waited(&state).1, [false; 3]);
+        comes(&mut state, Token);
+        assert_eq!(waited(&state).1, [false, false, false, true]);
+        comes(&mut state, Audit);
+        assert_eq!(
+            waited(&state),
+            (vec![false], vec![false, false, true, true])
+        );
+        for _ in 0..3 {
+            comes(&mut state, Audit);
+        }
+        assert_eq!(waited(&state).0, [false, false, false, true]);
+        assert_eq!(waited(&state).1, [true; 4]);
+        // More threads than tokens may have.
+        state.first.clear();
+        state.tokens.clear();
+        state.idle = 4;
+        for _ in 0..4 {
+            comes(&mut state, Token);
+        }
+        assert_eq!(waited(&state).1, [false, false, false, true]);
+        // Fewer than there were, since too many were lost meanwhile.
+        state.live = 4;
+        for call in &mut state.tokens {
+            call.waited = false;
+        }
+        state.running.insert(
+            1,
+            UnderWay {
+                work: Work::Sign(Token),
+                since: Instant::now(),
+            },
+        );
+        drop(state);
+        let (threads, late) = (MAX_LOST, Instant::now());
+        p.lost.closing().insert(99, Closing { threads, late });
+        p.lost.tell();
+        let mut state = p.pool.0.state();
+        assert_eq!(waited(&state).1, [false, false, true, true]);
+        state.idle = 0;
     }
 
     /// A call that is given up while it waits is never made, and says that it was not.
@@ -884,6 +1199,13 @@ mod tests {
         assert!(slowest().unwrap() >= ms(5_000));
         take(Work::Sign(Audit), ms(0));
         assert!(slowest().unwrap() < ms(5_000));
+        // One that is given up counts with the time it had.
+        let (ticket, _answer, _go) = p.hang().unwrap();
+        for call in p.pool.0.state().running.values_mut() {
+            call.since = call.since.checked_sub(ms(7_000)).unwrap();
+        }
+        ticket.give_up();
+        assert!(slowest().unwrap() >= ms(7_000));
     }
 
     /// A call that panics is over, and its thread goes on with a new session.
