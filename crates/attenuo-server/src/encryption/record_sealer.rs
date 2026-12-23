@@ -37,8 +37,11 @@ impl ReadyRecordSealer for ReadyRecords {
         self.ring
             .seal_record_ready(&self.keys, record)
             .map_err(|e| {
-                let what = format_args!("an audit record under key `{}`", self.keys.dek_id());
-                fault(self.ring.tenant(), what, e)
+                fault(
+                    self.ring.tenant(),
+                    format_args!("an audit record under key `{}`", self.keys.dek_id()),
+                    e,
+                )
             })
     }
 }
