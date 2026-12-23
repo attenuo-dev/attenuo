@@ -279,13 +279,6 @@ impl Tenancy {
         &self.egress
     }
 
-    /// Tests: `self`, with the egress rule resolving names through `resolver`.
-    #[cfg(test)]
-    pub(crate) fn with_resolver_for_tests(
-        mut self,
-        resolver: Arc<dyn reqwest::dns::Resolve>,
-    ) -> Self {
-        self.egress = egress::Egress::with_resolver(self.egress.allow().clone(), resolver);
     /// `self`, with the platform's and the tenants' signers (`[tenancy.vault]`) under
     /// `limiter`, the one of the server's `[issuer.vault]`. Nothing for key files.
     pub(crate) fn with_signature_limiter(
@@ -298,6 +291,13 @@ impl Tenancy {
         self
     }
 
+    /// Tests: `self`, with the egress rule resolving names through `resolver`.
+    #[cfg(test)]
+    pub(crate) fn with_resolver_for_tests(
+        mut self,
+        resolver: Arc<dyn reqwest::dns::Resolve>,
+    ) -> Self {
+        self.egress = egress::Egress::with_resolver(self.egress.allow().clone(), resolver);
         self
     }
 
@@ -765,6 +765,8 @@ pub(crate) fn before_keys_in_force(hook: StateHook) {
 /// Drop the rate tables and DPoP replay parts of each tenant other than the default that the
 /// tenants in force no longer serve (removed or disabled), after that set changed; a replay
 /// part goes once none of its proofs is live ([`crate::dpop::Dpop::drop_replay_parts_except`]).
+/// The limit of the external signer splits its slots between the tenants that have keys now
+/// ([`crate::state::AppState::signers_changed`]).
 /// A tenant still served keeps them, rebuilt or not, so a reload resets no count. And bring
 /// each tenant's notifiers and export sinks in line with the set ([`workers::reconcile`]).
 ///
@@ -793,6 +795,7 @@ pub(crate) fn forget_unserved(state: &crate::state::AppState) {
     state.limits.retain_tenants(&served);
     state.dpop.drop_replay_parts_except(&served, state.now());
     state.serve_tenant_shares(&others, &mut last_oversubscribed);
+    state.signers_changed(&last_oversubscribed);
     // Each tenant's notifiers and export sinks follow the same set (plan PR 12).
     workers::reconcile(state, &others);
 }
@@ -819,8 +822,6 @@ thread_local! {
 }
 
 /// Run `hook` in the next [`forget_unserved`] on this thread, right after it read the
-/// The limit of the external signer splits its slots between the tenants that have keys now
-/// ([`crate::state::AppState::signers_changed`]).
 /// tenants in force.
 #[cfg(test)]
 pub(crate) fn after_reading_tenants(hook: Box<dyn FnOnce()>) {
@@ -849,7 +850,6 @@ pub(crate) fn in_force(app: &crate::state::AppState, tenant: &crate::tenant::Ten
 /// check judges besides the chains the database lists.
 #[cfg(feature = "postgres")]
 pub(crate) fn registered(tenants: &Tenants) -> Vec<attenuo_core::TenantId> {
-    state.signers_changed(&last_oversubscribed);
     tenants
         .entries
         .iter()
@@ -1088,6 +1088,9 @@ mod registry_tests;
 mod names_tests;
 
 #[cfg(test)]
+mod signature_limit_tests;
+
+#[cfg(test)]
 mod admin_scope_tests;
 
 // Runs in a process of its own: it sets the proxy variables (see the file).
@@ -1097,6 +1100,3 @@ mod egress_proxy_tests;
 // Postgres only: the file says so (`#![cfg(feature = "postgres")]`).
 #[cfg(test)]
 mod cluster_tests;
-#[cfg(test)]
-mod signature_limit_tests;
-
