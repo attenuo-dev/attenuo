@@ -129,9 +129,19 @@ impl crate::AuditTenancy for MemoryAudit {
         tenant: &TenantId,
         _first_own: u64,
         _twin: uuid::Uuid,
+        _trust: Option<&crate::CheckpointTrust>,
     ) -> Result<crate::ImportRows, AuditError> {
         tenant_chain(tenant)?;
         Ok(crate::ImportRows::default())
+    }
+
+    fn pruned_through_under(
+        &self,
+        tenant: &TenantId,
+        _trust: &crate::CheckpointTrust,
+    ) -> Result<Option<u64>, AuditError> {
+        tenant_chain(tenant)?;
+        Ok(None)
     }
 
     fn enable_mark(

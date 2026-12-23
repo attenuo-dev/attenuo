@@ -1148,7 +1148,11 @@ async fn the_reload_route_keeps_the_others_and_names_the_failed_tenant() {
     std::fs::remove_dir_all(f.root("Bad")).unwrap();
     let (status, body) = send(&app, "POST", "/admin/tenants/reload", &token).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["complete"], true);
+    assert_eq!(body["changes"]["refused"], serde_json::json!([]), "{body}");
+    // No tenant of this fixture has a key: beta, the one enabled, is named for it.
+    let beta = serde_json::json!([{"name": "beta", "code": "keys_signer_failed"}]);
+    assert_eq!(body["without_keys"], beta, "{body}");
+    assert_eq!(body["complete"], false, "{body}");
     assert_eq!(body["changes"]["disabled"], serde_json::json!(["acme"]));
     assert_eq!(body["changes"]["removed"], serde_json::json!(["gamma"]));
     assert_eq!(tenant(&body, "acme")["enabled"], false);
