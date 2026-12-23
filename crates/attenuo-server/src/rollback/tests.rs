@@ -1320,7 +1320,7 @@ fn a_second_answer_stands_only_at_or_above_the_first() {
             bed.config.schema
         )
     };
-    // The chain's newest row, whose decision then does not decode.
+    // The chain's newest row, whose hash then does not fit it.
     let schema = bed.config.schema.clone();
     let damage = move |from: &str, to: &str| {
         format!(
@@ -1380,18 +1380,19 @@ fn a_second_answer_stands_only_at_or_above_the_first() {
                             Some(ShippedCheckpoint::new(&cp.unwrap(), None))
                         }
                     };
-                    let sql = match second {
-                        Second::NoDatabase => Some(hide.clone()),
-                        Second::DamagedRow => Some(damage_now("allow", "gone")),
-                        _ => None,
-                    };
-                    if let Some(sql) = sql {
-                        PostgresLeaseStore::open(&config, &Fence::new())
-                            .unwrap()
-                            .execute_batch(&sql)
-                            .unwrap();
-                    }
                     return Some(foreign.clone());
+                }
+                // The database, once the sink has answered the second time.
+                let sql = match second {
+                    Second::NoDatabase => Some(hide.clone()),
+                    Second::DamagedRow => Some(damage_now("deny", "allow")),
+                    _ => None,
+                };
+                if let Some(sql) = sql {
+                    PostgresLeaseStore::open(&config, &Fence::new())
+                        .unwrap()
+                        .execute_batch(&sql)
+                        .unwrap();
                 }
                 own.lock().unwrap().clone()
             };
@@ -1405,7 +1406,7 @@ fn a_second_answer_stands_only_at_or_above_the_first() {
             match second {
                 Second::NoDatabase => bed.admin.execute_batch(&show).unwrap(),
                 Second::DamagedRow => {
-                    bed.admin.execute_batch(&damage("gone", "allow")).unwrap();
+                    bed.admin.execute_batch(&damage("allow", "deny")).unwrap();
                 }
                 _ => {}
             }
@@ -1490,7 +1491,8 @@ fn a_reconnect_does_not_hold_a_tenant_for_a_second_read_with_no_answer() {
 }
 
 /// A chain that the database does not hold, though it records a delivery of its checkpoint: the
-/// database lost it, whatever the sink says, with a key of the chain or none.
+/// database lost it, whatever the sink says, with a key of the chain or none. A chain born with
+/// a delivery after the chains were listed is there, and is judged.
 #[test]
 fn a_delivery_of_a_chain_that_is_not_there_is_a_rollback() {
     let test = "a_delivery_of_a_chain_that_is_not_there_is_a_rollback";
@@ -1521,6 +1523,32 @@ fn a_delivery_of_a_chain_that_is_not_there_is_a_rollback() {
         let sent = bed.lost("cobra", 4, "cobra");
         deliver_unchecked(&bed.audit, &bed.config, "cobra", &sent);
     }
+
+    bed.key("delta");
+    let sink = Sink {
+        refuses: Some("delta".into()),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, true, &["delta"]).judging_platform(true);
+    let audit = Arc::clone(&bed.audit);
+    let born = move || {
+        let cp = write(&audit, "delta", 1);
+        deliver(&audit, "delta", &cp);
+    };
+    bed.admin
+        .execute_batch(
+            "ALTER TABLE checkpoint_deliveries DISABLE TRIGGER USER; \
+             DELETE FROM checkpoint_deliveries; \
+             ALTER TABLE checkpoint_deliveries ENABLE TRIGGER USER",
+        )
+        .unwrap();
+    assert!(check.after_platform_read.set(Box::new(born)).is_ok());
+    let out = check.run(When::Start);
+    let why = unavailable(&out);
+    assert!(
+        why.contains("tenant `delta`") && why.contains("could not be read"),
+        "{why}"
+    );
 }
 
 /// The platform chain that the database does not hold, on a node with its key, beside a sink
