@@ -299,6 +299,34 @@ fn mark_in(tx: &mut Tx<'_>, marker: &mut TenancyMarker) -> Result<(), AuditError
     Ok(())
 }
 
+impl PostgresAudit {
+    /// What `read` finds of the anchors of `tenant`'s chain under `trust`, in one snapshot. The
+    /// store adds the keys under a ceiling stored for the chain (`with_stored_ceilings`). This
+    /// only asks: nothing is put in force, so no key is reported as no longer trusted.
+    fn anchors_under<R>(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        trust: &crate::CheckpointTrust,
+        read: impl Fn(
+            &mut Tx<'_>,
+            &super::trust::Trust,
+            &crate::chain::ChainRef,
+        ) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        let imported = self.imported_kids(tenant)?;
+        let plan = trust.clone().for_chain(tenant);
+        let (plan, _) = self.with_stored_ceilings(tenant, plan, &imported, Ceilings::Asked)?;
+        let trust = super::trust::Trust::default();
+        trust.apply(plan, None);
+        crate::chain_share::key_step(|| {
+            self.inner.store.tenant_snapshot(tenant, |tx| {
+                let chain = super::tenant_chain::stored_in(tx, tenant)?;
+                read(tx, &trust, &chain)
+            })
+        })
+    }
+}
+
 impl AuditTenancy for PostgresAudit {
     fn tenancy_facts(&self) -> Result<TenancyFacts, AuditError> {
         let trust = std::sync::Arc::clone(&self.inner.trust);
@@ -345,34 +373,35 @@ impl AuditTenancy for PostgresAudit {
                 first_own,
                 twin: first_with_id(&rows, &twin)?,
                 pruned_through: None,
+                unverified_anchor: None,
             })
         })?;
         let gone = rows.first_own.as_ref().is_some_and(|e| e.seq > section);
-        if let (true, Some(trust)) = (gone, trust) {
-            rows.pruned_through = self.pruned_through_under(tenant, trust)?;
+        if let Some(trust) = trust {
+            (rows.pruned_through, rows.unverified_anchor) =
+                self.anchors_under(tenant, trust, |tx, trust, chain| {
+                    let signed = if gone {
+                        super::trust::tenant_newest_signed(tx, trust, chain)?
+                    } else {
+                        None
+                    };
+                    Ok((
+                        signed.map(|a| a.anchor.through_seq),
+                        super::trust::tenant_newest_unsigned(tx, trust, chain)?,
+                    ))
+                })?;
         }
         Ok(rows)
     }
 
-    /// The store adds the keys under a ceiling stored for the chain (`with_stored_ceilings`).
-    /// This only asks: nothing is put in force, so no key is reported as no longer trusted.
     fn pruned_through_under(
         &self,
         tenant: &attenuo_core::TenantId,
         trust: &crate::CheckpointTrust,
     ) -> Result<Option<u64>, AuditError> {
         crate::chains::tenant_chain(tenant)?;
-        let imported = self.imported_kids(tenant)?;
-        let plan = trust.clone().for_chain(tenant);
-        let (plan, _) = self.with_stored_ceilings(tenant, plan, &imported, Ceilings::Asked)?;
-        let trust = super::trust::Trust::default();
-        trust.apply(plan, None);
-        crate::chain_share::key_step(|| {
-            self.inner.store.tenant_snapshot(tenant, |tx| {
-                let chain = super::tenant_chain::stored_in(tx, tenant)?;
-                Ok(super::trust::tenant_newest_signed(tx, &trust, &chain)?
-                    .map(|a| a.anchor.through_seq))
-            })
+        self.anchors_under(tenant, trust, |tx, trust, chain| {
+            Ok(super::trust::tenant_newest_signed(tx, trust, chain)?.map(|a| a.anchor.through_seq))
         })
     }
 

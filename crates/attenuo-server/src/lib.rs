@@ -673,6 +673,21 @@ pub fn router(state: Arc<AppState>, upstreams: Vec<UpstreamConfig>, config: &Con
     if state.tenancy().is_some() {
         proxy_config = proxy_config.with_session_pool(state.session_shares.whole());
     }
+    // `kind = "user_exchange"` (ADR-0046): the source is given to the upstreams it has a broker
+    // for, by name and URL. The proxy mounts no other upstream of this kind.
+    if let Some(source) = &tenant.user_exchange {
+        let served: Vec<String> = proxy_config
+            .upstreams
+            .iter()
+            .filter(|u| u.takes_user_credentials() && source.serves(&u.name, &u.url))
+            .map(|u| u.name.clone())
+            .collect();
+        for name in served {
+            proxy_config = proxy_config
+                .with_user_credential_source(&name, source.clone())
+                .expect("checked at start: one upstream of this name, with no other credential");
+        }
+    }
     let proxy = attenuo_proxy::router_with_clock(
         proxy_config
             .with_ext_authz(config.ext_authz.clone())
@@ -1305,14 +1320,16 @@ pub const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10
 
 /// How long [`serve`] waits, once [`run`] has returned, for the state to be dropped and the
 /// single-writer fence released. After a clean drain nothing is left to wait for; only
-/// requests abandoned at [`DRAIN_TIMEOUT`] can still hold the state, until they end.
+/// requests abandoned at [`DRAIN_TIMEOUT`], and what the console finishes for a client that
+/// went away, can still hold the state, until they end.
 pub const RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Bind `[server] listen` and serve until SIGINT or SIGTERM, then drain for [`DRAIN_TIMEOUT`]
 /// and stop as [`run`] does. Returns once the state has been dropped, so the database's
 /// single-writer fence is released before this returns (a supervisor or an embedder can start
-/// the next server on the same file at once); a request still running after the drain is the
-/// one thing that can keep it, and that is logged after [`RELEASE_GRACE`].
+/// the next server on the same file at once); only a request still running after the
+/// drain, or what the console finishes for a client that went away, can keep it, and that is
+/// logged after [`RELEASE_GRACE`].
 ///
 /// # Errors
 ///

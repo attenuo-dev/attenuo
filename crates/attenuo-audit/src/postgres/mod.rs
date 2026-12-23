@@ -133,6 +133,7 @@ mod approvals;
 mod budgets;
 mod cluster;
 mod console;
+mod console_accounts;
 mod deliveries;
 pub(crate) mod digest;
 mod enable;
@@ -1234,13 +1235,17 @@ impl Writer for PostgresLeaseStore {
 /// The connections of the pool that the tenants other than the default hold (ADR-0039
 /// section 8). Each tenant may hold at most half the pool (at least 1), and all of them
 /// together at most the pool less one eighth of it (at least 1), so one tenant's flood leaves
-/// connections to the others, and all tenants' floods leave some to the default tenant and the
-/// platform's own work together. Those two have no bound here and are not counted: a call of the
-/// default tenant or of the platform chain, and the platform's work on a tenant's chain
-/// ([`crate::chain_share::platform_work`], among it the key steps of tenants' keys reloads),
-/// takes a connection of the pool and no place. So the default tenant's load can still fill the
-/// pool, and the platform's own work then waits for it up to the checkout timeout. A place is taken before a connection of the pool. A call that finds
-/// the bound reached waits for a place a short while ([`TenantConns::wait`]: 250 ms, or the
+/// connections to the others, and all tenants' floods leave some to the default tenant. A call
+/// of the default tenant or of the platform chain has no bound here and is not counted: it
+/// takes a connection of the pool and no place, and the default tenant's load can fill what the
+/// others leave. The platform's work on a tenant's chain
+/// ([`crate::chain_share::platform_work`], among it the key steps of tenants' keys reloads)
+/// takes no place either. With tenancy on it has a connection of its own
+/// ([`PostgresAudit::with_platform_connection`]), which no other call takes: "the pool" of
+/// these bounds is then what is left without it.
+///
+/// A place is taken before a connection of the pool. A call that finds the bound reached waits
+/// for a place a short while ([`TenantConns::wait`]: 250 ms, or the
 /// pool's checkout timeout when that is shorter), holding no connection, then is refused
 /// ([`crate::chain_share::CONNECTIONS_FULL`]). A place is given back by a guard ([`ConnSlot`])
 /// on every path. With a pool of one connection no room is kept.
@@ -1250,8 +1255,7 @@ impl Writer for PostgresLeaseStore {
 /// of its own, for every tenant in turn, and waits for it up to the checkout timeout. The
 /// tenants and the jobs together never hold more than the pool less one connection
 /// ([`TenantConns::outside_default`]), so they always leave at least one to the default
-/// tenant and the platform's own work, which share it, also while every kind of job runs during
-/// a flood. With a pool of 16 or more,
+/// tenant, also while every kind of job runs during a flood. With a pool of 16 or more,
 /// one connection beyond the tenants' total is always left to the jobs; with a smaller pool a
 /// job may wait for a tenant's connection to come back, and the reverse: on a pool of 4 the
 /// tenants and the jobs together hold at most 3, so while three kinds of job hold their
@@ -1442,6 +1446,13 @@ impl Drop for ConnSlot<'_> {
 #[derive(Debug)]
 pub struct TenantConnectionHold<'a> {
     _slot: ConnSlot<'a>,
+}
+
+/// Tests: a connection of the pool, held ([`PostgresLeaseStore::hold_shared_connections`]).
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub struct SharedConnectionHold<'a> {
+    _conn: pool::Pooled<'a, Connector>,
 }
 
 /// Tests: a background job's connection, held ([`PostgresLeaseStore::hold_job_connections`]).
@@ -1873,6 +1884,21 @@ impl PostgresLeaseStore {
         }
     }
 
+    /// Keep one connection of the pool for the platform's own work, and count the bounds of the
+    /// tenants and the jobs from the others ([`PostgresAudit::with_platform_connection`]).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] for a pool too small to leave any.
+    pub(crate) fn keep_platform_connection(&mut self) -> Result<(), AuditError> {
+        let shared = self.pool.keep_platform_connection()?;
+        let timeout = self.pool.manager().config.checkout_timeout;
+        let jobs = Arc::clone(&self.tenant_conns.jobs);
+        self.tenant_conns = TenantConns::for_pool(shared, timeout);
+        self.tenant_conns.jobs = jobs;
+        Ok(())
+    }
+
     /// Hold the writes to `quotas` ([`crate::quota`]), a handle on another store's: the
     /// audit log's change units write with the lease store's quotas.
     pub(crate) fn share_quotas(&mut self, quotas: crate::TenantQuotas) {
@@ -1900,6 +1926,16 @@ impl PostgresLeaseStore {
                     _slot: slot,
                 })
             })
+            .collect()
+    }
+
+    /// Tests: take every connection of the pool a call of the default tenant can get now, held
+    /// until dropped: as many calls of the default tenant that wait on the database.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn hold_shared_connections(&self) -> Vec<SharedConnectionHold<'_>> {
+        std::iter::from_fn(|| self.pool.get().ok())
+            .map(|conn| SharedConnectionHold { _conn: conn })
             .collect()
     }
 

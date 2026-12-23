@@ -738,12 +738,13 @@ async fn a_step_up_takes_the_role_of_its_new_id_token() {
 /// Fix 4 of the review: a store fault while a step-up writes is answered 500 and audited as a
 /// deny, like every other refusal after the provider's signature verified. The fault is a
 /// trigger that refuses every update of `console_sessions`, put in after the step-up started.
+/// The session does not hold the raise, and whether the store wrote it is not known, so the
+/// session ends.
 #[tokio::test]
 async fn a_store_fault_in_a_step_up_is_audited() {
     let h = H::start().await;
     let session = h.sign_in().await;
     h.clock.advance(Duration::from_secs(301));
-    let before = h.auth_time(&session).await;
     let s = h.start_step_up(&session).await;
     let code = h.idp.authorize(&s.location);
     {
@@ -772,11 +773,7 @@ async fn a_store_fault_in_a_step_up_is_audited() {
         let conn = rusqlite::Connection::open(h.dir.path().join("audit.sqlite")).unwrap();
         conn.execute_batch("DROP TRIGGER test_fault;").unwrap();
     }
-    assert_eq!(
-        h.auth_time(&session).await,
-        before,
-        "the session was raised"
-    );
+    assert_eq!(h.whoami(&session).await.0, StatusCode::UNAUTHORIZED);
 }
 
 /// Fix 2 of the review: a revocation cancels the sign-ins in progress. A callback that took its

@@ -357,8 +357,16 @@ async fn hold_for_import(
 }
 
 /// The refusal of new keys that leave out the key of the prune anchor over the tenant's import
-/// record ([`NotTaken::DropsAnchorKey`]). No flag of the reload overrides it.
-fn drops_anchor_key(tenant: &str) -> ApiError {
+/// record ([`NotTaken::DropsAnchorKey`]). No flag of the reload overrides it. `said`, which
+/// names the key, goes in the log only.
+fn drops_anchor_key(tenant: &str, said: Option<&str>) -> ApiError {
+    tracing::warn!(
+        tenant = %tenant,
+        code = "keys_reload_drops_audit_key",
+        reason = said.unwrap_or("the anchor could not be read again"),
+        "a tenant's keys reload is refused: the new keys leave out the key of the prune anchor \
+         over its import record"
+    );
     ApiError::new(
         StatusCode::UNPROCESSABLE_ENTITY,
         "keys_reload_drops_audit_key",
@@ -543,6 +551,7 @@ pub async fn reload_tenant_keys(
     let read = if current.is_none() {
         let judged = judge_before_keys(
             state,
+            &attenuo_audit::KeyPass::default(),
             [(tenant.to_owned(), (String::new(), read))]
                 .into_iter()
                 .collect(),
@@ -585,8 +594,8 @@ pub async fn reload_tenant_keys(
                 .await?;
             match checked {
                 Ok(k) => Ok(k),
-                Err(NotTaken::DropsAnchorKey) => {
-                    let refusal = drops_anchor_key(tenant);
+                Err(NotTaken::DropsAnchorKey(said)) => {
+                    let refusal = drops_anchor_key(tenant, said.as_deref());
                     return Err(refused(state, &id, who, kid_args, refusal, now).await);
                 }
                 Err(NotTaken::Refused(e)) => Err(e),
@@ -705,8 +714,8 @@ pub async fn reload_tenant_keys(
         .await?;
     let audit_kids = match audit_kids {
         Ok(kids) => kids,
-        Err(NotTaken::DropsAnchorKey) => {
-            let refusal = drops_anchor_key(tenant);
+        Err(NotTaken::DropsAnchorKey(said)) => {
+            let refusal = drops_anchor_key(tenant, said.as_deref());
             return Err(refused(state, &id, who, kid_args(), refusal, now).await);
         }
         Err(NotTaken::Refused(why)) => {
@@ -995,8 +1004,8 @@ pub async fn reload_tenant_keys(
                         });
                     match checked {
                         Ok(()) => Some(losers),
-                        Err(NotTaken::DropsAnchorKey) => {
-                            refusal = Some(drops_anchor_key(&name));
+                        Err(NotTaken::DropsAnchorKey(said)) => {
+                            refusal = Some(drops_anchor_key(&name, said.as_deref()));
                             None
                         }
                         Err(NotTaken::Refused(why)) => {
@@ -1497,9 +1506,10 @@ pub(crate) enum Judge {
 /// reload judges it again. A rollback found here is kept and the lease gives the lead up
 /// (`crate::cluster::Leadership::found_rollback`), as at a takeover's check. Only on Postgres
 /// with a full check; elsewhere `read` as it is. Called with no lock held: it reads the sink
-/// and the database.
+/// and the database, as a part of `pass`.
 pub(crate) async fn judge_before_keys(
     state: &Arc<AppState>,
+    #[cfg_attr(not(feature = "postgres"), allow(unused_variables))] pass: &attenuo_audit::KeyPass,
     read: BTreeMap<String, KeyRead>,
     which: Judge,
 ) -> BTreeMap<String, KeyRead> {
@@ -1508,8 +1518,10 @@ pub(crate) async fn judge_before_keys(
         let Some(check) = state.leadership.full_check().cloned() else {
             return read;
         };
+        let pass = pass.clone();
         state
             .blocking(move |s| {
+                let _pass = pass.enter();
                 let audit = s.unscoped_audit();
                 let due = |name: &str, t: &TenantId, k: &IssuerKeys| {
                     let trust: BTreeSet<String> =
@@ -1637,7 +1649,8 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
     // had none, they changed since, or the check held it) is judged under them before they
     // go in force.
     let held_by_check = held_at_takeover(state);
-    let read = judge_before_keys(state, read, Judge::Takeover(held_by_check)).await;
+    let pass = attenuo_audit::KeyPass::default();
+    let read = judge_before_keys(state, &pass, read, Judge::Takeover(held_by_check)).await;
     // A rollback found while judging gives the lease up: this takeover serves nothing.
     if let Some(found) = rollback_found(state) {
         return Err(found);
@@ -1645,8 +1658,10 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
     // An import that does not agree with its marker gives its tenant no keys. One whose
     // records are not written keeps them in memory: the takeover's last step writes them, or
     // holds the tenant, before the node serves.
+    let checking = pass.clone();
     let mut read = state
         .blocking(move |s| {
+            let _pass = checking.enter();
             let audit = &**s.unscoped_audit();
             let imports = Imports::read(audit)?;
             // The keys this node has in memory: a tenant whose files leave out the key of the
@@ -1658,6 +1673,7 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
     state
         .blocking(move |s| {
             let _held = held;
+            let _pass = pass.enter();
             s.leadership.may_change()?;
             let _keyring = s.tenants().lock_keyring();
             let before = s.tenants().keyring();

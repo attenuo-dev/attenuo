@@ -23,6 +23,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 
+use crate::user_exchange::{CountOutcomes, Outcome};
+
 /// Upper bounds (seconds) of the `authorize_duration_seconds` buckets.
 pub const BUCKETS: [f64; 11] = [
     0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
@@ -446,6 +448,9 @@ pub struct Metrics {
     /// Upstream answers withheld because they held the upstream's own credential (ADR-0030).
     upstream_credential_echoes: AtomicU64,
     upstream_messages_withheld: AtomicU64,
+    /// Requests for a user's own token (ADR-0046), set once at start
+    /// ([`Metrics::user_tokens`]).
+    user_tokens: OnceLock<Arc<UserTokenCounters>>,
     /// Upstream responses dropped because they answer no awaited request, by
     /// [`DroppedResponsesOn::ALL`] index.
     responses_dropped: [AtomicU64; DroppedResponsesOn::ALL.len()],
@@ -610,6 +615,7 @@ impl Default for Metrics {
             list_entries_hidden: Default::default(),
             upstream_credential_echoes: AtomicU64::default(),
             upstream_messages_withheld: AtomicU64::default(),
+            user_tokens: OnceLock::new(),
             responses_dropped: Default::default(),
             upstream_requests_refused: Default::default(),
             malformed_messages: AtomicU64::default(),
@@ -2244,6 +2250,7 @@ impl Metrics {
         self.render_stream_ends(&mut out);
         self.render_list_screen(&mut out);
         self.render_upstream_credentials(&mut out);
+        self.render_user_tokens(&mut out);
         self.render_upstream_messages_withheld(&mut out);
         self.render_responses_dropped(&mut out);
         self.render_upstream_requests_refused(&mut out);
@@ -2872,6 +2879,26 @@ fn header_lines(out: &mut String, name: &str, help: &str, kind: &str) {
     let _ = writeln!(out, "# TYPE {PREFIX}_{name} {kind}");
 }
 
+/// The counts of `upstream_user_tokens_total`: for each configured upstream, by
+/// [`Outcome::index`]. The names are fixed when it is made, so no request adds a label value.
+#[derive(Debug)]
+pub(crate) struct UserTokenCounters(BTreeMap<String, [AtomicU64; Outcome::ALL.len()]>);
+
+impl UserTokenCounters {
+    fn of<'a>(upstreams: impl IntoIterator<Item = &'a str>) -> Self {
+        let zero = |name: &str| (name.to_owned(), Default::default());
+        Self(upstreams.into_iter().map(zero).collect())
+    }
+}
+
+impl CountOutcomes for UserTokenCounters {
+    fn count(&self, upstream: &str, outcome: Outcome) {
+        if let Some(counts) = self.0.get(upstream) {
+            counts[outcome.index()].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The series of one `[[audit.export]]` sink ([`Metrics::audit_export_sink`]).
 #[derive(Debug, Default)]
 pub struct ExportCounters {
@@ -3312,6 +3339,41 @@ impl Metrics {
         let _ = writeln!(out, "{PREFIX}_proxy_upstream_credential_echoes_total {n}");
     }
 
+    /// The counters of the requests for a user's own token for each of `upstreams`, the
+    /// configured upstreams with `kind = "user_exchange"` (ADR-0046). Called once, at start: a
+    /// second call gives the counters of the first.
+    pub(crate) fn user_tokens<'a>(
+        &self,
+        upstreams: impl IntoIterator<Item = &'a str>,
+    ) -> Arc<UserTokenCounters> {
+        let new = || Arc::new(UserTokenCounters::of(upstreams));
+        self.user_tokens.get_or_init(new).clone()
+    }
+
+    fn render_user_tokens(&self, out: &mut String) {
+        header_lines(
+            out,
+            "upstream_user_tokens_total",
+            "What came of the requests for a user's own token for an upstream with \
+             [upstreams.credential] kind = \"user_exchange\" (experimental, ADR-0046), by \
+             upstream: one for each request to the token broker, and one for each call that was \
+             refused without one. A call that found its token in memory is not counted. Only \
+             the header lines without such an upstream.",
+            "counter",
+        );
+        for (upstream, counts) in self.user_tokens.get().iter().flat_map(|c| &c.0) {
+            for outcome in Outcome::ALL {
+                let _ = writeln!(
+                    out,
+                    "{PREFIX}_upstream_user_tokens_total{{upstream=\"{}\",outcome=\"{}\"}} {}",
+                    escape(upstream),
+                    outcome.label(),
+                    counts[outcome.index()].load(Ordering::Relaxed)
+                );
+            }
+        }
+    }
+
     fn render_upstream_messages_withheld(&self, out: &mut String) {
         header_lines(
             out,
@@ -3404,6 +3466,35 @@ fn class_index(class: attenuo_token::SignatureClass) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `upstream_user_tokens_total` has a series for each configured upstream and each outcome,
+    /// at 0 from the start, and none for any other name.
+    #[test]
+    fn users_tokens_are_counted_by_configured_upstream_and_outcome() {
+        let m = Metrics::new();
+        let counts = m.user_tokens(["jira", "wiki"]);
+        counts.count("jira", Outcome::Busy);
+        counts.count("jira", Outcome::Busy);
+        counts.count("wiki", Outcome::Broken);
+        counts.count("made-up", Outcome::Fetched);
+        let text = m.render();
+        let of = |upstream: &str| {
+            let start = format!("{PREFIX}_upstream_user_tokens_total{{upstream=\"{upstream}\"");
+            text.lines()
+                .filter(|l| l.starts_with(&start))
+                .map(|l| l.rsplit_once(' ').unwrap().1.parse::<u64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let counted = |outcome: Outcome, n| {
+            let mut expected = vec![0; Outcome::ALL.len()];
+            expected[outcome.index()] = n;
+            expected
+        };
+        assert_eq!(of("jira"), counted(Outcome::Busy, 2));
+        assert_eq!(of("wiki"), counted(Outcome::Broken, 1));
+        assert!(!text.contains("made-up"));
+        check_text_format(&text).unwrap();
+    }
 
     /// Each class of signature has its own last result and its own count of signatures held
     /// back; every kind the signer can answer with is a `result`, and the one it is never

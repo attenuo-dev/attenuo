@@ -462,6 +462,9 @@ impl AppState {
         storage: Storage,
         accept_tenancy: bool,
     ) -> anyhow::Result<Self> {
+        // The tenants' keys go on their chains here, one tenant after another: one pass.
+        let pass = attenuo_audit::KeyPass::default();
+        let _pass = pass.enter();
         // `[tenancy] enabled = true` is refused until a later release turns tenancy on
         // (ADR-0039, plan PR 13): nothing half built is reachable from a config.
         if let Some(t) = &config.tenancy {
@@ -477,10 +480,10 @@ impl AppState {
         config.check_server_names()?;
         config.check_ext_authz()?;
         config.check_upstream_credentials()?;
-        // `[[token_brokers]]` and what goes with it (ADR-0046): checked, so that a mistake is
-        // named, and then refused until the exchange is built.
-        config.check_token_brokers()?;
-        config.refuse_user_credentials_at_start()?;
+        // `[[token_brokers]]` and what goes with it (experimental, ADR-0046). The secrets are
+        // read once, here, and those very ones are used.
+        let broker_secrets = config.check_token_brokers()?;
+        config.warn_of_user_credentials();
         // Read once, here, so a secret that cannot be used stops the server before anything
         // starts; no message names the value.
         let upstream_credentials =
@@ -830,6 +833,20 @@ impl AppState {
             crate::console_oidc::ConsoleOidc::from_config(config, metrics.clone(), console_store)?
                 .map(Arc::new);
 
+        let user_exchange = crate::user_exchange::UserExchange::from_config(
+            config,
+            broker_secrets,
+            keys.clone(),
+            clock.clone(),
+            metrics.user_tokens(
+                config
+                    .upstreams
+                    .iter()
+                    .filter(|u| u.takes_user_credentials())
+                    .map(|u| u.name.as_str()),
+            ),
+        )?;
+
         let default_tenant = TenantState::new(TenantParts {
             stores,
             keys,
@@ -855,6 +872,7 @@ impl AppState {
             approval_notifier: approval_notifier.map(Arc::new),
             lease_notifier: lease_notifier.map(Arc::new),
             upstream_credentials,
+            user_exchange,
         });
 
         let state = Self {
@@ -1026,6 +1044,7 @@ impl AppState {
         at_start: TenancyAtStart,
     ) -> anyhow::Result<Self> {
         same_tenancy_predicate(self.store_rules.as_ref())?;
+        config.refuse_user_credentials_with_tenancy()?;
         let installed = at_start
             .keyring
             .lock()
@@ -1090,6 +1109,7 @@ impl AppState {
                 let mut keyring = tenancy.keyring_for(
                     &crate::tenancy::key_reload::platform_kids(&self),
                     &self.metrics,
+                    &none,
                     &none,
                     &tenants,
                     read,
@@ -2020,6 +2040,7 @@ impl TenancyAtStart {
         let mut keyring = self.tenancy.keyring_for(
             &platform,
             &self.metrics,
+            &none,
             &none,
             &self
                 .tenants
@@ -3438,6 +3459,13 @@ fn open_postgres(
         .with_checkpointing(signer, cfg.checkpoint_every)
         .with_checkpoint_hook(count)
         .with_anchor_hook(ship_anchor);
+    // With tenancy on, the steps that decide whether a tenant has keys have a connection of
+    // their own, which no tenant's load takes, the default tenant's neither.
+    if at_start.is_some() {
+        audit = audit
+            .with_platform_connection()
+            .context("[store] pool_size")?;
+    }
     // The prune login deletes pruned rows and marks anchors shipped: only the prune role may
     // (plan PR 6, note 14).
     if let Some(prune) = checks.as_ref().and_then(|c| c.prune.as_ref()) {

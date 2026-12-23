@@ -36,6 +36,7 @@ pub mod chain_share;
 pub mod chains;
 pub mod checkpoint;
 pub mod console;
+pub mod console_accounts;
 pub mod enable;
 pub mod error;
 pub mod export;
@@ -84,8 +85,8 @@ pub use chain::{
 };
 pub use chain_share::{
     is_load, is_tenant_share, key_step, platform_work, BackgroundJob, ChainShare, ChainShares,
-    JobConnections, ShareHold, CHAIN_BUSY, CONNECTIONS_FULL, KEY_STEP_TRIES, QUOTA_BUSY,
-    SHARE_FULL,
+    InKeyPass, JobConnections, KeyPass, ShareHold, CHAIN_BUSY, CONNECTIONS_FULL, KEY_STEP_TRIES,
+    QUOTA_BUSY, SHARE_FULL,
 };
 pub use chains::{tenant_chain, AuditChainsIn, ChainImport};
 pub use checkpoint::{
@@ -99,10 +100,16 @@ pub use console::{
     ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo,
     CONSOLE_PRUNE_BATCH, TAKEN_CLIENT,
 };
+pub use console_accounts::{
+    AccountBounds, AccountCreate, AccountDeleted, AccountProblem, AccountRule, AccountState,
+    AccountUpdate, AccountUpdated, ConsoleAccount, ConsoleAccountStore, ConsoleGroup,
+    ConsoleGroupWithMembers, GroupChange, GroupChanged, GroupCreate, GroupDeleted, GroupProblem,
+    JoinSettings, MemberOp, NewAccount, NewGroup, Page, UnknownAccounts, MAX_ACCOUNT_TEXT_BYTES,
+};
 pub use enable::{
     complete_enable, AuditTenancy, EnableCommand, EnableCommandError, EnableOutcome, EnablePoint,
     EnableReport, ImportRows, InForceMark, TenancyFacts, TenancyMarker, TenancyProgress,
-    TenancyState,
+    TenancyState, UnverifiedAnchor,
 };
 pub use error::{AuditError, DatabaseError, SealingFault};
 pub use export::{

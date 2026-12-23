@@ -1,8 +1,8 @@
 //! ADR-0046 sections 1 to 3: `[[token_brokers]]`, `[upstreams.credential] kind =
 //! "user_exchange"` and `[[idps]] user_key_claim` on a server built from its TOML file. Every
 //! mistake is refused at start with a message that names it, and a configuration without one
-//! is refused too, as not available yet. Each case changes one thing in a configuration that
-//! passes every check, so its message can only come from that change.
+//! starts, with a warning that these settings are experimental. Each case changes one thing in
+//! a configuration that starts, so its message can only come from that change.
 
 mod common;
 
@@ -14,8 +14,8 @@ use std::sync::Once;
 use attenuo_server::Config;
 use tempfile::TempDir;
 
-/// What a configuration that passes every check is refused with.
-const NOT_YET: &str = "is not available yet";
+/// What a start with these settings warns of.
+const EXPERIMENTAL: &str = "calling an upstream with the user's own token is experimental";
 
 /// The parts of [`BASE`] a case names more than once.
 const TOKEN_URL: &str = "token_url = \"https://sso.test/realms/corp/token\"";
@@ -163,14 +163,24 @@ impl Setup {
         set_mode(&path, 0o600);
     }
 
-    /// Start a server from `text`, as `attenuo-server` does, and return why it does not.
-    fn refusal(&self, text: &str) -> String {
+    /// Start a server from `text`, as `attenuo-server` does.
+    fn start(&self, text: &str) -> anyhow::Result<()> {
         let text = text.replace("DIR", self.path().to_str().unwrap());
         let path = self.path().join("attenuo.toml");
         std::fs::write(&path, text).unwrap();
-        let started = Config::load_with_env(&path, Vec::<(String, String)>::new())
-            .and_then(|(config, _)| attenuo_server::build(&config).map(drop));
-        let error = started.expect_err("the server started");
+        // On this thread, so that its log is kept.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _in_runtime = runtime.enter();
+        Config::load_with_env(&path, Vec::<(String, String)>::new())
+            .and_then(|(config, _)| attenuo_server::build(&config).map(drop))
+    }
+
+    /// Why a server from `text` does not start.
+    fn refusal(&self, text: &str) -> String {
+        let error = self.start(text).expect_err("the server started");
         // No message, in either form, has the secret, and no log line.
         LOG.with_borrow(|log| {
             let log = String::from_utf8_lossy(log);
@@ -194,9 +204,21 @@ impl Setup {
         assert!(error.contains(want), "{changes:?}: {error}");
     }
 
-    /// [`BASE`] with the changes passes every check.
+    /// [`BASE`] with the changes starts.
     fn passes(&self, changes: &[(&str, &str)]) {
-        self.refused_with(changes, NOT_YET);
+        self.starts(&changed(BASE, changes));
+    }
+
+    /// A server from `text` starts. It leaves no audit log for [`refusal`](Self::refusal).
+    fn starts(&self, text: &str) {
+        if let Err(e) = self.start(text) {
+            panic!("{e:#}: {text}");
+        }
+        LOG.with_borrow(|log| {
+            let log = String::from_utf8_lossy(log);
+            assert!(!log.contains(&self.secret), "{log}");
+        });
+        std::fs::remove_file(self.path().join("audit.sqlite")).unwrap();
     }
 }
 
@@ -231,13 +253,18 @@ fn with(line: &str, value: &str) -> String {
 }
 
 #[test]
-fn a_good_configuration_is_refused_as_not_available_yet() {
+fn a_good_configuration_starts_and_is_called_experimental() {
     let s = Setup::new();
-    let error = s.refusal(BASE);
-    assert!(
-        error.contains("[[token_brokers]] is not available yet"),
-        "{error}"
-    );
+    let warning = |text: &str| {
+        logged();
+        s.starts(text);
+        let log = logged();
+        let lines: Vec<_> = log.lines().filter(|l| l.contains(EXPERIMENTAL)).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(lines[0].contains("WARN"), "{log}");
+        lines[0].to_owned()
+    };
+    assert!(warning(BASE).contains("[[token_brokers]]"));
     // Each part alone, too.
     let idps = BASE.split_once("[[token_brokers]]").unwrap().0;
     for claim in ["sub", "oid"] {
@@ -246,17 +273,18 @@ fn a_good_configuration_is_refused_as_not_available_yet() {
             idps,
             &[("attribute_claims = [\"email\", \"oid\"]\n", &line)],
         );
-        let error = s.refusal(&text);
-        assert!(
-            error.contains("user_key_claim is not available yet"),
-            "{error}"
-        );
+        assert!(warning(&text).contains("user_key_claim"));
     }
     let brokers = BASE.split_once("[[upstreams]]").unwrap().0;
-    assert!(s.refusal(brokers).contains(NOT_YET));
+    assert!(warning(brokers).contains("[[token_brokers]]"));
+    // Nothing of it, no warning.
+    logged();
+    s.starts(idps);
+    let log = logged();
+    assert!(!log.contains(EXPERIMENTAL), "{log}");
 }
 
-/// What the rules leave open is accepted (up to the last refusal).
+/// What the rules leave open is accepted.
 #[test]
 fn what_the_rules_allow_passes_every_check() {
     let s = Setup::new();
@@ -337,7 +365,7 @@ fn what_the_rules_allow_passes_every_check() {
             GRANT,
             "grant = \"token_exchange\"\nsubject_token_type = \"https://corp.test/token-type\"",
         )],
-        &[(GRANT, "grant = \"jwt_bearer\"\nmax_cache_seconds = 10")],
+        &[(GRANT, "grant = \"jwt_bearer\"\nmax_cache_seconds = 30")],
         &[(GRANT, "grant = \"jwt_bearer\"\nmax_cache_seconds = 3600")],
         // Values as long as they may be.
         &[(AUDIENCE, &audience(&longest))],
@@ -432,12 +460,12 @@ fn the_names_and_values_of_a_broker_are_checked() {
             "`other`: token_url: must be https://",
         ),
         (
-            &[(GRANT, &bearer_with("max_cache_seconds = 9"))],
-            "from 10 to 3600",
+            &[(GRANT, &bearer_with("max_cache_seconds = 29"))],
+            "from 30 to 3600",
         ),
         (
             &[(GRANT, &bearer_with("max_cache_seconds = 3601"))],
-            "from 10 to 3600",
+            "from 30 to 3600",
         ),
         (
             &[(GRANT, &bearer_with("subject_token_type = \"urn:x:y\""))],
@@ -919,10 +947,7 @@ fn the_files_of_a_broker_are_checked_at_start() {
         s.secret_file(&text);
         let error = s.refusal(BASE);
         assert!(error.contains("client_secret_path"), "{error}");
-        assert!(
-            !error.contains(NOT_YET) && !error.contains("short-secret"),
-            "{error}"
-        );
+        assert!(!error.contains("short-secret"), "{error}");
     }
     // The shortest and the longest there may be.
     for length in [16, 4_096] {

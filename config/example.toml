@@ -255,6 +255,25 @@ url = "http://127.0.0.1:3001/mcp"
 # (a variable NAME). A Docker or Kubernetes secret needs mode 0440 and the server's group.
 # # kind = "header"
 # # header = "X-Api-Key"
+#
+# Experimental: call the upstream with a token of the run's own user, which a token broker of
+# your company gives for a statement attenuo signs. No secret for the upstream stands here.
+# See docs/guides/per-user-credentials.md.
+# [upstreams.credential]
+# kind = "user_exchange"
+# broker = "corp"                   # a [[token_brokers]] entry
+# scope = "jira"                    # at least one of scope, resource and audience
+#
+# [[token_brokers]]
+# name = "corp"
+# token_url = "https://sso.example.com/realms/corp/protocol/openid-connect/token"
+# grant = "jwt_bearer"              # RFC 7523; or "token_exchange" (RFC 8693)
+# assertion_audience = "https://sso.example.com/realms/corp"   # names the broker, never attenuo
+# idp = "https://idp.example.com"   # the issuer of an [[idps]] entry: whose users it knows
+# client_id = "attenuo-proxy"
+# client_auth = "client_secret_basic"                          # or "client_secret_post"
+# client_secret_path = "/etc/attenuo/broker.secret"            # mode 0600
+# # max_cache_seconds = 300         # how long a token is used at most: 30 to 3600
 
 # An external gateway (agentgateway's HTTP extAuthz) may ask for the proxy's decision about a
 # request it is about to forward, at /ext-authz/v1/mcp/<server>. Off unless an entry is set.

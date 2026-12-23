@@ -69,6 +69,24 @@ const PLATFORM_TABLES: &[(&str, &str)] = &[
         "console_sessions",
         "console sessions (schema 12): the same; tenant-scoped console roles are a later item",
     ),
+    (
+        "console_accounts",
+        "the accounts of console operators (schema 22): they belong to the console's one \
+         provider, and each statement names the issuer",
+    ),
+    (
+        "console_groups",
+        "the groups of those accounts (schema 22): the same",
+    ),
+    (
+        "console_group_members",
+        "which account is in which of those groups (schema 22): the same",
+    ),
+    (
+        "console_scim_state",
+        "the change counter of those accounts and the settings that tie a sign-in to one \
+         (schema 22): one row for the store",
+    ),
 ];
 
 /// `(file under crates, snippet, why it needs no tenant)`.
@@ -112,13 +130,13 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
     (
         "attenuo-audit/src/sqlite/compact.rs",
         "SELECT * FROM {} ORDER BY {}",
-        "`attenuo store compact`: the copy of every table, row for row, into the new file. It \
+        "`attenuo audit compact`: the copy of every table, row for row, into the new file. It \
          copies the whole file, every tenant's rows with their `tenant`",
     ),
     (
         "attenuo-audit/src/sqlite/compact.rs",
         "SELECT {alias}, * FROM {} ORDER BY {alias}",
-        "`attenuo store compact`: the same copy, for a table read with its rowid",
+        "`attenuo audit compact`: the same copy, for a table read with its rowid",
     ),
     (
         "attenuo-audit/src/sqlite/import_source.rs",

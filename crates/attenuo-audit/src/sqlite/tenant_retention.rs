@@ -736,6 +736,31 @@ impl AuditRetention for TenantRetention<'_> {
         let Some(a) = tenant_deleting_anchor(&tx, &self.tenant)? else {
             return Ok(PruneStep::default());
         };
+        // Nothing is deleted under an anchor that does not verify under what the store trusts
+        // for the chain, as on Postgres. Trusted keys are read here, under the gate, so a key
+        // dropped meanwhile counts for no delete after it. The key of the store's own signer
+        // counts for a chain it signs, one never given keys: this store's trust does not list
+        // it by itself, as the one on Postgres does.
+        let stored = stored_chain(&tx, &self.tenant)?;
+        let mut trust = crate::AuditChainsIn::chain_trust(self.audit, &self.tenant);
+        if let (crate::chain_keys::ChainSigner::Store, Some(c)) = (
+            inner.chain_keys.signer_for(&self.tenant),
+            inner.checkpointing.as_ref(),
+        ) {
+            let s = c.signer();
+            trust = trust.with_key(s.kid(), s.public_key());
+        }
+        if trust
+            .uncapped_keys()
+            .verify_anchor_in(&stored, &a.anchor)
+            .is_err()
+        {
+            return Err(crate::prune::anchor_refused(
+                &stored,
+                a.anchor.through_seq,
+                crate::prune::ANCHOR_UNSIGNED,
+            ));
+        }
         let b = seq_to_i64(a.anchor.through_seq)?;
         let n = usize_to_i64(batch_rows.max(1));
         let deleted = tx

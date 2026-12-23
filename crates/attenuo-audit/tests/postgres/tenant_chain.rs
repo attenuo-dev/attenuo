@@ -980,6 +980,48 @@ fn two_tenants_flooding_leave_the_default_tenant_a_connection() {
     });
 }
 
+/// A store that keeps one connection for the platform's own work counts the tenants' bounds from
+/// the others: with a pool of 4 they have two of three places together. With the other three
+/// connections taken by the default tenant, the platform's work on a tenant's chain gets the
+/// kept one, which no other call takes. A pool of one is refused.
+#[test]
+fn a_connection_kept_for_the_platforms_work_is_not_the_tenants_or_the_defaults() {
+    const TEST: &str =
+        "a_connection_kept_for_the_platforms_work_is_not_the_tenants_or_the_defaults";
+    let Some(schema) = ready(TEST) else {
+        return;
+    };
+    let mut config = schema.config.clone();
+    config.pool_size = 4;
+    config.checkout_timeout = std::time::Duration::from_millis(500);
+    let open = |config: &attenuo_audit::PostgresConfig| {
+        attenuo_audit::PostgresAudit::open(config, &schema.fence)
+            .unwrap()
+            .with_drain_interval(std::time::Duration::from_secs(3600))
+            .with_platform_connection()
+    };
+    let log = open(&config).unwrap();
+    let (a, b) = (t("a-kept"), t("b-kept"));
+    let held = [&a, &b].map(|t| log.hold_tenant_connections(t));
+    assert_eq!(held.each_ref().map(Vec::len), [1, 1]);
+    let rest = log.hold_shared_connections();
+    assert_eq!(rest.len(), 3, "all but the kept one");
+    let read = || log.range(1, 1);
+    assert!(attenuo_audit::is_load(&read().unwrap_err()));
+    let on_a = || log.chain_head(&a);
+    drop(held);
+    assert!(attenuo_audit::is_load(&on_a().unwrap_err()));
+    attenuo_audit::platform_work(on_a).expect("the kept connection");
+    assert!(attenuo_audit::is_load(&read().unwrap_err()), "still kept");
+    drop(rest);
+    read().unwrap();
+    on_a().unwrap();
+
+    config.pool_size = 1;
+    let refused = open(&config).map(drop).unwrap_err().to_string();
+    assert!(refused.contains("it needs 2 at least"), "{refused}");
+}
+
 /// A tenant at its bound of connections: its replay markers and an admin retention call made
 /// for it (a request's thread) wait for a place among its connections like its other calls
 /// and are refused (`CONNECTIONS_FULL`); they never use a background job's connection. The

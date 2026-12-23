@@ -221,16 +221,15 @@ impl Digests {
     /// and enforced none, so there is nothing to compare its keys with. (A tenant whose keys
     /// were in force before keeps their digest there, [`settle_keys`].) The keys such a tenant
     /// gets are those its files give, as at a tenants reload on the last leader.
+    ///
+    /// Answers those sets, and the ones left out for that cause: a promotion record names both.
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-    pub(crate) fn refused_over(&self, in_force: &Self) -> Vec<String> {
-        self.differing(in_force)
-            .into_iter()
-            .filter(|s| {
-                !(s.starts_with(TENANT_KEYS_PREFIX)
-                    && self.0.contains_key(s)
-                    && in_force.0.get(s).map(String::as_str) == Some(UNREADABLE))
-            })
-            .collect()
+    pub(crate) fn refused_over(&self, in_force: &Self) -> (Vec<String>, Vec<String>) {
+        self.differing(in_force).into_iter().partition(|s| {
+            !(s.starts_with(TENANT_KEYS_PREFIX)
+                && self.0.contains_key(s)
+                && in_force.0.get(s).map(String::as_str) == Some(UNREADABLE))
+        })
     }
 
     /// As [`differing`](Self::differing), leaving out a set either side did not read.
@@ -1526,6 +1525,53 @@ async fn finish_platform(
     }
 }
 
+/// `args`, the arguments of a promotion record, with the sets the takeover passed over
+/// ([`Digests::refused_over`]). Only with tenancy on: they are tenants' key sets, and the record
+/// of a server without tenancy has no member for them.
+#[cfg(feature = "postgres")]
+fn name_passed_over(state: &AppState, args: &mut Value, passed_over: &[String]) {
+    if state.tenancy().is_some() {
+        args["passed_over_unreadable"] = json!(passed_over);
+    }
+    #[cfg(test)]
+    promotions::made(state, args);
+}
+
+/// Tests: the arguments of the promotion records a node makes, refused ones included.
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) mod promotions {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use serde_json::Value;
+
+    use crate::state::AppState;
+
+    /// The arguments of the last promotion record, once one is made: the record itself keeps
+    /// only their digest.
+    pub(crate) type Last = Arc<Mutex<Option<Value>>>;
+
+    /// By the state's address: tests run side by side.
+    static WATCHED: Mutex<BTreeMap<usize, Last>> = Mutex::new(BTreeMap::new());
+
+    /// Watch the promotion records of `state` from now on.
+    pub(crate) fn watch(state: &AppState) -> Last {
+        let last = Last::default();
+        WATCHED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(std::ptr::from_ref(state) as usize, Arc::clone(&last));
+        last
+    }
+
+    pub(super) fn made(state: &AppState, args: &Value) {
+        let watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(last) = watched.get(&(std::ptr::from_ref(state) as usize)) {
+            *last.lock().unwrap_or_else(PoisonError::into_inner) = Some(args.clone());
+        }
+    }
+}
+
 #[cfg(feature = "postgres")]
 async fn promote_on_postgres(
     state: &Arc<AppState>,
@@ -1582,12 +1628,15 @@ async fn promote_on_postgres(
     let combined = memory.combined();
     // What differs from the digests in force: every set when their record does not verify,
     // or does not parse.
+    // And the sets passed over: the tenants' keys those digests call unreadable.
+    let mut passed_over = Vec::new();
     let (old_epoch, old_digests, differs): (Option<u64>, Option<Digests>, Vec<String>) =
         match (&found, checked) {
             (None, _) | (_, None) => (None, None, Vec::new()),
             (Some(row), Some(checked)) => match (checked, Digests::parse(&row.digests)) {
                 (Ok(()), Some(old)) => {
-                    let d = memory.refused_over(&old);
+                    let (d, passed) = memory.refused_over(&old);
+                    passed_over = passed;
                     (Some(row.epoch), Some(old), d)
                 }
                 (Err(InForceCheck::Signer(why)), _) => {
@@ -1653,7 +1702,7 @@ async fn promote_on_postgres(
              changed on purpose, start this node with --accept-cluster-digests <accept_value>"
         );
         state.leadership.note_refused_override(wanted.clone());
-        let args = json!({
+        let mut args = json!({
             "old_epoch": old_epoch,
             "new_epoch": epoch,
             "node_id": node,
@@ -1662,6 +1711,7 @@ async fn promote_on_postgres(
             "differing": differs,
             "reloads": reloads(&held),
         });
+        name_passed_over(state, &mut args, &passed_over);
         let _ = state
             .blocking(move |s| {
                 crate::routes::audit_platform(
@@ -1699,7 +1749,7 @@ async fn promote_on_postgres(
     // are not records of their own: the promotion record lists them (`reloads`), so the
     // promotion, the digests in force and what was reloaded commit together or not at all.
     let no_drift = found.is_some() && differs.is_empty();
-    let args = json!({
+    let mut args = json!({
         "old_epoch": old_epoch,
         "new_epoch": epoch,
         "term": term,
@@ -1712,8 +1762,16 @@ async fn promote_on_postgres(
         "rollback_check": rollback_check,
         "reloads": reloads(&held),
     });
+    name_passed_over(state, &mut args, &passed_over);
     let reloaded: Vec<String> = held.iter().map(|p| p.record.tool.clone()).collect();
     let json = memory.json();
+    if !passed_over.is_empty() {
+        tracing::warn!(
+            sets = %passed_over.join(", "),
+            "takeover: the last leader could not read the keys of these tenants, so the keys \
+             this node read for them were compared with nothing"
+        );
+    }
     let default_sets = default_sets_changed(&differs, &memory, old_digests.as_ref());
     state
         .blocking(move |s| {
@@ -1787,12 +1845,17 @@ async fn promote_on_postgres(
     }
     state.leadership.note_refused_override(None);
     note_in_force(state, true);
+    // A field with no value is left out of the line: none without tenancy.
+    let passed_over = state
+        .tenancy()
+        .map(|_| tracing::field::display(passed_over.join(", ")));
     tracing::info!(
         term,
         epoch,
         old_epoch,
         first_leader = found.is_none(),
         accepted = accepted.is_some(),
+        passed_over_unreadable = passed_over,
         reloads = ?reloaded,
         "promotion recorded (cluster.promote); the digests in force are this node's"
     );

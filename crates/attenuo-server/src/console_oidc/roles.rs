@@ -415,6 +415,8 @@ mod tests {
             created_at: 0,
             last_seen: 0,
             expires_at: 4_000_000_000,
+            external_id: None,
+            client_id: None,
         }
     }
 

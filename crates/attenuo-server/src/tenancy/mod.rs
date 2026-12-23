@@ -314,16 +314,18 @@ impl Tenancy {
     /// The keyring for `next`, a snapshot of the tenants about to be put in force, from
     /// `old_keys` ([`keys::next_keyring`]): a tenant with an entry keeps it, an enabled tenant
     /// with none gets its first keys from `read` ([`Tenancy::read_first_loads`]), and a
-    /// disabled or removed tenant has none. Reads nothing.
+    /// disabled or removed tenant has none. `seen` is the keyring those reads began from.
+    /// Reads nothing.
     pub(crate) fn keyring_for(
         &self,
         platform_kids: &std::collections::BTreeSet<String>,
         metrics: &crate::metrics::Metrics,
+        seen: &keys::Keyring,
         old_keys: &keys::Keyring,
         next: &Tenants,
         read: std::collections::BTreeMap<String, keys::KeyRead>,
     ) -> keys::Keyring {
-        keys::next_keyring(platform_kids, metrics, old_keys, next, read)
+        keys::next_keyring(platform_kids, metrics, seen, old_keys, next, read)
     }
 
     /// Read, one after another, the keys of the tenants of `next` that `old_keys` holds no

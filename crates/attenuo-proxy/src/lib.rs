@@ -185,6 +185,7 @@ pub mod session;
 pub mod sse;
 pub mod stage;
 pub mod subject_log;
+mod token_index;
 pub mod traceparent;
 pub mod user_credential;
 
