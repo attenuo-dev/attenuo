@@ -500,8 +500,8 @@ impl Guard<'_> {
                 return Ok(Some(format!(
                     "tenant `{}`: {code}: the confirmation is current but the import of the \
                      name's old chain does not agree with its import marker, or the platform's \
-                     config does not pin that marker (the cause is in the server log), so nothing is written in that chain and the name is not \
-                     served",
+                     config does not pin that marker (the cause is in the server log), so \
+                     nothing is written in that chain and the name is not served",
                     dir.name
                 )));
             }

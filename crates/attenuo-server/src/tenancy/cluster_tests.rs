@@ -4313,11 +4313,13 @@ async fn a_tenant_that_had_keys_in_force_keeps_them_through_every_hold() {
 }
 
 /// A tenants reload that turns a tenant off while the tenant's own keys reload waits, its new
-/// keys named in the digests in force already, keeps the digest of the keys in force: the
-/// keys reload is refused, and the tenant turned on again is served with the keys it had.
+/// keys named in the digests in force already, keeps the digest of the keys in force, and no
+/// record names the new ones from then on: the keys reload is refused, and the tenant turned on
+/// again is served with the keys it had. So it is when the leader is lost before the keys
+/// reload ends: a node with the same files takes over with no operator.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tenant_turned_off_during_its_keys_reload_keeps_the_keys_in_force() {
-    for how in ["disabled", "removed"] {
+    for (how, lost) in [("disabled", false), ("removed", false), ("disabled", true)] {
         let Some(db) =
             Db::new("a_tenant_turned_off_during_its_keys_reload_keeps_the_keys_in_force").await
         else {
@@ -4345,7 +4347,7 @@ async fn a_tenant_turned_off_during_its_keys_reload_keeps_the_keys_in_force() {
         let tenancy = Arc::clone(a.state().tenancy().unwrap());
         *tenancy.before_tenant_record.lock().unwrap() = Some(hook);
         db.write_key("beta", &other);
-        let (refused, ()) = tokio::join!(reload_in_term(&a, "beta", every_flag()), async {
+        let (refused, b) = tokio::join!(reload_in_term(&a, "beta", every_flag()), async {
             at_record.await.unwrap();
             assert_eq!(
                 in_force_on(&db).await["tenant-keys:beta"],
@@ -4353,18 +4355,115 @@ async fn a_tenant_turned_off_during_its_keys_reload_keeps_the_keys_in_force() {
                 "{how}: named ahead"
             );
             turn_off(&db, how);
-            reload_tenants_on(&a).await.unwrap();
+            // The record of the reload, then one made after its swap.
+            for _ in 0..2 {
+                reload_tenants_on(&a).await.unwrap();
+                let recorded = in_force_on(&db).await;
+                let off = ["nokey", ""][usize::from(how == "removed")];
+                assert_eq!(recorded["tenant-keys:beta"].as_str().unwrap_or(""), off);
+                assert_eq!(recorded["tenant-keys-kept:beta"], last, "{how}: {recorded}");
+            }
+            let next = if lost {
+                a.state().leadership.pause_ticks(true);
+                db.run_out();
+                let b = db.node_with_key_files("b").await;
+                assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+                assert_eq!(b.ready().await, Some(2), "refused with the same files");
+                Some(b)
+            } else {
+                None
+            };
             go.send(()).unwrap();
+            next
         });
-        assert_eq!(refused.unwrap_err().stable_code(), "tenant_unknown");
+        let refused = refused.unwrap_err();
+        assert!(
+            lost || refused.stable_code() == "tenant_unknown",
+            "{refused:?}"
+        );
         assert_eq!(last_keys_of(&db, "beta").await, last, "{how}");
 
+        let a = b.unwrap_or(a);
         db.write_key("beta", &own);
         db.write_tenant("beta", "");
         reload_tenants_on(&a).await.unwrap();
         assert_eq!(chain_signer(&a, "beta"), Some(own.key_id()), "{how}");
         assert_eq!(in_force_on(&db).await["tenant-keys:beta"], last, "{how}");
     }
+}
+
+/// Keys that a tenant's keys reload put in force and its chain then did not take are the last
+/// ones in force, as the digests in force say: turned off and on again, the tenant gets those
+/// and not the ones the reload replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keys_a_chain_did_not_take_are_the_last_ones_of_a_tenant_that_is_off() {
+    let Some(db) =
+        Db::new("keys_a_chain_did_not_take_are_the_last_ones_of_a_tenant_that_is_off").await
+    else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    db.write_tenant("beta", "");
+    let (old, new) = (new_key(), new_key());
+    db.write_key("beta", &old);
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    db.write_key("beta", &new);
+    a.state()
+        .unscoped_audit()
+        .postgres()
+        .fail_next_chain_signers(1);
+    let refused = reload_in_term(&a, "beta", every_flag()).await.unwrap_err();
+    assert_eq!(refused.stable_code(), super::keys::TENANT_CHAIN_UNKEYED);
+    let last = in_force_on(&db).await["tenant-keys:beta"].clone();
+    assert_eq!(last, json!(digest_of(&new)));
+
+    turn_off(&db, "disabled");
+    reload_tenants_on(&a).await.unwrap();
+    assert_eq!(last_keys_of(&db, "beta").await, last);
+    db.write_tenant("beta", "");
+    db.write_key("beta", &old);
+    reload_tenants_on(&a).await.unwrap();
+    let entry = a.state().tenants().tenant_keys("beta").unwrap();
+    let code = entry.keys().map(drop).unwrap_err().code();
+    assert_eq!(code, "tenant_keys_not_in_force");
+    db.write_key("beta", &new);
+    reload_tenants_on(&a).await.unwrap();
+    assert_eq!(chain_signer(&a, "beta"), Some(new.key_id()));
+}
+
+/// A tenant that had keys in force and is held, still enabled, gets no key made for it when its
+/// key file is missing: it has no keys until the file is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_key_is_made_for_a_held_tenant_that_had_keys() {
+    let Some(db) = Db::new("no_key_is_made_for_a_held_tenant_that_had_keys").await else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    db.write_tenant("acme", "");
+    db.write_tenant("beta", "");
+    let first = new_key();
+    db.write_key("beta", &first);
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    reference.plant("beta", &first, 1);
+    let second = new_key();
+    db.write_key("beta", &second);
+    reload_in_term(&a, "beta", every_flag()).await.unwrap();
+    reference.planted.lock().unwrap().remove("beta");
+
+    let file = db.keys().join("beta").join(super::keys::SIGNING_FILE);
+    std::fs::remove_file(&file).unwrap();
+    reload_tenants_on(&a).await.unwrap();
+    assert!(!file.exists(), "a key was made");
+    let entry = a.state().tenants().tenant_keys("beta").unwrap();
+    let code = entry.keys().map(drop).unwrap_err().code();
+    assert_eq!(code, "key_file_unreadable");
+    db.write_key("beta", &second);
+    reload_tenants_on(&a).await.unwrap();
+    assert_eq!(chain_signer(&a, "beta"), Some(second.key_id()));
 }
 
 /// A takeover that an operator accepts with the tenant on again and other keys puts those keys
@@ -4651,7 +4750,7 @@ async fn retire_a_kept_tenant(enabled: bool) {
     // What a tenant served again under the name meets at its load: no kept digest (a key may
     // be made, other keys are not refused as not in force). Serving it again is the schema
     // owner's step, with the records of the reuse; without it the name stays refused.
-    assert!(!crate::cluster_status::kept_tenants(b.state()).contains("beta"));
+    assert!(!crate::cluster_status::tenants_with_last_keys(b.state()).contains("beta"));
     assert!(crate::cluster_status::kept_refusal(b.state(), "beta", &other).is_none());
     std::fs::remove_file(&dir).unwrap();
     std::fs::create_dir(&dir).unwrap();

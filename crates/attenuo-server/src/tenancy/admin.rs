@@ -312,14 +312,14 @@ pub(crate) async fn reload_tenants(
     // The first keys of the tenants added or enabled again (plan PR 7), read now with no lock
     // held, each within its deadline (`key_reload::read_keys`): a slow Vault holds no other
     // change of keys off, and a tenant whose key is late fails closed.
-    // A tenant whose keys this node could not read at its takeover, while the digests in force
-    // still name the keys the last leader enforced for it, is never given a key made here, nor
-    // keys of another digest (`tenant_keys_not_in_force`): it keeps no keys, and its chain is
-    // not judged under them.
+    // A tenant this leader knows the last keys in force of is never given a key made here. One
+    // with a kept digest (turned off since, or its keys not read at this node's takeover) is
+    // given no keys of another digest either (`tenant_keys_not_in_force`): it keeps no keys,
+    // and its chain is not judged under them.
     let seen = state.tenants().keyring();
     let first = crate::tenancy::keys::first_loads(&seen, &next);
-    let kept = crate::cluster_status::kept_tenants(&state);
-    let read = crate::tenancy::key_reload::read_first_keys(&state, &tenancy, first, &kept).await;
+    let had = crate::cluster_status::tenants_with_last_keys(&state);
+    let read = crate::tenancy::key_reload::read_first_keys(&state, &tenancy, first, &had).await;
     let read = not_in_force(&state, read);
     // A tenant whose chain has no key (one added, enabled again, or with no keys till now) is
     // judged against the rollback reference under the keys read before they go in force.
@@ -425,7 +425,7 @@ pub(crate) async fn reload_tenants(
                     d.set_tenants(&next);
                     d.set_tenant_keys(keys_of.key_source(), &next, &keyring);
                     // A tenant's keys reload recorded ahead of its swap stays named.
-                    crate::cluster_status::settle_keys(s, d);
+                    crate::cluster_status::settle_keys(s, &next, d);
                     d.keep(&off);
                     for name in &retired {
                         d.drop_tenant(name);

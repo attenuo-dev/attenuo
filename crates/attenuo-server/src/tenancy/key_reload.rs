@@ -1124,6 +1124,8 @@ pub async fn reload_tenant_keys(
                             s.tenants().note_reload();
                         }
                     })?;
+                    // Its chain may still refuse them below: they are then the last ones all the
+                    // same, as the digests in force name them.
                     if served {
                         crate::cluster_status::note_enforced(s, &name, digest);
                     }
@@ -1355,8 +1357,8 @@ pub(crate) async fn read_keys(
 
 /// The first keys of the tenants of `specs`, for a tenants reload: [`read_keys`] with a missing
 /// signing key made ([`Missing::Make`]), except for the tenants of `never_make`, read as a keys
-/// reload reads them ([`Missing::Fail`]): those whose keys the digests in force still name
-/// (`crate::cluster_status::kept_tenants`), which a key made could never match.
+/// reload reads them ([`Missing::Fail`]): those that had keys in force
+/// (`crate::cluster_status::tenants_with_last_keys`), which a key made could never match.
 pub(crate) async fn read_first_keys(
     state: &Arc<AppState>,
     tenancy: &Arc<crate::tenancy::Tenancy>,
