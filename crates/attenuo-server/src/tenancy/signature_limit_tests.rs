@@ -297,6 +297,33 @@ async fn a_keys_reload_changes_the_limit_for_every_tenant() {
     let (status, body) = f.reload_default(&s).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(limiter.rate(), Some(50));
+    // Said in the answer and the record, as every change of it.
+    let named = |body: &Value| {
+        let limits = [
+            "max_signatures_per_second",
+            "previous_max_signatures_per_second",
+        ];
+        limits.map(|field| body.get(field).cloned())
+    };
+    assert_eq!(named(&body), [Some(json!(50)), Some(json!(100))]);
+    let log = Arc::clone(&s.state.tenants().default_tenant().stores.audit);
+    let records = attenuo_audit::AuditSink::range(&*log, 1, 1_000).unwrap();
+    let record = &records.last().unwrap().record;
+    assert_eq!(body["audit_id"], json!(record.id));
+    let args = json!({
+        "path": f.path(),
+        "signing_kid": body["signing_kid"],
+        "previous_signing_kid": body["previous_signing_kid"],
+        "changed": false,
+        "verifying_kids": body["verifying_kids"],
+        "added": [],
+        "removed": [],
+        "restart_needed": body["restart_needed"],
+        "max_signatures_per_second": 50,
+        "previous_max_signatures_per_second": 100,
+    });
+    let call = attenuo_core::ToolCall::new(crate::routes::AUDIT_SERVER, &record.tool, args);
+    assert_eq!(record.arguments_digest, call.arguments_digest());
     let left = s.slots();
     assert!(left <= 50, "{left}");
     // Higher: no slot more, and less what the reload signed.
@@ -308,16 +335,21 @@ async fn a_keys_reload_changes_the_limit_for_every_tenant() {
     s.reload_tenants().await;
     s.reload_own_keys("alpha").await;
     assert_eq!(limiter.rate(), Some(200));
+    // The same limit once more is no change, and is not named.
+    let (_, body) = f.reload_default(&s).await;
+    assert_eq!(named(&body), [None, None]);
     // Taken away, and set again.
     f.write(&f.vault_issuer(None));
-    f.reload_default(&s).await;
+    let (_, body) = f.reload_default(&s).await;
+    assert_eq!(named(&body), [Some(Value::Null), Some(json!(200))]);
     assert_eq!(limiter.rate(), None);
     let alpha = s.keys_of("alpha");
     for _ in 0..210 {
         alpha.issuer.self_test().unwrap();
     }
     f.write(&f.vault_issuer(Some(10)));
-    f.reload_default(&s).await;
+    let (_, body) = f.reload_default(&s).await;
+    assert_eq!(named(&body), [Some(json!(10)), Some(Value::Null)]);
     assert_eq!(limiter.rate(), Some(10));
     let refused = (0..10).find_map(|_| alpha.issuer.self_test().err());
     assert!(refused.is_some(), "the signer there was is not limited");

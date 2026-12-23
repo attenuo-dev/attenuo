@@ -63,6 +63,15 @@ pub(crate) fn drop_flags_need_record(who: &AdminIdentity, drop_flag: bool) -> bo
     matches!(who.scope, crate::operators::AdminScope::Tenant(_)) && drop_flag
 }
 
+/// Name the limit of signatures now in force and the one before in `named` (the answer or the
+/// record of a keys reload), when it is `new`: one that did not change is not named.
+fn name_limits(named: &mut Value, new: Option<Option<u32>>, before: Option<u32>) {
+    if let Some(limit) = new {
+        named["max_signatures_per_second"] = json!(limit);
+        named["previous_max_signatures_per_second"] = json!(before);
+    }
+}
+
 /// `POST /admin/keys/reload`: re-read `[issuer] private_key_pem_path` (or `[issuer.vault]`)
 /// and `previous_key_paths` from the config file the server was started with (the paths as the
 /// file on disk gives them now), read those key files (or connect to Vault again, read the
@@ -78,7 +87,8 @@ pub(crate) fn drop_flags_need_record(who: &AdminIdentity, drop_flag: bool) -> bo
 /// `verifying_kids` (the signing key first), the kids `added` to and `removed` from the
 /// verifying set, `audit_signing_kid`, `kept_until_restart` (what stays keyed by the startup
 /// key: DPoP nonces, subject digests), `restart_needed`, `warnings`, and the id of the audit
-/// record.
+/// record. When it changed `[issuer.vault] max_signatures_per_second`, also the limit now in
+/// force under that name and `previous_max_signatures_per_second`, each `null` for none.
 ///
 /// # Errors
 ///
@@ -420,7 +430,18 @@ pub async fn reload_keys(
     for w in &warnings {
         tracing::warn!(warning = ?w, "keys reload");
     }
-    let args = json!({
+    // The limit the file gives the connection to Vault. A file with no [issuer.vault] says
+    // nothing about it: tenants may still sign through the connection of the start, and keep
+    // the limit in force. Only a keys reload changes it, and this one holds their lock.
+    let limit = file
+        .issuer
+        .vault
+        .as_ref()
+        .map(|v| v.max_signatures_per_second);
+    let limit_before = state.signature_limiter.rate();
+    // Both limits, when the reload changes it: in the answer, the log line and the record.
+    let new_limit = limit.filter(|l| *l != limit_before);
+    let mut args = json!({
         "path": path,
         "signing_kid": new_signing,
         "previous_signing_kid": old_signing,
@@ -430,6 +451,7 @@ pub async fn reload_keys(
         "removed": removed,
         "restart_needed": restart_needed,
     });
+    name_limits(&mut args, new_limit, limit_before);
     // The reload stands even if it cannot be recorded: it is how a failing signer is put
     // right, and it uses the audit log's checkpoint slack ([`audit_taken_action`]) when it put
     // something in force. One that changed nothing does not: its record is appended as any
@@ -454,14 +476,6 @@ pub async fn reload_keys(
     let new_kid_set: BTreeSet<String> = new_kids.iter().cloned().collect();
     let who_refused = who.clone();
     let shared_args = kid_args();
-    // The limit the file gives the connection to Vault. A file with no [issuer.vault] says
-    // nothing about it: tenants may still sign through the connection of the start, and keep
-    // the limit in force.
-    let limit = file
-        .issuer
-        .vault
-        .as_ref()
-        .map(|v| v.max_signatures_per_second);
     let done = tenant
         .blocking(&state, move |state, tenant| {
             let _reloading = reloading;
@@ -612,6 +626,14 @@ pub async fn reload_keys(
                 restart_needed = ?restart,
                 "issuer keys reloaded"
             );
+            if let Some(limit) = new_limit {
+                let shown = |l: Option<u32>| l.map_or("none".to_owned(), |l| l.to_string());
+                tracing::info!(
+                    max_signatures_per_second = %shown(limit),
+                    previous_max_signatures_per_second = %shown(limit_before),
+                    "the limit of signatures of [issuer.vault] changed"
+                );
+            }
             // Who signs through the limit, and whether it is enough for them, once more.
             state.signers_changed(
                 &state
@@ -640,7 +662,7 @@ pub async fn reload_keys(
         }
     };
     warnings.extend(state.signature_limiter.crowded().map(|c| c.to_string()));
-    Ok(Json(json!({
+    let mut answer = json!({
         "signing_kid": new_signing,
         "previous_signing_kid": old_signing,
         "changed": changed,
@@ -652,7 +674,9 @@ pub async fn reload_keys(
         "restart_needed": restart_needed,
         "warnings": warnings,
         "audit_id": audit_id,
-    })))
+    });
+    name_limits(&mut answer, new_limit, limit_before);
+    Ok(Json(answer))
 }
 
 /// `Ok` for the default tenant, whose keys this reload reads from the config file; for any
