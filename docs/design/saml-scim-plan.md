@@ -64,16 +64,18 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
   1. **The rules are in one place.** A store gives rows in one transaction and decides nothing. `plan_group_change` is the one function that works out who is taken out of a group, for a change, a repeated create and a delete.
   2. **Names.** The lower-case form (ADR section 5) is a column of its own, worked out in Rust, because SQLite lowers ASCII letters only.
   3. **An update of an account** takes every value of `active` in the order of the call. The caller turns two different values in one object into one `false`. The rule is in `plan_account_update`.
-  4. **A part that the caller cannot read** and that may name a member to add or to keep is a field of its own on a group change and a group create, `unread_members`. It marks the group and refuses the call. A list of which a part cannot be read is not whole (`MemberOp::Set`).
+  4. **A part that the caller cannot read** and that may name a member to add or to keep is a field of its own on a group change and a group create, `unread_members`. It marks the group and refuses the call. A list of which a part cannot be read is not whole (`MemberOp::Set`), so the caller gives every list of such a call with `whole: false`. Otherwise a marked group signs everyone else out at each repeat of the call, because the unread part keeps the mark.
   5. **A whole list that a refused `PUT` stores in full** ends the sessions of everyone who is not on it, and clears the mark. When the same call also names someone who is not stored, those sessions still end, and the mark stays.
   6. **A repeated create of a group** is a refused `PATCH` with the name and the list of the call (`repeated_create`), so there is no second set of rules for it.
-  7. **People without a row.** `unknown_change` (ADR section 3) goes up when everyone but a list is signed out, and when a create with `active: false` finds no place for its row. That is so for a full table and for a user name in use, where the ADR's rule is that nobody is blocked: no account is, and the sessions of the person named by the `externalId` end. The answer has their number.
+  7. **People without a row.** `unknown_change` (ADR section 3) goes up when everyone but a list is signed out, and when a create with `active: false` stores no row for a person who has none. That is so for a call with a refused part, for a full table and for a user name in use, where the ADR's rule is that nobody is blocked: no account is, and the sessions of the person named by the `externalId` end. The answer has their number.
   8. **Every write that leaves an account not usable signs it out**, also a repeated one.
   9. **Caps.** A stored member keeps its place when a cap is lowered. New ones get the places left in the order in which the call names them. A deleted account that is created again needs no place.
   10. **`console_revoke_all` and `console_apply_join_settings`** are here for PR 3.
   11. **`console_sessions.client_id`** is written at each sign-in from now on. The [removal plan](tenant-removal-plan.md) and the [plan for customer-held keys](byok-plan.md) need it.
   12. **Postgres.** An account or group write, a callback and a step-up with an account rule take the lock `console_sessions` first. Every path takes rows in one order: sign-ins, groups, accounts, the state row, sessions by `id_sha256`. `console_revoke_subject` locks its sessions in that order now too. The order is written down in `postgres/console.rs`.
   13. **An older build** refuses the store on SQLite and on Postgres (`SchemaTooNew`). **`store import`** copies the four tables. It refuses a file of the version before and leaves it as it is; once a server of this version has opened the file, it copies.
+  14. **Texts that cannot be stored** (ADR section 7). `Text::of` in `console_accounts.rs` is the one check, with the limit `MAX_ACCOUNT_TEXT_BYTES`. A lookup takes only a checked text, so no statement gets another one. The reason for the number: an index row of Postgres has at most 2704 bytes, and the issuer is in the same row.
+  15. **A refused create of an account** has a field, `refused`, and an answer of its own, `AccountCreate::Refused`, with the reasons and the number of sessions that ended. The user name may be left out. For an account that is there the answer is `Exists`, as at every create of it. A group that cannot be created because its name or its `externalId` cannot be stored is `GroupCreate::Refused`.
 
   Mutations, each applied by hand, seen to fail, and taken back. Cases with no other note are conformance cases (`console_accounts_...`), run on memory and SQLite here, and on Postgres where the row names it; "Postgres test" is a test in `tests/postgres/console_accounts.rs`:
 
@@ -96,8 +98,8 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
   | Clear `held` in a refused call | `a_held_account_is_blocked_until_an_accepted_call_says_otherwise`, `a_refused_update_blocks_and_gives_nothing`; unit test `a_refused_update_of_an_account` |
   | Let a later `true` keep the sessions | `a_false_ends_the_sessions_whatever_comes_after_it`, `a_sign_in_started_before_a_change_makes_no_session`; 2 unit tests |
   | Make an account inactive, in place of `held`, at a create of one that is there | `an_account_is_created_once_and_a_create_can_block`, `a_mark_alone_does_not_change_the_time_of_the_last_change` |
-  | End nothing at a create with `active: false` that finds no place | `a_create_that_is_not_stored_still_ends_the_access`, `a_deleted_account_stays_blocked_until_it_is_created_again` |
-  | Leave `unknown_change` as it is there | `a_create_that_is_not_stored_still_ends_the_access` |
+  | End nothing at a create with `active: false` that stores no row | `a_create_that_is_not_stored_still_ends_the_access`, `a_deleted_account_stays_blocked_until_it_is_created_again` and 2 more |
+  | Leave `unknown_change` as it is there | `a_create_that_is_not_stored_still_ends_the_access`, `a_refused_create_stores_nothing_and_still_ends_the_access` |
   | Leave `unknown_change` out of the sign-in check, or out of a new row | `a_sign_in_started_before_a_change_makes_no_session`, `a_create_that_is_not_stored_still_ends_the_access` |
   | Store the members of a refused `PATCH` | `a_refused_patch_of_a_group_stores_nothing_and_signs_out` and 3 more; 6 unit tests |
   | Apply "everyone who is not on it" to the list of a refused `PATCH` | `a_whole_list_in_a_refused_call_counts_for_what_it_stores`, `a_group_created_again_signs_out_who_is_not_on_its_list`; 2 unit tests |
@@ -112,6 +114,20 @@ None of these needs tenancy step 13c-8 of the [tenancy design](tenancy-enable-an
   | Lock the sessions in no order, in an account write or in the revoke (Postgres) | Postgres test `two_writes_that_end_the_same_sessions_do_not_deadlock` |
   | Do not mark the groups when everything is ended (memory) | `revoking_everyone_ends_everything_and_marks_every_group`, `new_join_settings_end_every_session_and_mark_every_group` and 1 more |
   | Leave `console_scim_state` out of `store import` | `import::a_pruned_store_round_trips` and 3 more |
+  | Drop the check of a text | `a_text_that_cannot_be_stored_does_not_undo_a_block`, `a_text_that_cannot_be_stored_does_not_undo_a_removal`, `an_external_id_that_cannot_be_stored_gets_no_session`; on Postgres also `a_text_that_cannot_be_stored_finds_nothing`; 3 unit tests |
+  | Leave the NUL out of the check, or the length in lower case | the same (the second one not run on Postgres) |
+  | Raise the limit to 1200 bytes (Postgres) | `the_longest_texts_are_stored_and_found` (its issuer has 1600 bytes) |
+  | Send a member id that cannot be stored to the database (Postgres) | `a_text_that_cannot_be_stored_does_not_undo_a_removal` |
+  | Take a group name, or an `externalId`, that cannot be stored for no rename | `a_text_that_cannot_be_stored_does_not_undo_a_removal`; 1 unit test |
+  | Leave a user name that cannot be stored out of the problems | `a_text_that_cannot_be_stored_does_not_undo_a_block`; 1 unit test |
+  | Look a group up by its name when its `externalId` cannot be stored | `a_text_that_cannot_be_stored_does_not_undo_a_removal` |
+  | Let such an `externalId` sign in under `"allow"`, or take it for another account at a step-up | `an_external_id_that_cannot_be_stored_gets_no_session` |
+  | Store a refused create of an account | `a_refused_create_stores_nothing_and_still_ends_the_access` |
+  | End nothing at a refused create with `active: false` | `a_refused_create_stores_nothing_and_still_ends_the_access`, `a_text_that_cannot_be_stored_does_not_undo_a_block` |
+  | Let an update reach a deleted account | `a_deleted_account_stays_blocked_until_it_is_created_again` |
+  | Keep someone who is on the list that completes a group and is then taken out | `an_incomplete_group_signs_everyone_out_when_it_cannot_say_who_left` |
+  | Read the group with no row lock (Postgres) | Postgres test `a_rename_waits_for_a_revocation_of_everyone_and_keeps_the_mark` |
+  | Leave out the issuer in the search of groups by name, in the count of the members, or in the write of `last_change` (each store by itself) | `a_name_the_cap_and_a_sign_out_stay_with_one_issuer` |
 
 ### PR 3. Config and the login rule. Security-marked.
 
