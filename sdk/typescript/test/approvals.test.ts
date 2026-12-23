@@ -4,6 +4,7 @@ import {
   ApprovalNotGrantedError,
   ApprovalRequiredError,
   AttenuoClient,
+  AttenuoError,
   DeniedError,
   DpopKey,
   RpcError,
@@ -11,6 +12,7 @@ import {
   VerificationError,
   callHash,
   verifyApprovalToken,
+  verifyToken,
 } from "../src/index.js";
 import { Signer, jsonResponse, mockFetch, rpcErr, rpcOk, type Seen } from "./helpers.js";
 
@@ -395,6 +397,19 @@ describe("approval tokens", () => {
     await expect(
       verifyApprovalToken(token, signer.jwks, { jkt: null, x5tS256: x5t }),
     ).rejects.toBeInstanceOf(TypeError);
+  });
+
+  it("is no delegation token, and a delegation token is no approval token", async () => {
+    const signer = await Signer.create();
+    const delegation = await signer.mint({ header: { typ: "attenuo+jwt" } });
+    expect((await verifyToken(delegation, signer.jwks)).verified).toBe(true);
+    await expect(verifyApprovalToken(delegation, signer.jwks)).rejects.toThrow("typ");
+    // With the claims the server signs, and no others.
+    const approval = await approvalToken(signer, {
+      claims: { typ: undefined, act: undefined, chain: undefined, ou_sig: undefined },
+    });
+    expect((await verifyApprovalToken(approval, signer.jwks)).approver).toBe("alice");
+    await expect(verifyToken(approval, signer.jwks)).rejects.toBeInstanceOf(AttenuoError);
   });
 
   it("verifies signature, typ, expiry and the binding", async () => {
