@@ -1,6 +1,6 @@
 # Customer-held encryption keys: plan
 
-- Status: proposed, with [ADR-0040](../decisions/0040-customer-held-encryption-keys.md). PR 1 (the sealing primitives), PR 2 (the key wrapper crate), PR 3 (the schema), PR 4 (key rows and the key ring), PR 5 (sealed audit records; `attenuo audit verify --open` moved to PR 8), PR 6 in its three parts (the interfaces, codecs and ring methods of sealed values, the lease store and the outbox, and the console's sessions) and PR 9 (the Vault Transit backend) are built, and of PR 8 the reading of one sealed entry, the `content` of a SIEM sink and the format of exports and archives; no server uses any of it yet; nothing else is. Revised after review on 2026-12-09.
+- Status: proposed, with [ADR-0040](../decisions/0040-customer-held-encryption-keys.md). PR 1 (the sealing primitives), PR 2 (the key wrapper crate), PR 3 (the schema), PR 4 (key rows and the key ring), PR 5 (sealed audit records; `attenuo audit verify --open` moved to PR 8), PR 6 in its three parts (the interfaces, codecs and ring methods of sealed values, the lease store and the outbox, and the console's sessions) and PR 9 (the Vault Transit backend) are built, and of PR 8 the reading of one sealed entry, the `content` of a SIEM sink, the format of exports and archives, the key bundle and `attenuo audit verify --open`; no server uses any of it yet; nothing else is. Revised after review on 2026-12-09.
 - Date: 2026-12-09. Base: `main` at a5861082 (schema 17).
 - Shape: stored content sealed with AES-256-GCM under per-process data keys (DEKs), wrapped by a key encryption key (KEK) per tenant held in a local file or the customer's KMS; the audit chain hashed over the sealed envelope (entry hash v3), whose header is bound as associated data; DEK commitments in the chain; keyed tags for filters; off by default.
 - Builds on: [ADR-0035](../decisions/0035-external-signer.md) (the Vault client), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) (Postgres, record format gate), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) and the [multi-tenancy plan](multi-tenancy-plan.md) (tenant column, tenant chains, platform-placed keys).
@@ -619,6 +619,63 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
   | plain hashes on a sealed line with `omit_arguments` | `each_content_shows_a_sealed_record_as_it_says` and two more |
   | a log line for each unopened record | `a_run_of_unopened_records_is_logged_once` |
   | a stopped sink goes on asking for keys | `a_slow_key_service_holds_up_its_own_sink_only` |
+
+  **The key bundle and `audit verify --open`.** `GET /admin/encryption/keys` with its tenant's twin (`routes/encryption_keys.rs`), `attenuo encryption export-keys` (`encryption_cmd.rs`) and `attenuo audit verify --file ... --open` (`open_cmd.rs`). The format is in `attenuo-audit/src/key_bundle.rs`, the checks in `open_check.rs` beside it. No running server has a key row, so the route answers 404 and the command has nothing to open. Choices, and where the build differs from the plan:
+
+  1. **The bundle is the rows.** `attenuo-key-bundle-v1` holds what a key row holds, for every row, retired and spare ones included, in the order of `created_at` and `key_id`. The reader refuses an unknown or repeated member, a repeated id, another order, another spelling of a time or of base64, and more than 100,000 keys or 64 MiB. The writer holds to the same, so it never writes a bundle the reader refuses.
+  2. **Role `viewer`, no audit record**, as `GET /admin/audit/export`, whose files the bundle belongs to. It opens nothing without the KEK, and all but the wrapped bytes is in the clear key records of the export. A stricter role would only split the pair between two operators.
+  3. **Leader only.** The brief of this step would have let a standby answer, since the route only reads rows. Every read of the audit log is the leader's: a standby has not put its operators files into force, and a platform admin's access to a tenant lives on the leader.
+  4. **No route for the platform chain.** A handler gets the stores through its tenant's handles, and there is no such handle for the platform's rows. `audit verify --platform --open` takes a bundle whose `tenant` is `platform`; the route that makes one comes when the platform chain can be sealed.
+  5. **What says that a key is right.** The key's own record in the files given, for the data key and the index key, by the check the server's signer uses (`record_seal::key_record_of`, `agreed_key`), and never the bundle. A record counts when it is of this chain, is a key record member for member, and matches its hash; the files verified before, so the checkpoints sign it. Records of one key that differ in anything make it a key that does not match.
+  6. **The order of a key's checks**: a row in the bundle, its purpose, a record in the files, the two commitments, the unwrap, the unwrapped key against the record's commitment. The key service is asked last, and only about a key that could be used. Each key is asked for once, found or not.
+  7. **One copy of the opening.** An entry is opened by `OpenOnlyDek::open_record`, which the signer uses before it signs a checkpoint: canonical record, whole header, all tags. The opened record is dropped before the next.
+  8. **Six causes.** `not_in_bundle`, `no_key_record`, `kek_refused`, `key_service_away`, `does_not_match`, `does_not_open`, each with a count, its lowest seq and that entry's key. After an unanswered call, or once 30 minutes are used up, no further key is asked for, and what is left is `key_service_away`. One call takes 10 seconds at most.
+  9. **Exit codes.** Files that do not verify exit 2, as without `--open`, and no key is asked for: a key record is worth something only in a log that verifies. Files that verify with an entry that did not open exit 1, with `ok` false in the same report. A bundle of another tenant, or one with none of the data keys the files name, is an error before anything else.
+  10. **The `--kms` file** has one `[encryption]` section and is held to the owner and mode rules of the key file, since it says where the keys are unwrapped and with which credential. An error in it names the line and at most the name of a member, never a value.
+  11. **The KEK's reference is not compared**, only the backend: the auditor's copy of a key file has another path. The import (`KeyCheck::check`) does compare it.
+  12. **`backend = "file"` only.** `build_wrapper` refuses `vault` until the server can use it; `--open` then takes it with no change of its own.
+  13. **The CLI depends on `attenuo-server`** for the section and for `build_wrapper`, besides `attenuo-kms`. Section 8 of the ADR had the second only. A copy of either would be a second reading of one section ([ADR-0004](../decisions/0004-rust-workspace-layout.md)).
+  14. **Without encryption nothing changes.** `audit verify` without `--open` makes the same report, in text and in JSON: the new lines and the member `open` are added only with the option, and the tests of the command without it did not change.
+
+  Tests: the unit tests of `key_bundle.rs`, `open_check/tests.rs` (each check broken alone, with a KEK that counts its calls) and `import_check.rs`; `tests/encryption_keys.rs` of the server (with a key file and a fake Vault: the answer is the rows, holds no key in any encoding, and is made with no call of the key service); `a_key_bundle_is_its_own_tenants` and `a_sealed_logs_export_and_archive_name_its_format` (Postgres, with row-level security); for the CLI `encryption_export_keys.rs`, and `audit_verify_open.rs` on the files of `testdata/sealed-logs/` with a real key file.
+
+  Mutations made by hand, each reverted:
+
+  | Mutation | Failed |
+  | --- | --- |
+  | the commitment taken from the bundle, not from the files | `a_bundle_whose_commitment_fits_its_own_key_only` |
+  | the bundle's word taken for a key with no record in the files | `a_key_whose_record_is_in_no_file`, `a_record_that_is_no_key_record_of_this_chain_vouches_for_nothing` |
+  | the row's commitment not compared with the record's | `a_bundle_whose_commitment_fits_its_own_key_only` (the key service is then asked about it) |
+  | the unwrapped key not compared with the commitment | the same, `an_index_key_that_is_not_the_recorded_one` |
+  | the header, tags included, not compared with the opened record | `an_entry_that_does_not_hold_what_its_header_says` |
+  | an entry whose key is not in the bundle counted as opened | `a_key_that_is_not_in_the_bundle`, `the_classes_are_counted_apart` |
+  | an entry whose key has no record in the files counted as opened | `a_key_whose_record_is_in_no_file` and one more |
+  | a key record of another tenant's chain taken | `a_record_that_is_no_key_record_of_this_chain_vouches_for_nothing`, `a_row_that_is_no_key_record_is_refused` |
+  | a key record that does not match its hash taken | the first of these |
+  | records of one key that disagree taken | `a_row_of_the_other_purpose_and_records_that_disagree` |
+  | the purpose of the row not compared | the same |
+  | an outage told as a refusal, and a refusal as an outage (two mutations) | `a_kek_that_refuses_is_not_one_that_is_away` |
+  | the same for the error classes of `attenuo-kms` | `a_row_is_held_to_the_kek_and_to_its_commitment` (`import_check.rs`) |
+  | the next key asked for after an outage | `a_kek_that_refuses_is_not_one_that_is_away` |
+  | a refused key asked for again by the next entry | the same and one more |
+  | no bound on the time of all calls | `the_calls_together_have_a_bound` |
+  | `ok` true when some entries opened and one did not | `a_key_that_is_not_in_the_bundle` and six more |
+  | the first seq met named, not the lowest | `the_lowest_seq_of_a_class_is_named` (added for this mutation, which no test found before) |
+  | the bundle's tenant not compared, or a bundle with none of the keys taken (two mutations) | `a_bundle_of_another_log_is_an_error_before_any_key_is_asked_for` |
+  | an unknown member of the bundle taken | `the_reader_is_strict` |
+  | the context's tenant, or its purpose, not bound (two mutations) | `a_key_unwraps_for_its_own_tenant_id_and_purpose_only`, `a_row_is_held_to_the_kek_and_to_its_commitment` |
+  | the KEK's reference compared for the auditor | the first of these |
+  | the CLI's top-level `ok` and exit code left as the keyless checks have them | `a_sealed_entry_that_does_not_open_is_not_ok` |
+  | keys asked for although the files do not verify | `files_that_do_not_verify_ask_for_no_key` |
+  | the bundle checked only after the KEK is read | `a_bundle_of_another_log_is_refused_first` |
+  | another section in the `--kms` file taken, its mode not checked, or a value of it quoted in an error (three mutations) | `a_bundle_or_a_kms_file_that_is_not_one_is_refused` |
+  | the process not marked before the KEK is read | `the_process_is_marked_before_the_first_key` |
+  | `--open` ignored without `--file` | `the_options_go_together` |
+  | `export-keys`: the tenant of the answer not compared | `only_the_bundle_that_was_asked_for_is_written` |
+  | `export-keys`: the file's mode left to the umask, or an existing file replaced (two mutations) | `the_file_is_the_servers_bundle_and_never_replaces_another` |
+  | the route answers an empty bundle for a tenant without keys | `a_tenant_without_keys_has_no_bundle` |
+
+  One mutation changes nothing: without the second encoding in `decode_b64`, the base64 library refuses the same texts by itself.
 
 ### PR 9. The Vault Transit backend. Security review.
 

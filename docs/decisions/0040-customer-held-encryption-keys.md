@@ -471,6 +471,18 @@ The exports (plan PR 8) fixed these details of section 8.
 2. **The stored rows choose the format**, not the configuration, the clock or a filter, so an archive made again is the same file.
 3. **The record id of a sealed entry is on one entry only**, over all the files that are verified together. The store can keep apart only the ids of the rows it still has. So a copy of an archived sealed record that was appended to the live chain is found when the archive and the live export are verified together, not in the live export alone.
 
+### Amendment (2026-12-23): the key bundle and opening a log offline
+
+`attenuo encryption export-keys` and `attenuo audit verify --open` (plan PR 8) fixed these details of sections 7 and 8 and of owner decision 5.
+
+1. **The bundle is `attenuo-key-bundle-v1`**: one JSON object with the tenant's name, the time, and every key row in the order of `created_at` and `key_id`, wrapped as the store holds it. It has no member for a key, and its reader refuses a member it does not know. The server asks no key service to make it. Who may export the audit log may take it (role `viewer`): it opens nothing without the use of the KEK, and what it says beside the wrapped bytes is in the export's clear key records already.
+2. **The bundle vouches for nothing.** It is not signed. Which key an entry must open under is said by the key's record in the files that are verified, for the data key and for the index key. A key whose record is in none of the files is not used, whatever the bundle says of it: the auditor gives the archive that holds the record.
+3. **The files verify first.** Only then is a key asked for, since the records that say which key is right are worth something only in a log that verifies. A key service is asked only about a key that has a row, a record, and a commitment on which both agree.
+4. **Why an entry did not open is one of six causes**: no row in the bundle, no record in the files, the KEK refuses, the key service is away, the key does not match, the entry does not open. An outage is never told as a refusal. After the first unanswered call no other is made.
+5. **The answer says whether, not what.** Counts, seqs and key ids; no opened record is printed, written or kept.
+6. **The auditor's KEK is not held to the key's reference** in the row, only to its backend: a copy of a key file has another path, and another client may reach a key service under another name. The unwrap, bound to tenant, id and purpose, and the commitment say whether it is the right one.
+7. **The CLI depends on `attenuo-kms` and on `attenuo-server`** (owner decision 5 named only the first): the `[encryption]` section and the code that builds a key wrapper from it are the server's, and there is one copy of them ([ADR-0004](0004-rust-workspace-layout.md)).
+
 ### 10. Out of scope
 
 - Encrypting configuration, policy or key files (the issuer key has ADR-0035).
