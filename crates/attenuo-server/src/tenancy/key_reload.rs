@@ -459,8 +459,8 @@ fn hold_refusal(tenant: &str, why: &KeyLoadError, after: &str) -> ApiError {
 /// under those in force; or its chain does not take the keys (503
 /// `temporarily_unavailable`, `tenant_chain_unkeyed`, for a store fault). 409 `reload_unavailable` with tenancy off; 404
 /// `tenant_unknown` for a tenant the registry holds no keys for (unknown, never loaded,
-/// disabled, or the default, whose keys reload is `POST /admin/keys/reload`), also when a
-/// tenants reload removed, disabled or loaded it again while this one ran; 422 `key_file_unreadable`,
+/// disabled, or the default, whose keys reload is `POST /admin/keys/reload`), also when it
+/// was removed, disabled, held or given other keys while this one ran; 422 `key_file_unreadable`,
 /// `key_file_invalid`, `key_duplicate` or `keys_signer_failed` when the key cannot be read
 /// (or a missing signing key, which a reload never makes); 422 `tenant_key_shared` for a key
 /// of the platform or of another tenant; 422 `tenant_keys_not_in_force` for keys of another
