@@ -4507,6 +4507,29 @@ fn promotions_in(db: &Db, chain: &str, reason: &str) -> i64 {
     ))
 }
 
+/// The leader `node` records the digests in force again, signed with the `[issuer]` key.
+async fn record_with_the_issuer_key(db: &Db, node: &Node) {
+    let state = Arc::clone(node.state());
+    let digests = newest_in_force(db).await.digests;
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        async move {
+            state
+                .blocking(move |s| {
+                    let issuer = s.tenants().default_tenant().keys().issuer.detached_signer();
+                    s.leadership
+                        .cluster_store()
+                        .unwrap()
+                        .record_in_force(epoch, &digests, &issuer)
+                })
+                .await
+        },
+    )
+    .await
+    .unwrap();
+}
+
 /// On a store enabled for tenancy the promotion is the platform's (D16 of the tenancy design):
 /// its record is on the platform chain, never the default chain, and the record of the
 /// digests in force is signed with the platform key, which the next leader checks it with. A
@@ -4557,28 +4580,9 @@ async fn a_promotion_on_an_enabled_store_is_the_platforms_and_signed_with_its_ke
     assert_eq!(db.count(&in_default), 0);
     assert_eq!(newest_in_force(&db).await.kid, platform_kid);
 
-    // The leader writes a record of the digests in force with the `[issuer]` key.
     let c = db.start("c", &url).await.expect("c starts");
     assert_eq!(c.tick().await, Role::Standby);
-    let state = Arc::clone(b.state());
-    let digests = newest_in_force(&db).await.digests;
-    let (term, epoch) = state.leadership.serving().expect("b serves");
-    crate::cluster::scoped(
-        Some(crate::cluster::Scope::Term { term, epoch }),
-        async move {
-            state
-                .blocking(move |s| {
-                    let issuer = s.tenants().default_tenant().keys().issuer.detached_signer();
-                    s.leadership
-                        .cluster_store()
-                        .unwrap()
-                        .record_in_force(epoch, &digests, &issuer)
-                })
-                .await
-        },
-    )
-    .await
-    .unwrap();
+    record_with_the_issuer_key(&db, &b).await;
     drop(b);
     db.run_out();
     assert_eq!(c.tick().await, Role::Leader { epoch: 3 });
@@ -5525,7 +5529,11 @@ async fn accept_the_new_files(node: &Node) {
     let leadership = &node.state().leadership;
     let refused = leadership.refused_override().expect("a digest refusal");
     leadership.accept_cluster_digests(&refused.value()).unwrap();
-    assert!(node.eventually_serving().await.is_some());
+    assert!(
+        node.eventually_serving().await.is_some(),
+        "{:?}",
+        leadership.takeover_failures()
+    );
 }
 
 fn held_on(node: &Node) -> Option<(&'static str, String)> {
@@ -6944,8 +6952,230 @@ async fn first_lead_with_tenancy(node: &Node, epoch: u64) {
         .refused_override()
         .expect("the takeover is refused for its digests");
     leadership.accept_cluster_digests(&refused.value()).unwrap();
-    assert!(node.eventually_serving().await.is_some());
+    assert!(
+        node.eventually_serving().await.is_some(),
+        "{:?}",
+        leadership.takeover_failures()
+    );
     assert_eq!(tenancy_of(node), "enabled");
+}
+
+/// The drift gauges that are 1 on `node`, by set.
+fn drift_gauges(node: &Node) -> Vec<String> {
+    let rendered = node.state().metrics.render();
+    rendered
+        .lines()
+        .filter_map(|l| l.strip_prefix("attenuo_cluster_digest_drift{set=\""))
+        .filter_map(|l| l.strip_suffix("\"} 1"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `node`'s row in `cluster_nodes` and its `GET /admin/cluster` say the same of the digests in
+/// force: `verified`, and `drift`.
+async fn reports(db: &Db, node: &Node, what: &str, verified: Value, drift: &[&str]) {
+    let report = ends(db.report_of(node)).await;
+    assert_eq!(report["in_force_verified"], verified, "{what}: {report}");
+    assert_eq!(report["drift"], json!(drift), "{what}: {report}");
+    let body = ends(route_of(node)).await;
+    assert_eq!(body["in_force"]["verified"], verified, "{what}: {body}");
+    assert_eq!(body["drift"], json!(drift), "{what}: {body}");
+}
+
+/// A cluster that served without tenancy, its store marked by the command: the leader `a`,
+/// which finished turning tenancy on, and the standby `b`, which started before that and
+/// reported before it too.
+async fn enabled_under_a_standby(db: &Db) -> (Node, Node) {
+    db.write_tenant("acme", "display_name = \"Acme\"\n");
+    let older = db.start_as("older", "", false, false).await.unwrap();
+    assert_eq!(older.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(older.ready().await, Some(1));
+    drop(older);
+    db.run_out();
+    db.enable_now().await;
+    let a = db.start_with("a", "", false).await.expect("a starts");
+    let b = db.start_with("b", "", false).await.expect("b starts");
+    // The store waits for its first leader. The record of the digests in force is the one the
+    // marker names: it verifies, and only the sets a server without tenancy has not differ.
+    assert_eq!(tenancy_of(&b), "pending");
+    // (its operators have no scope).
+    let new = [
+        "operators",
+        "guard",
+        "platform-keys",
+        "tenant:acme",
+        "tenant-keys:acme",
+    ];
+    reports(db, &b, "pending", json!(true), &new).await;
+    // `a` gives the lease up until its files are accepted: `b` does not take it meanwhile.
+    b.state().leadership.pause_ticks(true);
+    first_lead_with_tenancy(&a, 2).await;
+    b.state().leadership.pause_ticks(false);
+    assert_eq!(b.tick().await, Role::Standby);
+    (a, b)
+}
+
+/// A standby that started before the leader finished turning tenancy on judges the record of
+/// the digests in force as its takeover would: the leader signs it with the platform key,
+/// which the standby has in its files and not in memory. The same files are no drift. Its
+/// report puts nothing in force, and it takes over as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standby_started_before_the_enable_finished_shows_no_false_drift() {
+    let Some(db) =
+        Db::new("a_standby_started_before_the_enable_finished_shows_no_false_drift").await
+    else {
+        return;
+    };
+    let (a, b) = enabled_under_a_standby(&db).await;
+    let platform = attenuo_core::TenantId::platform();
+    let signer = |node: &Node| node.state().unscoped_audit().chain_signer_kid(&platform);
+    let kid = signer(&a).expect("a signs the platform chain");
+    assert_eq!(newest_in_force(&db).await.kid, kid);
+    reports(&db, &a, "the leader", json!(true), &[]).await;
+    reports(&db, &b, "the standby", json!(true), &[]).await;
+    assert_eq!(drift_gauges(&b), Vec::<String>::new());
+    // A set that differs is named, and no other.
+    db.write_tenant("acme", "display_name = \"Other\"\n");
+    reports(&db, &b, "another file", json!(true), &["tenant:acme"]).await;
+    assert_eq!(drift_gauges(&b), ["tenants"]);
+    db.write_tenant("acme", "display_name = \"Acme\"\n");
+    // What the reports read is in force nowhere.
+    let chain = b.state().platform_chain();
+    assert!(!chain.is_enabled());
+    assert_eq!(chain.store_state().number(), Some(1), "as at its start");
+    assert_eq!(signer(&b), None);
+    assert!(!chain.holds_key());
+    assert!(b.state().platform_records().is_none());
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 3 });
+    assert!(b.eventually_serving().await.is_some());
+    assert!(b.state().platform_chain().is_enabled());
+    assert_eq!(signer(&b), Some(kid));
+    reports(&db, &b, "after its takeover", json!(true), &[]).await;
+}
+
+/// The same standby with other platform key files than the leader's, or with none: the record
+/// does not verify with what its files hold, its takeover would be refused, and every set is
+/// drift.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standby_with_another_platform_key_still_shows_every_set_as_drift() {
+    let Some(db) =
+        Db::new("a_standby_with_another_platform_key_still_shows_every_set_as_drift").await
+    else {
+        return;
+    };
+    let (a, b) = enabled_under_a_standby(&db).await;
+    let file = db.platform_key();
+    let leaders = std::fs::read(&file).unwrap();
+    for (what, other) in [
+        ("another key", Some(new_key().private_key_pem())),
+        ("no key", None),
+    ] {
+        match other {
+            Some(pem) => std::fs::write(&file, pem).unwrap(),
+            None => std::fs::remove_file(&file).unwrap(),
+        }
+        let report = db.report_of(&b).await;
+        assert_eq!(
+            report["in_force_verified"],
+            json!(false),
+            "{what}: {report}"
+        );
+        let every: Vec<String> = serde_json::from_value(report["drift"].clone()).unwrap();
+        for set in ["keys", "agents", "platform-keys", "tenant:acme"] {
+            assert!(every.iter().any(|s| s == set), "{what}: {report}");
+        }
+        let every: Vec<&str> = every.iter().map(String::as_str).collect();
+        reports(&db, &b, what, json!(false), &every).await;
+        std::fs::write(&file, &leaders).unwrap();
+        reports(&db, &b, "the leader's key again", json!(true), &[]).await;
+    }
+    // A record signed with the `[issuer]` key that is not the one the marker names.
+    record_with_the_issuer_key(&db, &a).await;
+    let report = db.report_of(&b).await;
+    assert_eq!(report["in_force_verified"], json!(false), "{report}");
+    assert!(report["drift"].as_array().unwrap().len() >= 8, "{report}");
+    // And its takeover is refused with another key.
+    std::fs::write(&file, new_key().private_key_pem()).unwrap();
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 3 });
+    assert_eq!(b.ready().await, None);
+    b.refused_to_lead_for("platform_key_mismatch");
+}
+
+/// The same standby when the store's tenancy state cannot be told. Not read in time, or the
+/// store refuses its own marker: whether the record verifies is not known, and only the sets
+/// that differ are drift. The store cannot be read: nothing is said, and the gauges keep their
+/// value. A leader asks for that state in no report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standby_that_cannot_read_the_tenancy_state_claims_nothing_of_the_record() {
+    let test = "a_standby_that_cannot_read_the_tenancy_state_claims_nothing_of_the_record";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let (a, b) = enabled_under_a_standby(&db).await;
+    let name = format!("cluster report: {}", crate::cluster_status::STORE_STATE);
+    let both = [("Acme", vec![]), ("Other", vec!["tenant:acme"])];
+    let unknown = async |what: &str| {
+        for (acme, drift) in &both {
+            db.write_tenant("acme", &format!("display_name = \"{acme}\"\n"));
+            reports(&db, &b, what, Value::Null, drift).await;
+        }
+        db.write_tenant("acme", "display_name = \"Acme\"\n");
+    };
+
+    // Not read in time. The leader's reports ask nothing.
+    b.state()
+        .reload_reads
+        .set_limit(&name, Duration::from_millis(100));
+    let (held_a, held_b) = (hold(a.state(), &name), hold(b.state(), &name));
+    unknown("late").await;
+    held_b.began(1).await;
+    reports(&db, &a, "the leader", json!(true), &[]).await;
+    let asked = tokio::time::timeout(Duration::from_millis(100), held_a.began(1));
+    assert!(asked.await.is_err(), "the leader read the store's state");
+    drop((held_a, held_b));
+    b.state()
+        .reload_reads
+        .set_limit("no such read", Duration::ZERO);
+    reports(&db, &b, "in time", json!(true), &[]).await;
+
+    // The marker is not one: the store refuses it.
+    let marker = "SELECT value FROM audit_meta WHERE key = 'tenancy'";
+    let good = db.admin.with_raw_tx(|tx| tx.value_text(marker)).unwrap();
+    let set = |value: &str| {
+        let value = value.replace('\'', "''");
+        db.admin
+            .execute_batch(&format!(
+                "SET session_replication_role = replica; \
+                 UPDATE audit_meta SET value = '{value}' WHERE key = 'tenancy'; \
+                 SET session_replication_role = origin"
+            ))
+            .unwrap();
+    };
+    set("no marker");
+    unknown("refused").await;
+    set(&good);
+
+    // The store does not answer: the gauges stay, at 1 and at 0.
+    db.write_tenant("acme", "display_name = \"Other\"\n");
+    reports(&db, &b, "another file", json!(true), &["tenant:acme"]).await;
+    db.write_tenant("acme", "display_name = \"Acme\"\n");
+    let rename = |from: &str, to: &str| {
+        db.admin
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    rename("chain_meta", "chain_meta_away");
+    let report = db.report_of(&b).await;
+    assert_eq!(report["drift"], Value::Null, "{report}");
+    assert_eq!(report["in_force_verified"], Value::Null, "{report}");
+    assert_eq!(drift_gauges(&b), ["tenants"]);
+    rename("chain_meta_away", "chain_meta");
+    reports(&db, &b, "again", json!(true), &[]).await;
+    assert_eq!(drift_gauges(&b), Vec::<String>::new());
 }
 
 /// A start with tenancy on makes every check of the logins that a server's start makes: a
