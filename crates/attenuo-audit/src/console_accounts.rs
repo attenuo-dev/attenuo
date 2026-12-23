@@ -32,8 +32,8 @@
 //! Every write that leaves an account not usable ([`ConsoleAccount::usable`]) signs it out.
 //!
 //! **One set of rules.** The rules are here once, for every store: a store gives the rows
-//! ([`AccountRows`]) in one transaction, and the functions of this module decide.
-//! [`plan_group_change`] works out who is taken out of a group, for a change, a repeated create
+//! (`AccountRows`) in one transaction, and the functions of this module decide.
+//! `plan_group_change` works out who is taken out of a group, for a change, a repeated create
 //! and a delete alike.
 //!
 //! **Order on Postgres.** Every write here takes the `console_sessions` advisory lock first,
