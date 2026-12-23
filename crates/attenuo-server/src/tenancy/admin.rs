@@ -235,7 +235,9 @@ fn not_in_force(
 /// enabled tenant with no keys: its key files or its Vault key could not be used or not read
 /// in time), both as the keyring in force says once the reload is done, whoever took the keys,
 /// `complete` (whether nothing was refused and every enabled tenant has keys), the tenants now in force as
-/// `GET /admin/tenants` shows them, and `audit_id`.
+/// `GET /admin/tenants` shows them, `warnings` (that `[issuer.vault]
+/// max_signatures_per_second` is too low for the tenants that sign through it now, which are
+/// all served: `Limiter::crowded`), and `audit_id`.
 ///
 /// # Errors
 ///
@@ -466,6 +468,12 @@ pub(crate) async fn reload_tenants(
         "tenants reloaded"
     );
     let mut body = tenants_json(&tenancy, &tenants, None);
+    body["warnings"] = json!(state
+        .signature_limiter
+        .crowded()
+        .map(|c| c.to_string())
+        .into_iter()
+        .collect::<Vec<_>>());
     // An enabled tenant with no keys serves nothing, whatever the reload changed: the reload is
     // not complete.
     body["complete"] = json!(changes.complete() && held.is_empty() && without_keys.is_empty());

@@ -788,6 +788,7 @@ fn a_tenants_vault_key_is_named_and_pinned_by_the_platform() {
         pins: [("alpha".to_string(), pin)].into(),
         connection: Some(Box::new(connection.clone())),
         platform: None,
+        limiter: crate::external_signer::limiter::Limiter::of(None),
     };
     let alpha = TenantId::parse("alpha").unwrap();
     let s = source.vault_section(&alpha).unwrap();
@@ -808,6 +809,7 @@ fn a_tenants_vault_key_is_named_and_pinned_by_the_platform() {
         pins: Default::default(),
         connection: None,
         platform: None,
+        limiter: crate::external_signer::limiter::Limiter::of(None),
     };
     assert!(none.vault_section(&alpha).is_err());
     // A tenant whose key name would be the platform's own is refused.
@@ -825,6 +827,7 @@ fn a_tenants_vault_key_is_named_and_pinned_by_the_platform() {
         .into(),
         connection: Some(Box::new(platform_named)),
         platform: None,
+        limiter: crate::external_signer::limiter::Limiter::of(None),
     };
     assert_eq!(
         clash.vault_section(&alpha).unwrap_err().code(),

@@ -469,6 +469,13 @@ impl<B: Backend> Signer<B> {
         }
     }
 
+    /// The signer signed its self-test and is about to be used ([`Share::connected`]).
+    pub(crate) fn connected(&self) {
+        if let Some(share) = &self.share {
+            share.connected();
+        }
+    }
+
     /// The version that signs.
     pub(crate) fn signing_version(&self) -> &KeyVersion<B::Version> {
         self.keys.signing()

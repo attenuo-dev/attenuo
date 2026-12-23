@@ -38,7 +38,6 @@ pub use store::{
     StoreBackend, StoreReplication, StoreRollbackReference, StoreSection, StoreTls,
     MAX_LEADER_TTL_SECONDS, MAX_POOL_SIZE, MAX_TIMEOUT_MS, START_SKEW_FACTOR,
 };
-pub(crate) use tenancy::check_signature_limit;
 pub use tenancy::{
     default_shares_fit, share_part, tenants_total, DefaultSplit, ExplicitShares, ReuseName,
     TenancySection, TenancyVaultSection, TenantCaps, TenantOverride, TenantTotals, TenantVaultKey,
@@ -1055,7 +1054,8 @@ pub struct VaultSignerSection {
     pub max_attempts: u32,
     /// How many signatures this server asks Vault for each second, retries included (at least
     /// 5). A fifth of it, at least 2, is kept for the audit log. Unset (the default): no limit.
-    /// Not with `[tenancy.vault]`, whose tenants would each get this rate.
+    /// One limit for the server: with `[tenancy.vault]` the default tenant, the platform chain
+    /// and every tenant sign through it. A keys reload changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_signatures_per_second: Option<u32>,
 }

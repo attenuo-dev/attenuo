@@ -146,9 +146,7 @@ pub async fn reload_keys(
                 return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
             }
         };
-    let tenants_use_vault = state.tenancy().is_some_and(|t| t.key_source().is_vault());
-    let limit = crate::config::check_signature_limit(tenants_use_vault, file.issuer.vault.as_ref());
-    if let Err(e) = crate::state::check_key_source(&file.issuer).and(limit) {
+    if let Err(e) = crate::state::check_key_source(&file.issuer) {
         let refusal = ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "keys_config_invalid",
@@ -219,7 +217,13 @@ pub async fn reload_keys(
                 .within(&of_file("[issuer.vault]", &text), CHECK_LIMIT, async move {
                     connecting
                         .blocking(move |s| {
-                            crate::state::external_issuer(config, &vault, &s.metrics)
+                            crate::state::external_issuer(
+                                config,
+                                &vault,
+                                crate::tenant::DEFAULT_TENANT,
+                                &s.signature_limiter,
+                                &s.metrics,
+                            )
                         })
                         .await
                         .map_err(|e| format!("{e:#}"))
@@ -450,6 +454,14 @@ pub async fn reload_keys(
     let new_kid_set: BTreeSet<String> = new_kids.iter().cloned().collect();
     let who_refused = who.clone();
     let shared_args = kid_args();
+    // The limit the file gives the connection to Vault. A file with no [issuer.vault] says
+    // nothing about it: tenants may still sign through the connection of the start, and keep
+    // the limit in force.
+    let limit = file
+        .issuer
+        .vault
+        .as_ref()
+        .map(|v| v.max_signatures_per_second);
     let done = tenant
         .blocking(&state, move |state, tenant| {
             let _reloading = reloading;
@@ -576,6 +588,9 @@ pub async fn reload_keys(
                         tracing::error!(error = %e, "the audit checkpoint signer was not swapped");
                     }
                 }
+                if let Some(limit) = limit {
+                    state.signature_limiter.set_rate(limit);
+                }
                 // The audit log trusts the keys the file lists, the previous ones too, and no
                 // other (its own signer stays trusted); a key the file dropped stays trusted
                 // only for the rows it signed before (its ceiling): checkpoints another node
@@ -597,6 +612,13 @@ pub async fn reload_keys(
                 restart_needed = ?restart,
                 "issuer keys reloaded"
             );
+            // Who signs through the limit, and whether it is enough for them, once more.
+            state.signers_changed(
+                &state
+                    .shares_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
             let kid = tenant.stores.audit.checkpoint_signer_kid();
             Ok::<_, ApiError>(Ok((kid, audit_id)))
         })
@@ -617,6 +639,7 @@ pub async fn reload_keys(
             .await);
         }
     };
+    warnings.extend(state.signature_limiter.crowded().map(|c| c.to_string()));
     Ok(Json(json!({
         "signing_kid": new_signing,
         "previous_signing_kid": old_signing,
@@ -674,63 +697,9 @@ fn backquoted(kids: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, TenancySection, TenancyVaultSection};
+    use crate::config::Config;
     use crate::state::AppState;
     use tower::ServiceExt as _;
-
-    /// With tenants whose keys Vault holds, a reload that would put `max_signatures_per_second`
-    /// in force is refused before Vault is asked: each key would get the whole limit.
-    #[tokio::test]
-    async fn a_limit_the_tenants_do_not_share_is_refused() {
-        let tmp = tempfile::tempdir().unwrap();
-        let tenants = tmp.path().join("tenants");
-        std::fs::create_dir(&tenants).unwrap();
-        let admin = uuid::Uuid::new_v4().simple().to_string();
-        let base = format!(
-            "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"https://attenuo.example\"\n\
-             [admin]\ntoken = \"{admin}\"\n"
-        );
-        let path = tmp.path().join("attenuo.toml");
-        std::fs::write(&path, &base).unwrap();
-        let mut config = Config::load(&path).unwrap();
-        config.tenancy = Some(TenancySection {
-            enabled: true,
-            directory: Some(tenants),
-            egress_allow: vec!["10.0.0.0/8".into()],
-            vault: Some(TenancyVaultSection {
-                key_prefix: "tenant-".into(),
-                ..TenancyVaultSection::default()
-            }),
-            ..TenancySection::default()
-        });
-        let state = Arc::new(AppState::from_config_with_tenancy_for_tests(&config).unwrap());
-        let app = crate::router(state, config.upstreams.clone(), &config);
-        // Nothing listens there, and the token file is missing: neither is read.
-        let vault = "[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\n\
-                     key_version = 1\nexpected_kids = []\ntoken_path = \"missing\"\n";
-        for (limit, want) in [
-            (
-                "max_signatures_per_second = 50\n",
-                "max_signatures_per_second is not accepted with [tenancy.vault]",
-            ),
-            ("", "token_path"),
-        ] {
-            std::fs::write(&path, format!("{base}{vault}{limit}")).unwrap();
-            let request = axum::http::Request::post("/admin/keys/reload")
-                .header("authorization", format!("Bearer {admin}"))
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from("{\"allow_mismatch\": true}"))
-                .unwrap();
-            let resp = app.clone().oneshot(request).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-            let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-                .await
-                .unwrap();
-            let body = String::from_utf8(body.to_vec()).unwrap();
-            assert!(body.contains(want), "{body}");
-            assert_eq!(body.contains("keys_config_invalid"), !limit.is_empty());
-        }
-    }
 
     /// A FIFO nobody writes to: an open for reading waits until [`Fifo`] is dropped.
     #[cfg(unix)]

@@ -83,6 +83,7 @@ use attenuo_core::TenantId;
 use attenuo_token::{Issuer, IssuerConfig};
 
 use crate::config::{Config, TenantVaultKey, VaultSignerSection};
+use crate::external_signer::limiter::Limiter;
 use crate::issuer_keys::{IssuerKeys, KeyFileError, SharedKeys};
 use crate::metrics::Metrics;
 use crate::tenancy::spec::TenantSpec;
@@ -122,6 +123,10 @@ pub enum KeySource {
         /// `[issuer.vault]`, whose connection settings every tenant's key is reached with;
         /// `None` when the platform has none, and then no tenant has a key.
         connection: Option<Box<VaultSignerSection>>,
+        /// The limit on how often that connection is asked for signatures: the server's one
+        /// ([`crate::tenancy::Tenancy::with_signature_limiter`]), so the platform's and every
+        /// tenant's signer take their slots from the same place.
+        limiter: Arc<Limiter>,
     },
 }
 
@@ -327,6 +332,7 @@ impl KeySource {
                 pins: v.tenants.clone(),
                 platform: v.platform.clone(),
                 connection: config.issuer.vault.clone().map(Box::new),
+                limiter: Limiter::of(config.issuer.vault.as_ref()),
             }),
             _ => anyhow::bail!(
                 "[tenancy] needs exactly one of keys_directory and [tenancy.vault]: the platform \
@@ -371,6 +377,7 @@ impl KeySource {
             pins,
             platform,
             connection,
+            ..
         } = self
         else {
             return Err(KeyLoadError::Signer("the tenants' keys are files".into()));
@@ -428,11 +435,11 @@ impl KeySource {
         metrics: &Arc<Metrics>,
         generate: bool,
     ) -> Result<Issuer, KeyLoadError> {
-        match self.dir_of(tenant) {
-            Some(dir) => self.load_files(&dir, config, generate),
-            None => {
+        match self {
+            Self::Directory(keys) => self.load_files(&keys.join(tenant.as_str()), config, generate),
+            Self::Vault { limiter, .. } => {
                 let section = self.vault_section(tenant)?;
-                crate::state::external_issuer(config, &section, metrics)
+                crate::state::external_issuer(config, &section, tenant.as_str(), limiter, metrics)
                     .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
             }
         }

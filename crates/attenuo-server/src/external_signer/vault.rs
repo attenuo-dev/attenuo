@@ -38,7 +38,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::core::{self, Backend, Link, Signer, Words, BACKOFF_MAX_MS, LOG_TARGET, MAX_WAIT_MS};
-use super::limiter::{Limiter, SystemTime, MIN_RATE};
+use super::limiter::{Limiter, MIN_RATE};
 use super::pins::{self, pin, Listing, PinRefusal, Pinned, Wanted};
 use crate::config::{VaultKeyVersion, VaultSignerSection};
 use crate::metrics::Metrics;
@@ -311,7 +311,12 @@ impl std::fmt::Debug for VaultSigner {
 
 /// Build the signer of `c`: check it, read the token (`env` gives the environment), build the
 /// HTTP client (with `ca_pem_path` as its only roots when set), and read the key's versions
-/// from Vault. Nothing is signed yet; [`attenuo_token::Issuer::self_test`] does that.
+/// from Vault. Nothing is signed yet; [`attenuo_token::Issuer::self_test`] does that, and
+/// [`Signer::connected`] says that it did.
+///
+/// Every request for a signature takes a slot of `limiter`, the one of the server's connection
+/// to Vault, as a share of `tenant` (`default`, `platform` or a tenant's name). The limiter's
+/// rate is the one in force for the server, whatever `c` sets.
 ///
 /// # Errors
 ///
@@ -321,6 +326,8 @@ impl std::fmt::Debug for VaultSigner {
 /// the version asked for. The messages never hold the token or the value of `token_env`.
 pub(crate) fn connect(
     c: &VaultSignerSection,
+    tenant: &str,
+    limiter: &Arc<Limiter>,
     env: &dyn Fn(&str) -> Option<OsString>,
     metrics: Option<Arc<Metrics>>,
 ) -> anyhow::Result<VaultSigner> {
@@ -363,13 +370,8 @@ pub(crate) fn connect(
         .read_listing(wanted(c))
         .map_err(|e| anyhow::anyhow!("[issuer.vault] reading the key {label}: {e}"))?;
     let keys = pinned_versions(c, &label, versions)?;
-    // A limiter of this connection alone. Two keys of one Vault do not share it, which is why
-    // the config refuses the limit where a server signs with more than one Vault key
-    // ([`crate::config::check_signature_limit`]).
-    let share = c
-        .max_signatures_per_second
-        .map(|rate| Limiter::new(rate, Arc::new(SystemTime)).share(&label));
-    Ok(Signer::new(link, keys, label, share))
+    let share = limiter.share(tenant).connecting();
+    Ok(Signer::new(link, keys, label, Some(share)))
 }
 
 /// The version `key_version` asks for.

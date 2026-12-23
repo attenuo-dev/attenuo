@@ -7,4 +7,6 @@ mod core;
 pub(crate) mod limiter;
 mod pins;
 pub(crate) mod secret;
+#[cfg(test)]
+pub(crate) mod test_vault;
 pub(crate) mod vault;
