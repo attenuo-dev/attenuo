@@ -152,7 +152,7 @@ jobs:
       # `--all-targets` above leaves out: the library and that one example only.
       - run: cargo clippy -p attenuo-server --features testing --lib --example console_tenants --locked -- -D warnings
 
-  # The test, test-postgres, demo, getting-started, policy-tests and console-browser jobs build the same debug dependencies with
+  # The test, test-pkcs11, test-postgres, demo, getting-started, policy-tests and console-browser jobs build the same debug dependencies with
   # the same flags, so they share one cache (`shared-key: debug`), written by this job on main.
   test:
     name: test (ubuntu-latest, stable)
@@ -176,6 +176,42 @@ jobs:
       # Build first, in its own step, so the log shows compile time and test time apart.
       - run: cargo test --workspace --locked --no-run
       - run: cargo test --workspace --locked
+
+  # `[issuer.pkcs11]` (ADR-0041): the server built with the feature `pkcs11`, against SoftHSM.
+  # ATTENUO_REQUIRE_SOFTHSM=1 turns a missing module or tool into a failure, not a skip.
+  test-pkcs11:
+    name: test-pkcs11
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ATTENUO_REQUIRE_SOFTHSM: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: debug
+          save-if: false
+      # The default build has no crate that loads a library, and a build with the feature for a
+      # target that cannot load one stops with a sentence that says so. Only the standard library
+      # of those two targets is needed.
+      - name: What a build has of the feature
+        env:
+          ATTENUO_REQUIRE_TARGETS: "1"
+        run: |
+          rustup target add x86_64-unknown-linux-musl x86_64-apple-darwin
+          scripts/check-pkcs11-build.sh
+      - run: cargo clippy -p attenuo-server --features pkcs11 --all-targets --locked -- -D warnings
+      - name: Install SoftHSM and OpenSC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends softhsm2 opensc
+      - run: cargo test -p attenuo-server --features pkcs11 --locked --lib external_signer
+      - run: cargo test -p attenuo-server --features pkcs11 --locked --test pkcs11_signer
 
   # The store conformance suite (crates/attenuo-audit/tests/conformance) with the Postgres cases
   # required: ATTENUO_REQUIRE_POSTGRES=1 turns a database the suite cannot reach, or a build
@@ -737,7 +773,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [changes, fmt, clippy, test, test-postgres, msrv, deny, audit, demo, getting-started, compose, docker-quickstart, install-script, helm-chart, console-browser, policy-tests, fuzz-check, fuzz-build, lean, seal-vectors, docs]
+    needs: [changes, fmt, clippy, test, test-pkcs11, test-postgres, msrv, deny, audit, demo, getting-started, compose, docker-quickstart, install-script, helm-chart, console-browser, policy-tests, fuzz-check, fuzz-build, lean, seal-vectors, docs]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
