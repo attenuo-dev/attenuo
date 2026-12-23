@@ -8,7 +8,7 @@
 
 What the cluster report of the experimental Postgres store says when the node did not read its keys again, because Vault holds them or their files are late: when the record of the digests in force counts as verified, as not verified and as not known, and which sets are then drift.
 
-Five independent readings. The first (SR-983 to SR-990) and the second (SR-991 to SR-995) asked for changes to the docs; the third found SR-996 and SR-997 and said to merge. The project's own review then asked for two changes, SR-998 and the code for SR-997. The fourth reading, of those changes, found SR-999 to SR-1007 and asked for two fixes. The fifth read the fixes, found SR-1008 to SR-1012 and said to merge. What changed after it has no independent reading; the project's own review looked at the change again before the merge and had no further point. SR-998 has no severity on record.
+Five independent readings. The first (SR-983 to SR-990) and the second (SR-991 to SR-995) asked for changes to the docs; the third found SR-996 and SR-997 and said to merge. The project's own review then asked for two changes, SR-998 and the code for SR-997. The fourth reading, of those changes, found SR-999 to SR-1007 and asked for two fixes. The fifth read the fixes, found SR-1008 to SR-1012 and said to merge. What changed after it has no independent reading; the project's own review looked at the change again before the merge and had no further point. The project's own review gave SR-998 its severity after the merge: Low, since the leader said "not known" where it knew that the record does not verify, and only operators and monitoring read the report.
 
 No takeover rests on this report: it reads the keys and the files itself and compares every set, and this change does not touch it.
 
@@ -19,9 +19,8 @@ No takeover rests on this report: it reads the keys and the files itself and com
 | Critical | 0 | 0 | 0 | 0 | 0 |
 | High | 0 | 0 | 0 | 0 | 0 |
 | Medium | 6 | 6 | 0 | 0 | 0 |
-| Low | 14 | 11 | 0 | 3 | 0 |
+| Low | 15 | 12 | 0 | 3 | 0 |
 | Info | 9 | 7 | 0 | 2 | 0 |
-| Not recorded | 1 | 1 | 0 | 0 | 0 |
 | **Total** | **30** | **25** | **0** | **5** | **0** |
 
 | ID | Severity | Component | Finding | Status |
@@ -41,7 +40,7 @@ No takeover rests on this report: it reads the keys and the files itself and com
 | SR-995 | Info | docs | A field's name in the design note and a long comment line | Fixed |
 | SR-996 | Low | docs | The guide left out `[tenancy.vault]` and its pin | Fixed |
 | SR-997 | Low | cluster report | While the files of a node are in error, its own report and `GET /admin/cluster` on it did not say the same | Fixed: both show every set as drift once there is a record in force |
-| SR-998 | Not recorded | cluster report | In the first version, a check that fails on the leader gave null | Fixed: it is false on a node that leads and serves, after a second look under the lock of a reload |
+| SR-998 | Low | cluster report | In the first version, a check that fails on the leader gave null | Fixed: it is false on a node that leads and serves, after a second look under the lock of a reload |
 | SR-999 | Medium | docs | The guide's row for a leader whose record does not verify could take a failed reload for a leaked credential | Fixed: the harmless causes come first |
 | SR-1000 | Medium | cluster report | The leader's log line for a record that does not verify said that its files differ | Fixed: it has a warning of its own |
 | SR-1001 | Low | docs | Which file errors set every set to 1 was not exact | Fixed |
