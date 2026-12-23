@@ -24,8 +24,10 @@
 //! Every record of a tenant that has a sealer, but the ones a chain takes in the clear after a
 //! sealed entry ([`clear_after_sealed`]: the records of its keys, and the records that hold
 //! their header only), and the `tenant.import` record an imported chain's own section starts
-//! with. The store decides it here, from the record alone, so no caller can leave a record in
-//! the clear by the way it appends it.
+//! with. Its twin in the platform's chain is sealed as any other record there. The store
+//! decides it here, from the record alone, so no caller can leave a record in the clear by the
+//! way it appends it. The record of a prune is not appended this way: the prune of a chain with
+//! a sealer is refused until its record can be sealed.
 //!
 //! A record is sealed before it waits for the writer, a lock or a connection. A call that cannot
 //! have its keys fails there, with nothing written.
@@ -33,6 +35,7 @@
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+use attenuo_core::tenant::PLATFORM;
 use attenuo_core::{DecisionRecord, RecordKind, TenantId};
 
 use crate::chain::ChainRef;
@@ -52,6 +55,9 @@ pub mod testing;
 pub trait RecordSealing: Send + Sync {
     /// The sealer of `tenant`'s chain (the default tenant's is the default chain), or `None`
     /// when it is not encrypted: its records are written clear.
+    ///
+    /// Answered from memory: a store may ask while it holds its locks or has a transaction
+    /// open. What can block belongs in [`RecordSealer::prepare`].
     fn tenant(&self, tenant: &TenantId) -> Option<Arc<dyn RecordSealer>>;
 }
 
@@ -162,13 +168,19 @@ pub(crate) fn check_key_tool(tool: &str) -> Result<(), AuditError> {
     }
 }
 
-/// Whether `record` is stored in the clear in a chain whose records are sealed. The module's
-/// text has the rule.
+/// Whether `record`, stamped with its chain's tenant, is stored in the clear in a chain whose
+/// records are sealed. The module's text has the rule.
 pub(crate) fn stays_clear(record: &DecisionRecord) -> bool {
-    clear_after_sealed(record)
-        || (record.kind == RecordKind::Admin
-            && record.server == ENABLE_SERVER
-            && record.tool == IMPORT_TOOL)
+    clear_after_sealed(record) || is_import_record(record)
+}
+
+/// Whether `record` is the one an imported tenant chain's own section starts with. The platform
+/// chain holds a copy of it, at any place, which is not that.
+pub(crate) fn is_import_record(record: &DecisionRecord) -> bool {
+    record.kind == RecordKind::Admin
+        && record.server == ENABLE_SERVER
+        && record.tool == IMPORT_TOOL
+        && record.tenant.as_deref().is_some_and(|t| t != PLATFORM)
 }
 
 /// Where a store keeps the [`RecordSealing`] it was given.
@@ -205,6 +217,22 @@ impl SealingSlot {
         match chain.tenant() {
             Some(t) => sealing.tenant(t),
             None => sealing.tenant(&TenantId::default_tenant()),
+        }
+    }
+
+    /// Refuse to prune a chain whose records are sealed.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] when `chain` has a sealer.
+    pub(crate) fn refuse_prune(&self, chain: &ChainRef) -> Result<(), AuditError> {
+        match self.sealer(chain) {
+            None => Ok(()),
+            Some(_) => Err(AuditError::Storage(
+                "the records of this log are sealed, and this build cannot seal the record of a \
+                 prune; nothing was pruned"
+                    .into(),
+            )),
         }
     }
 
@@ -321,6 +349,7 @@ mod tests {
         import.server = ENABLE_SERVER.into();
         import.tool = IMPORT_TOOL.into();
         import.originating_subject = subject.into();
+        import.tenant = Some("acme".into());
         for r in [&denial, &revocation, &import] {
             assert!(stays_clear(r), "{r:?}");
         }
@@ -335,6 +364,9 @@ mod tests {
         changed(&import, |r| r.tool = "tenant.retired".into());
         changed(&import, |r| r.server = "github".into());
         changed(&import, |r| r.kind = RecordKind::Decision);
+        // The platform chain's copy, and a record of the default chain.
+        changed(&import, |r| r.tenant = Some("platform".into()));
+        changed(&import, |r| r.tenant = None);
     }
 
     /// The rows a store reads as key records are key records of the chain asked for, each with

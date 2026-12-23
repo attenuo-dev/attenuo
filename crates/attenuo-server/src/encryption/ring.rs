@@ -62,8 +62,8 @@
 //!   confirms that the record was written ([`KeyRing::confirm_recorded`]);
 //!   [`SealedRecord::batch`] puts the records before the envelope, so the commitment is in
 //!   the chain before the first entry sealed with the key. Seals that run before the
-//!   confirmation each carry the same record: the writer (plan PR 5) appends a key's record
-//!   once, by key id.
+//!   confirmation each carry the same record: the writer (`chain_keys.rs`) appends a key's
+//!   record once, by key id.
 //! - **Reading.** To open, a key is read from its row, the row's commitment is compared with
 //!   the commitment in the tenant's audit chain ([`ChainCommitments`]), the key is unwrapped
 //!   through the cache and checked against the chain's commitment again
@@ -427,7 +427,7 @@ impl SealedRecord {
         &self.envelope
     }
 
-    /// What to append, in one batch and in this order: every key record, then the envelope.
+    /// What to append, in this order: every key record, then the envelope.
     pub fn batch(&self) -> Vec<BatchItem<'_>> {
         let mut out: Vec<BatchItem<'_>> = self.key_records.iter().map(BatchItem::Key).collect();
         out.push(BatchItem::Sealed(&self.envelope));
@@ -1923,8 +1923,8 @@ impl KeyRing {
     }
 
     /// Seal `record` under the tenant's DEK and index key. The result carries the key
-    /// records that must be appended before the envelope, in the same batch
-    /// ([`SealedRecord::batch`]), until [`KeyRing::confirm_recorded`] says they are written.
+    /// records that must be in the chain before the envelope ([`SealedRecord::batch`] has
+    /// their order), until [`KeyRing::confirm_recorded`] says they are written.
     ///
     /// # Errors
     ///
@@ -2218,7 +2218,7 @@ impl KeyRing {
             .collect()
     }
 
-    /// The caller wrote `records` (in a batch that committed): they are not handed out again.
+    /// The caller wrote `records` (durably): they are not handed out again.
     pub fn confirm_recorded(&self, records: &[KeyRecord]) {
         let mut st = self.state();
         for r in records {

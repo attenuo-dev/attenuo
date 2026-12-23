@@ -443,7 +443,7 @@ The writer (plan PR 5, `crates/attenuo-audit/src/record_seal.rs`) fixed these de
 1. **A key's record says when the key went into use** (`encryption.made_at`), apart from the time the record was written. The limit on a data key's age counts from it, and a record written a second time says the same as the first.
 2. **A key's record is appended by itself**, and is durable before anything is sealed under the key, not in one batch with the first sealed record. A column value sealed under the key waits for the same record. The chain can hold the record of one key more than once; the copies must agree, or the key is refused.
 3. **A pending record on Postgres is sealed when it is written**, not when it reaches the chain.
-4. **`tenant.import` stays in the clear**: it starts an imported chain's own section, before any key of the tenant is in that chain.
+4. **`tenant.import` stays in the clear where it starts an imported chain's own section**, before any key of the tenant is in that chain. Its copy in the platform's chain is sealed as any other record there.
 
 ### 10. Out of scope
 

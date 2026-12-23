@@ -50,8 +50,8 @@ use std::time::Duration;
 use attenuo_core::TenantId;
 
 use super::latch_marker::{self, MarkerState, MarkerThread, SingleWriterMarker};
-use crate::error::AuditError;
-use crate::record_seal::{is_key_record, Ready};
+use crate::error::{AuditError, SealingFault};
+use crate::record_seal::{is_import_record, is_key_record, Ready};
 
 /// Where the log's head was found, against where this store remembered it, when the
 /// single-writer latch closed ([`AuditError::SingleWriterLatched`]).
@@ -163,6 +163,11 @@ impl Drop for SingleWriter {
 }
 
 impl SingleWriter {
+    /// The keys got ready for the acknowledgements, which are not kept after this.
+    pub(super) fn take_ack_keys(&self) -> BTreeMap<crate::ChainRef, Result<Ready, AuditError>> {
+        std::mem::take(&mut *self.ack_keys.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -569,12 +574,17 @@ impl super::log::Inner {
         let mut done = Vec::with_capacity(groups.len());
         let mut held = BTreeMap::new();
         let mut kept = Vec::new();
+        // Taken out, so that no key is kept here longer than for this try.
+        let mut keys = self.single.take_ack_keys();
         for (chain, infos) in groups {
             // One tenant's chain that cannot take its records (an import that does not agree
             // with its marker, a row that does not read) stops no other chain: what it wrote
             // is undone, its acknowledgements stay in the row, and it alone takes nothing.
             let sp = tx.savepoint()?;
-            let failed = match (self.acknowledge_in(&sp, &chain, &infos), chain.tenant()) {
+            let failed = match (
+                self.acknowledge_in(&sp, &chain, &infos, keys.remove(&chain)),
+                chain.tenant(),
+            ) {
                 (Ok(appended), _) => {
                     sp.commit()?;
                     done.push((chain, appended));
@@ -661,8 +671,8 @@ fn chain_of(info: &attenuo_core::SingleWriterInfo) -> Result<crate::ChainRef, Au
 impl super::log::Inner {
     /// Get the keys ready that the records of the acknowledgements found at open are sealed
     /// with, for the append of `record` to `chain` that writes them first. Nothing to do when
-    /// none waits, or for the record of a key, which goes before them. No lock is held when the
-    /// keys are asked for.
+    /// none waits, or for a record that goes before them ([`Self::precedes_acknowledgements`]).
+    /// No lock is held when the keys are asked for.
     ///
     /// A chain whose keys cannot be had keeps its acknowledgement and takes no record
     /// ([`Self::acknowledge_in`]); the others go on.
@@ -677,7 +687,7 @@ impl super::log::Inner {
     ) -> Result<(), AuditError> {
         if !self.sealing.is_set()
             || !self.single.ack_pending(chain.tenant())
-            || is_key_record(record)
+            || self.precedes_acknowledgements(chain, record)
         {
             return Ok(());
         }
@@ -698,23 +708,15 @@ impl super::log::Inner {
         Ok(())
     }
 
-    /// The keys [`Self::ready_acknowledgements`] got for `chain`.
-    fn ack_keys(&self, chain: &crate::ChainRef) -> Result<Ready, AuditError> {
-        let keys = self
-            .single
-            .ack_keys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match keys.get(chain) {
-            Some(Ok(ready)) => Ok(ready.clone()),
-            Some(Err(e)) => Err(crate::chain_engine::copy_error(e)),
-            None if self.sealing.sealer(chain).is_none() => Ok(Ready::default()),
-            None => Err(AuditError::Storage(
-                "the keys of the chain's acknowledgement are not ready; the next append asks \
-                 for them"
-                    .into(),
-            )),
-        }
+    /// Whether `record` is taken by `chain` while an acknowledgement waits there: in a chain
+    /// whose records are sealed the record of a key, which the acknowledgement needs, and an
+    /// imported chain's first own record, which has to be in before any key's.
+    pub(super) fn precedes_acknowledgements(
+        &self,
+        chain: &crate::ChainRef,
+        record: &attenuo_core::DecisionRecord,
+    ) -> bool {
+        (is_key_record(record) || is_import_record(record)) && self.sealing.sealer(chain).is_some()
     }
 
     /// Append the records of the acknowledgements `infos` to `chain` in `conn`, an open
@@ -728,9 +730,21 @@ impl super::log::Inner {
         conn: &rusqlite::Connection,
         chain: &crate::ChainRef,
         infos: &[attenuo_core::SingleWriterInfo],
+        keys: Option<Result<Ready, AuditError>>,
     ) -> Result<crate::chain_engine::Appended, AuditError> {
         use crate::chain_engine;
-        let keys = self.ack_keys(chain)?;
+        let keys = match keys {
+            Some(ready) => ready?,
+            None if self.sealing.sealer(chain).is_none() => Ready::default(),
+            None => {
+                return Err(AuditError::Sealing {
+                    kind: SealingFault::Unavailable,
+                    detail: "the keys of the chain's acknowledgement are not ready; the next \
+                                 append asks for them"
+                        .into(),
+                })
+            }
+        };
         let mut chain_tx = super::tenant_chain::AnyTx::new(conn, chain);
         let mut records = Vec::with_capacity(infos.len() + 1);
         // An imported chain's own section starts with its `tenant.import` record: put it

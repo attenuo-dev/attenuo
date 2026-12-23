@@ -31,7 +31,7 @@ impl ChainKeyRecords for SqliteAudit {
     ) -> Result<Vec<DecisionRecord>, AuditError> {
         check_key_tool(tool)?;
         let conn = self.read_conn()?;
-        // The kind and the chain id are indexed; no key record names a chain id.
+        // No key record names a chain id, which narrows the read by an index in both tables.
         let own = "chain_id IS NULL AND kind = 'admin' AND tool = ?1";
         let entries: Result<Vec<AuditEntry>, AuditError> = if tenant.is_default() {
             conn.prepare_cached(&format!(

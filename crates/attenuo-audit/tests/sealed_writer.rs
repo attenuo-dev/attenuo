@@ -9,15 +9,16 @@ use std::sync::Arc;
 
 use attenuo_audit::record_seal::testing::unavailable;
 use attenuo_audit::{
-    single_writer_latch, Acknowledged, AuditChainsIn, AuditError, AuditSink, KeyRowsIn,
-    SingleWriterAck, SqliteAudit, SqliteLeaseStore, ACKNOWLEDGE_TOOL,
+    ordinary_tail_limit, single_writer_latch, slack_tail_limit, Acknowledged, AuditChainsIn,
+    AuditError, AuditSink, KeyRowsIn, SingleWriterAck, SqliteAudit, SqliteLeaseStore,
+    ACKNOWLEDGE_TOOL,
 };
 use attenuo_core::TenantId;
 use common::sealed::{
-    a_failed_commit_of_a_sealed_record_is_told_apart,
+    a_chain_with_a_sealer_is_not_pruned, a_failed_commit_of_a_sealed_record_is_told_apart,
     a_record_that_cannot_be_sealed_is_not_written, acme, chains_link_under_load, encrypted, globex,
-    records_are_sealed_after_their_keys, sealing_of, the_key_records_of_a_chain_are_read_back,
-    Sealed, PLAIN,
+    records_are_sealed_after_their_keys, revocation, sealing_of,
+    the_key_records_of_a_chain_are_read_back, Sealed, PLAIN, SLACK,
 };
 use common::{dt, record};
 use rusqlite::Connection;
@@ -82,6 +83,94 @@ fn a_failed_commit_is_told_apart() {
             |_| s.log.fail_next_commit(CommitFault::ErrorAfterCommit, true),
         );
     });
+}
+
+#[test]
+fn a_prune_is_refused_where_records_are_sealed() {
+    let issuer = attenuo_token::Issuer::generate(issuer_config());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.sqlite");
+    let s = sealed_as(&path, |log| {
+        let log = log.with_checkpointing(issuer.detached_signer(), 2);
+        for i in 0..6 {
+            log.append(record(i)).unwrap();
+            for t in [acme(), globex()] {
+                log.chain_append(&t, record(i), PLAIN).unwrap();
+            }
+        }
+        log
+    });
+    let limits = attenuo_audit::PruneLimits {
+        min_age: time::Duration::days(1),
+        sink: None,
+        now: time::OffsetDateTime::now_utc(),
+    };
+    a_chain_with_a_sealer_is_not_pruned(&s, &limits);
+}
+
+/// A signer that never answers, so that a chain grows to its bound of unsigned entries.
+struct Down;
+
+impl attenuo_token::ExternalSigner for Down {
+    fn backend(&self) -> &'static str {
+        "down"
+    }
+
+    fn public_key(&self) -> [u8; 32] {
+        // The public key of RFC 8032's first test, which nothing here verifies with.
+        let hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+    }
+
+    fn sign(&self, _: &[u8]) -> Result<Vec<u8>, attenuo_token::SignerError> {
+        Err(attenuo_token::SignerError::new(
+            "down",
+            attenuo_token::SignerErrorKind::Unavailable,
+            "switched off",
+        ))
+    }
+}
+
+fn issuer_config() -> attenuo_token::IssuerConfig {
+    attenuo_token::IssuerConfig {
+        issuer: "https://attenuo.test".into(),
+        audience: "attenuo".into(),
+        max_depth: 4,
+        default_ttl: time::Duration::minutes(5),
+    }
+}
+
+/// At the bound of unsigned entries a revocation still gets in, sealed, and so do the records
+/// of the keys it needs, whichever record asked for them; another record does not, sealed or
+/// not, and past the slack nothing does.
+#[test]
+fn a_sealed_revocation_uses_the_slack_and_no_other_record_does() {
+    const EVERY: u64 = 5;
+    let issuer =
+        attenuo_token::Issuer::with_external_signer(issuer_config(), Arc::new(Down)).unwrap();
+    let bound = usize::try_from(ordinary_tail_limit(EVERY)).unwrap() - 1;
+    let slack = usize::try_from(slack_tail_limit(EVERY)).unwrap() - 1;
+    let dir = tempfile::tempdir().unwrap();
+    let s = sealed_as(&dir.path().join("audit.sqlite"), |log| {
+        let log = log.with_checkpointing(issuer.detached_signer(), EVERY);
+        for i in 0..bound {
+            log.append(record(i)).unwrap();
+            log.chain_append(&acme(), record(i), PLAIN).unwrap();
+        }
+        log
+    });
+    for t in encrypted() {
+        assert!(s.append(&t, record(80), PLAIN).is_err());
+        assert_eq!(s.entries(&t).len(), bound + 2, "the key records went in");
+        assert!(s.append(&t, record(81), SLACK).is_err(), "not a revocation");
+        for n in bound + 3..=slack {
+            assert!(s.append(&t, revocation(n), SLACK).unwrap().is_sealed());
+            assert_eq!(s.entries(&t).len(), n);
+        }
+        assert!(s.append(&t, revocation(82), SLACK).is_err());
+        assert_eq!(s.entries(&t).len(), slack, "{t}");
+        s.verifies(&t);
+    }
 }
 
 /// The sealing is given once: a second one would seal the same chain under other keys.

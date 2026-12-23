@@ -199,6 +199,33 @@ fn a_key_service_that_is_down_stops_the_records_of_an_encrypted_tenant_only() {
     }
 }
 
+/// The first records of a chain sealed at once by many callers: the keys are made once, their
+/// records are written once and before every sealed record, and no record is lost.
+#[test]
+fn keys_first_used_by_many_callers_are_recorded_once() {
+    const CALLERS: usize = 8;
+    let dir = tempfile::tempdir().unwrap();
+    let p = Process::start(&Fx::new(), &store(&dir));
+    let start = std::sync::Barrier::new(2 * CALLERS);
+    std::thread::scope(|s| {
+        for t in encrypted() {
+            for _ in 0..CALLERS {
+                let (p, start, t) = (&p, &start, t.clone());
+                s.spawn(move || {
+                    start.wait();
+                    p.append(&t, of(&t)).unwrap();
+                });
+            }
+        }
+    });
+    for t in encrypted() {
+        let mut want = vec![INDEX_KEY_CREATED_TOOL, DEK_CREATED_TOOL];
+        want.extend([SEALED; CALLERS]);
+        assert_eq!(p.shape(&t), want, "{t}");
+        p.verifies(&t);
+    }
+}
+
 /// The key records a ring still has to write, of a store with none in its chain.
 fn pending(p: &Process, t: &TenantId) -> Vec<KeyRecord> {
     let (_, records) = p.rings.0[t].0.prepare_values().unwrap();

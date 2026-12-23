@@ -5,10 +5,10 @@
 //!
 //! # Key records before values
 //!
-//! No value is stored under a key the tenant's audit chain does not vouch for. A sealed audit
-//! record carries its keys' records in its own batch; a value is stored in another
-//! transaction, or another database, than the chain, so its keys' records are written first,
-//! through a [`KeyRecorder`]. [`RingSealer::prepare`] gives keys to seal with only once every
+//! No value is stored under a key the tenant's audit chain does not vouch for. A value
+//! is stored in another transaction, or another database, than the chain, so its keys' records
+//! are written first, through a [`KeyRecorder`]; the audit records take the same way
+//! (`record_sealer.rs`). [`RingSealer::prepare`] gives keys to seal with only once every
 //! record of theirs is in the chain. A recorder that fails confirms nothing: no value is
 //! sealed, and the next call hands the same records out again.
 //!
@@ -40,9 +40,8 @@ use super::ring::{KeyRecord, KeyRing, ReadyKeys, RingError};
 pub trait KeyRecorder: Send + Sync {
     /// Append `records` to the chain of `tenant`, in their order (an index key's comes before
     /// the data key's), and return only once all of them are durable there. A record whose
-    /// key id the chain already holds is not appended again: the audit writer may have
-    /// written it with a sealed record meanwhile, and a call that failed may have written it
-    /// too.
+    /// key id the chain already holds is not appended again: a call that failed may have
+    /// written it.
     ///
     /// It is called with no lock of the store or the ring held and no transaction open, so it
     /// may use both. It must not call [`RingSealer::prepare`] of the same sealer, which waits

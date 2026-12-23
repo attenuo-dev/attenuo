@@ -18,8 +18,8 @@ use time::Duration;
 use crate::audit::{log, signed, sql};
 use crate::cluster::Bare;
 use crate::common::sealed::{
-    a_failed_commit_of_a_sealed_record_is_told_apart,
-    a_record_that_cannot_be_sealed_is_not_written, acme, chains_link_under_load, encrypted,
+    a_chain_with_a_sealer_is_not_pruned, a_failed_commit_of_a_sealed_record_is_told_apart,
+    a_record_that_cannot_be_sealed_is_not_written, acme, chains_link_under_load, encrypted, globex,
     records_are_sealed_after_their_keys, revocation, sealing_of, stamped,
     the_key_records_of_a_chain_are_read_back, Sealed, PLAIN, SLACK,
 };
@@ -97,6 +97,45 @@ fn a_failed_commit_is_told_apart() {
             |t| fail(t, CommitFault::ErrorAfterCommit),
         );
     });
+}
+
+#[test]
+fn a_prune_is_refused_where_records_are_sealed() {
+    let Some(schema) = ready("a_prune_is_refused_where_records_are_sealed") else {
+        return;
+    };
+    raise_gate(&schema);
+    let clear = signed(&schema, &crate::audit::issuer(), 2);
+    for i in 0..6 {
+        clear.append(record(i)).unwrap();
+        for t in [acme(), globex()] {
+            clear.chain_append(&t, record(i), PLAIN).unwrap();
+        }
+    }
+    a_chain_with_a_sealer_is_not_pruned(&sealed(&schema, clear), &crate::audit::limits());
+}
+
+/// The records of the keys are appended while the record that needs them waits: that takes no
+/// connection and no place of the tenant's share beside the ones the append has.
+#[test]
+fn one_connection_and_a_share_of_one_are_enough() {
+    let Some(schema) = ready("one_connection_and_a_share_of_one_are_enough") else {
+        return;
+    };
+    raise_gate(&schema);
+    let mut config = schema.config.clone();
+    config.pool_size = 1;
+    let log = PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(StdDuration::from_secs(3600));
+    log.chain_shares().set(&acme(), 1);
+    let s = sealed(&schema, log);
+    for t in encrypted() {
+        s.append(&t, record(0), PLAIN).unwrap();
+        s.append(&t, revocation(1), SLACK).unwrap();
+        assert_eq!(s.entries(&t).len(), 4, "{t}");
+        s.verifies(&t);
+    }
 }
 
 fn is_unavailable(e: &AuditError) -> bool {

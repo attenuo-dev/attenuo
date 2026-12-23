@@ -1320,10 +1320,13 @@ impl Inner {
         // An operator's acknowledgement found at open goes into the log first (ADR-0038). A
         // tenant's chain that cannot take its own refuses its records; a batch that holds
         // other chains too is tried again chain by chain, and those go on.
-        // The records of a tenant's keys go before it: the acknowledgement of a chain whose
-        // records are sealed needs those keys itself.
+        // In a chain whose records are sealed, what the acknowledgement needs goes before it.
         if groups.iter().any(|g| {
-            self.single.ack_pending(g.chain.tenant()) && !g.records.iter().all(Item::is_key_record)
+            self.single.ack_pending(g.chain.tenant())
+                && !g
+                    .records
+                    .iter()
+                    .all(|r| self.precedes_acknowledgements(&g.chain, &r.record))
         }) {
             let ready = self.record_acknowledgements(conn).and_then(|()| {
                 groups
@@ -3200,7 +3203,9 @@ impl SqliteAudit {
         // Sealed here, on the caller's thread and with no lock held: getting the keys ready may
         // call the key service, read the key rows and append the keys' own records.
         self.inner.ready_acknowledgements(chain, &record)?;
-        let record = self.inner.sealing.item(chain, record)?;
+        let record = self.inner.sealing.item(chain, record).inspect_err(|_| {
+            drop(self.inner.single.take_ack_keys());
+        })?;
         // A record that may use the slack (an operator's revocation or reload) never queues
         // behind the writer: a batch at the bound may be waiting there for the signer, with
         // the connection let go. It takes the connection itself and commits at once (ADR-0037

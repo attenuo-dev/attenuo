@@ -514,7 +514,7 @@ impl<'a> PgUnit<'a> {
         let seal = st.seal.clone();
         let sealed = seal.seals();
         // From memory: the transaction is open. A key dropped since the unit began ends the
-        // unit, whose change must not commit without its records; its caller runs it again.
+        // unit, whose change must not commit without its records; it may be run again.
         let made = records
             .into_iter()
             .map(|r| match &other {

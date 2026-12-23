@@ -35,8 +35,8 @@ impl ChainKeyRecords for PostgresAudit {
         tool: &str,
     ) -> Result<Vec<DecisionRecord>, AuditError> {
         check_key_tool(tool)?;
-        // Above the anchor this handle trusts, as every read is. The kind and the chain id are
-        // indexed; no key record names a chain id.
+        // Above the anchor this handle trusts, as every read is. No key record names a
+        // chain id, which narrows the read by an index in both tables.
         let rows = if tenant.is_default() {
             self.inner.store.fenced_snapshot(|tx| {
                 let floor = self.inner.floor(tx)?;

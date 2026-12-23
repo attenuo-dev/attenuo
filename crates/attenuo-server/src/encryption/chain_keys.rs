@@ -7,8 +7,7 @@
 //! A key's record is written before anything sealed under the key, by itself, and once: the
 //! chain is read first, and a key it names already is left alone. When two writers race, or a
 //! failed append was written after all, the chain can hold the record of one key twice. That
-//! is harmless: the two say the same, and a key whose records disagree is refused here and by
-//! every verifier.
+//! is harmless: the two say the same, and a key whose records disagree is refused here.
 
 use std::fmt;
 use std::sync::{Arc, Weak};
