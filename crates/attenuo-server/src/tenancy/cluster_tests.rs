@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 
 use crate::cluster::Role;
 use crate::config::{Config, TenancySection, TenancyVaultSection};
+use crate::read_limits_tests::{ends, hold};
 use crate::AppState;
 
 const URL_ENV: &str = "ATTENUO_TEST_POSTGRES_URL";
@@ -3607,6 +3608,119 @@ async fn a_reports_reads_of_key_files_are_bounded() {
         "{report}"
     );
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// A report with files that were not read in time: their sets are `unchecked`, `unread` names
+/// them, and they show no drift, a tenant that this node has not loaded (another node added
+/// it) included; the record of the digests in force still verifies, and there is no value to
+/// accept files that were not all read. The node's own row is written each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_whose_files_are_late_shows_no_drift() {
+    let Some(db) = Db::new("a_report_whose_files_are_late_shows_no_drift").await else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let b = db.node_with_key_files("b").await;
+    assert_eq!(b.tick().await, Role::Standby);
+    // Beta is in the digests in force and in the files, not in b's memory.
+    db.write_tenant("beta", "");
+    reload_tenants_on(&a).await.unwrap();
+    let whole = db.report_of(&b).await;
+    assert_eq!(whole["drift"], json!([]), "{whole}");
+    assert_eq!(whole["in_force_verified"], json!(true), "{whole}");
+    assert!(whole["files"].get("unread").is_none(), "{whole}");
+    assert!(whole["files"]["digests"]["tenant:beta"].is_string());
+
+    let short = Duration::from_millis(100);
+    for (read, unread, unchecked) in [
+        (
+            "config",
+            &["agents", "keys", "operators"][..],
+            &["agents", "keys", "operators"][..],
+        ),
+        ("keys", &["keys"], &["keys"]),
+        ("guard", &["guard"], &["guard"]),
+        (
+            "tenants",
+            &["tenants"],
+            &["tenant-keys:acme", "tenant:acme"],
+        ),
+    ] {
+        let name = format!("cluster report: {read}");
+        b.state().reload_reads.set_limit(&name, short);
+        let held = hold(b.state(), &name);
+        for _ in 0..2 {
+            let report = ends(db.report_of(&b)).await;
+            assert_eq!(report["drift"], json!([]), "{read}: {report}");
+            assert_eq!(report["in_force_verified"], json!(true), "{read}");
+            let files = &report["files"];
+            let names: Vec<&String> = files["unread"].as_object().unwrap().keys().collect();
+            assert_eq!(names, unread, "{read}: {report}");
+            let digests = files["digests"].as_object().unwrap();
+            let not_read: Vec<&String> = digests
+                .iter()
+                .filter(|(_, d)| **d == json!("unchecked"))
+                .map(|(set, _)| set)
+                .collect();
+            assert_eq!(not_read, unchecked, "{read}: {report}");
+            // The rest is read, the platform chain's key files too.
+            assert_eq!(
+                digests["platform-keys"], whole["files"]["digests"]["platform-keys"],
+                "{read}: {report}"
+            );
+        }
+        let state = axum::extract::State(Arc::clone(b.state()));
+        let axum::Json(status) = ends(crate::cluster_status::cluster_status(state))
+            .await
+            .unwrap();
+        assert_eq!(status["drift"], json!([]), "{read}: {status}");
+        let in_force = &status["in_force"];
+        assert_eq!(in_force["verified"], json!(true), "{read}: {status}");
+        assert_eq!(in_force["accept_value"], Value::Null, "{read}: {status}");
+        drop(held);
+        b.state()
+            .reload_reads
+            .set_limit("no such read", Duration::ZERO);
+    }
+}
+
+/// What a report could not read is never taken as equal by a takeover: a standby whose tenant
+/// file differs shows no drift while its reports do not get the files, and its takeover, which
+/// reads them itself, is refused for that tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_compares_what_the_reports_could_not_read() {
+    let Some(db) = Db::new("a_takeover_compares_what_the_reports_could_not_read").await else {
+        return;
+    };
+    db.write_tenant("acme", "display_name = \"Acme\"\n");
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let b = db.node_with_key_files("b").await;
+    assert_eq!(b.tick().await, Role::Standby);
+    db.write_tenant("acme", "display_name = \"Other\"\n");
+    let reads = &b.state().reload_reads;
+    reads.set_limit("cluster report: ", Duration::from_millis(100));
+    let held = hold(b.state(), "cluster report: ");
+    let report = ends(db.report_of(&b)).await;
+    assert_eq!(report["drift"], json!([]), "{report}");
+    assert_eq!(
+        report["files"]["digests"]["tenant:acme"],
+        json!("unchecked")
+    );
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None, "served with files that differ");
+    assert_eq!(counter(&b, "mismatches", "tenants"), 1);
+    drop(held);
+    // Read again, the report names it.
+    reads.set_limit("no such read", Duration::ZERO);
+    let report = db.report_of(&b).await;
+    assert_eq!(report["drift"], json!(["tenant:acme"]), "{report}");
 }
 
 /// The digests kept on `node` for tenants whose keys its takeover could not read.
