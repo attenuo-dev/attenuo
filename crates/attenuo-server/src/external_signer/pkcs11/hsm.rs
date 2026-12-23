@@ -819,9 +819,9 @@ mod tests {
             let late = threads.spawn(|| late.sign(FakeHsm::TOKEN, far).map(drop));
             setup.hsm.until("a signature waits", |s| s.hanging == 1);
             setup.hsm.lose_sessions();
-            first.sign(b"m", far).unwrap_err();
-            first.sign(b"m", far).unwrap();
+            let answers = [(); 2].map(|()| first.sign(b"m", far).is_ok());
             setup.hsm.release(Call::SignToken);
+            assert_eq!(answers, [false, true]);
             assert!(late.join().unwrap().is_err());
         });
         let sessions = setup.hsm.state().opened;
