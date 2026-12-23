@@ -164,7 +164,7 @@ On 2026-12-22 the owner accepted the recommended answers as a whole, question 1 
 
 **Direct signing on AWS is a planned step.** The recommended answer to question 4 had been to wait until a customer needs ES256. The owner then asked for long-term choices and no short first versions, so it is planned instead. The owner has not confirmed that change separately yet. ES256 has none of these limits: the KMS signs a 32-byte digest whatever the size of the token, and JOSE libraries know the algorithm. It is plan PR 13, opt-in, last in the plan, with its design in [ADR-0047](0047-tokens-signed-with-es256.md). The audit chain can stay Ed25519 there, as its messages are small. What the step costs is in section 1 (E1). It also keeps the quota, the cost and the per-token latency above, which is why it is not the default.
 
-**Until then the strict route on AWS is CloudHSM through PKCS#11** (plan PR 10, `token_signing = "direct"`): pure Ed25519 for messages of up to 16,000 bytes. It has two limits of its own: the mechanism is AWS's own (`CKM_CLOUDHSM_EDDSA`), and it works only on `hsm2m.medium` clusters in **non-FIPS** mode ([mechanisms](https://docs.aws.amazon.com/cloudhsm/latest/userguide/pkcs11-mechanisms.html), the page as of 2026-12-06). It is not tried yet. An organisation that must use FIPS mode has no direct route on AWS before PR 13.
+**Until then the strict route on AWS is CloudHSM through PKCS#11** (plan PR 10, `token_signing = "direct"`): pure Ed25519 for messages of up to 16,000 bytes. It has two limits of its own: the mechanism is AWS's own (`CKM_CLOUDHSM_EDDSA`), and it works only on `hsm2m.medium` clusters in **non-FIPS** mode ([mechanisms](https://docs.aws.amazon.com/cloudhsm/latest/userguide/pkcs11-mechanisms.html), the page as of 2026-12-06). It is not tried yet. An organisation that must use FIPS mode has no direct route on AWS before PR 13. **Not built** (2026-12-23): step 10a refuses `mechanism = "cloudhsm_eddsa"`, because the number of that mechanism could not be read from a source of AWS, and such a key seems to be described in another form than PKCS#11 3.0 gives. It is part of step 10b, so today there is no strict route on AWS.
 
 ### The delegated key
 
@@ -244,7 +244,18 @@ No health probes (a probe `Sign` costs quota and fills the KMS log). `/readyz` k
 **PKCS#11** (`[issuer.pkcs11]`, cargo feature `pkcs11`, off by default, Linux only):
 
 - The vendor library is code loaded into the process. attenuo opens `module_path` once, checks the open file (regular, owned by root or the server's user, not writable by others), hashes it **from that descriptor** against `module_sha256`, and loads **that descriptor** (`/proc/self/fd/<n>`), so the file checked is the file loaded. A check by path followed by a load by path is refused as a design. Other platforms have no portable way to do this, hence Linux only.
-- The key: `CKK_EC_EDWARDS`, `CKA_SIGN` true, `CKA_SENSITIVE` true, `CKA_EXTRACTABLE` false; public key from `CKA_EC_POINT` (32 raw bytes or a DER OCTET STRING of 32) and `CKA_EC_PARAMS` (edwards25519 OID or name; encodings unverified). `CKM_EDDSA` without parameters, or on AWS CloudHSM its own `CKM_CLOUDHSM_EDDSA` with NULL parameters. PIN from `pin_path`. A session pool; a call stuck in the library is abandoned at the bound and counted. Adds `cryptoki` (and `libloading`) only with the feature.
+- The key: `CKK_EC_EDWARDS`, `CKA_SIGN` true, `CKA_SENSITIVE` true, `CKA_EXTRACTABLE` false; public key from `CKA_EC_POINT` (32 raw bytes or a DER OCTET STRING of 32) and `CKA_EC_PARAMS` (edwards25519 OID or name; both seen with SoftHSM 2.6.1). `CKM_EDDSA` without parameters, or on AWS CloudHSM its own `CKM_CLOUDHSM_EDDSA` with NULL parameters. PIN from `pin_path`. A session pool; a call stuck in the library is abandoned at the bound and counted. Adds `cryptoki` (and `libloading`) only with the feature.
+
+### Amendment: the PKCS#11 backend as built
+
+2026-12-23, plan step 10a. The design above stands. What was decided when it was built:
+
+- **What it does.** `token_signing = "direct"` for the issuer key of a server with one tenant. The HSM signs tokens and the audit chain. Delegated token keys, an audit key of its own, tenants and AWS CloudHSM are step 10b, and each is refused with a message that says so. `token_signing` and `mechanism` have no default, so that adding one later changes no config that exists.
+- **One module for each process, for good.** A PKCS#11 library is initialized once for each process, keeps its state there, and the dynamic loader finds a library it has by the name it was given, which for a descriptor is a number that may be used again. So the first module loaded stays loaded, its descriptor stays open and it is never finalized. A keys reload uses it again after it has checked the file again; one that names another digest is refused and asks for a restart.
+- **A refused PIN is tried once.** Tokens lock after a few wrong PINs. The process remembers a keyed digest of each PIN that was refused, across keys reloads, and does not send it again. An answer that leaves open whether the PIN was looked at counts as a refusal.
+- **Threads, not only sessions.** A PKCS#11 call blocks and cannot be interrupted, so each session has a thread of its own. A call that is not back in time is given up with its thread, and at most 8 threads are lost that way for one module; then every signature fails at once. The 8 are counted for the module and not for the signer, so keys reloads do not add to them.
+- **An imported key is accepted**, with a warning, since moving the key file into the HSM is a way to keep the `kid`. `CKA_SENSITIVE` true, `CKA_EXTRACTABLE` false and `CKA_SIGN` true are required, and an attribute the token does not give is not read as good.
+- **Linux with glibc only.** A static musl build cannot load a library, so the feature does not compile there, nor on another system. The release binaries are musl builds: whoever uses an HSM builds the server.
 
 ### Pins, rotation, signature checks
 
@@ -312,7 +323,9 @@ credentials     = "metadata"
 module_path     = "/usr/lib/vendor/libhsm.so"
 module_sha256   = "<hex digest>"
 slot_label      = "attenuo"
-key_label       = "attenuo-issuer"
+key_label       = "attenuo-issuer"           # and/or key_id
+mechanism       = "eddsa"
+token_signing   = "direct"
 pin_path        = "/etc/attenuo/hsm-pin"
 expected_kids   = ["<kid>"]
 ```
@@ -335,7 +348,7 @@ In every move below, first make the new audit key known to every node, as in [AD
 
 - **Fakes** in the test tree (`tests/fake_aws_kms`, `tests/fake_gcp_kms`, with STS, container and metadata endpoints), over real HTTP and HTTPS with run-time keys; the AWS fake recomputes SigV4. They answer wrong signatures, wrong `KeyId` or `name`, wrong CRCs, throttling, `5xx`, slowness, expiry, redirects, and optionally hedged (non-deterministic) signatures.
 - **A live probe (plan PR 0)** before the core is built, and **live smoke scripts** per backend after; both skip without credentials.
-- **PKCS#11 in CI**: a software token. Whether SoftHSM2 or `kryoptic` ([kryoptic-lib](https://docs.rs/crate/kryoptic-lib/1.4.0/source/src/ossl/eddsa.rs)) supports Ed25519 in a form CI can build is unverified; if neither does, the PKCS#11 PR is testable only by its live script, and that decides whether it ships (open question 5).
+- **PKCS#11 in CI**: a software token. Whether SoftHSM2 or `kryoptic` ([kryoptic-lib](https://docs.rs/crate/kryoptic-lib/1.4.0/source/src/ossl/eddsa.rs)) supports Ed25519 in a form CI can build is unverified; if neither does, the PKCS#11 PR is testable only by its live script, and that decides whether it ships (open question 5). Answered on 2026-12-23: SoftHSM 2.6.1, as Ubuntu 24.04 packages it, has Ed25519, and CI runs the tests against it.
 - **Emulators**: LocalStack's Ed25519 support is unverified and Google ships no KMS emulator that we know of. Neither is relied on.
 
 ## 9. Threats
@@ -361,10 +374,10 @@ What the KMS logs add: one entry per KMS signature, so with a separate audit key
 | GCP `asymmetricSign` size limit | `token_signing = "direct"` on GCP |
 | Whether GCP logs `asymmetricSign` by default or needs data access audit logs | The claim that every KMS signature is logged on GCP; the guide's setup steps |
 | AWS Ed25519 `Sign` counted under the ECC quota of 1,000 per second (our reading of [request quotas](https://docs.aws.amazon.com/kms/latest/developerguide/requests-per-second.html)), and its latency | The limiter defaults; what direct mode with ES256 can carry on AWS |
-| That `CKM_CLOUDHSM_EDDSA` signs attenuo's messages as its page says (not tried; the page was read as of 2026-12-06) | CloudHSM as the strict route on AWS until ES256 |
+| The number of `CKM_CLOUDHSM_EDDSA`, how CloudHSM describes an Ed25519 key, and that the mechanism signs attenuo's messages as its page says (not tried; the page was read as of 2026-12-06) | CloudHSM as the strict route on AWS until ES256 |
 | GCP quotas: since 2026-02-16 (in force now) software usage is 6,000,000 tokens per minute per project and Region, 100 tokens per software `asymmetricSign` ([quotas](https://docs.cloud.google.com/kms/quotas)): verified; the per-Region scope for our projects is not | The limiter defaults on GCP |
 | `GetPublicKey` on a disabled AWS key | The rotation runbook's order (kept safe by moving the public key first) |
-| SoftHSM2 or `kryoptic` Ed25519 support | Whether the PKCS#11 PR is testable in CI |
+| Ed25519 of a hardware HSM through PKCS#11: how it gives the attributes, whether it signs deterministically, how it reports a wrong PIN (SoftHSM 2.6.1 is the only token tried) | That `[issuer.pkcs11]` works with that HSM; `scripts/live-pkcs11-smoke.sh` is the check |
 | `mrk-` prefix of multi-Region key ids, STS endpoints per partition, KMS JSON headers, throttling error name, container and metadata answer shapes | Validation rules; caught by the probe and the fakes would be wrong |
 
 ## Consequences
@@ -388,4 +401,4 @@ Each plan PR lists its tests and mutation checks ([plan](../design/kms-signer-pl
 2. **Smaller tokens (S).** Take up a token format change on its own merits after PR 1? Recommendation: only if PR 1 shows tokens near the 16 KiB cache limit or HTTP header limits; not for KMS.
 3. **Separate audit key published apart from the JWKS.** Recommend it in the guide as the default setup? Recommendation: yes; it gives the audit chain its own policy, account and log count.
 4. **ES256.** Start now? The recommended answer was "when a customer needs it". Changed on 2026-12-22 to a planned step, after the owner asked for long-term choices; the owner has not confirmed the change separately yet. It is plan PR 13, after the other backends, with its design in ADR-0047.
-5. **PKCS#11.** Ship it if no software token in CI supports Ed25519? Recommendation: ship only with a CI-testable token; otherwise keep the PR open until one is found or a customer provides test hardware.
+5. **PKCS#11.** Ship it if no software token in CI supports Ed25519? Recommendation: ship only with a CI-testable token; otherwise keep the PR open until one is found or a customer provides test hardware. Answered on 2026-12-23: SoftHSM 2.6.1 supports Ed25519 (`CKK_EC_EDWARDS`, `CKM_EDDSA`), so the backend is tested with it in CI. No hardware HSM has been tried.
