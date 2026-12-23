@@ -150,6 +150,7 @@ const NOT_ERROR_CODES: &[&str] = &[
     // The `step_up.reason` of a 401 `step_up_required` (console sign-in), not codes.
     "acr_mismatch",
     "admin_action",
+    "admin_action_unfinished",
     "approval_granted",
     "approval_requested",
     "auth_time_missing",

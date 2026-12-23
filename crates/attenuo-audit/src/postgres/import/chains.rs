@@ -57,11 +57,11 @@ use crate::checkpoint::{
     Start,
 };
 use crate::error::AuditError;
-use crate::postgres::digest::{Digester, TableDigest, Value};
 use crate::postgres::pool::Deadline;
 use crate::postgres::Tx;
 use crate::prune::StoredAnchor;
 use crate::sqlite::import_source::{Source, SourceChain};
+use crate::store_copy::digest::{Digester, TableDigest, Value};
 
 /// The largest JWK Set file read.
 const JWKS_FILE_MAX: u64 = 1024 * 1024;

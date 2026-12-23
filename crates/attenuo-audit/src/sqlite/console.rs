@@ -20,7 +20,7 @@ use crate::console::{
 };
 use crate::console_accounts::{check_rule, AccountRule, JoinSettings, UnknownAccounts};
 use crate::error::AuditError;
-use crate::sealed_console::{self as sealed, Found, SessionRows, StoredSession};
+use crate::sealed_console::{self as sealed, EndIf, Ending, Found, SessionRows, StoredSession};
 use crate::sealed_rows::{Ready, TenantValues};
 use crate::value_seal::ConsoleCells;
 
@@ -336,6 +336,53 @@ impl SessionRows for SqliteLeaseStore {
 
     fn row(&self, id_sha256: &[u8; 32]) -> Result<Option<StoredSession>, AuditError> {
         session_in(&*self.conn.lock()?, id_sha256)
+    }
+
+    fn others(
+        &self,
+        issuer: &str,
+        known: &[String],
+        after: &[u8],
+        max: usize,
+    ) -> Result<Vec<StoredSession>, AuditError> {
+        let max = usize_to_i64(max);
+        let known_at: Vec<String> = (0..known.len()).map(|i| format!("?{}", i + 4)).collect();
+        let mut p: Vec<&dyn ToSql> = vec![&issuer, &after, &max];
+        p.extend(known.iter().map(|k| k as &dyn ToSql));
+        let conn = self.conn.lock()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM console_sessions WHERE issuer = ?1 \
+             AND id_sha256 > ?2 AND subject NOT IN ({}) ORDER BY id_sha256 LIMIT ?3",
+            known_at.join(", ")
+        ))?;
+        let mut rows = stmt.query(params_from_iter(p))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(session_row(r)?);
+        }
+        Ok(out)
+    }
+
+    fn end_if(
+        &self,
+        id_sha256: &[u8; 32],
+        still: &dyn Fn(&StoredSession) -> bool,
+    ) -> Result<EndIf, AuditError> {
+        let _gate = self.gate.hold();
+        let mut conn = self.conn.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(row) = session_in(&tx, id_sha256)? else {
+            return Ok(EndIf::Gone);
+        };
+        if !still(&row) {
+            return Ok(EndIf::Other(Box::new(row)));
+        }
+        tx.execute(
+            "DELETE FROM console_sessions WHERE id_sha256 = ?1",
+            params![id_sha256.as_slice()],
+        )?;
+        tx.commit()?;
+        Ok(EndIf::Ended)
     }
 }
 
@@ -708,7 +755,14 @@ impl ConsoleSessionStore for SqliteLeaseStore {
         now: i64,
     ) -> Result<ConsoleRevoke, AuditError> {
         let (idle, step) = limits.cutoffs(now);
-        sealed::end_account(self, subject, |subjects| {
+        let of = Ending {
+            issuer,
+            subject,
+            limits,
+            now,
+        };
+        // A failed commit of SQLite changed nothing.
+        sealed::end_account(self, of, |subjects, _| {
             let _gate = self.gate.hold();
             let mut conn = self.conn.lock()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
