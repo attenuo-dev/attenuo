@@ -9,8 +9,9 @@ use attenuo_audit::seal::{Cell, KeyPart, SEALED_VALUE_V1, TAG_PREFIX};
 use attenuo_audit::value_seal::testing::{unavailable, Call};
 use attenuo_audit::value_seal::ValueSealing;
 use attenuo_audit::{
-    AuditError, ConsoleRevoke, ConsoleSession, ConsoleSessionStore, SessionPut, StepUp,
-    StepUpRequest, StepUpUndo,
+    AccountBounds, AccountCreate, AccountRule, AccountUpdate, AuditError, ConsoleAccountStore,
+    ConsoleRevoke, ConsoleSession, ConsoleSessionStore, GroupChange, GroupCreate, JoinSettings,
+    MemberOp, NewAccount, NewGroup, SessionPut, StepUp, StepUpRequest, StepUpUndo, UnknownAccounts,
 };
 use attenuo_core::tenant::{DEFAULT_TENANT, PLATFORM};
 use attenuo_core::TenantId;
@@ -60,7 +61,14 @@ impl Raise {
     /// The step-up, by the callback of a sign-in of its own (`n`).
     fn raise(&self, s: &dyn ConsoleSessionStore, n: u8) -> Result<StepUp, AuditError> {
         let state = taken_sign_in(s, n);
-        s.console_step_up_session(&self.of.id_sha256, &state, &self.request(), &LIMITS, NOW)
+        s.console_step_up_session(
+            &self.of.id_sha256,
+            &state,
+            &self.request(),
+            None,
+            &LIMITS,
+            NOW,
+        )
     }
 
     fn undo(&self, s: &dyn ConsoleSessionStore, undo: &StepUpUndo) -> Result<bool, AuditError> {
@@ -164,6 +172,7 @@ on_both!(
     a_dropped_key_of_the_platform_is_got_ready_again_once,
     an_identity_that_looks_sealed_is_not_stored_without_keys,
     the_console_uses_the_platforms_keys_only,
+    a_block_and_a_removal_need_no_key,
 );
 
 /// With the keys unreachable a sign-in and a step-up fail and store nothing, also not the end
@@ -173,7 +182,7 @@ fn a_sign_in_or_a_step_up_with_no_key_stores_nothing(f: &dyn Factory) {
     let s = sessions(&bed.db);
     let state = taken_sign_in(s, 1);
     go_down(&bed);
-    let finish = || s.console_finish_sign_in(&state, &A.session(), &LIMITS, NOW);
+    let finish = || s.console_finish_sign_in(&state, &A.session(), None, &LIMITS, NOW);
     let got = finish();
     assert!(is_unavailable(&got), "{got:?}");
     let got = s.console_create_session(&B.session(), &LIMITS, NOW);
@@ -187,7 +196,7 @@ fn a_sign_in_or_a_step_up_with_no_key_stores_nothing(f: &dyn Factory) {
     let up = Raise::new(A, claims(A, "raised"));
     let state = taken_sign_in(s, 2);
     let id = A.session().id_sha256;
-    let step_up = || s.console_step_up_session(&id, &state, &up.request(), &LIMITS, NOW);
+    let step_up = || s.console_step_up_session(&id, &state, &up.request(), None, &LIMITS, NOW);
     // Its session opens, but there is no key to seal with.
     bed.keys.on_call(|_, call| match call {
         Call::Prepare => Err(unavailable("no answer")),
@@ -232,7 +241,7 @@ fn a_session_that_does_not_open_is_refused_and_stays_as_it_was(f: &dyn Factory) 
             ),
             (
                 "step-up",
-                s.console_step_up_session(&id, &state, &up.request(), &LIMITS, NOW)
+                s.console_step_up_session(&id, &state, &up.request(), None, &LIMITS, NOW)
                     .err(),
             ),
             ("undo", up.undo(s, &undo).err()),
@@ -294,7 +303,7 @@ fn an_ended_session_is_found_and_deleted_with_no_key(f: &dyn Factory) {
         }),
         Box::new(|| {
             let state = taken_sign_in(s, 4);
-            let got = s.console_step_up_session(&id, &state, &up.request(), &LIMITS, ended);
+            let got = s.console_step_up_session(&id, &state, &up.request(), None, &LIMITS, ended);
             // The sign-in ended too, or the session is gone.
             assert!(matches!(got, Ok(StepUp::Gone)), "{got:?}");
         }),
@@ -530,7 +539,8 @@ fn a_session_made_while_its_account_is_ended_does_not_survive(f: &dyn Factory) {
         bed.keys.after_next_lookup(move || {
             sealer.rotate_index();
             elsewhere(move || {
-                let put = sessions(&other).console_finish_sign_in(&state, &late, &LIMITS, NOW)?;
+                let put =
+                    sessions(&other).console_finish_sign_in(&state, &late, None, &LIMITS, NOW)?;
                 assert_eq!(put, SessionPut::Created { ended: 0 });
                 Ok(())
             })
@@ -551,7 +561,8 @@ fn a_session_made_while_its_account_is_ended_does_not_survive(f: &dyn Factory) {
             sealer.rotate_index();
             let (other, late) = (other.lock().unwrap().take().unwrap(), late.clone());
             elsewhere(move || {
-                let put = sessions(&other).console_finish_sign_in(&state, &late, &LIMITS, NOW)?;
+                let put =
+                    sessions(&other).console_finish_sign_in(&state, &late, None, &LIMITS, NOW)?;
                 assert_eq!(put, SessionPut::SignInGone);
                 Ok(())
             })
@@ -869,4 +880,110 @@ fn the_console_uses_the_platforms_keys_only(f: &dyn Factory) {
     assert!(platform.open(&cell(PLATFORM), &text).is_ok());
     let default = bed.keys.tenant(&TenantId::default_tenant()).unwrap();
     assert!(is_refused(&default.open(&cell(DEFAULT_TENANT), &text)));
+}
+
+/// The provider's account of a person is in clear columns, so a block, a removal from a group, a
+/// delete, other join settings and the end of every session work while no key can be had.
+fn a_block_and_a_removal_need_no_key(f: &dyn Factory) {
+    let bed = Bed::new(f);
+    let s = sessions(&bed.db);
+    let accounts: &dyn ConsoleAccountStore = &*bed.db.raw;
+    let bounds = AccountBounds {
+        sessions: LIMITS,
+        max_accounts: 10,
+        max_groups: 10,
+        max_members: 10,
+    };
+    let issuer = A.session().issuer;
+    let person = |m: Mark, n: u8, external_id: &str| {
+        let state = taken_sign_in(s, n);
+        let mut session = m.session();
+        session.issuer.clone_from(&issuer);
+        let rule = AccountRule {
+            external_id,
+            unknown: UnknownAccounts::Refuse,
+        };
+        let put = s.console_finish_sign_in(&state, &session, Some(&rule), &LIMITS, NOW);
+        assert_eq!(put.unwrap(), SessionPut::Created { ended: 0 });
+    };
+    let account = |external_id: &str| {
+        let new = NewAccount {
+            external_id: external_id.into(),
+            user_name: Some(format!("{external_id}@example.com")),
+            active: true,
+            refused: false,
+        };
+        match accounts.console_create_account(&issuer, &new, &bounds, NOW) {
+            Ok(AccountCreate::Created { account, .. }) => account.id,
+            other => panic!("{other:?}"),
+        }
+    };
+    let (a, b) = (account("ext-a"), account("ext-b"));
+    let group = NewGroup {
+        display_name: "Admins".into(),
+        external_id: None,
+        members: vec![a.clone(), b.clone()],
+        refused: false,
+        unread_members: false,
+    };
+    let group = match accounts.console_create_group(&issuer, &group, &bounds, NOW) {
+        Ok(GroupCreate::Created { group, .. }) => group.id,
+        other => panic!("{other:?}"),
+    };
+    person(A, 1, "ext-a");
+    person(B, 2, "ext-b");
+    assert_eq!(bed.count("console_sessions"), "2");
+
+    go_down(&bed);
+    let calls = bed.keys.calls();
+    let block = AccountUpdate {
+        active: vec![false],
+        ..AccountUpdate::default()
+    };
+    accounts
+        .console_update_account(&issuer, &a, &block, &bounds, NOW)
+        .unwrap();
+    assert_eq!(bed.count("console_sessions"), "1");
+    let out = GroupChange {
+        ops: vec![MemberOp::Remove {
+            ids: vec![b.clone()],
+        }],
+        ..GroupChange::default()
+    };
+    accounts
+        .console_change_group(&issuer, &group, &out, &bounds, NOW)
+        .unwrap();
+    assert_eq!(bed.count("console_sessions"), "0");
+    assert_eq!(bed.keys.calls(), calls, "a key was asked for");
+
+    let settings = JoinSettings {
+        issuer: issuer.clone(),
+        client_id: "console".into(),
+        join_claim: "oid".into(),
+        unknown_accounts: UnknownAccounts::Refuse,
+    };
+    let ends: [(&str, &dyn Fn()); 3] = [
+        ("the end of every session", &|| {
+            assert_eq!(s.console_revoke_all(&LIMITS, NOW).unwrap().sessions, 1);
+        }),
+        ("other join settings", &|| {
+            let done = s.console_apply_join_settings(Some(&settings), &LIMITS, NOW);
+            assert_eq!(done.unwrap().expect("they changed").sessions, 1);
+        }),
+        ("the delete of the account", &|| {
+            accounts
+                .console_delete_account(&issuer, &b, &bounds, NOW)
+                .unwrap();
+        }),
+    ];
+    for (n, (what, end)) in (3..).zip(ends) {
+        bed.keys.no_hook();
+        person(B, n, "ext-b");
+        assert_eq!(bed.count("console_sessions"), "1", "{what}");
+        go_down(&bed);
+        let calls = bed.keys.calls();
+        end();
+        assert_eq!(bed.count("console_sessions"), "0", "{what}");
+        assert_eq!(bed.keys.calls(), calls, "{what} asked for a key");
+    }
 }

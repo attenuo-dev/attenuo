@@ -28,7 +28,7 @@ use crate::error::AuditError;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 21;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 22;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -1678,6 +1678,63 @@ REVOKE ALL ON FUNCTION encryption_shred(TEXT) FROM PUBLIC;
     encryption_tenant_tables!(row_security)
 );
 
+/// Version 22: the accounts and groups of console operators (`crate::console_accounts`), as
+/// SQLite's migration 22 has them, with `boolean` for the marks and `bigint` for the numbers.
+/// The runtime role gets `SELECT, INSERT, UPDATE, DELETE` on the four tables
+/// ([`RUNTIME_TABLES`]); the prune role nothing. The columns are added without rewriting a row.
+const V22: &str = "ALTER TABLE console_logins
+    ADD COLUMN started_at_change BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE console_sessions ADD COLUMN external_id TEXT NULL;
+ALTER TABLE console_sessions ADD COLUMN client_id TEXT NULL;
+CREATE INDEX console_sessions_account_idx ON console_sessions (issuer, external_id);
+CREATE TABLE console_accounts (
+    id            TEXT    PRIMARY KEY,
+    issuer        TEXT    NOT NULL,
+    external_id   TEXT    NOT NULL,
+    user_name     TEXT    NOT NULL,
+    user_name_key TEXT    NOT NULL,
+    state         TEXT    NOT NULL CHECK (state IN ('active', 'inactive', 'deleted')),
+    held          BOOLEAN NOT NULL DEFAULT false,
+    last_change   BIGINT  NOT NULL DEFAULT 0 CHECK (last_change >= 0),
+    created_at    BIGINT  NOT NULL,
+    updated_at    BIGINT  NOT NULL
+);
+CREATE UNIQUE INDEX console_accounts_external_idx ON console_accounts (issuer, external_id);
+CREATE UNIQUE INDEX console_accounts_name_idx ON console_accounts (issuer, user_name_key)
+    WHERE state <> 'deleted';
+CREATE TABLE console_groups (
+    id               TEXT    PRIMARY KEY,
+    issuer           TEXT    NOT NULL,
+    display_name     TEXT    NOT NULL,
+    display_name_key TEXT    NOT NULL,
+    external_id      TEXT    NULL,
+    incomplete       BOOLEAN NOT NULL DEFAULT false,
+    created_at       BIGINT  NOT NULL,
+    updated_at       BIGINT  NOT NULL
+);
+CREATE UNIQUE INDEX console_groups_external_idx ON console_groups (issuer, external_id)
+    WHERE external_id IS NOT NULL;
+CREATE UNIQUE INDEX console_groups_name_idx ON console_groups (issuer, display_name_key)
+    WHERE external_id IS NULL;
+CREATE TABLE console_group_members (
+    group_id   TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    PRIMARY KEY (group_id, account_id)
+);
+CREATE INDEX console_group_members_account_idx ON console_group_members (account_id);
+CREATE TABLE console_scim_state (
+    id               BIGINT PRIMARY KEY CHECK (id = 1),
+    change_counter   BIGINT NOT NULL DEFAULT 0 CHECK (change_counter >= 0),
+    unknown_change   BIGINT NOT NULL DEFAULT 0 CHECK (unknown_change >= 0),
+    issuer           TEXT   NULL,
+    client_id        TEXT   NULL,
+    join_claim       TEXT   NULL,
+    unknown_accounts TEXT   NULL CHECK (unknown_accounts IN ('refuse', 'allow')),
+    CHECK ((issuer IS NULL) = (client_id IS NULL)
+        AND (issuer IS NULL) = (join_claim IS NULL)
+        AND (issuer IS NULL) = (unknown_accounts IS NULL))
+);";
+
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1921,6 +1978,21 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         compatible_from: 21,
         sql: V21,
     },
+    Migration {
+        version: 22,
+        description: "accounts and groups of console operators (ADR-0045): `console_accounts`, \
+                      `console_groups`, `console_group_members` and `console_scim_state`, \
+                      platform tables with no `tenant` column, empty; `console_logins` gets \
+                      `started_at_change` (0 for a sign-in in progress), `console_sessions` \
+                      gets `external_id` and `client_id` (null for a session made before); no \
+                      row is rewritten",
+        // A build of version 21 makes console sessions without looking at `console_accounts`, so
+        // one that took the lease over would let a blocked person in. Its start-up check of the
+        // login's privileges would also refuse the grants on the new tables, but only at its
+        // start; marking the step incompatible makes the refusal plain (`SchemaTooNew`).
+        compatible_from: 22,
+        sql: V22,
+    },
 ];
 
 const _: () = assert!(
@@ -1953,6 +2025,10 @@ pub(super) const RUNTIME_TABLES: &[&str] = &[
     "lease_prune_runs",
     "console_logins",
     "console_sessions",
+    "console_accounts",
+    "console_groups",
+    "console_group_members",
+    "console_scim_state",
 ];
 
 pub(super) fn key_hex() -> Result<String, AuditError> {
@@ -3116,6 +3192,16 @@ mod tests {
             assert!(!m.description.is_empty());
             assert!(m.compatible_from <= m.version);
         }
+    }
+
+    /// A build of version 21 does not run on version 22, where it would let a person sign in
+    /// whose account is blocked: it refuses the schema (`SchemaTooNew`), at open and at a
+    /// takeover. This build runs on it.
+    #[test]
+    fn a_build_of_version_21_does_not_run_on_version_22() {
+        let step = MIGRATIONS.iter().find(|m| m.version == 22).unwrap();
+        assert!(!runs_on(21, step.version, step.compatible_from));
+        assert!(runs_on(22, step.version, step.compatible_from));
     }
 
     /// Version 11 adds the column to the tables SQLite's migration 11 adds it to, and to

@@ -106,6 +106,54 @@ fn id(s: &str) -> LeaseId {
     LeaseId::new(s)
 }
 
+/// A console operator in a group, and blocked, in the file of a stopped server: no server
+/// writes accounts yet.
+fn fill_accounts(db: &Path) {
+    use attenuo_audit::{
+        AccountBounds, AccountCreate, ConsoleAccountStore, ConsoleLimits, GroupCreate, NewAccount,
+        NewGroup, SqliteLeaseStore,
+    };
+    let bounds = AccountBounds {
+        sessions: ConsoleLimits {
+            idle_seconds: 900,
+            touch_every_seconds: 60,
+            clock_step_seconds: 60,
+            max_sessions: 4,
+            max_sessions_per_subject: 2,
+            max_pending_logins: 4,
+            max_pending_logins_per_client: 2,
+        },
+        max_accounts: 4,
+        max_groups: 4,
+        max_members: 4,
+    };
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let s = SqliteLeaseStore::open(db).unwrap();
+    let blocked = NewAccount {
+        external_id: "e-1".into(),
+        user_name: Some("carol".into()),
+        active: false,
+        refused: false,
+    };
+    let made = s
+        .console_create_account("https://idp.example", &blocked, &bounds, now)
+        .unwrap();
+    let AccountCreate::Created { account, .. } = made else {
+        panic!("{made:?}");
+    };
+    let group = NewGroup {
+        display_name: "operators".into(),
+        external_id: None,
+        members: vec![account.id],
+        refused: false,
+        unread_members: false,
+    };
+    let made = s
+        .console_create_group("https://idp.example", &group, &bounds, now)
+        .unwrap();
+    assert!(matches!(made, GroupCreate::Created { .. }), "{made:?}");
+}
+
 /// Rows in the tables no CLI command writes, through the running server's stores.
 fn fill(state: &AppState, root: &str, child: &str) {
     let s = &state.tenants().default_tenant().stores.leases;
@@ -360,6 +408,7 @@ async fn a_real_servers_store_is_imported() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["refused"]["code"], "in_use", "{v}");
     stop(server, state).await;
+    fill_accounts(&db);
     let was = bytes(&db);
 
     // A dry run, then the import.
@@ -375,7 +424,7 @@ async fn a_real_servers_store_is_imported() {
     assert_eq!(report["verify"]["ok"], true, "{report}");
     assert_eq!(report["pruned_through"], 100);
     let tables = report["tables"].as_array().unwrap();
-    assert_eq!(tables.len(), 22);
+    assert_eq!(tables.len(), 26);
     for t in tables {
         assert!(
             t["rows"].as_u64().unwrap() > 0,

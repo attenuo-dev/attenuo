@@ -140,7 +140,7 @@
   - [ADR-0042: Workload Authorization Grant intake (proposed; first part built, experimental)](decisions/0042-workload-authorization-grant-intake.md)
   - [ADR-0043: Removing a tenant's data (proposed, not built)](decisions/0043-removing-a-tenants-data.md)
   - [ADR-0044: Usage counts per tenant (proposed, not built)](decisions/0044-usage-counts-per-tenant.md)
-  - [ADR-0045: SAML and SCIM for console operators (proposed, not built)](decisions/0045-saml-and-scim-for-console-operators.md)
+  - [ADR-0045: SAML and SCIM for console operators (proposed, store part built)](decisions/0045-saml-and-scim-for-console-operators.md)
   - [ADR-0046: Per-user upstream credentials (proposed, step 1 built)](decisions/0046-per-user-upstream-credentials.md)
   - [ADR-0047: Tokens signed with ES256 (proposed, not built)](decisions/0047-tokens-signed-with-es256.md)
 

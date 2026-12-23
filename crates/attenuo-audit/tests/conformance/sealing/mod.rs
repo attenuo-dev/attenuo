@@ -189,6 +189,8 @@ impl Mark {
             created_at: NOW,
             last_seen: NOW,
             expires_at: NOW + 8 * 3600,
+            external_id: None,
+            client_id: None,
         }
     }
 
@@ -196,7 +198,7 @@ impl Mark {
     fn sign_in(self, db: &Db) {
         let s = sessions(db);
         let state = taken_sign_in(s, self.0.as_bytes()[0]);
-        let put = s.console_finish_sign_in(&state, &self.session(), &LIMITS, NOW);
+        let put = s.console_finish_sign_in(&state, &self.session(), None, &LIMITS, NOW);
         assert_eq!(put.unwrap(), SessionPut::Created { ended: 0 });
     }
 
