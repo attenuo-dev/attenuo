@@ -347,6 +347,19 @@ fn files() -> BTreeMap<&'static str, String> {
     out
 }
 
+/// `$inner` inside 126 arrays.
+macro_rules! nested {
+    ($inner:literal) => {
+        concat!(
+            "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",
+            "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",
+            $inner,
+            "]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+            "]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+        )
+    };
+}
+
 /// One case of `verdicts.json`: a golden file with edits, and how it is read.
 struct Case {
     name: &'static str,
@@ -448,7 +461,12 @@ const CASES: &[Case] = &[
     // Half of a surrogate pair, which has no canonical JSON.
     Case { name: "a denial's chain id that is no text", replace: &[(r#""chain_id":"lease-1","decision":"deny","id":"00000000-0000-4000-8000-000000000007""#, r#""chain_id":"\ud800","decision":"deny","id":"00000000-0000-4000-8000-000000000007""#)], or_break: true, ..SEALED },
     Case { name: "an envelope's reason that is no text", replace: &[(r#""reason":"policy_deny","sealed""#, r#""reason":"\ud800","sealed""#)], or_break: true, ..SEALED },
+    // An unknown member of the header, inside it 127 levels with the header's own, and 128.
+    Case { name: "a value nested as deep as may be", replace: &[(EXPORTED_AT, concat!(r#""note":"#, nested!(""), r#","exported_at":"2026-12-11"#))], ..SEALED },
+    Case { name: "a value nested too deep", replace: &[(EXPORTED_AT, concat!(r#""note":"#, nested!("[]"), r#","exported_at":"2026-12-11"#))], ..SEALED },
+    Case { name: "brackets in a text are no levels", replace: &[(EXPORTED_AT, concat!(r#""note":"\"\\"#, nested!("[["), r#"","exported_at":"2026-12-11"#))], ..SEALED },
 ];
+const EXPORTED_AT: &str = r#""exported_at":"2026-12-11"#;
 /// The depth of the first denial with no key, and the end of the commitment and the epoch of the
 /// second data key's record, in `sealed.jsonl`.
 const DENIED_DEPTH: &str = r#""at":"2026-12-10T09:00:07Z","chain_depth":0"#;
@@ -879,6 +897,8 @@ fn only_the_honest_files_verify() {
             ("a sealed log after a prune", 3),
             ("a window that starts sealed", 4),
             ("a sealed log with no checkpoint", 4),
+            ("a value nested as deep as may be", 4),
+            ("brackets in a text are no levels", 4),
         ]
     );
 }

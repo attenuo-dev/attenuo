@@ -236,7 +236,7 @@ What it does not protect:
 5. A budget refund and its audit record in one transaction, so that a refund whose record cannot be written is not applied either (above).
 6. The weak-key check for IdP, actor and client JWKS and for DPoP proof keys.
 7. ~~Sign checkpoints after the audit transaction commits instead of inside it.~~ Done: see the amendment below.
-8. Cache an approval's token, so polling a granted approval does not ask Vault each time.
+8. ~~Cache an approval's token, so polling a granted approval does not ask Vault each time.~~ Done: see [PR 11 of the KMS signer plan](../design/kms-signer-plan.md#pr-11-cache-approval-tokens).
 9. Measure the latency of a mint and of an append at a checkpoint against a real Vault.
 
 ### Amendment: sign after commit
@@ -267,6 +267,17 @@ Where this differs from ADR-0037, section 6, and why:
 - ADR-0037 says a prune runs on the writer thread. Here it runs on its caller's thread holding the store's connection, which keeps every append of the store out for the same time, with less code. The bound on appends is the same.
 - ADR-0037 inserts the "before" checkpoint before the prune's transaction. Here it is inserted inside it, so a prune refused by the second check writes nothing at all. This is the stricter reading.
 - ADR-0037 has the thread look "every second while something is owed". Here it looks on every wake, and every second only while its last pass failed: a pass that succeeds leaves nothing owed but what was committed since, and that commit woke it.
+
+### Amendment: two classes of signature, and a limit
+
+Made for [ADR-0041](0041-cloud-kms-and-hsm-signers.md) in PR 2b of the [KMS signer plan](../design/kms-signer-plan.md). It replaces what "Timeouts and retries", "Failing fast" and "Metrics" above say on these points:
+
+1. Every signature has a class: audit (what the audit log's signer signs: checkpoints and anchors, and on Postgres the log's delivery rows, key ceilings and records of the digests in force) or token (tokens, the originating-user block, approval tokens, the self-test, the secret material). A signature whose class is not stated is a token's.
+2. The fail-fast window is per class, each with its own probe. A failed token signature no longer stops checkpoints for 2 s, and a failed checkpoint no longer stops tokens.
+3. Vault's `429` has a kind of its own, `throttled` (it was `unavailable`). It is not tried again, and it opens the window of its class: asking a service that says it is asked too often makes it worse.
+4. `max_signatures_per_second` (none by default) bounds what one server asks of Vault. A fifth of it, at least 2 a second, is kept for the audit class. A token signature that finds no slot fails at once; an audit signature waits for the next one, inside the 2500 ms bound of one signature. The limit refusing a signature says nothing about Vault, so it opens no window and is not counted in `signer_requests_total` but in `signer_rate_limited_total{class}`.
+5. `/readyz` has `checks.signer_audit` and `checks.signer_token`; `checks.signer` is failing while either is.
+6. The self-test compares its two signatures only for a backend that says it is deterministic, as Vault does. One that says it is not gives no secret material: the secret behind the DPoP nonces and subject digests must then come from a file.
 
 ### Vault API facts used from memory
 

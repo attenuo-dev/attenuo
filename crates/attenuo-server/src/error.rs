@@ -347,6 +347,8 @@ impl IntoResponse for ApiError {
 /// | storage, lock, encoding, `BindingConflict`, `HeldByOtherTenant`, `ChainNotServed`, `KeyOfAnotherChain`, `FormatGate`, `Tenancy`, `NoCheckpointSigner`, `Export`, `Jwks` | 500 | `server_error`, no detail (SR-43) |
 /// | `LeaderFenced`, `NotLeader`, `ReplicationRefused` (Postgres only: this node does not lead) | 503 | `temporarily_unavailable`, code `not_leader`, `Retry-After: 1` |
 /// | `RollbackDetected` (Postgres only: the database lost entries this node saw) | 503 | `temporarily_unavailable`, code `audit_rollback_detected`, `Retry-After: 1` |
+/// | `Sealing` of kind `Unavailable` (the keys of sealed values cannot be had now) | 503 | `temporarily_unavailable`, code `overloaded`, a fixed detail, `Retry-After: 1`; `[encryption]` gets a code of its own when it is turned on |
+/// | `Sealing` of another kind | 500 | `server_error`, no detail |
 ///
 /// A route whose answer depends on more than the variant keeps its own arm before falling back
 /// to this: `POST /token/renew` refuses a revoked or unknown own lease as `invalid_grant` with
@@ -475,6 +477,22 @@ impl From<attenuo_audit::AuditError> for ApiError {
             )
             .with_description(crate::limits::OVERLOADED)
             .with_retry_after(1),
+            // The keys of sealed values cannot be had now (ADR-0040): a later try may succeed.
+            // Nothing reaches this while `[encryption]` is refused at start, so it has no code
+            // of its own yet and takes the one that asks for a retry.
+            E::Sealing {
+                kind: attenuo_audit::SealingFault::Unavailable,
+                detail,
+            } => {
+                tracing::error!(%detail, "refused: the keys of sealed values are not available");
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "temporarily_unavailable",
+                    SEALING_UNAVAILABLE_DETAIL,
+                )
+                .with_description(crate::limits::OVERLOADED)
+                .with_retry_after(1)
+            }
             // Listed one by one so that a new variant needs a decision here.
             e @ (E::Database(_)
             | E::Serde(_)
@@ -498,7 +516,9 @@ impl From<attenuo_audit::AuditError> for ApiError {
             | E::SchemaTooNew { .. }
             // The store's tenancy state: read at a start and at a takeover only, never by a
             // route; a route that ever meets it is a server fault.
-            | E::Tenancy { .. }) => ApiError::internal(e),
+            | E::Tenancy { .. }
+            // A withdrawn key, or a value or key that may not be used: the cause is in the log.
+            | E::Sealing { .. }) => ApiError::internal(e),
             // Only the Postgres store returns these: the database's epoch is not this node's,
             // or its self-fence has come (ADR-0037 section 2). The client goes to the leader.
             E::LeaderFenced { .. } | E::NotLeader { .. } => ApiError::new(
@@ -529,6 +549,10 @@ impl From<attenuo_audit::AuditError> for ApiError {
     }
 }
 
+/// The `detail` of the `503` sent while the keys of sealed values cannot be had: fixed.
+pub const SEALING_UNAVAILABLE_DETAIL: &str = "the keys of the stored values this request needs \
+     cannot be used right now; nothing was changed; retry later";
+
 /// The `detail` of `500 audit_signer_latched`: fixed, with no seq or row content (SR-43).
 pub const AUDIT_SIGNER_LATCHED_DETAIL: &str = "the audit checkpoint signer found an audit row \
      that this server wrote changed on disk; no checkpoint or prune is made until the server \
@@ -549,6 +573,10 @@ pub const AUDIT_OUTCOME_UNKNOWN_DETAIL: &str = "the audit store could not say wh
 /// (`[issuer.vault]`, ADR-0035) gave no usable signature: nothing was signed or written.
 pub const SIGNER_UNAVAILABLE: &str = "signer_unavailable";
 
+/// `code` of an answer refused because what was to be signed is longer than the external
+/// signer that holds the issuer key signs. It is refused before the signer is asked.
+pub const SIGNER_MESSAGE_TOO_LARGE: &str = "signer_message_too_large";
+
 /// The code of a tenant at its quota of live leases or pending approvals (`429`, ADR-0039
 /// section 8): the `error` of the answer, and the diagnostic of a gated call that got no
 /// approval for it.
@@ -559,16 +587,52 @@ pub const TENANT_QUOTA_EXCEEDED: &str = "tenant_quota_exceeded";
 /// presented chain, as the other refusals of the exchange and the renewal.
 pub const REASON_TENANT_QUOTA_EXCEEDED: &str = TENANT_QUOTA_EXCEEDED;
 
-/// `503 temporarily_unavailable`, `code` [`SIGNER_UNAVAILABLE`]: the external signer gave no
-/// usable signature. The cause (its category and Vault's words, never a credential) is
-/// logged; the body says only that signing failed and to retry.
+/// `400 invalid_scope`, `code` [`SIGNER_MESSAGE_TOO_LARGE`]: the token asked for is longer than
+/// the external signer signs. As the other tokens that would be too large
+/// (`ChainError::TooLarge`), it is the caller's to ask for less; the same request again fails
+/// again, so it is not a `503`.
+fn token_too_large_to_sign() -> ApiError {
+    ApiError::bad_request(
+        "invalid_scope",
+        "the token would be longer than the key service that holds the issuer's signing key \
+         signs; nothing was signed; ask for fewer or shorter capabilities, or a shorter chain",
+    )
+    // The literal, as [`SIGNER_MESSAGE_TOO_LARGE`], so the error-code scan sees it.
+    .with_code("signer_message_too_large")
+}
+
+/// `503 temporarily_unavailable`, `code` [`SIGNER_UNAVAILABLE`], with `Retry-After: 1`: the
+/// external signer gave no usable signature. The cause (its category and Vault's words, never
+/// a credential) is logged; the body says only that signing failed and to retry. An audit
+/// message too long for the signer is a server fault that no retry mends: `500
+/// server_error`, `code` [`SIGNER_MESSAGE_TOO_LARGE`].
 pub fn signer_unavailable(e: &attenuo_token::SignerError) -> ApiError {
-    tracing::error!(
-        backend = e.backend,
-        kind = e.kind.label(),
-        error = %e.detail,
-        "refused: the external signer gave no usable signature"
-    );
+    if e.kind == attenuo_token::SignerErrorKind::Throttled {
+        // A limit doing its work, ours or the key service's, and not a fault: under load there
+        // is one for each request it turns away.
+        tracing::warn!(
+            backend = e.backend,
+            kind = e.kind.label(),
+            error = %e.detail,
+            "refused: too many signatures are asked for"
+        );
+    } else {
+        tracing::error!(
+            backend = e.backend,
+            kind = e.kind.label(),
+            error = %e.detail,
+            "refused: the external signer gave no usable signature"
+        );
+    }
+    if e.kind == attenuo_token::SignerErrorKind::MessageTooLarge {
+        return ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "the message to sign is longer than the key service that holds the issuer's signing \
+             key signs; nothing was signed",
+        )
+        .with_code("signer_message_too_large");
+    }
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "temporarily_unavailable",
@@ -577,6 +641,7 @@ pub fn signer_unavailable(e: &attenuo_token::SignerError) -> ApiError {
     )
     // The literal, as [`SIGNER_UNAVAILABLE`], so the error-code scan of the tests sees it.
     .with_code("signer_unavailable")
+    .with_retry_after(1)
 }
 
 /// Map a token error to an OAuth-style error code and status.
@@ -606,6 +671,9 @@ impl From<attenuo_token::TokenError> for ApiError {
                     .with_description("no_lifetime_left")
             }
             TokenError::Key(_) => return ApiError::internal(e),
+            TokenError::Signer(e) if e.kind == attenuo_token::SignerErrorKind::MessageTooLarge => {
+                return token_too_large_to_sign()
+            }
             TokenError::Signer(e) => return signer_unavailable(e),
             // RFC 8707 §2 (ADR-0032).
             TokenError::ResourceNotInParent(resource) => {
@@ -729,6 +797,36 @@ pub fn mint_refusal(e: attenuo_token::TokenError) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A message too long for the external signer is no `503`: the same request fails again.
+    /// For a token it is the caller's to ask for less, for the audit log a server fault, and
+    /// neither says how long. Every other failure of the signer is a `503` to try again.
+    #[test]
+    fn a_message_too_long_for_the_signer_is_not_retryable() {
+        use attenuo_token::{SignerError, SignerErrorKind, TokenError};
+        for kind in SignerErrorKind::ALL {
+            let e = || SignerError::new("memory", kind, "5000 bytes");
+            let token = ApiError::from(TokenError::Signer(e()));
+            let audit = ApiError::from(attenuo_audit::AuditError::Signer(e()));
+            for (got, too_large) in [
+                (token, (StatusCode::BAD_REQUEST, "invalid_scope")),
+                (audit, (StatusCode::INTERNAL_SERVER_ERROR, "server_error")),
+            ] {
+                assert!(!got.detail.contains("5000"), "{}", got.detail);
+                let shown = (got.status, got.code.as_str());
+                if kind == SignerErrorKind::MessageTooLarge {
+                    assert_eq!(shown, too_large);
+                    assert_eq!(got.stable_code(), SIGNER_MESSAGE_TOO_LARGE);
+                    assert_eq!(got.retry_after, None);
+                } else {
+                    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+                    assert_eq!(shown, (unavailable, "temporarily_unavailable"));
+                    assert_eq!(got.stable_code(), SIGNER_UNAVAILABLE);
+                    assert_eq!(got.retry_after, Some(1));
+                }
+            }
+        }
+    }
 
     /// SR-43: a storage error (here as `AuditError` would carry it) never reaches the body.
     #[tokio::test]
@@ -1100,6 +1198,10 @@ mod tests {
                 code: "tenancy_marker_mismatch",
                 detail: "the marker names other records".into(),
             },
+            E::Sealing {
+                kind: attenuo_audit::SealingFault::Refused,
+                detail: "hop_limits.limits: the envelope names key `dek-7`".into(),
+            },
         ]
     }
 
@@ -1124,6 +1226,35 @@ mod tests {
         assert_eq!(quota.stable_code(), crate::limits::OVERLOADED);
         let queue = ApiError::from(E::Overloaded("the audit writer's queue is full"));
         assert_eq!(queue.status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// The keys of sealed values out of reach is a `503` to retry, and a withdrawn key or a
+    /// value that may not be used is a `500`. The cause (a table, a column, a key id) stays in
+    /// the log in each case.
+    #[test]
+    fn a_sealing_fault_is_a_503_only_while_the_keys_are_unavailable() {
+        use attenuo_audit::SealingFault as F;
+        let answer = |kind| {
+            ApiError::from(attenuo_audit::AuditError::Sealing {
+                kind,
+                detail: "approvals.arguments: key `dek-7`".into(),
+            })
+        };
+        let out = answer(F::Unavailable);
+        out.debug_check();
+        assert_eq!(out.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(out.code, "temporarily_unavailable");
+        assert_eq!(out.stable_code(), crate::limits::OVERLOADED);
+        assert_eq!(out.detail, SEALING_UNAVAILABLE_DETAIL);
+        let resp = out.into_response();
+        assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "1");
+        for kind in [F::Withdrawn, F::Refused] {
+            let got = answer(kind);
+            got.debug_check();
+            assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR, "{kind:?}");
+            assert_eq!(got.code, "server_error", "{kind:?}");
+            assert_eq!(got.detail, INTERNAL_DETAIL, "{kind:?}");
+        }
     }
 
     /// Only a store fault answers 500: every domain refusal of the lease store has a 4xx, so a
@@ -1197,6 +1328,9 @@ mod tests {
                 E::FormatGate { .. } => (37, true),
                 // Read at a start and at a takeover only, which it stops.
                 E::Tenancy { .. } => (38, true),
+                // A fault, but for `Unavailable`, a 503 to retry
+                // (`a_sealing_fault_is_a_503_only_while_the_keys_are_unavailable`).
+                E::Sealing { .. } => (39, true),
             }
         }
         let all = one_of_each_audit_error();
@@ -1269,6 +1403,7 @@ mod tests {
                 // The external signer (ADR-0035): a 503 to retry, with no detail of its own.
                 assert_eq!(got.status, StatusCode::SERVICE_UNAVAILABLE, "{name}");
                 assert_eq!(got.stable_code(), SIGNER_UNAVAILABLE, "{name}");
+                assert_eq!(got.retry_after, Some(1), "{name}");
                 assert!(!got.detail.contains("2000 ms"), "{name}: {}", got.detail);
                 continue;
             }
@@ -1460,10 +1595,19 @@ mod tests {
                 "server_error",
                 None,
             ),
+            (
+                E::Sealing {
+                    kind: attenuo_audit::SealingFault::Withdrawn,
+                    detail: "approvals.arguments: key `dek-7`".into(),
+                },
+                S::INTERNAL_SERVER_ERROR,
+                "server_error",
+                None,
+            ),
         ];
         // One case per variant (the `From` match lists them all, so a new one fails to compile
         // there first).
-        assert_eq!(cases.len(), 25);
+        assert_eq!(cases.len(), 26);
         for (e, status, code, detail) in cases {
             let name = format!("{e:?}");
             let got = ApiError::from(e);

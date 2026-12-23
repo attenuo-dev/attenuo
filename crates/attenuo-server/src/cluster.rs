@@ -3304,6 +3304,7 @@ mod tests {
             ("audit_export/mod.rs", 1, "the export thread: with a gate (Workers), each step under Scope::Term of the term it began in, its cursors registered again at each new term"),
             ("dpop.rs", 1, "the DPoP liveness beat: on SQLite a write to its file; with a gate (Workers), each write under Scope::Term, none while the node does not serve"),
             ("external_signer/core.rs", 2, "the external signer's thread: no store"),
+            ("cloud/refresh.rs", 1, "the thread that refreshes a cloud signer's credentials (AWS or Google Cloud) over HTTP: no store"),
             ("client_spiffe_endpoint.rs", 1, "fetches a SPIFFE bundle: no store"),
             ("client_spiffe.rs", 2, "fetches and writes a SPIFFE bundle file: no store"),
             ("issuer_keys.rs", 1, "on_blocking_pool: reads key files, no store"),
@@ -3582,6 +3583,7 @@ mod tests {
         ];
         // (file, interior-mutable fields, what they hold)
         const FIELDS: &[(&str, usize, &str)] = &[
+            ("approval_tokens.rs", 1, "approval tokens already signed, each tied to the keys generation and the grant it was signed from: read only after the approval's state was read from the store"),
             ("routes/authzen.rs", 1, "one request's own state"),
             ("authz/authorizer.rs", 1, "verified chains, keyed by the keys generation they were verified under: a reload starts a new one"),
             ("authz/pipeline.rs", 4, "the run and user locks, and test hooks"),
@@ -3596,7 +3598,8 @@ mod tests {
             ("cluster.rs", 48, "the leadership's own state: its role, counters and gauges (the replication and rollback ones too, the unjudged references, the requests that wait at the gate, and whether the digests in force wait to be recorded again), the clock gap, the in-force lock, the digests a tenant keys reload recorded in force ahead of its swap, the keys digests a takeover kept for tenants it could not read, the accepted digests and the last refused override value, the records a takeover holds back and the full rollback check, set once at start (none of them a set in force)"),
             ("dpop.rs", 13, "proof jtis seen (only refuses more), the liveness beat, the restart and takeover fence (only rises, so only refuses more), whether a takeover set it (the refusal text only), and the check of the tenants served, set once at start"),
             ("early_close.rs", 1, "one response's own state"),
-            ("encryption/ring.rs", 27, "one tenant's key ring (ADR-0040): the keys it keeps, the handle each is used under and when the key service last answered for it, their key records and whether they were written, their order of use, the count of forgets, the lock that makes one key at a time, and eight test hooks; keys, not what the node enforces, and nothing builds a ring yet"),
+            ("encryption/ring.rs", 28, "one tenant's key ring (ADR-0040): the keys it keeps, the handle each is used under and when the key service last answered for it, their key records and whether they were written, their order of use, the count of forgets, the lock that makes one key at a time (and a test's hold of it), and eight test hooks; keys, not what the node enforces, and nothing builds a ring yet"),
+            ("encryption/sealer.rs", 1, "a tenant's value sealer (ADR-0040): the lock under which one operation at a time writes key records to the chain; it holds nothing, and nothing builds a sealer yet"),
             ("forwarded.rs", 4, "log counters"),
             ("idp/jwks.rs", 1, "the IdP's keys, fetched from it"),
             ("idp/wag.rs", 4, "each [[wag_issuers]] entry's count of the live replay markers its grants hold, and the most it may hold (set at start): kept by each process from its start and not read back from the store, so after a restart or a takeover an entry may hold its share again on top of the markers recorded before; and a test hook"),
@@ -3636,8 +3639,10 @@ mod tests {
             ("tenancy/spec.rs", 1, "when a tenant route last logged why the egress rule refused a URL, so a flood is written once a window; read by no decision"),
             ("tenant.rs", 21, "a tenant's loaded policies' digest (changed through change_memory; twice, in the state and in the parts it is built from), its three reload locks, the registry's other tenants and their keys (changed through change_memory by the tenants reload and a tenant's keys reload, and put back by a failed takeover), the platform guard (changed through change_memory by the guard reload, and put back by a failed takeover), the keyring lock (held around those changes, changes nothing), and the states built for the other tenants with the locks held while one is built (plan PR 8: a cache of what a tenant's spec and keys give, keyed by those very allocations, so it follows each change of them and changes nothing itself); each tenant's holds, one per name for the process's lifetime (they only refuse a lease or an approval, never allow one); the count of reloads, which only lets a failed build be tried again sooner; the MCP proxy router of a tenant's state, set once when the state is built and before it is kept (its tables are the proxy's, listed under proxy/), never changed; the notifiers and export sinks running for each tenant (plan PR 12: started and stopped by crate::tenancy::workers::reconcile under the lock of forget_unserved, after each change of the tenants in force; they decide nothing, and a state built with others is built again); whether the shutdown took them, after which no reconcile puts workers in place (set and read with their map locked); and the build hook and build count of the tests (cfg(test))"),
             ("tls.rs", 2, "the certificate in force (changed through change_memory) and its reload lock"),
-            ("external_signer/core.rs", 1, "an external signer's fail-fast state"),
+            ("external_signer/core.rs", 1, "an external signer's fail-fast state, one per class of signature"),
+            ("external_signer/limiter.rs", 2, "the slots of an external signer's rate limit and the tenants that share them: they only refuse a signature or make it wait; and the clock its tests move by hand"),
             ("external_signer/vault.rs", 1, "the Vault client's token"),
+            ("cloud/refresh.rs", 2, "a cloud signer's temporary credentials (AWS or Google Cloud) and how their last refresh went, held by the provider and by its refresh thread: what the server signs in with at the key service, never what the node enforces"),
             ("proxy/label.rs", 6, "requests forwarded (calls allowed, list requests and the rest) whose answers may still arrive, the counter that names the POST holding them, and those one body has answered, claimed, or taken and not relayed yet: they pass on the answer of a call decided in its own term, and decide nothing new"),
             ("proxy/listed.rs", 1, "the tool names each upstream listed: they only narrow what is allowed"),
             ("proxy/records.rs", 1, "the bound on repeated records: it writes fewer records and decides nothing"),

@@ -1,29 +1,47 @@
-//! JSON text in which no object has a member twice: what the verifiers read an export with. A
-//! parser that keeps the last of two members checks another record than one that keeps the
-//! first, so a file that has one is refused, as the SDKs refuse it. The same goes for the member
-//! names `serde_json` keeps for itself: a reader of the [`Value`] would take such an object for
-//! the text it holds, and check a record that is not the one in the file.
+//! JSON text in which no object has a member twice: what the verifiers read an export and the
+//! items shipped off the host with. A parser that keeps the last of two members checks another
+//! record than one that keeps the first, so a file that has one is refused, as the SDKs refuse
+//! it. The same goes for the member names `serde_json` keeps for itself: a reader of the
+//! [`Value`] would take such an object for the text it holds, and check a record that is not the
+//! one in the file.
 
 use std::fmt;
 
-use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserialize, DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
-/// `text` as one JSON value.
+/// `text` as one JSON value, read as the verifiers read an export: each object has a member
+/// once.
 ///
 /// # Errors
 ///
-/// As [`serde_json::from_str`], and, at any depth, for an object with a member twice or with a
-/// member named as `serde_json` names its own ([`RESERVED`]).
-pub(crate) fn strict_json(text: &str) -> serde_json::Result<Value> {
-    let mut d = serde_json::Deserializer::from_str(text);
-    let v = Strict.deserialize(&mut d)?;
-    d.end()?;
-    Ok(v)
+/// As [`serde_json::from_str`], which also refuses more than 127 arrays and objects inside each
+/// other, and, at any depth, for an object with a member twice or with a member whose name
+/// `serde_json` keeps for itself (it begins with `$serde_json::private::`).
+pub fn strict_json(text: &str) -> serde_json::Result<Value> {
+    serde_json::from_str::<StrictValue>(text).map(|v| v.0)
+}
+
+/// The JSON values of `text`, one after the other with or without whitespace between them, each
+/// as [`strict_json`] reads it.
+pub(crate) fn strict_json_values(text: &str) -> serde_json::Result<Vec<Value>> {
+    serde_json::Deserializer::from_str(text)
+        .into_iter::<StrictValue>()
+        .map(|v| v.map(|v| v.0))
+        .collect()
 }
 
 /// How the member names begin that `serde_json` gives a meaning of its own.
 const RESERVED: &str = "$serde_json::private::";
+
+/// A [`Value`] that is read with [`Strict`].
+struct StrictValue(Value);
+
+impl<'de> Deserialize<'de> for StrictValue {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Strict.deserialize(d).map(Self)
+    }
+}
 
 struct Strict;
 
@@ -96,7 +114,9 @@ impl<'de> Visitor<'de> for Strict {
 
 #[cfg(test)]
 mod tests {
-    use super::strict_json;
+    use serde_json::Value;
+
+    use super::{strict_json, strict_json_values};
 
     #[test]
     fn it_reads_what_serde_json_reads() {
@@ -129,6 +149,48 @@ mod tests {
         ] {
             let err = strict_json(text).unwrap_err().to_string();
             assert!(err.contains("reserved member"), "{err}");
+        }
+    }
+
+    #[test]
+    fn values_back_to_back_are_read_as_serde_json_reads_them() {
+        for text in [
+            "",
+            " ",
+            r#"{"a":1}{"a":2} [3]"x""#,
+            "1 2",
+            "1true",
+            r#"{"a":1}}"#,
+            r#"{"a":1}{"#,
+        ] {
+            let plain: Result<Vec<Value>, _> = serde_json::Deserializer::from_str(text)
+                .into_iter::<Value>()
+                .collect();
+            assert_eq!(
+                strict_json_values(text).map_err(|e| e.to_string()),
+                plain.map_err(|e| e.to_string()),
+                "{text}"
+            );
+        }
+        for text in [
+            r#"{"a":1}{"a":1,"a":2}"#,
+            r#"{"a":1}{"$serde_json::private::RawValue":"{}"}"#,
+        ] {
+            assert!(strict_json_values(text).is_err(), "{text}");
+        }
+    }
+
+    /// The same bound as in the Python and TypeScript verifiers.
+    #[test]
+    fn more_than_127_levels_are_refused() {
+        let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert!(strict_json(&nested(127)).is_ok());
+        assert!(strict_json_values(&nested(127).repeat(2)).is_ok());
+        for err in [
+            strict_json(&nested(128)).unwrap_err(),
+            strict_json_values(&nested(128)).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("recursion limit"), "{err}");
         }
     }
 

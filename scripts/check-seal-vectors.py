@@ -42,7 +42,7 @@ EXPECTED_COUNTS = {
     "must_not_parse": 39,
     "must_not_open": 58,
 }
-EXPECTED_CHECKS = 216
+EXPECTED_CHECKS = 226
 
 RECORD_VERSION = "attenuo-sealed-record-v1"
 VALUE_VERSION = "attenuo-sealed-value-v1"

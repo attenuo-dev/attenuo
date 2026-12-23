@@ -62,6 +62,7 @@ pub mod sqlite;
 pub mod store;
 mod strict_json;
 pub mod tenant_import;
+pub mod value_seal;
 pub mod window;
 
 pub use approval::{
@@ -104,13 +105,16 @@ pub use enable::{
     EnableReport, ImportRows, InForceMark, TenancyFacts, TenancyMarker, TenancyProgress,
     TenancyState,
 };
-pub use error::{AuditError, DatabaseError};
+pub use error::{AuditError, DatabaseError, SealingFault};
 pub use export::{
     chain_of_export, checkpoint_line, entry_line, header_line, link_exports, parse_export,
     to_json_form, verify_export, verify_export_file, verify_export_file_in, verify_export_in,
     verify_export_with, Export, ExportChain, ExportFileReport, ExportHeader, ExportReport,
     LinkProblem, RecordFilter, VerifyOptions, EXPORT_FORMAT, EXPORT_FORMAT_V3,
 };
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub use key_rows::SetValuesSealed;
 pub use key_rows::{valid_node_id, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn};
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
@@ -194,4 +198,5 @@ pub use store::{
     LeaseTreeIn, NodeMarker, NoticeOutbox, NoticeOutboxIn, RunLimits, RunLimitsIn, RunState,
     RunStateIn, ServerStore, StoreRetention, TenantLeaseStore, TenantServerStore,
 };
+pub use strict_json::strict_json;
 pub use window::{window_prunable, WindowPrune};

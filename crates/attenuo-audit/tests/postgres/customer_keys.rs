@@ -1701,17 +1701,28 @@ fn sealed_rows_read_and_verify_without_a_key() {
 }
 
 /// No checkpoint is signed at a clear entry above a sealed one that no checkpoint covers, and a
-/// chain that holds a sealed entry is not pruned, its last entry sealed or not.
+/// chain that holds a sealed entry is not pruned, its last entry sealed or not. A row below that
+/// is not JSON, which the verify reports, hides no sealed entry.
 #[test]
 fn a_chain_with_sealed_rows_is_not_signed_above_them_or_pruned() {
     use attenuo_audit::{AuditChainsIn, AuditLog, AuditRetention, PruneLimits};
-    for clear_above in [true, false] {
+    for (clear_above, not_json) in [(true, false), (true, true), (false, false)] {
         let Some(schema) = ready("a_chain_with_sealed_rows_is_not_signed_above_them_or_pruned")
         else {
             return;
         };
         let acme = attenuo_core::TenantId::parse("acme").unwrap();
         golden_sealed_logs(&schema, clear_above);
+        if not_json {
+            sql(
+                &schema,
+                "SET LOCAL session_replication_role = replica; \
+                 UPDATE audit SET record_json = 'not json' WHERE seq = 1; \
+                 UPDATE tenant_audit SET record_json = 'not json' WHERE seq = 1; \
+                 SET LOCAL session_replication_role = origin;",
+            )
+            .unwrap();
+        }
         attenuo_audit::read_as_sealed_build_for_tests(&schema.config.schema);
         let log = crate::audit::signed(&schema, &crate::audit::issuer(), 1000);
         let limits = PruneLimits {

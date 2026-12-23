@@ -9,7 +9,7 @@ State of `main` on 2026-12-22, just after 0.6.0. The answers come from reading t
 | [Built, with a condition the ADR sets for itself](#built-with-a-condition-the-adr-sets-for-itself) | 0034, 0035, 0036 | 3 |
 | [Built as an experimental feature](#built-as-an-experimental-feature) | 0042 | 1 |
 | [Partly built](#partly-built) | 0037, 0039, 0040 | 3 |
-| [Not built](#not-built) | 0041, 0043 to 0046 | 5 |
+| [Not built](#not-built) | 0041, 0043 to 0047 | 6 |
 
 The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed.
 
@@ -45,7 +45,8 @@ The code is complete, but each of these ADRs says that facts written from memory
 | [0043](0043-removing-a-tenants-data.md) | Removing a tenant's data | Design only. The owner's answers were recorded on 2026-12-22. It waits for tenancy to be on. The [plan](../design/tenant-removal-plan.md) has the steps. |
 | [0044](0044-usage-counts-per-tenant.md) | Usage counts per tenant | Design only. The owner's answers were recorded on 2026-12-22. It waits until tenancy is on and a hosted version or a user needs the counts. The [plan](../design/usage-counts-plan.md) has the steps. |
 | [0045](0045-saml-and-scim-for-console-operators.md) | SAML and SCIM for console operators | The [bridge guide](../guides/console-saml-bridge.md) is written, with a test script. The owner's answers were recorded on 2026-12-22. The store part of the SCIM endpoint is built (plan PR 2): the accounts and groups, and the check of the account at a sign-in and a step-up. Nothing uses it yet: there is no config key, no login rule in the server and no endpoint. The [plan](../design/saml-scim-plan.md) has the steps. |
-| [0046](0046-per-user-upstream-credentials.md) | Per-user upstream credentials | Design only. An upstream can have one shared credential (ADR-0030), not one per user. The [plan](../design/per-user-credentials-plan.md) has the steps. |
+| [0046](0046-per-user-upstream-credentials.md) | Per-user upstream credentials | Nothing an operator can use. The proxy can ask a source for a credential for each request, but no configuration sets one. An upstream can have one shared credential (ADR-0030), not one per user. The [plan](../design/per-user-credentials-plan.md) has the steps. |
+| [0047](0047-tokens-signed-with-es256.md) | Tokens signed with ES256 | Design only. attenuo signs and verifies its tokens with Ed25519. It comes after the other steps of the [KMS plan](../design/kms-signer-plan.md). |
 
 ## Keeping this page
 
