@@ -160,6 +160,9 @@ const MIGRATION_22_OBJECTS: &[&str] = &[
     "table console_scim_state",
 ];
 
+/// What migration 23 adds to the schema, as [`objects`] names it: one index.
+const MIGRATION_23_OBJECTS: &[&str] = &["index tenant_audit_names_idx"];
+
 /// The number of tables migrations 21 (`encryption_keys`, `encryption_state`,
 /// `encryption_forget`) and 22 ([`ACCOUNT_TABLES`]) add, new and empty in every migrated file.
 const TABLES_OF_21_AND_22: usize = 3 + ACCOUNT_TABLES.len();
@@ -172,13 +175,21 @@ const ACCOUNT_TABLES: [&str; 4] = [
     "console_scim_state",
 ];
 
-/// [`MIGRATION_18_OBJECTS`], [`MIGRATION_21_OBJECTS`] and [`MIGRATION_22_OBJECTS`], sorted as
+/// [`MIGRATION_22_OBJECTS`] and [`MIGRATION_23_OBJECTS`], sorted as [`objects`] sorts them.
+fn objects_of_22_and_23() -> Vec<&'static str> {
+    let mut both = [MIGRATION_22_OBJECTS, MIGRATION_23_OBJECTS].concat();
+    both.sort_unstable();
+    both
+}
+
+/// [`MIGRATION_18_OBJECTS`], [`MIGRATION_21_OBJECTS`] and [`objects_of_22_and_23`], sorted as
 /// [`objects`] sorts them.
-fn objects_of_18_21_and_22() -> Vec<&'static str> {
+fn objects_of_18_and_21_on() -> Vec<&'static str> {
     let mut all: Vec<&str> = MIGRATION_18_OBJECTS
         .iter()
         .chain(MIGRATION_21_OBJECTS)
         .chain(MIGRATION_22_OBJECTS)
+        .chain(MIGRATION_23_OBJECTS)
         .copied()
         .collect();
     all.sort_unstable();
@@ -2146,7 +2157,7 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
 
     let store = SqliteLeaseStore::open(&path).unwrap();
     assert_eq!(store.schema().version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 22);
+    assert_eq!(SCHEMA_VERSION, 23);
     assert_eq!(store.schema().migrated_from, Some(10));
     assert_eq!(objects(&path), current_objects());
     let after = dump(&path);
@@ -2291,7 +2302,7 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     let objects_before = objects(&path);
     let head_before = head(&path);
     let store = SqliteLeaseStore::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 22);
+    assert_eq!(SCHEMA_VERSION, 23);
     assert_eq!(store.schema().version, SCHEMA_VERSION);
     assert_eq!(store.schema().migrated_from, Some(12));
     let objects_after = objects(&path);
@@ -2402,7 +2413,7 @@ fn a_version_14_file_gains_only_the_prune_guards_of_the_tenant_chains() {
     assert!(
         changed
             .iter()
-            .all(|o| o.contains("tenant_") || objects_of_18_21_and_22().contains(&o.as_str())),
+            .all(|o| o.contains("tenant_") || objects_of_18_and_21_on().contains(&o.as_str())),
         "{changed:?}"
     );
     let after = dump(&path);
@@ -2537,12 +2548,12 @@ fn migration_16_keeps_every_row() {
     // With migration 17's table of the tenants' export cursors, and what migrations 18, 21
     // and 22 add.
     assert!(added.contains(&"table tenant_export_cursors".to_owned()));
-    assert!(objects_of_18_21_and_22()
+    assert!(objects_of_18_and_21_on()
         .iter()
         .all(|o| added.contains(&(*o).to_owned())));
     assert_eq!(
         added.len(),
-        6 + objects_of_18_21_and_22().len(),
+        6 + objects_of_18_and_21_on().len(),
         "{added:?}"
     );
     assert!(objects_before.iter().all(|o| objects_after.contains(o)));
@@ -2758,7 +2769,7 @@ fn migration_17_keeps_every_notice_as_the_default_tenants() {
         .iter()
         .filter(|o| !objects_before.contains(o))
         .collect();
-    let mut want: Vec<&str> = objects_of_18_21_and_22();
+    let mut want: Vec<&str> = objects_of_18_and_21_on();
     want.push("table tenant_export_cursors");
     want.sort_unstable();
     assert_eq!(added, want);
@@ -2908,7 +2919,7 @@ fn migration_18_keeps_every_row_and_adds_the_gate() {
         .iter()
         .filter(|o| !objects_before.contains(o))
         .collect();
-    assert_eq!(added, objects_of_18_21_and_22());
+    assert_eq!(added, objects_of_18_and_21_on());
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
     assert_eq!(after.len(), rows.len() + 1 + TABLES_OF_21_AND_22);
@@ -3049,6 +3060,7 @@ fn migration_19_keeps_every_row_and_each_chain_native() {
             MIGRATION_21_OBJECTS
                 .iter()
                 .chain(MIGRATION_22_OBJECTS)
+                .chain(MIGRATION_23_OBJECTS)
                 .map(|o| (*o).to_owned()),
         )
         .collect();
@@ -3056,7 +3068,7 @@ fn migration_19_keeps_every_row_and_each_chain_native() {
     assert_eq!(
         objects(&path),
         and_newer,
-        "the same objects by name, and those of migrations 21 and 22"
+        "the same objects by name, and those of migrations 21 to 23"
     );
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
@@ -3590,14 +3602,14 @@ fn migration_22_keeps_sign_ins_and_sessions_and_adds_empty_account_tables() {
     let store = SqliteLeaseStore::open(&path).unwrap();
     assert_eq!(
         (store.schema().version, store.schema().migrated_from),
-        (22, Some(21))
+        (SCHEMA_VERSION, Some(21))
     );
     assert_eq!(objects(&path), current_objects());
     let added: Vec<String> = objects(&path)
         .into_iter()
         .filter(|o| !objects_before.contains(o))
         .collect();
-    assert_eq!(added, MIGRATION_22_OBJECTS);
+    assert_eq!(added, objects_of_22_and_23());
     let after = dump(&path);
     assert_rows_kept(&rows, &after);
     assert_eq!(after.len(), rows.len() + ACCOUNT_TABLES.len());

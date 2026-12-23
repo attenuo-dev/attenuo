@@ -2113,6 +2113,84 @@ pub(super) fn tenant_checkpoint_row_at(
     }))
 }
 
+/// [`tenant_checkpoint_row_at`] for many chains in one statement, by the tenant the row names:
+/// the row of `tenants[i]` at `seqs[i]`, judged under `trust_of` that tenant. A chain with no
+/// such row is not in the answer.
+///
+/// # Errors
+///
+/// A store fault; a row that names no tenant this version accepts.
+pub(super) fn tenant_checkpoint_rows_at(
+    tx: &mut Tx<'_>,
+    tenants: &[&str],
+    seqs: &[i64],
+    trust_of: impl Fn(&attenuo_core::TenantId) -> std::sync::Arc<Trust>,
+) -> Result<std::collections::BTreeMap<String, (String, String)>, AuditError> {
+    tx.query(
+        concat!(
+            "SELECT k.* FROM unnest($1::text[], $2::bigint[]) AS r(t, s) CROSS JOIN LATERAL \
+             (SELECT ",
+            checkpoint_columns!(),
+            ", tenant FROM tenant_checkpoints WHERE tenant = r.t AND seq = r.s LIMIT 1) k"
+        ),
+        &[&tenants, &seqs],
+    )?
+    .iter()
+    .map(|row| {
+        let (name, tenant) = named_tenant(row, 5)?;
+        let chain = ChainRef::of(&tenant);
+        let cp = tenant_checkpoint_of(&chain, row)?;
+        let found = if trust_of(&tenant).tenant_checkpoint_as_reference(&chain, &cp) {
+            (cp.head_hash, cp.signature)
+        } else {
+            (String::new(), String::new())
+        };
+        Ok((name, found))
+    })
+    .collect()
+}
+
+/// The newest anchor of each chain of `tenants`, whatever its state and whether or not it
+/// verifies, by the tenant the row names: one statement, one row for each chain. When it
+/// verifies it is [`tenant_signed_anchor`]'s answer; when it does not, that chain's anchors are
+/// to be read on their own.
+///
+/// # Errors
+///
+/// As [`tenant_checkpoint_rows_at`].
+pub(super) fn tenant_newest_anchors(
+    tx: &mut Tx<'_>,
+    tenants: &[&str],
+) -> Result<std::collections::BTreeMap<String, StoredAnchor>, AuditError> {
+    tx.query(
+        concat!(
+            "SELECT a.* FROM unnest($1::text[]) AS c(name) CROSS JOIN LATERAL (SELECT ",
+            anchor_columns!(),
+            ", tenant FROM tenant_audit_anchors WHERE tenant = c.name \
+             ORDER BY through_seq DESC LIMIT 1) a"
+        ),
+        &[&tenants],
+    )?
+    .iter()
+    .map(|row| {
+        let (name, tenant) = named_tenant(row, 11)?;
+        Ok((name, tenant_anchor_of(&ChainRef::of(&tenant), row)?))
+    })
+    .collect()
+}
+
+/// The tenant that column `i` of `row` names, as stored and parsed.
+fn named_tenant(row: &Row, i: usize) -> Result<(String, attenuo_core::TenantId), AuditError> {
+    let name: String = get(row, i)?;
+    let tenant = if name == attenuo_core::TenantId::platform().as_str() {
+        attenuo_core::TenantId::platform()
+    } else {
+        attenuo_core::TenantId::parse(&name)
+            .map_err(|e| AuditError::Storage(format!("a row of a tenant's chain: {e}")))?
+    };
+    Ok((name, tenant))
+}
+
 /// Names on rows that do not verify that [`named_kids`] reports, at most, from each table (they
 /// are for a warning only).
 const OTHER_KIDS_MAX: i64 = 64;

@@ -12,9 +12,18 @@
 //!   ([`crate::sink::reference`]), the deliveries the database records, and the export
 //!   cursors. It does so for the default chain, then for each tenant's chain, each read
 //!   from that chain's own place in the sink and compared with that chain's rows (plan PR 5,
-//!   part 5c), so one chain rolled back while the others stay is found. It runs at start (a failure refuses the start), at each takeover (a failure
-//!   refuses it) and before the lease uses a connection it opened again or one that found a
-//!   new timeline (a failure stops the node renewing).
+//!   part 5c), so one chain rolled back while the others stay is found. It runs at start (a
+//!   failure refuses the start), at each takeover (a failure refuses it) and before the lease
+//!   uses a connection it opened again or one that found a new timeline (a failure stops the
+//!   node renewing).
+//!
+//! **Many tenants.** What the full check reads of the tenants' chains it reads for
+//! [`CHAINS_PER_READ`] of them at a time ([`FullCheck::read`]): one statement for each kind of
+//! row, and [`crate::sink::reference::READS_AT_ONCE`] chains from the sink side by side. Each
+//! chain is then judged alone, by its own rows, answer and keys, in the order of the names, so
+//! the outcome does not depend on which answer came first. All reads of the sink in one run
+//! end by one time ([`When::sink_time`]); a run that did not read every chain by then is
+//! [`RollbackVerdict::Unavailable`].
 //!
 //! A rollback found by either is kept in memory until the process ends: the node never leads
 //! again, and every leader-only route answers `503 audit_rollback_detected`. A restart forgets
@@ -27,8 +36,11 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use attenuo_audit::postgres::{judge_reference, judge_within, Reference};
+use attenuo_audit::postgres::{
+    judge_reference, judge_within, Reference, RollbackView, CHAINS_PER_READ,
+};
 use attenuo_audit::{
     ChainRef, CheckpointKeys, PostgresAudit, ReplicationMode, ReplicationReport, RollbackReference,
     RollbackVerdict,
@@ -37,7 +49,7 @@ use attenuo_core::TenantId;
 use serde_json::{json, Value};
 
 use crate::cluster::ClusterCounters;
-use crate::sink::reference::ReadReference;
+use crate::sink::reference::{Answer, Ask, ReadReference};
 
 pub use crate::cluster::{ROLLBACK_DETECTED, ROLLBACK_DETECTED_DETAIL};
 
@@ -61,6 +73,206 @@ impl When {
             Self::Reconnect => "reconnect",
         }
     }
+
+    /// How long the reads of the tenants' chains from the sink may take in one run, together.
+    /// A takeover has [`RELOAD_TIMEOUT`](crate::cluster::RELOAD_TIMEOUT) for everything it does
+    /// and a reconnect holds the lease's thread up, so both get half a minute: at 100 ms for a
+    /// chain, enough for 4,800 of them. A start has no such limit and gets longer.
+    pub const fn sink_time(self) -> Duration {
+        match self {
+            Self::Start => Duration::from_secs(300),
+            Self::Takeover | Self::Reconnect => SINK_TIME,
+        }
+    }
+}
+
+/// [`When::sink_time`] but at a start, and that of [`FullCheck::judge_tenants`].
+const SINK_TIME: Duration = Duration::from_secs(30);
+
+/// A chain to judge.
+struct Due {
+    tenant: TenantId,
+    chain: ChainRef,
+    /// The keys it is judged under; none for a chain this node holds no key of.
+    keys: CheckpointKeys,
+    /// Whether the database listed it.
+    in_database: bool,
+}
+
+impl Due {
+    fn new(tenant: TenantId, keys: CheckpointKeys, in_database: bool) -> Self {
+        Self {
+            chain: ChainRef::of(&tenant),
+            tenant,
+            keys,
+            in_database,
+        }
+    }
+}
+
+/// What the sink holds of a chain, read once: every question of the check is answered by this
+/// one answer.
+enum Newest {
+    /// No sink that can be read back.
+    NoSink,
+    /// It could not be read, and why.
+    NotRead(String),
+    /// The sink holds no checkpoint of the chain.
+    Nothing,
+    /// Its newest checkpoint, which verifies as one of this chain under the chain's keys.
+    Verified(Reference),
+    /// Its newest checkpoint does not: its seq, and why.
+    Unverified(u64, String),
+}
+
+impl Newest {
+    /// `answer` (`None`: no sink can be read back) for the chain `chain` under `keys`. Whoever
+    /// can write to the sink cannot make a reference: it must verify under one of `keys`, as a
+    /// checkpoint of this chain.
+    fn of(answer: Option<Answer>, chain: &ChainRef, keys: &CheckpointKeys) -> Self {
+        match answer {
+            None => Self::NoSink,
+            Some(Err(why)) => Self::NotRead(why),
+            Some(Ok(None)) => Self::Nothing,
+            Some(Ok(Some(s))) => match keys.verify_in(chain, &s.checkpoint) {
+                Ok(()) => Self::Verified(Reference {
+                    seq: s.checkpoint.seq,
+                    head_hash: s.checkpoint.head_hash,
+                    signature: s.checkpoint.signature,
+                }),
+                Err(why) => Self::Unverified(s.checkpoint.seq, why.to_string()),
+            },
+        }
+    }
+
+    /// The seq of the reference, when there is one.
+    fn seq(&self) -> Option<u64> {
+        match self {
+            Self::Verified(r) => Some(r.seq),
+            _ => None,
+        }
+    }
+
+    /// [`judge_reference`] of `view` against this; without a sink that can be read back, where
+    /// none is required, only what the database holds is checked.
+    fn judge(&self, view: &RollbackView, required: bool) -> Result<(), RollbackVerdict> {
+        let unverified;
+        let reference = match self {
+            Self::NoSink if !required => return judge_within(view),
+            Self::NoSink => Err(NO_SINK),
+            Self::NotRead(why) => Err(why.as_str()),
+            Self::Nothing => Ok(None),
+            Self::Verified(r) => Ok(Some(r)),
+            Self::Unverified(seq, why) => {
+                unverified = format!(
+                    "the newest checkpoint in the sink (seq {seq}) does not verify under a key \
+                     this node trusts: {why}"
+                );
+                Err(unverified.as_str())
+            }
+        };
+        judge_reference(view, reference, required)
+    }
+
+    /// The check of a chain the database does not hold: a checkpoint of it in the sink that
+    /// verifies means the chain was born and the database lost it (a rollback); a sink that
+    /// holds nothing for it passes.
+    fn judge_unborn(&self, required: bool) -> Result<(), RollbackVerdict> {
+        let why = match self {
+            Self::Nothing => return Ok(()),
+            Self::Verified(r) => {
+                return Err(RollbackVerdict::Rollback(format!(
+                    "the database holds no such chain, but the sink holds its checkpoint at seq \
+                     {}: the database lost a chain that was attested outside it",
+                    r.seq
+                )))
+            }
+            Self::Unverified(seq, why) => {
+                return Err(RollbackVerdict::Unavailable(format!(
+                    "the newest checkpoint in the sink (seq {seq}) does not verify under a key \
+                     this node trusts: {why}"
+                )))
+            }
+            Self::NoSink | Self::NotRead(_) if !required => return Ok(()),
+            Self::NoSink => NO_SINK,
+            Self::NotRead(why) => why,
+        };
+        Err(RollbackVerdict::Unavailable(format!(
+            "the sink's newest checkpoint could not be read ({why}), and a rollback reference is \
+             required"
+        )))
+    }
+}
+
+/// Why there is no reference to read.
+const NO_SINK: &str = "no [audit.sink] can be read back (S3, or a webhook with reference_url)";
+
+/// What was read of one chain ([`FullCheck::read`]).
+struct Seen {
+    newest: Newest,
+    /// Why the chain's own deliveries could not be read, when they could not.
+    deliveries: Option<String>,
+    /// What the database holds of the chain, or why that could not be read; `None` when it
+    /// holds no such chain.
+    view: Option<Result<RollbackView, String>>,
+}
+
+/// What came of one chain that is neither rolled back nor impossible to judge.
+#[derive(Debug, PartialEq, Eq)]
+enum Judged {
+    /// Judged, and it passed.
+    Passed,
+    /// Not judged against the sink: the node holds no key of it. The seq of its newest
+    /// checkpoint in the sink, when the sink holds one.
+    NoKey(Option<u64>),
+    /// Its newest checkpoint in the sink does not verify under its keys, and why: whether the
+    /// chain was lost cannot be told.
+    Unverified(String),
+}
+
+/// Judge the chain of `due` by what was read of it.
+fn judge_one(due: &Due, seen: &Seen, required: bool) -> Result<Judged, RollbackVerdict> {
+    let view = seen
+        .view
+        .as_ref()
+        .map(|v| v.as_ref().map_err(|e| unread(e)))
+        .transpose();
+    if due.keys.is_empty() {
+        // What the database holds of the chain is still checked on its own.
+        if let Some(view) = view? {
+            judge_within(view)?;
+        }
+        return Ok(Judged::NoKey(match seen.newest {
+            Newest::Unverified(seq, _) => Some(seq),
+            _ => None,
+        }));
+    }
+    if let Newest::Unverified(seq, why) = &seen.newest {
+        // As for a chain with no key: a delivery recorded above its head is a rollback
+        // whatever the sink holds.
+        if let Some(view) = view? {
+            judge_within(view)?;
+        }
+        return Ok(Judged::Unverified(format!(
+            "the newest checkpoint of its chain in the sink (seq {seq}) does not verify under \
+             the tenant's keys: {why}"
+        )));
+    }
+    if let Some(e) = &seen.deliveries {
+        return Err(RollbackVerdict::Unavailable(format!(
+            "the deliveries could not be read: {e}"
+        )));
+    }
+    match view? {
+        Some(view) => seen.newest.judge(view, required)?,
+        None => seen.newest.judge_unborn(required)?,
+    }
+    Ok(Judged::Passed)
+}
+
+/// The database could not be read, and why.
+fn unread(e: &dyn std::fmt::Display) -> RollbackVerdict {
+    RollbackVerdict::Unavailable(format!("the database could not be read: {e}"))
 }
 
 /// One run of the full check.
@@ -400,87 +612,51 @@ impl FullCheck {
 
     /// The default chain's check, then each tenant chain's (plan PR 5, part 5c): a chain
     /// rolled back while the others stay is found. The tenants are those the database lists
-    /// (`chain_meta`) together with the registered ones ([`FullCheck::new`]). Answers the
-    /// default chain's reference seq.
+    /// (`chain_meta`) together with the registered ones ([`FullCheck::new`]), judged in the
+    /// order of their names, a page at a time ([`FullCheck::judge_page`]). Answers the default
+    /// chain's reference seq.
     fn judge(&self, when: When) -> Result<Option<u64>, RollbackVerdict> {
         let mut held = std::collections::BTreeMap::new();
-        let seq = self.judge_chain(&ChainRef::default_chain(), &self.keys)?;
+        let seq = self.judge_default()?;
         let listed = self.audit.tenant_chains().map_err(|e| {
             RollbackVerdict::Unavailable(format!("the tenant chains could not be listed: {e}"))
         })?;
         let mut all: std::collections::BTreeMap<TenantId, bool> =
             self.registered().into_iter().map(|t| (t, false)).collect();
         if self.platform {
-            let held = self.platform_in_database().map_err(|e| {
-                RollbackVerdict::Unavailable(format!(
-                    "whether the database holds the platform chain could not be read: {e}"
-                ))
-            })?;
-            all.insert(TenantId::platform(), held);
+            all.insert(TenantId::platform(), self.platform_in_database()?);
             #[cfg(test)]
             if let Some(hook) = self.after_platform_read.get() {
                 hook();
             }
         }
         all.extend(listed.into_iter().map(|t| (t, true)));
+        let until = Instant::now() + when.sink_time();
+        let mut page: Vec<Due> = Vec::new();
         for (t, in_database) in all {
             if t.is_default() {
                 continue;
             }
-            let chain = ChainRef::of(&t);
-            let mut keys = self.keys_for(&chain);
+            let mut keys = self.keys_for(&t);
             if t.is_platform() {
+                // The chains before it by name first: the first that fails is the answer.
+                self.judge_page(when, &std::mem::take(&mut page), until, &mut held)?;
                 if keys.is_empty() {
                     if let Some(load) = self.platform_key.get() {
                         load().map_err(|why| named(&t, RollbackVerdict::Unavailable(why)))?;
-                        keys = self.keys_for(&chain);
+                        keys = self.keys_for(&t);
                     }
                 }
-                self.judge_platform(&chain, &keys, in_database)
+                self.judge_platform(keys, in_database, until)
                     .map_err(|v| named(&t, v))?;
                 continue;
             }
-            if keys.is_empty() {
-                self.pass_unjudged(&chain, in_database)
-                    .map_err(|v| named(&t, v))?;
-                continue;
+            page.push(Due::new(t, keys, in_database));
+            if page.len() == CHAINS_PER_READ {
+                self.judge_page(when, &std::mem::take(&mut page), until, &mut held)?;
             }
-            // A checkpoint of the chain in the sink that its keys do not verify: whether the
-            // chain was lost cannot be told, required reference or not (optional means only
-            // that a sink holding nothing is fine). In a check that holds
-            // ([`FullCheck::holding`]) the tenant is held, with no keys: by the caller at a
-            // start or a takeover, by [`FullCheck::hold_at_reconnect`] at a reconnect.
-            // Otherwise (tenancy off: nothing would take the keys away) the run fails.
-            if let Some(why) = self.unverified(&chain, &keys) {
-                // What the database holds of the chain is still checked on its own, as for a
-                // chain with no key ([`FullCheck::pass_unjudged`]): a delivery recorded above
-                // its head is a rollback whatever the sink holds.
-                if in_database {
-                    self.judge_in_database(&chain).map_err(|v| named(&t, v))?;
-                }
-                if !self.may_hold(when) {
-                    return Err(named(&t, RollbackVerdict::Unavailable(why)));
-                }
-                tracing::error!(
-                    tenant = %t,
-                    reason = %why,
-                    "the full rollback check could not judge a tenant's chain under its keys: \
-                     the tenant is held with no keys and fails closed until its chain is judged"
-                );
-                self.facts
-                    .1
-                    .rollback_unjudged
-                    .fetch_add(1, Ordering::Relaxed);
-                held.insert(t, why);
-                continue;
-            }
-            let out = if in_database {
-                self.judge_chain(&chain, &keys).map(|_| ())
-            } else {
-                self.judge_unborn(&chain, &keys)
-            };
-            out.map_err(|v| named(&t, v))?;
         }
+        self.judge_page(when, &page, until, &mut held)?;
         if when == When::Reconnect {
             // The hold runs on a task of its own, so this run cannot tell when it is done: the
             // run starts it and fails, the check stays owed, and the node renews nothing until
@@ -504,6 +680,165 @@ impl FullCheck {
             *self.held.lock().unwrap_or_else(PoisonError::into_inner) = held;
         }
         Ok(seq)
+    }
+
+    /// Judge the tenants' chains of `page`, in their order: the first that is rolled back or
+    /// cannot be judged is the answer. A tenant with no key is passed unjudged, and one whose
+    /// checkpoint in the sink its keys do not verify goes to `held`, where the run may hold.
+    fn judge_page(
+        &self,
+        when: When,
+        page: &[Due],
+        until: Instant,
+        held: &mut std::collections::BTreeMap<TenantId, String>,
+    ) -> Result<(), RollbackVerdict> {
+        for (due, seen) in page.iter().zip(self.read(page, until)?) {
+            let t = &due.tenant;
+            match judge_one(due, &seen, self.required).map_err(|v| named(t, v))? {
+                Judged::Passed => {}
+                Judged::NoKey(seq) => self.passed_unjudged(t, seq),
+                // A checkpoint of the chain in the sink that its keys do not verify: whether the
+                // chain was lost cannot be told, required reference or not (optional means only
+                // that a sink holding nothing is fine). In a check that holds
+                // ([`FullCheck::holding`]) the tenant is held, with no keys: by the caller at a
+                // start or a takeover, by [`FullCheck::hold_at_reconnect`] at a reconnect.
+                // Otherwise (tenancy off: nothing would take the keys away) the run fails.
+                Judged::Unverified(why) => {
+                    if !self.may_hold(when) {
+                        return Err(named(t, RollbackVerdict::Unavailable(why)));
+                    }
+                    tracing::error!(
+                        tenant = %t,
+                        reason = %why,
+                        "the full rollback check could not judge a tenant's chain under its \
+                         keys: the tenant is held with no keys and fails closed until its chain \
+                         is judged"
+                    );
+                    self.count_unjudged();
+                    held.insert(t.clone(), why);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Read what the check needs of each chain of `page` (none the default): the newest
+    /// delivery the database records, the sink's newest checkpoint, once for a chain, then the
+    /// chain's rows. The rows are read after the sink: a checkpoint the sink holds was made
+    /// after rows that read sees. In the order of `page`.
+    ///
+    /// Whether the database holds a chain was listed before the sink was read. Another node may
+    /// have written a chain's first record since, and its checkpoint reached the sink; so the
+    /// chains are listed again before a chain that is in the sink alone is called lost.
+    ///
+    /// # Errors
+    ///
+    /// [`RollbackVerdict::Unavailable`] when a read for the whole page failed, or `until` passed
+    /// before the sink answered for each chain: nothing is known of any chain of it then. What
+    /// failed for one chain alone is in its [`Seen`].
+    fn read(&self, page: &[Due], until: Instant) -> Result<Vec<Seen>, RollbackVerdict> {
+        // The deliveries say where a sink that lists may start. A chain the database does not
+        // hold, or whose rows no key here vouches for, is listed from the beginning.
+        let hinted: Vec<TenantId> = page
+            .iter()
+            .filter(|d| d.in_database && !d.keys.is_empty())
+            .map(|d| d.tenant.clone())
+            .collect();
+        let delivered = self.audit.delivered_through_each(&hinted).map_err(|e| {
+            RollbackVerdict::Unavailable(format!("the deliveries could not be read: {e}"))
+        })?;
+        let mut delivered: std::collections::BTreeMap<_, _> =
+            hinted.into_iter().zip(delivered).collect();
+        let asks: Vec<Ask<'_>> = page
+            .iter()
+            .map(|d| Ask {
+                tenant: Some(d.tenant.as_str()),
+                hint: match delivered.get(&d.tenant) {
+                    Some(Ok(Some(seq))) => *seq,
+                    _ => 0,
+                },
+            })
+            .collect();
+        let answers: Vec<Option<Answer>> = match &self.reference {
+            None => asks.iter().map(|_| None).collect(),
+            Some(r) => r
+                .newest_of(&asks, until)
+                .map_err(|_| {
+                    RollbackVerdict::Unavailable(
+                        "the newest checkpoints of the tenants' chains could not all be read \
+                         from the sink in time: the chains cannot be checked against what left \
+                         the database"
+                            .into(),
+                    )
+                })?
+                .into_iter()
+                .map(Some)
+                .collect(),
+        };
+        let newest: Vec<Newest> = page
+            .iter()
+            .zip(answers)
+            .map(|(d, answer)| Newest::of(answer, &d.chain, &d.keys))
+            .collect();
+        let mut in_database: Vec<bool> = page.iter().map(|d| d.in_database).collect();
+        if page
+            .iter()
+            .zip(&newest)
+            .any(|(d, n)| !d.in_database && n.seq().is_some())
+        {
+            let now = self.held_now(page)?;
+            for (here, d) in in_database.iter_mut().zip(page) {
+                *here |= now.contains(&d.tenant);
+            }
+        }
+        let asked: Vec<(TenantId, Option<u64>)> = page
+            .iter()
+            .zip(&newest)
+            .zip(&in_database)
+            .filter(|(_, here)| **here)
+            .map(|((d, n), _)| (d.tenant.clone(), n.seq()))
+            .collect();
+        let mut views = self
+            .audit
+            .rollback_view_each(&asked)
+            .map_err(|e| unread(&e))?
+            .into_iter();
+        Ok(page
+            .iter()
+            .zip(newest)
+            .zip(in_database)
+            .map(|((d, newest), here)| Seen {
+                newest,
+                deliveries: match delivered.remove(&d.tenant) {
+                    Some(Err(e)) => Some(e.to_string()),
+                    _ => None,
+                },
+                view: here
+                    .then(|| views.next())
+                    .flatten()
+                    .map(|v| v.map_err(|e| e.to_string())),
+            })
+            .collect())
+    }
+
+    /// The chains of `page` that the database holds now.
+    fn held_now(
+        &self,
+        page: &[Due],
+    ) -> Result<std::collections::BTreeSet<TenantId>, RollbackVerdict> {
+        let mut now: std::collections::BTreeSet<TenantId> =
+            attenuo_audit::key_step(|| self.audit.tenant_chains())
+                .map_err(|e| {
+                    RollbackVerdict::Unavailable(format!(
+                        "the tenant chains could not be listed: {e}"
+                    ))
+                })?
+                .into_iter()
+                .collect();
+        if page.iter().any(|d| d.tenant.is_platform()) && self.platform_in_database()? {
+            now.insert(TenantId::platform());
+        }
+        Ok(now)
     }
 
     /// Whether what of `tenant`'s chain the sink holds or may yet receive verifies under
@@ -573,29 +908,6 @@ impl FullCheck {
         Ok(())
     }
 
-    /// Why `chain`'s newest checkpoint in the sink does not verify under `keys`, when the sink
-    /// holds one that does not; `None` when it holds none, it verifies, or the sink cannot be
-    /// read (the check proper answers that). A tenant's chain only.
-    fn unverified(&self, chain: &ChainRef, keys: &CheckpointKeys) -> Option<String> {
-        let reference = self.reference.as_ref()?;
-        let hint = self
-            .audit
-            .delivered_through_in(chain)
-            .ok()
-            .flatten()
-            .unwrap_or(0);
-        match reference.newest_in(chain.tenant().map(TenantId::as_str), hint) {
-            Ok(Some(s)) => keys.verify_in(chain, &s.checkpoint).err().map(|why| {
-                format!(
-                    "the newest checkpoint of its chain in the sink (seq {}) does not verify \
-                     under the tenant's keys: {why}",
-                    s.checkpoint.seq
-                )
-            }),
-            _ => None,
-        }
-    }
-
     /// Judge the chain of `tenant` under `keys`, the keys it is about to be given, before they
     /// go in force: the hold of a tenant whose chain the full check could not judge, since the
     /// store held no key of it (`FullCheck::pass_unjudged`). A tenant's keys are put in force
@@ -617,96 +929,117 @@ impl FullCheck {
         tenant: &TenantId,
         keys: &CheckpointKeys,
     ) -> Result<(), RollbackVerdict> {
-        let chain = ChainRef::of(tenant);
+        self.judge_tenants(vec![(tenant.clone(), keys.clone())])
+            .pop()
+            .unwrap_or_else(|| Err(RollbackVerdict::Unavailable("nothing was judged".into())))
+    }
+
+    /// [`FullCheck::judge_tenant`] of each of `tenants` under the keys beside it, in their
+    /// order: each has an outcome of its own. The chains are listed once, and read a page at a
+    /// time as in a run; a read that fails for a page leaves each tenant of it unjudged.
+    pub fn judge_tenants(
+        &self,
+        tenants: Vec<(TenantId, CheckpointKeys)>,
+    ) -> Vec<Result<(), RollbackVerdict>> {
+        let until = Instant::now() + SINK_TIME;
+        let mut page: Vec<Due> = tenants
+            .into_iter()
+            .map(|(t, keys)| Due::new(t, keys, false))
+            .collect();
         // The database reads of this check are key steps: the load of the default tenant and of
-        // the other tenants must not leave the tenant without keys.
-        let out = attenuo_audit::key_step(|| self.audit.tenant_chains())
-            .and_then(|mut listed| {
-                if tenant.is_platform() && self.platform_in_database()? {
-                    listed.push(TenantId::platform());
-                }
-                Ok(listed)
-            })
-            .map_err(|e| {
-                RollbackVerdict::Unavailable(format!("the tenant chains could not be listed: {e}"))
-            })
-            .and_then(|listed| {
-                if keys.is_empty() {
-                    Err(RollbackVerdict::Unavailable(
-                        "there is no key to judge it by".into(),
-                    ))
-                } else if let Some(why) = self.unverified(&chain, keys) {
-                    Err(RollbackVerdict::Unavailable(why))
-                } else if listed.contains(tenant) {
-                    self.judge_chain(&chain, keys).map(|_| ())
-                } else {
-                    self.judge_unborn(&chain, keys)
-                }
-            })
-            .map_err(|v| named(tenant, v));
-        match &out {
-            Err(RollbackVerdict::Rollback(why)) => self.facts.rollback(why),
-            Err(RollbackVerdict::Unavailable(why)) => tracing::warn!(
-                tenant = %tenant,
-                reason = %why,
-                "a tenant's chain could not be judged before its keys go in force: the tenant \
-                 has no keys and fails closed"
-            ),
-            Ok(()) => {}
+        // the other tenants must not leave a tenant without keys.
+        let listed = self.held_now(&page);
+        if let Ok(listed) = &listed {
+            for d in &mut page {
+                d.in_database = listed.contains(&d.tenant);
+            }
+        }
+        let mut out = Vec::with_capacity(page.len());
+        for page in page.chunks(CHAINS_PER_READ) {
+            let seen = match &listed {
+                Ok(_) => self.read(page, until),
+                Err(v) => Err(v.clone()),
+            };
+            match seen {
+                Ok(seen) => out.extend(page.iter().zip(&seen).map(|(due, seen)| {
+                    match judge_one(due, seen, self.required) {
+                        Ok(Judged::Passed) => Ok(()),
+                        Ok(Judged::NoKey(_)) => Err(RollbackVerdict::Unavailable(
+                            "there is no key to judge it by".into(),
+                        )),
+                        Ok(Judged::Unverified(why)) => Err(RollbackVerdict::Unavailable(why)),
+                        Err(v) => Err(v),
+                    }
+                    .map_err(|v| named(&due.tenant, v))
+                })),
+                Err(v) => out.extend(page.iter().map(|d| Err(named(&d.tenant, v.clone())))),
+            }
+        }
+        for (due, out) in page.iter().zip(&out) {
+            match out {
+                Err(RollbackVerdict::Rollback(why)) => self.facts.rollback(why),
+                Err(RollbackVerdict::Unavailable(why)) => tracing::warn!(
+                    tenant = %due.tenant,
+                    reason = %why,
+                    "a tenant's chain could not be judged before its keys go in force: the \
+                     tenant has no keys and fails closed"
+                ),
+                Ok(()) => {}
+            }
         }
         out
     }
 
-    /// The keys a checkpoint of `chain` in the sink must verify under: the node's keys for the
-    /// default chain; for a tenant's chain, the keys the store holds for that chain alone
-    /// (plan PR 7), so a checkpoint signed by another tenant's key or by the platform key is
-    /// no reference for it.
-    fn keys_for(&self, chain: &ChainRef) -> CheckpointKeys {
-        match chain.tenant() {
-            None => self.keys.clone(),
-            Some(t) => attenuo_audit::AuditChainsIn::chain_trust(&*self.audit, t).uncapped_keys(),
-        }
+    /// The keys a checkpoint of the chain of `tenant` in the sink must verify under: the keys
+    /// the store holds for that chain alone (plan PR 7), so a checkpoint signed by another
+    /// tenant's key or by the platform key is no reference for it.
+    fn keys_for(&self, tenant: &TenantId) -> CheckpointKeys {
+        attenuo_audit::AuditChainsIn::chain_trust(&*self.audit, tenant).uncapped_keys()
     }
 
     /// A tenant chain the store holds no key for (a tenant whose key could not be read or was
     /// refused, one disabled or removed, or a chain of a tenant never registered here): no
     /// checkpoint of it can be told from one a writer to the sink planted, so it is not judged
     /// against the sink, required reference or not. It never passes as judged: a checkpoint of
-    /// it in the sink is logged and counted (`cluster_rollback_unjudged_total`), and the
-    /// tenant is held, since a chain with no key is signed by nothing and its tenant serves no
-    /// route; the chain is judged under its keys before they go in force
+    /// it in the sink (at `seq`) is logged and counted (`cluster_rollback_unjudged_total`), and
+    /// the tenant is held, since a chain with no key is signed by nothing and its tenant serves
+    /// no route; the chain is judged under its keys before they go in force
     /// ([`FullCheck::judge_tenant`]). Refusing the start or the takeover instead would let one
     /// tenant's unreadable key, a disabled tenant, or an object planted in the sink stop every
-    /// node. What the database holds of the chain is still checked on its own (its deliveries
-    /// and export cursors against its head).
-    fn pass_unjudged(&self, chain: &ChainRef, in_database: bool) -> Result<(), RollbackVerdict> {
-        if in_database {
-            self.judge_in_database(chain)?;
-        }
-        let tenant = chain.tenant().map(TenantId::as_str);
-        if let Some(Ok(Some(s))) = self.reference.as_ref().map(|r| r.newest_in(tenant, 0)) {
-            tracing::error!(
-                tenant = tenant.unwrap_or_default(),
-                seq = s.checkpoint.seq,
-                "the full rollback check could not judge a tenant's chain: this node holds no key \
-                 of it, so its checkpoint in the sink cannot be told from a planted object. The \
-                 tenant has no keys and fails closed; its chain is judged under its keys before \
-                 they go in force"
-            );
-            self.facts
-                .1
-                .rollback_unjudged
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(())
+    /// node. What the database holds of the chain was still checked on its own (its deliveries
+    /// against its head, [`judge_one`]).
+    fn passed_unjudged(&self, tenant: &TenantId, seq: Option<u64>) {
+        let Some(seq) = seq else { return };
+        tracing::error!(
+            tenant = %tenant,
+            seq,
+            "the full rollback check could not judge a tenant's chain: this node holds no key \
+             of it, so its checkpoint in the sink cannot be told from a planted object. The \
+             tenant has no keys and fails closed; its chain is judged under its keys before \
+             they go in force"
+        );
+        self.count_unjudged();
+    }
+
+    /// Count a tenant's chain that was not judged against the sink.
+    fn count_unjudged(&self) {
+        self.facts
+            .1
+            .rollback_unjudged
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Whether the database holds the platform chain: a row or an anchor of it. The listing of
     /// the tenant chains names no platform chain (`platform` is not a tenant name), so it is
     /// read from the store's tenancy facts.
-    fn platform_in_database(&self) -> Result<bool, attenuo_audit::AuditError> {
-        let facts = attenuo_audit::AuditTenancy::tenancy_facts(&*self.audit)?;
-        Ok(facts.platform_rows || facts.platform_anchor.is_some())
+    fn platform_in_database(&self) -> Result<bool, RollbackVerdict> {
+        attenuo_audit::AuditTenancy::tenancy_facts(&*self.audit)
+            .map(|f| f.platform_rows || f.platform_anchor.is_some())
+            .map_err(|e| {
+                RollbackVerdict::Unavailable(format!(
+                    "whether the database holds the platform chain could not be read: {e}"
+                ))
+            })
     }
 
     /// The platform chain's check: the default chain's rules, never a tenant's. With a key, as
@@ -717,9 +1050,9 @@ impl FullCheck {
     /// checkpoint of it, or the run fails: such a chain cannot be judged.
     fn judge_platform(
         &self,
-        chain: &ChainRef,
-        keys: &CheckpointKeys,
+        keys: CheckpointKeys,
         in_database: bool,
+        until: Instant,
     ) -> Result<(), RollbackVerdict> {
         if keys.is_empty() {
             if in_database {
@@ -728,8 +1061,12 @@ impl FullCheck {
                         .into(),
                 ));
             }
-            let tenant = chain.tenant().map(TenantId::as_str);
-            return match self.reference.as_ref().map(|r| r.newest_in(tenant, 0)) {
+            let platform = TenantId::platform();
+            return match self
+                .reference
+                .as_ref()
+                .map(|r| r.newest_in(Some(platform.as_str()), 0))
+            {
                 None | Some(Ok(None)) => Ok(()),
                 Some(Ok(Some(s))) => Err(RollbackVerdict::Unavailable(format!(
                     "the sink holds a checkpoint of the platform chain (seq {}), but the \
@@ -743,128 +1080,36 @@ impl FullCheck {
                 ))),
             };
         }
-        if let Some(why) = self.unverified(chain, keys) {
-            return Err(RollbackVerdict::Unavailable(why));
+        let page = [Due::new(TenantId::platform(), keys, in_database)];
+        for (due, seen) in page.iter().zip(self.read(&page, until)?) {
+            match judge_one(due, &seen, self.required)? {
+                Judged::Passed => {}
+                Judged::Unverified(why) => return Err(RollbackVerdict::Unavailable(why)),
+                Judged::NoKey(_) => {
+                    return Err(RollbackVerdict::Unavailable(
+                        "the platform chain has no key to judge it by".into(),
+                    ))
+                }
+            }
         }
-        if in_database {
-            return self.judge_chain(chain, keys).map(|_| ());
-        }
-        match self.judge_unborn(chain, keys) {
-            // Whether the database holds the chain was read before the sink. Another node may
-            // have written the chain's first record since, and its checkpoint reached the sink
-            // (the loader then read the key that node made): read it again, now that the sink
-            // was read, before a rollback is called. A checkpoint the sink held then was made
-            // after a record this read sees.
-            Err(RollbackVerdict::Rollback(why)) => match self.platform_in_database() {
-                Ok(true) => self.judge_chain(chain, keys).map(|_| ()),
-                Ok(false) => Err(RollbackVerdict::Rollback(why)),
-                Err(e) => Err(RollbackVerdict::Unavailable(format!(
-                    "whether the database holds the platform chain could not be read: {e}"
-                ))),
-            },
-            other => other,
-        }
+        Ok(())
     }
 
-    /// The part of the check that needs no reference: what the database holds of `chain` (its
-    /// recorded deliveries and its anchor) against its head ([`judge_within`]).
-    fn judge_in_database(&self, chain: &ChainRef) -> Result<(), RollbackVerdict> {
-        let view = self.audit.rollback_view_in(chain, None).map_err(|e| {
-            RollbackVerdict::Unavailable(format!("the database could not be read: {e}"))
-        })?;
-        judge_within(&view)
-    }
-
-    /// The check of a registered tenant whose chain the database does not hold, under `keys`
-    /// (not empty): a checkpoint of that chain in the sink that verifies means the chain was
-    /// born and the database lost it (a rollback); a sink that holds nothing for it passes.
-    fn judge_unborn(&self, chain: &ChainRef, keys: &CheckpointKeys) -> Result<(), RollbackVerdict> {
-        let tenant = chain.tenant().map(TenantId::as_str);
-        let read = match &self.reference {
-            None if !self.required => return Ok(()),
-            None => Err(
-                "no [audit.sink] can be read back (S3, or a webhook with reference_url)"
-                    .to_string(),
-            ),
-            Some(r) => r.newest_in(tenant, 0),
-        };
-        match read {
-            Ok(None) => Ok(()),
-            Ok(Some(s)) => match keys.verify_in(chain, &s.checkpoint) {
-                Ok(()) => Err(RollbackVerdict::Rollback(format!(
-                    "the database holds no such chain, but the sink holds its checkpoint at \
-                     seq {}: the database lost a chain that was attested outside it",
-                    s.checkpoint.seq
-                ))),
-                Err(why) if self.required => Err(RollbackVerdict::Unavailable(format!(
-                    "the newest checkpoint in the sink (seq {}) does not verify under a key \
-                     this node trusts: {why}",
-                    s.checkpoint.seq
-                ))),
-                Err(_) => Ok(()),
-            },
-            Err(why) if self.required => Err(RollbackVerdict::Unavailable(format!(
-                "the sink's newest checkpoint could not be read ({why}), and a rollback \
-                 reference is required"
-            ))),
-            Err(_) => Ok(()),
-        }
-    }
-
-    /// The check of one chain: the newest checkpoint of that chain in the sink, read from the
-    /// chain's own place there, against that chain's rows, checkpoints, anchor and deliveries.
-    fn judge_chain(
-        &self,
-        chain: &ChainRef,
-        keys: &CheckpointKeys,
-    ) -> Result<Option<u64>, RollbackVerdict> {
-        let tenant = chain.tenant().map(TenantId::as_str);
-        let hint = self.audit.delivered_through_in(chain).map_err(|e| {
+    /// The default chain's check: its newest checkpoint in the sink, under the node's keys,
+    /// against its rows, checkpoints, anchor, deliveries and the export cursors. Answers the
+    /// reference's seq.
+    fn judge_default(&self) -> Result<Option<u64>, RollbackVerdict> {
+        let hint = self.audit.delivered_through().map_err(|e| {
             RollbackVerdict::Unavailable(format!("the deliveries could not be read: {e}"))
         })?;
-        let view_of = |seq: Option<u64>| {
-            self.audit.rollback_view_in(chain, seq).map_err(|e| {
-                RollbackVerdict::Unavailable(format!("the database could not be read: {e}"))
-            })
-        };
-        let read: Result<Option<Reference>, String> = match &self.reference {
-            // None attested: only what the database holds is checked.
-            None if !self.required => {
-                judge_within(&view_of(None)?)?;
-                return Ok(None);
-            }
-            None => {
-                Err("no [audit.sink] can be read back (S3, or a webhook with reference_url)".into())
-            }
-            Some(r) => r.newest_in(tenant, hint.unwrap_or(0)).and_then(|shipped| {
-                shipped
-                    .map(|s| {
-                        // Whoever can write to the sink cannot make a reference: it must
-                        // verify under a key this node trusts, as a checkpoint of this chain.
-                        keys.verify_in(chain, &s.checkpoint).map_err(|why| {
-                            format!(
-                                "the newest checkpoint in the sink (seq {}) does not verify \
-                                 under a key this node trusts: {why}",
-                                s.checkpoint.seq
-                            )
-                        })?;
-                        Ok(Reference {
-                            seq: s.checkpoint.seq,
-                            head_hash: s.checkpoint.head_hash,
-                            signature: s.checkpoint.signature,
-                        })
-                    })
-                    .transpose()
-            }),
-        };
-        let seq = read.as_ref().ok().and_then(|r| r.as_ref().map(|r| r.seq));
-        let view = view_of(seq)?;
-        judge_reference(
-            &view,
-            read.as_ref().map(Option::as_ref).map_err(String::as_str),
-            self.required,
-        )?;
-        Ok(seq)
+        let answer = self.reference.as_ref().map(|r| r.newest(hint.unwrap_or(0)));
+        let newest = Newest::of(answer, &ChainRef::default_chain(), &self.keys);
+        let view = self
+            .audit
+            .rollback_view(newest.seq())
+            .map_err(|e| unread(&e))?;
+        newest.judge(&view, self.required)?;
+        Ok(newest.seq())
     }
 }
 
@@ -876,3 +1121,6 @@ fn named(t: &TenantId, v: RollbackVerdict) -> RollbackVerdict {
         RollbackVerdict::Unavailable(why) => RollbackVerdict::Unavailable(named(why)),
     }
 }
+
+#[cfg(test)]
+mod tests;

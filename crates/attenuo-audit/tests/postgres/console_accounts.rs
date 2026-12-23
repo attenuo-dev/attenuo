@@ -500,7 +500,6 @@ fn migration_22_adds_the_accounts_and_groups() {
         (done.version, done.migrated_from),
         (POSTGRES_SCHEMA_VERSION, Some(21))
     );
-    assert_eq!(done.version, 22);
     assert_eq!(files(), before, "a table was rewritten");
     for t in [
         "console_accounts",

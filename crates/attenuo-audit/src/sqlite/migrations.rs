@@ -48,7 +48,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 22;
+pub const SCHEMA_VERSION: u32 = 23;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -262,6 +262,13 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       gets `external_id` and `client_id` (null for a session made before); no \
                       row is rewritten",
         apply: v22_console_accounts,
+    },
+    Migration {
+        version: 23,
+        description: "an index of the records that retired a tenant's name or served it again \
+                      (`tenant_audit_names_idx`), as on Postgres, whose step also indexes the \
+                      deliveries of a chain (SQLite keeps no such table); no row is written",
+        apply: v23_names_index,
     },
 ];
 
@@ -1226,6 +1233,18 @@ fn v22_console_accounts(conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
+/// Migration 23: `tenant_audit_names_idx`, the records that retired a tenant's name or served
+/// it again ([`crate::names`]). Most chains have none, and a read of the last one went through
+/// the whole chain to find that out. An append of any other record does not touch the index.
+fn v23_names_index(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(
+        "CREATE INDEX tenant_audit_names_idx ON tenant_audit(tenant, tool, seq)
+             WHERE kind = 'admin' AND decision = 'allow'
+               AND tool IN ('tenant.retired', 'tenant.name_reused');",
+    )?;
+    Ok(())
+}
+
 /// The file's `min_reader_version` (`audit_meta`), read on `conn`: the record format gate of
 /// an append.
 ///
@@ -1276,7 +1295,8 @@ pub(super) fn check_reader_version(conn: &Connection, reader: u32) -> Result<(),
 #[cfg(any(test, feature = "testing"))]
 macro_rules! undo_console_accounts {
     () => {
-        "DROP TABLE console_scim_state; DROP TABLE console_group_members; \
+        "DROP INDEX tenant_audit_names_idx; \
+         DROP TABLE console_scim_state; DROP TABLE console_group_members; \
          DROP TABLE console_groups; DROP TABLE console_accounts; \
          DROP INDEX console_sessions_account_idx; \
          ALTER TABLE console_sessions DROP COLUMN client_id; \
@@ -1286,7 +1306,7 @@ macro_rules! undo_console_accounts {
 }
 
 /// Tests only (`testing` feature): SQL that takes a current file back to version 21, before
-/// migration 22: the account and group tables dropped with their rows, and the columns it added
+/// migration 22 (and 23, whose one index is dropped first): the account and group tables dropped with their rows, and the columns it added
 /// to the console tables. The other `undo_` SQL of this module, which go back further, do this
 /// first.
 #[cfg(any(test, feature = "testing"))]

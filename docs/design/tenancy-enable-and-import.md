@@ -1253,7 +1253,7 @@ Measured with the trigger's cap lifted, an optimized build, and the database on 
 
 ### 4.14 A start and a takeover with thousands of tenants (schema step of its own)
 
-**Status: proposed, not built.** With section 4.13 the record no longer limits the number of tenants. The time of a takeover does. This section says where the time goes and how the work stops growing with a wait for each tenant. Measured on commit `3d6204df`, an optimized build, Postgres 16.
+**Status: approved on 23 December 2026. The rollback check and the indexes are built, the rest is not** ("As built" and "The pull requests" below). With section 4.13 the record no longer limits the number of tenants. The time of a takeover does. This section says where the time goes and how the work stops growing with a wait for each tenant. Measured on commit `3d6204df`, an optimized build, Postgres 16.
 
 #### What it takes today
 
@@ -1277,6 +1277,19 @@ Where the 31 seconds with 200 tenants go:
 | The full rollback check (`rollback::FullCheck::judge`) | 9.4 s | For each tenant: two reads of the sink (`unverified`, then `judge_chain`), each with a new client and so a new TLS connection, and three transactions. An S3 sink needs two requests for each read |
 | The name guard of the tenants reload (`names::Guard::last_act`) | about 4 s | For each tenant two reads of its own chain, for the record that last retired its name or served it again |
 | Replay shares (`seed_from_store`) | 1.3 s | One transaction for each tenant |
+
+**The policies are not in this table, because the tenants measured had one short policy each.** The tenants reload builds every tenant's policy engine to check its files, one after another on one thread, whether or not a file changed (`Tenancy::scan`, `spec::load`). With a platform guard the guard reload before it does so once more for each tenant (`guard::check_tenant`). An optimized build, one thread, for one tenant:
+
+| Tools in the catalog | Policies | Time for one tenant |
+|---|---|---|
+| none | 1 | 1.5 ms |
+| 20 | 11 | 8 ms |
+| 100 | 11 | 13 ms |
+| 100 | 51 | 39 ms |
+| 100 | 201 | 155 ms |
+| 300 | 201 | 231 ms |
+
+So 1,500 tenants with 100 tools and 51 policies each use up the 60 seconds with that alone, and with a guard about 750. Reading and hashing the files of a tenant takes 0.04 ms.
 
 Some of it grows faster than the number of tenants:
 
@@ -1302,7 +1315,12 @@ What is checked does not change, and neither does the order of the takeover's st
 4. **Replay shares.** One statement, grouped by tenant.
 5. **Two indexes.**
    - `checkpoint_deliveries (chain, sink, kind, seq, id)`: 95 MB for 700,000 rows, made in about a second.
-   - `tenant_audit (tenant, seq)` for the rows with `kind = 'admin'` and one of the two tool names only. It is nearly empty, and an append of any other record does not touch it. Making it reads the table once.
+   - `tenant_audit (tenant, tool, seq)` for the rows with `kind = 'admin'` and one of the two tool names only. It is nearly empty, and an append of any other record does not touch it. Making it reads the table once.
+6. **The policies.** What is checked, and against what, stays as it is.
+   - An engine that was built from the same bytes is not built again. The outcome depends on the tenant's files, which its digest covers, on the tenant's name, on its `max_policy_bytes`, on the platform guard and on the platform's own config, which does not change while the process runs. When a tenant in force was loaded with all of these the same, the engine step of its load is known to pass. Every other check of the load runs as today, those that look at the clock too. A tenant that was refused is always checked again.
+   - The tenants that are left are checked on all the cores the process may use, and the results taken in name order.
+   - A standby loaded every tenant when it started, so its takeover builds engines only for the tenants whose files changed since, or for all of them when the guard changed. The guard reload hands what it found on to the tenants reload that follows, so a changed guard costs one pass and not two.
+   - The worst case stays: a new guard, or new files for every tenant, that a standby sees for the first time in its takeover. With four cores and 39 ms for each tenant, 2,000 tenants take about 20 seconds then; with 201 policies each it is about 80, which is over the limit. The operator guide should say to restart the standbys after such a change, one after another: a start has no such limit. A standby could also check changed files as it finds them, since it hashes them every few seconds for its report. That is not proposed now.
 
 **A row that does not verify.** Today a read goes on past rows that do not verify under the chain's keys. The shared read takes the newest row (for stored ceilings, up to 64 rows) of each chain. When that does not settle the chain, that chain alone is read as today. So a plant never changes the answer, only the time. A holder of the runtime password who plants a row for every tenant makes a takeover as slow as it is now. It can stop takeovers more simply already (section 4.13).
 
@@ -1323,8 +1341,9 @@ It should have a number of its own and not be part of the step of section 4.13. 
 - **In CI, on a long chain:** the name guard and the newest delivery use their index (`EXPLAIN` on a table with rows).
 - **In CI, once:** a start and a takeover with 2,000 tenants, each with a chain, inside the takeover's limit. An unoptimized build is about three times slower than the numbers above.
 - **By hand:** 5,000 tenants with the delay, and the numbers go in this section.
+- **The policies, by count:** the engines built in a takeover with no changed file are zero, with one changed file one, and with a changed guard one for each tenant.
 - **One rule, two ways:** for made-up sets of tenants (shared keys, keys that move between tenants, imported chains, ceilings, faults), giving the keys one by one and all at once ends in the same trust, the same signers and the same refusals.
-- Mutations, each failing a test: the second look before a rollback is left out; a sink answer is used for another chain; the map of keys is not changed after a key is taken; a row that does not verify settles its chain; a fault of a page counts for none of its chains; a chain past 64 ceilings is not read again; the name guard misses a retire in a long chain.
+- Mutations, each failing a test: the second look before a rollback is left out; a sink answer is used for another chain; the map of keys is not changed after a key is taken; a row that does not verify settles its chain; a fault of a page counts for none of its chains; a chain past 64 ceilings is not read again; the name guard misses a retire in a long chain; an engine is taken as built although the file, the guard or `max_policy_bytes` changed.
 
 The limit of 60 seconds stays. The supported number of tenants in the operator guide is the one the test runs at: 2,000.
 
@@ -1332,16 +1351,31 @@ The limit of 60 seconds stays. The supported number of tenants in the operator g
 
 - **Background work.** The timer that finds the chains to sign (`chains_checkpoint_if_new`) reads each tenant's newest checkpoint in turn, in one transaction that may last 10 seconds. With the database 1 ms away that is reached at several thousand tenants, and then no tenant's checkpoint is signed by the timer. Read from the code, not measured. The same page read fixes it, so it goes with the second pull request.
 - **Keys in Vault.** They are read 16 at a time and within 20 seconds in all, as today. A tenant whose key is late is held.
-- **SQLite.** A start does the same steps with no network. It gets the facts read once and the map of keys, through the same call.
+- **SQLite.** A start does the same steps with no network. It gets the facts read once and the map of keys, through the same call. Its name guard reads a long chain in the same way as on Postgres, so it gets the same index.
 
-#### Two pull requests
+#### As built: the rollback check and the indexes
+
+The schema step is number 23.
+
+- **Three indexes, not two.** An index that begins with `chain` does not serve the default chain, whose rows have no chain: Postgres takes no order from it under `chain IS NULL`, and reads and sorts all of its rows. So there are two partial indexes, `checkpoint_deliveries_chain_idx` for the tenants' rows and `checkpoint_deliveries_default_idx` for the default chain's. They replace `checkpoint_deliveries_newest_idx`.
+- **The step on a large store.** Measured on Postgres 16 with 10,000,000 rows of `tenant_audit` (13 GB) and 1,000,000 of `checkpoint_deliveries`: 11 seconds with nothing cached on a fast disk, 5 with the tables in memory, 9 without parallel workers. Writes to a table wait from the start of its index to the commit. The index of `tenant_audit` is made first, so the deliveries are locked for the last 2 to 3 seconds only.
+- **One client for each page of 256 chains,** not one for a run. Its connections are used again within the page.
+- **Bounds of the sink.** All tenants together have 30 seconds at a takeover, at a reconnect and when tenants are judged before they get keys, and 300 at a start. When that time is over the check could not be made, for every chain of the run. The default chain is read first, with the time limit of one request as before. A checkpoint read back may have 64 KiB.
+- **The second look** lists the chains once more, only when a chain that the database did not list has a verified checkpoint in the sink.
+- **A checkpoint in the sink that does not verify.** Before, such a chain was held at once. Now what the database alone records is looked at first, so a delivery above the head of that chain is a rollback and not only a reason to hold it.
+- **`judge_tenants`** judges the tenants that are about to get keys in the same pages. A reload that adds many tenants makes the same few statements.
+- **Tests:** `crates/attenuo-server/src/rollback/tests.rs` counts the statements and the reads of the sink with 20 and with 300 tenants. `crates/attenuo-audit/tests/postgres/many_chains.rs` compares the shared reads with the single ones, on chains with rows that do not verify and rows swapped between tenants.
+
+#### The pull requests
 
 | Pull request | Scope | Schema | Needs |
 |---|---|---|---|
-| Rollback check and name guard | Points 1, 3 and 5 | one step | the open change of the tenant names (`tenancy/names.rs`); else only `rollback.rs`, `sink/reference.rs`, `postgres/deliveries.rs` and the migration |
+| Rollback check | Points 1 and 5 | one step | nothing |
+| Name guard | Point 3 | none | the open change of the tenant names (`tenancy/names.rs`) |
+| Policies | Point 6 | none | nothing; `tenancy/mod.rs`, `tenancy/spec.rs`, `tenancy/guard.rs` |
 | Keys on the chains | Points 2 and 4, the timer, the 2,000-tenant test | none | the import and key checks, and section 4.13 |
 
-Both need a security review. Both must be in before a cluster is said to carry thousands of tenants.
+Each needs a security review. All must be in before a cluster is said to carry thousands of tenants.
 
 ## 5. Schema numbers and order
 

@@ -48,6 +48,7 @@ mod import;
 mod import_chains;
 mod lock_facts;
 mod locks;
+mod many_chains;
 mod migrate_tenant;
 mod names;
 mod notify_tenant;
@@ -565,26 +566,26 @@ fn the_migration_gate() {
     let a = &schema.admin;
     a.execute_batch(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
-         VALUES (23, 22, 'a later step this build can run on')",
+         VALUES (24, 23, 'a later step this build can run on')",
     )
     .unwrap();
     PostgresLeaseStore::open(&schema.config, &schema.fence).expect("compatible");
     a.execute_batch(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
-         VALUES (24, 24, 'a later step this build cannot run on')",
+         VALUES (25, 25, 'a later step this build cannot run on')",
     )
     .unwrap();
     let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
     assert!(
-        matches!(err, AuditError::SchemaTooNew { found: 24, .. }),
+        matches!(err, AuditError::SchemaTooNew { found: 25, .. }),
         "{err:?}"
     );
     let err = PostgresLeaseStore::migrate(&schema.config).unwrap_err();
     assert!(matches!(err, AuditError::SchemaTooNew { .. }), "{err:?}");
-    a.execute_batch("DELETE FROM schema_migrations WHERE version >= 22")
+    a.execute_batch("DELETE FROM schema_migrations WHERE version >= 23")
         .unwrap();
     let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
-    assert!(err.to_string().contains("version 21"), "{err}");
+    assert!(err.to_string().contains("version 22"), "{err}");
 }
 
 /// A wrong password is refused without the password in the error, its `Debug` output, or the
