@@ -3067,6 +3067,13 @@ pub async fn reload_agents(
                 .to_string(),
         );
     }
+    if in_file.pkcs11 != in_force.pkcs11 {
+        warnings.push(
+            "the file's [issuer.pkcs11] differs from the one in force: run a keys reload \
+             (POST /admin/keys/reload, attenuo admin key reload) to apply it"
+                .to_string(),
+        );
+    }
     for w in warnings.iter().chain(&restart_warnings) {
         tracing::warn!(warning = ?w, "agents reload");
     }

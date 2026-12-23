@@ -37,21 +37,17 @@ use base64::Engine as _;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use super::core::{self, Backend, Link, Signer, Words, BACKOFF_MAX_MS, LOG_TARGET, MAX_WAIT_MS};
-use super::limiter::{Limiter, SystemTime, MIN_RATE};
+use super::core::{Backend, Link, Signer, Words, LOG_TARGET};
+use super::limiter::{Limiter, SystemTime};
+use super::limits;
 use super::pins::{self, pin, Listing, PinRefusal, Pinned, Wanted};
 use crate::config::{VaultKeyVersion, VaultSignerSection};
 use crate::metrics::Metrics;
 
 /// [`attenuo_token::ExternalSigner::backend`] of this signer.
-const BACKEND: &str = "vault";
-
-/// Most `max_attempts`.
-const MAX_ATTEMPTS: u32 = 5;
-/// Most `expected_kids`.
-const MAX_EXPECTED_KIDS: usize = 64;
+pub(super) const BACKEND: &str = "vault";
 /// The config section, for messages.
-const SECTION: &str = "[issuer.vault]";
+pub(super) const SECTION: &str = "[issuer.vault]";
 /// What crosses the connection to Vault beside the token, for messages.
 const CARRIES: &str = "every signature";
 
@@ -66,8 +62,8 @@ const CARRIES: &str = "every signature";
 /// of base64url), a repeated one, or more than 64; an empty or ill-formed `namespace`; neither
 /// or both of `token_env` and `token_path`, or a `token_env` that is not a variable's name
 /// (not quoted); `timeout_ms` 0; `max_attempts` outside 1 to 5; a longest wait
-/// ([`max_wait`]) above [`MAX_WAIT_MS`]; and a `max_signatures_per_second` below
-/// [`MIN_RATE`].
+/// above the core's bound; and a `max_signatures_per_second` below the limiter's least
+/// ([`super::limits`]).
 pub(crate) fn check(c: &VaultSignerSection) -> anyhow::Result<()> {
     let at = SECTION;
     check_address(at, CARRIES, &c.address)?;
@@ -76,24 +72,7 @@ pub(crate) fn check(c: &VaultSignerSection) -> anyhow::Result<()> {
     if c.key_version == VaultKeyVersion::Number(0) {
         anyhow::bail!("{at} key_version starts at 1; write \"latest\" to sign with the latest");
     }
-    if c.expected_kids.len() > MAX_EXPECTED_KIDS {
-        anyhow::bail!("{at} expected_kids lists more than {MAX_EXPECTED_KIDS} kids");
-    }
-    for (i, kid) in c.expected_kids.iter().enumerate() {
-        let kid_ok = kid.len() == 22
-            && kid
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-        if !kid_ok {
-            anyhow::bail!(
-                "{at} expected_kids[{i}] is not a kid: 22 characters of base64url, as the JWKS \
-                 and the startup log show it"
-            );
-        }
-        if c.expected_kids[..i].contains(kid) {
-            anyhow::bail!("{at} expected_kids lists `{kid}` twice");
-        }
-    }
+    limits::check_expected_kids(at, &c.expected_kids)?;
     if let Some(ns) = &c.namespace {
         check_namespace(at, ns)?;
     }
@@ -115,39 +94,9 @@ pub(crate) fn check(c: &VaultSignerSection) -> anyhow::Result<()> {
         }
         _ => {}
     }
-    if c.timeout_ms == 0 {
-        anyhow::bail!("{at} timeout_ms must be at least 1");
-    }
-    if c.max_attempts == 0 || c.max_attempts > MAX_ATTEMPTS {
-        anyhow::bail!("{at} max_attempts must be 1 to {MAX_ATTEMPTS}");
-    }
-    let wait = max_wait(c);
-    if wait > Duration::from_millis(MAX_WAIT_MS) {
-        anyhow::bail!(
-            "{at}: one signature could wait {} ms (timeout_ms {} x max_attempts {}, plus up to \
-             {BACKOFF_MAX_MS} ms between attempts), more than {MAX_WAIT_MS} ms. An audit \
-             checkpoint is signed while the audit writer holds the database's write lock, and \
-             other writers (a lease revocation) wait for it up to the 5 s SQLite busy timeout; \
-             lower timeout_ms or max_attempts",
-            wait.as_millis(),
-            c.timeout_ms,
-            c.max_attempts
-        );
-    }
-    if let Some(rate) = c.max_signatures_per_second.filter(|r| *r < MIN_RATE) {
-        anyhow::bail!(
-            "{at} max_signatures_per_second is {rate}; it must be at least {MIN_RATE}, or be \
-             left out for no limit. Two a second are kept for the audit log, and a start alone \
-             signs three messages at once"
-        );
-    }
+    limits::check_wait(at, c.timeout_ms, c.max_attempts)?;
+    limits::check_rate(at, c.max_signatures_per_second)?;
     Ok(())
-}
-
-/// The longest one signature of `c` waits: every attempt's `timeout_ms` and the longest pause
-/// between attempts.
-pub(crate) fn max_wait(c: &VaultSignerSection) -> Duration {
-    core::max_wait(c.timeout_ms, c.max_attempts)
 }
 
 /// Where the Vault token comes from (the path only, never the token).
@@ -640,9 +589,15 @@ fn parse_signature(v: &Value, version: u64) -> Result<Vec<u8>, SignerError> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::core::backoff;
+    use super::super::core::{self, backoff, MAX_WAIT_MS};
+    use super::super::limiter::MIN_RATE;
     use super::*;
     use serde_json::json;
+
+    /// The longest one signature of `c` waits.
+    fn max_wait(c: &VaultSignerSection) -> Duration {
+        core::max_wait(c.timeout_ms, c.max_attempts)
+    }
 
     fn section() -> VaultSignerSection {
         let mut c = VaultSignerSection::new("https://vault.example:8200", "attenuo-issuer");

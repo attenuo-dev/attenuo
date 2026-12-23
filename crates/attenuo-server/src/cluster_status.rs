@@ -158,9 +158,9 @@ pub const NONE: &str = "none";
 /// drift.
 pub const UNREADABLE: &str = "unreadable";
 
-/// The digest of a set this node did not read (the keys of `[issuer.vault]` and of
-/// `[tenancy.vault]`, between takeovers: reading them connects to Vault; a tenant's key files
-/// a report did not read in time).
+/// The digest of a set this node did not read (the keys of `[issuer.vault]`, `[issuer.pkcs11]`
+/// and `[tenancy.vault]`, between takeovers: reading them connects to the key service; a
+/// tenant's key files a report did not read in time).
 pub const UNCHECKED: &str = "unchecked";
 
 /// The digests of the file sets, by set.
@@ -754,8 +754,8 @@ impl OnDisk {
 
 /// Read this node's files as the reloads do, and put nothing in force. A set the server
 /// cannot reload (no config file, no `policy.policies_path`, no `[server.tls]`) has its
-/// digest in memory: nothing can change it. The keys of an `[issuer.vault]` are
-/// [`UNCHECKED`] (reading them connects to Vault).
+/// digest in memory: nothing can change it. The keys of an `[issuer.vault]` or an
+/// `[issuer.pkcs11]` are [`UNCHECKED`] (reading them connects to Vault or to the HSM).
 ///
 /// # Errors
 ///
@@ -778,8 +778,10 @@ pub(crate) async fn on_disk(state: &Arc<AppState>) -> Result<OnDisk, String> {
             .map_err(|e| format!("keys: {e:#}"))?;
         // Keys: as the keys reload reads them.
         let current = tenant.keys();
-        let issuer = match (&file.issuer.vault, &file.issuer.private_key_pem_path) {
-            // Reading the keys of a Vault issuer connects to Vault: not between takeovers.
+        let external = crate::external_signer::ExternalKey::of(&file.issuer);
+        let issuer = match (external, &file.issuer.private_key_pem_path) {
+            // Reading the keys of a Vault issuer connects to Vault: not between takeovers. Nor
+            // does it open the sessions of an HSM.
             (Some(_), _) => None,
             (None, Some(signing)) => Some(
                 crate::issuer_keys::read_key_files(

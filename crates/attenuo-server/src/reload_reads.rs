@@ -19,7 +19,9 @@ pub(crate) const READ_LIMIT: Duration = Duration::from_secs(10);
 
 /// The longest a keys reload waits for `[issuer.vault]` (its CA and token files, the key's
 /// versions and the self-test; Vault's requests have limits of their own, which end sooner),
-/// and an agents reload for the check of its lists, which reads every CA and CRL file they name.
+/// or for `[issuer.pkcs11]` (its module, the login, the key and the self-test, each with a
+/// limit of its own, 20 s together), and an agents reload for the check of its lists, which reads
+/// every CA and CRL file they name.
 pub(crate) const CHECK_LIMIT: Duration = Duration::from_secs(20);
 
 /// How many reads of one file may be under way at once, those no reload waits for any more

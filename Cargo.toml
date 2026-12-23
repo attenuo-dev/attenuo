@@ -93,6 +93,9 @@ socket2 = { version = "0.6", features = ["all"] }
 # server's own listeners (attenuo-server `tenancy::egress`). `link-local` keeps the link-local
 # addresses in the list, so they count as this host's too.
 if-addrs = { version = "0.16", features = ["link-local"] }
+# PKCS#11 calls, with the `pkcs11` feature of attenuo-server alone (`[issuer.pkcs11]`,
+# ADR-0041). It loads the vendor's library with `libloading`.
+cryptoki = { version = "0.12.1", default-features = false }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 clap = { version = "4", features = ["derive"] }
 toml = "1"

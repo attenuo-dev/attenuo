@@ -1,0 +1,202 @@
+//! `[issuer.pkcs11]` (ADR-0041): the issuer's Ed25519 key held by a hardware security module,
+//! reached through the vendor's PKCS#11 module.
+//!
+//! The module is code of the vendor that runs in this process. It is opened once, checked and
+//! hashed through that descriptor and loaded from it (`module`), so the file that was
+//! checked is the file that runs. It is loaded once per process and never unloaded.
+//!
+//! Every call into it blocks, and a module can hang for ever. So the calls run on threads of
+//! their own, each with a session of its own, in a bounded number (`workers`); a call that does
+//! not answer in time is given up, and its thread is counted until it comes back.
+//!
+//! A token locks after a few wrong PINs. One login at a time is tried for a token, and a PIN
+//! the token refused is not tried again (`login`).
+//!
+//! The module is not trusted to say which key is the issuer's. The key's attributes and its
+//! public key are read and held to rules (`key`), the public key's `kid` must be in
+//! `expected_kids`, and the core checks every signature under it.
+//!
+//! All of that needs Linux and the cargo feature `pkcs11`. This file is in every build: the
+//! config section is known, and refused with what to do about it.
+
+#[cfg(feature = "pkcs11")]
+mod platform;
+
+#[cfg(all(feature = "pkcs11", target_os = "linux"))]
+mod check;
+#[cfg(all(feature = "pkcs11", target_os = "linux"))]
+mod fault;
+#[cfg(all(feature = "pkcs11", target_os = "linux"))]
+mod hsm;
+#[cfg(all(feature = "pkcs11", target_os = "linux"))]
+mod key;
+#[cfg(all(feature = "pkcs11", target_os = "linux"))]
+mod login;
+#[cfg(all(feature = "pkcs11", target_os = "linux"))]
+mod module;
+#[cfg(all(feature = "pkcs11", target_os = "linux"))]
+mod token;
+#[cfg(all(feature = "pkcs11", target_os = "linux"))]
+mod workers;
+
+#[cfg(all(test, feature = "pkcs11", target_os = "linux"))]
+mod fake;
+
+use std::sync::Arc;
+
+use attenuo_token::{Issuer, IssuerConfig};
+
+use crate::config::{IssuerSection, Pkcs11SignerSection};
+use crate::metrics::Metrics;
+
+/// [`attenuo_token::ExternalSigner::backend`] of this signer.
+pub(crate) const BACKEND: &str = "pkcs11";
+/// The config section, for messages.
+pub(crate) const SECTION: &str = "[issuer.pkcs11]";
+
+/// With `[issuer.pkcs11]`, no other source of the signing key may be set.
+///
+/// # Errors
+///
+/// When `private_key_pem_path` or `[issuer.vault]` is set too.
+pub(crate) fn check_only_source(issuer: &IssuerSection) -> anyhow::Result<()> {
+    if issuer.pkcs11.is_none() {
+        return Ok(());
+    }
+    if issuer.vault.is_some() {
+        anyhow::bail!(
+            "[issuer] has both [issuer.vault] and {SECTION}: the signing key is held by Vault or \
+             by an HSM, not by both. Remove one of them, and list the public file of the key \
+             that is no longer used in previous_key_paths so that tokens it signed keep \
+             verifying"
+        );
+    }
+    if issuer.private_key_pem_path.is_some() {
+        anyhow::bail!(
+            "[issuer] sets both private_key_pem_path and {SECTION}: the signing key is either in \
+             a file or held by an HSM. To move from the file to the HSM, remove \
+             private_key_pem_path and list the file in previous_key_paths so that tokens it \
+             signed keep verifying"
+        );
+    }
+    Ok(())
+}
+
+/// `[issuer.pkcs11]` is for a server with one tenant.
+///
+/// # Errors
+///
+/// When it is set and tenancy is on: the tenants' keys cannot be in the HSM yet, and the rate
+/// limit is not shared between tenants.
+pub(crate) fn check_tenancy(issuer: &IssuerSection, tenancy: bool) -> anyhow::Result<()> {
+    if tenancy && issuer.pkcs11.is_some() {
+        anyhow::bail!(
+            "{SECTION} is not supported with [tenancy] enabled = true yet: there is no \
+             [tenancy.pkcs11] for the tenants' keys, and the HSM's sessions and rate limit are \
+             not shared between tenants. Turn tenancy off, or use another source for the \
+             signing key"
+        );
+    }
+    Ok(())
+}
+
+/// The issuer whose key the HSM of `c` holds. Blocking.
+///
+/// # Errors
+///
+/// As [`hsm::connect`], and when the self-test fails.
+#[cfg(all(feature = "pkcs11", target_os = "linux"))]
+pub(super) fn issuer(
+    config: IssuerConfig,
+    c: &Pkcs11SignerSection,
+    metrics: &Arc<Metrics>,
+) -> anyhow::Result<Issuer> {
+    let signer = hsm::connect(c, Some(Arc::clone(metrics)))?;
+    // The version is the key's CKA_ID, which the label does not hold.
+    let named = |label: &str, id: &String| format!("{label} (id {id})");
+    crate::state::issuer_of_signer(config, signer, SECTION, "an HSM", named)
+}
+
+/// `[issuer.pkcs11]` in a build that cannot use it: refused.
+#[cfg(not(all(feature = "pkcs11", target_os = "linux")))]
+pub(super) fn issuer(
+    _config: IssuerConfig,
+    _c: &Pkcs11SignerSection,
+    _metrics: &Arc<Metrics>,
+) -> anyhow::Result<Issuer> {
+    anyhow::bail!(
+        "{SECTION} needs a server built with the `pkcs11` feature. The release binaries and the \
+         image do not have it: build your own on Linux with `cargo build --release --locked -p \
+         attenuo-server --features pkcs11` (the deploying guide says how)"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    /// The section with every key that has no default.
+    pub(super) const SECTION_TOML: &str = "[issuer.pkcs11]\nmodule_path = \"/usr/lib/hsm.so\"\n\
+        module_sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n\
+        slot_label = \"attenuo\"\nkey_label = \"issuer\"\nmechanism = \"eddsa\"\n\
+        token_signing = \"direct\"\npin_path = \"pin\"\nexpected_kids = []\n";
+
+    fn issuer_section(before: &str, after: &str) -> IssuerSection {
+        let text = format!("[issuer]\n{before}\n{SECTION_TOML}\n{after}");
+        Config::from_toml(&text).unwrap().issuer
+    }
+
+    /// One source of the key: with the HSM's section, neither a file nor Vault.
+    #[test]
+    fn the_hsm_is_the_only_source_of_the_key() {
+        crate::state::check_key_source(&issuer_section("", "")).unwrap();
+        let file = issuer_section("private_key_pem_path = \"a.pem\"", "");
+        let e = crate::state::check_key_source(&file)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("both private_key_pem_path and [issuer.pkcs11]"));
+        let vault = issuer_section(
+            "",
+            "[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\nkey_version = 1\n\
+             expected_kids = []\n",
+        );
+        let e = crate::state::check_key_source(&vault)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("both [issuer.vault] and [issuer.pkcs11]"), "{e}");
+    }
+
+    /// Not with tenancy on, and nothing to refuse without the section.
+    #[test]
+    fn not_with_tenancy() {
+        let hsm = issuer_section("", "");
+        check_tenancy(&hsm, false).unwrap();
+        let e = check_tenancy(&hsm, true).unwrap_err().to_string();
+        assert!(e.contains("not supported with [tenancy] enabled"), "{e}");
+        check_tenancy(&IssuerSection::default(), true).unwrap();
+    }
+
+    /// Each external signer's messages name its own section.
+    #[test]
+    fn a_message_names_the_section_in_use() {
+        use super::super::{section_of, ExternalKey};
+        assert_eq!(section_of(Some("vault")), "[issuer.vault]");
+        assert_eq!(section_of(Some("pkcs11")), "[issuer.pkcs11]");
+        assert_eq!(section_of(None), "[issuer]");
+        let hsm = ExternalKey::of(&issuer_section("", "")).unwrap();
+        assert_eq!(hsm.section(), "[issuer.pkcs11]");
+        assert!(ExternalKey::of(&IssuerSection::default()).is_none());
+    }
+
+    /// A build without the feature knows the section and says what to build.
+    #[cfg(not(feature = "pkcs11"))]
+    #[test]
+    fn a_build_without_the_feature_says_which_one_is_missing() {
+        let config = Config::from_toml(SECTION_TOML).unwrap();
+        let e = crate::state::AppState::from_config(&config).err().unwrap();
+        let e = format!("{e:#}");
+        assert!(e.contains("built with the `pkcs11` feature"), "{e}");
+        assert!(e.contains("--features pkcs11"), "{e}");
+    }
+}

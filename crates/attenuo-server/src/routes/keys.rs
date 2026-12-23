@@ -16,6 +16,7 @@ use super::admin::{audited_refusal, audited_refusal_with, IDENTITY_SECTIONS};
 use super::extract::Body;
 use super::Slack;
 use crate::error::ApiError;
+use crate::external_signer::ExternalKey;
 use crate::issuer_keys::{IssuerKeys, KeyFileError, KeyPaths};
 use crate::operators::AdminIdentity;
 use crate::reload_reads::{of_file, CHECK_LIMIT, READ_LIMIT};
@@ -27,7 +28,7 @@ const TOOL: &str = "admin.keys.reload";
 
 /// What the new signing key is read from, the external signer already connected.
 enum Signing {
-    /// The issuer of `[issuer.vault]`.
+    /// The issuer whose key `[issuer.vault]` or `[issuer.pkcs11]` holds.
     External(Box<attenuo_token::Issuer>),
     /// `[issuer] private_key_pem_path`, with the settings in force.
     File(attenuo_token::IssuerConfig, std::path::PathBuf),
@@ -63,10 +64,10 @@ pub(crate) fn drop_flags_need_record(who: &AdminIdentity, drop_flag: bool) -> bo
     matches!(who.scope, crate::operators::AdminScope::Tenant(_)) && drop_flag
 }
 
-/// `POST /admin/keys/reload`: re-read `[issuer] private_key_pem_path` (or `[issuer.vault]`)
-/// and `previous_key_paths` from the config file the server was started with (the paths as the
-/// file on disk gives them now), read those key files (or connect to Vault again, read the
-/// key's versions and run the self-test), and put the new signing key and the new verifying
+/// `POST /admin/keys/reload`: re-read `[issuer] private_key_pem_path` (or `[issuer.vault]`
+/// or `[issuer.pkcs11]`) and `previous_key_paths` from the config file the server was started
+/// with (the paths as the file on disk gives them now), read those key files (or connect to
+/// Vault or the HSM again, read the key and run the self-test), and put the new signing key and the new verifying
 /// keys in force in one step. Tokens signed by a key that is still among the
 /// verifying keys keep verifying; new tokens, approval tokens, audit checkpoints and prune
 /// anchors are signed with the new key; the JWKS lists the new set. The other settings of
@@ -86,8 +87,9 @@ pub(crate) fn drop_flags_need_record(who: &AdminIdentity, drop_flag: bool) -> bo
 /// from a config file; 500 `config_unreadable` when the file cannot be read (the cause is in
 /// the log); 400 `invalid_request` for a body that is not the expected JSON; 422
 /// `keys_config_invalid` when the file does not parse as the server's config, sets no
-/// `[issuer] private_key_pem_path` and no `[issuer.vault]` (a reload never generates a key),
-/// or sets both; 422 `keys_signer_failed` when `[issuer.vault]` cannot be used; 422
+/// `[issuer] private_key_pem_path`, no `[issuer.vault]` and no `[issuer.pkcs11]` (a reload never
+/// generates a key), or sets more than one; 422 `keys_signer_failed` when `[issuer.vault]` or
+/// `[issuer.pkcs11]` cannot be used; 422
 /// `config_file_mismatch` without `allow_mismatch`; 422 `key_file_unreadable`,
 /// `key_file_invalid` or `key_duplicate` for a key file that cannot be read (the reads have a
 /// time limit of 10 s), holds no Ed25519
@@ -148,7 +150,12 @@ pub async fn reload_keys(
         };
     let tenants_use_vault = state.tenancy().is_some_and(|t| t.key_source().is_vault());
     let limit = crate::config::check_signature_limit(tenants_use_vault, file.issuer.vault.as_ref());
-    if let Err(e) = crate::state::check_key_source(&file.issuer).and(limit) {
+    let tenancy =
+        crate::external_signer::pkcs11::check_tenancy(&file.issuer, state.tenancy().is_some());
+    if let Err(e) = crate::state::check_key_source(&file.issuer)
+        .and(limit)
+        .and(tenancy)
+    {
         let refusal = ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "keys_config_invalid",
@@ -156,8 +163,9 @@ pub async fn reload_keys(
         );
         return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
     }
-    let source = match (&file.issuer.vault, &file.issuer.private_key_pem_path) {
-        (Some(vault), _) => Source::Vault(Box::new(vault.clone())),
+    let external = ExternalKey::of(&file.issuer);
+    let source = match (external, &file.issuer.private_key_pem_path) {
+        (Some(key), _) => Source::External(key),
         (None, Some(path)) => Source::File(path.clone()),
         (None, None) => {
             let refusal = ApiError::new(
@@ -165,8 +173,8 @@ pub async fn reload_keys(
                 "keys_config_invalid",
                 format!(
                     "the file sets no [issuer] private_key_pem_path: a reload reads the signing key \
-                     from a file and never generates one (or from Vault, with [issuer.vault]); \
-                     {unchanged}"
+                     from a file and never generates one (or from Vault, with [issuer.vault], or \
+                     from an HSM, with [issuer.pkcs11]); {unchanged}"
                 ),
             );
             return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
@@ -211,21 +219,20 @@ pub async fn reload_keys(
     // The `iss`, `aud` and lifetimes in force: only the keys change.
     let config = current.issuer.config().clone();
     let signing = match source {
-        Source::Vault(vault) => {
-            // Connecting and the self-test wait on Vault: off the async workers.
+        Source::External(key) => {
+            let section = key.section();
+            // Connecting and the self-test wait on Vault or the HSM: off the async workers.
             let connecting = std::sync::Arc::clone(&state);
             let connected = state
                 .reload_reads
-                .within(&of_file("[issuer.vault]", &text), CHECK_LIMIT, async move {
+                .within(&of_file(section, &text), CHECK_LIMIT, async move {
                     connecting
-                        .blocking(move |s| {
-                            crate::state::external_issuer(config, &vault, &s.metrics)
-                        })
+                        .blocking(move |s| key.issuer(config, &s.metrics))
                         .await
                         .map_err(|e| format!("{e:#}"))
                 })
                 .await
-                .map_err(|e| format!("connecting to [issuer.vault]: {e}"))
+                .map_err(|e| format!("connecting to {section}: {e}"))
                 .and_then(|connected| connected);
             match connected {
                 Ok(issuer) => Signing::External(Box::new(issuer)),
@@ -400,9 +407,9 @@ pub async fn reload_keys(
             backquoted(&dropped_audit)
         ));
     }
-    // An issuer held by Vault was connected again for this reload: a new token file, CA file,
-    // address or timeout is in the new client, so it goes in force even when the keys are the
-    // same.
+    // An issuer held by Vault or an HSM was connected again for this reload: a new token file,
+    // CA file, PIN file, address or timeout is in the new client, so it goes in force even when
+    // the keys are the same.
     let reconnected = new.issuer.signer_backend().is_some();
     let other_paths = new.paths() != current.paths();
     // Whether the reload put anything in force: one that did not uses no checkpoint slack.
@@ -649,8 +656,8 @@ pub(crate) fn platform_tenant_only(tenant: &attenuo_core::TenantId) -> Result<()
 
 /// Where a reload takes the signing key from.
 enum Source {
-    /// `[issuer.vault]`.
-    Vault(Box<crate::config::VaultSignerSection>),
+    /// `[issuer.vault]` or `[issuer.pkcs11]`.
+    External(ExternalKey),
     /// `[issuer] private_key_pem_path`.
     File(std::path::PathBuf),
 }

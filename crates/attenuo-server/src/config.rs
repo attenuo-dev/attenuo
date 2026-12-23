@@ -21,6 +21,7 @@ use serde_json::Value;
 mod console_oidc;
 mod encryption;
 mod overrides;
+mod pkcs11;
 mod store;
 mod tenancy;
 
@@ -33,6 +34,7 @@ pub use encryption::{
     DEFAULT_INDEX_KEY_MAX_AGE_SECONDS, DEK_MAX_AGE_RANGE, INDEX_KEY_MAX_AGE_RANGE, MIN_CACHED_KEYS,
 };
 pub use overrides::{EnvOverride, OVERRIDE_PREFIX};
+pub use pkcs11::{Pkcs11Mechanism, Pkcs11SignerSection, TokenSigning};
 pub use store::{
     StoreBackend, StoreReplication, StoreRollbackReference, StoreSection, StoreTls,
     MAX_LEADER_TTL_SECONDS, MAX_POOL_SIZE, MAX_TIMEOUT_MS, START_SKEW_FACTOR,
@@ -986,6 +988,10 @@ pub struct IssuerSection {
     /// this host (ADR-0035). Exclusive with `private_key_pem_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<VaultSignerSection>,
+    /// `[issuer.pkcs11]`: the signing key is held by an HSM, reached through its PKCS#11 module
+    /// (ADR-0041). Exclusive with `private_key_pem_path` and `[issuer.vault]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pkcs11: Option<Pkcs11SignerSection>,
 }
 
 /// `[issuer.vault]`: sign with an Ed25519 key of HashiCorp Vault's Transit secrets engine
@@ -1182,6 +1188,7 @@ impl Default for IssuerSection {
             private_key_pem_path: None,
             previous_key_paths: Vec::new(),
             vault: None,
+            pkcs11: None,
         }
     }
 }
@@ -4539,9 +4546,10 @@ fn toml_place(text: &str, at: usize) -> String {
 
 /// A digest of each top-level section of a config, but `[[agents]]`, `[[peps]]`,
 /// `[[admin.operators]]` and the keys of `[issuer]` (`private_key_pem_path`,
-/// `previous_key_paths`, `[issuer.vault]`), which have reloads of their own: what `POST /admin/agents/reload`
-/// and `POST /admin/keys/reload` compare the file with, to say which sections differ from the
-/// ones in force and so need a restart. Only digests are kept, no value of the config.
+/// `previous_key_paths`, `[issuer.vault]`, `[issuer.pkcs11]`), which have reloads of their own:
+/// what `POST /admin/agents/reload` and `POST /admin/keys/reload` compare the file with, to say
+/// which sections differ from the ones in force and so need a restart. Only digests are kept,
+/// no value of the config.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct SectionDigests(BTreeMap<String, [u8; 32]>);
 
@@ -4602,6 +4610,7 @@ impl Config {
                     issuer.remove("private_key_pem_path");
                     issuer.remove("previous_key_paths");
                     issuer.remove("vault");
+                    issuer.remove("pkcs11");
                 }
             }
             let name = if v.is_array() {

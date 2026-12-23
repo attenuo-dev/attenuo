@@ -674,7 +674,7 @@ pub(crate) fn read_file(path: &Path, max: u64, secret: bool) -> Result<Vec<u8>, 
 
 /// Open `path` for reading without blocking on a FIFO or a device: on Unix with
 /// `O_NONBLOCK`, which a regular file ignores.
-fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

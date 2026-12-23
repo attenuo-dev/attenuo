@@ -17,6 +17,9 @@
 //! reads the key's versions (the latest, unless `key_version` pins one), checks that it signs,
 //! and puts it in force the same way. Every version Vault lists stays a verifying key, so a
 //! rotation in Vault followed by a reload keeps the tokens of the earlier versions verifying.
+//! With `[issuer.pkcs11]` (ADR-0041) an HSM holds it: a reload opens new sessions, finds the
+//! key again and checks that it signs. An HSM has no versions, so a rotation there is another
+//! key, and the old one's public file goes in `previous_key_paths`.
 //!
 //! Two uses of the startup private key do not follow, until a restart: the key of the DPoP
 //! nonces (`[token] dpop_nonce`) and of the subject digests (`[telemetry]`,
@@ -67,6 +70,8 @@ pub struct KeyPaths {
     pub previous: Vec<PathBuf>,
     /// `[issuer.vault]`, when Vault holds the signing key (ADR-0035).
     pub vault: Option<crate::config::VaultSignerSection>,
+    /// `[issuer.pkcs11]`, when an HSM holds the signing key (ADR-0041).
+    pub pkcs11: Option<crate::config::Pkcs11SignerSection>,
 }
 
 impl KeyPaths {
@@ -76,6 +81,7 @@ impl KeyPaths {
             signing: config.private_key_pem_path.clone(),
             previous: config.previous_key_paths.clone(),
             vault: config.vault.clone(),
+            pkcs11: config.pkcs11.clone(),
         }
     }
 }

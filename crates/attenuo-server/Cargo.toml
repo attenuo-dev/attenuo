@@ -40,6 +40,10 @@ testing = []
 # "postgres"`. Off in a default build (which refuses that config); the release binaries and
 # the image are built with it.
 postgres = ["attenuo-audit/postgres"]
+# `[issuer.pkcs11]`: the issuer key in an HSM, through the vendor's PKCS#11 module (ADR-0041).
+# Linux only, and not for a static build, which cannot load a library. Off everywhere, the
+# release binaries and the image included: it loads code of the vendor into the server.
+pkcs11 = ["dep:cryptoki"]
 
 [dependencies]
 attenuo-core = { workspace = true }
@@ -99,6 +103,10 @@ if-addrs = { workspace = true }
 # (`src/tls.rs`). Already in the lock file through tempfile and the other workspace crates.
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process"] }
+
+# The PKCS#11 calls of `[issuer.pkcs11]`, with the `pkcs11` feature alone.
+[target.'cfg(target_os = "linux")'.dependencies]
+cryptoki = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
