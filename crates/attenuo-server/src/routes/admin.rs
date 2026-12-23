@@ -27,7 +27,7 @@ use time::OffsetDateTime;
 use super::extract::{param, Body, Path, Query};
 use super::page;
 use super::{audit_admin, bearer_of, record_revocation, Slack, REASON_ADMIN_ACTION};
-use crate::error::ApiError;
+use crate::error::{revocation_by_user_failed, ApiError};
 use crate::metrics::{AdminAuthFailure, RefundSource};
 use crate::notify::LeaseRevocation;
 use crate::operators::{
@@ -428,7 +428,8 @@ fn roles_shown(
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RevokeBody {
-    /// Why the lease is revoked, stored with it and in the audit record. Default
+    /// Why the lease is revoked, stored with the lease. The audit record keeps only a digest
+    /// that covers it, with the other arguments (`arguments_digest`). Default
     /// `revoked by admin`.
     #[serde(default)]
     pub reason: Option<String>,
@@ -476,7 +477,7 @@ pub async fn revoke_lease(
             };
             let (revoked, audit_id, audit_pending) = record_revocation(
                 state,
-                tenant,
+                tenant.stores.recorded.as_pending(),
                 &who,
                 unit,
                 revoked,
@@ -722,11 +723,20 @@ fn selector_response(
 /// 400 `invalid_request` when the body is not the expected JSON, names none or more than one of
 /// `user`, `chain_id` and `session`, or gives an empty one, and 500 `server_error` when the lease
 /// store fails (nothing is revoked then). Where the users of leases are sealed (ADR-0040), a
-/// revocation by `user` whose keys cannot be had is a 503 `temporarily_unavailable`, or a 500
-/// for a key that was withdrawn: nothing is revoked when that is found first, but when it is
-/// found at the read of the keys that follows a revocation, what was revoked stays revoked, and
-/// the server's log names the leases. Matching nothing and a failed audit append are not
-/// errors.
+/// revocation by `user` that needs a key it cannot have is a 503 `encryption_key_unavailable`,
+/// or a 500 for a key that was withdrawn or is refused. When that is found first, nothing is
+/// revoked ([`REVOKED_NOTHING_DETAIL`](crate::error::REVOKED_NOTHING_DETAIL)). When it is found
+/// at the read of the keys that follows a revocation, what was revoked stays revoked
+/// ([`REVOKED_IN_PART_DETAIL`](crate::error::REVOKED_IN_PART_DETAIL)), and the answer names no
+/// lease. They are named:
+///
+/// - on SQLite, in the server's log (the `error` line "a revocation by user did not finish"):
+///   there is no audit record;
+/// - on Postgres, in the audit record that each try committed with its revocation: in the chain
+///   for the first try, pending until the log takes it for the second. Only the last try, made
+///   when no record can be written, has none: its leases are in that line of the server's log.
+///
+/// Matching nothing and a failed audit append are not errors.
 pub async fn revoke_by_selector(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
@@ -747,14 +757,21 @@ pub async fn revoke_by_selector(
     tenant
         .blocking(&state, move |state, tenant| {
             resolve_shown(tenant, &selector, &mut shown)?;
+            let failed = |e: AuditError| match selector {
+                LeaseSelector::Subject(_) => revocation_by_user_failed(e),
+                LeaseSelector::Chain(_) | LeaseSelector::Session(_) => e.into(),
+            };
             if q.preview {
-                let out = tenant.stores.leases.preview_selected(&selector)?;
+                let leases = &tenant.stores.leases;
+                let out = leases.preview_selected(&selector).map_err(failed)?;
                 return Ok(selector_response(shown, &out, None, None, false));
             }
             // The revocation and its record commit together (one transaction on Postgres).
             // It stands even if it cannot be recorded (see `revoke_lease`).
             let unit = tenant.stores.recorded.begin_change();
-            let out = unit.revoke_selected(&selector, &reason, now)?;
+            let out = unit
+                .revoke_selected(&selector, &reason, now)
+                .map_err(failed)?;
             let describe = |out: &SelectorRevocation| {
                 let revoked = out.revoked.len() as u64;
                 let audited: Vec<LeaseId> = out
@@ -775,7 +792,7 @@ pub async fn revoke_by_selector(
             };
             let (out, audit_id, audit_pending) = record_revocation(
                 state,
-                tenant,
+                tenant.stores.recorded.as_pending(),
                 &who,
                 unit,
                 out,
@@ -791,7 +808,8 @@ pub async fn revoke_by_selector(
                         .revoke_selected(&selector, &reason, now)
                 },
                 now,
-            )?;
+            )
+            .map_err(failed)?;
             let revoked = out.revoked.len() as u64;
             state.metrics.leases_revoked(revoked);
             tracing::warn!(
@@ -1127,6 +1145,33 @@ pub struct TreeQuery {
     pub max_nodes: Option<usize>,
 }
 
+/// The parts of a view that can be sealed (ADR-0040): once a key for one cannot be used, the
+/// others are left out too and no key is asked for again, so that the view is answered, and
+/// waits for the key service once.
+struct SealedParts {
+    keys_unavailable: bool,
+}
+
+impl SealedParts {
+    /// What `read` answers, or `None` while a key it needs cannot be used.
+    fn read<T>(
+        &mut self,
+        read: impl FnOnce() -> Result<T, AuditError>,
+    ) -> Result<Option<T>, AuditError> {
+        if self.keys_unavailable {
+            return Ok(None);
+        }
+        match read() {
+            Err(e) if e.is_key_unusable() => {
+                tracing::warn!(error = %e, "a lease tree is shown without its sealed values");
+                self.keys_unavailable = true;
+                Ok(None)
+            }
+            done => done.map(Some),
+        }
+    }
+}
+
 /// `GET /admin/leases/{lease_id}/tree?max_nodes=`: a dry-run revocation. Answers
 /// `{root, ancestors, nodes, would_revoke, truncated, user_windows}`:
 ///
@@ -1149,6 +1194,12 @@ pub struct TreeQuery {
 /// is found), and `budget`, the hop's run limits and what is left of them (see `hop_budget`;
 /// null when the hop has no limits and nothing was charged under its lease). Nothing is
 /// written, not even an audit record: this is a read like `GET /admin/leases/{id}`.
+///
+/// Where these values are sealed (ADR-0040) and a key cannot be used now, the tree is answered
+/// all the same, since it is how an operator sees what is revoked: `keys_unavailable` is then
+/// `true` (the member is absent otherwise), a sealed reason is
+/// [`REASON_KEY_UNAVAILABLE`](attenuo_audit::value_seal::REASON_KEY_UNAVAILABLE), and a
+/// `subject`, a `budget` and `user_windows` may be null although there is one.
 ///
 /// # Errors
 ///
@@ -1191,15 +1242,24 @@ pub async fn lease_tree(
                 .collect();
             // The originating user of every listed lease, in one store call however long
             // the list is. Leases registered before subjects were recorded have none.
-            let subjects = tenant.stores.leases.subjects(&wanted)?;
+            let mut sealed = SealedParts {
+                keys_unavailable: tree.keys_unavailable,
+            };
+            let subjects = sealed
+                .read(|| tenant.stores.leases.subjects(&wanted))?
+                .unwrap_or_default();
             let now = state.now();
             let fmt = |t: time::OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
             let budgets: BTreeMap<&LeaseId, Value> = tree
                 .ancestors
                 .iter()
                 .chain(&tree.nodes)
-                .map(|n| Ok((&n.id, hop_budget(tenant.stores.leases.as_ref(), &n.id)?)))
-                .collect::<Result<_, ApiError>>()?;
+                .map(|n| {
+                    let budget =
+                        sealed.read(|| hop_budget(tenant.stores.leases.as_ref(), &n.id))?;
+                    Ok((&n.id, budget.unwrap_or_default()))
+                })
+                .collect::<Result<_, AuditError>>()?;
             let node = |n: &LeaseNode| {
                 let issuance = issued.get(&n.id);
                 let held = tenant.pipeline.quarantine().lease_held(&n.id, now);
@@ -1220,21 +1280,29 @@ pub async fn lease_tree(
                 })
             };
             let engine = tenant.pipeline.policy_snapshot();
-            let user_windows = run_user_windows(
-                tenant.stores.leases.as_ref(),
-                engine.user_window_kinds(),
-                &root,
-                now,
-                MAX_TREE_WINDOWS,
-            )?;
-            Ok(Json(json!({
+            let user_windows = sealed
+                .read(|| {
+                    run_user_windows(
+                        tenant.stores.leases.as_ref(),
+                        engine.user_window_kinds(),
+                        &root,
+                        now,
+                        MAX_TREE_WINDOWS,
+                    )
+                })?
+                .unwrap_or_default();
+            let mut answer = json!({
                 "root": root,
                 "ancestors": tree.ancestors.iter().map(node).collect::<Vec<_>>(),
                 "nodes": tree.nodes.iter().map(node).collect::<Vec<_>>(),
                 "would_revoke": tree.would_revoke,
                 "truncated": tree.truncated,
                 "user_windows": user_windows,
-            })))
+            });
+            if sealed.keys_unavailable {
+                answer["keys_unavailable"] = json!(true);
+            }
+            Ok(Json(answer))
         })
         .await
 }
@@ -1267,7 +1335,7 @@ fn run_user_windows(
     root: &LeaseId,
     now: OffsetDateTime,
     max: usize,
-) -> Result<Value, ApiError> {
+) -> Result<Value, AuditError> {
     let Some((issuer, subject)) = leases.originating_user(root)? else {
         return Ok(Value::Null);
     };
@@ -1347,7 +1415,7 @@ fn run_user_windows(
 ///   amount, destinations}`.
 ///
 /// Read only; value hashes are never shown.
-fn hop_budget(leases: &dyn RunLimits, lease: &LeaseId) -> Result<Value, ApiError> {
+fn hop_budget(leases: &dyn RunLimits, lease: &LeaseId) -> Result<Value, AuditError> {
     let recorded = leases.hop_limits(lease)?;
     let counters = leases.budget_summary(lease)?;
     if recorded.is_none() && counters.is_empty() {
@@ -1819,13 +1887,18 @@ fn entry_view(state: &AppState, view: &ChainView, entry: AuditEntry) -> Result<V
     let mut lease_states = Vec::with_capacity(entry.record.leases.len());
     // The platform chain's records name no lease of any tenant: no lease store is read for
     // them, and `lease_states` stays empty.
+    // Read together, so that a key that cannot be used is asked for once.
+    let leases: Vec<&LeaseId> = entry.record.leases.iter().collect();
+    let rows = match view.tenant() {
+        Some(t) => t.stores.leases.rows(&leases)?,
+        None => BTreeMap::new(),
+    };
     let leases = view
         .tenant()
-        .map(|t| (t, entry.record.leases.as_slice()))
         .into_iter()
-        .flat_map(|(t, leases)| leases.iter().map(move |l| (t, l)));
+        .flat_map(|t| leases.iter().map(move |l| (t, *l)));
     for (tenant, lease) in leases {
-        let state_of = match tenant.stores.leases.get(lease)? {
+        let state_of = match rows.get(lease) {
             None => json!({
                 "lease_id": lease,
                 "known": false,

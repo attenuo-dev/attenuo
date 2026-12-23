@@ -16,7 +16,7 @@ pub mod tls_reload;
 pub mod token;
 pub mod wellknown;
 
-use attenuo_audit::{AuditLog, HopLimit, LeaseRegistry, RecordedChanges};
+use attenuo_audit::{AuditLog, HopLimit, LeaseRegistry};
 use attenuo_core::{Decision, DecisionRecord, DelegationChain, LeaseId, RecordKind, ToolCall};
 use axum::body::Bytes;
 use axum::http::{header, HeaderMap, HeaderValue};
@@ -661,7 +661,11 @@ pub(crate) type RevokeAgain<'a, T> =
 ///   revocation by user and then found a lease of that user under a newer index key
 ///   (ADR-0040 section 6): `joined` puts the two answers together. Should that fail too, the
 ///   revocation is made alone (`plain`) and its record logged as unaudited, as before units;
-///   a failure of that is the route's error.
+///   what the unit revoked, or may have, is joined into that answer too. A failure of that is
+///   the route's error, [`attenuo_audit::AuditError::RevokedInPart`] when an earlier try revoked
+///   leases or may have.
+///
+/// `pending` is the store's pending records, `None` on SQLite.
 ///
 /// The record uses the checkpoint slack when the revocation revoked a lease ([`Slack`]).
 ///
@@ -674,7 +678,7 @@ pub(crate) type RevokeAgain<'a, T> =
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_revocation<T>(
     state: &AppState,
-    tenant: &TenantState,
+    pending: Option<&dyn attenuo_audit::PendingRecords>,
     actor: &AdminIdentity,
     unit: Box<dyn attenuo_audit::ChangeUnit + '_>,
     value: T,
@@ -708,16 +712,35 @@ pub(crate) fn record_revocation<T>(
     let Err(failed) = commit_recorded(state, unit, vec![record], opts) else {
         return Ok((value, Some(id), false));
     };
-    let Some(pending) = tenant.stores.recorded.as_pending() else {
+    let Some(pending) = pending else {
         // The revocation is in the store; its record is not.
         log_unaudited(state, actor, TOOL, &arguments, &logged, &failed.error);
         return Ok((value, None, false));
     };
-    tracing::warn!(
-        error = %failed.error,
-        may_be_in_log = failed.error.may_be_in_log(),
-        "a revocation and its record did not commit; revoking again, its record pending"
-    );
+    if failed.applied {
+        tracing::warn!(
+            error = %failed.error,
+            may_be_in_log = failed.error.may_be_in_log(),
+            "a revocation has to be made again, its record pending: the first one and its record \
+             committed, or may have"
+        );
+    } else {
+        tracing::warn!(
+            error = %failed.error,
+            may_be_in_log = failed.error.may_be_in_log(),
+            "a revocation and its record did not commit; revoking again, its record pending"
+        );
+    }
+    // A unit whose outcome is unknown, or that must be followed by another revocation, may have
+    // revoked its leases already, and a later try does not name them: what the unit saw is in
+    // the answer then.
+    let with_first = |value: T, later: T| {
+        if failed.applied {
+            joined(value, later)
+        } else {
+            later
+        }
+    };
     match again(pending, &record_of) {
         Ok(r) => {
             let id = uuid::Uuid::parse_str(&r.record_id).ok();
@@ -735,18 +758,21 @@ pub(crate) fn record_revocation<T>(
                      chain (audit_pending); it is chained once the log takes it"
                 );
             }
-            // A unit whose outcome is unknown, or that must be followed by another
-            // revocation, may have revoked them already: what it saw is in the answer then.
-            let value = if failed.applied {
-                joined(value, r.value)
-            } else {
-                r.value
-            };
-            Ok((value, id, !chained))
+            Ok((with_first(value, r.value), id, !chained))
         }
         Err(e) => {
             tracing::error!(error = %e, "the revocation with a pending record failed too");
-            let value = plain()?;
+            let may_have_revoked = failed.applied
+                || e.may_be_in_log()
+                || matches!(e, attenuo_audit::AuditError::RevokedInPart(_));
+            let later = plain().map_err(|e| {
+                if may_have_revoked {
+                    e.after_a_revocation()
+                } else {
+                    e
+                }
+            })?;
+            let value = with_first(value, later);
             let (_, arguments, _) = shown(&value);
             let logged = serde_json::to_string(&record_of(&value)).unwrap_or_default();
             log_unaudited(state, actor, TOOL, &arguments, &logged, &e);
@@ -975,3 +1001,6 @@ mod subject_text_tests {
         assert!(check_subject_text(true, "alice").is_ok());
     }
 }
+
+#[cfg(test)]
+mod revocation_tests;
