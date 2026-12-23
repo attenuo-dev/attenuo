@@ -1512,6 +1512,51 @@ fn the_record_of_an_acknowledgement_is_handed_to_the_signer() {
     }
 }
 
+/// Written at open, the record of an acknowledgement wakes the signer when it is at a boundary,
+/// and counts from the newest checkpoint of the file.
+#[test]
+fn the_record_of_an_acknowledgement_wakes_the_signer_and_is_counted() {
+    use super::SingleWriterAck;
+    let h = Handles::new(Gate::Good);
+    let dir = tempfile::tempdir().unwrap();
+    // The seq of the acknowledgement's record, the checkpoints then, and the unsigned entries.
+    for (at, signed, tail) in [(7_u64, &[4_u64][..], 3), (8, &[4, 8], 0)] {
+        let path = dir.path().join(format!("{at}.sqlite"));
+        let ours = || {
+            let log = SqliteAudit::open(&path).unwrap();
+            log.with_checkpointing(h.issuer.detached_signer(), 4)
+        };
+        {
+            let ours = ours().with_inline_signer().with_single_writer().unwrap();
+            for i in 0..5 {
+                ours.append(record(i)).unwrap();
+            }
+            let theirs = SqliteAudit::open(&path).unwrap();
+            for _ in 6..at {
+                theirs.append(record(6)).unwrap();
+            }
+            assert!(ours.append(record(9)).is_err());
+        }
+        super::single_writer_latch(&path, SingleWriterAck::Head(at - 1)).unwrap();
+        // Off a boundary no pass runs before the signer's thread starts: the count is the
+        // append's own.
+        let log = match at % 4 {
+            0 => ours().with_inline_signer(),
+            _ => ours(),
+        };
+        let log = log.with_single_writer().unwrap();
+        let head = log.head().unwrap().unwrap();
+        assert_eq!(
+            (head.seq, head.record.tool.as_str()),
+            (at, super::ACKNOWLEDGE_TOOL)
+        );
+        assert_eq!(log.signer_stats().unsigned_tail, tail, "at {at}");
+        let stored = log.checkpoints_between(0, 100).unwrap();
+        let stored: Vec<u64> = stored.iter().map(|cp| cp.seq).collect();
+        assert_eq!(stored, signed, "at {at}");
+    }
+}
+
 /// Review 2: the head this process committed, rewritten consistently while the boundary
 /// below it is signed (so head and boundary differ), is not signed on request, and latches.
 #[test]

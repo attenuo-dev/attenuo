@@ -794,13 +794,7 @@ impl super::log::Inner {
             chain_engine::Bound::Unbounded,
         )
         .map_err(|(e, _)| e)?;
-        match (chain.tenant(), appended.entries.first()) {
-            (None, _) => self.check_single_writer(&appended)?,
-            (Some(t), Some(first)) => self
-                .single
-                .check_chain(t, (first.seq - 1, &first.prev_hash))?,
-            (Some(_), None) => {}
-        }
+        self.check_group(conn, chain, &appended)?;
         Ok(appended)
     }
 }

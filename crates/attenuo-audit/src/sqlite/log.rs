@@ -1505,26 +1505,35 @@ impl Inner {
     ) -> Result<(), AuditError> {
         let mut default_checked = false;
         for (chain, appended) in done.iter().filter(|(_, a)| !a.entries.is_empty()) {
-            match chain.tenant() {
-                None => {
-                    self.check_commit(tx, appended)?;
-                    self.check_single_writer(appended)?;
-                    default_checked = true;
-                }
-                Some(t) => {
-                    self.check_commit_chain(tx, chain, appended)?;
-                    if let Some(first) = appended.entries.first() {
-                        self.single
-                            .check_chain(t, (first.seq - 1, &first.prev_hash))?;
-                    }
-                }
-            }
+            self.check_group(tx, chain, appended)?;
+            default_checked |= chain.tenant().is_none();
         }
         if !default_checked && self.single.watching() {
             let (seq, hash) = head_link(tx)?;
             self.single.check((seq, &hash))?;
         }
         Ok(())
+    }
+
+    /// The checks of [`check_groups`](Self::check_groups) on the batch `appended` of `chain`:
+    /// the entry it chains onto, and the boundary it replaces in what the signer checks.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_groups`](Self::check_groups).
+    pub(super) fn check_group(
+        &self,
+        tx: &Connection,
+        chain: &ChainRef,
+        appended: &chain_engine::Appended,
+    ) -> Result<(), AuditError> {
+        let (Some(first), Some(tenant)) = (appended.entries.first(), chain.tenant()) else {
+            self.check_commit(tx, appended)?;
+            return self.check_single_writer(appended);
+        };
+        self.check_commit_chain(tx, chain, appended)?;
+        self.single
+            .check_chain(tenant, (first.seq - 1, &first.prev_hash))
     }
 
     /// What follows every commit that wrote entries on `chain`, with the gate released: the
