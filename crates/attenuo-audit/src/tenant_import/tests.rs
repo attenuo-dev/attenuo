@@ -305,7 +305,7 @@ fn a_refusal_detail_is_escaped_and_bounded() {
     );
     assert!(shown.ends_with("[cut]"));
     // A refusal of the source's reader is bounded the same way.
-    let e = command::TenantImportError::from(crate::postgres::import::ImportError::Refused {
+    let e = command::TenantImportError::from(crate::store_copy::ImportError::Refused {
         code: "bad_value",
         detail: hostile,
     });
