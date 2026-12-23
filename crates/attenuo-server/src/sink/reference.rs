@@ -64,7 +64,7 @@ pub struct Ask<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     /// The chain's newest checkpoint, `None` when the sink holds none.
-    Read(Option<ShippedCheckpoint>),
+    Read(Option<Box<ShippedCheckpoint>>),
     /// It could not be read, and why.
     NotRead(String),
     /// The time was over before the sink answered.
@@ -73,7 +73,7 @@ pub enum Answer {
 
 impl From<Result<Option<ShippedCheckpoint>, String>> for Answer {
     fn from(read: Result<Option<ShippedCheckpoint>, String>) -> Self {
-        read.map_or_else(Self::NotRead, Self::Read)
+        read.map_or_else(Self::NotRead, |cp| Self::Read(cp.map(Box::new)))
     }
 }
 

@@ -240,8 +240,11 @@ struct Sink {
     /// How long a call for many chains takes.
     takes: Duration,
     /// The chains of each such call, and how long it was given.
-    calls: Arc<Mutex<Vec<(Vec<String>, Duration)>>>,
+    calls: Arc<Mutex<Vec<Call>>>,
 }
+
+/// The chains of a call for many, and how long it was given.
+type Call = (Vec<String>, Duration);
 
 type OnRead = Box<dyn Fn(&str) -> Option<ShippedCheckpoint> + Send + Sync>;
 
@@ -398,7 +401,7 @@ fn a_run_reads_many_tenants_a_page_at_a_time() {
             .lock()
             .unwrap()
             .iter()
-            .map(|(names, left): &(Vec<String>, Duration)| (names.len(), *left))
+            .map(|(names, left): &Call| (names.len(), *left))
             .collect();
         (out, held, calls)
     };
