@@ -26,25 +26,29 @@
 //! their header only), and the `tenant.import` record an imported chain's own section starts
 //! with. Its twin in the platform's chain is sealed as any other record there. The store
 //! decides it here, from the record alone, so no caller can leave a record in the clear by the
-//! way it appends it. The record of a prune is not appended this way: the prune of a chain with
-//! a sealer is refused until its record can be sealed.
+//! way it appends it. The record of a prune is sealed the same way.
 //!
 //! A record is sealed before it waits for the writer, a lock or a connection. A call that cannot
 //! have its keys fails there, with nothing written.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use attenuo_core::tenant::PLATFORM;
-use attenuo_core::{DecisionRecord, RecordKind, TenantId};
+use attenuo_core::{DecisionRecord, RecordKind, TenantId, RECORD_FORMAT_SEALED};
+use attenuo_token::DetachedSigner;
+use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::chain::ChainRef;
-use crate::chain_engine::Item;
+use crate::chain_engine::{fault, refuse_unopened, Item, SealedRun};
 use crate::enable::ENABLE_SERVER;
 use crate::error::{AuditError, SealingFault};
 use crate::log::AuditEntry;
-use crate::seal::RecordEnvelope;
-use crate::sealed_log::{clear_after_sealed, KEY_RECORD_TOOLS};
+use crate::opening::{open_through, Marks, NotOpened, OpenTx, Reads, Within};
+use crate::seal::{RecordEnvelope, TagField};
+use crate::sealed_log::{clear_after_sealed, key_record, KEY_RECORD_TOOLS};
 use crate::tenant_import::IMPORT_TOOL;
 
 #[cfg(any(test, feature = "testing"))]
@@ -70,6 +74,26 @@ pub trait RecordSealer: Send + Sync {
     ///
     /// [`AuditError::Sealing`] when the keys cannot be had; a store or chain fault.
     fn prepare(&self) -> Result<Arc<dyn ReadyRecordSealer>, AuditError>;
+
+    /// The record `envelope` holds, checked against the envelope's header. It may ask a key
+    /// service, as [`prepare`](Self::prepare), but writes nothing to the log.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Sealing`]: of kind [`SealingFault::Refused`] when the envelope does not
+    /// open under a key the tenant's chain vouches for or does not match its header; a store
+    /// fault.
+    fn open(&self, envelope: &RecordEnvelope) -> Result<DecisionRecord, AuditError>;
+
+    /// What a sealed record that says `value` for `field` can have there: its tag under each
+    /// index key the tenant's chain vouches for as it is now, also those of other processes. It
+    /// may ask a key service, as [`prepare`](Self::prepare), but writes nothing to the log.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Sealing`] when one of the keys cannot be had: no key is left out of the
+    /// answer; a store or chain fault.
+    fn record_tags(&self, field: TagField, value: &str) -> Result<Vec<String>, AuditError>;
 }
 
 /// The keys [`RecordSealer::prepare`] got ready. In memory only.
@@ -81,6 +105,16 @@ pub trait ReadyRecordSealer: Send + Sync {
     /// [`AuditError::Sealing`]: of kind [`SealingFault::Unavailable`] when a new
     /// [`RecordSealer::prepare`] may help.
     fn seal(&self, record: &DecisionRecord) -> Result<RecordEnvelope, AuditError>;
+
+    /// The record `envelope` holds, when it is sealed with these keys, as
+    /// [`RecordSealer::open`].
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Sealing`]: of kind [`SealingFault::Refused`] when it does not open or does
+    /// not match its header; of kind [`SealingFault::Unavailable`] when it is under other keys,
+    /// or a new [`RecordSealer::prepare`] may help.
+    fn open(&self, envelope: &RecordEnvelope) -> Result<DecisionRecord, AuditError>;
 }
 
 /// The records of a tenant's keys in its audit chain, written and read by the log that holds
@@ -109,6 +143,14 @@ pub trait ChainKeyRecords: Send + Sync {
     /// [`AuditError::Corrupt`] for a row that is no key record; a store fault.
     fn key_records(&self, tenant: &TenantId, tool: &str)
         -> Result<Vec<DecisionRecord>, AuditError>;
+}
+
+/// The tenant whose chain `chain` is.
+fn tenant_of(chain: &ChainRef) -> TenantId {
+    chain
+        .tenant()
+        .cloned()
+        .unwrap_or_else(TenantId::default_tenant)
 }
 
 /// Refuse a record [`ChainKeyRecords::append_key_record`] does not take.
@@ -185,7 +227,11 @@ pub(crate) fn is_import_record(record: &DecisionRecord) -> bool {
 
 /// Where a store keeps the [`RecordSealing`] it was given.
 #[derive(Default)]
-pub(crate) struct SealingSlot(OnceLock<Arc<dyn RecordSealing>>);
+pub(crate) struct SealingSlot {
+    sealing: OnceLock<Arc<dyn RecordSealing>>,
+    /// How far each chain was opened under it.
+    marks: Marks,
+}
 
 impl fmt::Debug for SealingSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -201,38 +247,123 @@ impl SealingSlot {
     /// [`AuditError::Storage`] when the store has one: the records of one chain are sealed by
     /// one ring for as long as the store is open.
     pub(crate) fn set(&self, sealing: Arc<dyn RecordSealing>) -> Result<(), AuditError> {
-        self.0.set(sealing).map_err(|_| {
+        self.sealing.set(sealing).map_err(|_| {
             AuditError::Storage("the audit log has been given its record sealing before".into())
         })
     }
 
     /// Whether one was given.
     pub(crate) fn is_set(&self) -> bool {
-        self.0.get().is_some()
+        self.sealing.get().is_some()
     }
 
     /// The sealer of `chain`, `None` for a chain written clear.
     pub(crate) fn sealer(&self, chain: &ChainRef) -> Option<Arc<dyn RecordSealer>> {
-        let sealing = self.0.get()?;
-        match chain.tenant() {
-            Some(t) => sealing.tenant(t),
-            None => sealing.tenant(&TenantId::default_tenant()),
-        }
+        self.sealing.get()?.tenant(&tenant_of(chain))
     }
 
-    /// Refuse to prune a chain whose records are sealed.
+    /// What the entries of `chain` whose record says `value` for `field` have stored there:
+    /// `value`, and its tags when the chain is sealed. It may block, as [`Self::ready`].
     ///
     /// # Errors
     ///
-    /// [`AuditError::Storage`] when `chain` has a sealer.
-    pub(crate) fn refuse_prune(&self, chain: &ChainRef) -> Result<(), AuditError> {
+    /// As [`RecordSealer::record_tags`].
+    pub(crate) fn stored_as(
+        &self,
+        chain: &ChainRef,
+        field: TagField,
+        value: &str,
+    ) -> Result<Vec<String>, AuditError> {
+        let mut stored = vec![value.to_owned()];
+        if let Some(sealer) = self.sealer(chain) {
+            stored.extend(sealer.record_tags(field, value)?);
+        }
+        Ok(stored)
+    }
+
+    /// Who opens the sealed entries under a checkpoint of `chain`.
+    pub(crate) fn sealed_run(&self, chain: &ChainRef) -> SealedRun {
         match self.sealer(chain) {
-            None => Ok(()),
-            Some(_) => Err(AuditError::Storage(
-                "the records of this log are sealed, and this build cannot seal the record of a \
-                 prune: the prune is refused"
-                    .into(),
-            )),
+            Some(_) => SealedRun::Opened,
+            None => SealedRun::Refuse,
+        }
+    }
+
+    /// Open the sealed entries of `chain` up to `target`, `(seq, hash)`, before `signer` signs
+    /// it ([`open_through`]); nothing to do for a chain written clear. It may block, as
+    /// [`Self::ready`].
+    ///
+    /// # Errors
+    ///
+    /// As [`open_through`].
+    pub(crate) fn open_through<S: Reads>(
+        &self,
+        signer: &DetachedSigner,
+        chain: &ChainRef,
+        target: (u64, &str),
+        reads: &mut S,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), NotOpened> {
+        match self.sealer(chain) {
+            None if !self.is_set() || target.0 == 0 => Ok(()),
+            // Asked for once more, in case the chain had one when the caller read it.
+            None => {
+                let seq = target.0;
+                Ok(reads.read(|tx| match tx.entry(seq)? {
+                    Some(entry) => refuse_unopened(tx, &entry, SealedRun::Refuse),
+                    None => Err(AuditError::Corrupt {
+                        seq,
+                        detail: fault::MISSING.into(),
+                    }),
+                })?)
+            }
+            Some(sealer) => {
+                let open = |e: &RecordEnvelope| sealer.open(e);
+                open_through(&open, signer, chain, &self.marks, target, reads, stop)
+            }
+        }
+    }
+
+    /// What is left to do before `chain` is pruned through `through` with `head`, `(seq, hash)`,
+    /// as its head, read in the transaction of `tx`. `ready` is what the chain's records are
+    /// stored with: what it cannot open from memory is for the caller to open with no
+    /// transaction open ([`Self::open_through`]), and then to ask again.
+    ///
+    /// # Errors
+    ///
+    /// As [`open_through`]; [`AuditError::Corrupt`] for a row that is no key record.
+    pub(crate) fn before_prune(
+        &self,
+        ready: &Ready,
+        signer: &DetachedSigner,
+        chain: &ChainRef,
+        through: u64,
+        head: (u64, &str),
+        tx: &mut dyn OpenTx,
+    ) -> Result<BeforePrune, NotOpened> {
+        // A store of a format before sealed records holds no key records either.
+        if ready.0.is_none() && tx.min_reader_version()? < RECORD_FORMAT_SEALED {
+            return Ok(BeforePrune::Nothing);
+        }
+        let keys = keys_only_through(tx, chain, through)?;
+        if !keys.is_empty() {
+            return Ok(BeforePrune::Restate(keys));
+        }
+        let Some(ready) = &ready.0 else {
+            return Ok(BeforePrune::Nothing);
+        };
+        if !self.marks.near(chain, head.0) {
+            return Ok(BeforePrune::Open);
+        }
+        let open = |e: &RecordEnvelope| ready.open(e);
+        let reads = &mut Within(tx);
+        match open_through(&open, signer, chain, &self.marks, head, reads, &|| false) {
+            Ok(()) => Ok(BeforePrune::Nothing),
+            Err(NotOpened::Failed(AuditError::Sealing {
+                kind: SealingFault::Unavailable,
+                ..
+            })) => Ok(BeforePrune::Open),
+            Err(e) => Err(e),
         }
     }
 
@@ -276,15 +407,100 @@ impl SealingSlot {
 }
 
 fn prepared(sealer: &dyn RecordSealer) -> Result<Ready, AuditError> {
-    match sealer.prepare() {
-        Ok(ready) => Ok(Ready(Some(ready))),
-        Err(AuditError::OutcomeUnknown { .. }) => Err(AuditError::Storage(
-            "it is not known whether the record of the audit log's new key was written; this \
+    sealer
+        .prepare()
+        .map(|ready| Ready(Some(ready)))
+        .map_err(of_key_record)
+}
+
+/// `e`, met while the record of a key was appended before the caller's own record, which was
+/// not: never [`AuditError::OutcomeUnknown`].
+fn of_key_record(e: AuditError) -> AuditError {
+    match e {
+        AuditError::OutcomeUnknown { .. } => AuditError::Storage(
+            "it is not known whether the record of a key of the audit log was written; this \
              record was not"
                 .into(),
-        )),
-        Err(e) => Err(e),
+        ),
+        e => e,
     }
+}
+
+/// What [`SealingSlot::before_prune`] leaves to do. Each is done with no transaction open and no
+/// lock held, and then the chain is read again.
+pub(crate) enum BeforePrune {
+    /// The prune can be signed.
+    Nothing,
+    /// Append these key records ([`restate`]): the prune takes the last record of each key.
+    Restate(Vec<DecisionRecord>),
+    /// Open the sealed entries up to the head.
+    Open,
+}
+
+/// How often a prune reads the chain again after what [`BeforePrune`] told it to do. Records
+/// appended meanwhile are opened from memory, so once is enough but for a key changed at that
+/// moment.
+pub(crate) const PRUNE_ATTEMPTS: usize = 8;
+
+/// The error of a prune that is still not ready after [`PRUNE_ATTEMPTS`].
+pub(crate) fn prune_not_started() -> AuditError {
+    AuditError::Storage(
+        "the keys of the log changed each time the prune was made ready; nothing was pruned, try \
+         again"
+            .into(),
+    )
+}
+
+/// The records to append before the entries of `chain` through `through` go: one for each key
+/// whose every record is among them, the same but for its id and its time. What a key sealed may
+/// outlive its record, and the chain is what vouches for the key. That the records of one key
+/// agree is checked as each is signed over (`opening.rs`).
+///
+/// # Errors
+///
+/// [`AuditError::Corrupt`] for a row that is no key record; a store fault.
+fn keys_only_through(
+    tx: &mut dyn OpenTx,
+    chain: &ChainRef,
+    through: u64,
+) -> Result<Vec<DecisionRecord>, AuditError> {
+    let mut again = Vec::new();
+    for tool in KEY_RECORD_TOOLS {
+        let entries = tx.key_entries(tool)?;
+        let go = entries.partition_point(|e| e.seq <= through);
+        let records = key_records_of(&tenant_of(chain), entries)?;
+        let mut seen = BTreeSet::new();
+        // The newest first: a key met among those that go has no other record then.
+        for (i, record) in records.into_iter().enumerate().rev() {
+            let Some(info) = record.encryption else {
+                continue;
+            };
+            if seen.insert(info.key_id.clone()) && i < go {
+                let (id, now) = (Uuid::new_v4(), OffsetDateTime::now_utc());
+                again.push(key_record(tool, info, &record.originating_subject, id, now));
+            }
+        }
+    }
+    Ok(again)
+}
+
+/// Append `records`, those of [`BeforePrune::Restate`], to the chain of `log` they are of.
+///
+/// # Errors
+///
+/// As [`ChainKeyRecords::append_key_record`], and never [`AuditError::OutcomeUnknown`]: the
+/// prune was not made.
+pub(crate) fn restate(
+    log: &dyn ChainKeyRecords,
+    chain: &ChainRef,
+    records: Vec<DecisionRecord>,
+) -> Result<(), AuditError> {
+    let tenant = tenant_of(chain);
+    for record in records {
+        log.append_key_record(&tenant, record)
+            .map_err(of_key_record)?;
+    }
+    Ok(())
 }
 
 /// What the records of one chain are stored with, ready to use under a lock or in a
@@ -299,6 +515,14 @@ impl fmt::Debug for Ready {
 }
 
 impl Ready {
+    /// Who opens the sealed entries under a checkpoint of the chain these keys are for.
+    pub(crate) fn sealed_run(&self) -> SealedRun {
+        match self.0 {
+            Some(_) => SealedRun::Opened,
+            None => SealedRun::Refuse,
+        }
+    }
+
     /// Whether the chain's records are sealed.
     #[cfg(feature = "postgres")]
     pub(crate) fn seals(&self) -> bool {
@@ -405,5 +629,109 @@ mod tests {
             let e = read(&r).unwrap_err();
             assert!(matches!(e, AuditError::Corrupt { seq: 1, .. }), "{e}");
         }
+    }
+
+    /// The sealing of the default chain with no store behind it, and its sealer.
+    #[cfg(feature = "testing")]
+    fn in_memory() -> (Arc<testing::TestRecordSealer>, SealingSlot) {
+        let tenant = TenantId::default_tenant();
+        let log: std::sync::Weak<dyn ChainKeyRecords> =
+            std::sync::Weak::<crate::SqliteAudit>::new();
+        let rows = crate::MemoryLeaseStore::default();
+        let sealing = testing::TestRecordSealing::new(std::slice::from_ref(&tenant), &rows, log);
+        let sealer = sealing.sealer(&tenant).clone();
+        sealer
+            .skip_records
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let slot = SealingSlot::default();
+        slot.set(sealing).unwrap();
+        (sealer, slot)
+    }
+
+    /// Append a sealed entry to `held`: its seq and hash.
+    #[cfg(feature = "testing")]
+    fn append_sealed(
+        held: &mut crate::chain_engine::memory::MemoryChain,
+        ready: &Ready,
+    ) -> (u64, String) {
+        let at = datetime!(2026-12-10 09:00:00 UTC);
+        let mut r = header_only_denial(RecordKind::Decision, None, Vec::new(), Uuid::new_v4(), at);
+        r.session_id = Some("s".into());
+        let envelope = ready.0.as_ref().unwrap().seal(&r).unwrap();
+        let prev = held.entries.values().next_back().map(|(e, _)| e.clone());
+        let chain = ChainRef::default_chain();
+        let e = AuditEntry::next_sealed_in(&chain, prev.as_ref(), envelope).unwrap();
+        held.entries.insert(e.seq, (e.clone(), e.stored_json()));
+        (e.seq, e.entry_hash)
+    }
+
+    /// Where a run starts, the clear entries say whether a sealed one came before them, however
+    /// many of them there are: those that may follow a sealed one leave it open.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_start_finds_the_sealed_entry_behind_clear_ones() {
+        use crate::chain_engine::memory::MemoryChain;
+        use crate::opening::tests::{append_clear, sealed_by_head};
+        let (_, slot) = in_memory();
+        let ready = slot.ready(&ChainRef::default_chain()).unwrap();
+        let mut held = MemoryChain::default();
+        assert!(!sealed_by_head(&mut held));
+        append_clear(&mut held, 300, false);
+        assert!(!sealed_by_head(&mut held), "to the start of the chain");
+        append_sealed(&mut held, &ready);
+        assert!(sealed_by_head(&mut held));
+        append_clear(&mut held, 300, false);
+        assert!(sealed_by_head(&mut held), "over a page");
+        let kept = held.entries.split_off(&302);
+        let all = std::mem::replace(&mut held.entries, kept);
+        assert!(!sealed_by_head(&mut held), "pruned");
+        held.entries.extend(all);
+        // A changed entry on the way, one that would end the look back, and a missing one do not
+        // hide what is behind them.
+        let sound = held.entries[&400].clone();
+        held.entries.get_mut(&400).unwrap().0.record.session_id = Some("s".into());
+        assert!(sealed_by_head(&mut held), "changed");
+        held.entries.remove(&400);
+        assert!(sealed_by_head(&mut held), "missing");
+        held.entries.insert(400, sound);
+        append_clear(&mut held, 1, true);
+        assert!(!sealed_by_head(&mut held), "none can be behind this one");
+    }
+
+    /// Under the lock a prune opens a few entries from memory. It goes back to open with no lock
+    /// held when there are more, and when the keys got ready do not open one.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_prune_goes_back_for_what_it_cannot_open_from_memory() {
+        use crate::chain_engine::memory::MemoryChain;
+        let (sealer, slot) = in_memory();
+        let chain = ChainRef::default_chain();
+        let ready = slot.ready(&chain).unwrap();
+        let signer = crate::opening::tests::signer();
+
+        let mut held = MemoryChain::default();
+        let append = |held: &mut MemoryChain| append_sealed(held, &ready);
+        let left = |held: &mut MemoryChain, head: &(u64, String)| {
+            let head = (head.0, head.1.as_str());
+            slot.before_prune(&ready, &signer, &chain, 1, head, held)
+                .unwrap()
+        };
+        let first = append(&mut held);
+        assert!(matches!(left(&mut held, &first), BeforePrune::Open));
+        assert_eq!(sealer.opened(), 0);
+        slot.open_through(
+            &signer,
+            &chain,
+            (first.0, &first.1),
+            &mut Within(&mut held),
+            &|| false,
+        )
+        .unwrap();
+        assert!(matches!(left(&mut held, &first), BeforePrune::Nothing));
+        let next = append(&mut held);
+        sealer.fail_open(testing::unavailable());
+        assert!(matches!(left(&mut held, &next), BeforePrune::Open));
+        assert!(matches!(left(&mut held, &next), BeforePrune::Nothing));
+        assert_eq!(sealer.opened(), 3);
     }
 }

@@ -477,6 +477,10 @@ impl AppState {
         config.check_server_names()?;
         config.check_ext_authz()?;
         config.check_upstream_credentials()?;
+        // `[[token_brokers]]` and what goes with it (ADR-0046): checked, so that a mistake is
+        // named, and then refused until the exchange is built.
+        config.check_token_brokers()?;
+        config.refuse_user_credentials_at_start()?;
         // Read once, here, so a secret that cannot be used stops the server before anything
         // starts; no message names the value.
         let upstream_credentials =

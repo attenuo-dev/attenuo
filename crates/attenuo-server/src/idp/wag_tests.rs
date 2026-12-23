@@ -563,7 +563,9 @@ async fn the_verifier_checks_typ_r1() {
     let wip = Wip::new("k1");
     let reg = WagRegistry::from_config(&config(vec![entry(&wip)])).unwrap();
     let c = claims("a");
-    for typ in [Some("JWT"), Some("oauth-id-jag+jwt"), Some("at+jwt"), None] {
+    let others = [Some("JWT"), Some("oauth-id-jag+jwt"), Some("at+jwt"), None];
+    let signed = attenuo_token::jose::SIGNED_TYPES.iter().map(|t| Some(*t));
+    for typ in others.into_iter().chain(signed) {
         let mut h = json!({"alg": "EdDSA", "kid": "k1"});
         if let Some(t) = typ {
             h["typ"] = t.into();

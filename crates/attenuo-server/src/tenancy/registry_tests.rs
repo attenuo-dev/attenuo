@@ -1511,3 +1511,250 @@ fn a_load_for_a_tenant_route_uses_the_checked_file_and_names_no_egress_reason() 
     let reason = platform.split("the URL is refused: ").nth(1).unwrap();
     assert!(!why.contains(reason), "{why}");
 }
+
+/// A tenant with everything a user credential needs (ADR-0046).
+const EXCHANGE_TENANT: &str = r#"
+[[idps]]
+issuer = "https://idp.example.com"
+jwks_url = "https://idp.example.com/jwks"
+
+[[token_brokers]]
+name = "corp"
+token_url = "https://idp.example.com/realms/corp/token"
+grant = "jwt_bearer"
+assertion_audience = "https://idp.example.com/realms/corp"
+idp = "https://idp.example.com"
+client_id = "attenuo-proxy"
+client_auth = "client_secret_basic"
+client_secret_path = "secrets/broker.secret"
+
+[[upstreams]]
+name = "jira"
+url = "https://mcp.example.com/mcp"
+
+[upstreams.credential]
+kind = "user_exchange"
+broker = "corp"
+scope = "jira.read"
+"#;
+
+/// `[[token_brokers]]` in a tenant's file: every check of the platform's start is made, with
+/// the tenant's own names beside the platform's, and a file that passes them all is refused
+/// as not available yet.
+#[test]
+fn a_tenants_token_broker_is_checked_and_then_refused() {
+    let mut f = Fixture::new();
+    f.config.issuer.issuer = "https://issuer.example".into();
+    f.config.issuer.audience = "platform-audience".into();
+    let secret = format!("broker-{}", "0123456789".repeat(3));
+    f.secret("acme", "secrets/broker.secret", &secret);
+    let refused = |f: &Fixture, from: &str, to: &str| {
+        assert!(EXCHANGE_TENANT.contains(from), "{from}");
+        f.write("acme", &EXCHANGE_TENANT.replace(from, to));
+        let e = f.refused("acme");
+        assert!(!e.contains(&secret), "{e}");
+        e
+    };
+    let not_yet = "[[token_brokers]] is not available yet";
+    let e = refused(&f, "corp", "corp");
+    assert!(
+        e.starts_with("tenant `acme`: ") && e.contains(not_yet),
+        "{e}"
+    );
+
+    let audience = "assertion_audience = \"https://idp.example.com/realms/corp\"";
+    let client = "client_id = \"attenuo-proxy\"";
+    let set = |key: &str, value: &str| format!("{key} = {value:?}");
+    // The tenant's issuer URL is the audience of its tokens.
+    for own in [
+        "https://attenuo.example/t/acme",
+        "https://ATTENUO.example:443/t/acme/",
+    ] {
+        let e = refused(&f, audience, &set("assertion_audience", own));
+        assert!(
+            e.contains("assertion_audience is [issuer] issuer"),
+            "{own}: {e}"
+        );
+        let e = refused(&f, client, &set("client_id", own));
+        assert!(e.contains("client_id is [issuer] audience"), "{own}: {e}");
+    }
+    // A token endpoint in a spelling that servers read in different ways.
+    for end in [";x=1", "%2fx"] {
+        let e = refused(
+            &f,
+            "https://idp.example.com/realms/corp/token",
+            &format!("https://idp.example.com/realms/corp/token{end}"),
+        );
+        assert!(e.contains("the path of token_url has a `;`"), "{end}: {e}");
+    }
+    // An endpoint of the tenant, of another tenant and of the platform.
+    for own in [
+        "https://attenuo.example/t/acme/mcp/jira",
+        "https://attenuo.example/t/beta",
+        "https://attenuo.example/mcp/jira",
+    ] {
+        for (from, key) in [(audience, "assertion_audience"), (client, "client_id")] {
+            let e = refused(&f, from, &set(key, own));
+            assert!(
+                e.contains(&format!("{key} is an MCP endpoint")),
+                "{own}: {e}"
+            );
+        }
+    }
+    // The platform's names.
+    for (own, want) in [
+        ("platform-audience", "[issuer] audience"),
+        ("https://issuer.example/", "[issuer] issuer"),
+        ("https://attenuo.example", "[server] public_url"),
+    ] {
+        let e = refused(&f, audience, &set("assertion_audience", own));
+        assert!(e.contains(&format!("assertion_audience is {want}")), "{e}");
+    }
+
+    // The provider is the tenant's own, not one of the platform.
+    f.config.idps = vec![serde_json::from_value(serde_json::json!({
+        "issuer": "https://platform-idp.example",
+    }))
+    .unwrap()];
+    let idp = "idp = \"https://idp.example.com\"";
+    let e = refused(&f, idp, "idp = \"https://platform-idp.example\"");
+    assert!(
+        e.contains("idp is not the issuer of an [[idps]] entry"),
+        "{e}"
+    );
+    // And the broker too.
+    let brokers = EXCHANGE_TENANT.split_once("[[token_brokers]]").unwrap().1;
+    let brokers = brokers.split_once("[[upstreams]]").unwrap().0;
+    f.config.token_brokers = toml::from_str::<Config>(&format!("[[token_brokers]]{brokers}"))
+        .unwrap()
+        .token_brokers;
+    f.write(
+        "acme",
+        &EXCHANGE_TENANT.replace(&format!("[[token_brokers]]{brokers}"), ""),
+    );
+    let e = f.refused("acme");
+    assert!(e.contains("broker names no [[token_brokers]] entry"), "{e}");
+    f.config.token_brokers.clear();
+
+    // The rest, one rule of each group.
+    let kind = "kind = \"user_exchange\"";
+    for (from, to, want) in [
+        (
+            idp,
+            "idp = \"https://idp.example.com\"\nmax_cache_seconds = 5",
+            "from 10 to 3600",
+        ),
+        ("scope = \"jira.read\"", "", "set at least one of"),
+        (
+            "jwks_url = \"https://idp.example.com/jwks\"",
+            "user_key_claim = \"oid\"",
+            "needs \"oid\" in attribute_claims",
+        ),
+        (
+            kind,
+            "kind = \"user_exchange\"\nsecret_env = \"X\"",
+            "secret_env is refused",
+        ),
+        (
+            kind,
+            "kind = \"user_exchange\"\nallow_insecure_http = true",
+            "allow_insecure_http is refused",
+        ),
+    ] {
+        let e = refused(&f, from, to);
+        assert!(e.contains(want), "{want}: {e}");
+    }
+
+    // The development root mint is the platform's switch and mints for every tenant.
+    f.config.dev.allow_root_mint = true;
+    let e = refused(&f, "corp", "corp");
+    assert!(e.contains("is refused with [dev] allow_root_mint"), "{e}");
+}
+
+/// A tenant's token endpoint is held to the egress rule, and its files are in its directory.
+#[test]
+fn a_tenants_token_broker_stays_within_the_tenants_bounds() {
+    let f = Fixture::new();
+    f.secret("acme", "secrets/broker.secret", &"s".repeat(20));
+    f.secret("beta", "broker.secret", &"s".repeat(20));
+    let outside = f.root("beta").join("broker.secret");
+    let url = "token_url = \"https://idp.example.com/realms/corp/token\"";
+    let secret = "client_secret_path = \"secrets/broker.secret\"";
+    for (from, to, want) in [
+        (
+            url,
+            "token_url = \"https://sso.elsewhere.example/token\"".to_owned(),
+            "[[token_brokers]] `corp` token_url: the URL is refused",
+        ),
+        (
+            url,
+            "token_url = \"http://127.0.0.1:9/token\"".to_owned(),
+            "[[token_brokers]] `corp` token_url: the URL is refused",
+        ),
+        (
+            secret,
+            format!("client_secret_path = {outside:?}"),
+            "[[token_brokers]] `corp` client_secret_path",
+        ),
+        (
+            secret,
+            "client_secret_path = \"../beta/broker.secret\"".to_owned(),
+            "[[token_brokers]] `corp` client_secret_path",
+        ),
+        (
+            secret,
+            format!("{secret}\nca_pem_path = {outside:?}"),
+            "[[token_brokers]] `corp` ca_pem_path",
+        ),
+        (
+            secret,
+            "client_secret_env = \"ATTENUO_ADMIN_TOKEN\"".to_owned(),
+            "client_secret_env",
+        ),
+    ] {
+        f.write("acme", &EXCHANGE_TENANT.replace(from, &to));
+        let e = f.refused("acme");
+        assert!(e.contains(want), "{want}: {e}");
+        assert!(!e.contains("is not available yet"), "{e}");
+    }
+}
+
+/// Two tenants may use one token endpoint with one audience for two providers: each signs as
+/// an issuer of its own, so the broker tells their users apart. The rule holds within one.
+#[test]
+fn a_brokers_provider_is_compared_within_one_tenant() {
+    let f = Fixture::new();
+    let other = EXCHANGE_TENANT
+        .replace(
+            "issuer = \"https://idp.example.com\"",
+            "issuer = \"https://hooks.example.com\"",
+        )
+        .replace(
+            "idp = \"https://idp.example.com\"",
+            "idp = \"https://hooks.example.com\"",
+        );
+    for (tenant, text) in [("acme", EXCHANGE_TENANT), ("beta", other.as_str())] {
+        f.secret(tenant, "secrets/broker.secret", &"s".repeat(20));
+        f.write(tenant, text);
+    }
+    for tenant in ["acme", "beta"] {
+        assert!(f.refused(tenant).contains("is not available yet"));
+    }
+    let second = EXCHANGE_TENANT
+        .replace("name = \"corp\"", "name = \"two\"")
+        .replace(
+            "idp = \"https://idp.example.com\"",
+            "idp = \"https://hooks.example.com\"",
+        );
+    let broker = second.split_once("[[token_brokers]]").unwrap().1;
+    let broker = broker.split_once("[[upstreams]]").unwrap().0;
+    f.write(
+        "acme",
+        &format!(
+            "{EXCHANGE_TENANT}\n[[idps]]\nissuer = \"https://hooks.example.com\"\n\
+             [[token_brokers]]{broker}"
+        ),
+    );
+    let e = f.refused("acme");
+    assert!(e.contains("and another idp"), "{e}");
+}

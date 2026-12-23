@@ -20,10 +20,13 @@ use time::Duration;
 use crate::audit::{log, signed, sql};
 use crate::cluster::Bare;
 use crate::common::sealed::{
-    a_chain_with_a_sealer_is_not_pruned, a_failed_commit_of_a_sealed_record_is_told_apart,
-    a_record_that_cannot_be_sealed_is_not_written, acme, chains_link_under_load, encrypted, globex,
+    a_failed_commit_of_a_sealed_record_is_told_apart,
+    a_record_that_cannot_be_sealed_is_not_written, acme, chains_link_under_load, encrypted,
     records_are_sealed_after_their_keys, revocation, sealing_of, stamped,
     the_key_records_of_a_chain_are_read_back, Sealed, PLAIN, SLACK,
+};
+use crate::common::searching::{
+    a_sealed_chain_is_searched_as_a_clear_one, a_search_without_its_keys_fails,
 };
 use crate::common::{record, t0};
 use crate::logs::logged;
@@ -32,7 +35,7 @@ use crate::tenant_chain::ready;
 use crate::Schema;
 
 /// Raise the schema's `min_reader_version` to 3, as turning encryption on does.
-fn raise_gate(schema: &Schema) {
+pub(crate) fn raise_gate(schema: &Schema) {
     sql(
         schema,
         "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'",
@@ -81,6 +84,25 @@ fn each_chain_links_under_load() {
 }
 
 #[test]
+fn a_sealed_log_is_searched_as_a_clear_one() {
+    let Some(schema) = ready("a_sealed_log_is_searched_as_a_clear_one") else {
+        return;
+    };
+    raise_gate(&schema);
+    let rows = &schema.admin as &dyn KeyRowsIn;
+    a_sealed_chain_is_searched_as_a_clear_one(Arc::new(log(&schema)), rows, |log, sealing| {
+        log.set_record_sealing(sealing).unwrap();
+    });
+}
+
+#[test]
+fn a_search_fails_without_its_keys() {
+    check("a_search_fails_without_its_keys", |_, s| {
+        a_search_without_its_keys_fails(s)
+    });
+}
+
+#[test]
 fn key_records_are_read_back() {
     check("key_records_are_read_back", |_, s| {
         the_key_records_of_a_chain_are_read_back(s)
@@ -101,22 +123,6 @@ fn a_failed_commit_is_told_apart() {
             |t| fail(t, CommitFault::ErrorAfterCommit),
         );
     });
-}
-
-#[test]
-fn a_prune_is_refused_where_records_are_sealed() {
-    let Some(schema) = ready("a_prune_is_refused_where_records_are_sealed") else {
-        return;
-    };
-    raise_gate(&schema);
-    let clear = signed(&schema, &crate::audit::issuer(), 2);
-    for i in 0..6 {
-        clear.append(record(i)).unwrap();
-        for t in [acme(), globex()] {
-            clear.chain_append(&t, record(i), PLAIN).unwrap();
-        }
-    }
-    a_chain_with_a_sealer_is_not_pruned(&sealed(&schema, clear), &crate::audit::limits());
 }
 
 /// The records of the keys are appended while the record that needs them waits: that takes no

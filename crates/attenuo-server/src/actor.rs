@@ -12,10 +12,10 @@
 //! # Verification ([`ActorTrustRegistry::verify`])
 //!
 //! 1. Header and payload decode. A header with `crit` is refused (RFC 7515 section 4.1.11:
-//!    this server understands no extension). A header `typ` naming another kind of token (`attenuo+jwt`,
-//!    `oauth-id-jag+jwt`, `at+jwt`, `oauth-wag+jwt`) is refused, so a delegation token, an
-//!    ID-JAG, an access token or a Workload Authorization Grant cannot double as an actor
-//!    token.
+//!    this server understands no extension). A header `typ` naming another kind of token
+//!    ([`crate::idp::names_another_kind`]) is refused, so nothing attenuo signs (a delegation
+//!    token, an approval token, a DPoP proof, a client assertion), no ID-JAG, no access token
+//!    and no Workload Authorization Grant can double as an actor token.
 //! 2. The entry is chosen from the unverified `iss` and `sub`: an entry with `issuer` needs the
 //!    same `iss`; an entry with `spiffe_trust_domain` needs `sub` to be a SPIFFE ID in that
 //!    trust domain. No match is refused before any network call.
@@ -53,16 +53,6 @@ pub(crate) const ACTOR_TOKEN_TYPE: &str = attenuo_token::JWT_TOKEN_TYPE_URN;
 
 /// Timeout for JWKS requests.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Header `typ` values that mark a token as something other than an identity assertion.
-/// A Workload Authorization Grant (`crate::idp::wag`) is refused too, configured or not: a WIP
-/// may sign its WAGs with the key and audience of an `[[actor_trust]]` entry (ADR-0042).
-const FOREIGN_TYPS: &[&str] = &[
-    attenuo_token::TOKEN_TYPE,
-    "oauth-id-jag+jwt",
-    "at+jwt",
-    crate::idp::wag::WAG_TYP,
-];
 
 /// A rejected actor token.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -321,7 +311,7 @@ impl ActorTrustRegistry {
         attenuo_token::jose::check_crit(&header)
             .map_err(|why| ActorTokenError::Malformed(why.into()))?;
         if let Some(typ) = header.get("typ").and_then(Value::as_str) {
-            if FOREIGN_TYPS.iter().any(|t| crate::idp::typ_is(typ, t)) {
+            if crate::idp::names_another_kind(typ, None) {
                 return Err(ActorTokenError::TypMismatch(typ.to_owned()));
             }
         }
@@ -841,6 +831,33 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(e.description(), "actor_token_malformed", "{crit}");
+        }
+    }
+
+    /// A token of another kind is refused on its `typ`, before the entry is chosen: attenuo's
+    /// own token, and the statement it signs for a token broker (ADR-0046).
+    #[tokio::test]
+    async fn a_token_of_another_kind_is_refused_on_its_typ() {
+        let enc = |v: Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v).unwrap());
+        let reg = ActorTrustRegistry::from_config(&[spiffe_cfg()]).unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
+        for (typ, want) in [
+            ("JWT", "actor_token_untrusted_issuer"),
+            ("attenuo+jwt", "actor_token_typ_mismatch"),
+            ("attenuo-user+jwt", "actor_token_typ_mismatch"),
+            ("application/Attenuo-User+JWT", "actor_token_typ_mismatch"),
+        ] {
+            let token = format!(
+                "{}.{}.{}",
+                enc(serde_json::json!({"alg": "ES256", "kid": "k1", "typ": typ})),
+                enc(
+                    serde_json::json!({"sub": "spiffe://evil.org/a", "aud": "attenuo",
+                                       "exp": 1_000_100})
+                ),
+                enc(serde_json::json!("sig")),
+            );
+            let e = reg.verify(&token, now).await.unwrap_err();
+            assert_eq!(e.description(), want, "{typ}");
         }
     }
 

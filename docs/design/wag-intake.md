@@ -45,7 +45,7 @@ Hop 0 today (`crates/attenuo-server/src/idp/`, [identity providers guide](../gui
 | --- | --- | --- |
 | Key cache (`idp::jwks::JwksCache`): https, no redirects, size and time bounds, `ca_pem_path`, refetch on unknown `kid` at most once per 30 s, tenant egress rule | As is | No discovery in the first version: `jwks_url`, or an inline `jwks` read with the rules of `[[agents]] jwks` (no private key members) |
 | Claim checks (`idp::check_claims`): signature, `iss`, `aud`, `exp`, `iat`, `nbf`, `sub`, clock skew | As is | Plus `jti` required, lifetime bound, `sub` text rules |
-| `typ` compare (`idp::typ_is`) | As is | New value `oauth-wag+jwt` |
+| `typ` compare (`attenuo_token::jose::typ_is`) | As is | New value `oauth-wag+jwt` |
 | One-element `aud` array rule (ID-JAG) | Not reused | A WAG's `aud` is a single value (§5.1): a string, never an array |
 | Tenant claim check (`[[idps]] tenant`) | The idea | The claim name is per entry (`tenant_claim`), as §6.3 does not fix it |
 | Replay store (`crate::replay`, `used_credentials`) | As is | New key namespace, `wag` |
@@ -235,8 +235,8 @@ Every rule gets a test (in `tests/wag_intake.rs`, which drives the server's rout
 | R1 | `typ` must be `oauth-wag+jwt` on the WAG path | §5.1, §6.1 MUST | A WAG with `typ` `JWT`, missing, `oauth-id-jag+jwt`, `at+jwt` is refused `typ_mismatch` or goes to the ID-JAG path and is refused there | Drop the `typ` check in the WAG verifier |
 | R2 | Dispatch by `typ` only routes | ours | An ID-JAG with `typ` set to `oauth-wag+jwt` but signed by an `[[idps]]` key is refused (`untrusted_issuer` or `bad_signature`); a WAG with `typ` `oauth-id-jag+jwt` is refused by the ID-JAG verifier | Route by `typ` and skip the second check |
 | R3 | A WAG is never an ID token | RFC 8725 §3.11 | A WAG as `subject_token_type=...:id_token` from an issuer also in `[[idps]]` is `typ_mismatch`; the same for an approval ID token | Remove the `...+jwt` refusal for ID tokens |
-| R4 | A WAG is never an actor token | ours | A WAG as `actor_token` to an `[[actor_trust]]` entry with the same issuer and audience is refused `actor_token_typ_mismatch` (`tests/actor_token_hop0.rs`) | Remove `oauth-wag+jwt` from the actor token foreign list |
-| R5 | A WAG is never a client assertion | ours | A WAG as `client_assertion` is refused (`tests/private_key_jwt.rs`) | Remove it from the client assertion foreign list |
+| R4 | A WAG is never an actor token | ours | A WAG as `actor_token` to an `[[actor_trust]]` entry with the same issuer and audience is refused `actor_token_typ_mismatch` (`tests/actor_token_hop0.rs`) | Remove `oauth-wag+jwt` from `idp::FOREIGN_TYPS` |
+| R5 | A WAG is never a client assertion | ours | A WAG as `client_assertion` is refused (`tests/private_key_jwt.rs`) | The same list serves the client assertion |
 | R6 | `iss` exact | §6.1 | Trailing slash, other case, `http` scheme: `untrusted_issuer`, and no key fetch happened | Compare `iss` without case or with a trimmed slash |
 | R7 | At most one entry matches | §6.1 | Two entries for one issuer without tenant claims, or with the same value, refuse to start | Drop the overlap check |
 | R8 | Tenant claim required for a shared issuer | §6.3 | Missing claim: `missing_claim`; other value: `tenant_mismatch`; a WAG for tenant A against entry B's value is refused | Accept a missing claim |

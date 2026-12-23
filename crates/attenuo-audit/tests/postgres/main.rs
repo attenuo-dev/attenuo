@@ -55,6 +55,7 @@ mod quotas;
 mod recorded;
 mod replication;
 mod row_security;
+mod sealed_opening;
 mod sealed_writer;
 mod tenant_chain;
 mod tenant_import;

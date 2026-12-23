@@ -11,12 +11,14 @@ use attenuo_audit::seal::TagField;
 use attenuo_audit::sealed_log::{key_record, DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL};
 use attenuo_audit::value_seal::TenantSealer;
 use attenuo_audit::{
-    AuditChainsIn, AuditEntry, AuditError, AuditSink, ChainOptions, KeyRowPurpose, SealingFault,
-    SqliteAudit, SqliteLeaseStore,
+    AuditChainsIn, AuditEntry, AuditError, AuditLog, AuditRetention, AuditSink, ChainOptions,
+    EntryFilter, KeyRowPurpose, Order, PruneExpect, PruneLimits, SealingFault, SqliteAudit,
+    SqliteLeaseStore, PRUNE_TOOL,
 };
-use attenuo_core::{DecisionRecord, EncryptionInfo, TenantId};
+use attenuo_core::{Decision, DecisionRecord, EncryptionInfo, RecordKind, TenantId, ToolCall};
 use attenuo_kms::WrapErrorKind;
-use time::Duration;
+use attenuo_token::{Issuer, IssuerConfig};
+use time::{Duration, OffsetDateTime};
 
 use super::chain_keys::ChainKeys;
 use super::ring::{ChainCommitments, KeyRecord, KeyRing, RingConfig, RingParts};
@@ -42,8 +44,19 @@ struct Process {
 
 impl Process {
     fn start(fx: &Fx, path: &Path) -> Self {
+        Self::over(fx, path, |log| log)
+    }
+
+    /// As [`Self::start`], with checkpoints that `issuer` signs when asked.
+    fn signing(fx: &Fx, path: &Path, issuer: &Issuer) -> Self {
+        Self::over(fx, path, |log| {
+            log.with_checkpointing(issuer.detached_signer(), 0)
+        })
+    }
+
+    fn over(fx: &Fx, path: &Path, with: impl FnOnce(SqliteAudit) -> SqliteAudit) -> Self {
         attenuo_audit::read_as_sealed_build_for_tests(&path.to_string_lossy());
-        let log = Arc::new(SqliteAudit::open(path).unwrap());
+        let log = Arc::new(with(SqliteAudit::open(path).unwrap()));
         let rows = Arc::new(SqliteLeaseStore::open(path).unwrap());
         let of: Arc<dyn ChainKeyRecords> = log.clone();
         let keys = Arc::new(ChainKeys::new(Arc::downgrade(&of)));
@@ -83,6 +96,46 @@ impl Process {
             self.log.range(1, 1000).unwrap()
         } else {
             self.log.chain_range(t, 1, 1000).unwrap()
+        }
+    }
+
+    fn checkpoint(&self, t: &TenantId) -> Result<u64, AuditError> {
+        let now = OffsetDateTime::now_utc();
+        let signed = if t.is_default() {
+            self.log.checkpoint_signed(now)
+        } else {
+            self.log.chain_checkpoint_signed(t, now)
+        };
+        signed.map(|cp| cp.seq)
+    }
+
+    /// Prune `t`'s chain through `through`, to the last delete.
+    fn prune(&self, t: &TenantId, through: u64) {
+        let limits = PruneLimits {
+            min_age: Duration::ZERO,
+            sink: None,
+            now: OffsetDateTime::now_utc(),
+        };
+        let by = |arguments: &serde_json::Value| {
+            let call = ToolCall::new("attenuo", PRUNE_TOOL, arguments.clone());
+            let mut r = of(t);
+            r.kind = RecordKind::Admin;
+            r.decision = Decision::Allow;
+            r.server = call.server.clone();
+            r.tool = call.tool.clone();
+            r.arguments_digest = call.arguments_digest();
+            r
+        };
+        let expect = PruneExpect::default();
+        let run = |log: &dyn AuditRetention| {
+            log.prune_through_expecting(through, None, &expect, &limits, &by)
+                .unwrap();
+            while !log.prune_step(100).unwrap().done {}
+        };
+        if t.is_default() {
+            run(&*self.log);
+        } else {
+            run(&*self.log.chain_retention(t).unwrap());
         }
     }
 
@@ -324,4 +377,189 @@ fn the_key_records_of_a_closed_log_are_an_error() {
     assert!(keys.committed(&t, KeyRowPurpose::Dek, "d").is_err());
     assert!(keys.record(&t, &[]).is_err());
     assert!(sealer.lookup_tags(TagField::Subject, "a", true).is_err());
+}
+
+/// A search finds the records sealed under every index key of the chain, also under one that
+/// another process made since this one last read them; and fails when the key service refuses
+/// one of the keys.
+#[test]
+fn a_search_finds_the_records_under_every_index_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store(&dir);
+    let mut fx = Fx::new();
+    let find = |p: &Process, t: &TenantId| {
+        let filter = EntryFilter {
+            subject: Some("user:alice".into()),
+            tool: Some("create_issue".into()),
+            ..EntryFilter::default()
+        };
+        let (order, log) = (Order::Ascending, &p.log);
+        let found = if t.is_default() {
+            log.entries_matching(1, 1000, &filter, order, 100)
+        } else {
+            log.chain_entries_matching(t, 1, 1000, &filter, order, 100)
+        };
+        found.map(|all| all.iter().map(|e| e.seq).collect::<Vec<_>>())
+    };
+    let first = Process::start(&fx, &path);
+    for t in encrypted() {
+        first.append(&t, of(&t)).unwrap();
+        assert_eq!(find(&first, &t).unwrap(), [3], "{t}");
+    }
+    fx.clock.advance(RingConfig::default().index_key_max_age);
+    fx.restart();
+    let second = Process::start(&fx, &path);
+    for t in encrypted() {
+        second.append(&t, of(&t)).unwrap();
+        assert_eq!(second.keys.index_keys(&t).unwrap().len(), 2, "{t}");
+        for p in [&first, &second] {
+            assert_eq!(find(p, &t).unwrap(), [3, 6], "{t}");
+        }
+    }
+    fx.wrapper.refuse_unwrap(Some(WrapErrorKind::KeyDenied));
+    fx.restart();
+    let third = Process::start(&fx, &path);
+    for t in encrypted() {
+        let e = find(&third, &t).unwrap_err();
+        assert!(matches!(e, AuditError::Sealing { .. }), "{t}: {e}");
+    }
+}
+
+fn issuer() -> Issuer {
+    Issuer::generate(IssuerConfig {
+        issuer: "https://attenuo.test".into(),
+        audience: "attenuo".into(),
+        max_depth: 4,
+        default_ttl: Duration::minutes(5),
+    })
+}
+
+/// A prune takes the records of the keys and leaves the chain with copies of them, so the ring
+/// still finds each of its index keys, and the next process opens what is left and signs it.
+#[test]
+fn a_ring_goes_on_after_a_prune_of_its_key_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store(&dir);
+    let mut fx = Fx::new();
+    let issuer = issuer();
+    let first = Process::signing(&fx, &path, &issuer);
+    let mut index = Vec::new();
+    for t in encrypted() {
+        first.append(&t, of(&t)).unwrap();
+        let through = first.checkpoint(&t).unwrap();
+        assert_eq!(through, 3, "{t}");
+        first.append(&t, of(&t)).unwrap();
+        let before = first.keys.index_keys(&t).unwrap();
+        first.prune(&t, through);
+        let want = [
+            SEALED,
+            DEK_CREATED_TOOL,
+            INDEX_KEY_CREATED_TOOL,
+            "sealed admin.audit.prune",
+        ];
+        assert_eq!(first.shape(&t), want, "{t}");
+        assert_eq!(first.keys.index_keys(&t).unwrap(), before, "{t}");
+        first.append(&t, of(&t)).unwrap();
+        index.push(before);
+    }
+    drop(first);
+    fx.restart();
+    let second = Process::signing(&fx, &path, &issuer);
+    for (t, before) in encrypted().into_iter().zip(index) {
+        second.append(&t, of(&t)).unwrap();
+        assert_eq!(second.shape(&t).len(), 7, "{t}");
+        assert_eq!(second.keys.index_keys(&t).unwrap(), before, "{t}");
+        second.checkpoint(&t).unwrap();
+        second.verifies(&t);
+    }
+}
+
+/// Keys got ready open what is sealed under them, and say of anything else that they do not
+/// have the key: whoever holds a lock lets it go and asks the ring.
+#[test]
+fn keys_got_ready_open_their_own_records_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store(&dir);
+    let mut fx = Fx::new();
+    let first = Process::start(&fx, &path);
+    for t in encrypted() {
+        first.append(&t, of(&t)).unwrap();
+    }
+    drop(first);
+    fx.restart();
+    let second = Process::start(&fx, &path);
+    for t in encrypted() {
+        second.append(&t, of(&t)).unwrap();
+        let entries = second.entries(&t);
+        let sealed: Vec<_> = entries.iter().filter_map(AuditEntry::envelope).collect();
+        let (_, sealer) = &second.rings.0[&t];
+        let ready = RecordSealer::prepare(&**sealer).unwrap();
+        let calls = fx.wrapper.calls();
+        let e = ready.open(sealed[0]).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                AuditError::Sealing {
+                    kind: SealingFault::Unavailable,
+                    ..
+                }
+            ),
+            "{t}: {e}"
+        );
+        assert_eq!(ready.open(sealed[1]).unwrap().tool, "create_issue", "{t}");
+        assert_eq!(fx.wrapper.calls(), calls, "{t}: from memory");
+        RecordSealer::open(&**sealer, sealed[0]).unwrap();
+    }
+}
+
+/// A key row that was changed does not give its key, so nothing is signed over the entries under
+/// it: the key service refuses the wrapped key of another row, and a commitment that is not
+/// the chain's latches the signer.
+#[test]
+fn nothing_is_signed_under_a_changed_key_row() {
+    let other_key = "wrapped = (SELECT wrapped FROM encryption_keys o \
+                     WHERE o.tenant = k.tenant AND o.purpose = 'index')";
+    let other_commitment = "commitment = replace(hex(zeroblob(32)), '0', 'a')";
+    for (change, latches) in [(other_key, false), (other_commitment, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store(&dir);
+        let mut fx = Fx::new();
+        let issuer = issuer();
+        let first = Process::signing(&fx, &path, &issuer);
+        for t in encrypted() {
+            first.append(&t, of(&t)).unwrap();
+        }
+        drop(first);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let triggers: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger' \
+                 AND tbl_name = 'encryption_keys'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for name in triggers {
+            let drop = format!("DROP TRIGGER \"{name}\"");
+            conn.execute_batch(&drop).unwrap();
+        }
+        let sql = format!("UPDATE encryption_keys AS k SET {change} WHERE purpose = 'dek'");
+        assert_eq!(conn.execute(&sql, []).unwrap(), 2);
+        fx.restart();
+        let second = Process::signing(&fx, &path, &issuer);
+        let e = second.checkpoint(&TenantId::default_tenant()).unwrap_err();
+        match e {
+            AuditError::SignerLatched { seq } => assert!(latches && seq == 3, "{change}: {seq}"),
+            AuditError::Sealing { kind, .. } => {
+                assert!(
+                    !latches && kind == SealingFault::Withdrawn,
+                    "{change}: {kind:?}"
+                );
+            }
+            e => panic!("{change}: {e}"),
+        }
+        assert!(second.log.checkpoints_between(0, 100).unwrap().is_empty());
+    }
 }
