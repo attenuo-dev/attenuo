@@ -227,6 +227,8 @@ Tests every step has to pass, beside its own:
 
 ## Open questions for the owner
 
+All four are answered, each as recommended: see [More Information](#answers-of-2026-12-23).
+
 1. **Both algorithms by default in the SDKs?** Recommendation: yes (section 7).
 2. **Refuse a high `S`?** It is stricter than the RFC. Recommendation: yes, since only attenuo issues these tokens.
 3. **ES384 at the same time**, because Google names P-384 as the minimum for now? Recommendation: no. Add it when a customer's rules ask for it; the way is open.
@@ -235,3 +237,12 @@ Tests every step has to pass, beside its own:
 ## More Information
 
 [ADR-0035](0035-external-signer.md) (the external signer), [ADR-0041](0041-cloud-kms-and-hsm-signers.md) (cloud KMS and HSM signers, and why delegated keys are the default), the [KMS plan](../design/kms-signer-plan.md).
+
+### Answers of 2026-12-23
+
+The owner answered the four open questions, each with its recommendation. The rules above were written with these answers in mind and do not change. The status stays `proposed`.
+
+1. **The SDKs accept both algorithms by default** (section 7).
+2. **A signature with a high `S` is refused.** That is stricter than the RFC. It costs nothing, since only attenuo issues these tokens and it always writes the low one.
+3. **No ES384 for now.** It is added when a customer's rules ask for it.
+4. **No P-256 keys in a file in these steps.** They can come later as a small addition.
