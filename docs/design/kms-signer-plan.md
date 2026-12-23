@@ -90,7 +90,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
   2. `Backend::refresh_credential` is new: the core allows one more attempt after a `denied`, and only the backend knows how to read its credential again (for Vault, the token file).
   3. `Backend::WORDS` is new: the messages the core gives name the config section and the service (`[issuer.vault]`, "Vault signs again"), so the backend holds them as whole sentences. `pin` returns why it refused, and the backend words that too.
   4. `max_message` is left to PR 2b, which adds the refusal that reads it.
-  5. `Listing` always has a `latest`, as Vault does. A backend without one (AWS, GCP, PKCS#11) needs it optional: PR 6 or PR 8 makes that change.
+  5. `Listing` always has a `latest`, as Vault does. A backend without one (AWS, GCP, PKCS#11) needs it optional: PR 6 or PR 8 makes that change. (Done in step 10a, for PKCS#11.)
   6. `Wanted::Named` holds a list, of which the first version signs. Vault gives one version and lists them all whatever is wanted.
   7. The log lines keep the target `attenuo_server::vault_signer`, the module they came from, since it is part of each line and operators filter on it with `RUST_LOG`. PR 6 decides on a target for more than one backend and lists the change in the CHANGELOG.
   8. Each mutation was applied, the tests run, and the change reverted:
@@ -346,6 +346,76 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 - **Tests.** Signing and verification; a module replaced between open and load still loads the hashed file (the test swaps the path after open); a wrong digest refused before loading; an extractable key refused; a stuck call abandoned at the bound.
 - **Mutations.** Load by path after hashing; accept an extractable key; standard 1 to 3 and 6.
 - **Must not break.** The default build has no `cryptoki`, `libloading` or new `unsafe` (`cargo tree` check in CI).
+- **Two steps.** 10a, the section with `token_signing = "direct"` for the issuer key of a server with one tenant, for HSMs with `CKM_EDDSA`. 10b, the rest: see below.
+- **As built (10a).** `crates/attenuo-server/src/external_signer/pkcs11/`: `check.rs` (the section's checks), `platform.rs` (where the feature compiles), `module.rs` (opening, checking and loading the module, one for each process), `token.rs` (the PKCS#11 calls the backend makes, as a small trait, and their one implementation over `cryptoki`), `fault.rs` (what each PKCS#11 error means), `login.rs` (the PIN and the login), `key.rs` (finding the token and the key, and what the key must be), `workers.rs` (the threads), `hsm.rs` (the `Backend`), and `fake.rs`, a token in memory for the tests. The decisions are in the [amendment of ADR-0041](../decisions/0041-cloud-kms-and-hsm-signers.md#amendment-the-pkcs11-backend-as-built). Choices, and what 10b has to know:
+  1. **The module is opened once.** Links are followed at that one open, as for key files, since vendors ship `libfoo.so` as a link; the owner, the mode, the digest and the load all use the descriptor. The directories above are not checked, as for key files: who can write there can stop a start, but the digest keeps another file from being loaded.
+  2. **One module for each process.** `dlopen` knows a library by the name it was given, and `/proc/self/fd/<n>` names another file once the number is used again. So the descriptor stays open for as long as the process lives, also after a load that failed, and at most 8 loads are tried. The library is never finalized or closed: `cryptoki` closes it when its last handle goes, so one handle is given up on purpose. Another digest at a reload is refused with "restart the server"; two vendor libraries, or two versions of one, side by side share state that nobody has specified. Any thread that loads is waited for 10 s.
+  3. **No `unsafe` of ours.** `cryptoki` loads the module behind a safe function. The workspace keeps `deny(unsafe_code)`.
+  4. **A module's answers are not trusted.** `cryptoki` sizes some buffers by the counts the module gives, and panics on some answers. A panic in a call is caught in the worker, which counts as an error of that call and closes its session. Attributes are asked for one at a time after asking which exist, since a missing boolean can otherwise read as `false`.
+  5. **Which key.** One token by its label, with the serial number when several share it, and exactly one private key by `CKA_LABEL`, `CKA_ID` or both. No match and more than one are refused. The public key is read from the public key object with the same `CKA_ID`, or from the private key object, before the login and after it, since tokens differ. Both forms of the curve and of the point that PKCS#11 allows are taken, and SoftHSM gives each of them (one for a key it made, the other for one it imported).
+  6. **Imported keys are warned about, not refused** (`CKA_LOCAL`, `CKA_ALWAYS_SENSITIVE`, `CKA_NEVER_EXTRACTABLE`). An import keeps the `kid` on purpose, and refusing it would make the change to an HSM a rotation always.
+  7. **The PIN.** The memory of refused PINs is an HMAC with a key made at the start of the process. One login is tried at a time; other threads wait for its answer. A login that did not come back, or came back with an error that does not say whether the PIN was looked at, counts as refused, unless the same PIN worked before in this process. After "locked" there is no login until a restart, and none when the token says that one try is left. A new process does not remember: a supervisor that restarts a server with a wrong PIN tries it once for each start, which the guide says. Keeping the memory on disk would need a file that says something about the PIN.
+  8. **Threads.** At most `max_sessions` for a signer, each with its session, made when they are needed. A caller that gave up is never answered, and the thread that comes back late takes the next job. At most 256 signatures wait. The 8 lost threads are counted for the module, so that reloads do not add up. The threads are not joined at the end of the process.
+  9. **Sessions.** A signature that finds its session closed, the login lost or the token gone opens one new session, logs in once and tries once more, inside one attempt of the core. A reload while the login stands does not check the PIN: `C_Login` would answer that the user is logged in, and logging out would stop the signer in force.
+  10. **Deterministic signatures are required.** `DETERMINISTIC` is true and the core's self-test signs twice, so an HSM that hedges is refused at the start with the self-test's message. `secret_material_path` waits for an HSM that needs it: it would be a new secret on the host for no known use.
+  11. **Limits.** `max_message_bytes` is set by the operator and has no default. The 16,000 bytes of CloudHSM come with 10b.
+  12. **Where it is refused.** More than one key source, and tenancy, are refused at a start and at a keys reload, by functions of this backend that `state.rs` and `routes/keys.rs` call. A tenant's own file cannot have the section already. The environment cannot set any key of it. A build without the feature refuses the section and names the feature.
+  13. **The words of the core.** Messages, metric help and error texts that named Vault alone name the section in use. Vault's own did not change. The log target stays `attenuo_server::vault_signer` for the core's lines; PR 6 still decides on it.
+  14. **The keys file of attenuo is PKCS#8 version 2**, which OpenSSL 3.0 and SoftHSM's tool do not read. The guide has the commands that write version 1, and a test runs the guide's own text.
+  15. **Tests.** `tests/pkcs11_signer.rs` starts the server with a key in SoftHSM 2.6.1; `ATTENUO_REQUIRE_SOFTHSM=1` makes them fail instead of skip when it is not there, and the CI job `test-pkcs11` sets it. A module that was swapped is a copy of SoftHSM's file with bytes added at its end, which loads like the first and has another digest. Hangs, odd attributes, lost sessions and the count of logins use the fake. `scripts/check-pkcs11-build.sh` checks the tree of the default build and that the feature does not compile for musl and macOS. No hardware HSM was tried, and `scripts/live-pkcs11-smoke.sh` was run with SoftHSM only.
+  16. Each mutation was applied, the tests run, and the change reverted. The unit tests are in the modules above; those marked * are in `tests/pkcs11_signer.rs`:
+
+     | Mutation | Tests that fail |
+     | --- | --- |
+     | The checked file is opened again by its path for the load | `a_file_swapped_after_the_check_is_not_loaded`, `the_dynamic_loader_loads_the_checked_file` |
+     | The digest is not compared | `the_opened_file_is_checked`, `a_file_swapped_after_the_check_is_not_loaded` |
+     | The mode of the module's file is not checked | `the_opened_file_is_checked` |
+     | Its owner is not checked | `only_root_and_the_server_may_write_the_module` |
+     | The descriptor is closed after the load | `the_dynamic_loader_loads_the_checked_file`, `another_module_needs_a_restart` |
+     | A second module with another digest is loaded beside the first | `another_module_needs_a_restart` |
+     | The loaded module is loaded and initialized again at a reload, or used without checking the file | `a_module_is_loaded_once_for_the_process` |
+     | A load has no bound, or no most number of tries | `a_load_that_hangs_is_waited_for_once`; `another_module_needs_a_restart` |
+     | Standard 3: a key of another type, an extractable one, one that is not sensitive or may not sign is taken; a missing attribute is read as good; `CKA_ALWAYS_AUTHENTICATE` is not looked at | `a_key_that_can_leave_the_hsm_is_refused`, for each |
+     | The first of several keys is taken | `exactly_one_private_key_must_match` |
+     | The first of several tokens is taken, or the serial number is not compared | `exactly_one_token_must_match` |
+     | Another curve, a point of another length or a weak key is taken | `the_public_key_has_known_forms_only`, for each |
+     | The public key object of another `CKA_ID` is taken | `the_public_key_is_the_private_keys_own` |
+     | A refused PIN is not remembered | `a_wrong_pin_is_tried_once`, `a_wrong_pin_is_tried_once_across_reloads` |
+     | It is remembered by the signer and not by the process | `a_wrong_pin_is_tried_once_across_reloads` |
+     | Logins go on after "locked" | `a_locked_pin_stops_every_login` |
+     | The last try of the token is used | `the_last_try_is_not_used_up` |
+     | An unclear answer does not count as a refusal, or "already logged in" counts as a PIN that was taken | `an_unclear_answer_is_not_followed_by_another_try`, for each |
+     | A second login is tried while one hangs | `a_start_with_a_module_that_hangs_ends` |
+     | Standard 8: the PIN is in `Debug`, or its file may be open to others | `the_pin_file_is_private_and_holds_one_pin`, for each |
+     | The core asks again after a refusal though the file holds the same PIN | `only_another_pin_is_worth_another_call` |
+     | There is no bound for lost threads | `a_module_that_hangs_takes_a_bounded_number_of_threads`, `a_module_that_hangs_is_given_up_and_bounded` |
+     | Each signer counts its own lost threads | `a_module_that_hangs_is_given_up_and_bounded`, `closing_a_session_holds_nobody` |
+     | A call that was given up is answered when it comes back | `a_late_thread_answers_nobody` |
+     | The queue has no bound | `nobody_waits_for_a_thread_that_never_comes` |
+     | More sessions than `max_sessions` | `signatures_run_side_by_side_up_to_max_sessions`, `threads_are_made_as_they_are_needed_up_to_the_most` |
+     | A panic in a call ends its thread | `a_panic_ends_the_call_and_not_the_thread` |
+     | Standard 6: a signature waits longer than `timeout_ms` | `a_module_that_hangs_is_given_up_and_bounded` |
+     | The first session, login and search have no bound | `a_start_with_a_module_that_hangs_ends` |
+     | A lost session is not opened again, is opened again without end, or a session that failed is used again | `a_lost_session_is_opened_again_with_one_login`, for each |
+     | The self-test does not ask for equal signatures | `the_hsm_signs_for_the_issuer` |
+     | `max_message_bytes` is not passed on | `a_message_over_the_limit_is_not_asked_for` |
+     | Standard 1: the core takes a signature that does not verify | `a_signature_that_does_not_verify_is_refused` |
+     | Standard 2: a `kid` that `expected_kids` does not list signs | `only_an_expected_key_is_used`, `a_start_is_refused_for_what_is_wrong` * |
+     | `mechanism` or `token_signing` has a default, or takes a value that is not built | `the_mechanism_and_what_signs_tokens_are_stated`, for each |
+     | Two sources of the key are accepted | `the_hsm_is_the_only_source_of_the_key` |
+     | Tenancy is accepted at a start, or at a reload | `not_with_tenancy`; `a_limit_the_tenants_do_not_share_is_refused` (`routes/keys.rs`) |
+     | The environment sets a key of the section | `hsm_keys_are_refused_even_when_the_file_has_the_section` (`config/overrides.rs`) |
+     | The keys of the audit log are not looked for at a start or a reload | `a_reload_rotates_the_key_and_refuses_another_module` * |
+     | The messages name `[issuer.vault]` | `a_message_names_the_section_in_use` |
+     | A build without the feature makes a key instead of refusing | `a_build_without_the_feature_says_which_one_is_missing` |
+     | The default build has the feature; or the feature compiles for macOS, or for a static build | `scripts/check-pkcs11-build.sh`, for each |
+
+- **10b, not built.** Each of these is refused by 10a with a message that says so:
+  - `token_signing = "delegated"`, once steps 3b and 3c (the delegated keys in the store and the server) and PR 4 (the audit-only list of old keys) are there. The certificate is an audit signature, so the backend needs no change.
+  - An audit key of its own (`audit_key`, PR 4): a second key of the same token, which can share the module, the login and the count of lost threads.
+  - `[tenancy.pkcs11.tenants.<tenant>]`, with the limiter that the tenants share (PR 9a). Workers have to be shared too: `max_sessions` for each tenant would pass what an HSM allows.
+  - AWS CloudHSM (`mechanism = "cloudhsm_eddsa"`). Needed first: the number of `CKM_CLOUDHSM_EDDSA` from AWS's own header, and how CloudHSM gives the key type, the curve and the point of an Ed25519 key, since the rules for the key here take only the forms of PKCS#11 3.0. Then the limit of 16,000 bytes, and a run against a cluster.
+  - `secret_material_path`, if an HSM is found that does not sign deterministically.
 
 ### PR 11. Cache approval tokens
 
@@ -384,5 +454,5 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 
 - **Scope.** Opt-in: `token_signing = "direct"` on AWS KMS with an `ECC_NIST_P256` key for tokens, for organisations that allow no token key outside the KMS or an HSM. The design and the split into steps 13a to 13e are in [ADR-0047](../decisions/0047-tokens-signed-with-es256.md): verifiers first, then the issuer, then AWS, then PKCS#11 and Google Cloud KMS, and last the audit chain, which Azure and Google's HSM keys need. The audit chain stays Ed25519 on AWS.
 - **Why last.** A second algorithm touches the server, the proxy, both SDKs and `ou_sig`. The backends of PR 6, PR 8 and PR 10 can be used without it.
-- **Until then.** AWS CloudHSM through PR 10 is the one route on AWS with no token key outside an HSM, in non-FIPS mode only.
+- **Until then.** AWS CloudHSM through step 10b is the one route on AWS with no token key outside an HSM, in non-FIPS mode only. Step 10a refuses it, so until one of the two is built there is none.
 - **Must not break.** A verifier that knows only Ed25519 refuses an ES256 token and does not guess. A server with an Ed25519 key issues the same bytes as before.
