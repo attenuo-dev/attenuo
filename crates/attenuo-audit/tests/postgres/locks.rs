@@ -249,6 +249,42 @@ fn a_sealed_user_is_locked_by_its_tag_only() {
     }
 }
 
+/// A revocation by user locks the tag of the user under every index key of the tenant, not only
+/// under the newest: a lease that another process issues under any of them is ordered with it.
+#[test]
+fn a_revocation_by_user_locks_the_tag_of_every_index_key() {
+    let Some(schema) = setup("a_revocation_by_user_locks_the_tag_of_every_index_key") else {
+        return;
+    };
+    let keys = Arc::new(TestSealing::default());
+    let s = store(&schema).with_value_sealing(keys.clone());
+    let (holder, w) = (store(&schema), store(&schema));
+    let sealer = keys.sealer("default");
+    sealer.rotate_index();
+    sealer.rotate_index();
+    let tags = sealer
+        .lookup_tags(TagField::Subject, "alice", true)
+        .unwrap();
+    assert_eq!(tags.len(), 3);
+    let user = LeaseSelector::Subject("alice".into());
+    for (n, tag) in tags.iter().enumerate() {
+        // A lease to revoke each time, under the newest key.
+        s.register_issued(&issue(&format!("T{n}"), None)).unwrap();
+        let key = PostgresLeaseStore::lock_key(&schema.config.schema, "subject", &[tag]);
+        std::thread::scope(|scope| {
+            let sql = format!("SELECT pg_advisory_xact_lock({key})");
+            let hold = hold(scope, &holder, sql, true);
+            let revoke = scope.spawn(|| s.revoke_selected(&user, "left", t0()));
+            let waited = eventually(|| w.lock_waiters(key).unwrap() == 1 || revoke.is_finished())
+                && !revoke.is_finished();
+            hold.finish();
+            let out = revoke.join().unwrap().unwrap();
+            assert!(waited, "the tag under index key {} is not locked", n + 1);
+            assert_eq!(out.revoked, [id(&format!("T{n}"))]);
+        });
+    }
+}
+
 /// A root row that is deleted and made again while it is being locked is not taken as locked:
 /// the lock is taken on the new row.
 #[test]

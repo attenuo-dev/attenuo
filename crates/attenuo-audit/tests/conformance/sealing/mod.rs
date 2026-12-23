@@ -7,7 +7,9 @@
 //!   content in clear anywhere in the database;
 //! - `keys.rs`: lookups across index keys, and revocations by user while a key is made;
 //! - `outage.rs`: what a store does when the key service does not answer, and that it holds
-//!   no lock while it asks.
+//!   no lock while it asks;
+//! - `takes.rs`: approvals that change after a store opened them, and the keys of a change
+//!   unit whose transaction is open.
 
 use std::sync::Arc;
 
@@ -48,6 +50,7 @@ macro_rules! on_both {
 mod cells;
 mod keys;
 mod outage;
+mod takes;
 
 /// The user, issuer, call hash and texts of a [`Mark`] all hold its name, so that each value
 /// can be told from every other one in the rows.
