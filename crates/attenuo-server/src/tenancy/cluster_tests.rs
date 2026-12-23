@@ -5052,7 +5052,26 @@ async fn a_standby_checks_the_digests_in_force_with_the_platform_key_of_its_file
     assert_eq!(report["drift"], json!([]), "{report}");
     let unread = &report["files"]["unread"];
     assert!(unread["platform-keys"].is_object(), "{report}");
+    let body = route_of(&b).await;
+    assert_eq!(body["in_force"]["verified"], Value::Null, "{body}");
+    assert_eq!(body["drift"], json!([]), "{body}");
+    // Once they answer, the route verifies the record as the report does, and the `[issuer]`
+    // key files do not matter for it.
     drop(release);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !tenancy.report_key_reads.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the late read did not end");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    *tenancy.report_key_reads_deadline.lock().unwrap() = None;
+    let _held = hold(b.state(), "cluster report: keys");
+    let reads = &b.state().reload_reads;
+    reads.set_limit("cluster report: keys", Duration::from_millis(100));
+    let body = route_of(&b).await;
+    assert_eq!(body["in_force"]["verified"], true, "{body}");
+    assert_eq!(body["drift"], json!([]), "{body}");
+    let report = db.report_of(&b).await;
+    assert_eq!(report["in_force_verified"], true, "{report}");
 }
 
 /// The platform key's files with a rotation made on `node`'s shared keys directory: the

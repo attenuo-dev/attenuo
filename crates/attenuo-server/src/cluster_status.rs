@@ -764,13 +764,20 @@ impl OnDisk {
     }
 
     /// Whether the digests in force verify, from `ok`, their check with the keys of these
-    /// files: not known (`None`) when it failed and the key files were not read in time. The
-    /// check then had the keys in memory, and a standby does not reload: after a rotation on
-    /// the leader they are older than the record.
+    /// files: not known (`None`) when it failed and the files of the keys it takes (`needs`,
+    /// [`keys_of`]) were not read in time. The check then had the keys in memory, and a
+    /// standby does not reload: after a rotation on the leader they are older than the record.
     #[cfg(feature = "postgres")]
-    fn verified(&self, ok: bool) -> Option<bool> {
-        let late = self.unread.contains_key("keys") || self.unread.contains_key(PLATFORM_KEYS);
-        (ok || !late).then_some(ok)
+    fn verified(&self, ok: bool, needs: &[&str]) -> Option<bool> {
+        let late = needs.iter().any(|set| self.unread.contains_key(*set));
+        if !ok && late {
+            tracing::warn!(
+                "the digests in force do not verify with the keys in memory, and the key files \
+                 were not read in time: whether they verify is not known"
+            );
+            return None;
+        }
+        Some(ok)
     }
 
     /// The drift from `in_force`, the digests in force as recorded, `verified` as
@@ -1067,6 +1074,8 @@ fn client_files(file: &crate::config::Config) -> String {
                 &c.tls_client_crl_paths,
                 &c.tls_client_crl_issuer_pem_path,
                 &c.tls_client_spiffe_bundle_ca_pem_path,
+                &c.tls_client_spiffe_bundle_bootstrap_path,
+                &c.tls_client_spiffe_bundle_state_path,
             );
             format!("{read:?}")
         })
@@ -2931,6 +2940,21 @@ pub(crate) fn check_in_force(
     check_in_force_with(state, row, issuer, None)
 }
 
+/// The sets of the keys [`check_in_force`] takes for `row`: on a store enabled for tenancy the
+/// platform key, and the `[issuer]` keys only for the one record the store's marker names.
+#[cfg(feature = "postgres")]
+fn keys_of(state: &AppState, row: &attenuo_audit::InForceRecord) -> &'static [&'static str] {
+    let chain = state.platform_chain();
+    let marked = |m: attenuo_audit::InForceMark| (m.epoch, m.seq) == (row.epoch, row.seq);
+    if !chain.is_enabled() {
+        &["keys"]
+    } else if chain.pre_enable_in_force().is_some_and(marked) {
+        &["keys", PLATFORM_KEYS]
+    } else {
+        &[PLATFORM_KEYS]
+    }
+}
+
 /// [`check_in_force`] under `platform`, the platform key's public keys as its files hold them
 /// now, in place of the key in memory (the node's report); the key in memory when `None`.
 #[cfg(feature = "postgres")]
@@ -3257,7 +3281,7 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Vec<String>) {
             .keys
             .as_ref()
             .is_some_and(|k| check_in_force_with(state, row, k, f.platform_keys.as_ref()).is_ok());
-        verified = f.verified(ok);
+        verified = f.verified(ok, keys_of(state, row));
         drift = f.drift_from(Digests::parse(&row.digests).as_ref(), verified);
     }
     #[cfg(not(feature = "postgres"))]
@@ -3498,6 +3522,7 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
             });
         }
         let keys = files.as_ref().ok().and_then(|f| f.keys.clone());
+        let platform_keys = files.as_ref().ok().and_then(|f| f.platform_keys.clone());
         let read = state
             .blocking(move |s| {
                 let store = s.leadership.cluster_store().expect("checked above");
@@ -3520,10 +3545,12 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
             // The same check as the takeover's and the node's report (D16 of the tenancy
             // design): on an enabled store the platform key, or the `[issuer]` keys for the
             // one record the store's marker names.
-            let ok = keys
+            let ok = keys.as_ref().is_some_and(|k| {
+                check_in_force_with(&state, row, k, platform_keys.as_ref()).is_ok()
+            });
+            let verified = files
                 .as_ref()
-                .is_some_and(|k| check_in_force(&state, row, k).is_ok());
-            let verified = files.as_ref().map_or(Some(ok), |f| f.verified(ok));
+                .map_or(Some(ok), |f| f.verified(ok, keys_of(&state, row)));
             let old = Digests::parse(&row.digests);
             body["in_force"] = json!({
                 "epoch": row.epoch,
@@ -3707,6 +3734,14 @@ mod tests {
         let mut late = files("1");
         late.unread.insert(TENANT_FILES, "why".into());
         assert_eq!(accept_value(Some(&late), &leadership, &row(3, 4)), None);
+        // The check of the digests in force: not known when it failed and the files of the keys
+        // it takes are among those not read, and only then.
+        assert_eq!(late.verified(false, &["keys"]), Some(false));
+        late.unread.insert("keys", "why".into());
+        assert_eq!(late.verified(false, &["keys"]), None);
+        assert_eq!(late.verified(false, &["keys", PLATFORM_KEYS]), None);
+        assert_eq!(late.verified(false, &[PLATFORM_KEYS]), Some(false));
+        assert_eq!(late.verified(true, &["keys"]), Some(true));
         let vault = files(UNCHECKED);
         assert_eq!(accept_value(Some(&vault), &leadership, &row(3, 4)), None);
         let refused = DigestOverride {
