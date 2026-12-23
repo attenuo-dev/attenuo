@@ -241,6 +241,10 @@ fn uncertain(outcome: Outcome, written: usize, rest: usize) -> CommitFailure {
     })
 }
 
+fn items(from: i64, n: i64) -> Vec<chain_engine::Item> {
+    records(from, n).into_iter().map(Into::into).collect()
+}
+
 /// The engine, for every store: a transaction whose commit was uncertain is committed once
 /// only, and each outcome gives its records the right answer, on the first commit, at the
 /// bound, and record by record.
@@ -260,7 +264,7 @@ fn the_engine_never_commits_an_uncertain_transaction_again() {
     ] {
         let calls = Cell::new(0);
         let out = chain_engine::append_batch(
-            records(0, 3),
+            items(0, 3),
             &[false; 3],
             |_, _| {
                 calls.set(calls.get() + 1);
@@ -274,7 +278,7 @@ fn the_engine_never_commits_an_uncertain_transaction_again() {
     }
     // 2. The records past the bound were never in the transaction: not committed.
     let out = chain_engine::append_batch(
-        records(0, 3),
+        items(0, 3),
         &[false; 3],
         |_, _| Err(uncertain(Outcome::Committed { ours: true }, 1, 2)),
         never,
@@ -283,13 +287,13 @@ fn the_engine_never_commits_an_uncertain_transaction_again() {
     // 3. At the bound: the first prefix commits, the rest's commit is uncertain.
     let calls = Cell::new(0);
     let out = chain_engine::append_batch(
-        records(0, 3),
+        items(0, 3),
         &[false; 3],
         |mut rs, _| {
             calls.set(calls.get() + 1);
             if calls.get() == 1 {
                 let first = rs.remove(0);
-                Ok((vec![entry(1, first)], rs))
+                Ok((vec![entry(1, first.record)], rs))
             } else {
                 Err(uncertain(Outcome::Unknown, rs.len(), 0))
             }
@@ -302,7 +306,7 @@ fn the_engine_never_commits_an_uncertain_transaction_again() {
     // commit is uncertain, and the records after it are not tried.
     let calls = Cell::new(0);
     let out = chain_engine::append_batch(
-        records(0, 3),
+        items(0, 3),
         &[false; 3],
         |rs, _| {
             calls.set(calls.get() + 1);
@@ -515,7 +519,7 @@ fn a_real_busy_commit_in_rollback_journal_mode_is_confirmed_absent() {
 fn a_fenced_batch_is_not_retried() {
     let calls = Cell::new(0);
     let out = chain_engine::append_batch(
-        records(0, 3),
+        items(0, 3),
         &[false; 3],
         |rs, _| {
             calls.set(calls.get() + 1);

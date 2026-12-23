@@ -402,6 +402,7 @@ impl TenantRetention<'_> {
             .checkpointing
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
+        inner.sealing.refuse_prune(&self.chain)?;
         let chain = &self.chain;
         let tenant = &self.tenant;
         // The record is the tenant's: it carries the tenant, inside its entry hash.

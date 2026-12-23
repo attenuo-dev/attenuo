@@ -135,7 +135,8 @@ pub fn header_record(header: &RecordHeader) -> Result<DecisionRecord, SealError>
 
 /// The record of a key taken into use: an allowed admin record of the server, `tool` one of
 /// [`KEY_RECORD_TOOLS`], made by `subject` (`urn:attenuo:admin`, or that, `:` and a name).
-/// `at` is when the key went into use. The store sets its tenant.
+/// `at` is when the record is written; `info` says when the key went into use. The store sets its
+/// tenant.
 pub fn key_record(
     tool: &str,
     info: EncryptionInfo,

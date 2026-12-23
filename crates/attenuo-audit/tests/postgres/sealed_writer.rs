@@ -1,0 +1,372 @@
+//! The Postgres store writes the records of an encrypted tenant sealed (ADR-0040 sections 2
+//! and 3): the checks every store passes (`common/sealed.rs`), and what only this store has: a
+//! change unit's records, the cluster's, and the pending records, which are sealed when they
+//! are written and reach the chain as they are.
+
+use std::sync::Arc;
+use std::time::Duration as StdDuration;
+
+use attenuo_audit::record_seal::testing::unavailable;
+use attenuo_audit::{
+    canonical_record_json, ordinary_tail_limit, slack_tail_limit, AuditChainsIn, AuditError,
+    AuditSink, KeyRowsIn, LeaseRegistryIn, PendingRecordsIn, PostgresAudit, RecordedChangesIn,
+    SealingFault,
+};
+use attenuo_core::{LeaseId, TenantId};
+use time::Duration;
+
+use crate::audit::{log, signed, sql};
+use crate::cluster::Bare;
+use crate::common::sealed::{
+    a_chain_with_a_sealer_is_not_pruned, a_failed_commit_of_a_sealed_record_is_told_apart,
+    a_record_that_cannot_be_sealed_is_not_written, acme, chains_link_under_load, encrypted, globex,
+    records_are_sealed_after_their_keys, revocation, sealing_of, stamped,
+    the_key_records_of_a_chain_are_read_back, Sealed, PLAIN, SLACK,
+};
+use crate::common::{record, t0};
+use crate::tenant_chain::ready;
+use crate::Schema;
+
+/// Raise the schema's `min_reader_version` to 3, as turning encryption on does.
+fn raise_gate(schema: &Schema) {
+    sql(
+        schema,
+        "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'",
+    )
+    .unwrap();
+    attenuo_audit::read_as_sealed_build_for_tests(&schema.config.schema);
+}
+
+/// `log` over `schema`, its default chain and tenant `acme` encrypted.
+fn sealed(schema: &Schema, log: PostgresAudit) -> Sealed<PostgresAudit> {
+    let log = Arc::new(log);
+    let sealing = sealing_of(&log, &schema.admin as &dyn KeyRowsIn);
+    log.set_record_sealing(sealing.clone()).unwrap();
+    Sealed { log, sealing }
+}
+
+fn check(test: &str, f: impl FnOnce(&Schema, &Sealed<PostgresAudit>)) {
+    let Some(schema) = ready(test) else {
+        return;
+    };
+    raise_gate(&schema);
+    f(&schema, &sealed(&schema, log(&schema)));
+}
+
+#[test]
+fn records_of_an_encrypted_tenant_are_sealed_after_its_key_records() {
+    check(
+        "records_of_an_encrypted_tenant_are_sealed_after_its_key_records",
+        |_, s| records_are_sealed_after_their_keys(s),
+    );
+}
+
+#[test]
+fn nothing_is_written_for_a_record_that_cannot_be_sealed() {
+    check(
+        "nothing_is_written_for_a_record_that_cannot_be_sealed",
+        |_, s| a_record_that_cannot_be_sealed_is_not_written(s),
+    );
+}
+
+#[test]
+fn each_chain_links_under_load() {
+    check("each_chain_links_under_load", |_, s| {
+        chains_link_under_load(s)
+    });
+}
+
+#[test]
+fn key_records_are_read_back() {
+    check("key_records_are_read_back", |_, s| {
+        the_key_records_of_a_chain_are_read_back(s)
+    });
+}
+
+#[test]
+fn a_failed_commit_is_told_apart() {
+    use attenuo_audit::postgres::CommitFault;
+    check("a_failed_commit_is_told_apart", |_, s| {
+        let fail = |t: &TenantId, fault| match t.is_default() {
+            true => s.log.fail_next_commit(fault, true),
+            false => s.log.fail_next_tenant_commit(fault),
+        };
+        a_failed_commit_of_a_sealed_record_is_told_apart(
+            s,
+            |t| fail(t, CommitFault::ServerRefused),
+            |t| fail(t, CommitFault::ErrorAfterCommit),
+        );
+    });
+}
+
+#[test]
+fn a_prune_is_refused_where_records_are_sealed() {
+    let Some(schema) = ready("a_prune_is_refused_where_records_are_sealed") else {
+        return;
+    };
+    raise_gate(&schema);
+    let clear = signed(&schema, &crate::audit::issuer(), 2);
+    for i in 0..6 {
+        clear.append(record(i)).unwrap();
+        for t in [acme(), globex()] {
+            clear.chain_append(&t, record(i), PLAIN).unwrap();
+        }
+    }
+    a_chain_with_a_sealer_is_not_pruned(&sealed(&schema, clear), &crate::audit::limits());
+}
+
+/// The records of the keys are appended while the record that needs them waits: that takes no
+/// connection and no place of the tenant's share beside the ones the append has.
+#[test]
+fn one_connection_and_a_share_of_one_are_enough() {
+    let Some(schema) = ready("one_connection_and_a_share_of_one_are_enough") else {
+        return;
+    };
+    raise_gate(&schema);
+    let mut config = schema.config.clone();
+    config.pool_size = 1;
+    let log = PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(StdDuration::from_secs(3600));
+    log.chain_shares().set(&acme(), 1);
+    let s = sealed(&schema, log);
+    for t in encrypted() {
+        s.append(&t, record(0), PLAIN).unwrap();
+        s.append(&t, revocation(1), SLACK).unwrap();
+        assert_eq!(s.entries(&t).len(), 4, "{t}");
+        s.verifies(&t);
+    }
+}
+
+fn is_unavailable(e: &AuditError) -> bool {
+    matches!(
+        e,
+        AuditError::Sealing {
+            kind: SealingFault::Unavailable,
+            ..
+        }
+    )
+}
+
+fn lease(schema: &Schema, t: &TenantId, name: &str) -> LeaseId {
+    let id = LeaseId::new(format!("{t}-{name}"));
+    schema
+        .admin
+        .register(t, &id, None, t0() + Duration::hours(1))
+        .unwrap();
+    id
+}
+
+fn is_active(schema: &Schema, t: &TenantId, id: &LeaseId) -> bool {
+    schema.admin.is_active(t, id, t0()).unwrap()
+}
+
+/// A change unit's records are sealed as any others, the records of the tenant's keys before
+/// them. When the keys cannot be had, or are dropped while the unit runs, neither the change
+/// nor its records are written.
+#[test]
+fn a_change_units_records_are_sealed() {
+    check("a_change_units_records_are_sealed", |schema, s| {
+        for t in encrypted() {
+            let (kept, revoked) = (lease(schema, &t, "kept"), lease(schema, &t, "revoked"));
+            let sealer = s.sealing.sealer(&t);
+
+            sealer.fail_prepare(unavailable());
+            let unit = s.log.begin_change(&t);
+            let e = unit.revoke(&kept, "test", t0()).unwrap_err();
+            assert!(is_unavailable(&e), "{e}");
+            unit.abandon(e);
+            let unit = s.log.begin_change(&t);
+            unit.revoke(&kept, "test", t0()).unwrap();
+            sealer.fail_seal(unavailable());
+            let e = unit.chain(vec![record(0)], PLAIN).unwrap_err();
+            assert!(is_unavailable(&e), "{e}");
+            assert!(!unit.commit().unwrap_err().applied);
+            assert!(is_active(schema, &t, &kept));
+
+            let unit = s.log.begin_change(&t);
+            unit.revoke(&revoked, "test", t0()).unwrap();
+            let records = [record(1), revocation(2)];
+            let entries = unit.chain(records.to_vec(), PLAIN).unwrap();
+            unit.commit().unwrap();
+            assert!(!is_active(schema, &t, &revoked));
+            assert_eq!(s.entries(&t)[2..], entries[..], "{t}");
+            let want = records.map(|r| stamped(&t, r));
+            assert_eq!(s.opened(&t, 2), want, "{t}");
+            s.verifies(&t);
+        }
+    });
+}
+
+/// How many records of `t` are pending.
+fn pending(schema: &Schema, t: &TenantId) -> i64 {
+    let count = format!("SELECT count(*) FROM audit_pending WHERE tenant = '{t}'");
+    schema.admin.with_raw_tx(|tx| tx.value_i64(&count)).unwrap()
+}
+
+/// A pending record is sealed when it is written, and its row leaves for the entry that holds
+/// the same text. When it cannot be sealed, its effect is not applied either; keys dropped
+/// once are got ready again.
+#[test]
+fn a_pending_record_is_sealed_when_it_is_written() {
+    check(
+        "a_pending_record_is_sealed_when_it_is_written",
+        |schema, s| {
+            for t in encrypted() {
+                let id = lease(schema, &t, "l1");
+                let sealer = s.sealing.sealer(&t);
+                let r = revocation(1);
+                let revoke = || s.log.revoke_recorded(&t, &id, "test", t0(), &|_| r.clone());
+                sealer.fail_prepare(unavailable());
+                assert!(is_unavailable(&revoke().unwrap_err()));
+                sealer.fail_seal(unavailable());
+                sealer.fail_seal(unavailable());
+                assert!(is_unavailable(&revoke().unwrap_err()));
+                assert!(is_active(schema, &t, &id), "{t}: nothing was applied");
+                assert_eq!(pending(schema, &t), 0);
+
+                sealer.fail_seal(unavailable());
+                let done = revoke().unwrap();
+                assert!(!is_active(schema, &t, &id));
+                // The table lets a row go only for the entry that holds the same text, so a
+                // sealed entry and no row left say that the row was sealed as well.
+                let e = s
+                    .log
+                    .wait_recorded(&t, &done.record_id, StdDuration::from_secs(10))
+                    .unwrap()
+                    .expect("drained");
+                assert!(e.is_sealed());
+                assert_eq!(pending(schema, &t), 0);
+                assert_eq!(s.opened(&t, 2), [stamped(&t, r.clone())]);
+                s.verifies(&t);
+            }
+        },
+    );
+}
+
+/// At the bound of unsigned entries a revocation still gets in, sealed: its pending row says
+/// that it may use the slack, and its header that it is a revocation. A sealed row of another
+/// kind of record does not, whatever its row says, and neither does an ordinary append. The
+/// records of the keys may, or no revocation could follow them.
+#[test]
+fn a_sealed_revocation_uses_the_slack_and_no_other_record_does() {
+    const EVERY: u64 = 5;
+    let test = "a_sealed_revocation_uses_the_slack_and_no_other_record_does";
+    let Some(schema) = ready(test) else {
+        return;
+    };
+    raise_gate(&schema);
+    let (switch, issuer) = crate::audit::switched_issuer();
+    let clear = signed(&schema, &issuer, EVERY);
+    switch.set_down(true);
+    let bound = usize::try_from(ordinary_tail_limit(EVERY)).unwrap() - 1;
+    for i in 0..bound {
+        clear.append(record(i)).unwrap();
+        clear.chain_append(&acme(), record(i), PLAIN).unwrap();
+    }
+    let s = sealed(&schema, clear);
+    for t in encrypted() {
+        let live = lease(&schema, &t, "live");
+        assert!(s.append(&t, record(80), PLAIN).is_err());
+        assert_eq!(s.entries(&t).len(), bound + 2, "the key records went in");
+        // A decision whose row says that it may use the slack, by a hand that wrote it.
+        let asks = s
+            .log
+            .revoke_recorded(&t, &live, "test", t0(), &|_| record(81))
+            .unwrap();
+        let rows = format!("SELECT count(*) FROM audit_pending WHERE slack AND tenant = '{t}'");
+        let asking = schema.admin.with_raw_tx(|tx| tx.value_i64(&rows)).unwrap();
+        assert_eq!(asking, 0, "{t}: decided on the record before it was sealed");
+        sql(
+            &schema,
+            &format!(
+                "ALTER TABLE audit_pending DISABLE TRIGGER USER; \
+                 UPDATE audit_pending SET slack = true WHERE tenant = '{t}'; \
+                 ALTER TABLE audit_pending ENABLE TRIGGER USER"
+            ),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let other = lease(&schema, &t, "other");
+        let revoked = s
+            .log
+            .revoke_recorded(&t, &other, "test", t0(), &|_| revocation(82))
+            .unwrap();
+        let recorded = |id: &str, secs| {
+            s.log
+                .wait_recorded(&t, id, StdDuration::from_secs(secs))
+                .unwrap()
+        };
+        assert!(recorded(&revoked.record_id, 10).is_some(), "{t}");
+        assert!(recorded(&asks.record_id, 0).is_none(), "{t}");
+        assert_eq!(s.entries(&t).len(), bound + 3);
+        s.append(&t, revocation(83), SLACK).unwrap();
+        assert!(s.entries(&t).len() < usize::try_from(slack_tail_limit(EVERY)).unwrap());
+        s.verifies(&t);
+    }
+    switch.set_down(false);
+}
+
+/// A pending row in the clear, left from before the tenant was encrypted, never follows a
+/// sealed entry: the chain takes no record until it is gone.
+#[test]
+fn a_clear_pending_row_stops_an_encrypted_chain() {
+    let Some(schema) = ready("a_clear_pending_row_stops_an_encrypted_chain") else {
+        return;
+    };
+    raise_gate(&schema);
+    let s = sealed(&schema, log(&schema));
+    // Planted, so that no drain is woken for it; the keys' own records are in already.
+    for t in encrypted() {
+        s.append(&t, record(0), PLAIN).unwrap();
+        let r = stamped(&t, revocation(1));
+        let json = canonical_record_json(&r).replace('\'', "''");
+        sql(
+            &schema,
+            &format!(
+                "INSERT INTO audit_pending (tenant, record_id, record_json, slack, created_at) \
+                 VALUES ('{t}', '{}', '{json}', true, '2026-10-23T00:00:00Z')",
+                r.id
+            ),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+    for t in encrypted() {
+        let e = s.append(&t, record(2), PLAIN).unwrap_err();
+        assert!(e.to_string().contains("is not sealed"), "{t}: {e}");
+        let unit = s.log.begin_change(&t);
+        let e = unit.chain(vec![record(3)], PLAIN).unwrap_err();
+        assert!(e.to_string().contains("is not sealed"), "{t}: {e}");
+        unit.abandon(e);
+        assert_eq!(s.entries(&t).len(), 3);
+        assert_eq!(pending(&schema, &t), 1);
+    }
+}
+
+/// The records of a change of the cluster's rows go to the default chain, sealed when that is
+/// encrypted; and of a unit of one tenant, to that tenant's.
+#[test]
+fn a_cluster_changes_records_are_sealed() {
+    let Some(db) = Bare::new("a_cluster_changes_records_are_sealed") else {
+        return;
+    };
+    db.sql("UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'")
+        .unwrap();
+    attenuo_audit::read_as_sealed_build_for_tests(&db.config.schema);
+    let (lease, cluster) = crate::cluster_tables::led(&db, "a");
+    let log = Arc::new(PostgresAudit::open(&db.config, &lease.fence()).unwrap());
+    let sealing = sealing_of(&log, &db.store(&lease.fence()) as &dyn KeyRowsIn);
+    log.set_record_sealing(sealing.clone()).unwrap();
+    let cluster = cluster.with_records(log.clone());
+    let s = Sealed { log, sealing };
+    let r = record(1);
+    let change = cluster.begin_change().unwrap();
+    change.chain(vec![r.clone()], PLAIN).unwrap();
+    change.commit().unwrap();
+    let change = cluster.begin_change_in(&acme()).unwrap();
+    change.chain(vec![r.clone()], PLAIN).unwrap();
+    change.commit().unwrap();
+    for t in encrypted() {
+        assert_eq!(s.opened(&t, 2), [stamped(&t, r.clone())], "{t}");
+        s.verifies(&t);
+    }
+}

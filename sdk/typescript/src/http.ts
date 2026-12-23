@@ -155,7 +155,9 @@ export class Http {
   ): Promise<Response> {
     let url = `${this.base}${path}`;
     if (opts.query) {
-      const qs = new URLSearchParams(Object.entries(opts.query).map(([k, v]) => [k, String(v)]));
+      const qs = new URLSearchParams(
+        Object.entries(opts.query).map(([k, v]): [string, string] => [k, String(v)]),
+      );
       url += `?${qs.toString()}`;
     }
     const headers: Record<string, string> = { ...this.headers, ...opts.headers };

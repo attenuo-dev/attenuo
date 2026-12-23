@@ -5,7 +5,7 @@
       "name": "a data key's record",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -17,6 +17,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -33,7 +34,7 @@
       "name": "an index key's record",
       "record": {
         "agents": [],
-        "arguments_digest": "31af440fd0c84f46ea1d1184bde8ca16fe7af8a92e45e4ccd35b98c889973c01",
+        "arguments_digest": "9971b4cf08cfccc9cc6f7e81e77bd87f5c9b6d4dea1baca46fb28e4e7eed219b",
         "at": "2026-12-10T09:00:02Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -45,6 +46,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-i1",
+          "made_at": "2026-12-10T09:00:02Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000002",
@@ -105,7 +107,7 @@
       "name": "a data key's record by the admin token",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -117,6 +119,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -133,7 +136,7 @@
       "name": "a data key's record of another time",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:00.123456789+05:30",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -145,6 +148,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -161,7 +165,7 @@
       "name": "a key record of another version and epoch",
       "record": {
         "agents": [],
-        "arguments_digest": "4c9b76abb6261db92fea884946ed735179b4ef767c628c74275e6bab06657308",
+        "arguments_digest": "b9147ab51497a9861109e01e1084ae42e70534d51be974d2e70341496301534f",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -173,6 +177,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 4294967295,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -189,7 +194,7 @@
       "name": "a key record with a long reference",
       "record": {
         "agents": [],
-        "arguments_digest": "d6b15c2cceec820f8ffe3b0480aaa3d7f5aab1348c2c62774226790229d6b04c",
+        "arguments_digest": "7c1be26e8aa14abaa47374648353c5db159524bf8a96602b5a581cc6e7e80892",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -201,6 +206,36 @@
           "kek_ref": "🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": true,
+      "name": "a key record written again after its key went into use",
+      "record": {
+        "agents": [],
+        "arguments_digest": "50dac7b60bcfa374bab7e1a5bab0564d1eb9cfc9cc1324de06f145477fcb59e8",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-11-01T09:00:00.25Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -289,7 +324,7 @@
       "name": "a key record without its key",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -308,7 +343,7 @@
       "name": "another admin record",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -327,7 +362,7 @@
       "name": "a key record of another tool",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -339,6 +374,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -355,7 +391,7 @@
       "name": "a key record of a tool whose form is not fixed yet",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -367,6 +403,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -383,7 +420,7 @@
       "name": "a key record of another server",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -395,6 +432,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -411,7 +449,7 @@
       "name": "a key record denied",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -423,6 +461,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -439,7 +478,7 @@
       "name": "a key record of another reason",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -451,6 +490,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -467,7 +507,7 @@
       "name": "a key record of another kind",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -479,6 +519,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -495,7 +536,7 @@
       "name": "a key record of a user",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -507,6 +548,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -523,7 +565,7 @@
       "name": "a key record of a subject that only starts as the admin's",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -535,6 +577,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -551,7 +594,7 @@
       "name": "a key record of an admin with no name",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -563,6 +606,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -579,7 +623,7 @@
       "name": "a key record of an admin with a text for a name",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -591,6 +635,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -609,7 +654,7 @@
         "agents": [
           "planner"
         ],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -621,6 +666,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -637,7 +683,7 @@
       "name": "a key record with a depth",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 1,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -649,6 +695,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -665,7 +712,7 @@
       "name": "a key record with a chain digest",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -677,6 +724,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -693,7 +741,7 @@
       "name": "a key record with a chain id",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -706,6 +754,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -722,7 +771,7 @@
       "name": "a key record with a lease",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -734,6 +783,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -752,7 +802,7 @@
       "name": "a key record with a session",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -764,6 +814,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -781,7 +832,7 @@
       "name": "a key record with a policy",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -793,6 +844,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -819,7 +871,7 @@
           "tenant_record_id": "00000000-0000-4000-8000-000000000001"
         },
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -831,6 +883,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -847,7 +900,7 @@
       "name": "a key record with a member no record has",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "3b22515921271df5fb3eac0fa4885027106762ce3f9f692e7619bcb17cbc8af1",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -859,6 +912,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -888,6 +942,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -904,7 +959,7 @@
       "name": "a key record with a member more",
       "record": {
         "agents": [],
-        "arguments_digest": "39d74512310a58f9e0f067be6fb256535eed83f1b69abd247df551aa8c4e289a",
+        "arguments_digest": "e355093025da7ac35d12c58670693dc6f3fc83cdf9c4822cfe09392968439dbe",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -916,6 +971,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001",
           "note": "a text"
         },
@@ -933,7 +989,7 @@
       "name": "a key record with no node",
       "record": {
         "agents": [],
-        "arguments_digest": "c3ea98919a8202d52bd0b85e3246d2ff083c31d5797d05695b9dd4a7b1430cf5",
+        "arguments_digest": "739a9571e8bc24a13bb36c9b23f66a3e59e0b78da935fe1877a477736c6b5234",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -944,7 +1000,8 @@
           "kek_backend": "file",
           "kek_ref": "keys/kek",
           "kek_version": 1,
-          "key_id": "default-d1"
+          "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z"
         },
         "id": "00000000-0000-4000-8000-000000000001",
         "kind": "admin",
@@ -960,7 +1017,7 @@
       "name": "a key record with a node of another form",
       "record": {
         "agents": [],
-        "arguments_digest": "9276c0a384d7b8d9267f3b3877719905a171b2b66b41190173c5837268157f2d",
+        "arguments_digest": "54f9617eae50111bd2e28cfbfd030627d9c194768e197063def730afaa783c21",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -972,6 +1029,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -988,7 +1046,7 @@
       "name": "a key record with a text as its key id",
       "record": {
         "agents": [],
-        "arguments_digest": "1bc3d324100d16a3d47deca38a8ba44fcd57e78c95dceec1551993981b7a1ed4",
+        "arguments_digest": "67098a83ec8128124093982d1852f083a16fdd52af7eb374c47e03d52bbbebc4",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -1000,6 +1058,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "a text",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -1016,7 +1075,7 @@
       "name": "a key record with no key id",
       "record": {
         "agents": [],
-        "arguments_digest": "44837a309905784a2481418c078576f73e48c1aaf87e511887a33e47882bebe7",
+        "arguments_digest": "9a8cf194687e4fd134a2e5a2df9443bb343ee8198a6eaeb09bb04bd784bdbce3",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -1028,6 +1087,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -1044,7 +1104,7 @@
       "name": "a key record with a long key id",
       "record": {
         "agents": [],
-        "arguments_digest": "f39af6b243d977ca0cc76e2399677ddd957d8b691880debd2d0c9283e4fb24ab",
+        "arguments_digest": "65287c83a60de03de30f896904b5d81ebf65863093b3b7492c643398a96f7ba4",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -1056,6 +1116,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -1072,7 +1133,7 @@
       "name": "a key record with a commitment in capitals",
       "record": {
         "agents": [],
-        "arguments_digest": "f819d1647f46c996fc88fdfcdf99474ba6833b3a67cc3170867ca13eb0dd4c46",
+        "arguments_digest": "30ad87b600bc294d2bea8fcea8f881581986c29f893b524e74e45020aeaa056f",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -1084,6 +1145,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -1100,7 +1162,7 @@
       "name": "a key record with a short commitment",
       "record": {
         "agents": [],
-        "arguments_digest": "6350fb1c4e62faec6ec105cb5a136f9c8c68142ef07c44e0ed5e390b673afb74",
+        "arguments_digest": "f20f1d241670cb734d4092057fc9b967bd34be7e71fdf6779c81eaf63ff1c7f9",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -1112,6 +1174,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -1128,7 +1191,7 @@
       "name": "a key record with a backend in capitals",
       "record": {
         "agents": [],
-        "arguments_digest": "c645017da9fcdea184f1691639c53efd2a12c2749beb1277a4281e847f86ee1a",
+        "arguments_digest": "2c5f78168501c7e560a224a1b780fde8fe8d9f75bf03bd22544ef38b96b713bb",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -1140,6 +1203,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -1156,7 +1220,7 @@
       "name": "a key record with an empty reference",
       "record": {
         "agents": [],
-        "arguments_digest": "95e5d12d097983f76214c2ee19ceecda7fdffa84d955ccdec60a2c881ca049fb",
+        "arguments_digest": "ffed2a87ced962ef716094a23d8bcc2f847fd505f28424c5e48671b212dbcd0f",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -1168,6 +1232,7 @@
           "kek_ref": "",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -1184,7 +1249,7 @@
       "name": "a key record with too long a reference",
       "record": {
         "agents": [],
-        "arguments_digest": "9e4659a32197a9c38db981c0c267f0daa8aef8523e34486028d4afe17ca74b65",
+        "arguments_digest": "ad2bda2ca1daea3a3a74f7591b7e5468ffc7e260bf1aa63bf58b50395dac69aa",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -1196,6 +1261,7 @@
           "kek_ref": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -1212,7 +1278,7 @@
       "name": "a key record with a reference with a NUL",
       "record": {
         "agents": [],
-        "arguments_digest": "23be0828b0f3479de01892e29fee6a1a889eddcb21ef4b6880e58f3f09e07849",
+        "arguments_digest": "7b8c67e7e174384a44c6d6be5dd477797e27c266c2674ab97cab247be4d16644",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -1224,6 +1290,7 @@
           "kek_ref": "a\u0000b",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -1240,7 +1307,7 @@
       "name": "a key record with version 0",
       "record": {
         "agents": [],
-        "arguments_digest": "95a84ea695ce167793a99621ba9eaaacfdceb1226f824e7781022b78afca2bc7",
+        "arguments_digest": "ba9fb0cb3a8bd7e4a30852671cad855dc813d3bc5ab4fa53886d1ef4c7d47ae8",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -1252,6 +1319,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 0,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -1268,7 +1336,7 @@
       "name": "a key record with an epoch past what every reader holds",
       "record": {
         "agents": [],
-        "arguments_digest": "db05b6db7e396e1f093eba8ab1abeef6481fe3d25ff9d350a87f36aa68ea6579",
+        "arguments_digest": "05f33a3669ce799ea68036ea48384c1e2aa8a7e6a98808cec2a9538fcf1c3d89",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -1280,6 +1348,122 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:01Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with no time its key was made",
+      "record": {
+        "agents": [],
+        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a time its key was made in another spelling",
+      "record": {
+        "agents": [],
+        "arguments_digest": "6c0648f86c836babaffa34670f43ce05061a4b663d0e208fa31d2e78fb5c9f9e",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-11-01T09:00:00+00:00",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a day no month has as the time its key was made",
+      "record": {
+        "agents": [],
+        "arguments_digest": "678e9c19c8cd64036a0e2ae5bbb5f696e569abb64bdc1e456bd5108a0cd63d28",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": "2026-11-31T09:00:00Z",
+          "node": "node-a/00000000000000000000000000000001"
+        },
+        "id": "00000000-0000-4000-8000-000000000001",
+        "kind": "admin",
+        "leases": [],
+        "originating_subject": "urn:attenuo:admin:key-ring",
+        "reason": "admin_action",
+        "server": "attenuo",
+        "tool": "encryption.dek_created"
+      }
+    },
+    {
+      "may_follow": false,
+      "name": "a key record with a number as the time its key was made",
+      "record": {
+        "agents": [],
+        "arguments_digest": "9eb9f475bb11bc4c91b5992d97f7b7019d14031b9fcab77b62d3512995444f3f",
+        "at": "2026-12-10T09:00:01Z",
+        "chain_depth": 0,
+        "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "decision": "allow",
+        "encryption": {
+          "commitment": "dee999b877d3df9906b1be105f37e9c017061c838f2989827f2cac741af8c2fb",
+          "epoch": 1,
+          "kek_backend": "file",
+          "kek_ref": "keys/kek",
+          "kek_version": 1,
+          "key_id": "default-d1",
+          "made_at": 1,
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -1817,11 +2001,11 @@
   ],
   "entries": [
     {
-      "entry_hash": "4a5f841ede17f04e6000f7e50a76984b04df9d095008a9f78f804f156f0acd78",
+      "entry_hash": "dc5e9186af4f241d489f55cca48dac5677da22d213e08315e24b17e046b0ca53",
       "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
       "record": {
         "agents": [],
-        "arguments_digest": "31af440fd0c84f46ea1d1184bde8ca16fe7af8a92e45e4ccd35b98c889973c01",
+        "arguments_digest": "12250e1f98648a1aec6c9e6a39a632dcc63f383e68443de9843a1694fffbf6dc",
         "at": "2026-12-10T09:00:01Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -1833,6 +2017,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-i1",
+          "made_at": "2026-12-10T09:00:01Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000001",
@@ -1846,11 +2031,11 @@
       "seq": 1
     },
     {
-      "entry_hash": "7a7d4dbe4dca6768e40410dc8804d58bd9839209c0f1def992353541c809e990",
-      "prev_hash": "4a5f841ede17f04e6000f7e50a76984b04df9d095008a9f78f804f156f0acd78",
+      "entry_hash": "bf9eb5e51fb9fc47b2946e2a3150976e38db9dc1eb01eabe57cd48cc7fdbda7a",
+      "prev_hash": "dc5e9186af4f241d489f55cca48dac5677da22d213e08315e24b17e046b0ca53",
       "record": {
         "agents": [],
-        "arguments_digest": "13e436d76f5ea209c0bce6a7ce135fb6effbd09afd35562a58150600d60e781b",
+        "arguments_digest": "74ef76d79d74d3f616d462ab1bd97d7dca7c22284c504d21d472a46d268ce7a8",
         "at": "2026-12-10T09:00:02Z",
         "chain_depth": 0,
         "chain_digest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
@@ -1862,6 +2047,7 @@
           "kek_ref": "keys/kek",
           "kek_version": 1,
           "key_id": "default-d1",
+          "made_at": "2026-12-10T09:00:02Z",
           "node": "node-a/00000000000000000000000000000001"
         },
         "id": "00000000-0000-4000-8000-000000000002",
@@ -1875,8 +2061,8 @@
       "seq": 2
     },
     {
-      "entry_hash": "350117a5a048dd8e4ea3dca2a80c4308ba2be60a75aea61cf0b3eae59861c342",
-      "prev_hash": "7a7d4dbe4dca6768e40410dc8804d58bd9839209c0f1def992353541c809e990",
+      "entry_hash": "8687e2143cd6213b25408dbb225783e9ca1f337a0ed64890b565a05cdedc642e",
+      "prev_hash": "bf9eb5e51fb9fc47b2946e2a3150976e38db9dc1eb01eabe57cd48cc7fdbda7a",
       "record": {
         "agents": [
           "t1:9e6ebedb13f9fe08ba5f9ff375fb25f1",

@@ -25,7 +25,8 @@
 //! tenant's connections. They are the records of an operator's action that changed something (a lease
 //! revocation, a keys reload, a reload that only removes or narrows entries, a budget refund),
 //! sent by an admin of the platform or of that tenant; nothing an agent or an unauthenticated
-//! caller can cause uses them. Only the writer's own bounds and the in-flight caps of the admin
+//! caller can cause uses them, but for the record of an encrypted tenant's key taken into use,
+//! which any record of the tenant may need first ([`crate::record_seal`]). Only the writer's own bounds and the in-flight caps of the admin
 //! routes that send them hold them back.
 //!
 //!On Postgres an append, and a change unit of a tenant (an issuance, a renewal, an

@@ -13,6 +13,7 @@
 //! and row-level security on the tenant tables (`row_security.rs`); and the audit chains of
 //! the tenants other than the default, their triggers and their checkpoints (`tenant_chain.rs`);
 //! and each tenant's quotas: their counts' own tenant filters, and migration 16 (`quotas.rs`);
+//! and sealed records, as every kind of write makes them (`sealed_writer.rs`);
 //! and `attenuo store enable-tenancy`, its checks and who may write the marker (`enable.rs`);
 //! and the locks of the accounts of console operators (`console_accounts.rs`).
 //!
@@ -56,6 +57,7 @@ mod quotas;
 mod recorded;
 mod replication;
 mod row_security;
+mod sealed_writer;
 mod tenant_chain;
 mod tenant_import;
 mod tenant_keep;
