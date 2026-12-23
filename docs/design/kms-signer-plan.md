@@ -422,7 +422,8 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
      | A panic before the call, while the session is made, ends its thread | `a_panic_before_the_call_keeps_the_place` |
      | Standard 6: a signature waits longer than `timeout_ms` | `a_module_that_hangs_is_given_up_and_bounded` |
      | The first session, login and search have no bound | `a_start_with_a_module_that_hangs_ends` |
-     | A lost session is not opened again, or a session that failed is used again | `a_lost_session_is_opened_again_with_one_login`, for each |
+     | A lost session is not opened again | `a_lost_session_is_opened_again_with_one_login` |
+     | A session in which a signature failed is used again | `a_failing_device_is_asked_again_and_a_wrong_mechanism_is_not` |
      | A lost session is opened and used again inside the attempt, without a slot of the limiter | `the_signature_after_a_lost_session_is_an_attempt` |
      | The other threads keep sessions that are gone | `one_lost_session_renews_the_others` |
      | A loss that two threads report counts twice | `a_loss_that_is_heard_of_twice_is_one` |

@@ -636,7 +636,8 @@ mod tests {
         t.login(&t.right()).unwrap();
         t.hsm.lose_sessions();
         let e = t.login(&t.right()).unwrap_err();
-        assert!(e.starts_with("Denied") && e.contains("does not say"), "{e}");
+        assert!(e.starts_with("Denied"), "{e}");
+        assert!(e.contains("not tried again until the file"), "{e}");
     }
 
     /// A PIN that the token took is tried again after an unclear answer, a while later and a few
