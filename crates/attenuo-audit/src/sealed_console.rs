@@ -467,3 +467,136 @@ pub(crate) fn end_account(
     }
     ended.map(|()| out)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use serde_json::{json, Map};
+
+    use super::*;
+    use crate::value_seal::testing::TestSealing;
+    use crate::value_seal::ValueSealing;
+
+    const NOW: i64 = 1_800_000_000;
+    const ID: [u8; 32] = [7; 32];
+    const LIMITS: ConsoleLimits = ConsoleLimits {
+        idle_seconds: 900,
+        touch_every_seconds: 60,
+        clock_step_seconds: 60,
+        max_sessions: 50,
+        max_sessions_per_subject: 3,
+        max_pending_logins: 50,
+        max_pending_logins_per_client: 50,
+    };
+
+    /// One stored session of an encrypted platform, last used so long ago that it has ended
+    /// until its use by another node, which comes after the first read of its row, is stored.
+    struct UsedElsewhere {
+        keys: TestSealing,
+        cells: ConsoleCells,
+        reads: Cell<usize>,
+    }
+
+    impl UsedElsewhere {
+        fn new() -> Self {
+            let keys = TestSealing::default();
+            let ready = Ready::of_platform(keys.platform()).unwrap();
+            let claims = Map::from_iter([("groups".to_owned(), json!(["admins"]))]);
+            let cells = ready
+                .writer()
+                .console_session(&ID, "alice", "Alice", &claims)
+                .unwrap();
+            Self {
+                keys,
+                cells,
+                reads: Cell::new(0),
+            }
+        }
+
+        fn stored(&self, last_seen: i64) -> StoredSession {
+            StoredSession {
+                id_sha256: ID,
+                issuer: "https://idp.example".into(),
+                role: "admin".into(),
+                csrf_sha256: [8; 32],
+                auth_time: None,
+                acr: None,
+                created_at: NOW - 3600,
+                last_seen,
+                expires_at: NOW + 3600,
+                cells: self.cells.clone(),
+            }
+        }
+    }
+
+    impl SessionRows for UsedElsewhere {
+        fn seals(&self) -> bool {
+            true
+        }
+        fn values(&self) -> Result<TenantValues, AuditError> {
+            TenantValues::of_platform(self.keys.platform(), || Ok(true))
+        }
+        fn ready(&self) -> Result<Ready, AuditError> {
+            Ready::of_platform(self.keys.platform())
+        }
+        fn row(&self, _: &[u8; 32]) -> Result<Option<StoredSession>, AuditError> {
+            let ended = self.reads.replace(self.reads.get() + 1) == 0;
+            let last_seen = if ended {
+                NOW - LIMITS.idle_seconds
+            } else {
+                NOW - LIMITS.touch_every_seconds
+            };
+            Ok(Some(self.stored(last_seen)))
+        }
+    }
+
+    /// A session that had ended when its row was read and is live when the transaction reads it
+    /// was not opened: the transaction must not take it for ended, or for one that is known, and
+    /// it is looked at again.
+    #[test]
+    fn a_session_found_live_after_it_was_read_as_ended_is_opened_again() {
+        let store = UsedElsewhere::new();
+        let live = || store.stored(NOW - LIMITS.touch_every_seconds);
+        let found = Known::Opened(None).judge(live(), &LIMITS, NOW).unwrap();
+        assert!(matches!(found, Found::Changed));
+
+        let mut runs = 0;
+        let got = touch(&store, &ID, &LIMITS, NOW, |known| {
+            runs += 1;
+            Ok(match known.judge(live(), &LIMITS, NOW)? {
+                Found::Live(s) => Some(Some(*s)),
+                Found::Ended => Some(None),
+                Found::Changed => None,
+            })
+        });
+        let got = got.unwrap().expect("the session is live");
+        assert_eq!((got.subject.as_str(), runs), ("alice", 2));
+        assert_eq!(store.reads.get(), 2);
+
+        store.reads.set(0);
+        let claims = Map::new();
+        let up = StepUpRequest {
+            issuer: "https://idp.example",
+            subject: "alice",
+            auth_time: NOW,
+            acr: None,
+            grant: Some((&claims, "admin")),
+        };
+        let mut cells = Vec::new();
+        let got = step_up(&store, &ID, &up, &LIMITS, NOW, |known, cell| {
+            cells.push(cell.is_some());
+            Ok(match known.judge(live(), &LIMITS, NOW)? {
+                Found::Live(_) => Some(StepUp::NoRole),
+                Found::Ended => Some(StepUp::Gone),
+                Found::Changed => None,
+            })
+        });
+        assert!(matches!(got, Ok(StepUp::NoRole)), "{got:?}");
+        assert_eq!(
+            cells,
+            [false, true],
+            "the new claims are sealed once it is open"
+        );
+    }
+}

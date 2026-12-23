@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use attenuo_audit::seal::{Cell, KeyPart};
+use attenuo_audit::seal::{Cell, KeyPart, SEALED_VALUE_V1, TAG_PREFIX};
 use attenuo_audit::value_seal::testing::{unavailable, Call};
 use attenuo_audit::value_seal::ValueSealing;
 use attenuo_audit::{
@@ -152,6 +152,7 @@ on_both!(
     index_keys_that_keep_changing_fail_the_end_of_the_sessions,
     the_sessions_of_an_account_are_found_under_every_index_key,
     the_cap_of_an_account_holds_when_a_key_is_made_beside_a_sign_in,
+    the_cap_checked_again_never_ends_the_new_session,
     a_sign_in_stands_when_the_cap_cannot_be_checked_again,
     a_session_made_while_its_account_is_ended_does_not_survive,
     a_step_up_raced_by_another_change_starts_from_that_change,
@@ -159,7 +160,9 @@ on_both!(
     an_undo_puts_back_only_what_the_step_up_wrote,
     an_undo_raced_by_a_step_up_leaves_it,
     an_undo_that_cannot_tell_whether_the_step_up_stands_is_an_error,
+    a_step_up_of_another_account_gets_no_key_ready,
     a_dropped_key_of_the_platform_is_got_ready_again_once,
+    an_identity_that_looks_sealed_is_not_stored_without_keys,
     the_console_uses_the_platforms_keys_only,
 );
 
@@ -452,6 +455,44 @@ fn the_cap_of_an_account_holds_when_a_key_is_made_beside_a_sign_in(f: &dyn Facto
     }
 }
 
+/// The session just made is not one of those the second transaction may end, also when it was
+/// last used before every other one of its account (a node whose clock is behind made it).
+fn the_cap_checked_again_never_ends_the_new_session(f: &dyn Factory) {
+    let bed = Bed::new(f);
+    let s = sessions(&bed.db);
+    for n in [1, 2] {
+        s.console_create_session(&another(A, n), &LIMITS, NOW)
+            .unwrap();
+    }
+    let other = f.open_second(&bed.db);
+    let sealer = bed.keys.sealer(PLATFORM);
+    bed.keys.after_next_lookup(move || {
+        sealer.rotate_index();
+        elsewhere(move || {
+            let last = ConsoleSession {
+                last_seen: NOW + 1,
+                ..another(A, 3)
+            };
+            sessions(&other)
+                .console_create_session(&last, &LIMITS, NOW)
+                .map(|_| ())
+        })
+        .expect("the other sign-in");
+    });
+    let new = ConsoleSession {
+        last_seen: NOW - 30,
+        ..another(A, 4)
+    };
+    let put = s.console_create_session(&new, &LIMITS, NOW);
+    assert_eq!(put.unwrap(), SessionPut::Created { ended: 1 });
+    let live = |n: u8| {
+        let got = s.console_peek_session(&[n; 32], &LIMITS, NOW);
+        got.unwrap().is_some()
+    };
+    assert!(live(4), "the new session was ended");
+    assert_eq!([live(1), live(2), live(3)], [false, true, true]);
+}
+
 /// The session is stored before the keys are read again for the cap: a failure there is
 /// logged, without a name, and does not turn the sign-in into an error.
 fn a_sign_in_stands_when_the_cap_cannot_be_checked_again(f: &dyn Factory) {
@@ -688,6 +729,41 @@ fn an_undo_that_cannot_tell_whether_the_step_up_stands_is_an_error(f: &dyn Facto
     assert_eq!(live(s, A).unwrap(), A.session());
 }
 
+/// A step-up signed in as another account, by its subject or by its issuer, writes no claims:
+/// it is refused as that also when no key can be got ready, and asks for none.
+fn a_step_up_of_another_account_gets_no_key_ready(f: &dyn Factory) {
+    let bed = Bed::new(f);
+    let s = sessions(&bed.db);
+    A.sign_in(&bed.db);
+    let before = row(&bed, A);
+    let asked = Arc::new(AtomicUsize::new(0));
+    {
+        let asked = asked.clone();
+        bed.keys.on_call(move |_, call| match call {
+            Call::Prepare => {
+                asked.fetch_add(1, Ordering::SeqCst);
+                Err(unavailable("no answer"))
+            }
+            _ => Ok(()),
+        });
+    }
+    let other = B.session();
+    for (n, (issuer, subject)) in [
+        (A.session().issuer, other.subject),
+        (other.issuer, A.session().subject),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut up = Raise::new(A, claims(A, "raised"));
+        (up.of.issuer, up.of.subject) = (issuer, subject);
+        let got = up.raise(s, 40 + u8::try_from(n).unwrap());
+        assert!(matches!(got, Ok(StepUp::OtherAccount)), "{got:?}");
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    assert_eq!(row(&bed, A), before);
+}
+
 /// A key dropped after it was got ready is got ready again, once.
 fn a_dropped_key_of_the_platform_is_got_ready_again_once(f: &dyn Factory) {
     let bed = Bed::new(f);
@@ -709,6 +785,47 @@ fn a_dropped_key_of_the_platform_is_got_ready_again_once(f: &dyn Factory) {
     bed.keys.drop_ready(0);
     assert_eq!(row(&bed, A), before);
     assert_eq!(bed.count("console_sessions"), "1");
+}
+
+/// Without encryption a sign-in is refused, and stores nothing, when its name shown or its
+/// subject has the form of a sealed value, its subject that of a tag, or its claims have a
+/// member `sealed` that starts as a sealed form does; and a step-up with such claims leaves the
+/// session as it was. Such a text elsewhere in the claims is content like any other.
+fn an_identity_that_looks_sealed_is_not_stored_without_keys(f: &dyn Factory) {
+    let db = f.open();
+    let s = sessions(&db);
+    let looks = json!({ "sealed": SEALED_VALUE_V1, "x": 1 }).to_string();
+    let tag = format!("{TAG_PREFIX}{}", "0a".repeat(16));
+    let with = |change: &dyn Fn(&mut ConsoleSession)| {
+        let mut session = A.session();
+        change(&mut session);
+        s.console_create_session(&session, &LIMITS, NOW)
+    };
+    let sealed_claims = Map::from_iter([("sealed".to_owned(), json!("attenuo-sealed-x"))]);
+    for (what, got) in [
+        ("a name", with(&|c| c.display.clone_from(&looks))),
+        ("a subject", with(&|c| c.subject.clone_from(&looks))),
+        ("a tag as subject", with(&|c| c.subject.clone_from(&tag))),
+        ("claims", with(&|c| c.claims.clone_from(&sealed_claims))),
+    ] {
+        assert!(is_refused(&got), "{what}: {got:?}");
+        assert_eq!(s.console_live_sessions(&LIMITS, NOW).unwrap(), 0, "{what}");
+    }
+    let content = Map::from_iter([
+        ("groups".to_owned(), json!([looks, SEALED_VALUE_V1])),
+        ("sealed".to_owned(), json!(["attenuo-sealed-x"])),
+    ]);
+    let got = with(&|c| {
+        c.display.clone_from(&tag);
+        c.claims.clone_from(&content);
+    });
+    assert_eq!(got.unwrap(), SessionPut::Created { ended: 0 });
+    let before = live(s, A).unwrap();
+    assert_eq!((&before.display, &before.claims), (&tag, &content));
+
+    let got = Raise::new(A, sealed_claims).raise(s, 50);
+    assert!(is_refused(&got), "{got:?}");
+    assert_eq!(live(s, A).unwrap(), before);
 }
 
 /// The console's sessions are the platform's: its keys seal, tag and open them, whichever
