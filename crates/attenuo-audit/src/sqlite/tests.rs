@@ -1802,7 +1802,13 @@ fn a_batch_owes_one_checkpoint_at_its_last_boundary_or_its_head_after_a_gap() {
         let records = (1..=i64::try_from(head).unwrap())
             .map(|i| record(i).into())
             .collect();
-        assert!(append_in(&mut chain, records, None, false).is_ok());
+        assert!(append_in(
+            &mut chain,
+            records,
+            None,
+            crate::chain_engine::Bound::Ordinary
+        )
+        .is_ok());
         if last > 0 {
             let hash = chain.entries[&last].0.entry_hash.clone();
             assert!(chain

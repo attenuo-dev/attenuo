@@ -8,7 +8,7 @@
 
 A time limit on the file reads of the keys, policy, operators and agents reloads, and an error in place of a panic when the thread of an external signer cannot be started.
 
-Two independent readings of the code; the readers ran nothing. The first found SR-661 to SR-667 and asked for fixes. The second found SR-668 to SR-672 and said to merge. What changed after it, and the merge with the change of pass 53, has no independent reading.
+Two independent readings of the code; the readers ran nothing. The first found SR-661 to SR-667 and asked for fixes. The second found SR-668 to SR-672 and said to merge. What changed after it, and the merge with the change of pass 53, has no independent reading. The project's own review before the merge read the final change whole.
 
 ## Summary
 

@@ -77,7 +77,8 @@ pub fn ordinary_tail_limit(every: u64) -> u64 {
 /// [`slack_eligible`] records appended with the slack may go past [`ordinary_tail_limit`], and
 /// only up to this; and in an encrypted chain the record of a key taken into use
 /// ([`crate::record_seal`]), whichever append the key was needed for. The record of an
-/// acknowledgement, and in an encrypted chain what goes before it, is held to no bound. At the default `every` of 1000 that is at most 1,127 unsigned entries.
+/// acknowledgement, and in an encrypted chain what goes before it, is held to no bound. At the
+/// default `every` of 1000 that is at most 1,127 unsigned entries.
 pub fn slack_tail_limit(every: u64) -> u64 {
     ordinary_tail_limit(every).saturating_add(checkpoint_slack(every))
 }
@@ -656,6 +657,30 @@ impl Appended {
     }
 }
 
+/// How far past the newest checkpoint a batch of [`append_in`] may go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Bound {
+    /// [`ordinary_tail_limit`].
+    Ordinary,
+    /// [`slack_tail_limit`], when every record of the batch is [`slack_eligible`] (a batch uses
+    /// the slack whole or not at all).
+    Slack,
+    /// No bound: the record of an acknowledgement and what goes before it, on SQLite. The rows
+    /// it accepts may be more than the bound, and nothing is signed before it is written.
+    Unbounded,
+}
+
+impl Bound {
+    /// The bound of an append that asked for the slack, or did not.
+    pub(crate) fn of(slack: bool) -> Self {
+        if slack {
+            Self::Slack
+        } else {
+            Self::Ordinary
+        }
+    }
+}
+
 /// Why [`append_in`] left nothing to commit: the error, and the records back, in order. The
 /// store rolls the transaction back.
 pub(crate) type AppendFailure = (AuditError, Vec<Item>);
@@ -665,16 +690,14 @@ pub(crate) type AppendFailure = (AuditError, Vec<Item>);
 ///
 /// With automatic checkpoints (`every` set and not 0) the bound is counted from the newest
 /// checkpoint `last`: a record that would be entry `s` is taken only while `s - last` is below
-/// [`ordinary_tail_limit`], or below [`slack_tail_limit`] when `slack` is set and every record
-/// of the batch is [`slack_eligible`] (a batch uses the slack whole or not at all). The records
-/// past the prefix come back in [`Appended::rest`], unwritten. Without `every` nothing is
-/// bounded.
+/// the limit that `bound` names. The records past the prefix come back in [`Appended::rest`],
+/// unwritten. Without `every` nothing is bounded, and nothing is a boundary.
 ///
 /// The record format gate comes first: when a record needs readers of a later format than the
-/// first ([`DecisionRecord::format_version`], and every sealed one), the store's `min_reader_version` is read and a
-/// record above it refuses the whole batch ([`AuditError::FormatGate`]), before anything is
-/// read or written for it. So no store holds a record that a build it still lets open cannot
-/// read.
+/// first ([`DecisionRecord::format_version`], and every sealed one), the store's
+/// `min_reader_version` is read and a record above it refuses the whole batch
+/// ([`AuditError::FormatGate`]), before anything is read or written for it. So no store holds a
+/// record that a build it still lets open cannot read.
 ///
 /// Then, in order: the head link is read, and an imported chain's first own record is held to
 /// its import marker ([`import_gate`]); then the newest checkpoint seq (only with `every`);
@@ -684,7 +707,7 @@ pub(crate) fn append_in<T: ChainTx + ?Sized>(
     tx: &mut T,
     mut records: Vec<Item>,
     every: Option<u64>,
-    slack: bool,
+    bound: Bound,
 ) -> Result<Appended, AppendFailure> {
     if let Err(e) = format_gate(tx, &records) {
         return Err((e, records));
@@ -704,11 +727,10 @@ pub(crate) fn append_in<T: ChainTx + ?Sized>(
     };
     let every = every.filter(|e| *e > 0);
     // How many records fit: entry `s` is taken while `s - last < limit`.
-    let take = match every {
+    let take = match every.filter(|_| bound != Bound::Unbounded) {
         None => records.len(),
         Some(every) => {
-            let slack = slack && records.iter().all(Item::may_slack);
-            let limit = if slack {
+            let limit = if bound == Bound::Slack && records.iter().all(Item::may_slack) {
                 slack_tail_limit(every)
             } else {
                 ordinary_tail_limit(every)

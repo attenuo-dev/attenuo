@@ -549,8 +549,13 @@ impl<'a> PgUnit<'a> {
                     inner.signer.check_head_chain(t, (head.0, &head.1))?;
                     // The tenant's pending records first, into its own chain only.
                     let drained = super::pending::drain_in(&mut ctx, every, sealed)?;
-                    let appended = chain_engine::append_in(&mut ctx, batch, every, opts.slack)
-                        .map_err(|(e, _)| e)?;
+                    let appended = chain_engine::append_in(
+                        &mut ctx,
+                        batch,
+                        every,
+                        chain_engine::Bound::of(opts.slack),
+                    )
+                    .map_err(|(e, _)| e)?;
                     if !appended.rest.is_empty() {
                         return Ok(Err(appended));
                     }
@@ -570,8 +575,13 @@ impl<'a> PgUnit<'a> {
                     let head = ctx.head_link()?;
                     inner.signer.check_head(&head)?;
                     let drained = super::pending::drain_in(&mut ctx, every, sealed)?;
-                    let appended = chain_engine::append_in(&mut ctx, batch, every, opts.slack)
-                        .map_err(|(e, _)| e)?;
+                    let appended = chain_engine::append_in(
+                        &mut ctx,
+                        batch,
+                        every,
+                        chain_engine::Bound::of(opts.slack),
+                    )
+                    .map_err(|(e, _)| e)?;
                     if !appended.rest.is_empty() {
                         return Ok(Err(appended));
                     }
