@@ -19,6 +19,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ### Changed
 
+- BREAKING (config): two `[[upstreams]]` entries with the same `name` are refused: in the server's file the server does not start, in a tenant's file that tenant does not load. The name is the path `/mcp/<name>`, so it stands for one upstream.
 - With `[issuer.vault]`, a failed signature makes only signatures of its own class fail at once for the next 2 s: the audit log's checkpoints and anchors are one class, and tokens, approval tokens and what a start signs the other. Before, a failed token signature also stopped checkpoints for that time, and the reverse. Each class sends its own probe, so during an outage Vault gets up to two probes every 2 s in place of one.
 - Vault's `429` (a rate limit quota) is now its own result, `throttled`, in `signer_requests_total` and the log lines; it was `unavailable`. It is no longer tried again: before, a signature was asked for up to `max_attempts` times. The same holds for a `429` when the key is read at a start or a keys reload.
 - `503` `signer_unavailable` now has `Retry-After: 1`.
@@ -36,6 +37,7 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ### Fixed
 
+- The proxy now closes an event stream as soon as it withholds an event that holds the upstream's credential ([ADR-0030](docs/decisions/0030-upstream-credentials.md)), on the listen stream and on a streamed `POST` answer. Before, the client got the `upstream_invalid_response` event at once, but the connection closed only when the upstream sent its next event.
 - Python and TypeScript SDKs: on an export of the default chain, `verify_export` / `verifyExport` now fail a record, a checkpoint or an anchor that names a tenant, and `cross_check` / `crossCheck` report one, as `attenuo audit verify` does. No server writes such a member in the default chain.
 - Python and TypeScript SDKs: the audit verifiers refuse `-0` where an unsigned integer is expected, as `attenuo audit verify` does. The Python verifiers now report a signed text with a lone surrogate as a signature that does not verify; before, `rfc8785.CanonicalizationError` was raised.
 - `attenuo audit verify --file`, `attenuo_audit::verify_export_in` and `verify_export_file_in` refuse an export of an imported chain whose header gives a `base_seq` the file contradicts: an entry at or below it, or a header anchor in the imported section at another seq.

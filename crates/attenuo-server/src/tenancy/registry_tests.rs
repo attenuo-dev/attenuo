@@ -772,6 +772,16 @@ fn paths_outside_the_tenant_directory_are_refused() {
         .contains("its directory is a symbolic link"));
 }
 
+/// `/t/{tenant}/mcp/<name>` leads to one upstream, so a tenant may use a name once.
+#[test]
+fn two_upstreams_of_one_name_are_refused_at_load() {
+    let f = Fixture::new();
+    let entry = "[[upstreams]]\nname = \"g\"\nurl = \"https://mcp.example.com/mcp\"\n";
+    f.write("acme", &entry.repeat(2));
+    let e = f.refused("acme");
+    assert!(e.contains("the name `g` is listed twice"), "{e}");
+}
+
 /// Every URL a tenant file names is checked against `egress_allow` at load.
 #[test]
 fn a_url_outside_egress_allow_is_refused_at_load() {
