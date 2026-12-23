@@ -107,11 +107,12 @@ fn a_revoked_lease_is_shown_while_its_reason_cannot_be_opened(f: &dyn Factory) {
     assert_eq!(reason(&row).as_deref(), Some("left"));
 }
 
-/// Once every value of the tenant is sealed, a clear reason in the row is not shown, also while
-/// no key can be had.
+/// Once every value of the tenant is sealed, a clear reason in a row is not shown, also in a view
+/// that found before it that no key can be had.
 fn a_clear_reason_is_refused_once_every_value_is_sealed(f: &dyn Factory) {
     let bed = Bed::new(f);
     A.issue(&bed.db);
+    bed.db.leases.revoke(&A.hop(), "left", t0()).unwrap();
     let clear = f.open_unsealed(&bed.db);
     clear.leases.revoke(&A.root(), "rotated", t0()).unwrap();
     let shown = |db: &crate::factory::Db| db.tree().get(&A.root());
@@ -121,7 +122,9 @@ fn a_clear_reason_is_refused_once_every_value_is_sealed(f: &dyn Factory) {
     let sealed = f.open_second(&bed.db);
     for keys in ["with the keys", "without the keys"] {
         assert!(is_refused(&shown(&sealed)), "{keys}");
-        assert!(is_refused(&sealed.tree().subtree(&A.root(), 10)), "{keys}");
+        let rows = sealed.tree().rows(&[&A.hop(), &A.root()]);
+        assert!(is_refused(&rows), "{keys}");
+        assert!(is_refused(&sealed.tree().subtree(&A.hop(), 10)), "{keys}");
         reasons_do_not_open(&bed, SealingFault::Unavailable);
     }
 }

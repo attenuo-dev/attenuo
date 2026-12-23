@@ -355,7 +355,8 @@ impl<'a, P: FnMut(bool) -> Result<Ready, AuditError>> Reason<'a, P> {
     /// transaction open. When a key the reason is sealed with was dropped it has rolled back and
     /// runs again, once with keys got ready again, then without the reason. Any other fault is
     /// the caller's, that of a key for the audit record `op` writes among them; the warning that
-    /// the reason is left out is logged only once `op` has done its work.
+    /// the reason is left out is logged only once `op` has done its work (in a change unit, before
+    /// the unit commits).
     pub(crate) fn run<R>(
         &mut self,
         mut op: impl FnMut(&StoredReason<'_>) -> Result<R, AuditError>,

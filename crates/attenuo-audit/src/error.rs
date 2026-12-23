@@ -363,12 +363,12 @@ pub enum AuditError {
         /// envelope or key material: the text goes into logs and diagnostics.
         detail: String,
     },
-    /// A revocation by user revoked leases, or may have, and then failed with the error it
-    /// holds: what it revoked stays revoked, and other leases of the user may be active. The
-    /// same revocation is to be made again. Only the user of an encrypted tenant's leases is
-    /// looked up by keys that can go away between the two (ADR-0040 section 6), so no server
-    /// reaches this yet.
-    #[error("a revocation by user did not finish, and what it revoked stays revoked: {0}")]
+    /// A revocation revoked leases, or may have, and then failed with the error it holds: what it
+    /// revoked stays revoked, and other leases it was for may be active. The same revocation is
+    /// to be made again. A store answers this for a revocation by user of an encrypted tenant,
+    /// whose keys can go away between two passes (ADR-0040 section 6); the server, for any
+    /// revocation whose every try failed when one of them may have committed.
+    #[error("a revocation did not finish, and what it revoked stays revoked: {0}")]
     RevokedInPart(#[source] Box<AuditError>),
 }
 
