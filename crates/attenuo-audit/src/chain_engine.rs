@@ -25,16 +25,17 @@
 
 use std::time::{Duration, Instant};
 
+use attenuo_core::digest::sha256_json;
 use attenuo_core::{DecisionRecord, TenantId};
 use serde_json::Value;
 use time::OffsetDateTime;
 
 use crate::chain::ChainRef;
 use crate::checkpoint::{
-    verify_with_checkpoints_in, Anchor, BadAnchor, Checkpoint, CheckpointKeys, SignedVerifyReport,
-    Start,
+    check_prune_record, verify_with_checkpoints_in, Anchor, BadAnchor, Checkpoint, CheckpointKeys,
+    SignedVerifyReport, Start,
 };
-use crate::error::AuditError;
+use crate::error::{AuditError, SealingFault};
 use crate::log::{canonical_record_json, entry_hash_from_json, AuditEntry};
 use crate::prune::{AnchorState, PruneExpect, PruneGuard, PruneLimits, PruneOutcome, StoredAnchor};
 use crate::record_seal::is_key_record;
@@ -307,7 +308,7 @@ pub(crate) trait CheckpointTx: ChainTx {
 /// # Errors
 ///
 /// A store fault.
-fn first_sealed<T: CheckpointTx + ?Sized>(
+pub(crate) fn first_sealed<T: CheckpointTx + ?Sized>(
     tx: &mut T,
     after: u64,
     through: u64,
@@ -318,18 +319,35 @@ fn first_sealed<T: CheckpointTx + ?Sized>(
     tx.first_sealed_row(after, through)
 }
 
+/// Who answers for the sealed entries under a checkpoint that is owed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SealedRun {
+    /// Nobody: the store has no keys for the chain. A checkpoint over one is refused
+    /// ([`refuse_unopened`]).
+    Refuse,
+    /// The caller, which opens them before it signs ([`crate::opening::open_through`]).
+    Opened,
+}
+
 /// `Err` when a checkpoint at `entry` would cover a sealed entry that no checkpoint covers yet,
 /// itself or one before it: a checkpoint says that the server opened every sealed entry under
 /// it (ADR-0040 section 2), and nothing here opens one. What an imported section holds is the
 /// source's to have signed, so it is not looked at.
+/// Not asked of a chain whose sealed entries the caller opens ([`SealedRun::Opened`]).
 ///
 /// # Errors
 ///
-/// [`AuditError::Corrupt`] at the sealed entry; a store fault.
-fn refuse_unopened<T: CheckpointTx + ?Sized>(
+/// [`AuditError::Sealing`] naming the sealed entry; a store fault. The entry holds together, so
+/// this is not [`AuditError::Corrupt`]: the pass is tried again, and goes on once the store has
+/// the keys.
+pub(crate) fn refuse_unopened<T: CheckpointTx + ?Sized>(
     tx: &mut T,
     entry: &AuditEntry,
+    sealed: SealedRun,
 ) -> Result<(), AuditError> {
+    if sealed == SealedRun::Opened {
+        return Ok(());
+    }
     let sealed = if entry.is_sealed() {
         Some(entry.seq)
     } else {
@@ -338,9 +356,12 @@ fn refuse_unopened<T: CheckpointTx + ?Sized>(
         first_sealed(tx, covered, entry.seq)?
     };
     match sealed {
-        Some(seq) => Err(AuditError::Corrupt {
-            seq,
-            detail: fault::SEALED.into(),
+        Some(seq) => Err(AuditError::Sealing {
+            kind: SealingFault::Unavailable,
+            detail: format!(
+                "the audit entry at seq {seq} is sealed, and the log has no keys to open it with \
+                 before a checkpoint covers it"
+            ),
         }),
         None => Ok(()),
     }
@@ -1200,13 +1221,14 @@ pub(crate) fn owed_in<T: PruneTx + ?Sized>(
     every: u64,
     observed: Option<u64>,
     head_request: Option<OffsetDateTime>,
+    sealed: SealedRun,
 ) -> Result<(u64, Vec<Target>), AuditError> {
     let (head, head_hash) = tx.head_link()?;
     let mut last = tx.newest_checkpoint_seq()?;
     let mut targets = Vec::new();
     if let Some(a) = tx.newest_anchor()?.filter(|a| a.anchor.prune_seq > last) {
         let p = a.anchor.prune_seq;
-        let entry = checked_entry(tx, p)?;
+        let entry = checked_entry(tx, p, sealed)?;
         if entry.entry_hash != a.anchor.prune_entry_hash {
             return Err(AuditError::Corrupt {
                 seq: p,
@@ -1229,7 +1251,7 @@ pub(crate) fn owed_in<T: PruneTx + ?Sized>(
             } else {
                 head
             };
-            let entry = checked_entry(tx, seq)?;
+            let entry = checked_entry(tx, seq, sealed)?;
             targets.push(Target {
                 seq,
                 head_hash: entry.entry_hash,
@@ -1255,7 +1277,7 @@ pub(crate) fn owed_in<T: PruneTx + ?Sized>(
                     let head_hash = if head == 0 {
                         head_hash
                     } else {
-                        checked_entry(tx, head)?.entry_hash
+                        checked_entry(tx, head, sealed)?.entry_hash
                     };
                     targets.push(Target {
                         seq: head,
@@ -1280,7 +1302,7 @@ pub(crate) fn owed_in<T: PruneTx + ?Sized>(
 ///   [`GENESIS_HASH`](crate::log::GENESIS_HASH).
 ///
 /// A sealed entry is refused, and so is one above a sealed entry that no checkpoint covers yet
-/// ([`refuse_unopened`]).
+/// ([`refuse_unopened`]), unless `sealed` says that the caller opens them.
 ///
 /// It checks the one link into `seq`, not the run from the newest checkpoint up to it: what a
 /// signature attests is the file as it stands from there (see the threat model).
@@ -1291,6 +1313,7 @@ pub(crate) fn owed_in<T: PruneTx + ?Sized>(
 pub(crate) fn checked_entry<T: PruneTx + ?Sized>(
     tx: &mut T,
     seq: u64,
+    sealed: SealedRun,
 ) -> Result<AuditEntry, AuditError> {
     let corrupt = |detail: &str| AuditError::Corrupt {
         seq,
@@ -1300,7 +1323,7 @@ pub(crate) fn checked_entry<T: PruneTx + ?Sized>(
     if !entry.hash_matches() {
         return Err(corrupt(fault::HASH));
     }
-    refuse_unopened(tx, &entry)?;
+    refuse_unopened(tx, &entry, sealed)?;
     let before = if seq <= 1 {
         Some(crate::log::GENESIS_HASH.to_string())
     } else {
@@ -1342,6 +1365,7 @@ pub(crate) fn head_target_in<T: CheckpointTx + ?Sized>(
     tx: &mut T,
     chain: &ChainRef,
     now: OffsetDateTime,
+    sealed: SealedRun,
 ) -> Result<HeadCheckpoint, AuditError> {
     let (head, head_hash) = tx.head_link()?;
     // The head of an imported section is the source's to have signed: nothing is owed.
@@ -1362,7 +1386,7 @@ pub(crate) fn head_target_in<T: CheckpointTx + ?Sized>(
     let head_hash = if head == 0 {
         head_hash
     } else {
-        checked_entry_in(tx, chain, head)?.entry_hash
+        checked_entry_in(tx, chain, head, sealed)?.entry_hash
     };
     Ok(HeadCheckpoint::Owed(Target {
         seq: head,
@@ -1385,6 +1409,7 @@ pub(crate) fn checked_entry_in<T: CheckpointTx + ?Sized>(
     tx: &mut T,
     chain: &ChainRef,
     seq: u64,
+    sealed: SealedRun,
 ) -> Result<AuditEntry, AuditError> {
     let corrupt = |detail: &str| AuditError::Corrupt {
         seq,
@@ -1394,7 +1419,7 @@ pub(crate) fn checked_entry_in<T: CheckpointTx + ?Sized>(
     if !entry.hash_matches() {
         return Err(corrupt(fault::HASH));
     }
-    refuse_unopened(tx, &entry)?;
+    refuse_unopened(tx, &entry, sealed)?;
     if chain.check_record_at(seq, &entry.record).is_err() {
         return Err(corrupt(fault::TENANT));
     }
@@ -1439,13 +1464,14 @@ pub(crate) fn owed_chain_in<T: CheckpointTx + ?Sized>(
     every: u64,
     observed: Option<u64>,
     head_request: Option<OffsetDateTime>,
+    sealed: SealedRun,
 ) -> Result<(u64, Vec<Target>), AuditError> {
     let (head, _) = tx.head_link()?;
     let mut last = tx.newest_checkpoint_seq()?;
     let mut targets = Vec::new();
     if let Some(a) = tx.newest_anchor()?.filter(|a| a.anchor.prune_seq > last) {
         let p = a.anchor.prune_seq;
-        let entry = checked_entry_in(tx, chain, p)?;
+        let entry = checked_entry_in(tx, chain, p, sealed)?;
         if entry.entry_hash != a.anchor.prune_entry_hash {
             return Err(AuditError::Corrupt {
                 seq: p,
@@ -1468,7 +1494,7 @@ pub(crate) fn owed_chain_in<T: CheckpointTx + ?Sized>(
             } else {
                 head
             };
-            let entry = checked_entry_in(tx, chain, seq)?;
+            let entry = checked_entry_in(tx, chain, seq, sealed)?;
             targets.push(Target {
                 seq,
                 head_hash: entry.entry_hash,
@@ -1479,7 +1505,7 @@ pub(crate) fn owed_chain_in<T: CheckpointTx + ?Sized>(
     }
     if let Some(now) = head_request {
         if !targets.last().is_some_and(|t| t.seq == head) {
-            if let HeadCheckpoint::Owed(t) = head_target_in(tx, chain, now)? {
+            if let HeadCheckpoint::Owed(t) = head_target_in(tx, chain, now, sealed)? {
                 targets.push(t);
             }
         }
@@ -1547,8 +1573,6 @@ pub(crate) mod fault {
         "the entry changed between the read the checkpoint was signed from and its insert";
     pub(crate) const TENANT: &str =
         "the entry a checkpoint is owed at names another tenant than its chain";
-    pub(crate) const SEALED: &str =
-        "a checkpoint is owed over this entry, which is sealed and is not opened here";
     /// Any other fault: the row does not decode (its own detail can quote the record).
     pub(crate) const UNDECODABLE: &str = "the row does not decode";
 
@@ -1565,7 +1589,6 @@ pub(crate) mod fault {
             STORED_UNTRUSTED,
             CHANGED,
             TENANT,
-            SEALED,
         ]
         .into_iter()
         .find(|c| *c == detail)
@@ -1801,7 +1824,65 @@ fn check_guards<T: PruneTx + ?Sized>(
     Ok(cp)
 }
 
-/// A prune checked and built by [`prune_prepare`], with the values its signatures cover.
+/// A prune [`prune_prepare`] checked, but for its record.
+#[derive(Debug, Clone)]
+pub(crate) struct PruneChecked {
+    through: u64,
+    through_hash: String,
+    previous: Option<u64>,
+    archive_sha256: Option<String>,
+    /// The head H and its hash, as [`PrunePrepared`] has them.
+    pub(crate) head: u64,
+    pub(crate) head_hash: String,
+    before: Option<Checkpoint>,
+}
+
+impl PruneChecked {
+    /// The prune with its record, which `record` builds from [`Anchor::prune_arguments`], as the
+    /// chain stores it, chained at `P = H + 1`.
+    ///
+    /// # Errors
+    ///
+    /// What `record` answers; [`AuditError::Storage`] when its record is not the one of this
+    /// prune.
+    pub(crate) fn prepared(
+        self,
+        record: impl FnOnce(&Value) -> Result<Item, AuditError>,
+    ) -> Result<PrunePrepared, AuditError> {
+        let arguments = Anchor::prune_arguments(
+            self.through,
+            &self.through_hash,
+            self.previous,
+            self.archive_sha256.as_deref(),
+        );
+        let item = record(&arguments)?;
+        // The anchor says so of a record in the clear only.
+        if check_prune_record(&item.record, &sha256_json(&arguments)).is_err() {
+            return Err(not_the_prune_record());
+        }
+        let prune_seq = self.head + 1;
+        let (entry, json, _) = item.chain(prune_seq, self.head_hash.clone());
+        Ok(PrunePrepared {
+            through: self.through,
+            through_hash: self.through_hash,
+            previous: self.previous,
+            archive_sha256: self.archive_sha256,
+            head: self.head,
+            head_hash: self.head_hash,
+            before: self.before,
+            entry,
+            json,
+        })
+    }
+}
+
+fn not_the_prune_record() -> AuditError {
+    AuditError::Storage(
+        "the prune record does not carry the digest of the prune's arguments".into(),
+    )
+}
+
+/// A prune checked and built, with the values its signatures cover.
 #[derive(Debug, Clone)]
 pub(crate) struct PrunePrepared {
     /// The boundary B.
@@ -1826,8 +1907,8 @@ pub(crate) struct PrunePrepared {
 pub(crate) enum PruneStart {
     /// A repeat of a prune made already, with the same digest: its outcome; nothing to write.
     Already(Box<PruneOutcome>),
-    /// A prune to sign and then commit.
-    Prepared(Box<PrunePrepared>),
+    /// A prune to build the record of, sign and then commit.
+    Checked(Box<PruneChecked>),
 }
 
 /// The signatures of a prune, made by [`prune_sign`] before its transaction.
@@ -1917,73 +1998,67 @@ fn guards_and_expect<T: PruneTx + ?Sized>(
     Ok((previous, cp_b))
 }
 
-/// The first part of a prune through `through` (ADR-0015, ADR-0037 section 6), in a read of
-/// `tx` that writes nothing: what a prune signs. In order: a repeat of a prune made already
+/// The first part of a prune of `chain` through `through` (ADR-0015, ADR-0037 section 6), in a
+/// read of `tx` that writes nothing: what a prune signs, but for its record
+/// ([`PruneChecked::prepared`]). In order: a repeat of a prune made already
 /// ([`repeat_of`]) answers [`PruneStart::Already`]; otherwise an imported section the store
 /// cannot check refuses it ([`PruneTx::refuse_imported_unverified`]), and so does a sealed
-/// entry in the log or a head that cannot be read; the guards are checked
-/// ([`check_guards`]) and `expect` against the log; the head `H` is read with its checkpoint
-/// (a stored one that disagrees with the head is [`AuditError::Corrupt`]); and the prune
-/// record that `record` builds from [`Anchor::prune_arguments`] is chained at `P = H + 1`.
+/// entry in the log unless `sealed` says that the caller opens them; the guards are checked
+/// ([`check_guards`]) and `expect` against the log; and the head `H`, which the record is
+/// chained to and the "before" checkpoint names, is checked as an entry to sign is
+/// ([`checked_entry`]), with its checkpoint (a stored one that disagrees with the head is
+/// [`AuditError::Corrupt`]).
 ///
 /// # Errors
 ///
 /// [`AuditError::PruneRefused`] naming the guard that refused it, [`AuditError::Storage`] for a
 /// log that holds a sealed entry, [`AuditError::Corrupt`], [`AuditError::TimeParse`], or a store
 /// fault.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prune_prepare<T: PruneTx + ?Sized>(
     tx: &mut T,
+    chain: &ChainRef,
+    sealed: SealedRun,
     through: u64,
     archive_sha256: Option<String>,
     expect: &PruneExpect,
     limits: &PruneLimits,
-    record: impl FnOnce(&Value) -> DecisionRecord,
 ) -> Result<PruneStart, AuditError> {
     if let Some(outcome) = repeat_of(tx, through, archive_sha256.as_ref(), expect)? {
         return Ok(PruneStart::Already(Box::new(outcome)));
     }
     tx.refuse_imported_unverified()?;
     let (head, head_hash) = tx.head_link()?;
-    // The record of a prune is written in the clear, which the chain does not allow after a
-    // sealed entry.
-    let sealed = match first_sealed(tx, 0, head)? {
-        // The head is signed below, so it is read whatever the store's reader version says.
-        None => tx.entry(head)?.filter(AuditEntry::is_sealed).map(|e| e.seq),
-        found => found,
-    };
-    if let Some(seq) = sealed {
-        return Err(AuditError::Storage(format!(
-            "the log holds a sealed record (seq {seq}), and this build cannot seal the record \
-             of a prune; nothing was pruned"
-        )));
+    // The record of a prune is written in the clear on a chain with no keys, which the chain
+    // does not allow after a sealed entry.
+    if sealed == SealedRun::Refuse {
+        let found = match first_sealed(tx, 0, head)? {
+            // The head is signed below, so it is read whatever the store's reader version says.
+            None => tx.entry(head)?.filter(AuditEntry::is_sealed).map(|e| e.seq),
+            found => found,
+        };
+        if let Some(seq) = found {
+            return Err(AuditError::Storage(format!(
+                "the log holds a sealed record (seq {seq}), and this server has no keys to seal \
+                 the record of a prune with; nothing was pruned"
+            )));
+        }
     }
     let (previous, cp_b) = guards_and_expect(tx, through, expect, limits)?;
-    let before = match tx.checkpoint_at(head)? {
-        Some(cp) if cp.head_hash == head_hash => Some(cp),
-        Some(_) => {
-            return Err(AuditError::Corrupt {
-                seq: head,
-                detail: "a stored checkpoint disagrees with the log at its seq".into(),
-            })
-        }
-        None => None,
-    };
-    let arguments = Anchor::prune_arguments(
-        through,
-        &cp_b.head_hash,
-        previous,
-        archive_sha256.as_deref(),
-    );
-    let record = record(&arguments);
-    let json = canonical_record_json(&record);
-    let prune_seq = head + 1;
-    let entry = AuditEntry::clear(
-        prune_seq,
-        head_hash.clone(),
-        record,
-        entry_hash_from_json(prune_seq, &head_hash, &json),
-    );
-    Ok(PruneStart::Prepared(Box::new(PrunePrepared {
+    // What is sealed under it was judged above, or is for the caller to open.
+    if chain.is_default() {
+        checked_entry(tx, head, SealedRun::Opened)?;
+    } else {
+        checked_entry_in(tx, chain, head, SealedRun::Opened)?;
+    }
+    let before = tx.checkpoint_at(head)?;
+    if before.as_ref().is_some_and(|cp| cp.head_hash != head_hash) {
+        return Err(AuditError::Corrupt {
+            seq: head,
+            detail: "a stored checkpoint disagrees with the log at its seq".into(),
+        });
+    }
+    Ok(PruneStart::Checked(Box::new(PruneChecked {
         through,
         through_hash: cp_b.head_hash,
         previous,
@@ -1991,8 +2066,6 @@ pub(crate) fn prune_prepare<T: PruneTx + ?Sized>(
         head,
         head_hash,
         before,
-        entry,
-        json,
     })))
 }
 
@@ -2048,9 +2121,7 @@ pub(crate) fn prune_sign_in(
         now,
     )?;
     if anchor.check_prune_record(&p.entry).is_err() {
-        return Err(AuditError::Storage(
-            "the prune record does not carry the digest of the prune's arguments".into(),
-        ));
+        return Err(not_the_prune_record());
     }
     Ok(PruneSigned {
         before,
@@ -2133,9 +2204,7 @@ pub(crate) fn prune_commit<T: PruneTx + ?Sized>(
     tx.after_prune_step(3)?;
     // 4. The anchor names P and its hash.
     if s.anchor.check_prune_record(&p.entry).is_err() || s.anchor.through_hash != cp_b.head_hash {
-        return Err(AuditError::Storage(
-            "the prune record does not carry the digest of the prune's arguments".into(),
-        ));
+        return Err(not_the_prune_record());
     }
     tx.after_prune_step(4)?;
     // 5. Nothing: the "after" checkpoint at P is signed after the commit, by the signer.

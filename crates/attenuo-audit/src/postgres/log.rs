@@ -86,6 +86,8 @@ macro_rules! retained {
     };
 }
 
+pub(super) use retained;
+
 /// Most pending records one append drains.
 pub(super) const MAX_DRAIN: i64 = 256;
 

@@ -257,6 +257,11 @@ impl AfterSealed {
         !self.0 || e.is_sealed() || clear_after_sealed(&e.record)
     }
 
+    /// A sealed entry was seen before the walk.
+    pub(crate) fn seen(&mut self) {
+        self.0 = true;
+    }
+
     /// `e` was walked.
     pub(crate) fn passed(&mut self, e: &AuditEntry) {
         self.0 |= e.is_sealed();

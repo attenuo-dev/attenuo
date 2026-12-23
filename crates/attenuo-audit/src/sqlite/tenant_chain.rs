@@ -452,7 +452,9 @@ fn select_entries(rest: &str) -> String {
 /// A checkpoint row of the tenant chain `chain` (named with its stored form): a version 2
 /// checkpoint of the tenant, or a version 1 checkpoint in the imported section of an imported
 /// chain ([`ChainRef::tenant_at`]).
-fn checkpoint_of(chain: &ChainRef) -> impl Fn(&Row<'_>) -> rusqlite::Result<Checkpoint> + '_ {
+pub(super) fn checkpoint_of(
+    chain: &ChainRef,
+) -> impl Fn(&Row<'_>) -> rusqlite::Result<Checkpoint> + '_ {
     move |row| {
         let seq: i64 = row.get(0)?;
         let seq = u64::try_from(seq.max(0)).unwrap_or(0);

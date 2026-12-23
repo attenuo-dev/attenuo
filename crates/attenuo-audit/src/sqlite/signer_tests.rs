@@ -1232,6 +1232,7 @@ fn owed_in_refuses_a_conflict_at_the_head() {
             100,
             Some(3),
             Some(datetime!(2026-11-01 00:00 UTC)),
+            crate::chain_engine::SealedRun::Refuse,
         );
         assert!(
             matches!(r, Err(AuditError::Corrupt { seq: 3, .. })),
@@ -1275,6 +1276,7 @@ fn owed_in_refuses_a_prune_record_that_is_not_the_anchors() {
             0,
             None,
             None,
+            crate::chain_engine::SealedRun::Refuse,
         );
         assert!(
             matches!(&r, Err(AuditError::Corrupt { seq, detail }) if *seq == p && detail.contains("anchor")),
