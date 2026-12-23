@@ -1297,6 +1297,43 @@ async fn a_two_step_rotation_needs_no_override() {
     assert_eq!(status, StatusCode::OK, "{v}");
 }
 
+/// The same for the section of an external signer: the warning names the section, and the
+/// change is for a keys reload, not for a restart.
+#[tokio::test]
+async fn an_agents_reload_says_when_an_external_signer_differs() {
+    let h = Harness::start().await;
+    let zeros = "0".repeat(64);
+    let hsm = format!(
+        "[issuer.pkcs11]\nmodule_path = \"/nowhere/hsm.so\"\nmodule_sha256 = \"{zeros}\"\n\
+         slot_label = \"attenuo\"\nkey_label = \"issuer\"\nmechanism = \"eddsa\"\n\
+         token_signing = \"direct\"\npin_path = \"/nowhere/pin\"\nexpected_kids = []\n"
+    );
+    let vault = "[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\nkey_version = 1\n\
+                 expected_kids = []\n";
+    for (name, section) in [("pkcs11", hsm.as_str()), ("vault", vault)] {
+        h.write(&File {
+            extra: section,
+            ..File::default()
+        });
+        let resp = h
+            .client
+            .post(h.url("/admin/agents/reload"))
+            .bearer_auth(LEGACY)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: Value = resp.json().await.unwrap();
+        let note = format!(
+            "the file's [issuer.{name}] differs from the one in force: run a keys reload \
+             (POST /admin/keys/reload, attenuo admin key reload) to apply it"
+        );
+        assert_eq!(v["warnings"], json!([note]), "{v}");
+        assert_eq!(v["restart_needed"], json!([]), "{v}");
+    }
+}
+
 /// An agents reload leaves the key files to a keys reload, and says so when the file's differ
 /// from the ones in force; once the keys reload has run, it says nothing.
 #[tokio::test]

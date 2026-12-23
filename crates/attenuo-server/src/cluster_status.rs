@@ -3662,6 +3662,40 @@ mod tests {
         assert_ne!(keys_digest(&other), keys_digest(&keys));
     }
 
+    /// The file's key is in an HSM or in Vault: the report of the files does not ask for it, as
+    /// that opens a session or a connection. It is `unchecked`, not the digest in force, so a
+    /// node whose file names another source does not pass for one that agrees.
+    #[tokio::test]
+    async fn on_disk_a_key_of_an_external_signer_is_unchecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("attenuo.toml");
+        let file = |issuer: &str| {
+            let policies = dir.path().join("policies.cedar");
+            std::fs::write(&policies, "").unwrap();
+            let policies = policies.display();
+            let text = format!("[policy]\npolicies_path = \"{policies}\"\n[issuer]\n{issuer}");
+            std::fs::write(&path, text).unwrap();
+        };
+        let key = dir.path().join("k.pem");
+        file(&format!("private_key_pem_path = \"{}\"\n", key.display()));
+        let config = crate::config::Config::load(&path).unwrap();
+        let state = Arc::new(AppState::from_config(&config).unwrap());
+        let read = on_disk(&state).await.unwrap().digests;
+        assert_eq!(read.0.get("keys"), in_memory(&state).0.get("keys"));
+        for section in [
+            "[issuer.pkcs11]\nmodule_path = \"/nowhere/hsm.so\"\nmodule_sha256 = \
+             \"0000000000000000000000000000000000000000000000000000000000000000\"\n\
+             slot_label = \"attenuo\"\nkey_label = \"issuer\"\nmechanism = \"eddsa\"\n\
+             token_signing = \"direct\"\npin_path = \"/nowhere/pin\"\nexpected_kids = []\n",
+            "[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\nkey_version = 1\n\
+             expected_kids = []\n",
+        ] {
+            file(section);
+            let read = on_disk(&state).await.unwrap().digests;
+            assert_eq!(read.0["keys"], UNCHECKED, "{section}");
+        }
+    }
+
     /// On disk, a Vault key is not read: `unchecked` with a pin (reading it connects to Vault),
     /// for a pinned tenant and a pinned platform alike, `nokey` without one. With key files,
     /// each enabled tenant's files and the platform chain's are read; a disabled tenant's are
