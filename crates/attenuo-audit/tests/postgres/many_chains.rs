@@ -552,7 +552,7 @@ fn migration_24_changes_indexes_only() {
     let done = PostgresLeaseStore::migrate(&config).unwrap();
     assert_eq!(
         (done.version, done.migrated_from),
-        (POSTGRES_SCHEMA_VERSION, Some(22))
+        (POSTGRES_SCHEMA_VERSION, Some(23))
     );
     assert_eq!(files(), before, "a table was rewritten");
     assert_eq!(index("checkpoint_deliveries_newest_idx"), 0);

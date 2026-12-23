@@ -235,6 +235,8 @@ struct Sink {
     on_read: Option<OnRead>,
     /// The chain whose answer never comes.
     hangs: Option<String>,
+    /// Once set, every answer comes.
+    healed: Arc<std::sync::atomic::AtomicBool>,
     /// The chain the sink answers with an error for.
     refuses: Option<String>,
     /// How many answers of a call for many chains are left out at its end.
@@ -278,10 +280,11 @@ impl ReadReference for Sink {
         self.calls.lock().unwrap().push((names.collect(), left));
         std::thread::sleep(self.takes);
         let over = Instant::now() >= until;
+        let healed = self.healed.load(Ordering::Relaxed);
         asks.iter()
             .take(asks.len() - self.short.min(asks.len()))
             .map(|a| {
-                if over || a.tenant == self.hangs.as_deref() {
+                if over || (!healed && a.tenant == self.hangs.as_deref()) {
                     Answer::Late
                 } else {
                     self.newest_in(a.tenant, a.hint).into()
@@ -660,6 +663,101 @@ fn a_chain_the_sink_gives_no_answer_for_ends_as_one_it_could_not_read() {
             }
         }
     }
+}
+
+/// A run that fails for a chain the sink was late for leaves nothing behind: no row of the
+/// database is written, no tenant is held, also not one that a run judged to its end holds,
+/// and no rollback is kept. The next run of the same check has the whole time again, and ends
+/// as if the first had not been.
+#[test]
+fn a_run_that_failed_on_a_late_chain_leaves_nothing_to_the_next() {
+    let test = "a_run_that_failed_on_a_late_chain_leaves_nothing_to_the_next";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    let mut holds = BTreeMap::new();
+    for name in ["acme", "beta"] {
+        bed.key(name);
+        let cp = bed.write(name, 2);
+        bed.delivered(name, &cp);
+        holds.insert(name.to_owned(), cp);
+    }
+    // What the sink holds of `acme` does not verify under its key: the tenant is held.
+    let seq = holds["acme"].checkpoint.seq;
+    holds.insert("acme".into(), bed.lost("acme", seq, "beta"));
+    let schema = bed.config.schema.clone();
+    let each_table = |then: &str| {
+        bed.admin.execute_batch(&format!(
+            "DO $$ DECLARE tab text; sum text; BEGIN \
+             FOR tab IN SELECT tablename FROM pg_tables \
+                 WHERE schemaname = '{schema}' AND tablename <> 'kept' LOOP \
+                 EXECUTE format('SELECT coalesce(md5(string_agg(r::text, chr(10) \
+                     ORDER BY r::text)), '''') FROM {schema}.%I r', tab) INTO sum; \
+                 {then} \
+             END LOOP; END $$"
+        ))
+    };
+    bed.admin
+        .execute_batch(&format!("CREATE TABLE {schema}.kept (t text, n text)"))
+        .unwrap();
+    each_table(&format!("INSERT INTO {schema}.kept VALUES (tab, sum);")).unwrap();
+    let same = format!(
+        "IF NOT EXISTS (SELECT 1 FROM {schema}.kept k WHERE k.t = tab AND k.n = sum) THEN \
+         RAISE EXCEPTION 'a row of % changed', tab; END IF;"
+    );
+
+    for when in [When::Start, When::Takeover, When::Reconnect] {
+        let (calls, healed) = (Arc::default(), Arc::default());
+        let sink = Sink {
+            holds: holds.clone(),
+            hangs: Some("beta".into()),
+            healed: Arc::clone(&healed),
+            takes: Duration::from_millis(200),
+            calls: Arc::clone(&calls),
+            ..Sink::default()
+        };
+        let check = bed.check(sink, true, &[]).holding(true);
+        let to_hold = Arc::new(Mutex::new(Vec::new()));
+        let hold = Arc::clone(&to_hold);
+        check.hold_at_reconnect(Box::new(move |held| {
+            hold.lock().unwrap().extend(held.into_keys());
+        }));
+
+        let out = check.run(when);
+        assert!(unavailable(&out).contains(LATE), "{when:?}: {out:?}");
+        assert!(check.take_held().is_empty(), "{when:?}");
+        assert!(to_hold.lock().unwrap().is_empty(), "{when:?}");
+        assert_eq!(check.facts.rollback_detected(), None, "{when:?}");
+        each_table(&same).unwrap();
+
+        healed.store(true, Ordering::Relaxed);
+        let out = check.run(when);
+        let held: Vec<TenantId> = if when == When::Reconnect {
+            assert!(unavailable(&out).contains("is being held"), "{out:?}");
+            to_hold.lock().unwrap().clone()
+        } else {
+            assert_eq!(out, Ok(None), "{when:?}");
+            check.take_held().into_keys().collect()
+        };
+        assert_eq!(held, [t("acme")], "{when:?}");
+        each_table(&same).unwrap();
+        let late = check.facts.1.rollback_late.load(Ordering::Relaxed);
+        assert_eq!(late, 1, "{when:?}: only the first run had a late chain");
+
+        // Each run was given the whole time: the second is not short of what the first used.
+        let calls: Vec<Call> = calls.lock().unwrap().clone();
+        let all = when.sink_time();
+        assert_eq!(calls.len(), 2);
+        for (_, given) in &calls {
+            assert!(
+                *given <= all && *given > all - Duration::from_millis(200),
+                "{when:?}: {given:?} of {all:?}"
+            );
+        }
+    }
+    // The comparison of the tables sees a change.
+    bed.write("beta", 1);
+    assert!(each_table(&same).is_err());
 }
 
 /// A chain the sink does not answer for takes nothing from the others: they are judged by their
