@@ -149,8 +149,10 @@ struct Trying<'a> {
 /// How a login ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
-    /// The token took the PIN, or the user was logged in already.
+    /// The token took the PIN.
     LoggedIn,
+    /// The user was logged in already, which says nothing of the PIN.
+    Already,
     /// The token refused the PIN.
     Refused,
     /// The token's PIN is locked.
@@ -169,7 +171,7 @@ impl Outcome {
             Err(fault) => fault,
         };
         match fault.rv() {
-            Some(RvError::UserAlreadyLoggedIn) => Self::LoggedIn,
+            Some(RvError::UserAlreadyLoggedIn) => Self::Already,
             Some(RvError::PinLocked) => Self::Locked,
             Some(
                 RvError::PinIncorrect
@@ -198,7 +200,7 @@ impl Drop for Trying<'_> {
         state.trying = false;
         match self.outcome {
             Outcome::LoggedIn => state.taken = Some(self.digest),
-            Outcome::NotLookedAt => {}
+            Outcome::Already | Outcome::NotLookedAt => {}
             Outcome::Unknown if state.taken == Some(self.digest) => {}
             Outcome::Refused | Outcome::Unknown => {
                 state.taken = None;
@@ -317,7 +319,7 @@ impl TokenLogin {
         let taken_before = self.state().taken == Some(digest);
         drop(trying);
         match (outcome, answer) {
-            (Outcome::LoggedIn, _) | (_, Ok(())) => Ok(()),
+            (Outcome::Already, _) | (_, Ok(())) => Ok(()),
             (Outcome::Locked, Err(fault)) => Err(denied(format!(
                 "{fault}: the PIN of the token's user is locked. No login is tried until the \
                  server is started again"
@@ -485,6 +487,14 @@ mod tests {
         assert!(e.starts_with("Unavailable"), "{e}");
         t.login(&t.right()).unwrap();
         assert_eq!(t.tried(), 3);
+        // Somebody else of this process logged in: good, but not a word on this PIN.
+        let t = Hsm::new();
+        let answers = [RvError::UserAlreadyLoggedIn, RvError::DeviceError];
+        t.hsm.state().login_answers.extend(answers);
+        t.login(&t.right()).unwrap();
+        t.hsm.lose_sessions();
+        let e = t.login(&t.right()).unwrap_err();
+        assert!(e.starts_with("Denied") && e.contains("does not say"), "{e}");
     }
 
     /// While a login hangs there is no second one, and the sessions that wait for it go on

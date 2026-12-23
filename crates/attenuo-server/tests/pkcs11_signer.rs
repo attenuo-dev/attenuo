@@ -234,8 +234,19 @@ impl Hsm {
 
     /// Start the server, which must refuse, and give what it printed.
     fn refused(&self) -> String {
-        let out = self.server().output().unwrap();
-        assert!(!out.status.success(), "the server started");
+        let mut server = self.server();
+        server.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = server.spawn().unwrap();
+        // What it prints until then is far less than a pipe holds.
+        let ended = (0..600).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            child.try_wait().unwrap().is_some()
+        });
+        if !ended {
+            child.kill().unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(ended && !out.status.success(), "the server started");
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),

@@ -346,6 +346,8 @@ mod tests {
         let p = pool(2, &Arc::default());
         for _ in 0..5 {
             assert_eq!(p.ask().unwrap(), 0);
+            // It has given its answer, and may not wait for the next call yet.
+            until("the thread is free", || p.pool.0.state().idle == 1);
         }
         let (a, b) = (p.hang().unwrap(), p.hang().unwrap());
         let (send, answer) = sync_channel(1);
