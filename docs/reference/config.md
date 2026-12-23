@@ -466,8 +466,18 @@ Issuers of workload identities whose JWTs are accepted as the RFC 8693 `actor_to
 | `audience` | | The `aud` the token must carry, as a string or in an array. Use a value no other service accepts, such as the attenuo server's URL. |
 | `subject_to_agent` | `"sub"` | How `sub` becomes an agent id. `"sub"`: `sub` itself (a whole SPIFFE ID). `"spiffe_path"`: the SPIFFE ID's path without the leading `/` (`spiffe://example.org/agents/coder` is `agents/coder`); needs `spiffe_trust_domain`. A table `{ "<sub>" = "<agent id>" }`: only listed subjects are accepted. The result must equal the exchange's `actor`. |
 | `allowed_algs` | `RS256`, `ES256`, `EdDSA` | Accepted signature algorithms. HMAC is refused. |
+| `token_types` | unset | The header `typ` values that this issuer gives its tokens, for example `["vendor+jwt"]`. A token with no `typ`, or with `JWT` or `JOSE`, is accepted without it; a token with any other `typ` that is not listed here is refused with `actor_token_typ_mismatch`. Each entry has its own list. A `typ` is compared as RFC 7515 section 4.1.9 says: letter case does not matter, and `application/` may stand in front in the token. Write it here without `application/`. Not with `spiffe_trust_domain`: a JWT-SVID may only have `JWT`, `JOSE` or no `typ` (JWT-SVID section 2.3). |
 | `jwks_ttl_seconds` | `300` | How long a fetched key set is used. An unknown `kid` triggers one refetch, at most every 30 seconds. |
 | `clock_skew_seconds` | `60` | Leeway for `exp`, `nbf` and `iat`. |
+
+The server refuses to start, and a tenant's file does not load, when `token_types`:
+
+- is an empty list. Leave the key out instead;
+- holds a type that is never an actor token: one that attenuo signs, `oauth-id-jag+jwt`, `at+jwt` or `oauth-wag+jwt` ([token types](http-api.md#token-types));
+- holds `JWT` or `JOSE`. Every entry accepts them, so listing them would change nothing, and leaving them out does not refuse them;
+- holds a value that is not a media type name without `application/` (RFC 6838 section 4.2: at most 127 letters, digits and ``!#$&-^_.+``, starting with a letter or a digit);
+- holds one type twice, in any letter case;
+- stands in an entry with `spiffe_trust_domain`.
 
 An actor token authenticates one exchange: its `jti` (or, without one, its signed content) goes through the replay cache until `exp`. The child token never outlives the actor token's `exp`.
 

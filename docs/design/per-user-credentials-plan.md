@@ -282,7 +282,7 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
   | Tenant: a CA file outside the tenant's directory | `a_tenants_token_broker_stays_within_the_tenants_bounds` |
   | Tenant: no egress rule for `token_url` | `a_tenants_token_broker_stays_within_the_tenants_bounds` |
   | Tenant: see the platform's brokers | `a_tenants_token_broker_is_checked_and_then_refused` |
-  | Take a statement for an actor token or a client assertion | `a_token_of_another_kind_is_refused_on_its_typ`, `another_kind_of_token_is_known_by_its_typ`, `no_other_type_attenuo_signs_is_a_client_assertion`, `no_type_attenuo_signs_is_an_actor_token` |
+  | Take a statement for an actor token or a client assertion | `a_token_of_another_kind_is_refused_on_its_typ`, `another_kind_of_token_is_known_by_its_typ`, `no_other_type_attenuo_signs_is_a_client_assertion` |
   | Leave the statement's `typ` out of `SIGNED_TYPES` | `every_typ_this_crate_signs_is_listed` |
   | 2: mount the upstream with a shared credential | `a_shared_credential_never_stands_in_for_a_users_own` |
   | 2: make a shared credential of kind `user_exchange` | `a_user_exchange_has_no_shared_secret` |

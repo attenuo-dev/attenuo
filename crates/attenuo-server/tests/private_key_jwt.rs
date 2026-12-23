@@ -724,6 +724,7 @@ async fn actor_auth_modes_treat_an_assertion_as_client_credentials() {
             allowed_algs: vec!["EdDSA".into()],
             jwks_ttl_seconds: 300,
             clock_skew_seconds: 0,
+            token_types: None,
         }];
     })
     .await;

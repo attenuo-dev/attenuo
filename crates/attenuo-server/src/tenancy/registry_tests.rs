@@ -839,6 +839,53 @@ fn a_url_outside_egress_allow_is_refused_at_load() {
     f.load("acme").unwrap();
 }
 
+/// A tenant's `[[actor_trust]]` entry sets `token_types` by the rules of the server's own
+/// config: the same lists are refused, and that tenant does not load.
+#[test]
+fn a_tenants_token_types_are_checked_at_load() {
+    let f = Fixture::new();
+    let load = |source: &str, types: &str| {
+        f.write(
+            "acme",
+            &format!("[[actor_trust]]\n{source}audience = \"x\"\ntoken_types = {types}\n"),
+        );
+        f.load("acme")
+    };
+    let issuer =
+        "issuer = \"https://idp.example.com\"\njwks_url = \"https://idp.example.com/jwks\"\n";
+    let spiffe = "spiffe_trust_domain = \"example.org\"\n\
+                  spiffe_bundle_url = \"https://idp.example.com/bundle\"\n";
+    let refused = |source: &str, types: &str, why: &str| {
+        let e = load(source, types).expect_err(types);
+        assert!(e.contains("token_types") && e.contains(why), "{types}: {e}");
+    };
+    load(issuer, r#"["vendor+jwt", "vendor-id"]"#).unwrap();
+    for kind in attenuo_token::jose::SIGNED_TYPES.iter().chain(&[
+        "oauth-id-jag+jwt",
+        "at+jwt",
+        "oauth-wag+jwt",
+    ]) {
+        for typ in [
+            (*kind).to_owned(),
+            kind.to_ascii_uppercase(),
+            format!("application/{kind}"),
+        ] {
+            refused(issuer, &format!("[{typ:?}]"), "never an actor token");
+        }
+    }
+    for (types, why) in [
+        ("[]", "is empty"),
+        (r#"["JWT"]"#, "every entry accepts"),
+        (r#"["application/jose"]"#, "every entry accepts"),
+        (r#"[""]"#, "not a media type name"),
+        (r#"["application/vendor+jwt"]"#, "not a media type name"),
+        (r#"["vendor+jwt", "VENDOR+jwt"]"#, "twice"),
+    ] {
+        refused(issuer, types, why);
+    }
+    refused(spiffe, r#"["vendor+jwt"]"#, "spiffe_trust_domain");
+}
+
 /// A tenant's `[limits]` may only lower the platform's caps.
 #[test]
 fn a_tenant_may_only_lower_its_caps() {

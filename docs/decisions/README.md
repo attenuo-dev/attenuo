@@ -48,7 +48,7 @@ Some ADRs below are `proposed` although the code already does what they decide. 
 | [0004](0004-rust-workspace-layout.md) | Rust workspace layout | accepted (amended 2026-11-06) |
 | [0005](0005-policy-decision-point.md) | Policy decision point: capabilities first, then Cedar with a generated schema | accepted |
 | [0006](0006-lease-based-in-flight-revocation.md) | Lease-based in-flight revocation | accepted |
-| [0007](0007-actor-authentication.md) | Actor authentication: RFC 8693 `actor_token` from a workload-identity issuer, with `may_act` | accepted |
+| [0007](0007-actor-authentication.md) | Actor authentication: RFC 8693 `actor_token` from a workload-identity issuer, with `may_act` | accepted (amended 2026-12-23) |
 | [0008](0008-admin-console.md) | Admin console: vanilla static files embedded in `attenuo-server`, on a separate opt-in listener, admin token held in page memory | accepted |
 | [0009](0009-output-labelling.md) | Output labelling: the proxy labels every upstream result untrusted, taints the delegation run, and policy can require a call-bound approval for destructive tools | accepted |
 | [0010](0010-run-limits.md) | Run limits: count and amount budgets declared per token hop, charged against every hop of the chain in the decision's transaction, and exposed to Cedar as context | accepted |

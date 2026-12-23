@@ -111,6 +111,7 @@ fn spiffe_entry(bundle_url: String, ca: Option<PathBuf>) -> ActorTrustConfig {
         allowed_algs: vec!["ES256".into()],
         jwks_ttl_seconds: 300,
         clock_skew_seconds: 0,
+        token_types: None,
     }
 }
 
@@ -126,6 +127,7 @@ fn workload_entry(jwks_url: String, ca: Option<PathBuf>) -> ActorTrustConfig {
         allowed_algs: vec!["ES256".into()],
         jwks_ttl_seconds: 300,
         clock_skew_seconds: 0,
+        token_types: None,
     }
 }
 
