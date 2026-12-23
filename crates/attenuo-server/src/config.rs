@@ -5872,6 +5872,21 @@ mod tests {
         assert!(empty
             .differing(&spelled.section_digests().unwrap())
             .is_empty());
+        // What a sink sends of a sealed record is part of `[audit]`; written with its default
+        // it changes nothing.
+        let sink = |content: &str| {
+            let text = format!(
+                "[[audit.export]]\nname = \"s\"\nformat = \"webhook\"\n\
+                 url = \"https://siem.example/\"\n{content}"
+            );
+            let cfg = Config::from_toml(&text).unwrap();
+            cfg.section_digests().unwrap()
+        };
+        let without = sink("");
+        let differs = |content| without.differing(&sink(content));
+        assert!(differs("content = \"opened\"").is_empty());
+        assert_eq!(differs("content = \"sealed\""), ["[audit]"]);
+        assert_eq!(differs("content = \"both\""), ["[audit]"]);
     }
 
     /// A reload's parse names the line of a TOML error and never quotes it.

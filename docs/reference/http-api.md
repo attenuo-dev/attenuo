@@ -1695,7 +1695,7 @@ The SDKs send the block from Python `policy_evaluate(..., budget=StatedBudget(..
 
 `GET /metrics` is served by a separate listener, never on the proxy port. It is enabled with `[metrics] enabled = true`, has no authentication and returns Prometheus text format 0.0.4.
 
-Every series is prefixed `attenuo_`. Label values come from fixed sets, so the number of series is bounded: nothing is labelled by lease, user, run, agent, tool or argument value. The one label taken from the config file, `sink` on the `audit_export_*` series, is an `[[audit.export]]` name, at most 16 of them, each written at start. Series with fixed label sets are written at zero before anything happens, so a rate over them is defined from the first scrape. Counters start at zero when the process starts.
+Every series is prefixed `attenuo_`. Label values come from fixed sets, so the number of series is bounded: nothing is labelled by lease, user, run, agent, tool or argument value. The one label taken from the config file, `sink` on the `audit_export_*` series, is an `[[audit.export]]` name, at most 16 of them, each written at start (but `audit_export_unopened_records_total`, which appears with the first such record). Series with fixed label sets are written at zero before anything happens, so a rate over them is defined from the first scrape. Counters start at zero when the process starts.
 
 | Series | Type | Labels | Help |
 |---|---|---|---|
@@ -1732,6 +1732,7 @@ Every series is prefixed `attenuo_`. Label values come from fixed sets, so the n
 | `audit_sink_queue_depth` | gauge | none | Checkpoints waiting in the `[audit.sink]` queue of the default chain. Each tenant chain has a queue of its own, not counted here. |
 | `audit_sink_oldest_undelivered_timestamp_seconds` | gauge | none | Unix time the oldest undelivered checkpoint of the default chain was queued; 0 when none. |
 | `audit_export_records_delivered_total` | counter | `sink`, `tenant` | Audit records an `[[audit.export]]` sink delivered (accepted by the receiver), since the server started. A record sent again after a restart counts again. |
+| `audit_export_unopened_records_total` | counter | `sink`, `reason` (`key_withdrawn`, `not_opened`), `tenant` | Sealed audit records an `[[audit.export]]` sink with `content` `opened` or `both` delivered as their envelope, because their key was withdrawn or destroyed (`key_withdrawn`) or the record did not open (`not_opened`), since the server started. A series appears with the first such record, so a server whose log is not encrypted never writes it. |
 | `audit_export_failures_total` | counter | `sink`, `tenant` | Batch deliveries by an `[[audit.export]]` sink that failed and will be retried. |
 | `audit_export_dropped_records_total` | counter | `sink`, `tenant` | Audit records a prune deleted before an `[[audit.export]]` sink delivered them (`max_lag_records`), in all, as recorded in the database. |
 | `audit_export_lag_records` | gauge | `sink`, `tenant` | Records in the audit log after the last one an `[[audit.export]]` sink has delivered. |

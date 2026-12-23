@@ -164,6 +164,7 @@ client_cert_pem_path = "client.crt"
 client_key_pem_path = "client.key"
 kinds = ["decision"]
 omit_arguments = true
+content = "sealed"
 start = "now"
 max_lag_records = 1000
 max_batch_records = 500

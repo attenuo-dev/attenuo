@@ -33,6 +33,18 @@
 //! and every hash or digest a record carries in its members (`stream.blinded`;
 //! [`wire::omit_arguments`]).
 //!
+//! **Sealed records.** An entry sealed under a customer-held key (ADR-0040) goes out as the
+//! sink's `content` says: opened, as its envelope, or both. Records are opened one by one as the
+//! batch is built ([`attenuo_audit::AuditLog::open_entry`]), after the read of the batch
+//! returned, with no lock of the store held, on the sink's own thread: a key service that is
+//! slow holds up this sink and nothing else. A record is opened once for its batch, which is
+//! then sent again as it is. When a key cannot be had for now, the batch ends before that
+//! record; the next step stops there, and the sink backs off as for a failed delivery. It
+//! neither skips the record nor sends its envelope instead. When the key was withdrawn, or the
+//! record does not open, no later try may help: the line goes out with the envelope and says
+//! so (`stream.unopened`), so that one destroyed key does not hold the sink, and a prune with
+//! it, for ever.
+//!
 //! **Secrets.** Read once here, at start, from a variable or a secret file
 //! (`upstream_credentials::read_secret`); kept in memory that is zeroed on drop, and
 //! sent in a header marked sensitive. No log line, error, status or metric holds one, nor the
@@ -49,10 +61,10 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use attenuo_audit::{
-    AuditEntry, AuditExportCursors, ExportCursor, ExportProgress, ExportSinkSpec, ExportStart,
-    TenantAuditStore,
+    AuditEntry, AuditError, AuditExportCursors, ExportCursor, ExportProgress, ExportSinkSpec,
+    ExportStart, SealingFault, TenantAuditStore,
 };
-use attenuo_core::{Clock, RecordKind, TenantId};
+use attenuo_core::{Clock, DecisionRecord, RecordKind, TenantId};
 use serde::Serialize;
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
@@ -60,9 +72,9 @@ use zeroize::Zeroizing;
 use crate::config::NOTIFY_SECRET_MIN_LEN;
 use crate::metrics::{ExportCounters, Metrics};
 use crate::sink::{Backoff, Jitter};
-use config::{ExportFormat, ExportSinkConfig, StartAt};
+use config::{ExportContent, ExportFormat, ExportSinkConfig, StartAt};
 use http::{Batch, Transport, TransportParts};
-use wire::{Blind, HecFields, StreamInfo};
+use wire::{Blind, HecFields, SealedAs, StreamInfo, Unopened};
 
 /// Most bytes of a CA or client certificate file.
 const MAX_PEM_BYTES: u64 = 1024 * 1024;
@@ -257,6 +269,24 @@ impl Prepared {
         Ok(Self { sinks: out, tenant })
     }
 
+    /// Say of each sink of an encrypted chain that gets the records opened what that means.
+    fn warn_of_clear_copies(&self) {
+        let tenant = self.tenant.as_ref().map_or("default", TenantId::as_str);
+        for s in &self.sinks {
+            if s.cfg.content != ExportContent::Sealed {
+                tracing::warn!(
+                    sink = %s.cfg.name,
+                    tenant,
+                    content = s.cfg.content.as_str(),
+                    "[[audit.export]]: the audit log of this tenant is encrypted, and this \
+                     sink sends its records opened: the receiver's copy is in the clear, and \
+                     it stays readable when the key is withdrawn or destroyed. Set content = \
+                     \"sealed\" to send the records as they are stored"
+                );
+            }
+        }
+    }
+
     /// Register the sinks' cursors in `audit` (and mark every other row inactive), and start
     /// one thread per sink. `None` when no sink is configured; the rows of earlier sinks are
     /// still marked inactive then, so they hold back no prune.
@@ -289,6 +319,9 @@ impl Prepared {
                 },
             })
             .collect();
+        if audit.seals_records() {
+            self.warn_of_clear_copies();
+        }
         if !register_now {
             if self.sinks.is_empty() {
                 return Ok(None);
@@ -608,6 +641,7 @@ impl SinkHandle {
             shared: shared.clone(),
             jitter: Jitter::new(),
             gated,
+            unopened_run: None,
         };
         let thread_name = match &tenant {
             None => format!("audit-export-{name}"),
@@ -774,6 +808,8 @@ enum Step {
     Halted(String),
     /// A store error; look again after the poll interval.
     Store(String),
+    /// The key of the sealed record at this seq cannot be had now, and why.
+    KeysUnavailable(u64, String),
     /// Stopped (shutdown, or the store is gone).
     Stopped,
 }
@@ -799,6 +835,9 @@ struct Worker {
     seen_dropped: u64,
     /// The terms it acts in.
     gated: Gated,
+    /// Why the last sealed record it tried did not open; `None` when it did. Logged when it
+    /// changes, not for each record.
+    unopened_run: Option<Unopened>,
 }
 
 fn unix_now() -> u64 {
@@ -879,7 +918,7 @@ impl Worker {
     async fn run(mut self) {
         let poll = Duration::from_millis(self.sink.cfg.poll_interval_ms);
         let mut halted_logged: Option<String> = None;
-        let mut store_failures: u32 = 0;
+        let mut failures: u32 = 0;
         loop {
             if self.shared.left().is_some_and(|l| l.is_zero()) {
                 break;
@@ -896,8 +935,8 @@ impl Worker {
                 }
                 Err(Some(e)) => Step::Store(e),
             };
-            if !matches!(step, Step::Store(_)) {
-                store_failures = 0;
+            if !matches!(step, Step::Store(_) | Step::KeysUnavailable(..)) {
+                failures = 0;
             }
             match step {
                 Step::Progress => {
@@ -929,29 +968,55 @@ impl Worker {
                     }
                     self.shared.pause(poll.max(Duration::from_secs(5))).await;
                 }
+                // Counted and shown like a failed delivery, and backed off the same way, so a
+                // store that keeps failing (a sync that cannot be made, say) or a key service
+                // that stays away is visible and degrades the sink.
                 Step::Store(e) => {
-                    // Counted and shown like a failed delivery, and backed off the same way, so
-                    // a store that keeps failing (a sync that cannot be made, say) is visible
-                    // and degrades the sink.
-                    store_failures = store_failures.saturating_add(1);
-                    let wait = self.backoff().delay(store_failures - 1, self.jitter.unit());
                     tracing::warn!(sink = %self.name(), error = %e, "[[audit.export]]: the audit store failed; trying again");
-                    let msg = format!("the audit store failed: {e}");
-                    self.shared.update(|s| {
-                        s.state = SinkState::Retrying;
-                        s.consecutive_failures = s.consecutive_failures.saturating_add(1);
-                        s.last_error = Some(msg);
-                    });
-                    if self.shared.stopping() {
+                    failures = failures.saturating_add(1);
+                    let why = format!("the audit store failed: {e}");
+                    if self.back_off(why, failures, poll).await {
                         break;
                     }
-                    self.shared.pause(wait.max(poll)).await;
-                    continue;
+                }
+                Step::KeysUnavailable(seq, e) => {
+                    tracing::warn!(
+                        sink = %self.name(),
+                        seq,
+                        error = %e,
+                        "[[audit.export]]: the key of a sealed record cannot be had now; \
+                         trying again. This record and the ones after it wait"
+                    );
+                    failures = failures.saturating_add(1);
+                    // Fixed words: the status shows this to every operator.
+                    let why = format!(
+                        "the record at seq {seq} cannot be opened: {}",
+                        SealingFault::Unavailable
+                    );
+                    if self.back_off(why, failures, poll).await {
+                        break;
+                    }
                 }
                 Step::Stopped => break,
             }
         }
         self.shared.update(|s| s.state = SinkState::Stopped);
+    }
+
+    /// Show `why` nothing was sent, the `failures`-th time in a row, and wait before the next
+    /// try. `true` when the server is stopping instead.
+    async fn back_off(&mut self, why: String, failures: u32, poll: Duration) -> bool {
+        let wait = self.backoff().delay(failures - 1, self.jitter.unit());
+        self.shared.update(|s| {
+            s.state = SinkState::Retrying;
+            s.consecutive_failures = s.consecutive_failures.saturating_add(1);
+            s.last_error = Some(why);
+        });
+        if self.shared.stopping() {
+            return true;
+        }
+        self.shared.pause(wait.max(poll)).await;
+        false
     }
 
     /// Report a growth of `dropped_total`, once.
@@ -1043,15 +1108,32 @@ impl Worker {
                 Err(e) => Step::Store(e.to_string()),
             };
         }
-        let (batch, progress) = build(
+        // The read has returned: no lock of the store is held while a key is asked for.
+        let (shared, run) = (&self.shared, &mut self.unopened_run);
+        let built = build(
             &self.sink.cfg,
             self.sink.kinds.as_ref(),
             &self.sink.hec,
             self.sink.blind.as_ref(),
             &cursor,
             &entries,
+            |entry| {
+                if shared.left().is_some_and(|l| l.is_zero()) {
+                    return Err(Wait::Stopped);
+                }
+                open(&*audit, entry)
+            },
         );
-        let Some(batch) = batch else {
+        note_unopened(&self.sink.cfg.name, run, &built.opened);
+        let progress = built.progress;
+        match built.wait {
+            Some(Wait::Stopped) => return Step::Stopped,
+            // The first record after the cursor: there is nothing to send before it.
+            Some(wait) if progress.through == cursor.delivered_seq => return wait.step(),
+            // What comes before that record goes out first; the next step finds it again.
+            _ => {}
+        }
+        let Some(batch) = built.batch else {
             // Nothing in this range is for the sink: move past it.
             return match audit.export_commit(self.name(), &progress, now) {
                 Ok(_) => Step::Progress,
@@ -1083,6 +1165,9 @@ impl Worker {
                 self.counters
                     .delivered_seq
                     .store(c.delivered_seq, Ordering::Relaxed);
+                for why in built.opened.iter().filter_map(|(_, why)| *why) {
+                    self.counters.unopened(why).fetch_add(1, Ordering::Relaxed);
+                }
                 self.shared.update(|s| {
                     s.state = SinkState::Ok;
                     s.consecutive_failures = 0;
@@ -1216,10 +1301,92 @@ pub fn note_prune_held(state: &crate::AppState, tenant: &crate::tenant::TenantSt
     );
 }
 
+/// Why a batch ends before a sealed record that is due.
+enum Wait {
+    /// The key of the record at this seq cannot be had now, and why.
+    Keys(u64, String),
+    /// The store failed.
+    Store(String),
+    /// The shutdown's grace ran out.
+    Stopped,
+}
+
+impl Wait {
+    fn step(self) -> Step {
+        match self {
+            Self::Keys(seq, e) => Step::KeysUnavailable(seq, e),
+            Self::Store(e) => Step::Store(e),
+            Self::Stopped => Step::Stopped,
+        }
+    }
+}
+
+/// The record that the sealed `entry` of `audit` holds, or why its envelope goes out instead.
+/// It may ask a key service and wait for it.
+///
+/// # Errors
+///
+/// Why the record has to wait: only a refusal that says the record itself cannot be opened
+/// lets it go out unopened.
+fn open(
+    audit: &dyn TenantAuditStore,
+    entry: &AuditEntry,
+) -> Result<Result<DecisionRecord, Unopened>, Wait> {
+    match audit.open_entry(entry) {
+        Ok(record) => Ok(Ok(record)),
+        Err(AuditError::Sealing { kind, detail }) => match kind {
+            SealingFault::Withdrawn => Ok(Err(Unopened::KeyWithdrawn)),
+            SealingFault::Refused => Ok(Err(Unopened::NotOpened)),
+            _ => Err(Wait::Keys(entry.seq, detail)),
+        },
+        Err(e) => Err(Wait::Store(e.to_string())),
+    }
+}
+
+/// Log the start of a run of sealed records that go out unopened, and its end. `run` is what
+/// the last one before `opened` ([`Built::opened`]) came to.
+fn note_unopened(sink: &str, run: &mut Option<Unopened>, opened: &[(u64, Option<Unopened>)]) {
+    for (seq, now) in opened {
+        if run == now {
+            continue;
+        }
+        match now {
+            Some(why) => tracing::warn!(
+                sink,
+                seq,
+                why = why.as_str(),
+                "[[audit.export]]: a sealed record cannot be opened: it, and each one after it \
+                 for as long as this lasts, is sent as its envelope, with stream.unopened"
+            ),
+            None => tracing::info!(
+                sink,
+                seq,
+                "[[audit.export]]: the sealed records can be opened again"
+            ),
+        }
+        *run = *now;
+    }
+}
+
+/// What [`build`] made of the records read.
+struct Built {
+    /// `None` when no record is to be sent.
+    batch: Option<Batch>,
+    /// How far the cursor moves once the batch was accepted.
+    progress: ExportProgress,
+    /// Why the batch ends before the next record; `None` when it ends for another reason.
+    wait: Option<Wait>,
+    /// The sealed records of the batch that were opened, by seq, and why one could not be.
+    opened: Vec<(u64, Option<Unopened>)>,
+}
+
 /// The batch of `entries` (read after `cursor`) for sink `cfg`, and the progress it makes:
 /// the records `kinds` keeps, as lines, while the body stays within `max_batch_bytes` (a
 /// first record larger than that goes alone). `None` for the batch when the filter keeps none
 /// of them; the progress then still moves past them.
+///
+/// A sealed record that `kinds` keeps is opened with `open`, unless `content` is `sealed`. The
+/// batch and the progress end before the first one that has to wait.
 fn build(
     cfg: &ExportSinkConfig,
     kinds: Option<&HashSet<RecordKind>>,
@@ -1227,7 +1394,8 @@ fn build(
     blind: Option<&Blind>,
     cursor: &ExportCursor,
     entries: &[AuditEntry],
-) -> (Option<Batch>, ExportProgress) {
+    mut open: impl FnMut(&AuditEntry) -> Result<Result<DecisionRecord, Unopened>, Wait>,
+) -> Built {
     let mut body: Vec<u8> = Vec::new();
     let mut records = 0usize;
     let mut first_seq = 0;
@@ -1235,14 +1403,33 @@ fn build(
     let mut dropped = cursor.pending_dropped;
     let mut through = cursor.delivered_seq;
     let mut through_hash = String::new();
+    let mut wait = None;
+    let mut opened = Vec::new();
     for e in entries {
         if kinds.is_none_or(|k| k.contains(&e.record.kind)) {
+            let record = if e.is_sealed() && cfg.content != ExportContent::Sealed {
+                match open(e) {
+                    Ok(record) => Some(record),
+                    Err(w) => {
+                        wait = Some(w);
+                        break;
+                    }
+                }
+            } else {
+                None
+            };
             let info = StreamInfo {
                 sink: &cfg.name,
                 prev_seq,
                 dropped,
                 omit_arguments: cfg.omit_arguments,
                 blind,
+                sealed: match &record {
+                    None => SealedAs::Envelope,
+                    Some(Ok(r)) if cfg.content == ExportContent::Both => SealedAs::Both(r),
+                    Some(Ok(r)) => SealedAs::Opened(r),
+                    Some(Err(why)) => SealedAs::Unopened(*why),
+                },
             };
             let line = match cfg.format {
                 ExportFormat::Webhook => wire::webhook_line(e, &info),
@@ -1255,6 +1442,9 @@ fn build(
             body.push(b'\n');
             if records == 0 {
                 first_seq = e.seq;
+            }
+            if let Some(record) = &record {
+                opened.push((e.seq, record.as_ref().err().copied()));
             }
             records += 1;
             prev_seq = e.seq;
@@ -1275,7 +1465,12 @@ fn build(
         last_seq: prev_seq,
         records,
     });
-    (batch, progress)
+    Built {
+        batch,
+        progress,
+        wait,
+        opened,
+    }
 }
 
 /// Why `entries` (read after `cursor`) do not continue the cursor's log, if they do not: the
@@ -1309,6 +1504,9 @@ fn continuity(cursor: &ExportCursor, entries: &[AuditEntry]) -> Option<String> {
 }
 
 #[cfg(test)]
+mod sealed_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use attenuo_core::{DecisionRecord, ToolCall};
@@ -1339,6 +1537,21 @@ mod tests {
             out.push(next);
         }
         out
+    }
+
+    /// [`super::build`] of records in the clear, for which no key is asked.
+    fn build(
+        cfg: &ExportSinkConfig,
+        kinds: Option<&HashSet<RecordKind>>,
+        hec: &HecFields,
+        blind: Option<&Blind>,
+        cursor: &ExportCursor,
+        entries: &[AuditEntry],
+    ) -> (Option<Batch>, ExportProgress) {
+        let open = |e: &AuditEntry| panic!("a key was asked for the clear record at seq {}", e.seq);
+        let built = super::build(cfg, kinds, hec, blind, cursor, entries, open);
+        assert!(built.wait.is_none() && built.opened.is_empty());
+        (built.batch, built.progress)
     }
 
     fn cursor(delivered: u64, last_sent: u64, pending: u64) -> ExportCursor {
@@ -1382,6 +1595,7 @@ mod tests {
                 dropped: 0,
                 omit_arguments: false,
                 blind: None,
+                sealed: wire::SealedAs::Envelope,
             },
         )
         .len()

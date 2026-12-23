@@ -189,4 +189,8 @@ These were written from memory, without the vendors' documents at hand, and shou
 - Good, because many SIEMs take OTLP through a collector.
 - Bad, because the OpenTelemetry crates in the build export traces only; logs would need more of them, and OTLP gives no cursor or gap signal of its own. A follow-up, next to ADR-0012.
 
+## More Information
+
+What a sink sends of a record sealed under a customer-held key, and what it does when the key cannot be had, is decided in [ADR-0040](0040-customer-held-encryption-keys.md) (section 7) and described in the [guide](../guides/audit-to-siem.md#sealed-records). The rules here do not change: every record in order, at least once, and none skipped.
+
 Related: ADR-0015 (pruning and its guards), ADR-0030 (the secret rules), ADR-0012 (trace export), SR-21 (`[audit.sink]`).

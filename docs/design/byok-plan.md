@@ -1,6 +1,6 @@
 # Customer-held encryption keys: plan
 
-- Status: proposed, with [ADR-0040](../decisions/0040-customer-held-encryption-keys.md). PR 1 (the sealing primitives), PR 2 (the key wrapper crate), PR 3 (the schema), PR 4 (key rows and the key ring), PR 5 (sealed audit records; `attenuo audit verify --open` moved to PR 8), PR 6 in its three parts (the interfaces, codecs and ring methods of sealed values, the lease store and the outbox, and the console's sessions) and PR 9 (the Vault Transit backend) are built, and of PR 8 the reading of one sealed entry; no server uses any of it yet; nothing else is. Revised after review on 2026-12-09.
+- Status: proposed, with [ADR-0040](../decisions/0040-customer-held-encryption-keys.md). PR 1 (the sealing primitives), PR 2 (the key wrapper crate), PR 3 (the schema), PR 4 (key rows and the key ring), PR 5 (sealed audit records; `attenuo audit verify --open` moved to PR 8), PR 6 in its three parts (the interfaces, codecs and ring methods of sealed values, the lease store and the outbox, and the console's sessions) and PR 9 (the Vault Transit backend) are built, and of PR 8 the reading of one sealed entry and the `content` of a SIEM sink; no server uses any of it yet; nothing else is. Revised after review on 2026-12-09.
 - Date: 2026-12-09. Base: `main` at a5861082 (schema 17).
 - Shape: stored content sealed with AES-256-GCM under per-process data keys (DEKs), wrapped by a key encryption key (KEK) per tenant held in a local file or the customer's KMS; the audit chain hashed over the sealed envelope (entry hash v3), whose header is bound as associated data; DEK commitments in the chain; keyed tags for filters; off by default.
 - Builds on: [ADR-0035](../decisions/0035-external-signer.md) (the Vault client), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) (Postgres, record format gate), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) and the [multi-tenancy plan](multi-tenancy-plan.md) (tenant column, tenant chains, platform-placed keys).
@@ -557,7 +557,40 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
 - **Must not break.** Export, archive and SIEM formats with encryption off, byte for byte; ADR-0036 cursor rules.
 - **As built.** This step lands in parts.
 
-  **Opening one entry.** `AuditLog::open_entry`, on both stores and `TenantScoped` (`AuditChainsIn::chain_open_entry` for a tenant's chain), gives the record of an entry read from the log: a clear one as it is, with no key asked for, a sealed one through the chain's `RecordSealer`. The store holds no lock and has no transaction open meanwhile. Every read that shows an operator, a sink or a copy what a sealed entry holds goes through it. It says what the envelope holds, not that the entry belongs where it is in the chain: the signer and the verifiers say that. A log with no keys for the chain refuses a sealed entry; it never gives the clear header in place of the record. Nothing in a running server calls it yet. Tests: `an_entry_gives_its_record` in `tests/common/sealed.rs`, on both stores. Mutations: a tenant's handle that opens with the default chain's keys, and a log without keys that answers the clear header; the test fails both.
+  **Opening one entry.** `AuditLog::open_entry`, on both stores and `TenantScoped` (`AuditChainsIn::chain_open_entry` for a tenant's chain), gives the record of an entry read from the log: a clear one as it is, with no key asked for, a sealed one through the chain's `RecordSealer`. The store holds no lock and has no transaction open meanwhile. Every read that shows an operator, a sink or a copy what a sealed entry holds goes through it. It says what the envelope holds, not that the entry belongs where it is in the chain: the signer and the verifiers say that. A log with no keys for the chain refuses a sealed entry; it never gives the clear header in place of the record. In a running server only a SIEM sink calls it, and only for a sealed entry, of which there is none yet. Tests: `an_entry_gives_its_record` in `tests/common/sealed.rs`, on both stores. Mutations: a tenant's handle that opens with the default chain's keys, and a log without keys that answers the clear header; the test fails both.
+
+  **What a SIEM sink gets.** `[[audit.export]] content`, in the server's file and in `tenant.toml`: `config.rs`, `wire.rs` and `mod.rs` of `crates/attenuo-server/src/audit_export/`. Tests: `sealed_tests.rs` there, on a SQLite file sealed with the test keys, for the default chain and a tenant's; the same calls on Postgres are covered by the tests of `open_entry` only. Choices:
+
+  1. **Without encryption nothing changes.** The key is not serialized at its default, so the section digests, and the key by which a tenants reload compares running sinks, are what they were. The line of a clear entry is made by the same code and never has `stream.content`; `golden_clear_lines.jsonl` was written by the code before the change (webhook and Splunk HEC, with and without `omit_arguments`), and the new code gives the same bytes for every `content`. The metric is written from the first counted record on. `content` is no part of the cursor: a sink put back with another value goes on where it was.
+  2. **The line.** An `opened` line is, member for member, the line of the same record in the clear, but for the hashes and `stream.content`. Its hashes cover the envelope, so its receiver can link lines and cannot recompute a hash; `sealed` and `both` lines can be checked. `stream.omitted` and `stream.blinded` of a `both` line name members of `opened`.
+  3. **`both` with `omit_arguments`.** Without the key the promise holds for the values: the envelope is sealed, its clear header holds nothing computed from arguments, and the line has blinded hashes only. It does not hold for their length: the ciphertext is as long as the record, so what `opened` shows, taken off, leaves the length of the omitted members together. And whoever gets the use of the key later opens the envelopes a receiver kept (`sealed` too). The guide says both, and names `opened` with `omit_arguments` as the setting that has neither. The combination is not refused: an operator may want the envelope for its hash and trust the key's holder.
+  4. **Where a record is opened.** One by one while the batch is built, after the read of the batch returned, with no lock held, on the sink's own thread. A record that does not fit the batch any more is opened again for the next one. A batch is built once and sent until it is accepted, so a try never opens again; one built before the key was withdrawn still goes out as it is. After a restart a batch in flight is built again, and may then hold envelopes where it held records; the hashes are the same.
+  5. **A key that cannot be had** ends the batch before that record. What comes before goes out; the next step finds the record first, and shows and backs off as for a store error (`retrying`, degraded after 5 tries). The status has fixed words and the seq; the key service's words are in the log only. An error of the read that is not about the key, and a kind of fault this code does not know, wait too: only `Withdrawn` and `Refused` let a record go out unopened.
+  6. **A withdrawn key may come back.** The lines sent meanwhile stay envelopes at the receiver. The other choice, to wait, would let one destroyed key hold the sink, and every prune behind it, for ever.
+  7. **The warning** is given where a sink starts, when the log says that it seals (`AuditLog::seals_records`). PR 7 must give a log its keys before its sinks start; otherwise the warning is not given.
+
+  Mutations made by hand, each reverted; the tests that failed (in `sealed_tests.rs` unless the row says otherwise):
+
+  | Mutation | Failed |
+  | --- | --- |
+  | the envelope sent when the key cannot be had | `a_sink_waits_for_a_key_that_cannot_be_had` |
+  | the cursor moved past a record that was not opened | the same, `a_record_waits_when_the_store_fails_its_key`, `a_batch_of_sealed_records_keeps_the_rules_of_a_batch` |
+  | `omit_arguments` not applied to the opened record of an `opened` line | `each_content_shows_a_sealed_record_as_it_says`, `an_opened_line_is_the_line_of_the_record_in_the_clear` |
+  | the same in a `both` line | `each_content_shows_a_sealed_record_as_it_says` |
+  | the batch built, and its records opened, again between two tries | `a_batch_sent_again_is_not_opened_again` |
+  | `stream.content` on a clear line | `the_line_of_a_clear_record_is_as_it_was` and four more |
+  | a withdrawn key, or a record that does not open, holds the sink (two mutations) | `a_record_that_never_opens_goes_out_as_its_envelope` |
+  | a store error taken for a record that does not open | `a_record_waits_when_the_store_fails_its_key` |
+  | the records before the waiting one held back too | the same, `a_sink_waits_for_a_key_that_cannot_be_had` |
+  | no warning at start, or one for a chain in the clear (two mutations) | `a_start_warns_of_each_copy_in_the_clear` |
+  | unopened records not counted | `a_record_that_never_opens_goes_out_as_its_envelope` |
+  | the metric written at zero | the same and two more |
+  | a key asked for a record that `kinds` leaves out | `a_batch_of_sealed_records_keeps_the_rules_of_a_batch` and five more |
+  | the key service's words in the status | `a_sink_waits_for_a_key_that_cannot_be_had` |
+  | `content` serialized at its default | `content_is_opened_unless_the_file_says_otherwise` (`config.rs`) |
+  | plain hashes on a sealed line with `omit_arguments` | `each_content_shows_a_sealed_record_as_it_says` and two more |
+  | a log line for each unopened record | `a_run_of_unopened_records_is_logged_once` |
+  | a stopped sink goes on asking for keys | `a_slow_key_service_holds_up_its_own_sink_only` |
 
 ### PR 9. The Vault Transit backend. Security review.
 
