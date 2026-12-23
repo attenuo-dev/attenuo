@@ -18,7 +18,8 @@ use super::schema::RECORD_ID_EXPR;
 use crate::enable::{
     already, AuditTenancy, EnableCommand, EnableCommandError, EnableReport, TenancyFacts,
     TenancyMarker, REFUSED_CHAIN_BROKEN, REFUSED_IN_USE, REFUSED_LATCHED,
-    REFUSED_SCHEMA_NOT_CURRENT, REFUSED_TENANT_ROWS, TENANCY_MARKER_KEY,
+    REFUSED_NETWORK_FILESYSTEM, REFUSED_SCHEMA_NOT_CURRENT, REFUSED_TENANT_ROWS,
+    TENANCY_MARKER_KEY,
 };
 use crate::error::AuditError;
 use crate::log::AuditEntry;
@@ -373,10 +374,11 @@ impl AuditTenancy for SqliteAudit {
 /// # Errors
 ///
 /// [`EnableCommandError::Refused`], with nothing written: `in_use` (the writer fence is
-/// held), `schema_not_current`, `latched` (a single-writer marker or an acknowledgement not
+/// held), `network_filesystem`, `schema_not_current`, `latched` (a single-writer marker or an acknowledgement not
 /// yet recorded), `tenant_rows`, `chain_broken`, and the refusals of
 /// [`judge`](crate::enable::judge) for a marker that does not agree with the chains, and
-/// `operator_invalid`; [`EnableCommandError::Failed`] for a path that is not an attenuo
+/// `operator_invalid`; [`EnableCommandError::NotConfirmed`] when the commit failed;
+/// [`EnableCommandError::Failed`] for a path that is not an attenuo
 /// database, and a fault of the file.
 pub fn enable_tenancy(
     path: &Path,
@@ -384,7 +386,18 @@ pub fn enable_tenancy(
 ) -> Result<EnableReport, EnableCommandError> {
     crate::enable::check_operator(&ask.operator)?;
     let path = super::fence::resolve(path);
-    match std::fs::metadata(&path) {
+    let on = super::filesystem::probe(&path);
+    enable_probed(&path, on.ok(), ask)
+}
+
+/// [`enable_tenancy`] on the resolved `path`, whose filesystem is `on` (`None` when it cannot
+/// be told, which is no reason to refuse).
+fn enable_probed(
+    path: &Path,
+    on: Option<super::filesystem::Filesystem>,
+    ask: &EnableCommand,
+) -> Result<EnableReport, EnableCommandError> {
+    match std::fs::metadata(path) {
         Ok(m) if m.is_file() => {}
         Ok(_) => {
             return Err(EnableCommandError::Failed(AuditError::Storage(format!(
@@ -400,8 +413,19 @@ pub fn enable_tenancy(
             ))))
         }
     }
+    if let Some(super::filesystem::Filesystem::Network(kind)) = on {
+        return Err(EnableCommandError::refused(
+            REFUSED_NETWORK_FILESYSTEM,
+            format!(
+                "{} is on a network filesystem ({kind}), where file locks cannot show that no \
+                 server has it open: copy it to a local disk with every server stopped, run \
+                 this on the copy, and serve the copy",
+                path.display()
+            ),
+        ));
+    }
     let _fence =
-        match super::WriterFence::acquire(&path) {
+        match super::WriterFence::acquire(path) {
             Ok(f) => f,
             Err(AuditError::Fenced { .. }) => return Err(EnableCommandError::refused(
                 REFUSED_IN_USE,
@@ -409,7 +433,7 @@ pub fn enable_tenancy(
             )),
             Err(e) => return Err(e.into()),
         };
-    if let Some(report) = checks(&path)? {
+    if let Some(report) = checks(path)? {
         return Ok(report);
     }
     if ask.dry_run {
@@ -417,7 +441,7 @@ pub fn enable_tenancy(
     }
     let mut marker = TenancyMarker::new(&ask.operator, ask.at)?;
     let mut conn = Connection::open_with_flags(
-        &path,
+        path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(AuditError::from)?;
@@ -425,7 +449,7 @@ pub fn enable_tenancy(
         .map_err(AuditError::from)?;
     conn.pragma_update(None, "synchronous", "FULL")
         .map_err(AuditError::from)?;
-    let gate = super::connection::WriteGate::for_file(Some(&path));
+    let gate = super::connection::WriteGate::for_file(Some(path));
     let _turn = gate.hold();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -437,7 +461,9 @@ pub fn enable_tenancy(
     }
     not_latched(&tx)?;
     mark_in(&tx, &mut marker)?;
-    tx.commit().map_err(AuditError::from)?;
+    // A commit that fails on a disk error may still be found in the file at the next open.
+    tx.commit()
+        .map_err(|e| EnableCommandError::NotConfirmed(AuditError::from(e).to_string()))?;
     Ok(EnableReport::Marked(marker))
 }
 

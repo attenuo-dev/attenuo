@@ -2436,12 +2436,15 @@ mod tests {
             "postgres/enable.rs",
             "SELECT max(through_seq) FROM tenant_audit_anchors WHERE tenant = 'platform'",
         ),
-        // The enable command's hash walk of the default chain starts at the newest anchor's
-        // seq and hash, as `attenuo audit verify` does without keys; the signed verify is the
-        // server's.
+        // The enable command's hash walk of the default chain starts at the anchor
+        // `trusted_anchor` gives without keys. When the first rows after it are missing, this
+        // tells a prune that did not finish from a broken chain: either way the command
+        // refuses, so an anchor taken here at its word lets nothing pass.
         (
             "postgres/enable.rs",
-            "SELECT through_seq, through_hash FROM audit_anchors ORDER BY through_seq DESC LIMIT 1",
+            "SELECT (SELECT min(a.through_seq) FROM audit_anchors a WHERE a.state = 'deleting' \
+             AND x.low > $1 AND a.through_seq >= x.low - 1) \
+             FROM (SELECT min(seq) AS low FROM audit WHERE seq >= $1) x",
         ),
         // The import of a tenant's chain (schema 19), as the owner: whether the tenant holds
         // a chain already, the imported anchors written as they were stored (`done`, in
