@@ -63,7 +63,7 @@ pub(crate) trait Backend: Send + Sync + 'static {
     /// ([`ExternalSigner::is_deterministic`]).
     const DETERMINISTIC: bool;
     /// What names a version of the key.
-    type Version: Clone + Eq + tracing::Value + Send + Sync + 'static;
+    type Version: Clone + Eq + std::fmt::Debug + tracing::Value + Send + Sync + 'static;
 
     /// The versions of the key: every version the service lists, or the `wanted` ones when it
     /// lists none.
@@ -895,7 +895,7 @@ mod tests {
             )
             .unwrap();
             let listing = Listing {
-                latest: 1,
+                latest: Some(1),
                 versions: vec![KeyVersion {
                     version: 1,
                     public_key,

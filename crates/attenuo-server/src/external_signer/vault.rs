@@ -406,7 +406,8 @@ fn pinned_versions(
     let listed = listing(&versions.versions);
     let want = match c.key_version {
         VaultKeyVersion::Number(n) => n,
-        VaultKeyVersion::Latest => versions.latest,
+        // Vault always names one (`parse_key`).
+        VaultKeyVersion::Latest => versions.latest.unwrap_or_default(),
     };
     let keys = pin(&wanted(c), &c.expected_kids, &versions).map_err(|refusal| match refusal {
         PinRefusal::NoExpectedKids => anyhow::anyhow!(
@@ -605,7 +606,10 @@ fn parse_key(v: &Value) -> Result<Versions, SignerError> {
     if versions.is_empty() {
         return Err(bad("the key lists no version"));
     }
-    Ok(Versions { latest, versions })
+    Ok(Versions {
+        latest: Some(latest),
+        versions,
+    })
 }
 
 /// The signature of `vault:v<n>:<base64>`.
@@ -761,7 +765,7 @@ mod tests {
 
     fn versions(keys: &[[u8; 32]]) -> Versions {
         Versions {
-            latest: keys.len() as u64,
+            latest: Some(keys.len() as u64),
             versions: keys
                 .iter()
                 .enumerate()
@@ -904,7 +908,7 @@ mod tests {
         let good = json!({"data": {"type": "ed25519", "derived": false, "latest_version": 2,
             "keys": {"1": {"public_key": pk}, "2": {"public_key": STANDARD.encode([9u8; 32])}}}});
         let v = parse_key(&good).unwrap();
-        assert_eq!(v.latest, 2);
+        assert_eq!(v.latest, Some(2));
         assert_eq!(
             v.versions,
             vec![
@@ -1105,7 +1109,7 @@ mod tests {
             };
             let kids = [pins::kid(&signing)];
             let listed = Listing {
-                latest: 1,
+                latest: Some(1),
                 versions: vec![signing],
             };
             let keys = pin(&Wanted::Latest, &kids, &listed).unwrap_or_else(|_| panic!("pinned"));
