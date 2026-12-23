@@ -1,6 +1,6 @@
 # Calling an MCP server as the user
 
-**Experimental.** It may change in any release; every change is announced in the CHANGELOG. Off unless you configure it. It does not work with tenants (`[tenancy]`) yet. It was tested against a fake broker. The parts at Keycloak were tested on their own, against Keycloak 26.8.2 on loopback, with statements made by a script and not by attenuo. No other broker was tried.
+**Experimental.** It may change in any release; every change is announced in the CHANGELOG. Off unless you configure it. It does not work with tenants (`[tenancy]`) yet. It was tested against a fake broker, and run with Keycloak 26.8.2 in dev mode, all on one machine over plain HTTP, with two users and two small MCP servers of a script ([what was tried](#what-was-tried)). No other broker was tried.
 
 Without this, attenuo sends one shared secret to an MCP server, whoever the user is ([`[upstreams.credential]`](../reference/config.md#upstreamscredential)). With it:
 
@@ -70,7 +70,7 @@ These hold for every broker. attenuo cannot check them.
 
 ### Keycloak
 
-These steps were run with Keycloak 26.8.2 in a realm `corp`: once in the admin console, and with `kcadm.sh` in `scripts/live-keycloak-exchange-probe.sh`. The names are those of the console.
+These steps were run with Keycloak 26.8.2 in a realm `corp`: once in the admin console, and with `kcadm.sh` in two scripts. `scripts/live-keycloak-exchange-probe.sh` asks Keycloak alone, with statements it makes itself. `scripts/live-keycloak-user-exchange-smoke.sh` runs attenuo with it. The names are those of the console.
 
 #### Trust attenuo
 
@@ -106,6 +106,16 @@ Do this for each scope. With another broker, read one token that it gives to att
 
 #### What was tried
 
+With attenuo, the [configuration above](#set-up-attenuo) and its `scope` for each of two MCP servers. The users signed in at another realm, and the MCP servers checked the signature, `iss`, `aud` and `exp` of each token:
+
+- Two users called both servers, also at the same time. Each server saw the right user of `corp`, in a token with its own `aud` only. It refused the token of the other server.
+- A user who was not linked got `502` `upstream_user_refused`, and nothing reached an MCP server. A user who was disabled in `corp` got the same after `max_cache_seconds`, with a run that was still alive. Until then the token in memory was used.
+- A wrong `assertion_audience` gave every user `502` `upstream_user_refused`, with `Invalid token audience` in attenuo's log. A client scope without the right audience mapper gave `502` `upstream_auth_refused`, because the MCP server refused the token.
+- An answer of an MCP server with the token in it was withheld.
+- No token, statement or client secret was in attenuo's log at level `debug`, in the export of its audit log, or in what the agent got.
+
+Without attenuo:
+
 - The token for `scope=jira` had `aud` `jira-mcp` only, and the one for `scope=crm` had only the audience of that server. The account API refused the first with `401`.
 - A scope that the client does not have is refused with `invalid_scope`. An agent then gets `502` `upstream_credential_unavailable`.
 - Ed25519 signatures are accepted. An agent's token, a statement whose `aud` is the client id or has two values, a second use, a disabled user and a client without the grant are all refused.
@@ -113,7 +123,7 @@ Do this for each scope. With another broker, read one token that it gives to att
 
 Set with `kcadm.sh` only, and not in the console: the clock skew, a custom audience, and the roles in a client scope.
 
-Not tried: an MCP server that checks such a token, linking many users at once, a cluster of Keycloak nodes, and attenuo itself against Keycloak.
+Not tried: Keycloak behind HTTPS or in production mode, a cluster of Keycloak nodes, linking many users at once, an MCP server that is a product and not a script, `user_key_claim = "oid"` with Keycloak, a change of attenuo's key while Keycloak runs, and calls through more than one agent.
 
 ### A broker with the token exchange (RFC 8693)
 
