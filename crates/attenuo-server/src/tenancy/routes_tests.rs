@@ -2178,9 +2178,9 @@ async fn every_file_a_build_reads_is_the_checked_one() {
     }
 
     // What is made of the files reads no disk at all, the state file of the bundle endpoint and
-    // its directory included: with the tenant's directory gone after the read, it loads and its
-    // state is built.
-    {
+    // its directory included: with the tenant's directory gone after the read, or another one in
+    // its place whose state file is no state, it loads and its state is built.
+    for another in [false, true] {
         let id = attenuo_core::TenantId::parse("alpha").unwrap();
         let (spec, keys) = state.tenants().routable(&id).unwrap();
         let t = state.tenancy().unwrap();
@@ -2189,8 +2189,15 @@ async fn every_file_a_build_reads_is_the_checked_one() {
         let checked = crate::tenancy::runtime::read(&state, &spec).unwrap();
         let away = f._tmp.path().join("away");
         std::fs::rename(&dir, &away).unwrap();
+        if another {
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("state.json"), "no state").unwrap();
+        }
         let loaded = read.check(&cx).map(|l| l.spec.digest);
         let built = crate::tenancy::runtime::build(&state, &spec, &keys, checked).map(drop);
+        if another {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
         std::fs::rename(&away, &dir).unwrap();
         assert_eq!(loaded.unwrap(), spec.digest);
         built.unwrap();

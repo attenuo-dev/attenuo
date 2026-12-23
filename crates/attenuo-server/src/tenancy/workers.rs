@@ -630,11 +630,11 @@ fn read_in_time(
     })?
 }
 
-/// The workers of `spec`'s tenant after this reconcile, from `current`, when they are
-/// not [`unchanged`]. Each part whose key is the same is kept; each changed one is stopped and started
-/// again; each the file no longer names is stopped. A notifier that fails to start is held
-/// (it stores its notices and delivers nothing) and an export sink that fails is left out;
-/// either is tried again at the next reconcile, a held notifier also by [`retry_held`].
+/// The workers of `spec`'s tenant after this reconcile, from `current`, when they are not
+/// [`unchanged`]. Each part whose key is the same is kept; each changed one is stopped and
+/// started again; each the file no longer names is stopped. A notifier that fails to start is
+/// held (it stores its notices and delivers nothing) and an export sink that fails is left
+/// out; either is tried again at the next reconcile, a held notifier also by [`retry_held`].
 fn next_workers(
     state: &AppState,
     tenancy: &crate::tenancy::Tenancy,

@@ -1667,6 +1667,35 @@ async fn a_tenants_reload_starts_changes_and_stops_its_notifier() {
     until("settled", || open_notices(&state, "alpha") == 0).await;
 }
 
+/// A secret file with other content starts the notifier that signs with it again, though
+/// `tenant.toml` is as it was; the tenant's other notifier runs on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_secret_file_starts_its_notifier_again() {
+    let hook = Hook::new().await;
+    let f = fixture();
+    tenant_notify(&f, "alpha", Some(&hook.url), Some(&hook.url));
+    let (app, state) = f.server();
+    let id = TenantId::parse("alpha").unwrap();
+    let before = crate::tenancy::workers::of(&state, &id).expect("started");
+    let secret = signing("alpha", "approvals again");
+    secret_file(&f.tenant_dir("alpha"), "approvals.secret", &secret);
+    reload(&state).await;
+    let after = crate::tenancy::workers::of(&state, &id).unwrap();
+    assert!(!Arc::ptr_eq(
+        &after.approval_notifier().unwrap(),
+        &before.approval_notifier().unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        &after.lease_notifier().unwrap(),
+        &before.lease_notifier().unwrap()
+    ));
+    let alpha = tenant(&state, "alpha").await;
+    let (root, _) = mint_root(&state, &alpha);
+    ask(&app, "alpha", &root).await;
+    until("the notice", || hook.count() >= 1).await;
+    assert!(hook.all_signed_with(&secret));
+}
+
 /// A tenant no longer served has its lane of the checkpoint sink stopped at the reconcile;
 /// a served tenant's lane goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

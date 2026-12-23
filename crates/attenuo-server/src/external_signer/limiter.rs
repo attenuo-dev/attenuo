@@ -1164,6 +1164,24 @@ mod tests {
         }
     }
 
+    /// What the platform's signers may owe does not grow with the time in which they ask for
+    /// nothing.
+    #[test]
+    fn no_more_than_one_self_test_is_owed_after_a_quiet_time() {
+        let (l, time) = limiter(MIN_RATE);
+        let audit = l.share("default");
+        for _ in 0..60 {
+            time.advance(Duration::from_secs(1));
+            drain(&audit, Audit);
+        }
+        let new = l.share("default").connecting(Duration::ZERO);
+        for _ in 0..CREDIT_LINE {
+            assert_eq!(new.take(Token, time.now()), Some(Duration::ZERO));
+        }
+        assert_eq!(new.take(Token, time.now()), None);
+        assert_eq!(l.lock().owed, CREDIT_LINE * SLOT);
+    }
+
     /// What is owed under one limit is not asked for under one set after there was none.
     #[test]
     fn a_limit_set_anew_begins_with_nothing_owed() {
@@ -1215,6 +1233,22 @@ mod tests {
         // Never more in all than the module's docs say.
         let sent = u64::from(tests) + 5 + u64::try_from(waits.len()).unwrap();
         assert!(sent <= 5 * (1 + 60) + CREDIT_LINE, "{sent}");
+    }
+
+    /// Until a tenant's last share is dropped, what comes in is divided with it.
+    #[test]
+    fn a_tenant_that_goes_leaves_the_others_no_part_of_its_time() {
+        let (l, time) = limiter(10);
+        let (a, b) = (l.share("a"), l.share("b"));
+        drain(&a, Token);
+        assert_eq!(l.lock().tenants["a"].credit, 0);
+        time.advance(Duration::from_millis(500));
+        drop(b);
+        // Half a second of the four slots that were its part of the eight.
+        assert_eq!(l.lock().tenants["a"].credit, 2 * SLOT);
+        time.advance(Duration::from_millis(250));
+        l.fill(&mut l.lock());
+        assert_eq!(l.lock().tenants["a"].credit, 4 * SLOT);
     }
 
     /// The limit is too low while it leaves less than a slot a second to each tenant, and the

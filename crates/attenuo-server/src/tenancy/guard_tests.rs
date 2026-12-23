@@ -2153,6 +2153,32 @@ async fn few_tenants_files_are_read_at_once() {
     assert!(most <= READS_AT_ONCE, "{most} held at once");
 }
 
+/// The time for all the tenants' files stands still while what was read is checked: a tenant
+/// whose read has to wait for the checks of the ones before it is read all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_time_of_all_stands_still_while_files_are_checked() {
+    use crate::tenancy::reads::{each, Total, READS_AT_ONCE};
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    let limit = std::time::Duration::from_millis(500);
+    state
+        .reload_reads
+        .set_limit("the files of every tenant", limit);
+    let last = READS_AT_ONCE;
+    let names = many(last + 1);
+    let slow = names[..last].to_vec();
+    let check = move |name: &str, ()| {
+        if slow.iter().any(|n| n == name) {
+            std::thread::sleep(limit * 5 / 4);
+        }
+    };
+    let total = Total::start(&state);
+    let answers = in_time(each(&state, total, names.clone(), |_| (), check)).await;
+    assert_eq!(answers.len(), names.len());
+    assert!(answers[&names[last]].is_ok(), "{:?}", answers[&names[last]]);
+    assert!(answers.values().all(Result::is_ok));
+}
+
 /// The time for all the tenants' files begins with the list of the directory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_list_of_the_directory_is_part_of_the_time_of_all() {
