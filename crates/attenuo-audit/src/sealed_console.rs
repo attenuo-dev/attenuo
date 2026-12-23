@@ -3,9 +3,10 @@
 //!
 //! `console_sessions` holds platform rows: no tenant column, and the platform's own keys
 //! ([`ValueSealing::platform`](crate::value_seal::ValueSealing::platform)). Its `display` and
-//! `claims` are sealed, and `subject` holds a tag. The issuer, the digests, the role and the
-//! times stay clear, so whether a session ended, how many are live and which to delete is
-//! decided with no key, and a session can always be deleted by its id.
+//! `claims` are sealed, and `subject` holds a tag. The issuer, the digests, the role, the times,
+//! `external_id` and `client_id` stay clear, so whether a session ended, how many are live and
+//! which to delete is decided with no key. A session can always be deleted by its id, and a
+//! write of [`crate::console_accounts`] can always end the sessions of an account.
 //!
 //! The rule of [`crate::sealed_rows`] holds here too: everything that can call the key service
 //! runs with no lock of the store held and no transaction open. So a write that needs what a
@@ -38,6 +39,8 @@ pub(crate) struct StoredSession {
     pub(crate) created_at: i64,
     pub(crate) last_seen: i64,
     pub(crate) expires_at: i64,
+    pub(crate) external_id: Option<String>,
+    pub(crate) client_id: Option<String>,
     pub(crate) cells: ConsoleCells,
 }
 
@@ -66,6 +69,8 @@ impl StoredSession {
             created_at: self.created_at,
             last_seen: self.last_seen,
             expires_at: self.expires_at,
+            external_id: self.external_id,
+            client_id: self.client_id,
         }
     }
 }
@@ -525,6 +530,8 @@ mod tests {
                 created_at: NOW - 3600,
                 last_seen,
                 expires_at: NOW + 3600,
+                external_id: None,
+                client_id: None,
                 cells: self.cells.clone(),
             }
         }

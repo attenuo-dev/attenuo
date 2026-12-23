@@ -975,6 +975,8 @@ async fn tenant_only_sign_ins_stop_at_their_share_of_the_session_table() {
                     created_at: now,
                     last_seen: now,
                     expires_at: now + 3600,
+                    external_id: None,
+                    client_id: None,
                 },
                 now,
                 true,
