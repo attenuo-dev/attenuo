@@ -654,7 +654,7 @@ impl Refusal {
             Refusal::SessionsFull | Refusal::TenantSessionsFull => "console_sessions_full",
             Refusal::SignInsFull => "console_sign_ins_full",
             Refusal::IdpUnavailable => "console_idp_unavailable",
-            Refusal::KeysUnavailable => crate::limits::OVERLOADED,
+            Refusal::KeysUnavailable => crate::error::ENCRYPTION_KEY_UNAVAILABLE,
             Refusal::Store => "server_error",
             Refusal::StepUpAuthTimeMissing => "console_step_up_auth_time_missing",
             Refusal::StepUpNotFresh => "console_step_up_not_fresh",
@@ -721,8 +721,10 @@ impl Refusal {
                 "temporarily_unavailable",
                 KEYS_UNAVAILABLE_DETAIL,
             )
-            .with_description(crate::limits::OVERLOADED)
-            .with_retry_after(1),
+            // The literal, as [`crate::error::ENCRYPTION_KEY_UNAVAILABLE`], for the error-code
+            // scan of the sources.
+            .with_code("encryption_key_unavailable")
+            .with_retry_after(crate::error::KEY_RETRY_AFTER_SECONDS),
             Refusal::Store => ApiError::internal("the console session store failed"),
             Refusal::StepUpAuthTimeMissing => ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -2181,8 +2183,9 @@ pub struct RevokeBody {
 ///
 /// 404 `not_found` without console sign-in; 400 `invalid_request` for a body that is not
 /// `{"sub", "issuer"?}` with values of 1 to [`MAX_REVOKE_FIELD`] bytes and no control
-/// character; 429 `rate_limited` (with `Retry-After`) past [`REVOCATIONS_PER_MINUTE`]; 500 on
-/// a store fault.
+/// character; 429 `rate_limited` (with `Retry-After`) past [`REVOCATIONS_PER_MINUTE`]; 503
+/// `encryption_key_unavailable` (with `Retry-After`) while the keys the sessions are looked up
+/// under cannot be had; 500 on a store fault.
 pub async fn revoke_sessions(
     State(state): State<Arc<AppState>>,
     axum::Extension(who): axum::Extension<AdminIdentity>,

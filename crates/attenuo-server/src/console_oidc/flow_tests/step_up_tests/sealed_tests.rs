@@ -8,6 +8,7 @@ use attenuo_kms::WrapErrorKind;
 
 use super::*;
 use crate::encryption::store_tests::Deployment;
+use crate::error::ENCRYPTION_KEY_UNAVAILABLE;
 
 /// A server whose console sessions are sealed by the keys of `d`.
 async fn sealed(d: &Deployment) -> H {
@@ -149,13 +150,13 @@ async fn a_step_up_without_its_record_is_undone_on_a_sealed_store() {
 /// The answer while the keys cannot be used: for now, with no word of the cause.
 fn assert_no_keys(st: StatusCode, v: &Value, what: &str) {
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{what}: {v}");
-    let text = v.to_string();
-    assert!(text.contains("temporarily_unavailable"), "{what}: {v}");
-    assert!(text.contains(crate::limits::OVERLOADED), "{what}: {v}");
+    assert_eq!(v["error"], "temporarily_unavailable", "{what}: {v}");
+    assert_eq!(v["code"], ENCRYPTION_KEY_UNAVAILABLE, "{what}: {v}");
     assert!(
         v["detail"].as_str().unwrap().contains("retry later"),
         "{what}: {v}"
     );
+    let text = v.to_string();
     for named in ["alice", "Alice", "ix", "dek"] {
         assert!(!text.contains(named), "{what} says {named}: {v}");
     }
@@ -183,7 +184,7 @@ async fn an_outage_of_the_key_service_refuses_the_console_sessions() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.headers()["retry-after"], "1");
+    assert_eq!(r.headers()["retry-after"], "5");
     let started = h.start_login().await;
     for (what, s) in [("a sign-in", &started), ("a step-up", &step_up)] {
         let code = h.idp.authorize(&s.location);
@@ -200,7 +201,7 @@ async fn an_outage_of_the_key_service_refuses_the_console_sessions() {
     for tool in ["admin.console.login", "admin.console.step_up"] {
         let last = h.records_of(tool).pop().unwrap();
         assert_eq!(last.decision, attenuo_core::Decision::Deny, "{tool}");
-        assert_eq!(last.reason, crate::limits::OVERLOADED, "{tool}");
+        assert_eq!(last.reason, ENCRYPTION_KEY_UNAVAILABLE, "{tool}");
     }
     let revoke = || async {
         let r = client()
