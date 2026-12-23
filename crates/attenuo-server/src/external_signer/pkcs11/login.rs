@@ -114,7 +114,7 @@ impl PinFile {
         Self::reads(move || Pin::read(&path))
     }
 
-    fn reads(read: impl Fn() -> anyhow::Result<Pin> + Send + Sync + 'static) -> Self {
+    pub(super) fn reads(read: impl Fn() -> anyhow::Result<Pin> + Send + Sync + 'static) -> Self {
         Self {
             read: Arc::new(read),
             reading: Arc::default(),
@@ -327,7 +327,8 @@ impl TokenLogin {
     }
 
     /// Have the token's user logged in, with `pin` when they are not. `facts` asks the token
-    /// what it says of itself now. It waits for another login until `by`.
+    /// what it says of itself now. It waits for another login until `by`. Whether the module
+    /// said that the user was logged in already.
     ///
     /// # Errors
     ///
@@ -339,7 +340,7 @@ impl TokenLogin {
         pin: &Pin,
         facts: impl Fn() -> Result<Facts, Fault>,
         by: Instant,
-    ) -> Result<(), SignerError> {
+    ) -> Result<bool, SignerError> {
         let denied = |detail: String| error(SignerErrorKind::Denied, detail);
         let digest: PinDigest = {
             let tag = hmac::sign(&self.key, pin.0.as_bytes());
@@ -349,7 +350,7 @@ impl TokenLogin {
         };
         let mut trying = loop {
             if session.logged_in().map_err(|f| f.signer_error())? {
-                return Ok(());
+                return Ok(true);
             }
             let mut state = self.state();
             if state.trying {
@@ -407,7 +408,7 @@ impl TokenLogin {
         // From here on this is the one login under way. Another one may have ended since the
         // session was asked, and then the PIN is not needed.
         if session.logged_in().map_err(|f| f.signer_error())? {
-            return Ok(());
+            return Ok(true);
         }
         match facts() {
             Err(fault) => return Err(fault.signer_error()),
@@ -444,7 +445,7 @@ impl TokenLogin {
         // An unclear answer: whether this PIN may be tried again.
         let again = self.state().unclear.get(&digest).copied();
         match (outcome, answer) {
-            (Outcome::Already, _) | (_, Ok(())) => Ok(()),
+            (Outcome::Already, _) | (_, Ok(())) => Ok(outcome == Outcome::Already),
             (Outcome::Locked, Err(fault)) => Err(denied(format!(
                 "{fault}: the PIN of the token's user is locked. No login is tried until the \
                  server is started again"
@@ -512,7 +513,7 @@ mod tests {
             let by = Instant::now() + SOON;
             let done = self.login.ensure(&session, &Pin::new(pin), facts, by);
             *self.last.lock().unwrap() = Some(session);
-            done.map_err(|e| {
+            done.map(drop).map_err(|e| {
                 assert!(!e.to_string().contains(pin), "{e}");
                 format!("{:?}: {}", e.kind, e.detail)
             })
@@ -713,6 +714,38 @@ mod tests {
         t.hsm.lose_sessions();
         t.login(&right).unwrap_err();
         assert_eq!(t.tried(), tried + 1);
+    }
+
+    /// The user was logged in already, or the token did not look at the PIN: that says nothing
+    /// of it, so its count of unclear answers and its pause go on where they were.
+    #[test]
+    fn an_answer_that_says_nothing_of_a_pin_keeps_its_count() {
+        let odd = RvError::VendorDefined(0x8000_0001);
+        for (other, goes) in [
+            (RvError::UserAlreadyLoggedIn, true),
+            (RvError::UserPinNotInitialized, false),
+        ] {
+            let t = Hsm::new();
+            let right = t.right();
+            t.login(&right).unwrap();
+            for times in [1, 2] {
+                t.hsm.lose_sessions();
+                t.hsm.state().login_answers.push_back(odd);
+                t.login(&right).unwrap_err();
+                t.time.advance(UNCLEAR_PAUSE);
+                t.hsm.state().login_answers.push_back(other);
+                assert_eq!(t.login(&right).is_ok(), goes, "{other}");
+                t.hsm.lose_sessions();
+                assert_eq!(t.tried(), 1 + 2 * times);
+            }
+            // The third in a row, whatever came in between.
+            t.hsm.state().login_answers.push_back(odd);
+            let e = t.login(&right).unwrap_err();
+            assert!(e.contains("not tried again until the file"), "{other}: {e}");
+            t.time.advance(UNCLEAR_PAUSE);
+            t.login(&right).unwrap_err();
+            assert_eq!(t.tried(), 6, "{other}");
+        }
     }
 
     /// During the pause another PIN is tried at once.

@@ -1,9 +1,12 @@
 //! An HSM in memory in place of a module, for what a real one cannot be made to do: answer with
 //! a chosen error, hang, panic, give odd attributes, lose its sessions. It counts the logins.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
+use attenuo_token::Issuer;
 use cryptoki::context::Function;
 use cryptoki::error::RvError;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
@@ -44,6 +47,8 @@ pub(super) enum Call {
     Sign,
     /// A signature of [`FakeHsm::TOKEN`].
     SignToken,
+    /// A signature of the message of the issuer's self-test.
+    Test,
     Close,
 }
 
@@ -87,8 +92,17 @@ pub(super) struct State {
     pub(super) open_fails: Option<RvError>,
     /// How the next signatures go.
     pub(super) signs: VecDeque<Sign>,
-    /// Signatures asked for.
+    /// Signatures asked for, the test signatures apart.
     pub(super) signed: usize,
+    pub(super) tests: usize,
+    /// What every signature of [`FakeHsm::POISON`] answers.
+    pub(super) poison: Option<RvError>,
+    /// A signature that failed leaves its session in the middle of an operation, against the
+    /// standard.
+    pub(super) sticks: bool,
+    /// How long one call of the module takes, and opening a session on top of its calls.
+    pub(super) call_takes: Duration,
+    pub(super) open_takes: Duration,
     /// Sessions of an earlier age are gone, and answer everything with `gone`.
     age: u64,
     gone: Option<RvError>,
@@ -99,11 +113,16 @@ pub(super) struct State {
     /// The module takes the user for logged in until its last session is closed, although the
     /// HSM lost the login.
     pub(super) believes_login: bool,
+    /// It hides the private key then.
+    pub(super) hides_key: bool,
+    /// What a signature answers when the user is not logged in, in place of the code for that.
+    pub(super) no_login_answer: Option<RvError>,
     /// So many of the next sessions that are asked are told that the user is not logged in.
     pub(super) logged_in_late: usize,
     /// Sessions open now, and opened so far.
     pub(super) sessions: usize,
     pub(super) opened: usize,
+    pub(super) most_seen: usize,
     held: HashSet<Call>,
     /// Calls that hang now.
     pub(super) hanging: usize,
@@ -122,6 +141,7 @@ pub(super) struct FakeHsm(Arc<Inner>);
 pub(super) struct FakeSession {
     hsm: FakeHsm,
     age: u64,
+    stuck: Cell<bool>,
 }
 
 impl State {
@@ -137,6 +157,8 @@ impl State {
 impl FakeHsm {
     /// A message whose signatures are held back apart from the others'.
     pub(super) const TOKEN: &'static [u8] = b"token";
+    /// A message that the HSM never signs, when it is told so ([`State::poison`]).
+    pub(super) const POISON: &'static [u8] = b"poison";
 
     /// One token, `attenuo`, with one good key pair, `issuer` with the id 01.
     pub(super) fn new() -> Self {
@@ -201,6 +223,19 @@ impl FakeHsm {
         change(&mut self.state().objects[1]);
     }
 
+    /// So many calls of the module, one after the other.
+    fn takes(&self, calls: u32) {
+        let one = self.state().call_takes;
+        std::thread::sleep(one * calls);
+    }
+
+    /// The HSM lost the login, and the module believes in it until its last session is closed.
+    pub(super) fn lose_the_login_unnoticed(&self, hides_key: bool) {
+        let mut state = self.state();
+        (state.logged_in, state.believes_login) = (false, true);
+        state.hides_key = hides_key;
+    }
+
     /// Every session is closed by the token, and the login is gone.
     pub(super) fn lose_sessions(&self) {
         self.restart(RvError::SessionHandleInvalid);
@@ -219,6 +254,12 @@ impl FakeHsm {
     pub(super) fn release(&self, call: Call) {
         self.state().held.remove(&call);
         self.0.changed.notify_all();
+    }
+
+    /// The signatures that were asked for so far, and the sessions that were opened.
+    pub(super) fn counted(&self) -> (usize, usize) {
+        let state = self.state();
+        (state.signed, state.opened)
     }
 
     /// Wait until `done`, at most ten seconds.
@@ -259,11 +300,13 @@ impl Token for FakeHsm {
     type Session = FakeSession;
 
     fn slots(&self) -> Result<Vec<u64>, Fault> {
+        self.takes(2);
         let state = self.enter(Call::Slots);
         Ok(state.tokens.iter().map(|(slot, _)| *slot).collect())
     }
 
     fn facts(&self, slot: u64) -> Result<Facts, Fault> {
+        self.takes(1);
         let state = self.state();
         let token = state.tokens.iter().find(|(s, _)| *s == slot);
         token
@@ -272,6 +315,9 @@ impl Token for FakeHsm {
     }
 
     fn open(&self, slot: u64) -> Result<FakeSession, Fault> {
+        self.takes(1);
+        let takes = self.state().open_takes;
+        std::thread::sleep(takes);
         let mut state = self.state();
         assert_eq!(state.tokens[0].0, slot, "a session with another token");
         if let Some(rv) = state.open_fails {
@@ -286,9 +332,11 @@ impl Token for FakeHsm {
         state.sessions += 1;
         state.alive += 1;
         state.opened += 1;
+        state.most_seen = state.most_seen.max(state.sessions);
         Ok(FakeSession {
             hsm: self.clone(),
             age: state.age,
+            stuck: Cell::new(false),
         })
     }
 }
@@ -315,6 +363,7 @@ impl FakeSession {
 
 impl Drop for FakeSession {
     fn drop(&mut self) {
+        self.hsm.takes(1);
         let mut state = self.hsm.enter(Call::Close);
         state.sessions -= 1;
         if state.age == self.age {
@@ -332,6 +381,7 @@ impl Session for FakeSession {
     type Object = usize;
 
     fn logged_in(&self) -> Result<bool, Fault> {
+        self.hsm.takes(1);
         let mut state = self.fresh(self.hsm.state(), Function::GetSessionInfo)?;
         if state.logged_in_late > 0 {
             state.logged_in_late -= 1;
@@ -341,6 +391,7 @@ impl Session for FakeSession {
     }
 
     fn login(&self, pin: &str) -> Result<(), Fault> {
+        self.hsm.takes(1);
         self.hsm.state().logins.push(pin.to_owned());
         let mut state = self.enter(Call::Login, Function::Login)?;
         if std::mem::take(&mut state.login_panics) {
@@ -358,9 +409,10 @@ impl Session for FakeSession {
     }
 
     fn find(&self, class: Class, name: &KeyName) -> Result<Vec<usize>, Fault> {
+        self.hsm.takes(3);
         let state = self.fresh(self.hsm.state(), Function::FindObjects)?;
         let shown = |o: &Object| match class {
-            Class::Private => state.logged_in || state.believes_login,
+            Class::Private => state.logged_in || (state.believes_login && !state.hides_key),
             Class::Public => !(o.before_login && state.logged_in),
         };
         let named = |o: &Object| {
@@ -375,11 +427,13 @@ impl Session for FakeSession {
     }
 
     fn flag(&self, object: usize, flag: Flag) -> Result<Option<bool>, Fault> {
+        self.hsm.takes(3);
         let state = self.fresh(self.hsm.state(), Function::GetAttributeValue)?;
         Ok(state.objects[object].flags.get(&flag).copied())
     }
 
     fn bytes(&self, object: usize, field: Field) -> Result<Option<Vec<u8>>, Fault> {
+        self.hsm.takes(3);
         let state = self.fresh(self.hsm.state(), Function::GetAttributeValue)?;
         let object = &state.objects[object];
         if field == Field::Id {
@@ -389,20 +443,46 @@ impl Session for FakeSession {
     }
 
     fn edwards(&self, object: usize) -> Result<Result<(), String>, Fault> {
+        self.hsm.takes(3);
         let state = self.fresh(self.hsm.state(), Function::GetAttributeValue)?;
         Ok(state.objects[object].edwards.clone())
     }
 
     fn sign(&self, _key: usize, message: &[u8]) -> Result<Vec<u8>, Fault> {
-        self.hsm.state().signed += 1;
-        let call = if message == FakeHsm::TOKEN {
-            Call::SignToken
+        self.hsm.takes(2);
+        let answer = self.sign_now(message);
+        if answer.is_err() && self.hsm.state().sticks {
+            self.stuck.set(true);
+        }
+        answer
+    }
+}
+
+impl FakeSession {
+    fn sign_now(&self, message: &[u8]) -> Result<Vec<u8>, Fault> {
+        let kid = Issuer::public_key_id(self.hsm.public());
+        let test = message == Issuer::self_test_message(&kid);
+        let call = if test {
+            self.hsm.state().tests += 1;
+            Call::Test
         } else {
-            Call::Sign
+            self.hsm.state().signed += 1;
+            if message == FakeHsm::TOKEN {
+                Call::SignToken
+            } else {
+                Call::Sign
+            }
         };
         let mut state = self.enter(call, Function::SignInit)?;
         let failed = |rv| Err(Fault::new(rv, Function::Sign));
-        match state.signs.pop_front() {
+        if self.stuck.get() {
+            return failed(RvError::OperationActive);
+        }
+        if let Some(rv) = state.poison.filter(|_| message == FakeHsm::POISON) {
+            return failed(rv);
+        }
+        let next = if test { None } else { state.signs.pop_front() };
+        match next {
             Some(Sign::Fails(rv)) => failed(rv),
             Some(Sign::LosesAll) => {
                 state.lose(RvError::SessionHandleInvalid);
@@ -413,7 +493,9 @@ impl Session for FakeSession {
                 panic!("the module lied");
             }
             Some(Sign::Garbage) => Ok(vec![0; 64]),
-            None if !state.logged_in => failed(RvError::UserNotLoggedIn),
+            None if !state.logged_in => {
+                failed(state.no_login_answer.unwrap_or(RvError::UserNotLoggedIn))
+            }
             None => Ok(self.hsm.0.key.sign(message).as_ref().to_vec()),
         }
     }

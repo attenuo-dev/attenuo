@@ -26,11 +26,11 @@ pub(super) trait Token: Send + Sync + 'static {
     fn open(&self, slot: u64) -> Result<Self::Session, Fault>;
 }
 
-/// A session, used and closed (dropped) on one worker thread: closing one is a call that can
-/// hang too.
-pub(super) trait Session: 'static {
+/// A session, used by one thread at a time, and closed (dropped) on one of the threads that may
+/// hang: closing one is a call too.
+pub(super) trait Session: Send + 'static {
     /// The handle of an object.
-    type Object: Copy;
+    type Object: Copy + Send;
 
     /// Whether the token's user is logged in, for this process and all its sessions
     /// (`C_GetSessionInfo`).

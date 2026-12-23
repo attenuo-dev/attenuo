@@ -1147,6 +1147,37 @@ mod tests {
         }
     }
 
+    /// Of several attempts that failed before that, the last one is the answer: it says how the
+    /// backend is now.
+    #[test]
+    fn the_last_failure_is_the_answer_when_the_queue_drops_the_retry() {
+        use SignerErrorKind::{Denied, Timeout, Unavailable};
+        for (first, last) in [
+            (Unavailable, Timeout),
+            (Timeout, Unavailable),
+            (Denied, Unavailable),
+            (Unavailable, Denied),
+        ] {
+            let time = ManualTime::new();
+            let link = Link::start_at(
+                Memory::<true>::new(time.clone()),
+                600,
+                3,
+                None,
+                time.clone(),
+            );
+            let link = link.unwrap();
+            *link.backend.answers.lock().unwrap() =
+                vec![Answer::Fails(first), Answer::Fails(last), BUSY];
+            let attempt = |link: Arc<Link<Memory<true>>>, by| async move {
+                link.backend.sign_once(Token, &1, b"message", by).await
+            };
+            let got = link.call_by(attempt, time.now() + TIMEOUT, || true);
+            assert_eq!(got.unwrap_err().kind, last, "{first:?}");
+            assert_eq!(link.backend.asked.load(Ordering::SeqCst), 3);
+        }
+    }
+
     /// Only what may pass by itself is asked again.
     #[test]
     fn a_refusal_and_a_bad_signature_are_not_asked_again() {

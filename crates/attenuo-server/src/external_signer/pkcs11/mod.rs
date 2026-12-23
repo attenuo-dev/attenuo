@@ -6,8 +6,10 @@
 //! checked is the file that runs. It is loaded once per process and never unloaded.
 //!
 //! Every call into it blocks, and a module can hang for ever. So the calls run on threads of
-//! their own, each with a session of its own, in a bounded number (`workers`); a call that does
-//! not answer in time is given up, and its thread is counted until it comes back.
+//! their own in a bounded number (`workers`); a call that does not answer in time is given up,
+//! and its thread is counted until it comes back (`lost`). A signature takes one of the open
+//! sessions. Sessions are tested, opened and closed beside the signatures (`sessions`), so
+//! that a restart of the HSM costs a signature no more than an attempt.
 //!
 //! A token locks after a few wrong PINs. One login at a time is tried for a token, and a PIN
 //! the token refused is not tried again (`login`).
@@ -33,7 +35,11 @@ mod key;
 #[cfg(all(feature = "pkcs11", target_os = "linux"))]
 mod login;
 #[cfg(all(feature = "pkcs11", target_os = "linux"))]
+mod lost;
+#[cfg(all(feature = "pkcs11", target_os = "linux"))]
 mod module;
+#[cfg(all(feature = "pkcs11", target_os = "linux"))]
+mod sessions;
 #[cfg(all(feature = "pkcs11", target_os = "linux"))]
 mod token;
 #[cfg(all(feature = "pkcs11", target_os = "linux"))]

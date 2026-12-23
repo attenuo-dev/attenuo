@@ -31,7 +31,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::fault::Fault;
 use super::login::Logins;
-use super::workers::Lost;
+use super::lost::Lost;
 use super::SECTION;
 use crate::external_signer::limiter::{SystemTime, Time};
 
