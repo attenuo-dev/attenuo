@@ -718,11 +718,13 @@ pub(crate) fn own_certificate(state: &AppState) -> Option<String> {
 }
 
 /// The digests of this node's files, read as the reloads read them, and the checkpoint keys
-/// its keys file lists (to check a signed record with).
+/// to check a signed record with.
 pub(crate) struct OnDisk {
     pub(crate) digests: Digests,
+    /// The checkpoint keys the `[issuer]` key files list; the keys in memory when the `keys`
+    /// digest is [`UNCHECKED`] (the keys of `[issuer.vault]`, key files not read in time).
     #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
-    pub(crate) keys: Option<attenuo_audit::CheckpointKeys>,
+    pub(crate) keys: attenuo_audit::CheckpointKeys,
     /// The SHA-256 of the certificate `[server.tls] cert_pem_path` holds now (hex), as a TLS
     /// reload would read it, [`UNCHECKED`] when it was not read in time; `None` without
     /// `[server.tls]`. Reported, not compared.
@@ -763,17 +765,24 @@ impl OnDisk {
         drift
     }
 
+    /// Whether this node did not read `set`.
+    #[cfg(feature = "postgres")]
+    fn unchecked(&self, set: &str) -> bool {
+        self.digests.0.get(set).is_some_and(|d| d == UNCHECKED)
+    }
+
     /// Whether the digests in force verify, from `ok`, their check with the keys of these
-    /// files: not known (`None`) when it failed and the files of the keys it takes (`needs`,
-    /// [`keys_of`]) were not read in time. The check then had the keys in memory, and a
-    /// standby does not reload: after a rotation on the leader they are older than the record.
+    /// files: not known (`None`) when it failed and the keys it takes (`needs`, [`keys_of`])
+    /// were not read ([`UNCHECKED`]: Vault holds them, or their files were not read in time).
+    /// The check then had the keys in memory, and a standby does not reload: after a rotation
+    /// on the leader they are older than the record.
     #[cfg(feature = "postgres")]
     fn verified(&self, ok: bool, needs: &[&str]) -> Option<bool> {
-        let late = needs.iter().any(|set| self.unread.contains_key(*set));
-        if !ok && late {
+        if !ok && needs.iter().any(|set| self.unchecked(set)) {
             tracing::warn!(
-                "the digests in force do not verify with the keys in memory, and the key files \
-                 were not read in time: whether they verify is not known"
+                "the digests in force do not verify with the keys in memory, and this node did \
+                 not read its keys again (Vault holds them, or their files did not answer in \
+                 time): whether they verify is not known"
             );
             return None;
         }
@@ -959,14 +968,14 @@ async fn policies_on_disk(state: &Arc<AppState>) -> Result<Found, String> {
 
 /// The sets of [`on_disk`] that the config file gives (the keys, the operators, the console's
 /// role mappings, the agents and PEPs), nothing without one; and the checkpoint keys its key
-/// files list, those in memory when they were not read in time (as the platform chain's:
-/// [`check_in_force_with`]), `None` for the keys of `[issuer.vault]`.
+/// files list, those in memory when they were not read (as the platform chain's:
+/// [`check_in_force_with`]): the keys of `[issuer.vault]`, and key files that are late.
 async fn config_on_disk(
     state: &Arc<AppState>,
-) -> Result<(Found, Option<attenuo_audit::CheckpointKeys>), String> {
+) -> Result<(Found, attenuo_audit::CheckpointKeys), String> {
     let mut found = Found::default();
     let tenant = state.tenants().default_tenant();
-    let mut keys = Some(tenant.keys().checkpoint_keys.clone());
+    let mut keys = tenant.keys().checkpoint_keys.clone();
     let Some(path) = state.config_path.clone() else {
         return Ok((found, keys));
     };
@@ -1021,16 +1030,13 @@ async fn config_on_disk(
     });
     let (read_keys, clients) = tokio::join!(read_keys, read_clients);
     match read_keys {
-        None => {
-            found.set("keys", UNCHECKED.to_owned());
-            keys = None;
-        }
+        None => found.set("keys", UNCHECKED.to_owned()),
         Some(Ok(issuer)) => {
             let issuer = issuer.map_err(|e| format!("keys: {e}"))?;
             let read =
                 crate::issuer_keys::IssuerKeys::new(issuer).map_err(|e| format!("keys: {e:#}"))?;
             found.set("keys", keys_digest(&read));
-            keys = Some(read.checkpoint_keys.clone());
+            keys = read.checkpoint_keys.clone();
         }
         Some(Err(why)) => found.late("keys", &why),
     }
@@ -3277,10 +3283,7 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Vec<String>) {
     if let (Ok(f), Some(row)) = (&files, &in_force) {
         // Under the keys the files hold now, the platform key's too: a standby does not
         // reload, and a leader's rotation signs the record with the new key.
-        let ok = f
-            .keys
-            .as_ref()
-            .is_some_and(|k| check_in_force_with(state, row, k, f.platform_keys.as_ref()).is_ok());
+        let ok = check_in_force_with(state, row, &f.keys, f.platform_keys.as_ref()).is_ok();
         verified = f.verified(ok, keys_of(state, row));
         drift = f.drift_from(Digests::parse(&row.digests).as_ref(), verified);
     }
@@ -3521,8 +3524,6 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
                 "over_bound": skew.is_some_and(|s| s.exceeds(bound)),
             });
         }
-        let keys = files.as_ref().ok().and_then(|f| f.keys.clone());
-        let platform_keys = files.as_ref().ok().and_then(|f| f.platform_keys.clone());
         let read = state
             .blocking(move |s| {
                 let store = s.leadership.cluster_store().expect("checked above");
@@ -3545,12 +3546,10 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
             // The same check as the takeover's and the node's report (D16 of the tenancy
             // design): on an enabled store the platform key, or the `[issuer]` keys for the
             // one record the store's marker names.
-            let ok = keys.as_ref().is_some_and(|k| {
-                check_in_force_with(&state, row, k, platform_keys.as_ref()).is_ok()
+            let verified = files.as_ref().map_or(Some(false), |f| {
+                let ok = check_in_force_with(&state, row, &f.keys, f.platform_keys.as_ref());
+                f.verified(ok.is_ok(), keys_of(&state, row))
             });
-            let verified = files
-                .as_ref()
-                .map_or(Some(ok), |f| f.verified(ok, keys_of(&state, row)));
             let old = Digests::parse(&row.digests);
             body["in_force"] = json!({
                 "epoch": row.epoch,
@@ -3584,11 +3583,12 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
                 })
             })
             .collect();
-        // Not known (null), as the digests in force, with key files not read in time.
-        let keys_late = files.as_ref().is_ok_and(|f| f.unread.contains_key("keys"));
+        // Not known (null), as the digests in force, with keys not read.
         let ceiling_verified = |c: &attenuo_audit::KeyCeiling| {
-            let ok = keys.as_ref().is_some_and(|k| c.verify(k).is_ok());
-            (ok || !keys_late).then_some(ok)
+            files.as_ref().map_or(Some(false), |f| {
+                let ok = c.verify(&f.keys).is_ok();
+                (ok || !f.unchecked("keys")).then_some(ok)
+            })
         };
         body["key_ceilings"] = ceilings
             .into_iter()
@@ -3715,7 +3715,7 @@ mod tests {
         };
         let files = |keys: &str| OnDisk {
             digests: digests(&[("keys", keys), ("policies", "2")]),
-            keys: None,
+            keys: attenuo_audit::CheckpointKeys::default(),
             tls_certificate: None,
             tenant_errors: BTreeMap::new(),
             guard_error: None,
@@ -3734,15 +3734,18 @@ mod tests {
         let mut late = files("1");
         late.unread.insert(TENANT_FILES, "why".into());
         assert_eq!(accept_value(Some(&late), &leadership, &row(3, 4)), None);
-        // The check of the digests in force: not known when it failed and the files of the keys
-        // it takes are among those not read, and only then.
+        // The check of the digests in force: not known when it failed and the keys it takes are
+        // among those not read, and only then.
         assert_eq!(late.verified(false, &["keys"]), Some(false));
-        late.unread.insert("keys", "why".into());
-        assert_eq!(late.verified(false, &["keys"]), None);
-        assert_eq!(late.verified(false, &["keys", PLATFORM_KEYS]), None);
-        assert_eq!(late.verified(false, &[PLATFORM_KEYS]), Some(false));
-        assert_eq!(late.verified(true, &["keys"]), Some(true));
         let vault = files(UNCHECKED);
+        assert_eq!(vault.verified(false, &["keys"]), None);
+        assert_eq!(vault.verified(false, &["keys", PLATFORM_KEYS]), None);
+        assert_eq!(vault.verified(false, &[PLATFORM_KEYS]), Some(false));
+        assert_eq!(vault.verified(true, &["keys"]), Some(true));
+        let mut platform = files("1");
+        platform.digests.set(PLATFORM_KEYS, UNCHECKED.to_owned());
+        assert_eq!(platform.verified(false, &[PLATFORM_KEYS]), None);
+        assert_eq!(platform.verified(false, &["keys"]), Some(false));
         assert_eq!(accept_value(Some(&vault), &leadership, &row(3, 4)), None);
         let refused = DigestOverride {
             combined: "ab".repeat(32),

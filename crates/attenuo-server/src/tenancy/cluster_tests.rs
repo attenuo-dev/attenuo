@@ -4568,6 +4568,8 @@ async fn the_record_made_before_the_enable_is_checked_under_the_issuer_key_once(
     // The node's report verifies the record on the enabled store.
     let report = db.report_of(&b).await;
     assert_eq!(report["in_force_verified"], true, "{report}");
+    // So does a node whose `[issuer]` keys Vault holds, with those in memory.
+    verified_with_vault(&db, &b, true).await;
     let drift = report["drift"].as_array().unwrap().clone();
     for set in crate::cluster_status::DEFAULT_SETS {
         assert!(!drift.iter().any(|d| d == set), "{set} drifts: {report}");
@@ -4623,6 +4625,9 @@ async fn the_record_made_before_the_enable_is_checked_under_the_issuer_key_once(
     let body = route_of(&b).await;
     assert_eq!(body["in_force"]["verified"], true, "{body}");
     assert_eq!(body["drift"], json!([]), "{body}");
+    // A record of the platform key, with the `[issuer]` keys in Vault.
+    let body = verified_with_vault(&db, &b, true).await;
+    assert_eq!(body["drift"], json!([]), "{body}");
 
     // An `[issuer]`-signed record at another place on this marked store does not count, in
     // the route either.
@@ -4654,8 +4659,9 @@ async fn the_record_made_before_the_enable_is_checked_under_the_issuer_key_once(
     let body = route_of(&b).await;
     assert_eq!(body["in_force"]["verified"], false, "{body}");
     assert_eq!(db.report_of(&b).await["in_force_verified"], false);
-    // Nor is it called not known while the `[issuer]` key files do not answer: the record is
-    // the platform key's to sign, and that one was read.
+    // Nor is it called not known with the `[issuer]` keys in Vault, or while their files do not
+    // answer: the record is the platform key's to sign, and that one was read.
+    verified_with_vault(&db, &b, false).await;
     let _held = hold(b.state(), "cluster report: keys");
     let reads = &b.state().reload_reads;
     reads.set_limit("cluster report: keys", Duration::from_millis(100));
@@ -4664,6 +4670,26 @@ async fn the_record_made_before_the_enable_is_checked_under_the_issuer_key_once(
     assert_eq!(body["in_force"]["verified"], false, "{body}");
     let report = ends(db.report_of(&b)).await;
     assert_eq!(report["in_force_verified"], false, "{report}");
+}
+
+/// With an `[issuer.vault]` in `node`'s config file in place of the signing key's file, its
+/// report and the route do not read `keys`, and say `verified` of the digests in force. The
+/// route's body.
+async fn verified_with_vault(db: &Db, node: &Node, verified: bool) -> Value {
+    let config = node.state().config_path.clone().unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    let signing = text.lines().find(|l| l.starts_with("private_key_pem_path"));
+    let vault = "\n[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\n\
+                 token_path = \"/nowhere\"\nkey_version = 1\nexpected_kids = []\n";
+    std::fs::write(&config, text.replace(signing.unwrap(), vault)).unwrap();
+    let report = ends(db.report_of(node)).await;
+    assert_eq!(report["files"]["digests"]["keys"], "unchecked", "{report}");
+    assert_eq!(report["in_force_verified"], verified, "{report}");
+    let body = ends(route_of(node)).await;
+    assert_eq!(body["files"]["digests"]["keys"], "unchecked", "{body}");
+    assert_eq!(body["in_force"]["verified"], verified, "{body}");
+    std::fs::write(&config, text).unwrap();
+    body
 }
 
 /// `GET /admin/cluster` on `node`, its body.

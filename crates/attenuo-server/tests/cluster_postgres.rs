@@ -11,6 +11,7 @@
 #![cfg(feature = "postgres")]
 
 mod common;
+mod fake_vault;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -3583,6 +3584,126 @@ async fn a_leader_signs_an_operator_in_to_the_console() {
         assert_eq!(of(tool), 1, "{tool}: {records:?}");
     }
     drop(state);
+}
+
+/// With the key in Vault (`[issuer.vault]`) a node does not read its keys for a report: the
+/// digests in force are checked with the keys in memory. The leader and a standby show them
+/// verified and no drift. After the leader took a new version of the key, the standby, whose
+/// memory has the old one, does not know whether they verify: null, and still only a set that
+/// differs is drift. Another key in the config file is no drift either: `keys` is `unchecked`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_key_in_vault_a_node_shows_no_drift_between_takeovers() {
+    let Some(db) = Db::new("with_the_key_in_vault_a_node_shows_no_drift_between_takeovers").await
+    else {
+        return;
+    };
+    let vault = fake_vault::FakeVault::start("transit", "attenuo-issuer");
+    let token = db.path("vault-token");
+    std::fs::write(&token, vault.token()).unwrap();
+    std::fs::set_permissions(
+        &token,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+    )
+    .unwrap();
+    let kid = |version| attenuo_token::Issuer::public_key_id(vault.public_key(version));
+    let write = |version: u64, pinned: &[u64]| {
+        db.write_config(&Files::default());
+        checkpoint_every(&db, 2);
+        let path = db.path("attenuo.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let start = text.find("private_key_pem_path").unwrap();
+        let end = text.find("[audit]").unwrap();
+        let kids: Vec<String> = pinned.iter().copied().map(kid).collect();
+        let section = format!(
+            "[issuer.vault]\naddress = {:?}\nkey = \"attenuo-issuer\"\ntoken_path = {:?}\n\
+             key_version = {version}\nexpected_kids = {}\n\n",
+            vault.address(),
+            token.display().to_string(),
+            serde_json::to_string(&kids).unwrap(),
+        );
+        std::fs::write(
+            &path,
+            format!("{}{section}{}", &text[..start], &text[end..]),
+        )
+        .unwrap();
+    };
+    write(1, &[1]);
+    let a = db.node("a").await;
+    let b = db.node("b").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    assert_eq!(newest_in_force(&db).await.unwrap().kid, kid(1));
+    // What the route says, and the node's own row and gauges say the same.
+    let shows = async |node: &Node, name: &str, verified: Value, drift: Value| {
+        attenuo_server::cluster_status::report_now(node.state.as_ref().unwrap())
+            .await
+            .unwrap();
+        let v = cluster(node).await;
+        assert_eq!(v["files"]["digests"]["keys"], "unchecked", "{v}");
+        assert!(v["files"].get("unread").is_none(), "{v}");
+        assert_eq!(v["in_force"]["verified"], verified, "{name}: {v}");
+        assert_eq!(v["drift"], drift, "{name}: {v}");
+        let rows = v["nodes"].as_array().unwrap();
+        let id = node.state().leadership.node_id();
+        let row = rows.iter().find(|n| n["node_id"].as_str() == id).unwrap();
+        assert_eq!(row["drift"], drift, "{name}: {v}");
+        let gauges = &node.counters().digest_drift;
+        let set: usize = gauges
+            .iter()
+            .map(|g| g.load(std::sync::atomic::Ordering::SeqCst) as usize)
+            .sum();
+        assert_eq!(set, drift.as_array().unwrap().len(), "{name}");
+    };
+    shows(&a, "a", json!(true), json!([])).await;
+    shows(&b, "b", json!(true), json!([])).await;
+
+    for _ in 0..3 {
+        a.mint_root().await;
+    }
+    let signed = signed_by(&a, &kid(1)).await;
+    assert!(!signed.is_empty(), "the old version signed checkpoints");
+    // A new version of the key, taken by the leader.
+    assert_eq!(vault.rotate_key(), 2);
+    write(2, &[1, 2]);
+    let (status, v) = reload(&a, "/admin/keys/reload", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, v) = reload(&a, "/admin/policies/reload", &json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(newest_in_force(&db).await.unwrap().kid, kid(2));
+    shows(&a, "a", json!(true), json!([])).await;
+    shows(&b, "b", Value::Null, json!([])).await;
+    // A set that differs is still named.
+    let policies = std::fs::read_to_string(db.path("policies.cedar")).unwrap();
+    std::fs::write(db.path("policies.cedar"), format!("{policies}\n// more\n")).unwrap();
+    shows(&a, "a", json!(true), json!(["policies"])).await;
+    shows(&b, "b", Value::Null, json!(["policies"])).await;
+    std::fs::write(db.path("policies.cedar"), policies).unwrap();
+
+    // The leader drops the old version, and signs its ceiling with the new one: the standby
+    // does not know whether that one verifies either.
+    write(2, &[2]);
+    let flags = json!({"allow_drop_current": true, "allow_drop_audit_key": true});
+    let (status, v) = reload(&a, "/admin/keys/reload", &flags).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let ceiling = async |node: &Node| {
+        let v = cluster(node).await;
+        let ceilings = v["key_ceilings"].as_array().unwrap();
+        assert_eq!(ceilings.len(), 1, "{v}");
+        assert_eq!(ceilings[0]["kid"], kid(1), "{v}");
+        ceilings[0]["verified"].clone()
+    };
+    assert_eq!(ceiling(&a).await, true);
+    assert_eq!(ceiling(&b).await, Value::Null);
+
+    // The takeover reads the keys from Vault, and serves.
+    let stalled = a.stall();
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, Some(2));
+    shows(&b, "b", json!(true), json!([])).await;
+    assert_eq!(ceiling(&b).await, true);
+    drop(stalled);
 }
 
 /// Finding C of the outside audit: the console's role mappings (`[[admin_ui.oidc.roles]]`) are
