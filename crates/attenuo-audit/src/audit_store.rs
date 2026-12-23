@@ -337,11 +337,17 @@ pub trait AuditLog: AuditSink {
     ///
     /// A store may narrow the rows first by whatever it indexes, but only as a first cut:
     /// every entry it returns must be decoded, checked against the record it stored, and
-    /// pass [`EntryFilter::matches`]. A long scan must hold up neither appends nor other reads
-    /// for long. The cost grows with the window, not the page: callers bound the window.
+    /// pass [`EntryFilter::matches`]. In a sealed entry the subject, the agents, the server and
+    /// the tool are keyed tags: there each of the four passes with one of the tags
+    /// [`RecordSealer::record_tags`](crate::record_seal::RecordSealer::record_tags) gives. The
+    /// tags are asked for before the rows are read and before the store takes a lock, so in a
+    /// sealed log `hi` should be a head read before the call: past it, an entry another process
+    /// seals under a new key meanwhile can be missed. A long scan must hold up neither appends
+    /// nor other reads for long. The cost grows with the window, not the page: callers bound
+    /// the window.
     ///
     /// The SQLite store narrows rows by the `seq` range (the primary key) and by the
-    /// denormalized columns, compared with `=`, never as patterns. `agent` and `lease` live in
+    /// denormalized columns, compared as they are, never as patterns. `agent` and `lease` live in
     /// JSON array columns and are found with a `LIKE` on the element as a quoted JSON string,
     /// with its `%`, `_` and `\` escaped, so `l1` does not match `l10`. The time window is
     /// compared with `julianday` and a one-second margin. Every row the SQL returns is
@@ -353,8 +359,9 @@ pub trait AuditLog: AuditSink {
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
     /// [`AuditError::Database`] when a query fails, [`AuditError::Corrupt`] when a row cannot be
-    /// decoded or disagrees with its `record_json`, and [`AuditError::Serde`] or
-    /// [`AuditError::TimeFormat`] when a filter value cannot be encoded for the query.
+    /// decoded or disagrees with its `record_json`, [`AuditError::Serde`] or
+    /// [`AuditError::TimeFormat`] when a filter value cannot be encoded for the query, and
+    /// [`AuditError::Sealing`] when a key of a sealed log that the filter needs cannot be had.
     fn entries_matching(
         &self,
         lo: u64,
@@ -393,7 +400,7 @@ pub trait AuditLog: AuditSink {
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
     /// [`AuditError::Database`] when the query fails, or [`AuditError::Corrupt`] when the row cannot
-    /// be decoded.
+    /// be decoded; [`AuditError::Sealing`] as for [`entries_matching`](Self::entries_matching).
     fn first_entry_after(
         &self,
         after: u64,

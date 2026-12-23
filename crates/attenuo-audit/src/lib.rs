@@ -46,6 +46,7 @@ pub mod lease;
 pub mod log;
 pub mod memory;
 pub mod names;
+mod opening;
 pub mod pending;
 #[cfg(feature = "postgres")]
 pub mod postgres;

@@ -24,21 +24,37 @@
 //! anchor. The triggers can check where an anchor points but not its signature, and the
 //! runtime role may insert one (`trust.rs`).
 
+use std::sync::RwLockWriteGuard;
+
 use attenuo_core::DecisionRecord;
 use serde_json::Value;
 use time::OffsetDateTime;
 
 use super::log::{seq_of, PgChainTx, PostgresAudit};
+use super::opening::ChainReads;
 use super::trust::{self, AnchorList, SignedScan};
 use super::{get, limit, parse_time, Tx};
 use crate::audit_store::{AuditLog, AuditRetention};
-use crate::chain_engine::{self, age_cutoff, fmt_utc, ChainTx, PruneTx};
+use crate::chain::ChainRef;
+use crate::chain_engine::{
+    self, age_cutoff, fmt_utc, ChainTx, PruneChecked, PruneStart, PruneTx, SealedRun,
+};
 use crate::checkpoint::{Anchor, Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
+use crate::opening::Reads as _;
 use crate::prune::{
     AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,
     PrunePlan, PruneStep, StoredAnchor,
 };
+use crate::record_seal::{prune_not_started, restate, BeforePrune, Ready, PRUNE_ATTEMPTS};
+
+/// How a prune starts ([`PostgresAudit::start_prune`]).
+pub(super) enum Started<'a> {
+    /// A repeat of a prune made already: its outcome.
+    Already(Box<PruneOutcome>),
+    /// The gate, closed; what was checked behind it; and what to seal the prune's record with.
+    Checked(RwLockWriteGuard<'a, ()>, Box<PruneChecked>, Ready),
+}
 
 /// Times a prune is tried when another handle's append moved the head between its signatures
 /// and its transaction: so a busy log does not refuse every prune, and no prune loops.
@@ -645,6 +661,67 @@ impl PostgresAudit {
         })
     }
 
+    /// The start of a prune of `chain` through `through`: `prepare`'s answer, and the gate,
+    /// closed from before that read on: the appends of this handle wait.
+    ///
+    /// On a chain whose records are sealed the prune's record is sealed with the keys this
+    /// gets, and every sealed entry up to the head is opened, as before any checkpoint
+    /// (`opening.rs`). On every chain, a key whose last record the prune would take gets a new
+    /// one first. None of that is done with the gate closed but the opening of what was appended
+    /// since, from memory; so `prepare` may run more than once.
+    ///
+    /// # Errors
+    ///
+    /// What `prepare` answers; [`AuditError::Sealing`] when the chain's keys cannot be had;
+    /// [`AuditError::SignerLatched`] for an entry this server cannot have written.
+    pub(super) fn start_prune(
+        &self,
+        chain: &ChainRef,
+        signer: Option<&attenuo_token::DetachedSigner>,
+        through: u64,
+        prepare: impl Fn(SealedRun) -> Result<PruneStart, AuditError>,
+    ) -> Result<Started<'_>, AuditError> {
+        let inner = &self.inner;
+        // The guards first, so that a prune they refuse, and one that was made already, asks for
+        // no key and writes nothing. The same for a chain that nothing signs.
+        let sealed = inner.sealing.sealed_run(chain);
+        if sealed == SealedRun::Opened || signer.is_none() {
+            if let PruneStart::Already(outcome) = prepare(sealed)? {
+                return Ok(Started::Already(outcome));
+            }
+        }
+        let signer = signer.ok_or(AuditError::NoCheckpointSigner)?;
+        for _ in 0..PRUNE_ATTEMPTS {
+            inner.open_to_head(chain, signer)?;
+            // After what may take long: the keys are used once the lock is held.
+            let seal = inner.sealing.ready(chain)?;
+            let gate = inner
+                .gate
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let checked = match prepare(seal.sealed_run())? {
+                PruneStart::Already(outcome) => return Ok(Started::Already(outcome)),
+                PruneStart::Checked(checked) => checked,
+            };
+            let head = (checked.head, checked.head_hash.as_str());
+            let left = ChainReads { inner, chain }
+                .read(|tx| {
+                    let sealing = &inner.sealing;
+                    Ok(sealing.before_prune(&seal, signer, chain, through, head, tx))
+                })?
+                .map_err(|e| inner.signer.not_opened(e))?;
+            match left {
+                BeforePrune::Nothing => return Ok(Started::Checked(gate, checked, seal)),
+                BeforePrune::Restate(keys) => {
+                    drop(gate);
+                    restate(self, chain, keys)?;
+                }
+                BeforePrune::Open => {}
+            }
+        }
+        Err(prune_not_started())
+    }
+
     /// A prune through `through` (see the module docs). `record` is called at most once.
     fn prune_expecting(
         &self,
@@ -659,15 +736,7 @@ impl PostgresAudit {
             .checkpointing
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
-        inner
-            .sealing
-            .refuse_prune(&crate::ChainRef::default_chain())?;
         self.ensure_threads();
-        // The appends of this handle wait from here to the commit.
-        let gate = inner
-            .gate
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         #[cfg(any(test, feature = "testing"))]
         let fail_at = inner
             .hooks
@@ -677,27 +746,35 @@ impl PostgresAudit {
         let sink = inner.delivery_sink.as_deref();
         // In platform scope: the prune's guards read the floor (`live_run_seq`), which counts
         // every tenant's leases. Platform scope reads them and can write none.
-        let start = inner.store.platform_fenced_snapshot(|tx| {
-            let limits = super::deliveries::durable_limits(tx, &inner.trust, sink, limits)?;
-            let mut ctx = PgChainTx::new(tx, false, &inner.trust);
-            ctx.walk = inner.walk;
-            ctx.deliveries = sink;
-            inner.check_handed_off(&mut ctx)?;
-            chain_engine::prune_prepare(
-                &mut ctx,
-                through,
-                archive_sha256.clone(),
-                expect,
-                &limits,
-                record,
-            )
+        let chain = ChainRef::default_chain();
+        let signer = c.signer();
+        let start = self.start_prune(&chain, Some(&signer), through, |sealed| {
+            // Before the snapshot, so that it holds every row they name: appends may go on.
+            let handed = inner.handed_off();
+            inner.store.platform_fenced_snapshot(|tx| {
+                let limits = super::deliveries::durable_limits(tx, &inner.trust, sink, limits)?;
+                let mut ctx = PgChainTx::new(tx, false, &inner.trust);
+                ctx.walk = inner.walk;
+                ctx.deliveries = sink;
+                inner.check_handed_off_from(&mut ctx, handed)?;
+                chain_engine::prune_prepare(
+                    &mut ctx,
+                    &chain,
+                    sealed,
+                    through,
+                    archive_sha256.clone(),
+                    expect,
+                    &limits,
+                )
+            })
         })?;
-        let prepared = match start {
-            chain_engine::PruneStart::Already(outcome) => return Ok(*outcome),
-            chain_engine::PruneStart::Prepared(p) => p,
+        let (gate, checked, seal) = match start {
+            Started::Already(outcome) => return Ok(*outcome),
+            Started::Checked(gate, checked, seal) => (gate, checked, seal),
         };
+        let prepared = checked.prepared(|arguments| seal.item(record(arguments)))?;
         // 2. The two signatures, with no transaction open.
-        let signed = chain_engine::prune_sign(&prepared, &c.signer(), limits.now)?;
+        let signed = chain_engine::prune_sign(&prepared, &signer, limits.now)?;
         #[cfg(any(test, feature = "testing"))]
         super::log::take_hook(&inner.hooks.on_prune_signed);
         // 3. Everything checked again, then written, in one transaction that locks the head

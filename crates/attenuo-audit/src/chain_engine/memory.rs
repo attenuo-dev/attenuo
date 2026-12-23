@@ -14,8 +14,9 @@ use serde_json::Value;
 
 use super::{
     append_batch, append_in, owed_in, prune_commit, prune_prepare, prune_sign, sign_target,
-    store_signed, Bound, ChainTx, CheckpointTx, Item, PruneStart, PruneTx,
+    store_signed, Bound, ChainTx, CheckpointTx, Item, PruneStart, PruneTx, SealedRun,
 };
+use crate::chain::ChainRef;
 use crate::checkpoint::{Anchor, Checkpoint};
 use crate::error::AuditError;
 use crate::log::{AuditEntry, GENESIS_HASH};
@@ -230,7 +231,13 @@ impl MemoryChain {
         head_request: Option<time::OffsetDateTime>,
     ) -> Result<(), AuditError> {
         let observed = self.observed;
-        let (head, targets) = owed_in(&mut self.clone(), every, observed, head_request)?;
+        let (head, targets) = owed_in(
+            &mut self.clone(),
+            every,
+            observed,
+            head_request,
+            SealedRun::Refuse,
+        )?;
         let mut signed = Vec::new();
         let mut failed = None;
         for t in &targets {
@@ -270,14 +277,15 @@ impl MemoryChain {
         let expect = PruneExpect::default();
         let prepared = match prune_prepare(
             &mut self.clone(),
+            &ChainRef::default_chain(),
+            SealedRun::Refuse,
             through,
             archive_sha256,
             &expect,
             limits,
-            record,
         )? {
             PruneStart::Already(outcome) => return Ok(*outcome),
-            PruneStart::Prepared(p) => p,
+            PruneStart::Checked(p) => p.prepared(|arguments| Ok(record(arguments).into()))?,
         };
         let signed = prune_sign(&prepared, signer, limits.now)?;
         let mut tx = self.clone();

@@ -4,7 +4,6 @@ import {
   ApprovalNotGrantedError,
   ApprovalRequiredError,
   AttenuoClient,
-  AttenuoError,
   DeniedError,
   DpopKey,
   RpcError,
@@ -401,7 +400,7 @@ describe("approval tokens", () => {
 
   it("is no delegation token, and a delegation token is no approval token", async () => {
     const signer = await Signer.create();
-    const delegation = await signer.mint({ header: { typ: "attenuo+jwt" } });
+    const delegation = await signer.mint();
     expect((await verifyToken(delegation, signer.jwks)).verified).toBe(true);
     await expect(verifyApprovalToken(delegation, signer.jwks)).rejects.toThrow("typ");
     // With the claims the server signs, and no others.
@@ -409,7 +408,16 @@ describe("approval tokens", () => {
       claims: { typ: undefined, act: undefined, chain: undefined, ou_sig: undefined },
     });
     expect((await verifyApprovalToken(approval, signer.jwks)).approver).toBe("alice");
-    await expect(verifyToken(approval, signer.jwks)).rejects.toBeInstanceOf(AttenuoError);
+    await expect(verifyToken(approval, signer.jwks)).rejects.toBeInstanceOf(VerificationError);
+    // The header alone decides: the claims of a delegation token under the header of an approval
+    // token, and the claims of an approval token under the header of a delegation token.
+    const relabelled = await signer.mint({ header: { typ: "attenuo-approval+jwt" } });
+    await expect(verifyToken(relabelled, signer.jwks)).rejects.toThrow(
+      'header typ is "attenuo-approval+jwt", expected "attenuo+jwt"',
+    );
+    await expect(
+      verifyApprovalToken(await approvalToken(signer, { typ: "attenuo+jwt" }), signer.jwks),
+    ).rejects.toThrow('typ is "attenuo+jwt"');
   });
 
   it("verifies signature, typ, expiry and the binding", async () => {
@@ -443,9 +451,11 @@ describe("approval tokens", () => {
     await expect(
       verifyApprovalToken(await approvalToken(signer, { expDelta: -1 }), signer.jwks),
     ).rejects.toThrow("expired");
-    await expect(
-      verifyApprovalToken(await approvalToken(signer, { typ: "attenuo+jwt" }), signer.jwks),
-    ).rejects.toThrow("typ");
+    for (const typ of ["attenuo+jwt", "attenuo-user+jwt"]) {
+      await expect(
+        verifyApprovalToken(await approvalToken(signer, { typ }), signer.jwks),
+      ).rejects.toThrow("typ");
+    }
     await expect(verifyApprovalToken(token, (await Signer.create()).jwks)).rejects.toBeInstanceOf(
       VerificationError,
     );

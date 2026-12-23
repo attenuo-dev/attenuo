@@ -667,6 +667,7 @@ fn idp_entry(issuer: &str, jwks_url: Option<String>) -> IdpConfig {
         credentials: DEFAULT_IDP_CREDENTIALS.to_vec(),
         ca_pem_path: None,
         client_ids: BTreeMap::new(),
+        user_key_claim: None,
     }
 }
 

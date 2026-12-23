@@ -89,6 +89,56 @@ describe("verifyToken", () => {
     await expect(verifyToken(jwt, signer.jwks, { audience: "other" })).rejects.toThrow(/aud/);
   });
 
+  it("accepts only the header typ of a delegation token (RFC-0001 section 4)", async () => {
+    const good = await signer.mint({ header: { typ: "attenuo+jwt" } });
+    expect((await verifyToken(good, signer.jwks)).verified).toBe(true);
+    for (const typ of [
+      "JWT",
+      undefined, // left out of the JSON
+      null,
+      3,
+      "",
+      ["attenuo+jwt"],
+      "ATTENUO+JWT",
+      "Attenuo+JWT",
+      "application/attenuo+jwt",
+      "attenuo+jwt ",
+      " attenuo+jwt",
+      "attenuo-approval+jwt",
+      "at+jwt",
+      "dpop+jwt",
+    ]) {
+      const refused = verifyToken(await signer.mint({ header: { typ } }), signer.jwks);
+      await expect(refused, String(typ)).rejects.toBeInstanceOf(VerificationError);
+      await expect(refused, String(typ)).rejects.toThrow(/^header typ is /);
+    }
+  });
+
+  it("checks the signature before the header typ", async () => {
+    const other = await Signer.create();
+    await expect(
+      verifyToken(await signer.mint({ header: { typ: "JWT" } }), other.jwks),
+    ).rejects.toThrow(/signature/);
+  });
+
+  it("rejects what is no delegation token with one error", async () => {
+    const noChain = await signer.mint({ claims: { chain: undefined } });
+    for (const jwt of ["", "a.b", "a.b.c", "e30.e30.e30", noChain]) {
+      await expect(verifyToken(jwt, signer.jwks), jwt).rejects.toBeInstanceOf(VerificationError);
+    }
+  });
+
+  it("checks the typ claim under the right header", async () => {
+    for (const typ of ["JWT", undefined, null, 3, "ATTENUO+JWT", "attenuo-approval+jwt"]) {
+      const refused = verifyToken(
+        await signer.mint({ header: { typ: "attenuo+jwt" }, claims: { typ } }),
+        signer.jwks,
+      );
+      await expect(refused, String(typ)).rejects.toBeInstanceOf(VerificationError);
+      await expect(refused, String(typ)).rejects.toThrow(/unexpected token type/);
+    }
+  });
+
   it("rejects sub or act that disagree with the chain", async () => {
     await expect(
       verifyToken(await signer.mint({ claims: { sub: "bob" } }), signer.jwks),
@@ -96,6 +146,28 @@ describe("verifyToken", () => {
     await expect(
       verifyToken(await signer.mint({ claims: { act: { sub: "intruder" } } }), signer.jwks),
     ).rejects.toThrow(/act/);
+  });
+
+  // The server signs it with the same key and issuer. It is refused with a fitting `aud`.
+  it("refuses the statement for a token broker (ADR-0046)", async () => {
+    const opts = { issuer: "http://ob.test", audience: "attenuo" };
+    const typ = "attenuo-user+jwt";
+    const statement = await signer.mint({
+      expDelta: 60,
+      header: { typ },
+      claims: {
+        typ: undefined,
+        ou_sig: undefined,
+        chain: undefined,
+        sub_id: { format: "iss_sub", iss: "https://idp.example", sub: "alice" },
+      },
+    });
+    await expect(verifyToken(statement, signer.jwks, opts)).rejects.toThrow(VerificationError);
+    // The type alone is enough: everything else here is a good token's.
+    const typed = await signer.mint({ header: { typ }, claims: { typ } });
+    await expect(verifyToken(typed, signer.jwks, opts)).rejects.toThrow(
+      /^header typ is "attenuo-user\+jwt"/,
+    );
   });
 
   it("reads an aud array: the audience, then the resources (ADR-0032)", async () => {

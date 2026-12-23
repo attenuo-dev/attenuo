@@ -456,6 +456,9 @@ The writer (plan PR 5, `crates/attenuo-audit/src/record_seal.rs`) fixed these de
 2. **A key's record is appended by itself**, and is durable before anything is sealed under the key, not in one batch with the first sealed record. A column value sealed under the key waits for the same record. The chain can hold the record of one key more than once; the copies must agree, or the key is refused.
 3. **A pending record on Postgres is sealed when it is written**, not when it reaches the chain.
 4. **`tenant.import` stays in the clear where it starts an imported chain's own section**, before any key of the tenant is in that chain. Its copy in the platform's chain is sealed as any other record there.
+5. **A prune keeps the records of the keys.** Before the entries go, each key whose last record is among them gets a new one at the end of the chain, the same but for its id and its time. So the retained chain vouches for every key the tenant has, whatever was pruned.
+6. **The prune opens what its checkpoint covers**, as the signer does, and seals its own record.
+7. **A search uses every index key of the chain**, not only those of the range (section 6). A chain makes one a month, so the list stays short, and the chain says at once which keys there are. A key that cannot be had fails the search.
 
 ### 10. Out of scope
 

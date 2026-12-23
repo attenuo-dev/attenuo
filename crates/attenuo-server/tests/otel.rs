@@ -1191,6 +1191,7 @@ impl EcIdp {
             credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: None,
             client_ids: BTreeMap::from([("planner".to_string(), Self::AUDIENCE.to_string())]),
+            user_key_claim: None,
         }];
         cfg.agents = vec![AgentConfig::with_secret_sha256(
             "planner",

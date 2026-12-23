@@ -154,6 +154,40 @@ fn guard_of(e: AuditError) -> PruneGuard {
     }
 }
 
+/// The entry at the head, which the prune's record is chained to and its "before" checkpoint
+/// names, must hash and link when the next process prunes.
+#[test]
+fn a_prune_signs_no_head_that_does_not_hold_together() {
+    for (column, seq) in [("entry_hash", 7), ("prev_hash", 7), ("entry_hash", 6)] {
+        let issuer = issuer();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.sqlite");
+        let log = file_log(&path, &issuer, 4);
+        for i in 0..7 {
+            log.append(record(i)).unwrap();
+            log.settle_checkpoints().unwrap();
+        }
+        drop(log);
+        let log = file_log(&path, &issuer, 4);
+        log.with_connection(|c| {
+            c.execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS audit_no_update; \
+                 UPDATE audit SET {column} = replace(hex(zeroblob(32)), '0', 'a') \
+                 WHERE seq = {seq}"
+            ))
+            .map_err(Into::into)
+        })
+        .unwrap();
+        let before = snapshot(&log);
+        let e = prune(&log, 4, None).unwrap_err();
+        assert!(
+            matches!(e, AuditError::Corrupt { seq: 7, .. }),
+            "{column} at {seq}: {e}"
+        );
+        assert_eq!(snapshot(&log), before, "{column} at {seq}");
+    }
+}
+
 /// Every row of the three tables a prune writes, for "nothing changed" checks.
 fn snapshot(log: &SqliteAudit) -> BTreeMap<&'static str, Vec<String>> {
     log.with_connection(|c| {

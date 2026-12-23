@@ -7,8 +7,7 @@ use attenuo_audit::record_seal::testing::{unavailable, TestRecordSealing};
 use attenuo_audit::record_seal::ChainKeyRecords;
 use attenuo_audit::sealed_log::{header_only_denial, DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL};
 use attenuo_audit::{
-    AuditChainsIn, AuditEntry, AuditError, AuditLog, AuditRetention, ChainOptions, KeyRowsIn,
-    SealingFault,
+    AuditChainsIn, AuditEntry, AuditError, AuditLog, ChainOptions, KeyRowsIn, SealingFault,
 };
 use attenuo_core::{Decision, DecisionRecord, RecordKind, TenantId};
 use time::Duration;
@@ -362,44 +361,5 @@ pub fn a_failed_commit_of_a_sealed_record_is_told_apart<L>(
         );
         assert_eq!(s.opened(&t, 3)[1..], [stamped(&t, r)], "{t}");
         s.verifies(&t);
-    }
-}
-
-/// A chain with a sealer is not pruned, also when it holds clear entries only: the record of
-/// the prune would be written in the clear. A chain with none is pruned as ever. `s` is over a
-/// log that signs, whose three chains hold more than four entries each.
-pub fn a_chain_with_a_sealer_is_not_pruned<L>(s: &Sealed<L>, limits: &attenuo_audit::PruneLimits)
-where
-    L: AuditLog + AuditRetention + AuditChainsIn + ChainKeyRecords + 'static,
-{
-    let expect = Default::default();
-    let by = |arguments: &serde_json::Value| {
-        let call = attenuo_core::ToolCall::new("attenuo", "admin.audit.prune", arguments.clone());
-        let mut r = revocation(9);
-        r.kind = RecordKind::Admin;
-        r.tool = call.tool.clone();
-        r.arguments_digest = call.arguments_digest();
-        r
-    };
-    for t in encrypted().into_iter().chain([globex()]) {
-        let before = s.entries(&t);
-        let prune =
-            |log: &dyn AuditRetention| log.prune_through_expecting(4, None, &expect, limits, &by);
-        let made = match t.is_default() {
-            true => prune(&*s.log),
-            false => prune(&*s.log.chain_retention(&t).unwrap()),
-        };
-        if t == globex() {
-            made.unwrap();
-            assert_ne!(s.entries(&t), before);
-            continue;
-        }
-        let e = made.unwrap_err();
-        assert!(
-            matches!(&e, AuditError::Storage(why) if why.contains("the records of this log are sealed")),
-            "{t}: {e}"
-        );
-        assert_eq!(s.entries(&t), before, "{t}");
-        assert_eq!(s.sealing.sealer(&t).prepared(), 0, "{t}");
     }
 }

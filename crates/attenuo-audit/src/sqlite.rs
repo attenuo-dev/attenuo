@@ -50,6 +50,7 @@ mod liveness;
 mod log;
 mod migrations;
 mod names;
+mod opening;
 mod outbox;
 #[cfg(test)]
 mod outcome_tests;

@@ -477,7 +477,7 @@ One table per MCP server, using streamable HTTP.
 
 | Key | Meaning |
 | --- | --- |
-| `name` | Mount name, served at `/mcp/<name>`. It is the `server` part of capabilities and of action ids. ASCII letters, digits, `_`, `.`, `-`, but not `.` or `..` (path dot segments); `attenuo` is reserved. Two entries with one name are refused. |
+| `name` | Mount name, served at `/mcp/<name>`. It is the `server` part of capabilities and of action ids. ASCII letters, digits, `_`, `.`, `-`, but not `.` or `..` (path dot segments); `attenuo` is reserved. Two entries with one name are refused; names are compared as they are written, so `github` and `GitHub` are two upstreams. |
 | `url` | Upstream MCP endpoint. Do not put a secret in it (a query parameter or user info): the URL is not treated as a secret. Use `[upstreams.credential]`. |
 | `allow_sampling` | Default `false`. Relay the `sampling/*` requests this server sends to the client on its own (it asks the client's model for a completion). See below. |
 | `allow_elicitation` | Default `false`. Relay the `elicitation/*` requests this server sends to the client on its own (it asks the client's user for input), and its error answers that ask for URL elicitation (code `-32042`). See below. |
@@ -496,13 +496,17 @@ A static credential that the proxy adds to every request it sends to this upstre
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `kind` | required | `"bearer"`: sent as `Authorization: Bearer <secret>`. `"header"`: sent as `<header>: <secret>`, for an API key header or an `Authorization` value in another scheme (`token ...`, `Basic ...`). |
+| `kind` | required | `"bearer"`: sent as `Authorization: Bearer <secret>`. `"header"`: sent as `<header>: <secret>`, for an API key header or an `Authorization` value in another scheme (`token ...`, `Basic ...`). `"user_exchange"`: not accepted at start yet, see [a token of the user](#a-token-of-the-user). |
 | `header` | unset | For `kind = "header"` only: the header name, for example `"X-Api-Key"`. Refused: names the proxy or HTTP sets (`Host`, `Content-Type`, `Content-Length`, `Content-Encoding`, `Accept`, `Last-Event-ID`, `Mcp-Session-Id`, `Mcp-Protocol-Version`, `traceparent`, `tracestate`, `DPoP`, `Proxy-Authorization`, `Expect`, `Range`, `Via`, the hop-by-hop headers) and every `X-Attenuo-*` name. |
 | `secret_env` | unset | The NAME of the environment variable that holds the secret, not the secret: letters, digits and `_`, not starting with a digit, at most 64 characters. Any other value refuses to start. The value is never printed, valid or not (a token can look like a name): errors say "the variable named by secret_env", and the configuration's debug output and serialization redact it. |
 | `secret_path` | unset | The file that holds the secret. One trailing newline is dropped. On Unix the file follows the rule of the TLS private key: owned by the server's user with mode `0600` or `0400`, or owned by root with mode `0640` or `0440` (group read, no group write, nothing for others). A file open to others, writable by its group, or readable by its group when the server's user owns it, refuses to start. See below for Docker and Kubernetes secrets. |
 | `allow_insecure_http` | `false` | Send the secret to a plain `http://` upstream whose host is not loopback. Without it such an upstream refuses to start, because the secret would cross the network in cleartext. Set on an `https://` or loopback URL, it refuses to start, since it would do nothing. |
+| `broker` | unset | For `kind = "user_exchange"` only: the `name` of a [`[[token_brokers]]`](#tokenbrokers) entry. |
+| `audience` | unset | For `kind = "user_exchange"` only: the audience asked for at the broker (RFC 8693). Refused with a broker of `grant = "jwt_bearer"`, whose request has no such field. |
+| `resource` | unset | For `kind = "user_exchange"` only: the resource asked for (RFC 8707), an absolute URI with no fragment. |
+| `scope` | unset | For `kind = "user_exchange"` only: the scopes asked for, with one space between two. |
 
-Set exactly one of `secret_env` and `secret_path`. There is no key for the secret itself: it is never written in the config file. The secret must be 16 to 4096 bytes of printable ASCII, with no space at either end (and none at all for a bearer).
+With `"bearer"` and `"header"`, set exactly one of `secret_env` and `secret_path`. There is no key for the secret itself: it is never written in the config file. The secret must be 16 to 4096 bytes of printable ASCII, with no space at either end (and none at all for a bearer).
 
 When the credential is sent: on every request the proxy forwards to this upstream for a token that holds a capability for this server (a capability whose `server` pattern matches its `name`, in every hop of a delegated chain). That includes `initialize`, `ping`, `logging/setLevel`, the list requests, notifications, replies to the server's requests, the `GET` listen stream and the session `DELETE`, which carry no decision, and the `DELETE` the proxy sends itself for a session it refused. A tool call (and the other decided methods) is sent only after the policy allowed it. A token with no capability for this server gets HTTP 403, `-32003`, `capability_denied`, for any request to this upstream, with a `deny` record of tool `http.POST`, `http.GET` or `http.DELETE`, and nothing is sent. A request without a valid token is a `401` and sends nothing.
 
@@ -544,6 +548,17 @@ A Docker swarm secret (`/run/secrets/...`, owned by root with mode `0444` by def
 A server that runs as root can use mode `0400`. Or use `secret_env` and pass the secret as a variable.
 
 `[upstreams.credential]` keys cannot be set from `ATTENUO__...` variables, like every key of an array of tables ([Environment overrides](#environment-overrides)). The secret itself comes from the variable that `secret_env` names, which is read as it is, not as an override.
+
+#### A token of the user
+
+**Not accepted at start yet.** With `kind = "user_exchange"` the proxy will call the upstream with a token of the user the run works for, and not with one shared secret ([ADR-0046](../decisions/0046-per-user-upstream-credentials.md), proposed). It gets the token from a [`[[token_brokers]]`](#tokenbrokers) entry. The exchange is being built in steps ([the plan](../design/per-user-credentials-plan.md)). This release reads the keys and checks them, but a server whose config has such an upstream refuses to start (`... is not available yet`). The checks come first, so a mistake in the keys is named as one:
+
+- `broker` is required and names an entry.
+- At least one of `audience`, `resource` and `scope` is set, so that the broker makes a token for this upstream only.
+- No two upstreams whose brokers have the same `token_url` ask for the same `audience`, `resource` and `scope`. The order of the scopes does not count, and values are compared in the [form below](#how-urls-are-compared). Two `resource` values that differ in the query are two. The token of one upstream would else be good at the other.
+- `audience` and `resource` have 1 to 2048 characters of ASCII with no space, and `resource` is an absolute URI with no fragment. `scope` has at most 2048 characters: scopes with one space between two, of printable ASCII without `"` and `\`.
+- `secret_env`, `secret_path`, `header` and `allow_insecure_http` are refused. The upstream's `url` is `https://`, or `http://` to a loopback host, and has no user info.
+- `[dev] allow_root_mint = true` is refused: with it an admin could name any user.
 
 ## `[[ext_authz]]`
 
@@ -618,6 +633,7 @@ Every key fetch (`jwks_url`, or the discovery document at `issuer` and the `jwks
 | `jwks_ttl_seconds` | `300` | How long a fetched key set is used. |
 | `clock_skew_seconds` | `60` | Leeway for `exp`, `iat` and `nbf`. |
 | `credentials` | `["id_token", "id-jag"]` | The credentials this issuer's users may be brought in with at hop 0: `"id_token"` (an OIDC ID token), `"id-jag"` (an ID-JAG), or both. The names are the audit record's `credential` values (`id_token` with an underscore, although the CLI's `--subject-token-type` spells it `id-token`). A credential of a kind not listed is refused with `400 invalid_grant` / `credential_type_not_accepted`, at the step that refuses an unknown issuer: before any key fetch, before its signature or claims are checked, and without using it up. An empty list or another name refuses to start. With [`[idps.id_jag_ceiling]`](#idpsidjagceiling), `["id-jag"]` makes the ceiling hold for every agent (SR-122). Approval ID tokens (`[approvals]`) are not affected. |
+| `user_key_claim` | unset | **Not accepted at start yet**, as [`[[token_brokers]]`](#tokenbrokers). The claim that names a user of this issuer to a token broker: `"sub"` (what unset means) or `"oid"`. `"oid"` must be listed in `attribute_claims`, because attenuo reads it from the attributes the token carries. No other value is accepted. |
 
 ### `[idps.id_jag_ceiling]`
 
@@ -653,6 +669,51 @@ credentials = ["id-jag"]
 resources = { "https://mcp.example.com/github" = ["github"] }
 scopes = { "repo.read" = ["github:read_file", "github:list_*"] }
 ```
+
+## `[[token_brokers]]`
+
+**Not accepted at start yet.** A token broker is a token endpoint your company runs that gives a token of a user for a statement attenuo signs ([ADR-0046](../decisions/0046-per-user-upstream-credentials.md), proposed). An upstream uses one with [`[upstreams.credential] kind = "user_exchange"`](#a-token-of-the-user). The exchange is being built in steps ([the plan](../design/per-user-credentials-plan.md)). This release reads the section and checks it, but a server whose config has an entry refuses to start (`[[token_brokers]] is not available yet`), and a tenant whose file has one is not loaded. Without the section nothing changes. The keys below are what the section will take; this table is their reference.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `name` | required | What `[upstreams.credential] broker` calls the entry: 1 to 64 letters, digits, `-` and `_`. Each name once. |
+| `token_url` | required | The token endpoint. `https://`, or `http://` to a loopback host, with no user info and no fragment. |
+| `grant` | required | How the statement is sent: `"jwt_bearer"` (RFC 7523) or `"token_exchange"` (RFC 8693). |
+| `assertion_audience` | required | The `aud` of the statement: a value that names the broker. The same key signs attenuo's own tokens, so it must not be a name of attenuo (below). |
+| `idp` | required | Whose users the broker knows: the `issuer` of an [`[[idps]]`](#idps) entry, byte for byte. A run of another provider's user cannot use the broker. |
+| `client_id` | required | attenuo's client id at the broker. |
+| `client_auth` | required | How attenuo signs in there: `"client_secret_basic"` or `"client_secret_post"`. |
+| `client_secret_path` | required | The file that holds the client secret, with the rules of [`[upstreams.credential] secret_path`](#upstreamscredential): not open to others, 16 to 4096 bytes of printable ASCII with no space at either end. One trailing newline is dropped. There is no key for the secret itself and none that names a variable. |
+| `max_cache_seconds` | `300` | The longest a user's token is kept in memory: 10 to 3600. |
+| `ca_pem_path` | unset | PEM file of CA certificates that requests to this broker trust in addition to the built-in web PKI roots, as [`[[idps]] ca_pem_path`](#idps). |
+| `subject_token_type` | `"urn:ietf:params:oauth:token-type:jwt"` | The `subject_token_type` of the exchange, an absolute URI. Only with `grant = "token_exchange"`. |
+
+The start checks beyond the table:
+
+- `token_url`, `assertion_audience`, `client_id` and `subject_token_type` have 1 to 2048 characters of ASCII with no space.
+- The path of `token_url` has no `;`, and no encoded `;`, `/`, `\` or `%` (`%3B`, `%2F`, `%5C`, `%25`). Servers read these in different ways, so nobody could say whether two such URLs are one endpoint.
+- `assertion_audience` is not `[issuer] audience`, `[issuer] issuer`, `[server] public_url`, an MCP endpoint (`<public_url>/mcp` and everything under it) or a tenant's URL (`<public_url>/t` and everything under it). A broker could take one of attenuo's own tokens for a statement otherwise, or a statement for a token.
+- `client_id` is not `[issuer] audience`, an MCP endpoint or a tenant's URL. Some brokers take their client's id for the `aud` of a statement.
+- `idp` is not also the `issuer` of a [`[[wag_issuers]]`](#wagissuers) entry. A workload is not a person.
+- Two entries with the same `token_url` or the same `assertion_audience` have the same `idp`. A broker knows a user by a name that is unique at one provider only.
+- An entry that no upstream uses is accepted with a warning.
+
+In a [tenant's file](#the-tenant-file-tenanttoml) the names of the platform and those of the tenant are both refused, and the entries are compared with each other within the tenant only.
+
+No message shows the client secret, or more of `token_url` than its scheme and host. An entry cannot be set from an environment override ([Environment overrides](#environment-overrides)).
+
+### How URLs are compared
+
+Where a rule above says that two values must not be the same, they are compared in one normal form, so that another spelling of a URL does not get around it:
+
+- scheme and host in lower case, without the dot that may end a host name. An IPv6 address that stands for an IPv4 one is that one, and every loopback address is `localhost`;
+- the port written out, with the scheme's own when there is none;
+- each segment of the path cut at its first `;`, then `%xx` decoded once, then each segment cut at its first `;` again, `.` and `..` resolved, empty segments and a `/` at the end dropped, and letter case ignored. So `/token;x`, `/token%3Bx` and `/token;x%2Fy` are all `/token`;
+- user info, query and fragment left out.
+
+A value that is not a URL with a host (a name, a `urn:`) is compared as text, without regard to letter case. What follows a `;` or a `?` in it counts. This is stricter than RFC 3986: when in doubt, two values count as the same.
+
+There are two exceptions. The `resource` of two upstreams is compared with its query, as it is written: some servers tell their endpoints apart by it, and the broker decides what a `resource` means. A broker's `idp` is compared byte for byte with the `issuer` of the `[[idps]]` entry and with the `idp` of another broker, as attenuo compares the `iss` of a token.
 
 ## `[[wag_issuers]]`
 
@@ -1312,6 +1373,7 @@ What the file may hold, and nothing else:
 - `enabled` (default `true`): `false` keeps the tenant loaded and shown, and marks it disabled. `display_name`: a name for people, 1 to 200 characters, no control character.
 - `[issuer]` with lifetimes only: `default_ttl_seconds`, `max_ttl_seconds` and `lease_interval_seconds`, with the rules of the platform's keys. A tenant without `max_ttl_seconds` takes the platform's when the platform sets it, else its own `default_ttl_seconds`; a tenant that sets `default_ttl_seconds` above the platform's `max_ttl_seconds` must set its own `max_ttl_seconds`, or its file is refused. A changed lifetime takes effect at the tenant's next keys reload. The issuer URL and audience come from the tenant's name, and the key from `[tenancy] keys_directory` or `[tenancy.vault]`, so `issuer`, `audience`, `private_key_pem_path`, `previous_key_paths` and `[issuer.vault]` are refused.
 - [`[policy]`](#policy), [`[[idps]]`](#idps), [`[[agents]]`](#agents), [`[[peps]]`](#peps), [`[[actor_trust]]`](#actortrust), [`[[root_grants]]`](#rootgrants), [`[[upstreams]]`](#upstreams), [`[[ext_authz]]`](#extauthz), [`[approvals]`](#approvals) with [`[approvals.notify]`](#approvalsnotify), [`[leases.notify]`](#leasesnotify) and [`[[audit.export]]`](#auditexport): the platform's keys, checked by the same code that checks the platform's own sections. A tenant's notifiers need `secret_path` (below).
+- [`[[token_brokers]]`](#tokenbrokers) is read and checked, and then refused, as in the platform's file: it is not accepted yet.
 - `[[operators]]`: the tenant's own admin credentials, with the keys of [`[[admin.operators]]`](#adminoperators) but `scope` and `tenant` (`name`, `token_sha256`, `role`, `expires_at`), checked by the same rules. They reach the tenant's admin routes under `/t/<tenant>/admin/`, `GET /t/<tenant>/admin/whoami` included, and nothing else: they are tried on that tenant's path only, never on an unprefixed route or another tenant's path. That holds on the admin API and on the console listener, where a tenant's operator logs in with its token and sees its own tenant only (no Platform page); with console sign-in on, only while `[admin_ui.oidc] allow_token_login` is `true` (the default). Their records have the subject `urn:attenuo:admin:t:<tenant>:<name>`. A `scope` or `tenant` key is refused: a tenant file cannot define a platform operator, an operator of another tenant, or a role other than `viewer`, `operator` and `admin`. At most 32 entries: a file with more is refused (`[[operators]] holds N entries; a tenant may have at most 32`). A tenant's operators work while the tenant is loaded and enabled, and change with a tenants reload. A token is never both a platform credential and a tenant's operator: a tenant whose operator has the `token_sha256` of `[admin] token` or of any `[[admin.operators]]` entry (expired or not) is refused, at start (it is not served) and at a tenants reload (it keeps what it had), and an operators reload that would give a platform credential a loaded tenant operator's token is refused (`422 operators_invalid`, naming the tenant and the operator). Two tenants may name the same `token_sha256`: each is its own tenant's operator, on its own path. A new token for a tenant's operator changes the tenant's files, so the tenants reload that puts it in force builds the tenant's state again: the tenant's MCP sessions end, and so do the platform admins' accesses to the tenant.
 - `[[console_roles]]`: which console sign-ins get which role in this tenant, with the keys `claim`, `value` and `role` of [`[[admin_ui.oidc.roles]]`](#adminuioidcroles), matched against the same ID token and by the same rules (a mapping on `email` needs a verified address unless the platform's `allow_unverified_email` is on). A `scope` or `tenant` key is refused: a tenant file gives a role in that tenant only. At most 32 entries, and `claim` and `value` must not be empty. A session gets the highest role of the entries that match, in this tenant only. Each `claim` must be listed in the platform's [`[admin_ui.oidc] tenant_claims`](#adminuioidc); if one is not, the tenant is still served but none of its entries gives a role (`console_roles_refused` in `GET /admin/tenants` says which). A sign-in whose roles all come from tenants' files may take seven eighths of the console's session table (3584 of 4096 sessions); the rest is kept for sign-ins with a role from the platform's own config (`scope = "platform"` or `tenant = "default"`), so a tenant whose mapping matches many accounts cannot lock the platform's administrators out. Past that share, such a sign-in is refused with `503 console_sessions_full` and counted in `console_tenant_sessions_refused_total`.
 - `[limits]` with the keys of `[tenancy]`'s caps (`max_in_flight`, `rate_limit_max_keys`, `replay_capacity`, `audit_queue_max`, `max_live_leases`, `max_pending_approvals`, `max_policy_bytes`, `max_sessions`), each at most the cap the platform sets for the tenant (its `[tenancy.overrides.<tenant>]`, or `[tenancy]`): a tenant may lower its caps, never raise them.
@@ -1327,7 +1389,7 @@ Refused, with a message that names the tenant, the section and the rule:
 
 **What the hard-link rule is and is not.** It counts the names of the file when the server opens it, on Unix only (elsewhere a file is not checked for links). It does not help once the other name is gone: a link to a file that has since been deleted under its other name has one name, and is read. Layouts that hard-link files are refused: a deduplicating store, or a tenant directory made from a template with `cp -al`; copy the files instead. Kubernetes ConfigMap and Secret volumes work: each file there is a symbolic link to a file with one name.
 
-**URLs.** Every URL the file names is checked against `[tenancy] egress_allow` when the tenant loads: `[[idps]] jwks_url` (or the `issuer` whose discovery document is fetched), `jwks_url` and `tls_client_spiffe_bundle_url` of `[[agents]]` and `[[peps]]`, `jwks_url` and `spiffe_bundle_url` of `[[actor_trust]]`, `[[upstreams]] url`, `url` of `[approvals.notify]` and `[leases.notify]`, and `[[audit.export]] url`. A URL outside it refuses the tenant.
+**URLs.** Every URL the file names is checked against `[tenancy] egress_allow` when the tenant loads: `[[idps]] jwks_url` (or the `issuer` whose discovery document is fetched), `jwks_url` and `tls_client_spiffe_bundle_url` of `[[agents]]` and `[[peps]]`, `jwks_url` and `spiffe_bundle_url` of `[[actor_trust]]`, `[[upstreams]] url`, `[[token_brokers]] token_url`, `url` of `[approvals.notify]` and `[leases.notify]`, and `[[audit.export]] url`. A URL outside it refuses the tenant.
 
 **Digest.** A tenant's digest is a SHA-256 over its `tenant.toml` and every file it names, by name relative to the tenant's directory, in a stable order. `GET /admin/tenants` shows it with each file's own digest; a node in a cluster publishes it (its periodic report digests the bytes on disk only, without validating them), and a takeover compares it as it compares the platform's files ([high availability](../guides/high-availability.md)).
 
@@ -1416,7 +1478,7 @@ The rules:
 - **Two underscores.** The prefix is `ATTENUO__` and the separator is `__`. The variables with one underscore that the server, the CLI and the SDKs read (`ATTENUO_CONFIG`, `ATTENUO_ADMIN_TOKEN`, `ATTENUO_LOG_FORMAT`, `ATTENUO_SERVER`, `ATTENUO_TOKEN`, `ATTENUO_CLIENT_SECRET`, ...) are never read as overrides, and an override is never read by them. Section and key names are matched without regard to case (`ATTENUO__SERVER__LISTEN` and `attenuo__server__listen` are the same key; two variables for one key refuse to start).
 - **When.** The overrides are applied after the file is read and before any startup check, so every check and range applies to the final value exactly as if it had been written in the file. The file must still exist (an empty file is a valid config of defaults), and it must parse on its own: an override does not repair a broken file.
 - **Types.** The value is read as the type of the key it replaces: `true` or `false` (lower case) for a bool, a decimal integer for an integer, a number for a float, the text as it is for a string. Addresses, paths, URLs and choices such as `[token] dpop` are strings. The text is never parsed as TOML, so quotes are part of the value. An optional key that the file leaves unset (`public_url`, `[admin] listen`, `[admin] token`) takes the type the key takes.
-- **Scalars only.** Lists (`allowed_algs`, `previous_key_paths`), tables of names (`[policy.catalog]`, `[policy] user_attributes`, `[telemetry] resource_attributes`, `[approvals.notify] headers`, `[leases.notify] headers`) and arrays of tables (`[[upstreams]]`, `[[audit.export]]`, `[[agents]]`, `[[idps]]`, `[[root_grants]]`, `[[peps]]`, `[[actor_trust]]`) cannot be set; a variable that names one refuses to start. There is no encoding of a list in one variable that would not be ambiguous for some value, and entries of an array of tables have no stable name. An optional section that the file does not have (`[audit.sink]`, `[approvals.notify]`, `[leases.notify]`) is not created: put it in the file, and override its keys.
+- **Scalars only.** Lists (`allowed_algs`, `previous_key_paths`), tables of names (`[policy.catalog]`, `[policy] user_attributes`, `[telemetry] resource_attributes`, `[approvals.notify] headers`, `[leases.notify] headers`) and arrays of tables (`[[upstreams]]`, `[[audit.export]]`, `[[agents]]`, `[[idps]]`, `[[root_grants]]`, `[[peps]]`, `[[actor_trust]]`, `[[token_brokers]]`) cannot be set; a variable that names one refuses to start. There is no encoding of a list in one variable that would not be ambiguous for some value, and entries of an array of tables have no stable name. An optional section that the file does not have (`[audit.sink]`, `[approvals.notify]`, `[leases.notify]`) is not created: put it in the file, and override its keys.
 - **Strict.** A variable that starts with `ATTENUO__` and cannot be applied stops the server: it names no key, its value is empty or does not parse as the key's type, another variable sets the same key, or the key is one of the refused kinds above. Every such variable is listed in one error, by name; the value is never printed, since it may be a secret. A typo in the name of a security setting is an error, never a silently ignored variable.
 - **`[dev]` is refused.** `ATTENUO__DEV__ALLOW_ROOT_MINT` and every other `[dev]` key refuse to start, whatever the value. The unverified root mint is switched on in the file, where a review sees it, and never by a variable that can come in from a shared environment file, an orchestrator default or a CI job.
 - **`[server.tls]` and `[admin_ui.tls]` are refused.** `ATTENUO__SERVER__TLS__CLIENT_CERTIFICATES` and every other `[server.tls]` or `[admin_ui.tls]` key refuse to start, whatever the value, also when the file has the section. The certificate, the key and whether clients are asked for certificates are set in the file, where a review sees them.
