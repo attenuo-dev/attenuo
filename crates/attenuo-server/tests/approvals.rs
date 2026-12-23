@@ -7,6 +7,8 @@
 // Configs are built field by field from `Config::default()`, as in the other server tests.
 #![allow(clippy::field_reassign_with_default)]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -19,13 +21,11 @@ use attenuo_server::{AppState, Config};
 use attenuo_token::DpopKey;
 use axum::routing::get;
 use axum::{Json, Router};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::StatusCode;
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
 use time::OffsetDateTime;
+
+use common::second_issuer::{spellings, SecondIssuer};
 
 const ADMIN: &str = "approvals-test-admin";
 const CLIENT_AUD: &str = "attenuo-client";
@@ -48,8 +48,8 @@ when { resource.destructive && context.session.tainted && !context.approval.pres
 
 struct FakeIdp {
     issuer: String,
-    kid: String,
-    encoding: EncodingKey,
+    /// Its key, which signs other kinds of token too.
+    key: SecondIssuer,
     _task: AbortOnDrop,
 }
 
@@ -65,11 +65,8 @@ impl FakeIdp {
     async fn start() -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let issuer = format!("http://{}", listener.local_addr().unwrap());
-        let rng = ring::rand::SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let jwk = json!({"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig",
-                         "kid": "k1", "x": URL_SAFE_NO_PAD.encode(pair.public_key().as_ref())});
+        let key = SecondIssuer::new();
+        let jwk = key.jwk();
         let discovery = json!({
             "issuer": issuer,
             "jwks_uri": format!("{issuer}/jwks"),
@@ -95,8 +92,7 @@ impl FakeIdp {
         }));
         Self {
             issuer,
-            kid: "k1".into(),
-            encoding: EncodingKey::from_ed_der(pkcs8.as_ref()),
+            key,
             _task: task,
         }
     }
@@ -108,9 +104,7 @@ impl FakeIdp {
             "iss": self.issuer, "aud": aud, "sub": sub,
             "iat": now, "exp": now + 300, "jti": uuid::Uuid::new_v4().to_string(),
         });
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some(self.kid.clone());
-        jsonwebtoken::encode(&header, &claims, &self.encoding).unwrap()
+        self.key.sign(Some("JWT"), &claims)
     }
 
     fn id_token(&self, sub: &str) -> String {
@@ -674,6 +668,42 @@ async fn only_the_originating_users_fresh_id_token_approves() {
         .user_decide(&g2.approval_id, &h.idp.id_token("alice"), "maybe")
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// An approval token or a delegation token of a second issuer is not the user's ID token, nor
+/// is any other type attenuo signs: the provider's key signs it, and its `iss`, `aud`, `sub`
+/// and `exp` fit. The same claims as an ID token approve.
+#[tokio::test]
+async fn no_type_attenuo_signs_approves_as_an_id_token() {
+    use attenuo_token::jose::SIGNED_TYPES;
+    let h = Harness::start().await;
+    let token = h.root().await;
+    h.taint(&token).await;
+    for (repo, real) in [
+        (
+            "alice/one",
+            h.idp.key.approval(&h.idp.issuer, CLIENT_AUD, "alice"),
+        ),
+        (
+            "alice/two",
+            h.idp.key.delegation(&h.idp.issuer, CLIENT_AUD, "alice"),
+        ),
+    ] {
+        let g = h.gated(&token, repo).await;
+        let mut refused = vec![real.clone()];
+        for typ in SIGNED_TYPES.iter().flat_map(|t| spellings(t)) {
+            refused.push(h.idp.key.retyped(&real, Some(&typ)));
+        }
+        for t in refused {
+            let (status, v) = h.user_decide(&g.approval_id, &t, "grant").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{v}");
+            assert_eq!(v["error"], "invalid_token", "{v}");
+            assert_eq!(v["error_description"], "typ_mismatch", "{v}");
+        }
+        let ok = h.idp.key.retyped(&real, Some("JWT"));
+        let (status, v) = h.user_decide(&g.approval_id, &ok, "grant").await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+    }
 }
 
 #[tokio::test]

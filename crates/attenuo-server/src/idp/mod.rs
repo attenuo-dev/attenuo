@@ -70,6 +70,7 @@ pub(crate) mod wag;
 use std::str::FromStr;
 use std::time::Duration;
 
+use attenuo_token::jose::typ_is;
 use axum::http::StatusCode;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -772,17 +773,20 @@ fn parse_asymmetric_alg(name: &str) -> Result<Algorithm, String> {
     }
 }
 
-/// Does the JWT header `typ` value `typ` name the media type `expected` (given without its
-/// `application/` prefix)? RFC 7515 §4.1.9: the comparison is case-insensitive, and a value
-/// with no `/` is read as if `application/` were prepended, so `oauth-id-jag+jwt` and
-/// `application/oauth-id-jag+jwt` are the same type.
-pub(crate) fn typ_is(typ: &str, expected: &str) -> bool {
-    const PREFIX: &str = "application/";
-    let bare = match typ.get(..PREFIX.len()) {
-        Some(p) if p.eq_ignore_ascii_case(PREFIX) => &typ[PREFIX.len()..],
-        _ => typ,
-    };
-    bare.eq_ignore_ascii_case(expected)
+/// Header `typ` values of JWTs that others sign and that are never an actor token or a client
+/// assertion. A Workload Authorization Grant is one, configured or not: a WIP may sign its WAGs
+/// with a key and an audience this server trusts for something else (ADR-0042).
+const FOREIGN_TYPS: &[&str] = &[ID_JAG_TYP, "at+jwt", wag::WAG_TYP];
+
+/// Does the header `typ` of a JWT say it is another kind of token than `expected` (`None`: than
+/// any this server knows)? True for every type attenuo signs
+/// ([`attenuo_token::jose::SIGNED_TYPES`]) and for [`FOREIGN_TYPS`], but for `expected`. Not an
+/// allow-list: identity providers send many values of `typ`, and none.
+pub(crate) fn names_another_kind(typ: &str, expected: Option<&str>) -> bool {
+    attenuo_token::jose::SIGNED_TYPES
+        .iter()
+        .chain(FOREIGN_TYPS)
+        .any(|t| Some(*t) != expected && typ_is(typ, t))
 }
 
 type JsonObject = Map<String, Value>;
@@ -934,30 +938,30 @@ mod tests {
         v.as_object().unwrap().clone()
     }
 
+    /// Every kind but the expected one, in each spelling of RFC 7515 section 4.1.9; a value that
+    /// names no known kind passes.
     #[test]
-    fn typ_media_type_comparison_rfc7515() {
-        for t in [
-            "oauth-id-jag+jwt",
-            "OAUTH-ID-JAG+JWT",
-            "application/oauth-id-jag+jwt",
-            "Application/OAuth-ID-JAG+JWT",
-        ] {
-            assert!(typ_is(t, ID_JAG_TYP), "{t}");
+    fn another_kind_of_token_is_known_by_its_typ() {
+        use attenuo_token::jose::SIGNED_TYPES;
+        let foreign = ["oauth-id-jag+jwt", "at+jwt", "oauth-wag+jwt"];
+        for expected in SIGNED_TYPES.iter().map(|t| Some(*t)).chain([None]) {
+            for t in SIGNED_TYPES.iter().chain(&foreign) {
+                for typ in [
+                    (*t).to_owned(),
+                    t.to_ascii_uppercase(),
+                    format!("application/{t}"),
+                ] {
+                    assert_eq!(
+                        names_another_kind(&typ, expected),
+                        Some(*t) != expected,
+                        "{typ} where {expected:?} is expected"
+                    );
+                }
+            }
+            for typ in ["", "JWT", "jose", "application/jwt", "vendor+jwt"] {
+                assert!(!names_another_kind(typ, expected), "{typ}");
+            }
         }
-        for t in [
-            "",
-            "JWT",
-            "at+jwt",
-            "application/",
-            "text/oauth-id-jag+jwt",
-            "application/application/oauth-id-jag+jwt",
-            "oauth-id-jag+jwt ",
-            "applicatio\u{20ac}x",
-        ] {
-            assert!(!typ_is(t, ID_JAG_TYP), "{t}");
-        }
-        // The actor-token check uses the same comparison.
-        assert!(typ_is("application/attenuo+jwt", attenuo_token::TOKEN_TYPE));
     }
 
     #[test]

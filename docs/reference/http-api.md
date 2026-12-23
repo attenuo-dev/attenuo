@@ -396,7 +396,7 @@ An assertion is accepted when all of this holds, checked in this order:
 
 | Check | Refusal (`error_description`) |
 | --- | --- |
-| a compact JWS whose header has no `crit` (RFC 7515 section 4.1.11; this server understands no extension, so any `crit` is refused) and whose `typ`, if present, is not that of another token kind (`attenuo+jwt`, `at+jwt`, `dpop+jwt`, `oauth-id-jag+jwt`, `oauth-wag+jwt`) | `client_assertion_malformed` |
+| a compact JWS whose header has no `crit` (RFC 7515 section 4.1.11; this server understands no extension, so any `crit` is refused) and whose `typ`, if present, is not that of [another token kind](#token-types) | `client_assertion_malformed` |
 | `iss` and `sub` are both the client id (and equal `client_id` when it is sent) | `client_assertion_subject_mismatch` |
 | `alg` is RS256, ES256 or EdDSA, and `kid`, if present, is a string | `client_assertion_unsupported_alg`, `client_assertion_malformed` |
 | the client exists and has `jwks` or `jwks_url` (whose key set can be fetched); `kid` names one of its keys (it may be left out only when the set has one key); that key is for `alg`; and the signature verifies with it | `client_authentication_failed` |
@@ -660,6 +660,21 @@ grant_type=urn:ietf:params:oauth:grant-type:token-exchange
 &actor_token_type=urn:ietf:params:oauth:token-type:jwt
 &may_act=reviewer
 ```
+
+### Token types
+
+A JWT names its kind in the header `typ`, and one kind is not taken as another (RFC 8725 section 3.11). attenuo and its SDKs sign four: a delegation token (`attenuo+jwt`), an approval token (`attenuo-approval+jwt`), a DPoP proof (`dpop+jwt`) and a client assertion (`client-authentication+jwt`). Each place that takes a JWT an outside issuer signs refuses every one of the four that it does not expect, whoever signed it:
+
+| JWT | Header `typ` | Refused | `code` |
+| --- | --- | --- | --- |
+| `actor_token` | any other value, or none | the four, `oauth-id-jag+jwt`, `at+jwt`, `oauth-wag+jwt` | `actor_token_typ_mismatch` |
+| client assertion, of an agent or a PEP | `client-authentication+jwt`, any other value, or none | the other three of the four, `oauth-id-jag+jwt`, `at+jwt`, `oauth-wag+jwt` | `client_assertion_malformed` |
+| ID token, at `POST /token` and at `POST /approvals/{id}` | any other value, or none | every value that ends in `+jwt`, so the four too | `typ_mismatch` |
+| ID token of a [console sign-in](#console-sign-in) | any other value, or none | every value that ends in `+jwt`, so the four too | `console_login_id_token_invalid`, `detail` `typ_mismatch` |
+| ID-JAG | `oauth-id-jag+jwt` | everything else, and none | `typ_mismatch` |
+| Workload Authorization Grant | `oauth-wag+jwt` | everything else, and none (it is then read as an ID-JAG) | `typ_mismatch` |
+
+In this table a `typ` is compared as RFC 7515 section 4.1.9 says: letter case does not matter, and `application/` may stand in front. A delegation token, an approval token and a DPoP proof are checked where they are used, against exactly the `typ` above.
 
 ## Decision
 
