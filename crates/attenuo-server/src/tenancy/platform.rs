@@ -530,8 +530,7 @@ pub(crate) fn read_key(
     platform: &crate::config::Config,
     metrics: &Arc<crate::metrics::Metrics>,
 ) -> PlatformRead {
-    let config = crate::state::issuer_config(platform)
-        .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))?;
+    let config = crate::state::issuer_config(platform).map_err(|e| KeyLoadError::of_signer(&e))?;
     source.read_platform(config, metrics)
 }
 

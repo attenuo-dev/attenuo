@@ -6,7 +6,9 @@
 //! tenant directory found, loaded or refused:
 //!
 //! - a name with no row gets a `served` row (written by the leader on Postgres, by any start
-//!   on SQLite; a Postgres node that does not lead only reads);
+//!   on SQLite; a Postgres node that does not lead only reads), unless its last act, below,
+//!   retired it: then its row is missing, not new, and it is refused and gets its `retired`
+//!   row back;
 //! - a name whose row is `retired` is refused (`tenant_name_retired`, in the tenant's
 //!   `last_error`; the others load), unless `[tenancy] reuse_names` lists it with the current
 //!   confirmation, below;
@@ -127,7 +129,8 @@ pub(crate) enum NotRecorded {
     Failed(String),
 }
 
-/// Tests: a store that is too busy for the first try of each read of the guard.
+/// Tests: a store that is too busy for the first try of each read of the names, or gives no
+/// read at all.
 #[cfg(test)]
 pub(crate) mod hooks {
     use std::collections::BTreeMap;
@@ -137,9 +140,15 @@ pub(crate) mod hooks {
 
     /// How many tries were refused, by the store's address: tests run side by side.
     static BUSY: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+    /// The stores that give no read, by address.
+    static BROKEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
     fn stores() -> MutexGuard<'static, BTreeMap<usize, usize>> {
         BUSY.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn broken() -> MutexGuard<'static, Vec<usize>> {
+        BROKEN.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn key(audit: &dyn AuditStore) -> usize {
@@ -163,6 +172,45 @@ pub(crate) mod hooks {
     pub(super) fn refused(audit: &dyn AuditStore) {
         *stores().entry(key(audit)).or_default() += 1;
     }
+
+    /// From now on every read of `audit` fails, until [`mend`].
+    pub(crate) fn break_reads(audit: &dyn AuditStore) {
+        broken().push(key(audit));
+    }
+
+    /// End it.
+    pub(crate) fn mend(audit: &dyn AuditStore) {
+        broken().retain(|k| *k != key(audit));
+    }
+
+    pub(super) fn is_broken(audit: &dyn AuditStore) -> bool {
+        broken().contains(&key(audit))
+    }
+}
+
+/// A plain read of `audit` for the names, asked again when the store was only too busy.
+fn asked<R>(
+    audit: &dyn AuditStore,
+    mut f: impl FnMut() -> Result<R, AuditError>,
+) -> Result<R, AuditError> {
+    #[cfg(test)]
+    let mut busy = hooks::is_busy(audit);
+    #[cfg(not(test))]
+    let _ = audit;
+    attenuo_audit::key_step(|| {
+        #[cfg(test)]
+        if std::mem::take(&mut busy) {
+            hooks::refused(audit);
+            return Err(AuditError::Overloaded("a busy store put in by a test"));
+        }
+        #[cfg(test)]
+        if hooks::is_broken(audit) {
+            return Err(AuditError::Storage(
+                "a broken store put in by a test".into(),
+            ));
+        }
+        f()
+    })
 }
 
 /// The guard's inputs.
@@ -214,17 +262,8 @@ impl Guard<'_> {
     }
 
     /// A plain read of the guard, asked again when the store was only too busy.
-    fn read<R>(&self, mut f: impl FnMut() -> Result<R, AuditError>) -> Result<R, AuditError> {
-        #[cfg(test)]
-        let mut busy = hooks::is_busy(self.audit);
-        attenuo_audit::key_step(|| {
-            #[cfg(test)]
-            if std::mem::take(&mut busy) {
-                hooks::refused(self.audit);
-                return Err(AuditError::Overloaded("a busy store put in by a test"));
-            }
-            f()
-        })
+    fn read<R>(&self, f: impl FnMut() -> Result<R, AuditError>) -> Result<R, AuditError> {
+        asked(self.audit, f)
     }
 
     /// [`run`](Self::run), on the thread as it is.
@@ -242,10 +281,6 @@ impl Guard<'_> {
             let Ok(id) = TenantId::parse(dir.name) else {
                 continue;
             };
-            let Some(row) = rows.get(dir.name) else {
-                new.push(id);
-                continue;
-            };
             // A Postgres node that does not lead cannot read the chains, and needs no last
             // act: there a retire commits its record and its row together, and the server
             // never writes a reuse, so a row never disagrees with what the server wrote. The
@@ -256,6 +291,21 @@ impl Guard<'_> {
                 self.read(|| self.last_act(&id)).map_err(|e| {
                     format!("the records of tenant `{}` cannot be read: {e}", dir.name)
                 })?
+            };
+            let Some(row) = rows.get(dir.name) else {
+                if let LastAct::Retired(record) = last {
+                    // The row is gone and the chain says the name was retired: not a new name.
+                    // The row is put back as the retire left it, so a confirmed reuse finds it.
+                    let reason = self.retired_reason(&id, dir, &record, None)?;
+                    self.audit
+                        .tenant_names_serve(std::slice::from_ref(&id), self.now)
+                        .map_err(|e| format!("the tenant names cannot be written: {e}"))?;
+                    self.repair_retired(&id, &record)?;
+                    verdict.refused.insert(dir.name.to_owned(), reason);
+                } else {
+                    new.push(id);
+                }
+                continue;
             };
             match (row.state, last) {
                 (NameState::Served, LastAct::Retired(record)) => {
@@ -369,20 +419,9 @@ impl Guard<'_> {
         Ok(best.map_or(LastAct::None, |(_, a)| a))
     }
 
-    /// Whether the platform's records hold the `allow` of `tool` with the record id `id`.
+    /// [`twin_in`] the guard's store.
     fn twin(&self, id: &str, tool: &str) -> Result<bool, AuditError> {
-        let entry = match self.records {
-            PlatformRecords::Platform => self
-                .audit
-                .chain_entry_by_record_id(&TenantId::platform(), id)?,
-            PlatformRecords::Default => self.audit.entry_by_record_id(id)?,
-            PlatformRecords::NotReady => None,
-        };
-        Ok(entry.is_some_and(|e| {
-            e.record.tool == tool
-                && e.record.kind == RecordKind::Admin
-                && e.record.decision == Decision::Allow
-        }))
+        twin_in(self.audit, self.records, id, tool)
     }
 
     /// Retire the served row of `tenant` whose last act retired it.
@@ -391,8 +430,8 @@ impl Guard<'_> {
             Ok(()) | Err(AuditError::Tenancy { .. }) => {
                 tracing::warn!(
                     tenant = %tenant,
-                    "a served name whose last record retired it is retired (a stop between the \
-                     records and the row)"
+                    "a name whose last record retired it had no retired row and is retired (a \
+                     stop between the records and the row, or a row that is gone)"
                 );
                 Ok(())
             }
@@ -573,6 +612,26 @@ impl Guard<'_> {
             None => Err("the old chain has no signed checkpoint or anchor".into()),
         }
     }
+}
+
+/// Whether the platform's records in `audit` hold the `allow` of `tool` with the record id
+/// `id`.
+fn twin_in(
+    audit: &dyn AuditStore,
+    records: PlatformRecords,
+    id: &str,
+    tool: &str,
+) -> Result<bool, AuditError> {
+    let entry = match records {
+        PlatformRecords::Platform => audit.chain_entry_by_record_id(&TenantId::platform(), id)?,
+        PlatformRecords::Default => audit.entry_by_record_id(id)?,
+        PlatformRecords::NotReady => None,
+    };
+    Ok(entry.is_some_and(|e| {
+        e.record.tool == tool
+            && e.record.kind == RecordKind::Admin
+            && e.record.decision == Decision::Allow
+    }))
 }
 
 /// What a confirmation for `dir` binds beside the counts: the retire its row names and the
@@ -797,9 +856,12 @@ pub(super) fn own_keys_of(
     .map(|k| k.checkpoint_keys.clone())
     .map_err(|e| crate::tenancy::imports::KeysUnread {
         why: e.code().to_owned(),
-        // The key is in Vault, and the config says where: what Vault answered may change.
-        retry: matches!(e, crate::tenancy::keys::KeyLoadError::Signer(_))
-            && source.vault_section(&spec.id).is_ok(),
+        // Vault gave no answer: what it answers next may differ. What it refused or answered
+        // stays as it is until someone changes it.
+        retry: matches!(
+            e,
+            crate::tenancy::keys::KeyLoadError::Signer { retry: true, .. }
+        ),
     })
 }
 
@@ -849,9 +911,10 @@ struct RetireBody {
 /// name retired already; `400 invalid_request` for a body that is not `{"reason"}` with a
 /// reason of 1 to 500 characters with no control or invisible formatting character; `503
 /// not_leader`; `admin_action_not_audited` when a record cannot be written (nothing is
-/// retired, unless the store could not tell whether the record landed: then the name may be
-/// retired, and a `GET` of the tenants or the next reload shows it), or when the tenant's import
-/// does not agree or cannot be read (`503` then: [`crate::tenancy::imports::finish_before_record`]);
+/// retired; when the store gave no clear answer this is read back first, and only when it
+/// cannot be told may the name be retired: the answer says so, the tenant is dropped, and a
+/// tenants reload reads the name again), or when the tenant's import does not agree or cannot
+/// be read (`503` then: [`crate::tenancy::imports::finish_before_record`]);
 /// `500 tenant_names_unavailable` when the row cannot be read, or cannot be written
 /// after the records (on SQLite the next start or tenants reload retires it then).
 pub(crate) async fn retire(
@@ -993,9 +1056,10 @@ fn retire_under_lock(
     let refused =
         |e: AuditError| crate::routes::not_audited(TOOL_TENANT_RETIRED, &ApiError::from(e));
     // A follow-up `deny` in a chain that may hold an `allow` of a retire that did not
-    // happen, best effort.
+    // happen, best effort: whether it was written.
     let follow_up = |audit: &attenuo_audit::TenantScoped<dyn AuditStore>| {
-        if let Err(also) = append(audit, record(Decision::Deny, NOT_RETIRED)) {
+        let written = append(audit, record(Decision::Deny, NOT_RETIRED));
+        if let Err(also) = &written {
             tracing::error!(
                 tenant = %tenant,
                 chain = %audit.tenant(),
@@ -1003,6 +1067,7 @@ fn retire_under_lock(
                 "the follow-up deny of a retire not made was not audited"
             );
         }
+        written.is_ok()
     };
     // A leader on Postgres writes the digests in force without the tenant with the retire:
     // every takeover after it refuses the directory and drops the tenant, so digests in force
@@ -1010,81 +1075,91 @@ fn retire_under_lock(
     #[cfg(feature = "postgres")]
     let in_force = crate::cluster_status::in_force_unit(s, |d| d.drop_tenant(tenant.as_str()))
         .map_err(|why| crate::routes::not_audited(TOOL_TENANT_RETIRED, &ApiError::internal(why)))?;
+    // Nothing is left to record from memory for the digests in force. Said wherever they were
+    // not touched, and after a change unit however it ended: its digests and its row are in
+    // the store together or not at all, so what is there agrees with the row.
+    #[cfg(feature = "postgres")]
+    let in_force_settled = |u: Option<crate::cluster_status::InForceUnit<'_>>| {
+        if let Some(u) = u {
+            u.write.done();
+        }
+    };
     // The tenant's own chain first: its history ends with the retire.
     let tenant_chain = s.stores_of(tenant.clone()).audit;
     if let Err(e) = append(
         &tenant_chain,
         record(Decision::Allow, crate::routes::REASON_ADMIN_ACTION),
     ) {
+        #[cfg(feature = "postgres")]
+        in_force_settled(in_force);
         if e.may_be_in_log() {
             follow_up(&tenant_chain);
         }
         return Err(refused(e));
     }
     let id_text = id.to_string();
+    let allow = || record(Decision::Allow, crate::routes::REASON_ADMIN_ACTION);
     // On Postgres: the platform chain's record and the row in one change unit.
     #[cfg(feature = "postgres")]
     if let (Some(store), true) = (
         s.leadership.cluster_store(),
         platform.tenant().is_platform(),
     ) {
-        let unit = || -> Result<(), AuditError> {
-            let change = store.begin_change_in(platform.tenant())?;
-            if let Some(u) = &in_force {
-                if let Err(e) = change.record_in_force(u.epoch, &u.digests, &u.signer) {
-                    return Err(change.abandon(e).error);
-                }
-            }
-            if let Err(e) = change.retire_name(tenant, &id_text, now) {
-                return Err(change.abandon(e).error);
-            }
-            let opts = attenuo_audit::ChainOptions {
-                slack: false,
-                synced: false,
-            };
-            let allow = record(Decision::Allow, crate::routes::REASON_ADMIN_ACTION);
-            if let Err(e) = change.chain(vec![allow], opts) {
-                return Err(change.abandon(e).error);
-            }
-            change.commit().map_err(|f| f.error)
+        let made = retire_in_unit(store, &platform, in_force.as_ref(), tenant, allow(), now);
+        let settled = match &made {
+            Ok(()) => Settled::Retired,
+            Err(f) => settle_unit(store, f, tenant, &id_text),
         };
-        if let Err(e) = unit() {
-            follow_up(&tenant_chain);
-            if e.may_be_in_log() {
-                follow_up(&platform);
-                // The unit may have committed: the tenant is dropped as retired (fail closed),
-                // and the digests in force are recorded again from memory as `in_force` drops.
-                drop_retired(s, tenant);
-            } else if let Some(u) = in_force {
-                u.write.done();
-            }
-            if matches!(&e, AuditError::Tenancy { code, .. } if *code == NAME_RETIRED) {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "tenant_name_retired",
-                    "the name is retired already; nothing changed",
-                ));
-            }
-            return Err(refused(e));
+        if settled == Settled::Retired {
+            drop_retired(s, tenant);
+            crate::cluster_status::forget_kept(s, tenant.as_str());
+            in_force_settled(in_force);
+            return Ok(id_text);
         }
-        drop_retired(s, tenant);
-        crate::cluster_status::forget_kept(s, tenant.as_str());
-        if let Some(u) = in_force {
-            u.write.done();
-        }
-        return Ok(id_text);
-    }
-    // The record, then the rows.
-    if let Err(e) = append(
-        &platform,
-        record(Decision::Allow, crate::routes::REASON_ADMIN_ACTION),
-    ) {
-        follow_up(&tenant_chain);
-        if e.may_be_in_log() {
-            follow_up(&platform);
+        if settled == Settled::Unknown {
+            // The tenant is dropped as retired (fail closed), under the in-force lock.
             drop_retired(s, tenant);
         }
-        return Err(refused(e));
+        in_force_settled(in_force);
+        follow_up(&tenant_chain);
+        let Err(attenuo_audit::ChangeFailed { error, .. }) = made else {
+            return Err(names_unavailable());
+        };
+        if error.may_be_in_log() {
+            follow_up(&platform);
+        }
+        if matches!(&error, AuditError::Tenancy { code, .. } if *code == NAME_RETIRED) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "tenant_name_retired",
+                "the name is retired already; nothing changed",
+            ));
+        }
+        return Err(match settled {
+            Settled::Unknown => not_confirmed(refused(error)),
+            _ => refused(error),
+        });
+    }
+    // The record, then the rows.
+    if let Err(e) = append(&platform, allow()) {
+        let settled = settle_record(s, &e, &id_text);
+        if settled != Settled::Retired {
+            let mut wrote = follow_up(&tenant_chain);
+            if e.may_be_in_log() {
+                wrote |= follow_up(&platform);
+            }
+            // On SQLite a commit that failed at its sync may come back when the file is next
+            // recovered, until another commit is made after it: with no `deny` written, the
+            // record looked for and not found may still be there after a restart.
+            if settled == Settled::Served && (wrote || !e.may_be_in_log()) {
+                #[cfg(feature = "postgres")]
+                in_force_settled(in_force);
+                return Err(refused(e));
+            }
+            // Fail closed.
+            drop_retired(s, tenant);
+            return Err(not_confirmed(refused(e)));
+        }
     }
     // Both records are written: the name is retired. Elsewhere than in a leader's change
     // unit (SQLite; Postgres before the store is enabled for tenancy) the digests in force,
@@ -1103,6 +1178,142 @@ fn retire_under_lock(
         return Err(names_unavailable());
     }
     Ok(id_text)
+}
+
+/// What a retire whose write answered with an error came to, read back before anything is
+/// answered or dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// The name is retired by this retire's record.
+    Retired,
+    /// The name is served as before.
+    Served,
+    /// It could not be told.
+    Unknown,
+}
+
+/// The change unit of a retire on a Postgres leader: the digests in force without the tenant,
+/// the row with the export cursors, and the platform chain's record `allow`, together.
+#[cfg(feature = "postgres")]
+fn retire_in_unit(
+    store: &attenuo_audit::ClusterStore,
+    platform: &attenuo_audit::TenantScoped<dyn AuditStore>,
+    in_force: Option<&crate::cluster_status::InForceUnit<'_>>,
+    tenant: &TenantId,
+    allow: attenuo_core::DecisionRecord,
+    now: OffsetDateTime,
+) -> Result<(), attenuo_audit::ChangeFailed> {
+    let not_begun = |error| attenuo_audit::ChangeFailed {
+        error,
+        applied: false,
+        not_replicated: false,
+    };
+    let id = allow.id.to_string();
+    let change = store
+        .begin_change_in(platform.tenant())
+        .map_err(not_begun)?;
+    if let Some(u) = in_force {
+        if let Err(e) = change.record_in_force(u.epoch, &u.digests, &u.signer) {
+            return Err(change.abandon(e));
+        }
+    }
+    if let Err(e) = change.retire_name(tenant, &id, now) {
+        return Err(change.abandon(e));
+    }
+    let opts = attenuo_audit::ChainOptions {
+        slack: false,
+        synced: false,
+    };
+    if let Err(e) = change.chain(vec![allow], opts) {
+        return Err(change.abandon(e));
+    }
+    change.commit()
+}
+
+/// What [`retire_in_unit`] came to when it answered `failed`. A record found in the log says
+/// it committed, with the row. With no record found the commit may still land: the row is read
+/// under its lock, which waits for that transaction to end
+/// ([`attenuo_audit::ClusterStore::name_settled`]). A commit that may be lost at a failover
+/// ([`attenuo_audit::ChangeFailed::not_replicated`]) stays unknown: a read on the primary says
+/// nothing of the standby.
+#[cfg(feature = "postgres")]
+fn settle_unit(
+    store: &attenuo_audit::ClusterStore,
+    failed: &attenuo_audit::ChangeFailed,
+    tenant: &TenantId,
+    record: &str,
+) -> Settled {
+    if failed.not_replicated {
+        return Settled::Unknown;
+    }
+    match failed.error {
+        AuditError::OutcomeUnknown { found: true } => Settled::Retired,
+        AuditError::OutcomeUnknown { found: false } => {
+            match attenuo_audit::key_step(|| store.name_settled(tenant)) {
+                Ok(Some((NameState::Served, _))) => Settled::Served,
+                Ok(Some((NameState::Retired, Some(by)))) if by == record => Settled::Retired,
+                Ok(row) => {
+                    tracing::error!(
+                        tenant = %tenant,
+                        row = ?row,
+                        "retire: the name's row is not one this retire left or found"
+                    );
+                    Settled::Unknown
+                }
+                Err(e) => {
+                    tracing::error!(
+                        tenant = %tenant,
+                        error = %e,
+                        "retire: its commit gave no answer and the name's row cannot be read"
+                    );
+                    Settled::Unknown
+                }
+            }
+        }
+        _ => Settled::Served,
+    }
+}
+
+/// What a retire whose records and row are written one by one came to when the append of its
+/// platform record failed with `e`. The row is not written yet, so it says nothing: the
+/// platform's record is looked up by its id, as the guard looks for a record's twin. On
+/// Postgres a record not found may still land, and one found may be lost at a failover:
+/// unknown.
+fn settle_record(s: &AppState, e: &AuditError, id: &str) -> Settled {
+    let AuditError::OutcomeUnknown { found } = e else {
+        return Settled::Served;
+    };
+    if writes_of(s) != Writes::Sqlite {
+        return Settled::Unknown;
+    }
+    if *found {
+        return Settled::Retired;
+    }
+    let audit = &**s.unscoped_audit();
+    let twin = asked(audit, || {
+        twin_in(audit, records_of(s), id, TOOL_TENANT_RETIRED)
+    });
+    match twin {
+        Ok(true) => Settled::Retired,
+        Ok(false) => Settled::Served,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                record = id,
+                "retire: its commit gave no answer and its record cannot be looked up"
+            );
+            Settled::Unknown
+        }
+    }
+}
+
+/// `refused`, with the text of a retire that could not be settled ([`Settled::Unknown`]).
+fn not_confirmed(mut refused: ApiError) -> ApiError {
+    refused.detail = "the store did not confirm the retire, so the name may be retired; the \
+         tenant is not served until that is known. Run a tenants reload (POST \
+         /admin/tenants/reload): it reads the name again"
+        .to_owned();
+    refused
 }
 
 /// After a retire: `tenant` keeps nothing it had, as a tenants reload that refuses its

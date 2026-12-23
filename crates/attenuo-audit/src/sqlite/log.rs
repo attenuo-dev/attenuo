@@ -525,6 +525,9 @@ pub(super) struct Inner {
     /// Tests: how the next append's `COMMIT` fails ([`SqliteAudit::fail_next_commit`]).
     #[cfg(any(test, feature = "testing"))]
     commit_fault: Mutex<Option<CommitFault>>,
+    /// Tests: how many commits of appends go by before `commit_fault` is used.
+    #[cfg(any(test, feature = "testing"))]
+    commits_to_skip: Mutex<usize>,
     /// Tests: how the next prune's `COMMIT` fails ([`SqliteAudit::fail_next_prune_commit`]).
     #[cfg(any(test, feature = "testing"))]
     prune_commit_fault: Mutex<Option<CommitFault>>,
@@ -1650,6 +1653,15 @@ impl Inner {
     /// Tests: the fault the next `COMMIT` is to have, once.
     #[cfg(any(test, feature = "testing"))]
     fn take_commit_fault(&self) -> Option<CommitFault> {
+        let mut skip = self
+            .commits_to_skip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *skip > 0 {
+            *skip -= 1;
+            return None;
+        }
+        drop(skip);
         self.commit_fault
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2137,6 +2149,8 @@ impl SqliteAudit {
                 prune_signed_hook: Mutex::new(None),
                 #[cfg(any(test, feature = "testing"))]
                 commit_fault: Mutex::new(None),
+                #[cfg(any(test, feature = "testing"))]
+                commits_to_skip: Mutex::new(0),
                 #[cfg(any(test, feature = "testing"))]
                 prune_commit_fault: Mutex::new(None),
                 #[cfg(any(test, feature = "testing"))]
@@ -3443,6 +3457,14 @@ impl SqliteAudit {
         self.inner
             .lookup_fails
             .store(!lookup_answers, Ordering::Release);
+    }
+
+    /// Tests: [`fail_next_commit`](Self::fail_next_commit) for the append after the next
+    /// `skip` ones.
+    #[doc(hidden)]
+    pub fn fail_commit_after(&self, skip: usize, fault: CommitFault, lookup_answers: bool) {
+        self.fail_next_commit(fault, lookup_answers);
+        *self.inner.commits_to_skip.lock().unwrap() = skip;
     }
 
     /// Tests: wait until the single-writer latch's marker is written (or could not be), if

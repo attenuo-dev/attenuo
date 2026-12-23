@@ -202,3 +202,62 @@ fn the_runtime_role_never_serves_a_retired_name_again() {
     let standby = PostgresAudit::open(&runtime, &crate::cluster::Bare::pinned(7)).unwrap();
     assert_eq!(standby.tenant_names().unwrap().len(), 1);
 }
+
+/// [`ClusterStore::name_settled`] waits for a transaction that is changing the name's row, and
+/// answers what it left: the retire that lands while it waits, or the row as it was when that
+/// transaction ends without it. A wait past the lock timeout is an error, never the old row.
+#[test]
+fn a_name_is_settled_only_once_its_change_has_ended() {
+    const TEST: &str = "a_name_is_settled_only_once_its_change_has_ended";
+    let Some(db) = Bare::new(TEST) else {
+        return;
+    };
+    if !roles_ready(TEST, &db.config) {
+        return;
+    }
+    let mut runtime = db.config.clone();
+    runtime.session_role = Some("attenuo_runtime".into());
+    let mut lease = db.lease("a", 30_000, 1_000, 1_000);
+    assert_eq!(lease.tick().unwrap(), leader(1));
+    let audit = PostgresAudit::open(&runtime, &lease.fence()).unwrap();
+    let store = ClusterStore::open(&runtime, &lease.fence(), lease.node_id()).unwrap();
+    let a = tenant("acme");
+    assert_eq!(store.name_settled(&a).unwrap(), None);
+    audit
+        .tenant_names_serve(std::slice::from_ref(&a), t0())
+        .unwrap();
+    assert_eq!(
+        store.name_settled(&a).unwrap(),
+        Some((NameState::Served, None))
+    );
+    let mut hasty = runtime.clone();
+    hasty.lock_timeout = std::time::Duration::from_millis(300);
+    let hasty = ClusterStore::open(&hasty, &lease.fence(), lease.node_id()).unwrap();
+
+    let change = "UPDATE tenant_names SET state = 'retired', record_id = 'r-1' \
+                  WHERE tenant = 'acme'";
+    let settle_during = |lands: bool| {
+        std::thread::scope(|threads| {
+            let out = db.admin.with_raw_tx(|tx| {
+                tx.batch(change)?;
+                hasty.name_settled(&a).expect_err("the row is held");
+                let waits = threads.spawn(|| store.name_settled(&a));
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                assert!(!waits.is_finished(), "it waits for the change to end");
+                if lands {
+                    Ok(waits)
+                } else {
+                    tx.batch("ROLLBACK; BEGIN")?;
+                    Ok(waits)
+                }
+            });
+            out.unwrap().join().unwrap().unwrap()
+        })
+    };
+    assert_eq!(settle_during(false), Some((NameState::Served, None)));
+    assert_eq!(
+        settle_during(true),
+        Some((NameState::Retired, Some("r-1".into())))
+    );
+    assert_eq!(name_row(&db, "acme").0, "retired");
+}

@@ -1503,6 +1503,16 @@ mod tests {
     }
 
     use super::*;
+
+    /// The list the tenant import's and the enable command's errors are escaped with
+    /// (`attenuo_core::display_text`) holds every character of this one, so no text of theirs
+    /// shows what the CLI hides elsewhere.
+    #[test]
+    fn the_shared_list_of_invisible_characters_holds_this_one() {
+        for c in ('\0'..=char::MAX).filter(|c| is_hidden_format(*c)) {
+            assert!(attenuo_core::display_text::is_invisible(c), "{c:?}");
+        }
+    }
     use attenuo_core::{AgentId, LeaseId, OriginatingUser};
     use serde_json::json;
     use time::macros::datetime;

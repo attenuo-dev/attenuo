@@ -271,13 +271,18 @@ fn budget_keys_text(keys: &std::collections::BTreeMap<String, String>) -> String
     keys.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
 }
 
+/// The text of [`not_replicated`].
+const NOT_REPLICATED: &str = "the commit came with a warning from Postgres (a commit not \
+     replicated to a synchronous standby gets one): it is in the primary, but may be lost at a \
+     failover, so its outcome is not known";
+
 pub(crate) fn not_replicated() -> AuditError {
-    AuditError::Storage(
-        "the commit came with a warning from Postgres (a commit not replicated to a \
-         synchronous standby gets one): it is in the primary, but may be lost at a failover, so \
-         its outcome is not known"
-            .into(),
-    )
+    AuditError::Storage(NOT_REPLICATED.into())
+}
+
+/// Whether `e` is [`not_replicated`].
+pub(crate) fn is_not_replicated(e: &AuditError) -> bool {
+    matches!(e, AuditError::Storage(why) if why == NOT_REPLICATED)
 }
 
 /// How many times a method is run again after a deadlock or a serialization failure.
@@ -1074,22 +1079,29 @@ pub(crate) fn busy_as(e: AuditError, why: &'static str) -> AuditError {
     e
 }
 
-/// `e`, or [`AuditError::Overloaded`] with `why` when it ended a statement that does nothing
-/// but wait for one lock: the lock not granted within `lock_timeout` (`55P03`), or the
-/// statement's `statement_timeout` (`57014`) reached first. The two are 5 s each by default,
-/// and the statement's timer starts first, so with the defaults a wait usually ends as
-/// `57014`. Only for such a statement: elsewhere `57014` is a slow statement, a fault.
-pub(crate) fn busy_on_wait(e: AuditError, why: &'static str) -> AuditError {
-    let AuditError::Database(db) = &e else {
-        return e;
+/// Whether `e` ended a statement that does nothing but wait for one lock because the lock was
+/// not granted in time: within `lock_timeout` (`55P03`), or the statement's `statement_timeout`
+/// (`57014`) reached first. The two are 5 s each by default, and the statement's timer starts
+/// first, so with the defaults a wait usually ends as `57014`. Only for such a statement:
+/// elsewhere `57014` is a slow statement, a fault.
+pub(crate) fn waited_out(e: &AuditError) -> bool {
+    let AuditError::Database(db) = e else {
+        return false;
     };
-    if db.downcast_ref::<ServerError>().is_some_and(|s| {
+    db.downcast_ref::<ServerError>().is_some_and(|s| {
         s.code() == SqlState::LOCK_NOT_AVAILABLE.code()
             || s.code() == SqlState::QUERY_CANCELED.code()
-    }) {
-        return AuditError::Overloaded(why);
+    })
+}
+
+/// `e`, or [`AuditError::Overloaded`] with `why` when a statement waited for its lock in vain
+/// ([`waited_out`]).
+pub(crate) fn busy_on_wait(e: AuditError, why: &'static str) -> AuditError {
+    if waited_out(&e) {
+        AuditError::Overloaded(why)
+    } else {
+        e
     }
-    e
 }
 
 /// A short random wait before attempt `attempt` (1-based) is run again: 5 to 25 ms times the

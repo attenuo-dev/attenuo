@@ -466,7 +466,8 @@ impl AuditTenancy for PostgresAudit {
 ///
 /// [`EnableCommandError::Refused`], with nothing written: `schema_not_current`, `in_use`
 /// (a node's lease is in the future by the database's clock, or another session holds the
-/// migration's lock), `import_pending`, `tenant_rows`, `chain_broken`, and the refusals of
+/// migration's lock, or still holds the cluster's digests in force or its lease row when the
+/// wait for them times out), `import_pending`, `tenant_rows`, `chain_broken`, and the refusals of
 /// [`judge`](crate::enable::judge), and `operator_invalid`;
 /// [`EnableCommandError::NotConfirmed`] when the commit's outcome is not known;
 /// [`EnableCommandError::Failed`] for a config this crate refuses, a connection that fails,
@@ -511,15 +512,15 @@ pub fn enable_tenancy(
         // granted and sees every row committed before it. The newest row the mark names is
         // then the newest there is until the commit (a dry run writes nothing and takes no
         // lock, which a read-only transaction may not).
-        let lock = if ask.dry_run {
-            ""
-        } else {
-            " LOCK TABLE cluster_in_force IN SHARE MODE;"
-        };
-        let begin = format!("{mode}{}{lock}", Scope::Platform.settings_sql()?);
+        let begin = format!("{mode}{}", Scope::Platform.settings_sql()?);
         tx.batch(&begin)?;
         tx.open = true;
         let out = (|| -> Result<Option<EnableReport>, EnableCommandError> {
+            if !ask.dry_run {
+                // A statement of its own, so that its timeout is the wait for this lock.
+                tx.batch("LOCK TABLE cluster_in_force IN SHARE MODE")
+                    .map_err(still_held)?;
+            }
             let now: i32 = get(&tx.query_one("SELECT pg_backend_pid()", &[])?, 0)?;
             if now != holder {
                 return Err(session_moved());
@@ -604,6 +605,21 @@ fn in_use() -> EnableCommandError {
     )
 }
 
+/// What an operator reads when the wait for the lock on the cluster's digests in force or on its
+/// lease ended with the lock still held ([`super::waited_out`]).
+pub(super) const STILL_HELD: &str =
+    "another session still holds the cluster's digests or its lease: stop every node first, then \
+     run the command again; nothing was changed";
+
+/// `e`, the failure of a statement that waits for one lock: `in_use` when the wait timed out.
+fn still_held(e: AuditError) -> EnableCommandError {
+    if super::waited_out(&e) {
+        EnableCommandError::refused(REFUSED_IN_USE, STILL_HELD)
+    } else {
+        e.into()
+    }
+}
+
 /// The advisory lock id the migration and this command hold, for a test that holds it.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
@@ -645,7 +661,7 @@ fn checks(tx: &mut Tx<'_>, lock: bool) -> Result<(), EnableCommandError> {
     let row = match tx.query_one(lease, &[]) {
         Ok(row) => row,
         Err(e) if super::retryable(&e) => return Err(in_use()),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(still_held(e)),
     };
     let held: bool = get(&row, 0)?;
     if held {

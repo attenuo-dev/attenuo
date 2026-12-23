@@ -241,7 +241,9 @@ fn not_in_force(
 ///
 /// `500 tenants_directory_unreadable` when the directory cannot be read at all,
 /// `admin_action_not_audited` when the record cannot be written, and
-/// `503 cluster_in_force_unrecorded` when the digests in force cannot: nothing changes.
+/// `503 cluster_in_force_unrecorded` when the digests in force cannot: nothing of the reload
+/// comes into force. A tenant held on the way, because its import no longer agrees or cannot be
+/// read, stays held.
 pub(crate) async fn reload_tenants(
     State(state): State<Arc<AppState>>,
     Extension(who): Extension<AdminIdentity>,

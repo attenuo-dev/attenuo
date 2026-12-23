@@ -57,8 +57,8 @@
 
 use std::sync::Arc;
 
+use attenuo_core::display_text::is_invisible;
 use attenuo_core::{Decision, TenantId};
-use attenuo_token::subject::is_invisible;
 use axum::extract::State;
 use axum::{Extension, Json};
 use serde::Deserialize;

@@ -287,27 +287,69 @@ fn the_marker_of_a_tenant_is_found_by_its_key() {
     assert_eq!(marker_in(&markers, &TenantId::parse("beta").unwrap()), None);
 }
 
-/// A refusal's detail carries the source's text escaped and cut: no control character (a
-/// line break, an escape sequence) reaches a terminal or a log, and no detail is longer than
-/// its bound, whatever the source holds.
+/// No text of a refusal or an error acts on a terminal, hides or reorders what it says, or goes
+/// on without end, whatever the source, the target or the database put in it; the error kept
+/// inside is as it was.
 #[cfg(feature = "postgres")]
 #[test]
 fn a_refusal_detail_is_escaped_and_bounded() {
-    let hostile = format!("kid\n\u{1b}[31mred\r{}", "x".repeat(20_000));
-    let e = command::TenantImportError::refused(command::codes::KEYS_MISSING, hostile.clone());
-    let shown = e.to_string();
-    assert!(!shown.chars().any(char::is_control), "{shown:?}");
-    assert!(shown.contains("kid\\n\\u{1b}[31mred\\r"), "{shown:?}");
-    assert!(
-        shown.chars().count() < command::DETAIL_MAX + 64,
-        "{}",
-        shown.len()
+    use command::TenantImportError as E;
+    // At the cut: 2-byte characters, so a cut at a byte would be inside one.
+    let hostile = format!(
+        "kid\n\u{1b}[31mred\r \u{202e}desrever\u{2066} \u{2028}\u{200b}{}",
+        "\u{e9}".repeat(20_000)
     );
-    assert!(shown.ends_with("[cut]"));
+    let bounded = |shown: &str| {
+        let hidden = |c: char| c.is_control() || attenuo_core::display_text::is_invisible(c);
+        assert!(!shown.chars().any(hidden), "{shown:?}");
+        assert!(
+            shown.contains(
+                "kid\\n\\u{1b}[31mred\\r \\u{202e}desrever\\u{2066} \\u{2028}\\u{200b}\u{e9}"
+            ),
+            "{shown:?}"
+        );
+        assert!(
+            shown.chars().count() < crate::enable::DETAIL_MAX + 64,
+            "{}",
+            shown.len()
+        );
+        assert!(shown.ends_with("\u{e9} [cut]"));
+    };
+    let store = || AuditError::Storage(hostile.clone());
     // A refusal of the source's reader is bounded the same way.
-    let e = command::TenantImportError::from(crate::postgres::import::ImportError::Refused {
+    let read = crate::postgres::import::ImportError::Refused {
         code: "bad_value",
-        detail: hostile,
-    });
-    assert!(!e.to_string().chars().any(char::is_control));
+        detail: hostile.clone(),
+    };
+    for e in [
+        E::refused(command::codes::KEYS_MISSING, hostile.clone()),
+        E::from(read),
+        E::Failed(store()),
+        E::NotConfirmed(hostile.clone()),
+        E::Error(store()),
+    ] {
+        bounded(&e.to_string());
+        if let E::Failed(inner) | E::Error(inner) = &e {
+            assert!(inner.to_string().contains(&hostile), "the error is kept");
+        }
+    }
+    use crate::EnableCommandError as C;
+    for e in [
+        C::refused(crate::enable::REFUSED_IN_USE, hostile.clone()),
+        C::Refused {
+            code: crate::enable::REFUSED_IN_USE,
+            detail: hostile.clone(),
+        },
+        C::from(AuditError::Tenancy {
+            code: crate::enable::REFUSED_TENANT_ROWS,
+            detail: hostile.clone(),
+        }),
+        C::NotConfirmed(hostile.clone()),
+        C::Failed(store()),
+    ] {
+        bounded(&e.to_string());
+        if let C::Failed(inner) = &e {
+            assert!(inner.to_string().contains(&hostile), "the error is kept");
+        }
+    }
 }

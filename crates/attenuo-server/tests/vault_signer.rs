@@ -1916,6 +1916,45 @@ fn start_error_with(vault: &FakeVault, opts: &Opts) -> String {
     }
 }
 
+/// The whole text of a start that Vault did not give the key, as `{:#}` and `{:?}` show it:
+/// one message, with no cause under it.
+#[test]
+fn a_start_that_cannot_read_the_key_prints_this_text() {
+    let vault = FakeVault::start(MOUNT, KEY);
+    let dir = tempfile::tempdir().unwrap();
+    write_secret(&dir.path().join("vault-token"), &vault.token());
+    let opts = Opts::of(&vault);
+    let path = write_config(dir.path(), &fake_vault::random_token(), &opts);
+    let cfg = Config::load(&path).unwrap();
+    for (status, rest) in [
+        (503, "the backend is unavailable: HTTP 503: fake status"),
+        (
+            404,
+            "the backend's answer is not a signature: HTTP 404: fake status (no such mount or \
+             key: check mount and key)",
+        ),
+        (
+            403,
+            "the backend refused the credential or the key: HTTP 403: fake status (check the \
+             token, its policy, the mount and the key name: Vault answers 403 for any path the \
+             policy does not cover)",
+        ),
+        (
+            429,
+            "too many signatures were asked for: HTTP 429: fake status (Vault limits the rate \
+             of requests: see its rate limit quotas)",
+        ),
+    ] {
+        vault.set_mode(Mode::Status(status));
+        let e = attenuo_server::build(&cfg).err().expect("no start");
+        let want = format!("[issuer.vault] reading the key {MOUNT}/{KEY}: vault signer: {rest}");
+        assert_eq!(format!("{e:#}"), want, "{status}");
+        let debug = format!("{e:?}");
+        let shown = debug.split("\n\nStack backtrace").next().unwrap();
+        assert_eq!(shown, want, "{status}");
+    }
+}
+
 #[test]
 fn startup_refuses_what_it_cannot_serve() {
     let vault = FakeVault::start(MOUNT, KEY);

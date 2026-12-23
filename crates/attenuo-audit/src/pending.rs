@@ -255,6 +255,11 @@ pub struct ChangeFailed {
     /// leases of the user may be active ([`AuditError::Sealing`]): the caller revokes again.
     /// Otherwise nothing of the unit is in the store.
     pub applied: bool,
+    /// The commit came with a warning of the database that it may not have reached a
+    /// synchronous standby (Postgres): the change and its records are in the primary, and a
+    /// failover may lose them together. `error` is [`AuditError::OutcomeUnknown`] then, as for
+    /// a commit whose answer was lost, but nothing read on the primary settles this one.
+    pub not_replicated: bool,
 }
 
 impl std::fmt::Display for ChangeFailed {
@@ -880,6 +885,7 @@ impl ChangeUnit for TwoStepUnit<'_> {
         ChangeFailed {
             error,
             applied: self.applied.get(),
+            not_replicated: false,
         }
     }
 }

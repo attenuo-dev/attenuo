@@ -1181,8 +1181,11 @@ fn check_sections(
                  [[actor_trust]] entry"
             );
         }
-        let (_clients, _) =
+        let (_clients, warnings) =
             crate::clientauth::ClientRules::from_config(&c).check(&c.agents, &c.peps, cx.now)?;
+        for warning in warnings {
+            tracing::warn!(tenant = %id, "{warning}");
+        }
         #[cfg(test)]
         CHECKED_SOURCES.with(|s| {
             s.borrow_mut().extend(

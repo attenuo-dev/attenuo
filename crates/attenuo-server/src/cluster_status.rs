@@ -416,10 +416,10 @@ pub(crate) fn tenant_keys_digest(
             | KeyLoadError::Import(_, held)
             | KeyLoadError::Chain(_, held),
         ) => held.read_digest().unwrap_or(NOKEY).to_owned(),
-        Err(KeyLoadError::File(..) | KeyLoadError::Signer(_)) if !has_key(source, name) => {
+        Err(KeyLoadError::File(..) | KeyLoadError::Signer { .. }) if !has_key(source, name) => {
             NOKEY.to_owned()
         }
-        Err(KeyLoadError::File(..) | KeyLoadError::Signer(_)) => UNREADABLE.to_owned(),
+        Err(KeyLoadError::File(..) | KeyLoadError::Signer { .. }) => UNREADABLE.to_owned(),
         // Keys refused as another's: none of them is in force.
         Err(KeyLoadError::Shared(_)) => NOKEY.to_owned(),
         // Only for a tenant with a kept digest, which stands for it ([`settle_keys`]).
@@ -3620,7 +3620,7 @@ mod tests {
             },
             String::new(),
         );
-        let late = KeyLoadError::Signer("not read in time".into());
+        let late = KeyLoadError::signer("not read in time".into());
         for e in [unreadable, late] {
             assert_eq!(
                 tenant_keys_digest(&files, "acme", &TenantKeys::for_tests(Err(e))),
@@ -3689,7 +3689,7 @@ mod tests {
         };
         assert_eq!(from_vault(&k1), keys_digest(&k1));
         assert_ne!(from_vault(&k1), from_vault(&k2));
-        let failed = || KeyLoadError::Signer("Vault did not answer".into());
+        let failed = || KeyLoadError::signer("Vault did not answer".into());
         assert_eq!(
             tenant_keys_digest(&vault, "acme", &TenantKeys::for_tests(Err(failed()))),
             UNREADABLE

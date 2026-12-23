@@ -150,7 +150,14 @@ pub enum KeyLoadError {
     /// under `<keys>`, never what is in it.
     File(KeyFileError, String),
     /// The Vault key cannot be used, or the tenant has no pin (`keys_signer_failed`).
-    Signer(String),
+    Signer {
+        /// Why, for people.
+        shown: String,
+        /// The same read may work later with nothing changed: Vault did not answer, not in
+        /// time, or limits the rate (`external_signer::may_pass`). Not so for what
+        /// Vault refused or answered, or what the config or a pin says.
+        retry: bool,
+    },
     /// A `kid` of the tenant's keys is one of the platform's or of another tenant's
     /// (`tenant_key_shared`).
     Shared(String),
@@ -247,13 +254,29 @@ impl From<&str> for Unjudged {
 }
 
 impl KeyLoadError {
+    /// [`Signer`](Self::Signer) for a cause that only a change puts right.
+    pub(crate) fn signer(shown: String) -> Self {
+        Self::Signer {
+            shown,
+            retry: false,
+        }
+    }
+
+    /// [`Signer`](Self::Signer) for `e`, the error of reading a key or of making its issuer.
+    pub(crate) fn of_signer(e: &anyhow::Error) -> Self {
+        Self::Signer {
+            shown: format!("{e:#}"),
+            retry: crate::external_signer::may_pass(e),
+        }
+    }
+
     /// The error code a keys reload answers it with.
     pub fn code(&self) -> &'static str {
         match self {
             Self::File(KeyFileError::Unreadable { .. }, _) => "key_file_unreadable",
             Self::File(KeyFileError::Invalid { .. }, _) => "key_file_invalid",
             Self::File(KeyFileError::Duplicate { .. }, _) => "key_duplicate",
-            Self::Signer(_) => "keys_signer_failed",
+            Self::Signer { .. } => "keys_signer_failed",
             Self::Shared(_) => "tenant_key_shared",
             Self::Unjudged(_) => "tenant_chain_unjudged",
             Self::NotInForce(_) => "tenant_keys_not_in_force",
@@ -266,7 +289,7 @@ impl KeyLoadError {
     /// has no routes, its keys reload among them: once the cause is gone, a tenants reload, a
     /// takeover or a start gives it its keys.
     pub(crate) fn holds(&self) -> bool {
-        !matches!(self, Self::File(..) | Self::Signer(_))
+        !matches!(self, Self::File(..) | Self::Signer { .. })
     }
 
     /// The hold of a tenant whose chain did not take `keys`: `e` is the store's answer.
@@ -298,7 +321,7 @@ impl std::fmt::Display for KeyLoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::File(_, shown)
-            | Self::Signer(shown)
+            | Self::Signer { shown, .. }
             | Self::Shared(shown)
             | Self::NotInForce(shown) => f.write_str(shown),
             Self::Unjudged(held) | Self::Import(_, held) | Self::Chain(_, held) => {
@@ -378,10 +401,10 @@ impl KeySource {
             connection,
         } = self
         else {
-            return Err(KeyLoadError::Signer("the tenants' keys are files".into()));
+            return Err(KeyLoadError::signer("the tenants' keys are files".into()));
         };
         let connection = connection.as_ref().ok_or_else(|| {
-            KeyLoadError::Signer(
+            KeyLoadError::signer(
                 "[tenancy.vault] reaches Vault with the connection settings of [issuer.vault], \
                  and the platform has no [issuer.vault]"
                     .into(),
@@ -389,7 +412,7 @@ impl KeySource {
         })?;
         let pin = if tenant.is_platform() {
             platform.as_ref().ok_or_else(|| {
-                KeyLoadError::Signer(
+                KeyLoadError::signer(
                     "[tenancy.vault.platform] is not set: the operator makes the platform \
                      chain's Vault key and pins its kids there"
                         .into(),
@@ -397,7 +420,7 @@ impl KeySource {
             })?
         } else {
             pins.get(tenant.as_str()).ok_or_else(|| {
-                KeyLoadError::Signer(format!(
+                KeyLoadError::signer(format!(
                     "[tenancy.vault.tenants.{tenant}] is not set: the platform pins the kids of \
                      each tenant's Vault key, and a tenant with no pin has no key"
                 ))
@@ -438,7 +461,7 @@ impl KeySource {
             None => {
                 let section = self.vault_section(tenant)?;
                 crate::state::external_issuer(config, &section, metrics)
-                    .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
+                    .map_err(|e| KeyLoadError::of_signer(&e))
             }
         }
     }
@@ -526,7 +549,7 @@ impl KeySource {
         Some(self.load_files(&dir, config, false).and_then(|issuer| {
             IssuerKeys::new(issuer)
                 .map(Some)
-                .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
+                .map_err(|e| KeyLoadError::of_signer(&e))
         }))
     }
 
@@ -600,7 +623,7 @@ impl KeySource {
         };
         IssuerKeys::new(issuer)
             .map(Some)
-            .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
+            .map_err(|e| KeyLoadError::of_signer(&e))
     }
 
     /// Make the platform chain's signing key and read it back: a new Ed25519 key written to
@@ -619,7 +642,7 @@ impl KeySource {
     ) -> Result<IssuerKeys, KeyLoadError> {
         let platform = TenantId::platform();
         let Some(dir) = self.dir_of(&platform) else {
-            return Err(KeyLoadError::Signer(
+            return Err(KeyLoadError::signer(
                 "the platform chain's Vault key is made by the operator and pinned in \
                  [tenancy.vault.platform]; the server makes no Vault key"
                     .into(),
@@ -657,7 +680,7 @@ impl KeySource {
             }
         }
         self.read_platform(config, metrics)?.ok_or_else(|| {
-            KeyLoadError::Signer("the platform chain's key could not be read back".into())
+            KeyLoadError::signer("the platform chain's key could not be read back".into())
         })
     }
 }
@@ -1366,7 +1389,7 @@ pub(crate) fn read_key(
     missing: Missing,
 ) -> KeyRead {
     match issuer_config(platform, spec).and_then(|ic| Ok((ic, max_ttl(platform, spec)?))) {
-        Err(e) => (String::new(), Err(KeyLoadError::Signer(format!("{e:#}")))),
+        Err(e) => (String::new(), Err(KeyLoadError::of_signer(&e))),
         Ok((ic, max_ttl)) => {
             let url = ic.issuer.clone();
             let loaded = if missing == Missing::Claim {
@@ -1377,7 +1400,7 @@ pub(crate) fn read_key(
             let keys = loaded.and_then(|issuer| {
                 IssuerKeys::new(issuer)
                     .map(|k| k.with_max_ttl(max_ttl))
-                    .map_err(|e| KeyLoadError::Signer(format!("{e:#}")))
+                    .map_err(|e| KeyLoadError::of_signer(&e))
             });
             (url, keys)
         }
@@ -1440,7 +1463,7 @@ pub(crate) fn next_keyring(
         let (issuer_url, keys) = read.remove(name).unwrap_or_else(|| {
             (
                 String::new(),
-                Err(KeyLoadError::Signer(
+                Err(KeyLoadError::signer(
                     "its key was not read before the keyring was made".into(),
                 )),
             )
@@ -1590,7 +1613,7 @@ pub(crate) fn settle(
             let e = Arc::try_unwrap(e).unwrap_or_else(|shared| {
                 shared.replaced(
                     shared.issuer_url.clone(),
-                    Err(KeyLoadError::Signer("its entry was shared".into())),
+                    Err(KeyLoadError::signer("its entry was shared".into())),
                 )
             });
             (n, e)

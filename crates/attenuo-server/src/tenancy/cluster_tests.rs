@@ -3774,6 +3774,44 @@ async fn a_retire_drops_the_kept_keys_digest_of_the_name() {
     }
 }
 
+/// A retire that did not commit keeps the kept digest, as it keeps the tenant and its digests
+/// in force: the name is still held to the keys the last leader enforced for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_that_did_not_commit_keeps_the_kept_keys_digest_of_the_name() {
+    let test = "a_retire_that_did_not_commit_keeps_the_kept_keys_digest_of_the_name";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.write_tenant("acme", "");
+    db.write_tenant("beta", "");
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(a.ready().await, Some(1));
+    let kept = in_force_on(&db).await["tenant-keys:beta"].clone();
+    db.spoil_key("beta");
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, Some(2));
+    db.write_tenant("beta", "enabled = false\n");
+    reload_tenants_on(&b).await.unwrap();
+    let kept_now = || kept_on(&b).get("tenant-keys:beta").map(|d| json!(d));
+    assert_eq!(kept_now(), Some(kept.clone()));
+    let in_force = in_force_on(&db).await;
+
+    use attenuo_audit::postgres::CommitFault::LostBeforeCommit;
+    unit_log(&b).fail_next_commit(LostBeforeCommit, true);
+    let e = retire_on(&b, "beta").await.expect_err("not committed");
+    assert_eq!(e.stable_code(), "admin_action_not_audited");
+    assert_eq!(kept_now(), Some(kept));
+    assert_eq!(in_force_on(&db).await, in_force);
+    retire_on(&b, "beta").await.expect("the next one is made");
+    assert_eq!(kept_now(), None);
+}
+
 /// [`a_retire_drops_the_kept_keys_digest_of_the_name`] on a store not enabled for tenancy (the
 /// retire's records go to the default chain), or on one enabled at the first takeover (the
 /// retire's records and row in one unit on the platform chain).
@@ -4661,6 +4699,224 @@ fn last_error_on(node: &Node, tenant: &str) -> Option<String> {
     node.state().tenants().others().entries[tenant]
         .last_error
         .clone()
+}
+
+/// The audit log whose change unit a retire on `node` commits, for its test hooks.
+fn unit_log(node: &Node) -> Arc<attenuo_audit::PostgresAudit> {
+    let store = node.state().leadership.cluster_store().unwrap();
+    Arc::clone(store.audit().unwrap())
+}
+
+/// Another session holds the row of `tenant`'s name from the moment the next commit of
+/// `node` fails until the answer is dropped.
+fn hold_the_name_after_the_commit(
+    db: &Db,
+    node: &Node,
+    tenant: &str,
+) -> std::sync::mpsc::Sender<()> {
+    let long = Duration::from_secs(60);
+    let mut patient = db.config.clone();
+    patient.idle_in_transaction_timeout = long;
+    patient.transaction_timeout = long;
+    patient.io_timeout = long;
+    let holder = PostgresLeaseStore::open(&patient, &Fence::new()).unwrap();
+    let sql = format!("SELECT state FROM tenant_names WHERE tenant = '{tenant}' FOR UPDATE");
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (holds, held) = std::sync::mpsc::channel();
+    unit_log(node).before_next_lookup(move || {
+        std::thread::spawn(move || {
+            holder
+                .with_raw_tx(|tx| {
+                    tx.value_text(&sql)?;
+                    holds.send(()).unwrap();
+                    let _ = released.recv();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        held.recv().unwrap();
+    });
+    release
+}
+
+/// What a retire whose commit failed is to come to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Comes {
+    Retired,
+    Served,
+    /// It cannot be told, and the store has it retired or not.
+    Unknown {
+        retired: bool,
+    },
+}
+
+/// `acme`'s retire on the leader `a` with its unit's commit failing as `fault`, the lookup of
+/// its record answering or not and, with `held`, the name's row held by another session until
+/// the retire answers. Then a takeover with no reload before it, by a node that finds the
+/// digests in force it computes.
+async fn retire_with_a_failed_commit(
+    fault: attenuo_audit::postgres::CommitFault,
+    lookup_answers: bool,
+    held: bool,
+    comes: Comes,
+) {
+    let case = format!("{fault:?}, lookup {lookup_answers}, held {held}");
+    let Some(db) = Db::new("retire_with_a_failed_commit").await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.write_tenant("acme", "enabled = false\n");
+    db.write_tenant("beta", "");
+    db.write_key("acme", &new_key());
+    db.write_key("beta", &new_key());
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let before = newest_in_force(&db).await;
+    let release = held.then(|| hold_the_name_after_the_commit(&db, &a, "acme"));
+    unit_log(&a).fail_next_commit(fault, lookup_answers);
+    let answer = retire_on(&a, "acme").await;
+    drop(release);
+
+    let rows = |decision: &str, chain: &str| {
+        db.count(&format!(
+            "SELECT count(*) FROM tenant_audit WHERE tenant = '{chain}' AND tool = '{}' \
+             AND decision = '{decision}'",
+            attenuo_audit::TOOL_TENANT_RETIRED
+        ))
+    };
+    let retired = comes == Comes::Retired || comes == Comes::Unknown { retired: true };
+    let state = if retired { "retired" } else { "served" };
+    assert_eq!(
+        db.count(&format!(
+            "SELECT count(*) FROM tenant_names WHERE tenant = 'acme' AND state = '{state}'"
+        )),
+        1,
+        "{case}"
+    );
+    assert_eq!(rows("allow", "platform"), i64::from(retired), "{case}");
+    assert_eq!(rows("allow", "acme"), 1, "{case}");
+    let after = newest_in_force(&db).await;
+    let named = after.digests.contains("tenant:acme");
+    assert_eq!(named, !retired, "{case}: {}", after.digests);
+    assert_eq!(after.seq, before.seq + u64::from(retired), "{case}");
+    let loaded = a.state().tenants().others().entries["acme"].spec.is_some();
+    assert_eq!(loaded, comes == Comes::Served, "{case}");
+    match comes {
+        Comes::Retired => {
+            let id = answer.expect(&case)["audit_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(
+                db.count(&format!(
+                    "SELECT count(*) FROM tenant_names WHERE tenant = 'acme' \
+                     AND record_id = '{id}'"
+                )),
+                1,
+                "{case}"
+            );
+            assert_eq!(rows("deny", "acme") + rows("deny", "platform"), 0, "{case}");
+        }
+        Comes::Served | Comes::Unknown { .. } => {
+            let e = answer.expect_err(&case);
+            assert_eq!(e.stable_code(), "admin_action_not_audited", "{case}");
+            assert_eq!(
+                e.detail.contains("Run a tenants reload"),
+                comes != Comes::Served,
+                "{case}: {}",
+                e.detail
+            );
+            assert_eq!(rows("deny", "acme"), 1, "{case}");
+        }
+    }
+
+    // The next node takes over with no reload before it.
+    a.state().leadership.pause_ticks(true);
+    drop(a);
+    db.run_out();
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert!(b.eventually_serving().await.is_some(), "{case}: b leads");
+    if retired {
+        let why = last_error_on(&b, "acme").expect(&case);
+        assert!(why.contains("tenant_name_retired"), "{case}: {why}");
+    } else {
+        assert_eq!(last_error_on(&b, "acme"), None, "{case}");
+        // A second request does it.
+        retire_on(&b, "acme").await.expect(&case);
+    }
+}
+
+/// The retire's unit is committed and its answer is lost: found by its record, or by the
+/// name's row when the record's lookup gives no answer, it is answered as any other retire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_whose_commit_answer_is_lost_is_settled_as_retired() {
+    use attenuo_audit::postgres::CommitFault::ErrorAfterCommit;
+    for lookup_answers in [true, false] {
+        retire_with_a_failed_commit(ErrorAfterCommit, lookup_answers, false, Comes::Retired).await;
+    }
+}
+
+/// The retire's unit is not committed, which the server says or the name's row does: the
+/// tenant stays as it was, its digests in force too, and a second request retires it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_that_did_not_commit_is_settled_as_served() {
+    use attenuo_audit::postgres::CommitFault::{LostBeforeCommit, ServerRefused};
+    for fault in [LostBeforeCommit, ServerRefused] {
+        retire_with_a_failed_commit(fault, true, false, Comes::Served).await;
+    }
+}
+
+/// The name's row cannot be locked in time, so the outcome is not known: the tenant is dropped
+/// and the answer says to run a tenants reload. The digests in force are left as the unit left
+/// them, so they agree with the row whether it committed or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_whose_row_cannot_be_read_is_not_settled() {
+    use attenuo_audit::postgres::CommitFault::{ErrorAfterCommit, LostBeforeCommit};
+    for (fault, retired) in [(ErrorAfterCommit, true), (LostBeforeCommit, false)] {
+        retire_with_a_failed_commit(fault, false, true, Comes::Unknown { retired }).await;
+    }
+}
+
+/// A commit that may not have reached a synchronous standby is found on the primary, but may
+/// be lost at a failover: it is not answered as made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_that_may_not_be_replicated_is_not_answered_as_made() {
+    use attenuo_audit::postgres::CommitFault::NotReplicated;
+    let retired = Comes::Unknown { retired: true };
+    retire_with_a_failed_commit(NotReplicated, true, false, retired).await;
+}
+
+/// A retire whose record the tenant's own chain does not take writes nothing for the digests
+/// in force: none changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_its_tenants_chain_refuses_records_no_digests() {
+    use attenuo_audit::postgres::CommitFault::{LostBeforeCommit, ServerRefused};
+    let test = "a_retire_its_tenants_chain_refuses_records_no_digests";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.write_tenant("acme", "enabled = false\n");
+    db.write_key("acme", &new_key());
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let before = newest_in_force(&db).await;
+    for fault in [ServerRefused, LostBeforeCommit] {
+        unit_log(&a).fail_next_tenant_commit(fault);
+        let e = retire_on(&a, "acme").await.expect_err("not written");
+        assert_eq!(e.stable_code(), "admin_action_not_audited", "{fault:?}");
+        let after = newest_in_force(&db).await;
+        assert_eq!(
+            (after.epoch, after.seq),
+            (before.epoch, before.seq),
+            "{fault:?}"
+        );
+        assert!(a.state().tenants().others().entries["acme"].spec.is_some());
+    }
+    retire_on(&a, "acme").await.expect("the next one is made");
 }
 
 /// On Postgres the leader writes the names (a node that does not lead only reads them), a

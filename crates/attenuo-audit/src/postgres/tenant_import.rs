@@ -5,7 +5,8 @@
 //! One `REPEATABLE READ` transaction in the platform scope (it reads every tenant's rows for
 //! its checks, and writes the new tenant's under that tenant's setting): the migration's
 //! advisory lock tried for the transaction (`in_use` when held), the leader lease's row
-//! locked (`in_use` while a node's lease runs), the checks of the target, the copy at the
+//! locked (`in_use` while a node's lease runs, or while another session holds the row past the
+//! timeout of the wait), the checks of the target, the copy at the
 //! leader epoch the database holds, then, read back in the same transaction, the digests,
 //! the chain's signed verify and the triggers; the marker; and the commit. A dry run rolls
 //! back there. A `COMMIT` that fails, or comes with the warning of a commit that was not
@@ -167,7 +168,13 @@ fn check_target(
             "SELECT lease_until > now() FROM cluster_lease WHERE id = 1 FOR UPDATE",
             &[],
         )
-        .map_err(failed)?,
+        .map_err(|e| {
+            if super::waited_out(&e) {
+                TenantImportError::refused(codes::IN_USE, super::enable::STILL_HELD)
+            } else {
+                failed(e)
+            }
+        })?,
         0,
     )
     .map_err(failed)?;

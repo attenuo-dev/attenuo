@@ -4,9 +4,9 @@
 
 use attenuo_audit::postgres::enable_tenancy;
 use attenuo_audit::{
-    AuditSink as _, AuditTenancy as _, EnableCommand, EnableCommandError, EnableReport, Fence,
-    LeaderConfig, LeaderLease, LeaderRole, PostgresAudit, PostgresConfig, PostgresLeaseStore,
-    TenancyMarker, TenancyState,
+    AuditError, AuditSink as _, AuditTenancy as _, EnableCommand, EnableCommandError, EnableReport,
+    Fence, LeaderConfig, LeaderLease, LeaderRole, PostgresAudit, PostgresConfig,
+    PostgresLeaseStore, TenancyMarker, TenancyState,
 };
 
 use crate::audit::{as_role, roles_ready};
@@ -371,6 +371,133 @@ fn the_command_refuses_while_the_migration_lock_is_held() {
         .text("SELECT value FROM audit_meta WHERE key = 'tenancy'")
         .unwrap();
     assert_eq!(TenancyMarker::parse(&text).unwrap().reader_before, 1);
+}
+
+/// `(lock_timeout, statement_timeout)` in milliseconds for a wait that ends as each of the two:
+/// `55P03` (the lock's timeout first), then `57014` (the statement's).
+pub(crate) const WAITS: [(u64, u64); 2] = [(300, 5_000), (5_000, 300)];
+
+/// Another session that holds the digests in force (`cluster_in_force`) or the lease's row past
+/// the wait: the command answers `in_use`, whichever of the two timeouts ends the wait, and
+/// marks nothing. Once it is free the command goes through.
+#[test]
+fn a_lock_wait_that_times_out_is_in_use() {
+    let Some(base) = base("a_lock_wait_that_times_out_is_in_use") else {
+        return;
+    };
+    for hold in [
+        "LOCK TABLE cluster_in_force IN ROW EXCLUSIVE MODE",
+        "SELECT 1 FROM cluster_lease WHERE id = 1 FOR UPDATE",
+    ] {
+        let db = Stopped::new(&base, 2);
+        let before = db.state();
+        for (lock_ms, statement_ms) in WAITS {
+            let mut config = db.config.clone();
+            config.lock_timeout = std::time::Duration::from_millis(lock_ms);
+            config.statement_timeout = std::time::Duration::from_millis(statement_ms);
+            let e = db
+                .dropper
+                .with_raw_tx(|tx| {
+                    tx.batch(hold)?;
+                    Ok(enable_tenancy(&config, &ask(false)))
+                })
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{hold}: {e}");
+            let text = e.to_string();
+            assert!(
+                text.contains("still holds") && text.contains("nothing was changed"),
+                "{hold}: {text}"
+            );
+            assert_eq!(refused(e), "in_use");
+            assert_eq!(db.state(), before, "{hold}: nothing is marked");
+        }
+        let EnableReport::Marked(_) = enable_tenancy(&db.config, &ask(false)).unwrap() else {
+            panic!("{hold}: not marked once it is free");
+        };
+    }
+}
+
+/// With the default timeouts, 5 s each, which of the two ends a wait for one lock: the
+/// statement's (`57014`), whose timer starts first. Either is answered alike above.
+#[test]
+fn with_the_default_timeouts_a_lock_wait_ends_as_the_statements() {
+    let Some(base) = base("with_the_default_timeouts_a_lock_wait_ends_as_the_statements") else {
+        return;
+    };
+    let db = Stopped::new(&base, 1);
+    assert_eq!(db.config.lock_timeout, db.config.statement_timeout);
+    // The holder's own transaction may idle for longer than the wait.
+    let long = std::time::Duration::from_secs(30);
+    let mut patient = db.config.clone();
+    patient.idle_in_transaction_timeout = long;
+    patient.transaction_timeout = long;
+    patient.io_timeout = long;
+    let holder = PostgresLeaseStore::open(&patient, &Fence::new()).unwrap();
+    let waits = |sql: &str, hold: &str| {
+        holder
+            .with_raw_tx(|tx| {
+                tx.batch(hold)?;
+                Ok(db.dropper.with_raw_tx(|other| other.batch(sql)))
+            })
+            .unwrap()
+            .unwrap_err()
+    };
+    for (sql, hold) in [
+        (
+            "LOCK TABLE cluster_in_force IN SHARE MODE",
+            "LOCK TABLE cluster_in_force IN ROW EXCLUSIVE MODE",
+        ),
+        (
+            "SELECT 1 FROM cluster_lease WHERE id = 1 FOR UPDATE",
+            "SELECT 1 FROM cluster_lease WHERE id = 1 FOR UPDATE",
+        ),
+    ] {
+        let e = waits(sql, hold);
+        let AuditError::Database(source) = &e else {
+            panic!("{sql}: {e:?}");
+        };
+        let server = source
+            .downcast_ref::<attenuo_audit::postgres::ServerError>()
+            .unwrap_or_else(|| panic!("{sql}: {e}"));
+        assert_eq!(server.code(), "57014", "{sql}: {e}");
+    }
+}
+
+/// An error of the two statements that is not a wait stays an error of the command, with the
+/// database's text in it escaped.
+#[test]
+fn another_error_of_the_command_is_not_in_use() {
+    let Some(base) = base("another_error_of_the_command_is_not_in_use") else {
+        return;
+    };
+    for table in ["cluster_in_force", "cluster_lease"] {
+        let db = Stopped::new(&base, 1);
+        db.dropper
+            .with_raw_tx(|tx| tx.batch(&format!("ALTER TABLE {table} RENAME TO away")))
+            .unwrap();
+        let e = enable_tenancy(&db.config, &ask(false)).unwrap_err();
+        assert!(matches!(e, EnableCommandError::Failed(_)), "{table}: {e:?}");
+        assert_eq!(e.exit_code(), 1);
+    }
+    let db = Stopped::new(&base, 1);
+    db.dropper
+        .with_raw_tx(|tx| {
+            tx.batch(
+                "CREATE FUNCTION planted() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN \
+                 RAISE EXCEPTION 'gone\u{1b}[2J \u{202e}wrong\u{2028}way'; END $f$; \
+                 CREATE TRIGGER planted BEFORE INSERT ON audit_meta FOR EACH ROW \
+                 WHEN (NEW.key = 'tenancy') EXECUTE FUNCTION planted();",
+            )
+        })
+        .unwrap();
+    let e = enable_tenancy(&db.config, &ask(false)).unwrap_err();
+    assert!(matches!(e, EnableCommandError::Failed(_)), "{e:?}");
+    assert!(
+        e.to_string()
+            .contains("gone\\u{1b}[2J \\u{202e}wrong\\u{2028}way"),
+        "{e}"
+    );
 }
 
 /// On a pending schema the runtime role can append the platform chain's first record before

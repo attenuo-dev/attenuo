@@ -34,7 +34,8 @@ const ALLOWED: &str = "state.rs";
 /// `tls.rs` reads the kind of a rustls error out of an `std::io::Error`; `tenancy/egress.rs`
 /// finds the egress rule's refusal in the source chain of an HTTP client's error;
 /// `tenancy/platform.rs` tells the refusal of a key another chain holds from a store fault;
-/// `user_exchange/broker.rs` finds in an HTTP client's error that the answer was not HTTP.
+/// `user_exchange/broker.rs` finds in an HTTP client's error that the answer was not HTTP;
+/// `external_signer/mod.rs` reads the kind of a key service's error.
 const ALLOWED_DOWNCASTS: &[(&str, &str)] = &[
     ("tls.rs", "i.downcast_ref::<E>()"),
     ("tenancy/egress.rs", "err.downcast_ref::<EgressRefused>()"),
@@ -43,6 +44,8 @@ const ALLOWED_DOWNCASTS: &[(&str, &str)] = &[
         "user_exchange/broker.rs",
         "e.downcast_ref::<hyper::Error>()",
     ),
+    ("external_signer/mod.rs", "e.downcast_ref::<KeyNotRead>()"),
+    ("external_signer/mod.rs", "e.downcast_ref::<TokenError>()"),
 ];
 
 // ---------------------------------------------------------------------------------------

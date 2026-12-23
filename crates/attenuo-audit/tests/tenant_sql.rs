@@ -535,9 +535,10 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
     (
         "attenuo-audit/src/postgres/names.rs",
         "platform_write_with",
-        2,
-        "the insert of a served name (`tenant_names` only) and the retire of a name, whose \
-         update of the tenant's export cursors runs in that tenant's own scope (`retire_in`)",
+        3,
+        "the insert of a served name (`tenant_names` only); the retire of a name, whose \
+         update of the tenant's export cursors runs in that tenant's own scope (`retire_in`); \
+         and the locked read of one name's row (`tenant_names` only), which is rolled back",
     ),
     (
         "attenuo-audit/src/postgres/retention.rs",

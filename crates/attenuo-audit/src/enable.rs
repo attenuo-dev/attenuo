@@ -960,21 +960,36 @@ impl EnableCommandError {
         }
     }
 
-    /// A refusal with `code`.
+    /// A refusal with `code`. The detail is one line of bounded length, as a tenant import's
+    /// ([`shown_text`]).
     pub(crate) fn refused(code: &'static str, detail: impl Into<String>) -> Self {
         Self::Refused {
             code,
-            detail: detail.into(),
+            detail: shown_text(detail.into()),
         }
     }
 }
 
+/// The longest text of a refusal or an error of this command and of the tenant import, in
+/// characters.
+pub(crate) const DETAIL_MAX: usize = 2048;
+
+/// `text` as a refusal or an error of either command shows it: one line of at most
+/// [`DETAIL_MAX`] characters ([`attenuo_core::display_text::bounded`]).
+pub(crate) fn shown_text(text: impl std::fmt::Display) -> String {
+    attenuo_core::display_text::bounded(&text.to_string(), DETAIL_MAX)
+}
+
+/// The text of a store's error can hold what the file or the database chose, so it is shown as
+/// one line of bounded length (`shown_text`); the error itself is kept as it is.
 impl std::fmt::Display for EnableCommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Refused { code, detail } => write!(f, "{code}: {detail}"),
-            Self::NotConfirmed(detail) => write!(f, "commit not confirmed: {detail}"),
-            Self::Failed(e) => write!(f, "{e}"),
+            Self::Refused { code, detail } => write!(f, "{code}: {}", shown_text(detail)),
+            Self::NotConfirmed(detail) => {
+                write!(f, "commit not confirmed: {}", shown_text(detail))
+            }
+            Self::Failed(e) => f.write_str(&shown_text(e)),
         }
     }
 }
@@ -985,7 +1000,7 @@ impl From<AuditError> for EnableCommandError {
     /// A refusal of [`judge`] or of the marker's write keeps its code; anything else fails.
     fn from(e: AuditError) -> Self {
         match e {
-            AuditError::Tenancy { code, detail } => Self::Refused { code, detail },
+            AuditError::Tenancy { code, detail } => Self::refused(code, detail),
             other => Self::Failed(other),
         }
     }

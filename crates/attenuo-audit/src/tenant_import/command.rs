@@ -47,6 +47,7 @@ use super::{TenantImportMarker, IMPORT_MARKER_DONE, IMPORT_MARKER_MAX};
 use crate::chain::ChainRef;
 use crate::chains::ChainImport;
 use crate::checkpoint::{CheckpointKeys, SignedVerifyReport};
+use crate::enable::shown_text;
 use crate::error::AuditError;
 use crate::postgres::digest::{Digester, TableDigest, Value};
 use crate::postgres::import::{ImportError, TableSpec, AUDIT, TABLES};
@@ -218,35 +219,15 @@ impl TenantImportError {
     }
 
     /// A refusal. The source is hostile and its text reaches `detail` (a key id, an id, a
-    /// decode error): every control character is escaped and the text is cut at
-    /// [`DETAIL_MAX`] characters, so a detail is one line of bounded length wherever it is
-    /// shown.
+    /// decode error): every control character and every character that does not show is
+    /// escaped and the text is cut ([`shown_text`]), so a detail is one line of bounded length
+    /// wherever it is shown.
     pub(crate) fn refused(code: &'static str, detail: impl Into<String>) -> Self {
         Self::Refused {
             code,
-            detail: bounded(&detail.into()),
+            detail: shown_text(detail.into()),
         }
     }
-}
-
-/// The longest refusal detail, in characters.
-pub(crate) const DETAIL_MAX: usize = 2048;
-
-/// `text` with each control character escaped, cut at [`DETAIL_MAX`] characters.
-fn bounded(text: &str) -> String {
-    let mut out = String::new();
-    for (n, c) in text.chars().enumerate() {
-        if n == DETAIL_MAX {
-            out.push_str(" [cut]");
-            break;
-        }
-        if c.is_control() {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// A value of the source as a detail shows it: quoted and escaped, at most 64 characters.
@@ -254,13 +235,19 @@ fn shown(value: &str) -> String {
     format!("{:?}", value.chars().take(64).collect::<String>())
 }
 
+/// The text of a store's error can hold what the source or the database chose, so it is shown as
+/// a refusal's detail is (`shown_text`); the error itself is kept as it is.
 impl std::fmt::Display for TenantImportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused { code, detail } => write!(f, "{code}: {detail}"),
-            Self::Failed(e) => write!(f, "the import failed and nothing was kept: {e}"),
-            Self::NotConfirmed(d) => write!(f, "commit not confirmed: {d}"),
-            Self::Error(e) => write!(f, "{e}"),
+            Self::Failed(e) => write!(
+                f,
+                "the import failed and nothing was kept: {}",
+                shown_text(e)
+            ),
+            Self::NotConfirmed(d) => write!(f, "commit not confirmed: {}", shown_text(d)),
+            Self::Error(e) => f.write_str(&shown_text(e)),
         }
     }
 }

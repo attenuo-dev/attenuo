@@ -22,6 +22,7 @@ use tower::ServiceExt as _;
 use crate::config::{AdminOperator, Config, ReuseName, TenancySection};
 use crate::operators::AdminRole;
 use crate::state::AppState;
+use crate::tenancy::names::hooks;
 
 /// A bearer made at run time for `who`.
 fn secret(who: &str) -> String {
@@ -836,8 +837,128 @@ async fn a_reuse_of_a_name_whose_import_does_not_agree_is_refused_alone() {
     assert!(s.serves("beta"));
 }
 
-/// A tenant's own keys that Vault does not give now may be read later; those of a broken key
-/// file, or of a Vault key the config does not pin, not.
+/// How [`Transit`] answers a request.
+#[derive(Clone)]
+pub(crate) enum Reply {
+    /// This status and body.
+    Text(u16, String),
+    /// Nothing, until the test ends.
+    Never,
+}
+
+/// A small server in Vault's place: it answers the read of a key and a signature as told.
+pub(crate) struct Transit {
+    pub(crate) address: String,
+    replies: Arc<std::sync::Mutex<(Reply, Reply)>>,
+}
+
+impl Transit {
+    pub(crate) fn start() -> Self {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let replies = Arc::new(std::sync::Mutex::new((Reply::Never, Reply::Never)));
+        let said = Arc::clone(&replies);
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { break };
+                let mut reader = std::io::BufReader::new(conn.try_clone().unwrap());
+                let (mut first, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(n) = lower.strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    if first.is_empty() {
+                        first = line;
+                    }
+                }
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                let (key, sign) = said.lock().unwrap().clone();
+                match if first.starts_with("GET") { key } else { sign } {
+                    Reply::Text(status, text) => {
+                        let _ = write!(
+                            conn,
+                            "HTTP/1.1 {status} Told\r\ncontent-type: application/json\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n{text}",
+                            text.len()
+                        );
+                    }
+                    Reply::Never => kept.push(conn),
+                }
+            }
+        });
+        Self { address, replies }
+    }
+
+    /// Answer the read of the key with `key` and a signature with `sign` from now on.
+    pub(crate) fn say(&self, key: Reply, sign: Reply) {
+        *self.replies.lock().unwrap() = (key, sign);
+    }
+
+    /// Vault's answer to the read of a key of type `kind` whose one version is `issuer`'s.
+    pub(crate) fn listing(issuer: &attenuo_token::Issuer, kind: &str) -> Reply {
+        use base64::Engine as _;
+        let raw = issuer.detached_signer().public_key();
+        let public = base64::engine::general_purpose::STANDARD.encode(raw);
+        Reply::Text(
+            200,
+            json!({"data": {"type": kind, "derived": false, "latest_version": 1,
+                "keys": {"1": {"public_key": public}}}})
+            .to_string(),
+        )
+    }
+
+    /// `config` with the tenants' keys at this server, `tenant`'s pinned to `kid`, the token
+    /// in a file of `root`. One try of 500 ms for each request.
+    pub(crate) fn config(
+        &self,
+        config: &Config,
+        root: &std::path::Path,
+        tenant: &str,
+        kid: &str,
+    ) -> Config {
+        let token = root.join("vault-token");
+        std::fs::write(&token, secret("vault")).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&token, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let mut vault = config.clone();
+        vault.issuer.vault = Some(
+            toml::from_str(&format!(
+                "address = \"{}\"\nmount = \"transit\"\nkey = \"main\"\nkey_version = 1\n\
+                 expected_kids = [\"main-kid\"]\ntoken_path = {:?}\ntimeout_ms = 500\n\
+                 max_attempts = 1\n",
+                self.address,
+                token.display().to_string(),
+            ))
+            .unwrap(),
+        );
+        vault.issuer.private_key_pem_path = None;
+        let t = vault.tenancy.as_mut().unwrap();
+        t.keys_directory = None;
+        t.vault = Some(
+            toml::from_str(&format!(
+                "key_prefix = \"tenant-\"\n[platform]\nkey_version = 1\n\
+                 expected_kids = [\"platform-kid\"]\n[tenants.{tenant}]\nkey_version = 1\n\
+                 expected_kids = [\"{kid}\"]\n"
+            ))
+            .unwrap(),
+        );
+        vault
+    }
+}
+
+/// A tenant's own keys that Vault does not give now may be read later: it does not answer, not
+/// in time, says it cannot serve now, or limits the rate, at the read of the key or at the
+/// signature that tests it. Not those of a broken key file, of a Vault key the config does not
+/// pin, or whose pin, type, name or token Vault's answer refuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_keys_vault_may_give_later_are_worth_another_try() {
     let f = Fixture::new();
@@ -860,26 +981,61 @@ async fn only_keys_vault_may_give_later_are_worth_another_try() {
     assert_eq!(ask(&f.config), Ok(()));
     std::fs::write(f.key_file("acme"), "no key").unwrap();
     assert_eq!(ask(&f.config), Err(("key_file_invalid".into(), false)));
+    let signer = |retry| Err(("keys_signer_failed".to_owned(), retry));
+    let issuer = attenuo_token::Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    let transit = Transit::start();
+    let config = transit.config(&f.config, &f.root, "acme", &issuer.key_id());
     // Nothing answers at that address.
-    let mut vault = f.config.clone();
-    vault.issuer.vault = Some(
-        toml::from_str(
-            "address = \"http://127.0.0.1:1\"\nmount = \"transit\"\nkey = \"main\"\n\
-             key_version = 1\nexpected_kids = [\"main-kid\"]\ntoken_env = \"PATH\"\n",
-        )
-        .unwrap(),
-    );
-    vault.issuer.private_key_pem_path = None;
-    let t = vault.tenancy.as_mut().unwrap();
-    t.keys_directory = None;
-    let pins = "key_prefix = \"tenant-\"\n[platform]\nkey_version = 1\n\
-                expected_kids = [\"platform-kid\"]\n";
-    t.vault = Some(toml::from_str(pins).unwrap());
-    assert_eq!(ask(&vault), Err(("keys_signer_failed".into(), false)));
-    let pin = "[tenants.acme]\nkey_version = 1\nexpected_kids = [\"acme-kid\"]\n";
-    let t = vault.tenancy.as_mut().unwrap();
-    t.vault = Some(toml::from_str(&format!("{pins}{pin}")).unwrap());
-    assert_eq!(ask(&vault), Err(("keys_signer_failed".into(), true)));
+    let mut gone = config.clone();
+    gone.issuer.vault.as_mut().unwrap().address = "http://127.0.0.1:1".into();
+    assert_eq!(ask(&gone), signer(true));
+    // No pin, and a token file that is not there: nothing is asked.
+    let other = transit.config(&f.config, &f.root, "beta", &issuer.key_id());
+    assert_eq!(ask(&other), signer(false));
+    let mut no_token = config.clone();
+    let vault = no_token.issuer.vault.as_mut().unwrap();
+    vault.token_path = Some(f.root.join("no-such-token"));
+    assert_eq!(ask(&no_token), signer(false));
+
+    let said = |status: u16| Reply::Text(status, r#"{"errors": ["told"]}"#.to_owned());
+    let key = || Transit::listing(&issuer, "ed25519");
+    let other_type = Transit::listing(&issuer, "aes256-gcm96");
+    let not_json = Reply::Text(200, "<html>".to_owned());
+    let bad_signature = || {
+        use base64::Engine as _;
+        let sig = base64::engine::general_purpose::STANDARD.encode([7u8; 64]);
+        let body = json!({"data": {"signature": format!("vault:v1:{sig}"), "key_version": 1}});
+        Reply::Text(200, body.to_string())
+    };
+    for (what, read, sign, retry) in [
+        ("503", said(503), Reply::Never, true),
+        ("429", said(429), Reply::Never, true),
+        ("no answer in time", Reply::Never, Reply::Never, true),
+        ("401", said(401), Reply::Never, false),
+        ("403", said(403), Reply::Never, false),
+        ("404", said(404), Reply::Never, false),
+        ("another type", other_type, Reply::Never, false),
+        ("not JSON", not_json, Reply::Never, false),
+        ("a signature: 503", key(), said(503), true),
+        ("a signature: 429", key(), said(429), true),
+        ("a signature: no answer in time", key(), Reply::Never, true),
+        ("a signature: 403", key(), said(403), false),
+        (
+            "a signature that does not verify",
+            key(),
+            bad_signature(),
+            false,
+        ),
+    ] {
+        transit.say(read, sign);
+        assert_eq!(ask(&config), signer(retry), "{what}");
+    }
+    // A pin of another key than Vault's.
+    let elsewhere =
+        attenuo_token::Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    let config = transit.config(&f.config, &f.root, "acme", &elsewhere.key_id());
+    transit.say(key(), said(503));
+    assert_eq!(ask(&config), signer(false), "another key");
 }
 
 /// The current confirmation is not enough: the tenant's keys must verify the old chain's
@@ -946,6 +1102,220 @@ async fn a_reuse_of_a_chain_nothing_signed_is_refused() {
     assert!(why.contains("tenant_name_reuse_keys"), "{why}");
     assert!(why.contains("no signed checkpoint or anchor"), "{why}");
     assert_eq!(s.row("acme"), Some(NameState::Retired));
+}
+
+/// How many records of a retire with `decision` each chain holds: `acme`'s, the platform's.
+fn retires(s: &Server, decision: Decision) -> [usize; 2] {
+    [tenant_id("acme"), TenantId::platform()].map(|chain| {
+        let rows = s
+            .state
+            .unscoped_audit()
+            .chain_range(&chain, 1, 10_000)
+            .unwrap();
+        rows.iter()
+            .filter(|e| e.record.tool == TOOL_TENANT_RETIRED && e.record.decision == decision)
+            .count()
+    })
+}
+
+/// Whether `acme`, disabled, is still in the registry as its files say.
+fn still_loaded(s: &Server) -> bool {
+    let others = s.state.tenants().others();
+    let entry = &others.entries["acme"];
+    entry.spec.is_some() && entry.last_error.is_none()
+}
+
+/// The platform's record of a retire is committed and its answer is lost: the record is found
+/// by its id, so the retire is made and answered as any other, with no `deny` after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_whose_commit_answer_is_lost_is_answered_as_made() {
+    for lookup_answers in [true, false] {
+        let f = Fixture::new();
+        f.tenant("acme", false);
+        let s = f.start();
+        // The tenant's own record goes by, then the platform's.
+        s.state.unscoped_audit().fail_commit_after(
+            1,
+            attenuo_audit::CommitFault::ErrorAfterCommit,
+            lookup_answers,
+        );
+        let (status, body) = s.retire("acme").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["state"], "retired");
+        let id = body["audit_id"].as_str().unwrap().to_owned();
+        for chain in [tenant_id("acme"), TenantId::platform()] {
+            assert_eq!(
+                s.records_in(&chain, TOOL_TENANT_RETIRED),
+                std::slice::from_ref(&id)
+            );
+        }
+        assert_eq!(retires(&s, Decision::Deny), [0, 0]);
+        assert_eq!(s.row("acme"), Some(NameState::Retired));
+        assert_eq!(s.row_record("acme").as_deref(), Some(id.as_str()));
+        assert!(!still_loaded(&s));
+        drop(s);
+        let why = f.start().last_error("acme").unwrap();
+        assert!(why.contains("tenant_name_retired"), "{why}");
+    }
+}
+
+/// The platform's record is not committed: the name is served as before, each chain that may
+/// hold the retire gets a `deny`, and a second request retires the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_that_was_not_committed_leaves_the_tenant_as_it_was() {
+    use attenuo_audit::CommitFault::{AutoRolledBack, BusyLeftOpen};
+    for (fault, denies) in [(AutoRolledBack, [1, 1]), (BusyLeftOpen, [1, 0])] {
+        let f = Fixture::new();
+        f.tenant("acme", false);
+        let s = f.start();
+        s.state.unscoped_audit().fail_commit_after(1, fault, true);
+        let (status, body) = s.retire("acme").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["code"], "admin_action_not_audited", "{body}");
+        assert_eq!(s.row("acme"), Some(NameState::Served), "{fault:?}");
+        assert!(still_loaded(&s), "{fault:?}");
+        assert_eq!(retires(&s, Decision::Allow), [1, 0], "{fault:?}");
+        assert_eq!(retires(&s, Decision::Deny), denies, "{fault:?}");
+        // A start does not take it for a retired name either.
+        drop(s);
+        let s = f.start();
+        assert!(still_loaded(&s), "{fault:?}");
+        let (status, body) = s.retire("acme").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(s.row("acme"), Some(NameState::Retired));
+    }
+}
+
+/// What the commit came to cannot be read: the tenant is dropped, the answer says to run a
+/// tenants reload, and that reload finds the name as the store has it, retired or served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_whose_outcome_cannot_be_read_waits_for_a_reload() {
+    use attenuo_audit::CommitFault::{AutoRolledBack, ErrorAfterCommit};
+    for (fault, committed) in [(ErrorAfterCommit, true), (AutoRolledBack, false)] {
+        let f = Fixture::new();
+        f.tenant("acme", false);
+        let s = f.start();
+        let audit = s.state.unscoped_audit();
+        audit.fail_commit_after(1, fault, false);
+        hooks::break_reads(&**audit);
+        let (status, body) = s.retire("acme").await;
+        hooks::mend(&**audit);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["code"], "admin_action_not_audited", "{body}");
+        let detail = body["detail"].as_str().unwrap();
+        assert!(detail.contains("Run a tenants reload"), "{detail}");
+        assert!(!still_loaded(&s), "{fault:?}");
+        assert_eq!(retires(&s, Decision::Deny), [1, 1], "{fault:?}");
+        s.reload().await;
+        assert_eq!(still_loaded(&s), !committed, "{fault:?}");
+        let state = if committed {
+            NameState::Retired
+        } else {
+            NameState::Served
+        };
+        assert_eq!(s.row("acme"), Some(state), "{fault:?}");
+    }
+}
+
+/// A commit SQLite rolled back itself may come back from the file's log until another commit
+/// is made after it. With no `deny` written the tenant is dropped, as when nothing could be
+/// read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_not_found_with_no_commit_after_it_is_not_taken_as_served() {
+    let f = Fixture::new();
+    f.tenant("acme", false);
+    let s = f.start();
+    let db = rusqlite::Connection::open(&f.config.audit.sqlite_path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_deny BEFORE INSERT ON tenant_audit \
+         WHEN json_extract(NEW.record_json, '$.decision') = 'deny' \
+         BEGIN SELECT RAISE(ABORT, 'no deny'); END",
+    )
+    .unwrap();
+    s.state
+        .unscoped_audit()
+        .fail_commit_after(1, attenuo_audit::CommitFault::AutoRolledBack, true);
+    let (status, body) = s.retire("acme").await;
+    db.execute_batch("DROP TRIGGER no_deny").unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let detail = body["detail"].as_str().unwrap();
+    assert!(detail.contains("Run a tenants reload"), "{detail}");
+    assert_eq!(retires(&s, Decision::Deny), [0, 0]);
+    assert!(!still_loaded(&s));
+    s.reload().await;
+    assert!(still_loaded(&s));
+}
+
+/// The row of a retired name is gone from the file and its chain is still there: the name is
+/// not a new one. It is refused at a start and at a tenants reload, its row is back as the
+/// retire left it, and a confirmed reuse finds it. A name with no chain is new, and served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retired_name_with_no_row_is_refused_by_its_chain() {
+    let mut f = Fixture::new();
+    f.tenant("acme", true);
+    let s = f.start();
+    s.activity("acme", 4);
+    s.signed("acme");
+    f.tenant("acme", false);
+    s.reload().await;
+    let (status, body) = s.retire("acme").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["audit_id"].as_str().unwrap().to_owned();
+    f.tenant("acme", true);
+    let forget = |f: &Fixture| {
+        let db = rusqlite::Connection::open(&f.config.audit.sqlite_path).unwrap();
+        let guards: Vec<String> = db
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'tenant_names'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let sql = |name: &str| -> String {
+            let text = "SELECT sql FROM sqlite_schema WHERE name = ?1";
+            db.query_row(text, [name], |r| r.get(0)).unwrap()
+        };
+        let back: Vec<String> = guards.iter().map(|g| sql(g)).collect();
+        for g in &guards {
+            db.execute_batch(&format!("DROP TRIGGER \"{g}\"")).unwrap();
+        }
+        let gone = "DELETE FROM tenant_names WHERE tenant = 'acme'";
+        assert_eq!(db.execute(gone, []).unwrap(), 1);
+        for sql in back {
+            db.execute_batch(&sql).unwrap();
+        }
+    };
+    let refused = |s: &Server, at: &str| {
+        let why = s.last_error("acme").expect(at);
+        assert!(why.contains("tenant_name_retired"), "{at}: {why}");
+        assert!(!s.serves("acme"), "{at}");
+        assert_eq!(s.chain_kid("acme"), None, "{at}");
+        assert_eq!(s.row("acme"), Some(NameState::Retired), "{at}");
+        assert_eq!(s.row_record("acme").as_deref(), Some(id.as_str()), "{at}");
+        why
+    };
+    // At a tenants reload, beside a name that was never used.
+    forget(&f);
+    assert_eq!(s.row("acme"), None);
+    f.tenant("beta", true);
+    s.reload().await;
+    refused(&s, "a reload");
+    assert!(s.serves("beta"));
+    assert_eq!(s.row("beta"), Some(NameState::Served));
+    drop(s);
+    // At a start.
+    forget(&f);
+    f.tenant("gamma", true);
+    let s = f.start();
+    let why = refused(&s, "a start");
+    assert!(s.serves("gamma"));
+    assert_eq!(s.row("gamma"), Some(NameState::Served));
+    drop(s);
+    // The confirmation the refusal shows serves it again.
+    f.reuse(&[("acme", &confirm_in(&why))]);
+    let s = f.start();
+    s.reload().await;
+    assert!(s.serves("acme"));
 }
 
 /// A stop between a retire's records and its row: the next start reads the records back,
