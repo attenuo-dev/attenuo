@@ -772,6 +772,7 @@ impl super::log::Inner {
         use crate::chain_engine;
         let keys = self.ready_for_acknowledgement(chain)?;
         let mut chain_tx = super::tenant_chain::AnyTx::new(conn, chain);
+        let every = self.checkpointing.as_ref().map(|c| c.every);
         let mut records = Vec::with_capacity(infos.len() + 1);
         // An imported chain's own section starts with its `tenant.import` record: put it
         // first, or the store would refuse the acknowledgement.
@@ -786,8 +787,13 @@ impl super::log::Inner {
                 .map_err(AuditError::Storage)?;
             records.push(keys.item(record)?);
         }
-        let appended =
-            chain_engine::append_in(&mut chain_tx, records, None, false).map_err(|(e, _)| e)?;
+        let appended = chain_engine::append_in(
+            &mut chain_tx,
+            records,
+            every,
+            chain_engine::Bound::Unbounded,
+        )
+        .map_err(|(e, _)| e)?;
         match (chain.tenant(), appended.entries.first()) {
             (None, _) => self.check_single_writer(&appended)?,
             (Some(t), Some(first)) => self

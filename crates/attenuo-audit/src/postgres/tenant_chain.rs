@@ -526,7 +526,7 @@ impl Inner {
                     &mut ctx,
                     records.take().unwrap_or_default(),
                     every,
-                    slack,
+                    chain_engine::Bound::of(slack),
                 )
                 .map_err(CommitFailure::from)?;
                 if let Err(e) = ctx.flush() {

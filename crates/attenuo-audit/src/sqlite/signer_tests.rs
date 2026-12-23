@@ -1438,6 +1438,80 @@ fn a_rewritten_row_latches_the_signer_until_a_restart() {
     );
 }
 
+/// The record of an acknowledgement is handed over to the signer like any other: at a boundary
+/// its row is checked before it is signed, also once later entries follow it, in the default
+/// chain and in a tenant's.
+#[test]
+fn the_record_of_an_acknowledgement_is_handed_to_the_signer() {
+    use super::SingleWriterAck;
+    use crate::chains::AuditChainsIn as _;
+    use crate::pending::ChainOptions;
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    let opts = ChainOptions {
+        synced: false,
+        slack: false,
+    };
+    for tenant in [None, Some(&acme)] {
+        let h = Handles::new(Gate::Down);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.sqlite");
+        let open = || {
+            SqliteAudit::open(&path)
+                .unwrap()
+                .with_checkpointing(h.issuer.detached_signer(), 4)
+                .with_single_writer()
+                .unwrap()
+        };
+        let append = |log: &SqliteAudit, i| match tenant {
+            None => log.append(record(i)),
+            Some(t) => log.chain_append(t, record(i), opts),
+        };
+        {
+            let ours = open();
+            append(&ours, 0).unwrap();
+            let theirs = SqliteAudit::open(&path).unwrap();
+            for i in 1..3 {
+                append(&theirs, i).unwrap();
+            }
+            assert!(append(&ours, 3).is_err());
+        }
+        super::single_writer_latch(&path, SingleWriterAck::Head(3)).unwrap();
+        let log = open();
+        let entry = match tenant {
+            None => log.entry_at(4).unwrap().unwrap(),
+            Some(t) => log.chain_range(t, 4, 5).unwrap().remove(0),
+        };
+        assert_eq!(entry.record.tool, super::ACKNOWLEDGE_TOOL);
+        append(&log, 4).unwrap();
+        let mut r = entry.record.clone();
+        r.reason = "changed".into();
+        let json = crate::log::canonical_record_json(&r);
+        let hash = crate::log::entry_hash_from_json(4, &entry.prev_hash, &json);
+        let (table, chain) = match tenant {
+            None => ("audit", "1"),
+            Some(_) => ("tenant_audit", "tenant = 'acme'"),
+        };
+        log.with_connection(|c| {
+            c.execute_batch("DROP TRIGGER IF EXISTS tenant_audit_no_update")?;
+            c.execute(
+                &format!(
+                    "UPDATE {table} SET record_json = ?1, reason = ?2, entry_hash = ?3 \
+                     WHERE {chain} AND seq = 4"
+                ),
+                rusqlite::params![json, r.reason, hash],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        h.set(Gate::Good);
+        let r = match tenant {
+            None => log.settle_checkpoints(),
+            Some(t) => log.chain_settle_checkpoints(t),
+        };
+        assert!(is_latched_at(&r, 4), "{tenant:?}: {r:?}");
+    }
+}
+
 /// Review 2: the head this process committed, rewritten consistently while the boundary
 /// below it is signed (so head and boundary differ), is not signed on request, and latches.
 #[test]

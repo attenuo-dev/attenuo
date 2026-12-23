@@ -227,7 +227,8 @@ pub(super) fn drain_in<T: DrainTx>(
             detail: format!("pending record {id} is in the audit log already"),
         });
     }
-    let appended = chain_engine::append_in(ctx, records, None, false).map_err(|(e, _)| e)?;
+    let appended = chain_engine::append_in(ctx, records, None, chain_engine::Bound::Ordinary)
+        .map_err(|(e, _)| e)?;
     Ok(Drained {
         ids,
         entries: appended.entries,
