@@ -3821,6 +3821,20 @@ fn watch_append_shedding(metrics: &Metrics, audit: &Arc<SqliteAudit>) {
 mod tests {
     use super::*;
 
+    /// The check that a section which accepts `token_signing = "delegated"` will meet: neither
+    /// tenancy nor a store with a leader lease has its delegated keys yet.
+    #[test]
+    fn delegated_keys_are_refused_with_tenancy() {
+        let mut config = Config::default();
+        let sqlite = Storage::Sqlite(None);
+        refuse_with_delegated_keys(&config, &sqlite).unwrap();
+        config.tenancy = Some(toml::from_str("enabled = true").unwrap());
+        let e = refuse_with_delegated_keys(&config, &sqlite).unwrap_err();
+        assert!(e.to_string().contains("[tenancy]"), "{e}");
+        config.tenancy = Some(toml::from_str("enabled = false").unwrap());
+        refuse_with_delegated_keys(&config, &sqlite).unwrap();
+    }
+
     /// A start that cannot count the tenants' replay markers fails, unless it does not lead
     /// (Postgres), when its takeover counts them before it serves.
     #[test]

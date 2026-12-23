@@ -90,17 +90,24 @@ impl Bed {
     fn config(&self, vault: &str, more: &str) -> Config {
         let path = self.dir.path().join("attenuo.toml");
         let kid = Issuer::public_key_id(self.vault.public_key(1));
+        // The keys of a file are refused with the Postgres store.
+        let audit = if more.contains("postgres") {
+            String::new()
+        } else {
+            let file = self.dir.path().join("audit.sqlite");
+            let file = file.display();
+            format!("[audit]\nsqlite_path = \"{file}\"\ncheckpoint_every = 1000\n")
+        };
         let text = format!(
             "[issuer]\nissuer = \"https://attenuo.test\"\nmax_ttl_seconds = {TOKENS}\n\n\
              [issuer.vault]\naddress = \"{}\"\nkey = \"attenuo-issuer\"\ntoken_path = \"{}\"\n\
              key_version = 1\nexpected_kids = [\"{kid}\"]\ntimeout_ms = 300\nmax_attempts = 2\n\
              {vault}\n\
              [approvals]\nttl_seconds = {APPROVALS}\n\n\
-             [audit]\nsqlite_path = \"{}\"\ncheckpoint_every = 1000\n\n\
+             {audit}\n\
              [admin]\ntoken = \"{}\"\n\n[dev]\nallow_root_mint = true\n\n{more}",
             self.vault.address(),
             self.dir.path().join("vault-token").display(),
-            self.dir.path().join("audit.sqlite").display(),
             self.admin,
         );
         std::fs::write(&path, text).unwrap();
@@ -381,8 +388,9 @@ async fn a_start_that_cannot_be_served_is_refused() {
         let e = format!("{:#}", bed.state(config).err().expect("refused"));
         assert!(e.contains(what), "{e}");
     };
-    let store = "[store]\nbackend = \"postgres\"\nurl = \"postgres://nobody@127.0.0.1:1/none\"\n";
-    refused(&bed.config("", store), "postgres");
+    let store = "[store]\nbackend = \"postgres\"\nurl = \"postgres://nobody@127.0.0.1:1/none\"\ntls = \"disable\"\nreplication = \"async_accepted\"\n";
+    let why = "delegated token keys are not built for the Postgres store yet";
+    refused(&bed.config("", store), why);
     refused(&bed.config("", "[tenancy]\nenabled = true\n"), "tenancy");
     // The setting itself, in the section that will have it.
     let config = bed.config("token_signing = \"delegated\"\n", "");

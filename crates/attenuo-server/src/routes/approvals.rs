@@ -296,13 +296,19 @@ fn approval_body(tenant: &TenantState, a: &Approval, now: OffsetDateTime) -> Val
         tenant.approval_tokens.get_or_sign(&keys, grant, now)
     });
     if let Some(t) = token {
-        v["approval_token"] = json!(t.token);
-        // The token has whole seconds, so only a full one less is an earlier end.
-        if t.expires_at.unix_timestamp() < a.expires_at.unix_timestamp() {
-            v["approval_token_expires_at"] = json!(fmt(t.expires_at));
-        }
+        show_token(&mut v, a, &t);
     }
     v
+}
+
+/// Put `token`, the token of `a`, into the body `v` of an answer about `a`, with its end when it
+/// is before the approval's.
+fn show_token(v: &mut Value, a: &Approval, token: &IssuedApproval) {
+    v["approval_token"] = json!(token.token);
+    // The token has whole seconds, so only a full one less is an earlier end.
+    if token.expires_at.unix_timestamp() < a.expires_at.unix_timestamp() {
+        v["approval_token_expires_at"] = json!(fmt(token.expires_at));
+    }
 }
 
 /// The 404 for an approval that is not stored, or that this caller may not learn exists: the
@@ -845,6 +851,28 @@ mod tests {
         approval_body(tenant, a, now)
             .get("approval_token")
             .map(|t| t.as_str().unwrap().to_owned())
+    }
+
+    /// A token that ends before its approval says when, so that the reader does not take the
+    /// approval's end for the token's; the fraction of a second a token cannot hold is no
+    /// earlier end.
+    #[test]
+    fn a_token_that_ends_before_its_approval_says_when() {
+        let mut a = granted("a");
+        a.expires_at += time::Duration::milliseconds(400);
+        let whole = a.expires_at.replace_nanosecond(0).unwrap();
+        for (expires_at, says) in [
+            (whole, false),
+            (whole - time::Duration::seconds(1), true),
+            (whole - time::Duration::minutes(5), true),
+        ] {
+            let mut v = json!({});
+            let token = "t".to_owned();
+            show_token(&mut v, &a, &IssuedApproval { token, expires_at });
+            assert_eq!(v["approval_token"], "t");
+            let end = v.get("approval_token_expires_at");
+            assert_eq!(end, says.then(|| json!(fmt(expires_at))).as_ref());
+        }
     }
 
     /// Showing a granted approval again gives the same token with no new signature; a key
