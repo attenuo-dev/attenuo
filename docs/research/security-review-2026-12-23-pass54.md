@@ -8,7 +8,7 @@
 
 Delegated token keys: short-lived keys in memory that sign tokens in place of the issuer key, the certificate that the issuer key signs for each, and an issuer that keeps the keys for tokens apart from the keys for the audit log. This is library code in `attenuo-token`. No server uses it and no setting turns it on, so nothing found here can be reached in a release.
 
-Two independent readings of the code. The first found SR-642 to SR-651 and asked for fixes. The second read the whole change again, found SR-652 to SR-660 and said to merge. What changed after it has no independent reading: each change is a refusal or a documented return value with its own test.
+Two independent readings of the code. The first found SR-642 to SR-651 and asked for fixes. The second read the whole change again, found SR-652 to SR-660 and said to merge. What changed after it has no independent reading: each change is a refusal or a documented return value with its own test. The project's own review before the merge read the final change whole.
 
 ## Summary
 
