@@ -35,7 +35,9 @@
 //!
 //! **The console's role mappings** (finding C of an outside audit): with console sign-in on
 //! (`[admin_ui.oidc]`), one more digest, `console_roles` ([`CONSOLE_ROLES`]): the SHA-256 of
-//! `[[admin_ui.oidc.roles]]` in force, as a set, and `tenant_claims`. The operators reload
+//! `[[admin_ui.oidc.roles]]` in force, as a set, and `tenant_claims`, and with
+//! `[admin_ui.scim]` its settings and its tokens, so that a standby whose file still lists a
+//! token that was taken away does not take over and accept it again. The operators reload
 //! re-reads the mappings, so it records this digest with its own, and a takeover compares it
 //! as the other sets: a standby whose file maps claims to other roles does not take over with
 //! them. A tenant's own `[[console_roles]]` are in its `tenant.toml`, so in `tenant:<name>`.
@@ -104,9 +106,10 @@ pub const PLATFORM_KEYS: &str = "platform-keys";
 /// The keys digest of a tenant, or of the platform chain, with no keys.
 pub const NOKEY: &str = "nokey";
 
-/// The digest of the console's role mappings, with console sign-in on (`[admin_ui.oidc]`):
-/// `console_roles_digest` of `[[admin_ui.oidc.roles]]` in force and `tenant_claims`. The
-/// operators reload updates it. Compared after the [`SETS`] and before the guard.
+/// The digest of what decides who signs in to the console, with console sign-in on
+/// (`[admin_ui.oidc]`): `[[admin_ui.oidc.roles]]` in force and `tenant_claims`, and with
+/// `[admin_ui.scim]` the settings that join a sign-in to an account and the provider's tokens in
+/// force (`ConsoleOidc::console_digest`). The operators reload updates it. Compared after the [`SETS`] and before the guard.
 pub const CONSOLE_ROLES: &str = "console_roles";
 
 /// The `set` labels of the drift and mismatch series, in their order: the [`SETS`], then the
@@ -496,6 +499,21 @@ pub(crate) fn console_settings(
     settings
 }
 
+/// The settings of `[admin_ui.scim]` in the [`CONSOLE_ROLES`] digest: those that decide who may
+/// sign in and what a node keeps of the provider's accounts. Not the listener and its
+/// certificate, which are each node's own. The tokens are given apart, since a reload reads
+/// them again ([`crate::console_oidc::ConsoleOidc::console_digest`]).
+pub(crate) fn scim_settings(section: &crate::config::ConsoleScimSection) -> Value {
+    json!({
+        "join_claim": section.join_claim,
+        "max_accounts": section.max_accounts,
+        "max_groups": section.max_groups,
+        "max_members": section.max_members,
+        "name": section.name,
+        "unknown_accounts": section.unknown_accounts,
+    })
+}
+
 /// The [`CONSOLE_ROLES`] digest of the role mappings `roles` and the sign-in `settings`
 /// ([`console_settings`]). A console role is the highest one any matching mapping gives, so
 /// neither the order of the mappings nor a mapping given twice decides anything: the digest is
@@ -545,7 +563,7 @@ pub fn in_memory(state: &AppState) -> Digests {
     if let Some(oidc) = state.console_oidc() {
         d.set(
             CONSOLE_ROLES,
-            console_roles_digest(&oidc.roles(), &oidc.digest_settings()),
+            oidc.console_digest(&oidc.roles(), oidc.scim().map(|s| s.tokens()).as_deref()),
         );
     }
     if state.tenancy().is_some() {
@@ -1041,14 +1059,13 @@ async fn config_on_disk(
     found.set("operators", operators.fingerprint());
     // The console's role mappings: as the operators reload reads them. A file without
     // `[admin_ui.oidc]` keeps the mappings in force (turning sign-in off takes a restart).
+    // The provider's tokens the same, with `[admin_ui.scim]` on.
     if let Some(oidc) = state.console_oidc() {
-        let roles =
-            crate::config::roles_from_toml(&text).map_err(|e| format!("operators: {e:#}"))?;
-        if let Some(roles) = roles {
-            found.set(
-                CONSOLE_ROLES,
-                console_roles_digest(&roles, &oidc.digest_settings()),
-            );
+        let read = crate::console_oidc::reload::ReadAgain::from_toml(oidc, &text)
+            .and_then(|r| r.check_apart(oidc, &operators).map(|()| r))
+            .map_err(|e| format!("operators: {e:#}"))?;
+        if let Some(digest) = read.digest(oidc) {
+            found.set(CONSOLE_ROLES, digest);
         }
     }
     match clients {
@@ -1787,7 +1804,20 @@ pub(crate) async fn promote(
     finish_platform(state, platform).await?;
     state.leadership.keys_in_force();
     write_held(state, held, true).await?;
+    apply_join_settings(state).await?;
     finish_imports(state).await
+}
+
+/// The console's join settings of this node, told to the store
+/// ([`crate::join_settings::apply`]). Only here, after the digests of the node's
+/// files passed and the promotion is recorded: when they differ from those of the last leader,
+/// every console session ends, so a standby with an old file that is refused again and again
+/// must not get this far. Before the node serves: a failure fails the takeover, and the next
+/// one does it again.
+async fn apply_join_settings(state: &Arc<AppState>) -> Result<(), String> {
+    state
+        .blocking(|s| crate::join_settings::apply(s, crate::takeover::TAKEOVER_OPERATOR))
+        .await
 }
 
 /// The last step of a takeover ([`crate::tenancy::imports::finish_takeover`]): nothing of a
@@ -2148,6 +2178,7 @@ async fn promote_on_postgres(
         reloads = ?reloaded,
         "promotion recorded (cluster.promote); the digests in force are this node's"
     );
+    apply_join_settings(state).await?;
     finish_imports(state).await
 }
 

@@ -233,6 +233,17 @@ pub(crate) fn same_tenancy_predicate(
     }
 }
 
+/// The sections a start takes although this release refuses them: nothing but in the tests
+/// ([`AppState::from_config_accepting_tenancy_for_tests`],
+/// [`AppState::from_config_accepting_scim_for_tests`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct Accept {
+    /// `[tenancy] enabled = true`.
+    tenancy: bool,
+    /// `[admin_ui.scim]`.
+    scim: bool,
+}
+
 impl AppState {
     /// Load keys, policies and storage as the config says.
     ///
@@ -403,7 +414,7 @@ impl AppState {
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
     ) -> anyhow::Result<Self> {
-        Self::start(config, clock, storage, false)
+        Self::start(config, clock, storage, Accept::default())
     }
 
     /// Tests: [`AppState::from_config`] with `config`'s `[tenancy] enabled = true` accepted,
@@ -422,7 +433,64 @@ impl AppState {
             config,
             attenuo_core::clock::system_clock(),
             Storage::Sqlite(None),
-            true,
+            Accept {
+                tenancy: true,
+                ..Accept::default()
+            },
+        )
+    }
+
+    /// Tests: [`AppState::from_config`] with `clock` and `config`'s `[admin_ui.scim]`
+    /// accepted, as a release that turns it on will accept it: the one difference from a real
+    /// start is that the refusal of the section is skipped. Every check of it runs.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppState::from_config`].
+    #[cfg(test)]
+    pub(crate) fn from_config_accepting_scim_for_tests(
+        config: &Config,
+        clock: Arc<dyn attenuo_core::Clock>,
+    ) -> anyhow::Result<Self> {
+        config.store.check(&config.audit)?;
+        Self::start(
+            config,
+            clock,
+            Storage::Sqlite(None),
+            Accept {
+                scim: true,
+                ..Accept::default()
+            },
+        )
+    }
+
+    /// Tests: [`AppState::from_config_on_postgres`] with `[admin_ui.scim]` accepted
+    /// ([`AppState::from_config_accepting_scim_for_tests`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`AppState::from_config_on_postgres`].
+    #[cfg(all(test, feature = "postgres"))]
+    pub(crate) fn from_config_on_postgres_accepting_scim_for_tests(
+        config: &Config,
+        clock: Arc<dyn attenuo_core::Clock>,
+        postgres: &attenuo_audit::PostgresConfig,
+        leader: attenuo_audit::LeaderConfig,
+    ) -> anyhow::Result<Self> {
+        check_postgres_seam(config, postgres)?;
+        Self::start(
+            config,
+            clock,
+            Storage::Postgres {
+                config: Box::new(postgres.clone()),
+                leader,
+                checks: None,
+                chain_keys: Vec::new(),
+            },
+            Accept {
+                scim: true,
+                ..Accept::default()
+            },
         )
     }
 
@@ -450,17 +518,20 @@ impl AppState {
                 checks: None,
                 chain_keys: Vec::new(),
             },
-            true,
+            Accept {
+                tenancy: true,
+                ..Accept::default()
+            },
         )
     }
 
-    /// The start. `accept_tenancy` is `false` on every path a config reaches: only the tests'
+    /// The start. `accept` accepts nothing on every path a config reaches: only the tests'
     /// seams above set it.
     fn start(
         config: &Config,
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
-        accept_tenancy: bool,
+        accept: Accept,
     ) -> anyhow::Result<Self> {
         // The tenants' keys go on their chains here, one tenant after another: one pass.
         let pass = attenuo_audit::KeyPass::default();
@@ -468,7 +539,7 @@ impl AppState {
         // `[tenancy] enabled = true` is refused until a later release turns tenancy on
         // (ADR-0039, plan PR 13): nothing half built is reachable from a config.
         if let Some(t) = &config.tenancy {
-            if !accept_tenancy {
+            if !accept.tenancy {
                 t.refuse_at_start()?;
             }
         }
@@ -524,6 +595,12 @@ impl AppState {
         // An entry that has expired is kept (its token is refused), so an old entry does not
         // stop the server; it is named in a warning.
         admin_credentials.warn_expired(clock.now_utc(), "at startup");
+        // `[admin_ui.scim]` (ADR-0045): checked, so that a mistake is named, and then refused
+        // until its listener is built.
+        config.check_console_scim()?;
+        if !accept.scim {
+            config.refuse_console_scim_at_start()?;
+        }
         config.metrics.check_listen()?;
         config.admin_ui.check_listen()?;
         if config.authzen.max_batch == 0 {
@@ -631,10 +708,12 @@ impl AppState {
         // The store's tenancy rules (`crate::tenancy::platform`): only on a start of the test
         // seams, until a release accepts `[tenancy] enabled = true`. A real start opens no
         // store pending or enabled for tenancy: its reader version refuses it.
-        let store_rules = accept_tenancy.then(|| crate::tenancy::platform::StoreRules {
-            tenancy_on: at_start.is_some(),
-            place: storage.place(&config.audit.sqlite_path),
-        });
+        let store_rules = accept
+            .tenancy
+            .then(|| crate::tenancy::platform::StoreRules {
+                tenancy_on: at_start.is_some(),
+                place: storage.place(&config.audit.sqlite_path),
+            });
         let (audit, leases, recorded, release, leadership) = open_storage(
             &config.audit,
             signer,
@@ -832,6 +911,9 @@ impl AppState {
         let console_oidc =
             crate::console_oidc::ConsoleOidc::from_config(config, metrics.clone(), console_store)?
                 .map(Arc::new);
+        if let Some(scim) = console_oidc.as_ref().and_then(|o| o.scim()) {
+            scim.tokens().warn_expired(clock.now_utc(), "at startup");
+        }
 
         let user_exchange = crate::user_exchange::UserExchange::from_config(
             config,
@@ -950,10 +1032,17 @@ impl AppState {
         // through it, so none starts without the guard, the reservation of its ids and the
         // size bound. Unreachable from a config until `enabled = true` is accepted: it is
         // refused above.
-        match at_start {
+        let state = match at_start {
             Some(at_start) => state.install_tenancy(config, at_start),
             None => Ok(state),
+        }?;
+        // A single node leads from its start; a node with a leader lease does this in each
+        // takeover (`crate::cluster_status::promote`). Before any listener answers.
+        if state.leadership.is_single() {
+            crate::join_settings::apply(&state, crate::join_settings::START_OPERATOR)
+                .map_err(anyhow::Error::msg)?;
         }
+        Ok(state)
     }
 
     /// Tests: [`AppState::from_config`] with `config`'s `[tenancy]` (which must have
@@ -1489,6 +1578,12 @@ impl AppState {
     /// `[admin_ui.oidc]`: console sign-in, when the section is set.
     pub fn console_oidc(&self) -> Option<&Arc<crate::console_oidc::ConsoleOidc>> {
         self.console_oidc.as_ref()
+    }
+
+    /// `[admin_ui.scim]`: the provider's tokens and the settings for accounts. `None` without
+    /// the section, so always in this release: the start refuses it.
+    pub fn console_scim(&self) -> Option<&crate::console_scim::ConsoleScim> {
+        self.console_oidc.as_ref()?.scim()
     }
 
     /// The tenants ([`crate::tenant`]). For platform jobs (the takeover, the cluster digests,

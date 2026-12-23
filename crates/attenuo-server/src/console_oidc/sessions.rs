@@ -12,8 +12,9 @@
 use std::sync::Arc;
 
 use attenuo_audit::{
-    AuditError, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession,
-    ConsoleSessionStore, LoginPut, SealingFault, SessionPut, StepUp, StepUpRequest, StepUpUndo,
+    AccountRule, AuditError, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke,
+    ConsoleSession, ConsoleSessionStore, LoginPut, SealingFault, SessionPut, StepUp, StepUpRequest,
+    StepUpUndo, UnknownAccounts,
 };
 use serde_json::{Map, Value};
 
@@ -42,6 +43,16 @@ pub enum SessionStoreError {
     /// [`ConsoleLimits::max_sessions`] ([`tenant_share`]).
     #[error("too many console sessions of tenant roles are live")]
     TenantShareFull,
+    /// With `[admin_ui.scim]`: the provider never sent this account, and `unknown_accounts` is
+    /// `"refuse"`.
+    #[error("the account is not known")]
+    AccountUnknown,
+    /// With `[admin_ui.scim]`: the account is switched off.
+    #[error("the account is switched off")]
+    AccountInactive,
+    /// With `[admin_ui.scim]`: the account or one of its groups changed since the sign-in began.
+    #[error("the account changed during the sign-in")]
+    SignInAgain,
     /// The keys of the stored sessions cannot be used for now, on an encrypted platform. A
     /// sign-in, a step-up or a use of a session changed nothing. The end of an account's
     /// sessions can have ended some of them, and has to be tried again.
@@ -74,6 +85,9 @@ impl From<AuditError> for SessionStoreError {
 pub struct Sessions {
     store: Arc<dyn ConsoleSessionStore>,
     limits: ConsoleLimits,
+    /// `[admin_ui.scim] unknown_accounts`: with it every sign-in and step-up is checked against
+    /// the stored accounts. `None` without the section: no account is looked up.
+    accounts: Option<UnknownAccounts>,
     /// Tests: the call (`"finish"` or `"step_up"`) whose next success is answered as a store
     /// fault, as a commit whose outcome Postgres could not report would be.
     #[cfg(test)]
@@ -86,9 +100,17 @@ impl Sessions {
         Self {
             store,
             limits,
+            accounts: None,
             #[cfg(test)]
             fail_after_commit: Arc::default(),
         }
+    }
+
+    /// The same handle, with every sign-in and step-up checked against the stored accounts
+    /// when `accounts` is set.
+    #[must_use]
+    pub(crate) fn with_accounts(self, accounts: Option<UnknownAccounts>) -> Self {
+        Self { accounts, ..self }
     }
 
     /// Tests: answer the next success of `call` (`"finish"` or `"step_up"`) as a store fault,
@@ -189,7 +211,11 @@ impl Sessions {
     /// [`SessionStoreError::SignInGone`] when a revocation cancelled the sign-in;
     /// [`SessionStoreError::SessionsFull`] at the total cap;
     /// [`SessionStoreError::TenantShareFull`] when `tenant_only` (the session's roles all come
-    /// from tenant files) and [`tenant_share`] sessions are live; [`SessionStoreError::Store`].
+    /// from tenant files) and [`tenant_share`] sessions are live; with the accounts checked
+    /// (`with_accounts`), [`SessionStoreError::AccountUnknown`],
+    /// [`SessionStoreError::AccountInactive`] and [`SessionStoreError::SignInAgain`], for the
+    /// account with the session's `external_id` (a session without one is of no known account);
+    /// [`SessionStoreError::Store`].
     pub async fn finish(
         &self,
         login_state: [u8; 32],
@@ -197,13 +223,15 @@ impl Sessions {
         now: i64,
         tenant_only: bool,
     ) -> Result<usize, SessionStoreError> {
+        let accounts = self.accounts;
         let put = self
             .run(move |s, l| {
+                let rule = rule_of(accounts, session.external_id.as_deref());
                 let mut l = *l;
                 if tenant_only {
                     l.max_sessions = tenant_share(l.max_sessions);
                 }
-                s.console_finish_sign_in(&login_state, &session, None, &l, now)
+                s.console_finish_sign_in(&login_state, &session, rule.as_ref(), &l, now)
             })
             .await?;
         #[cfg(test)]
@@ -213,12 +241,9 @@ impl Sessions {
             SessionPut::Full if tenant_only => Err(SessionStoreError::TenantShareFull),
             SessionPut::Full => Err(SessionStoreError::SessionsFull),
             SessionPut::SignInGone => Err(SessionStoreError::SignInGone),
-            // Answers of an account rule, and none is given: no session was made.
-            SessionPut::AccountUnknown | SessionPut::AccountInactive | SessionPut::SignInAgain => {
-                Err(SessionStoreError::Store(
-                    "the store checked an account, and no account rule was given".into(),
-                ))
-            }
+            SessionPut::AccountUnknown => Err(SessionStoreError::AccountUnknown),
+            SessionPut::AccountInactive => Err(SessionStoreError::AccountInactive),
+            SessionPut::SignInAgain => Err(SessionStoreError::SignInAgain),
         }
     }
 
@@ -263,8 +288,9 @@ impl Sessions {
 
     /// A step-up of the session keyed by `id_sha256` with the sign-in taken from
     /// `login_state`, only when it is the account `issuer` and `subject`; `grant` is the claims
-    /// and role of the step-up's ID token, `None` when they map to no role
-    /// ([`ConsoleSessionStore::console_step_up_session`]).
+    /// and role of the step-up's ID token, `None` when they map to no role; `external_id` is
+    /// its value of `[admin_ui.scim] join_claim`, which must be the session's when the accounts
+    /// are checked ([`ConsoleSessionStore::console_step_up_session`]).
     ///
     /// # Errors
     ///
@@ -279,10 +305,13 @@ impl Sessions {
         auth_time: i64,
         acr: Option<String>,
         grant: Option<(Map<String, Value>, String)>,
+        external_id: Option<String>,
         now: i64,
     ) -> Result<StepUp, SessionStoreError> {
+        let accounts = self.accounts;
         let up = self
             .run(move |s, l| {
+                let rule = rule_of(accounts, external_id.as_deref());
                 s.console_step_up_session(
                     &id_sha256,
                     &login_state,
@@ -293,7 +322,7 @@ impl Sessions {
                         acr: acr.as_deref(),
                         grant: grant.as_ref().map(|(c, r)| (c, r.as_str())),
                     },
-                    None,
+                    rule.as_ref(),
                     l,
                     now,
                 )
@@ -352,6 +381,16 @@ impl Sessions {
             .await
     }
 
+    /// Delete every sign-in in progress and every session; how many sign-ins, and how many of
+    /// the sessions were live ([`ConsoleSessionStore::console_revoke_all`]).
+    ///
+    /// # Errors
+    ///
+    /// [`SessionStoreError::Store`].
+    pub async fn revoke_all(&self, now: i64) -> Result<ConsoleRevoke, SessionStoreError> {
+        self.run(move |s, l| s.console_revoke_all(l, now)).await
+    }
+
     /// How many sessions are live at `now`.
     ///
     /// # Errors
@@ -374,6 +413,18 @@ impl Sessions {
         self.run(move |s, l| s.console_prune(l, now, max_rows))
             .await
     }
+}
+
+/// The rule for the account `external_id`, when the accounts are checked. No `external_id` is
+/// an empty one, which the store knows no account by and refuses.
+fn rule_of(
+    accounts: Option<UnknownAccounts>,
+    external_id: Option<&str>,
+) -> Option<AccountRule<'_>> {
+    accounts.map(|unknown| AccountRule {
+        external_id: external_id.unwrap_or_default(),
+        unknown,
+    })
 }
 
 #[cfg(test)]

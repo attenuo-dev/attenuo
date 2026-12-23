@@ -1039,6 +1039,7 @@ mod tests {
         "lib.rs",
         "console_oidc/mod.rs",
         "takeover.rs",
+        "join_settings.rs",
         "cluster_status.rs",
         "state.rs",
         "tenant.rs",
@@ -1153,6 +1154,9 @@ mod tests {
         "lib.rs",
         "auto_prune.rs",
         "takeover.rs",
+        // The console's sessions are the platform's: which account a sign-in belongs to, told to
+        // the store at a start and at a takeover, never for a request.
+        "join_settings.rs",
         "state.rs",
         "tenant.rs",
         // A tenant's keys reload (plan PR 7): platform code that binds the tenant it names to

@@ -2214,6 +2214,7 @@ fn the_section_in_a_real_config_is_accepted_and_its_checks_apply() {
 }
 
 mod email_tests;
+mod scim_tests;
 mod step_up_tests;
 mod tenant_views_tests;
 

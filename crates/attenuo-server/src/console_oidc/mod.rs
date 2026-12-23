@@ -60,8 +60,9 @@
 //!
 //! `POST /admin/console/sessions/revoke` ([`revoke_sessions`], role `admin`, a platform
 //! route) deletes every sign-in in progress (none names its account before its callback, so
-//! every one must start again) and every session of one account from the store, where every
-//! node reads them, in one transaction, and writes an `admin.console.sessions.revoke` record.
+//! every one must start again) and every session of one account, or of every account with
+//! `{"all": true}`, from the store, where every node reads them, in one transaction, and writes
+//! an `admin.console.sessions.revoke` record.
 //! A callback that took its sign-in before the revocation finds it gone when it comes to make
 //! its session, so no session of the account is left behind. For a console session it is a
 //! step-up route itself.
@@ -90,7 +91,19 @@
 //! from the config file. A session whose claims map to no role any more is deleted and
 //! answered `401 console_session_invalid`: a removed mapping takes effect at once. The kept
 //! claims are the first sign-in's until a step-up replaces them with its own ID token's.
+//!
+//! # The accounts of the provider (`[admin_ui.scim]`, ADR-0045)
+//!
+//! Refused at start in this release. With it, the ID token of a sign-in and of a step-up must
+//! name an account in `join_claim` (`ConsoleOidc::account_of`): a token that names none is
+//! refused, whatever `unknown_accounts` says, because its session could never be ended by the
+//! provider. The store checks the account in the transaction that makes the session or raises
+//! it ([`Sessions`]): an account that is switched off gets none, one the provider never sent
+//! gets what `unknown_accounts` says, and one that changed since the sign-in began starts
+//! again. An account never gives a role: the code that works out a role reads claims and
+//! mappings only ([`roles`]).
 
+pub(crate) mod reload;
 pub mod roles;
 pub mod sessions;
 
@@ -111,6 +124,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::config::{CheckedOidc, Config, ConsoleOidcSection, ConsoleRoleMapping, IdpConfig};
+use crate::console_scim::{ConsoleScim, ScimTokens};
 use crate::error::ApiError;
 use crate::idp::jwks;
 use crate::idp::{IdpRegistry, IntakeError};
@@ -119,7 +133,9 @@ use crate::operators::{AdminIdentity, AdminRole, AdminScope, SsoOperator, MAX_OP
 use crate::routes::admin::{authenticate_bearer, check_role, check_scope, constant_time_eq};
 use crate::routes::extract::Query;
 use crate::state::AppState;
-use attenuo_audit::{ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore, StepUp};
+use attenuo_audit::{
+    ConsoleLimits, ConsoleLogin, ConsoleSession, ConsoleSessionStore, JoinSettings, StepUp,
+};
 pub use roles::{role_of, SessionRoles};
 pub use sessions::{SessionStoreError, Sessions};
 
@@ -280,6 +296,30 @@ pub struct ConsoleOidc {
     /// `[admin_ui] allow_write`, as read at start: part of the cluster's `console_roles`
     /// digest ([`Self::digest_settings`]).
     allow_write: bool,
+    /// `[admin_ui.scim]`, when it is set: every sign-in and step-up is checked against the
+    /// accounts the provider sent. `None` in this release, whose start refuses the section.
+    scim: Option<ConsoleScim>,
+}
+
+/// The bounds of the sign-ins and sessions kept, for sessions that end after `idle_seconds`
+/// unused.
+fn limits_of(idle_seconds: i64) -> ConsoleLimits {
+    ConsoleLimits {
+        idle_seconds,
+        touch_every_seconds: TOUCH_EVERY_SECONDS,
+        clock_step_seconds: CLOCK_STEP_SECONDS,
+        max_sessions: MAX_SESSIONS,
+        max_sessions_per_subject: MAX_SESSIONS_PER_SUBJECT,
+        max_pending_logins: MAX_PENDING_LOGINS,
+        max_pending_logins_per_client: MAX_PENDING_LOGINS_PER_ADDRESS,
+    }
+}
+
+/// The bounds of a server without `[admin_ui.oidc]`, which makes no session: they only say
+/// which sessions of an earlier server count as live. The longest idle time a server can have,
+/// so that none is left out of the count.
+pub(crate) fn limits_without_sign_in() -> ConsoleLimits {
+    limits_of(i64::try_from(crate::config::MAX_IDLE_MINUTES * 60).unwrap_or(i64::MAX))
 }
 
 impl ConsoleOidc {
@@ -308,18 +348,9 @@ impl ConsoleOidc {
         let verifier = IdpRegistry::from_config(std::slice::from_ref(&idp), "")?;
         let http = jwks::fetch_client(FETCH_TIMEOUT, &[])?;
         let idle = i64::try_from(section.session_idle_minutes * 60)?;
-        let sessions = Sessions::new(
-            store,
-            ConsoleLimits {
-                idle_seconds: idle,
-                touch_every_seconds: TOUCH_EVERY_SECONDS,
-                clock_step_seconds: CLOCK_STEP_SECONDS,
-                max_sessions: MAX_SESSIONS,
-                max_sessions_per_subject: MAX_SESSIONS_PER_SUBJECT,
-                max_pending_logins: MAX_PENDING_LOGINS,
-                max_pending_logins_per_client: MAX_PENDING_LOGINS_PER_ADDRESS,
-            },
-        );
+        let scim = ConsoleScim::from_config(config)?;
+        let sessions = Sessions::new(store, limits_of(idle))
+            .with_accounts(scim.as_ref().map(|s| s.section().unknown_accounts.into()));
         metrics.console_sso_on();
         tracing::warn!(
             issuer = %section.issuer,
@@ -342,7 +373,48 @@ impl ConsoleOidc {
                 REVOCATION_CALLERS,
             ),
             allow_write: config.admin_ui.allow_write,
+            scim,
         }))
+    }
+
+    /// `[admin_ui.scim]`, when it is set.
+    pub fn scim(&self) -> Option<&ConsoleScim> {
+        self.scim.as_ref()
+    }
+
+    /// The settings that decide which account a sign-in belongs to, as the store keeps them;
+    /// `None` when no account is looked up.
+    pub(crate) fn join_settings(&self) -> Option<JoinSettings> {
+        let scim = self.scim.as_ref()?.section();
+        Some(JoinSettings {
+            issuer: self.section.issuer.clone(),
+            client_id: self.section.client_id.clone(),
+            join_claim: scim.join_claim.clone(),
+            unknown_accounts: scim.unknown_accounts.into(),
+        })
+    }
+
+    /// The account of an ID token: its value of `[admin_ui.scim] join_claim`, `None` without
+    /// the section. A value that cannot name an account is refused, whatever
+    /// `unknown_accounts` says ([`join_value`]), and a warning names the claim and the reason,
+    /// never the value: every sign-in fails like this until the provider is fixed.
+    fn account_of(&self, claims: &Map<String, Value>) -> Result<Option<String>, Refusal> {
+        let Some(scim) = &self.scim else {
+            return Ok(None);
+        };
+        let claim = &scim.section().join_claim;
+        match join_value(claims, claim) {
+            Ok(v) => Ok(Some(v.to_owned())),
+            Err(reason) => {
+                warn_unusable_join_claim(
+                    &REFUSED_ID_TOKEN_LOG,
+                    &self.section.issuer,
+                    claim,
+                    reason,
+                );
+                Err(Refusal::IdTokenInvalid(reason))
+            }
+        }
     }
 
     /// The store of sign-ins and sessions.
@@ -379,7 +451,27 @@ impl ConsoleOidc {
     /// The settings read at start that the cluster's `console_roles` digest covers besides the
     /// mappings (`cluster_status::console_settings`).
     pub fn digest_settings(&self) -> serde_json::Value {
-        crate::cluster_status::console_settings(&self.section, self.allow_write)
+        let mut settings = crate::cluster_status::console_settings(&self.section, self.allow_write);
+        // Only when on, so that nodes without the section agree with those of an older release.
+        if let Some(scim) = &self.scim {
+            settings["scim"] = crate::cluster_status::scim_settings(scim.section());
+        }
+        settings
+    }
+
+    /// The cluster's `console_roles` digest with the role mappings `roles` and, with
+    /// `[admin_ui.scim]`, the provider's tokens `tokens`: both are what a reload of the
+    /// operators reads again, so each is given, from memory or from the file.
+    pub(crate) fn console_digest(
+        &self,
+        roles: &[ConsoleRoleMapping],
+        tokens: Option<&ScimTokens>,
+    ) -> String {
+        let mut settings = self.digest_settings();
+        if let Some(tokens) = tokens {
+            settings["scim_tokens"] = json!(tokens.as_set());
+        }
+        crate::cluster_status::console_roles_digest(roles, &settings)
     }
 
     /// `allow_unverified_email`: a role mapping on `email` may match an address the provider
@@ -635,6 +727,15 @@ enum Refusal {
     StepUpNoRole,
     /// The session a step-up was for has ended.
     StepUpSessionGone,
+    /// With `[admin_ui.scim]`: the provider switched the account off. A step-up's session
+    /// ended.
+    AccountInactive,
+    /// With `[admin_ui.scim]` and `unknown_accounts = "refuse"`: the provider never sent the
+    /// account. A step-up's session ended.
+    AccountUnknown,
+    /// With `[admin_ui.scim]`: the account or one of its groups changed after the sign-in
+    /// began.
+    SignInAgain,
 }
 
 /// The `detail` of the `503` sent while the keys of the stored sessions cannot be used: fixed.
@@ -663,6 +764,9 @@ impl Refusal {
             Refusal::StepUpSubjectMismatch => "console_step_up_subject_mismatch",
             Refusal::StepUpNoRole => "console_step_up_no_role",
             Refusal::StepUpSessionGone => "console_session_invalid",
+            Refusal::AccountInactive => "console_account_inactive",
+            Refusal::AccountUnknown => "console_account_unknown",
+            Refusal::SignInAgain => "console_sign_in_again",
         }
     }
 
@@ -763,6 +867,25 @@ impl Refusal {
                 "console_session_invalid",
                 "the session this step-up was for has ended; sign in again",
             ),
+            Refusal::AccountInactive => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "console_account_inactive",
+                "your account is switched off for this console at the identity provider; only \
+                 the identity provider can switch it on again, and no attenuo admin can",
+            ),
+            Refusal::AccountUnknown => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "console_account_unknown",
+                "the identity provider signed you in but has not sent your account to this \
+                 console; your account must be assigned to the console's app at the identity \
+                 provider, and no attenuo admin can add it",
+            ),
+            Refusal::SignInAgain => ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "console_sign_in_again",
+                "accounts or groups changed at the identity provider while you were signing in, and \
+                 this may concern you; sign in again",
+            ),
         }
     }
 }
@@ -775,6 +898,9 @@ impl From<SessionStoreError> for Refusal {
             SessionStoreError::SignInsFull => Refusal::SignInsFull,
             // A revocation cancelled the sign-in in progress: it must start again.
             SessionStoreError::SignInGone => Refusal::StateInvalid,
+            SessionStoreError::AccountUnknown => Refusal::AccountUnknown,
+            SessionStoreError::AccountInactive => Refusal::AccountInactive,
+            SessionStoreError::SignInAgain => Refusal::SignInAgain,
             SessionStoreError::KeysUnavailable(m) => {
                 tracing::error!(detail = ?m, "the keys of the console sessions cannot be used");
                 Refusal::KeysUnavailable
@@ -961,6 +1087,51 @@ fn warn_unusable_id_token(
         rule,
         suppressed,
         "console sign-in refused: the provider's ID token cannot be used; fix it at the provider"
+    );
+    true
+}
+
+/// The value of `claim`, the claim that names the account ([`crate::config::ConsoleScimSection`]
+/// `join_claim`), or the fixed reason why it names none: the claim is missing, is not a string
+/// (a list with one entry is a list), is empty, or cannot be stored. The provider's calls name
+/// accounts by this value, so a session with a value no account can have could never be ended
+/// by one. Nothing is trimmed, folded or converted.
+fn join_value<'a>(claims: &'a Map<String, Value>, claim: &str) -> Result<&'a str, &'static str> {
+    use attenuo_audit::{console_accounts::name_key, MAX_ACCOUNT_TEXT_BYTES};
+    let value = claims.get(claim).ok_or("join_claim_missing")?;
+    let text = value.as_str().ok_or("join_claim_not_a_string")?;
+    if text.is_empty() {
+        return Err("join_claim_empty");
+    }
+    if text.contains('\0') {
+        return Err("join_claim_nul");
+    }
+    // As the store measures it: in lower case too, which can be longer.
+    if text.len() > MAX_ACCOUNT_TEXT_BYTES || name_key(text).len() > MAX_ACCOUNT_TEXT_BYTES {
+        return Err("join_claim_too_long");
+    }
+    Ok(text)
+}
+
+/// Log, within `limit`, a sign-in or step-up refused because the ID token's `claim` names no
+/// account ([`join_value`]). Names the claim and the reason, never the value. Returns whether a
+/// line was written.
+fn warn_unusable_join_claim(
+    limit: &attenuo_core::log_limit::LogLimit,
+    issuer: &str,
+    claim: &str,
+    reason: &'static str,
+) -> bool {
+    let Some(suppressed) = limit.allow(&format!("{issuer}\u{0}{reason}")) else {
+        return false;
+    };
+    tracing::warn!(
+        issuer = %issuer,
+        claim = ?claim,
+        reason,
+        suppressed,
+        "console sign-in refused: the ID token's value of [admin_ui.scim] join_claim cannot \
+         name an account; fix the claim at the provider, or name another one"
     );
     true
 }
@@ -1397,6 +1568,10 @@ async fn finish_verified(
     if auth_time.is_some_and(|t| auth_time_ahead(t, now_s)) {
         return Err(refuse(Refusal::IdTokenInvalid("auth_time_in_the_future")).await);
     }
+    let external_id = match oidc.account_of(claims) {
+        Ok(id) => id,
+        Err(r) => return Err(refuse(r).await),
+    };
     let roles = oidc.roles();
     let kept = mapped_claims(&roles::claims_read(&ctx.state, &roles), claims);
     warn_unverified_email(
@@ -1429,7 +1604,7 @@ async fn finish_verified(
         last_seen: now_s,
         expires_at: now_s
             + i64::try_from(oidc.section.session_max_hours * 3600).unwrap_or(i64::MAX / 2),
-        external_id: None,
+        external_id,
         client_id: Some(oidc.section.client_id.clone()),
     };
     let who = identity_of(&session, role);
@@ -1605,6 +1780,10 @@ async fn finish_step_up(
             return Err(refuse(Refusal::StepUpAcrMismatch).await);
         }
     }
+    let external_id = match oidc.account_of(claims) {
+        Ok(id) => id,
+        Err(r) => return Err(refuse(r).await),
+    };
     // The role from the step-up's own claims and the mappings in force, not the claims kept
     // at the first sign-in: someone removed from a group at the provider since is not raised.
     let roles = oidc.roles();
@@ -1629,6 +1808,7 @@ async fn finish_step_up(
             auth_time,
             acr.clone(),
             grant.clone(),
+            external_id.clone(),
             now,
         )
         .await;
@@ -1654,10 +1834,11 @@ async fn finish_step_up(
     let undo = match raised {
         Ok(StepUp::Raised { undo }) => Some(undo),
         Ok(StepUp::OtherAccount) => return Err(refuse(Refusal::StepUpSubjectMismatch).await),
-        // The last two are answers of an account rule, and none is given; the session is gone.
-        Ok(StepUp::Gone | StepUp::AccountUnknown | StepUp::AccountInactive) => {
-            return Err(refuse(Refusal::StepUpSessionGone).await)
-        }
+        Ok(StepUp::Gone) => return Err(refuse(Refusal::StepUpSessionGone).await),
+        // The store ended the session with either answer: the page's next request finds none
+        // and shows the sign-in, as after `NoRole`.
+        Ok(StepUp::AccountUnknown) => return Err(refuse(Refusal::AccountUnknown).await),
+        Ok(StepUp::AccountInactive) => return Err(refuse(Refusal::AccountInactive).await),
         Ok(StepUp::NoRole) => {
             tracing::info!(
                 issuer = %verified.issuer,
@@ -1678,6 +1859,7 @@ async fn finish_step_up(
             let ours = |s: &ConsoleSession| {
                 s.issuer == verified.issuer
                     && s.subject == verified.subject
+                    && (external_id.is_none() || s.external_id == external_id)
                     && s.auth_time.is_some_and(|t| t >= auth_time)
                     && s.acr == acr
                     && grant
@@ -2269,38 +2451,101 @@ fn step_up_required(oidc: &ConsoleOidc, reason: &'static str) -> ApiError {
     )
 }
 
-/// The body of `POST /admin/console/sessions/revoke`.
+/// The body of `POST /admin/console/sessions/revoke`: one account (`sub`), or everyone
+/// (`all`), never both (`RevokeBody::target`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RevokeBody {
     /// The account's `sub`.
-    sub: String,
-    /// The account's issuer; default the provider's.
-    #[serde(default)]
-    issuer: Option<String>,
+    #[serde(default, deserialize_with = "not_null")]
+    sub: Option<String>,
+    /// The account's issuer; default the provider's, for a `null` too.
+    #[serde(default, deserialize_with = "not_null")]
+    issuer: Option<Option<String>>,
+    /// `true`: every account.
+    #[serde(default, deserialize_with = "not_null")]
+    all: Option<bool>,
+}
+
+/// A member that is there, as `T` reads it, so a `null` is not a member left out: a body made
+/// with an empty `sub` must not be read as one for everyone.
+fn not_null<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+/// Whose sessions a revocation ends.
+enum RevokeTarget {
+    /// The account `sub` of `issuer`.
+    Account {
+        /// Its issuer.
+        issuer: String,
+        /// Its `sub`.
+        sub: String,
+    },
+    /// Everyone's.
+    Everyone,
+}
+
+impl RevokeBody {
+    /// Whose sessions the body names: exactly one of `sub` and `all: true`, and `issuer` only
+    /// with `sub`. A body that names both, or neither, is refused rather than read as one of
+    /// them.
+    fn target(self, default_issuer: &str) -> Result<RevokeTarget, ApiError> {
+        let invalid = |why: String| Err(ApiError::bad_request("invalid_request", why));
+        match (self.sub, self.issuer, self.all) {
+            (None, None, Some(true)) => Ok(RevokeTarget::Everyone),
+            (Some(sub), issuer, None) => {
+                let issuer = issuer
+                    .flatten()
+                    .unwrap_or_else(|| default_issuer.to_owned());
+                for (name, v) in [("sub", &sub), ("issuer", &issuer)] {
+                    if v.is_empty() || v.len() > MAX_REVOKE_FIELD || v.chars().any(char::is_control)
+                    {
+                        return invalid(format!(
+                            "`{name}` must be 1 to {MAX_REVOKE_FIELD} bytes with no control \
+                             character"
+                        ));
+                    }
+                }
+                Ok(RevokeTarget::Account { issuer, sub })
+            }
+            _ => invalid(
+                "the body must be {\"sub\": \"...\"}, with an optional `issuer`, for one account, \
+                 or {\"all\": true} for every account"
+                    .into(),
+            ),
+        }
+    }
 }
 
 /// `POST /admin/console/sessions/revoke` (role `admin`): body `{"sub": "...", "issuer": "..."}`
-/// (`issuer` optional, the provider's by default). Deletes every sign-in in progress (a sign-in
+/// (`issuer` optional, the provider's by default) for one account, or `{"all": true}` for every
+/// account. Deletes every sign-in in progress (a sign-in
 /// does not name its account until its callback, so every one must start again) and every
-/// console session of that account from the store, in one transaction, so every node refuses
+/// console session of that account, or every one, from the store, in one transaction, so every
+/// node refuses
 /// the sessions from the next request on and a callback held back from before the revocation
-/// makes no session. Writes an `admin.console.sessions.revoke` record on the default tenant's
+/// makes no session. Writes an `admin.console.sessions.revoke` record on the platform's
 /// chain. The revocation stands even when the record cannot be written (undoing it would be the
 /// unsafe direction): the answer's `audit_id` is then `null`. Answers `{"issuer", "sub",
 /// "revoked": <live sessions ended>, "sign_ins_cancelled": <sign-ins in progress deleted>,
-/// "audit_id"}`. Without console sign-in: 404 `not_found`. For a console session this is a
+/// "audit_id"}`, with `"all": true` in place of `issuer` and `sub` for every account. Without
+/// console sign-in: 404 `not_found`. For a console session this is a
 /// step-up route ([`STEP_UP_ROUTES`]). One caller (its subject, a bearer or a console session
 /// alike) makes at most [`REVOCATIONS_PER_MINUTE`] revocations a minute: each cancels every
 /// sign-in in progress, so this keeps the route from being used to stop everyone signing in.
 ///
 /// # Errors
 ///
-/// 404 `not_found` without console sign-in; 400 `invalid_request` for a body that is not
+/// 404 `not_found` without console sign-in; 400 `invalid_request` for a body that is neither
 /// `{"sub", "issuer"?}` with values of 1 to [`MAX_REVOKE_FIELD`] bytes and no control
-/// character; 429 `rate_limited` (with `Retry-After`) past [`REVOCATIONS_PER_MINUTE`]; 503
-/// `encryption_key_unavailable` (with `Retry-After`) while the keys the sessions are looked up
-/// under cannot be had; 500 on a store fault.
+/// character, nor `{"all": true}`; 429 `rate_limited` (with `Retry-After`) past
+/// [`REVOCATIONS_PER_MINUTE`]; 503 `encryption_key_unavailable` (with `Retry-After`) while the
+/// keys the sessions of one account are looked up under cannot be had; 500 on a store fault.
 pub async fn revoke_sessions(
     State(state): State<Arc<AppState>>,
     axum::Extension(who): axum::Extension<AdminIdentity>,
@@ -2312,15 +2557,7 @@ pub async fn revoke_sessions(
         ));
     };
     let body: RevokeBody = crate::routes::parse_json(&body)?;
-    let issuer = body.issuer.unwrap_or_else(|| oidc.issuer().to_owned());
-    for (name, v) in [("sub", &body.sub), ("issuer", &issuer)] {
-        if v.is_empty() || v.len() > MAX_REVOKE_FIELD || v.chars().any(char::is_control) {
-            return Err(ApiError::bad_request(
-                "invalid_request",
-                format!("`{name}` must be 1 to {MAX_REVOKE_FIELD} bytes with no control character"),
-            ));
-        }
-    }
+    let target = body.target(oidc.issuer())?;
     let caller = who.subject();
     if let Some(retry) = crate::limits::refused_after(
         oidc.revocations
@@ -2339,40 +2576,51 @@ pub async fn revoke_sessions(
     }
     to_the_end(async move {
         let now = state.now().unix_timestamp();
-        let done = oidc
-            .sessions
-            .revoke_subject(issuer.clone(), body.sub.clone(), now)
-            .await
-            .map_err(|e| Refusal::from(e).into_api())?;
-        tracing::warn!(
-            operator = %who.name,
-            issuer = %issuer,
-            sub = ?body.sub,
-            revoked = done.sessions,
-            sign_ins_cancelled = done.sign_ins,
-            "console sessions revoked"
-        );
+        let done = match &target {
+            RevokeTarget::Account { issuer, sub } => {
+                oidc.sessions
+                    .revoke_subject(issuer.clone(), sub.clone(), now)
+                    .await
+            }
+            RevokeTarget::Everyone => oidc.sessions.revoke_all(now).await,
+        }
+        .map_err(|e| Refusal::from(e).into_api())?;
+        // Whose, for the record and the answer.
+        let mut whose = match target {
+            RevokeTarget::Account { issuer, sub } => {
+                tracing::warn!(
+                    operator = %who.name,
+                    issuer = %issuer,
+                    sub = ?sub,
+                    revoked = done.sessions,
+                    sign_ins_cancelled = done.sign_ins,
+                    "console sessions revoked"
+                );
+                json!({ "issuer": issuer, "sub": sub })
+            }
+            RevokeTarget::Everyone => {
+                tracing::warn!(
+                    operator = %who.name,
+                    revoked = done.sessions,
+                    sign_ins_cancelled = done.sign_ins,
+                    "every console session revoked"
+                );
+                json!({ "all": true })
+            }
+        };
+        whose["revoked"] = json!(done.sessions);
+        whose["sign_ins_cancelled"] = json!(done.sign_ins);
         let audit_id = audit_event(
             &state,
             who,
             "admin.console.sessions.revoke",
             attenuo_core::Decision::Allow,
             crate::routes::REASON_ADMIN_ACTION,
-            json!({
-                "issuer": issuer,
-                "sub": body.sub,
-                "revoked": done.sessions,
-                "sign_ins_cancelled": done.sign_ins,
-            }),
+            whose.clone(),
         )
         .await;
-        Ok(Json(json!({
-            "issuer": issuer,
-            "sub": body.sub,
-            "revoked": done.sessions,
-            "sign_ins_cancelled": done.sign_ins,
-            "audit_id": audit_id,
-        })))
+        whose["audit_id"] = json!(audit_id);
+        Ok(Json(whose))
     })
     .await
 }
