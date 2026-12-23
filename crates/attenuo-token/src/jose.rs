@@ -3,8 +3,8 @@
 //! tokens, ID-JAGs and Workload Authorization Grants.
 //!
 //! Also the list of the header `typ` values this project signs ([`SIGNED_TYPES`]), so that a
-//! verifier that expects one kind of JWT can refuse the others, and the one comparison of a
-//! `typ` ([`typ_is`]).
+//! verifier that expects one kind of JWT can refuse the others, and the comparison of the `typ`
+//! of an outside JWT with a named one ([`typ_is`]).
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -18,8 +18,8 @@ pub const CRIT: &str = "crit";
 /// approval token, a DPoP proof and a client assertion.
 ///
 /// A verifier of a JWT that another issuer signs refuses each of these that it does not expect
-/// (RFC 8725 section 3.11). A new kind of signed JWT belongs here; a test fails while a `typ`
-/// this crate signs is missing.
+/// (RFC 8725 section 3.11). A new kind of signed JWT belongs here. In debug builds the issuer
+/// signs no `typ` that is missing, and a test looks for missing ones in this crate's sources.
 pub const SIGNED_TYPES: &[&str] = &[
     crate::claims::TOKEN_TYPE,
     crate::approval::APPROVAL_TOKEN_TYPE,
@@ -117,7 +117,9 @@ mod tests {
                 if path.is_dir() {
                     dirs.push(path);
                 } else if path.extension().is_some_and(|e| e == "rs") {
-                    let text = std::fs::read_to_string(&path).unwrap();
+                    let text = std::fs::read_to_string(&path)
+                        .unwrap()
+                        .replace("\r\n", "\n");
                     let code = text.split("#[cfg(test)]\nmod ").next().unwrap();
                     let words: Vec<&str> = code
                         .lines()
@@ -273,8 +275,9 @@ mod tests {
         }
     }
 
-    /// Each verifier of attenuo's own tokens refuses the other types: the tokens are good in
-    /// every way but the header's `typ`.
+    /// Each verifier of attenuo's own tokens refuses the other types, `JWT` and a header with no
+    /// `typ`, and takes its own only as it is written: the tokens are good in every way but the
+    /// header's `typ`.
     #[test]
     fn each_verifier_refuses_every_other_signed_type() {
         use attenuo_core::{AgentId, Capability, CapabilitySet, OriginatingUser};
@@ -305,26 +308,35 @@ mod tests {
         };
         let approval = i.issue_approval(&grant).unwrap();
         let proof_key = crate::DpopKey::generate().unwrap();
-        for typ in SIGNED_TYPES {
-            let retyped = |token: &str| {
-                i.resign_with_header(token, |h| {
+        let upper: Vec<String> = SIGNED_TYPES.iter().map(|t| t.to_uppercase()).collect();
+        let types = SIGNED_TYPES.iter().copied().map(Some);
+        let others = upper.iter().map(|t| Some(t.as_str()));
+        for typ in types.chain(others).chain([Some("JWT"), None]) {
+            let set = |h: &mut Map<String, Value>| {
+                h.remove("typ");
+                if let Some(typ) = typ {
                     h.insert("typ".into(), json!(typ));
-                })
+                }
             };
+            let retyped = |token: &str| i.resign_with_header(token, set);
             let got = v.verify(&retyped(&delegation), t0()).map(|_| ());
-            if *typ == crate::TOKEN_TYPE {
-                assert!(got.is_ok(), "{typ}: {got:?}");
+            if typ == Some(crate::TOKEN_TYPE) {
+                assert!(got.is_ok(), "{typ:?}: {got:?}");
             } else {
-                assert!(matches!(got, Err(crate::TokenError::WrongType)), "{typ}");
+                assert!(matches!(got, Err(crate::TokenError::WrongType)), "{typ:?}");
             }
             let got = v.verify_approval(&retyped(&approval), t0()).map(|_| ());
-            if *typ == crate::APPROVAL_TOKEN_TYPE {
-                assert!(got.is_ok(), "{typ}: {got:?}");
+            if typ == Some(crate::APPROVAL_TOKEN_TYPE) {
+                assert!(got.is_ok(), "{typ:?}: {got:?}");
             } else {
-                assert!(matches!(got, Err(crate::TokenError::WrongType)), "{typ}");
+                assert!(matches!(got, Err(crate::TokenError::WrongType)), "{typ:?}");
             }
+            let mut header = Map::new();
+            header.insert("alg".into(), json!(proof_key.alg()));
+            header.insert("jwk".into(), json!(proof_key.public_jwk()));
+            set(&mut header);
             let proof = proof_key.sign_jws(
-                &json!({"typ": typ, "alg": proof_key.alg(), "jwk": proof_key.public_jwk()}),
+                &Value::Object(header),
                 &json!({"jti": "1", "htm": "POST", "htu": "https://attenuo.test/token",
                         "iat": t0().unix_timestamp()}),
             );
@@ -337,10 +349,10 @@ mod tests {
                 future_skew: time::Duration::ZERO,
             };
             let got = crate::dpop::verify_proof(&proof, &check).map(|_| ());
-            if *typ == crate::dpop::DPOP_PROOF_TYPE {
-                assert_eq!(got, Ok(()), "{typ}");
+            if typ == Some(crate::dpop::DPOP_PROOF_TYPE) {
+                assert_eq!(got, Ok(()), "{typ:?}");
             } else {
-                assert_eq!(got, Err(crate::DpopError::WrongType), "{typ}");
+                assert_eq!(got, Err(crate::DpopError::WrongType), "{typ:?}");
             }
         }
     }

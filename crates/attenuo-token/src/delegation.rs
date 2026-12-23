@@ -1295,7 +1295,8 @@ mod tests {
         let key = DelegatedKey::from_seed(&seed).unwrap();
         let file = Issuer::from_pem(config(), &signer.key.private_pem()).unwrap();
         assert_eq!(key.kid(), file.key_id());
-        let header = Header::new(Algorithm::EdDSA);
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.typ = Some(TOKEN_TYPE.to_owned());
         let claims = json!({"iss": "x", "n": 1, "s": "\u{e9}\"/"});
         assert_eq!(
             crate::issuer::TokenKey::Delegated {

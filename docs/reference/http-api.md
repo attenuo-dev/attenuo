@@ -669,10 +669,10 @@ A JWT names its kind in the header `typ`, and one kind is not taken as another (
 | --- | --- | --- | --- |
 | `actor_token` | any other value, or none | the four, `oauth-id-jag+jwt`, `at+jwt`, `oauth-wag+jwt` | `actor_token_typ_mismatch` |
 | client assertion, of an agent or a PEP | `client-authentication+jwt`, any other value, or none | the other three of the four, `oauth-id-jag+jwt`, `at+jwt`, `oauth-wag+jwt` | `client_assertion_malformed` |
-| ID token, at `POST /token` and at `POST /approvals/{id}` | any other value, or none | every value that ends in `+jwt`, so the four too | `typ_mismatch` |
+| ID token, at `POST /token` and at `GET` and `POST /approvals/{id}` | any other value, or none | every value that ends in `+jwt`, so the four too | `typ_mismatch`; at the approval routes `agent_token_refused` for a token that names this server as its `iss` |
 | ID token of a [console sign-in](#console-sign-in) | any other value, or none | every value that ends in `+jwt`, so the four too | `console_login_id_token_invalid`, `detail` `typ_mismatch` |
-| ID-JAG | `oauth-id-jag+jwt` | everything else, and none | `typ_mismatch` |
-| Workload Authorization Grant | `oauth-wag+jwt` | everything else, and none (it is then read as an ID-JAG) | `typ_mismatch` |
+| ID-JAG | `oauth-id-jag+jwt` | everything else, and none (in a JWT bearer grant, `oauth-wag+jwt` is read as the next row when `[[wag_issuers]]` is set) | `typ_mismatch` |
+| Workload Authorization Grant | `oauth-wag+jwt` | everything else, and none (it is then read as an ID-JAG) | `typ_mismatch`, or `client_auth_missing` when the request has no client credentials |
 
 In this table a `typ` is compared as RFC 7515 section 4.1.9 says: letter case does not matter, and `application/` may stand in front. A delegation token, an approval token and a DPoP proof are checked where they are used, against exactly the `typ` above.
 

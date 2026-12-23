@@ -1,9 +1,8 @@
 //! A JWT of one kind is not taken as another (RFC 8725 section 3.11): an approval token, a
 //! delegation token and every other type attenuo signs are refused for their header `typ` as an
 //! actor token, a client assertion, an ID token, an ID-JAG and a Workload Authorization Grant.
-//! A second issuer ([`common::second_issuer`]) signs them, with a good signature, `iss`, `aud`,
-//! `sub` and `exp`. Each test also sends the same claims under a `typ` that fits, so that `typ`
-//! alone decides.
+//! A second issuer ([`common::second_issuer`]) signs them. Each test also sends the same claims
+//! under a `typ` that fits, so that `typ` alone decides.
 //!
 //! An approver's ID token is in `approvals.rs`, a console sign-in in
 //! `src/console_oidc/flow_tests.rs`.
@@ -286,7 +285,12 @@ async fn no_type_attenuo_signs_is_an_id_token() {
     let want = refused("typ_mismatch");
     for token in h.real(IDP, CLIENT_AUD, "alice") {
         assert_eq!(h.as_subject(&token, ID_TOKEN).await, want);
-        for typ in SIGNED_TYPES.iter().flat_map(|t| spellings(t)) {
+        let unknown = ["vendor+jwt".to_owned()];
+        for typ in SIGNED_TYPES
+            .iter()
+            .flat_map(|t| spellings(t))
+            .chain(unknown)
+        {
             let token = h.second.retyped(&token, Some(&typ));
             assert_eq!(h.as_subject(&token, ID_TOKEN).await, want, "{typ}");
         }
@@ -315,6 +319,8 @@ async fn no_type_attenuo_signs_is_an_id_jag() {
         assert_eq!(h.as_subject(&token, ID_JAG).await, want, "{typ}");
         assert_eq!(h.as_grant(&token, true).await, want, "{typ}");
     }
+    let untyped = h.second.sign(None, &id_jag_claims(&h));
+    assert_eq!(h.as_subject(&untyped, ID_JAG).await, want);
     let ok = h.second.sign(Some("oauth-id-jag+jwt"), &id_jag_claims(&h));
     assert_eq!(h.as_subject(&ok, ID_JAG).await, accepted());
 }
@@ -330,6 +336,9 @@ async fn no_type_attenuo_signs_is_a_workload_authorization_grant() {
             let token = h.second.retyped(&token, Some(&typ));
             assert_eq!(h.as_grant(&token, true).await, want, "{typ}");
         }
+        // What is not typed as such a grant is read as an ID-JAG, which needs the agent.
+        let missing = (StatusCode::UNAUTHORIZED, "client_auth_missing".to_owned());
+        assert_eq!(h.as_grant(&token, false).await, missing);
         let ok = h.second.retyped(&token, Some("oauth-wag+jwt"));
         assert_eq!(h.as_grant(&ok, false).await, accepted());
     }
