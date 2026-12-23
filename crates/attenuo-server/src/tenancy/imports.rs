@@ -37,19 +37,18 @@
 //!
 //! A tenant whose records cannot be written or do not agree with its marker is held with no
 //! keys (`tenant_import_pending`, `tenant_import_mismatch`, `tenant_import_unpinned`,
-//! `tenant_import_unrecorded`): no route and no worker. The hold keeps the digest of the keys read, so nodes with the same key
-//! files report the same digests whether they hold the tenant or serve it
-//! (`crate::cluster_status::tenant_keys_digest`). The next tenants reload, takeover or start
-//! checks it again (its own keys reload cannot be reached: a tenant with no keys has no
-//! routes). A tenants reload checks the tenants it finds with keys too, and holds one whose
-//! import no longer agrees or cannot be read, at once, so the hold stays when that reload is
-//! refused after. The keys reload of a served tenant holds it when its import does not agree
-//! under the new keys and under those in force ([`Imports::check_new`]), or has no marker. So
-//! does the step that puts keys on a chain
-//! ([`crate::tenancy::hold_refused`]), for an import that changed after the check. The store
+//! `tenant_import_unrecorded`): no route and no worker. The hold keeps the digest of the keys read,
+//! so nodes with the same key files report the same digests whether they hold the tenant or serve
+//! it (`crate::cluster_status::tenant_keys_digest`). The next tenants reload, takeover or start
+//! checks it again (its own keys reload cannot be reached: a tenant with no keys has no routes). A
+//! tenants reload checks the tenants it finds with keys too, and holds one whose import no longer
+//! agrees or cannot be read, at once, so the hold stays when that reload is refused after. The keys
+//! reload of a served tenant holds it when its import does not agree under the new keys and under
+//! those in force ([`Imports::check_new`]), or has no marker. So does the step that puts keys on a
+//! chain ([`crate::tenancy::hold_refused`]), for an import that changed after the check. The store
 //! itself refuses every other first record of an imported chain, so a held tenant's import can
-//! always still be finished. It checks the marker for that first record only: for the later
-//! ones the server asks before it writes one of its own in a chain it does not serve
+//! always still be finished. It checks the marker for that first record only: for the later ones
+//! the server asks before it writes one of its own in a chain it does not serve
 //! ([`finish_before_record`]).
 //!
 //! **A record that is gone.** An import record missing below later rows counts as pruned only
@@ -102,16 +101,16 @@ pub(crate) struct SourceKeys {
 }
 
 /// The keys of the import of `tenant`, from its marker, once that marker is the one `pins`
-/// names and its chain, its marker and its records agree; `None` for a tenant that was not imported. An import whose records are only
-/// not written yet has its keys: its chain holds nothing of its own to sign. `keys` are the
-/// tenant's own, as its chain is about to be given them: a prune anchor over the import record
-/// counts only when it verifies under them.
+/// names and its chain, its marker and its records agree; `None` for a tenant that was not
+/// imported. An import that lacks only its two records has its keys: its chain holds nothing of its
+/// own to sign. `keys` are the tenant's own, as its chain is about to be given them: a prune
+/// anchor over the import record counts only when it verifies under them.
 ///
 /// # Errors
 ///
 /// [`AuditError::Tenancy`] (`tenant_import_mismatch`, `tenant_import_unpinned`,
-/// `tenant_import_unrecorded`) for an import that does not agree; a store fault, a store too busy only past the tries of [`key_step`].
-/// The chain then gets no keys.
+/// `tenant_import_unrecorded`) for an import that does not agree; a store fault, a store too busy
+/// only past the tries of [`key_step`]. The chain then gets no keys.
 pub(crate) fn source_keys<A: AuditTenancy + ?Sized>(
     audit: &A,
     pins: &ImportPins,
@@ -810,8 +809,8 @@ pub(crate) struct KeysUnread {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NoRecord {
     /// `tenant_import_mismatch`, `tenant_import_unpinned` or `tenant_import_unrecorded` for an
-    /// import that does not agree, `tenant_chain_unjudged` for one that cannot be judged without the tenant's keys,
-    /// `tenant_import_pending` for one that could not be read or finished now.
+    /// import that does not agree, `tenant_chain_unjudged` for one that cannot be judged without
+    /// the tenant's keys, `tenant_import_pending` for one that could not be read or finished now.
     pub(crate) code: &'static str,
     /// Whether the same call may do later: the store failed or was too busy, or Vault did not
     /// give the tenant's keys.

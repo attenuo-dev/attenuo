@@ -702,9 +702,9 @@ fn write_key_file(path: &Path, pem: &str) -> std::io::Result<()> {
 }
 
 /// The key directory `dir`, a tenant's or the platform's, made with its missing parents (each
-/// with mode 0700) when it is not there, and checked ([`check_key_dir`]). Each directory made is synced
-/// into its parent, so the directory that will hold the only copy of the key survives a power
-/// loss once the key is written into it and the first record that names the key is durable.
+/// with mode 0700) when it is not there, and checked ([`check_key_dir`]). Each directory made is
+/// synced into its parent, so the directory that will hold the only copy of the key survives a
+/// power loss once the key is written into it and the first record that names the key is durable.
 fn make_key_dir(dir: &Path) -> std::io::Result<()> {
     let mut missing = Vec::new();
     let mut at = Some(dir);
@@ -827,8 +827,8 @@ fn dir_refused(why: &'static str) -> std::io::Error {
 /// names is opened once, with `O_DIRECTORY` and `O_NOFOLLOW` on the resolved path, and the
 /// open directory's owner and mode are checked ([`dir_refusal`]); the path must still name
 /// that directory afterwards. The key files are then read through the open directory
-/// ([`read_signing`], [`read_previous`]). Reading by its group or others is not checked, as for the issuer
-/// key files: the rule is about who may change the key, not who may read it.
+/// ([`read_signing`], [`read_previous`]). Reading by its group or others is not checked, as for the
+/// issuer key files: the rule is about who may change the key, not who may read it.
 #[cfg(unix)]
 fn check_key_dir(dir: &Path) -> std::io::Result<OpenKeyDir> {
     use std::os::unix::fs::MetadataExt as _;
@@ -1152,8 +1152,8 @@ fn holder_refusal(dir_uid: u32, mode: u32, entry_uid: u32, euid: u32) -> Option<
     }
 }
 
-/// Off Unix: the retired key files in `dir`, by name: every `*.pem` entry; nothing when `dir` does not
-/// exist. A name that starts with `.` is left alone; any other entry is refused.
+/// Off Unix: the retired key files in `dir`, by name: every `*.pem` entry; nothing when `dir` does
+/// not exist. A name that starts with `.` is left alone; any other entry is refused.
 #[cfg(not(unix))]
 fn previous_files(dir: &Path) -> Result<Vec<PathBuf>, KeyFileError> {
     let entries = match std::fs::read_dir(dir) {

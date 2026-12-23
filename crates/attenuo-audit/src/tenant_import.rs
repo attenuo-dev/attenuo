@@ -556,8 +556,8 @@ pub fn marker_in<'a>(markers: &'a [(String, String)], tenant: &TenantId) -> Opti
 
 /// What `facts` alone say of the import into `tenant`: a read any node may make, the leader or
 /// not. `Ok(None)` for a tenant with no imported chain, no marker and no pin, else its marker,
-/// which is the one `pins` names and agrees with the chain's form. Whether the two records are written is not in the facts
-/// ([`import_progress`] reads it).
+/// which is the one `pins` names and agrees with the chain's form. Whether the two records are
+/// written is not in the facts ([`import_progress`] reads it).
 ///
 /// # Errors
 ///
@@ -673,13 +673,13 @@ fn judge_marker(
 }
 
 /// The import into `tenant` as the store holds it: its chain's form, its marker, which must be
-/// the one `pins` names, and the two records. A chain of the imported form needs its marker, and a marker needs a chain of the
-/// imported form; a record found must be the marker's, member for member, the tenant's at
-/// `v2_from_seq` exactly. When the oldest own row kept is a later one, the record is taken as
-/// written only if a prune anchor of the chain that verifies covers every row that is missing
-/// (the store prunes only past what the tenant wrote itself); rows gone with no such anchor
-/// were not pruned. The anchor must verify under `own`, the tenant's own keys as its chain is
-/// about to trust them, with the source's keys added from the marker (which vouch for the
+/// the one `pins` names, and the two records. A chain of the imported form needs its marker, and a
+/// marker needs a chain of the imported form; a record found must be the marker's, member for
+/// member, the tenant's at `v2_from_seq` exactly. When the oldest own row kept is a later one, the
+/// record is taken as written only if a prune anchor of the chain that verifies covers every row
+/// that is missing (the store prunes only past what the tenant wrote itself); rows gone with no
+/// such anchor were not pruned. The anchor must verify under `own`, the tenant's own keys as its
+/// chain is about to trust them, with the source's keys added from the marker (which vouch for the
 /// imported section only). With no `own` such an import is not judged.
 ///
 /// The newest anchor stored over the record must verify under the same keys, whether its prune
@@ -691,10 +691,10 @@ fn judge_marker(
 /// [`AuditError::Tenancy`]: [`TENANT_IMPORT_UNRECORDED`] for an imported chain with no marker,
 /// [`TENANT_IMPORT_UNPINNED`] for a marker `pins` do not name, [`TENANT_IMPORT_MISMATCH`] for a
 /// marker that is not the one pinned, does not parse, names no imported chain, or whose records
-/// are not the ones the server writes for it, for a pin with no marker, and for a record of the tenant's
-/// chain that is missing with no anchor over it that verifies, or over which the newest anchor
-/// does not verify under `own`; [`TENANT_IMPORT_UNJUDGED`] for
-/// one that is missing when `own` is `None`; a store fault.
+/// are not the ones the server writes for it, for a pin with no marker, and for a record of the
+/// tenant's chain that is missing with no anchor over it that verifies, or over which the newest
+/// anchor does not verify under `own`; [`TENANT_IMPORT_UNJUDGED`] for one that is missing when
+/// `own` is `None`; a store fault.
 pub fn import_progress<S: AuditTenancy + ?Sized>(
     store: &S,
     pins: &ImportPins,

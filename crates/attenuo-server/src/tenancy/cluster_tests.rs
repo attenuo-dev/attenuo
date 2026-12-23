@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 
 use crate::cluster::Role;
 use crate::config::{Config, TenancySection, TenancyVaultSection};
+use crate::read_limits_tests::{ends, hold};
 use crate::AppState;
 
 const URL_ENV: &str = "ATTENUO_TEST_POSTGRES_URL";
@@ -3654,6 +3655,185 @@ async fn a_reports_reads_of_key_files_are_bounded() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
+/// A report with files that were not read in time: their sets are `unchecked`, `unread` names
+/// them, and they show no drift, a tenant that this node has not loaded (another node added
+/// it) included; the record of the digests in force still verifies, and there is no value to
+/// accept files that were not all read. The node's own row is written each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_whose_files_are_late_shows_no_drift() {
+    let Some(db) = Db::new("a_report_whose_files_are_late_shows_no_drift").await else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let b = db.node_with_key_files("b").await;
+    assert_eq!(b.tick().await, Role::Standby);
+    // Beta is in the digests in force and in the files, not in b's memory.
+    db.write_tenant("beta", "");
+    reload_tenants_on(&a).await.unwrap();
+    let whole = db.report_of(&b).await;
+    assert_eq!(whole["drift"], json!([]), "{whole}");
+    assert_eq!(whole["in_force_verified"], json!(true), "{whole}");
+    assert!(whole["files"].get("unread").is_none(), "{whole}");
+    assert!(whole["files"]["digests"]["tenant:beta"].is_string());
+
+    let short = Duration::from_millis(100);
+    for (read, unread, unchecked) in [
+        (
+            "config",
+            &["agents", "keys", "operators"][..],
+            &["agents", "keys", "operators"][..],
+        ),
+        ("keys", &["keys"], &["keys"]),
+        ("guard", &["guard"], &["guard"]),
+        (
+            "tenants",
+            &["tenants"],
+            &["tenant-keys:acme", "tenant:acme"],
+        ),
+    ] {
+        let name = format!("cluster report: {read}");
+        b.state().reload_reads.set_limit(&name, short);
+        let held = hold(b.state(), &name);
+        for _ in 0..2 {
+            let report = ends(db.report_of(&b)).await;
+            assert_eq!(report["drift"], json!([]), "{read}: {report}");
+            assert_eq!(report["in_force_verified"], json!(true), "{read}");
+            let files = &report["files"];
+            let names: Vec<&String> = files["unread"].as_object().unwrap().keys().collect();
+            assert_eq!(names, unread, "{read}: {report}");
+            let digests = files["digests"].as_object().unwrap();
+            let not_read: Vec<&String> = digests
+                .iter()
+                .filter(|(_, d)| **d == json!("unchecked"))
+                .map(|(set, _)| set)
+                .collect();
+            assert_eq!(not_read, unchecked, "{read}: {report}");
+            // The rest is read, the platform chain's key files too.
+            assert_eq!(
+                digests["platform-keys"], whole["files"]["digests"]["platform-keys"],
+                "{read}: {report}"
+            );
+        }
+        let state = axum::extract::State(Arc::clone(b.state()));
+        let axum::Json(status) = ends(crate::cluster_status::cluster_status(state))
+            .await
+            .unwrap();
+        assert_eq!(status["drift"], json!([]), "{read}: {status}");
+        let in_force = &status["in_force"];
+        assert_eq!(in_force["verified"], json!(true), "{read}: {status}");
+        assert_eq!(in_force["accept_value"], Value::Null, "{read}: {status}");
+        drop(held);
+        b.state()
+            .reload_reads
+            .set_limit("no such read", Duration::ZERO);
+    }
+}
+
+/// A standby whose key files, or whose config file, are not read in time after the leader
+/// rotated its key: the record of the digests in force is signed with a key the standby does
+/// not have in memory, so whether it verifies is not known. That is no drift; a set that was
+/// read and differs is still named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_with_late_key_files_after_a_rotation_does_not_show_every_set_as_drift() {
+    let test = "a_report_with_late_key_files_after_a_rotation_does_not_show_every_set_as_drift";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    db.write_tenant("acme", "display_name = \"Acme\"\n");
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let b = db.node_with_key_files("b").await;
+    assert_eq!(b.tick().await, Role::Standby);
+    // The rotation, in the config file both nodes read, then the leader's reload and a record
+    // of the digests in force under the new key.
+    let (config, first) = (
+        db.dir.path().join("attenuo.toml"),
+        db.dir.path().join("k1.pem"),
+    );
+    let second = db.dir.path().join("k2.pem");
+    let key = new_key();
+    std::fs::write(&second, key.private_key_pem()).unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    let old = format!("private_key_pem_path = {:?}", first.display().to_string());
+    assert!(text.contains(&old));
+    let new = format!(
+        "private_key_pem_path = {:?}\nprevious_key_paths = [{:?}]",
+        second.display().to_string(),
+        first.display().to_string()
+    );
+    std::fs::write(&config, text.replace(&old, &new)).unwrap();
+    platform_reload_in_term(&a).await.unwrap();
+    reload_tenants_on(&a).await.unwrap();
+    assert_eq!(newest_in_force(&db).await.kid, key.key_id());
+    let report = db.report_of(&b).await;
+    assert_eq!(report["in_force_verified"], json!(true), "{report}");
+    assert_eq!(report["drift"], json!([]), "{report}");
+
+    let reads = &b.state().reload_reads;
+    for read in ["keys", "config"] {
+        let name = format!("cluster report: {read}");
+        reads.set_limit(&name, Duration::from_millis(100));
+        let held = hold(b.state(), &name);
+        for (acme, drift) in [("Acme", json!([])), ("Other", json!(["tenant:acme"]))] {
+            db.write_tenant("acme", &format!("display_name = \"{acme}\"\n"));
+            let report = ends(db.report_of(&b)).await;
+            assert_eq!(report["in_force_verified"], Value::Null, "{read}: {report}");
+            assert_eq!(report["drift"], drift, "{read}: {report}");
+            let body = ends(route_of(&b)).await;
+            assert_eq!(body["in_force"]["verified"], Value::Null, "{read}: {body}");
+            assert_eq!(body["drift"], drift, "{read}: {body}");
+        }
+        db.write_tenant("acme", "display_name = \"Acme\"\n");
+        drop(held);
+        reads.set_limit("no such read", Duration::ZERO);
+    }
+    // Key files that were read and do not give the record's key: it does not verify.
+    std::fs::write(&config, &text).unwrap();
+    let report = db.report_of(&b).await;
+    assert_eq!(report["in_force_verified"], json!(false), "{report}");
+    assert!(report["drift"].as_array().unwrap().len() >= 5, "{report}");
+}
+
+/// What a report could not read is never taken as equal by a takeover: a standby whose tenant
+/// file differs shows no drift while its reports do not get the files, and its takeover, which
+/// reads them itself, is refused for that tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_compares_what_the_reports_could_not_read() {
+    let Some(db) = Db::new("a_takeover_compares_what_the_reports_could_not_read").await else {
+        return;
+    };
+    db.write_tenant("acme", "display_name = \"Acme\"\n");
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let b = db.node_with_key_files("b").await;
+    assert_eq!(b.tick().await, Role::Standby);
+    db.write_tenant("acme", "display_name = \"Other\"\n");
+    let reads = &b.state().reload_reads;
+    reads.set_limit("cluster report: ", Duration::from_millis(100));
+    let held = hold(b.state(), "cluster report: ");
+    let report = ends(db.report_of(&b)).await;
+    assert_eq!(report["drift"], json!([]), "{report}");
+    assert_eq!(
+        report["files"]["digests"]["tenant:acme"],
+        json!("unchecked")
+    );
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None, "served with files that differ");
+    assert_eq!(counter(&b, "mismatches", "tenants"), 1);
+    drop(held);
+    // Read again, the report names it.
+    reads.set_limit("no such read", Duration::ZERO);
+    let report = db.report_of(&b).await;
+    assert_eq!(report["drift"], json!(["tenant:acme"]), "{report}");
+}
+
 /// The last keys digests kept on `node`, by tenant name.
 fn kept_on(node: &Node) -> std::collections::BTreeMap<String, String> {
     node.state()
@@ -5109,6 +5289,16 @@ async fn the_record_made_before_the_enable_is_checked_under_the_issuer_key_once(
     let body = route_of(&b).await;
     assert_eq!(body["in_force"]["verified"], false, "{body}");
     assert_eq!(db.report_of(&b).await["in_force_verified"], false);
+    // Nor is it called not known while the `[issuer]` key files do not answer: the record is
+    // the platform key's to sign, and that one was read.
+    let _held = hold(b.state(), "cluster report: keys");
+    let reads = &b.state().reload_reads;
+    reads.set_limit("cluster report: keys", Duration::from_millis(100));
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["files"]["digests"]["keys"], "unchecked", "{body}");
+    assert_eq!(body["in_force"]["verified"], false, "{body}");
+    let report = ends(db.report_of(&b)).await;
+    assert_eq!(report["in_force_verified"], false, "{report}");
 }
 
 /// `GET /admin/cluster` on `node`, its body.
@@ -5490,6 +5680,43 @@ async fn a_standby_checks_the_digests_in_force_with_the_platform_key_of_its_file
     let report = db.report_of(&b).await;
     assert_eq!(report["in_force_verified"], true, "{report}");
     assert_eq!(report["drift"], json!([]), "{report}");
+
+    // The platform key's files do not answer: whether the record verifies is not known.
+    let tenancy = Arc::clone(b.state().tenancy().unwrap());
+    *tenancy.report_key_reads_deadline.lock().unwrap() = Some(Duration::from_millis(200));
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let hook: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+        if name == attenuo_core::tenant::PLATFORM {
+            let _ = released.lock().unwrap().recv();
+        }
+    });
+    *tenancy.before_report_key_read.lock().unwrap() = Some(hook);
+    let report = ends(db.report_of(&b)).await;
+    assert_eq!(report["in_force_verified"], Value::Null, "{report}");
+    assert_eq!(report["drift"], json!([]), "{report}");
+    let unread = &report["files"]["unread"];
+    assert!(unread["platform-keys"].is_object(), "{report}");
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["in_force"]["verified"], Value::Null, "{body}");
+    assert_eq!(body["drift"], json!([]), "{body}");
+    // Once they answer, the route verifies the record as the report does, and the `[issuer]`
+    // key files do not matter for it.
+    drop(release);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !tenancy.report_key_reads.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the late read did not end");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    *tenancy.report_key_reads_deadline.lock().unwrap() = None;
+    let _held = hold(b.state(), "cluster report: keys");
+    let reads = &b.state().reload_reads;
+    reads.set_limit("cluster report: keys", Duration::from_millis(100));
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["in_force"]["verified"], true, "{body}");
+    assert_eq!(body["drift"], json!([]), "{body}");
+    let report = ends(db.report_of(&b)).await;
+    assert_eq!(report["in_force_verified"], true, "{report}");
 }
 
 /// The platform key's files with a rotation made on `node`'s shared keys directory: the

@@ -2255,8 +2255,8 @@ pub(crate) fn close_chain_on<A: attenuo_audit::AuditChainsIn + ?Sized>(audit: &A
 
 /// The trust of the chain of `tenant` under `keys`: its own keys and, for a tenant brought in
 /// by `attenuo tenant import`, the keys of its source again, from its import marker, which must
-/// be the one `pins` names, marked as a source's: they vouch for its imported section only ([`crate::tenancy::imports`]). Reads
-/// the store and changes nothing.
+/// be the one `pins` names, marked as a source's: they vouch for its imported section only
+/// ([`crate::tenancy::imports`]). Reads the store and changes nothing.
 ///
 /// # Errors
 ///
