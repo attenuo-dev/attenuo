@@ -226,6 +226,14 @@ fn deliver_unchecked(
     triggers("ENABLE");
 }
 
+/// Take the platform chain's key and its trust away: a node that holds no platform key.
+fn without_platform_key(audit: &PostgresAudit) {
+    let platform = TenantId::platform();
+    let none = attenuo_audit::CheckpointTrust::default();
+    audit.chain_set_signer(&platform, None).unwrap();
+    audit.chain_apply_trust(&platform, none).unwrap();
+}
+
 /// A sink that answers from a map, and says how often each chain was asked for.
 #[derive(Default)]
 struct Sink {
@@ -1795,10 +1803,11 @@ fn a_delivery_of_a_platform_chain_that_is_not_there_is_a_rollback() {
     deliver_unchecked(&bed.audit, &bed.config, platform.as_str(), &sent);
     for key in [true, false] {
         if !key {
-            crate::state::close_chain_on(&*bed.audit, platform.as_str());
+            without_platform_key(&bed.audit);
         }
         for required in [true, false] {
             let check = bed.check(Sink::default(), required, &[]);
+            assert_eq!(check.keys_for(&platform).is_empty(), !key);
             let out = check.judging_platform(true).run(When::Takeover);
             assert!(
                 rollback(&out).contains("records a delivery"),
@@ -1806,6 +1815,63 @@ fn a_delivery_of_a_platform_chain_that_is_not_there_is_a_rollback() {
             );
         }
     }
+}
+
+/// The same on a node with no platform key, when another node starts the chain and records a
+/// delivery of it during the check: no rollback, but the run fails, for want of a key.
+#[test]
+fn a_platform_chain_born_during_the_check_is_no_rollback() {
+    let Some(mut bed) = Bed::new("a_platform_chain_born_during_the_check_is_no_rollback") else {
+        return;
+    };
+    let platform = TenantId::platform();
+    bed.key(platform.as_str());
+    let signer = bed.keys[platform.as_str()].detached_signer();
+    without_platform_key(&bed.audit);
+    let check = bed.check(Sink::default(), true, &[]).judging_platform(true);
+    let audit = Arc::clone(&bed.audit);
+    let hook = check.after_platform_read.set(Box::new(move || {
+        let platform = TenantId::platform();
+        audit
+            .chain_set_signer(&platform, Some(signer.clone()))
+            .unwrap();
+        let sent = write(&audit, platform.as_str(), 1);
+        deliver(&audit, platform.as_str(), &sent);
+        without_platform_key(&audit);
+    }));
+    assert!(hook.is_ok());
+    let out = check.run(When::Takeover);
+    assert!(
+        unavailable(&out).contains("was started during the check"),
+        "{out:?}"
+    );
+    assert_eq!(check.facts.rollback_detected(), None);
+}
+
+/// A checkpoint the sink showed of a chain with no key says nothing of the chain: once the
+/// tenant has its key, a silent sink passes it by the database alone, as any other.
+#[test]
+fn what_the_sink_showed_of_a_chain_with_no_key_does_not_count() {
+    let Some(mut bed) = Bed::new("what_the_sink_showed_of_a_chain_with_no_key_does_not_count")
+    else {
+        return;
+    };
+    bed.key("acme");
+    let sent = bed.write("acme", 2);
+    crate::state::close_chain_on(&*bed.audit, "acme");
+    let healed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let sink = Sink {
+        holds: BTreeMap::from([("acme".to_owned(), sent)]),
+        healed: Arc::clone(&healed),
+        refuses: Some("acme".into()),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, false, &["acme"]).holding(true);
+    assert!(check.keys_for(&t("acme")).is_empty());
+    assert_eq!(check.run(When::Takeover), Ok(None));
+    healed.store(false, Ordering::Relaxed);
+    let keys = uncapped(&bed.keys["acme"]);
+    assert_eq!(check.judge_tenant(&t("acme"), &keys), Ok(()));
 }
 
 /// A database that could not be read beside a sink that showed a checkpoint that does not
