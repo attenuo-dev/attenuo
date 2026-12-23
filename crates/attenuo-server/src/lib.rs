@@ -136,6 +136,7 @@ pub mod notify;
 // Used by the integration tests.
 pub mod operators;
 pub mod pod_label;
+pub(crate) mod reload_reads;
 pub(crate) mod replay;
 pub(crate) mod resources;
 // The rollback checks on Postgres (plan PR 8); used by the integration tests.

@@ -95,6 +95,8 @@ pub struct AppState {
     /// Held by `POST /admin/operators/reload` from reading the file to the swap, so two
     /// reloads cannot cross. Taken owned, as `policy_reload`.
     pub operators_reload: Arc<tokio::sync::Mutex<()>>,
+    /// The reads the reloads make under their locks, each with a time limit.
+    pub(crate) reload_reads: crate::reload_reads::ReloadReads,
     /// The config file the server was started with ([`Config::source_path`]), which
     /// `POST /admin/operators/reload` and `POST /admin/agents/reload` re-read; `None` when the
     /// config was not read from a file.
@@ -878,6 +880,7 @@ impl AppState {
             admin_credentials: crate::operators::SharedAdminCredentials::new(admin_credentials),
             admin_access: crate::operators::AccessGrants::default(),
             operators_reload: Arc::new(tokio::sync::Mutex::new(())),
+            reload_reads: crate::reload_reads::ReloadReads::default(),
             config_path: config.source_path.clone(),
             config_sections,
             dev_allow_root_mint: config.dev.allow_root_mint,
