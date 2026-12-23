@@ -17,6 +17,8 @@
  * answers `use_dpop_nonce`.
  */
 
+import type { webcrypto } from "node:crypto";
+
 import { AttenuoError, TransportError } from "./errors.js";
 import { b64urlDecode } from "./token.js";
 
@@ -40,8 +42,8 @@ export type Jwk = Record<string, unknown>;
 export type DpopKeyLike = DpopKey | Jwk;
 
 const ED25519 = "Ed25519";
-const P256: EcKeyImportParams = { name: "ECDSA", namedCurve: "P-256" };
-const ES256: EcdsaParams = { name: "ECDSA", hash: "SHA-256" };
+const P256: webcrypto.EcKeyImportParams = { name: "ECDSA", namedCurve: "P-256" };
+const ES256: webcrypto.EcdsaParams = { name: "ECDSA", hash: "SHA-256" };
 
 export function b64urlEncode(data: Uint8Array | ArrayBuffer | string): string {
   const bytes =
@@ -91,7 +93,7 @@ export function jwkThumbprint(jwk: Jwk): Promise<string> {
 /** A DPoP private key that signs proofs (`EdDSA` or `ES256`). Make one with `fromJwk`/`generate`. */
 export class DpopKey {
   private constructor(
-    private readonly key: CryptoKey,
+    private readonly key: webcrypto.CryptoKey,
     private readonly d: string,
     readonly alg: "EdDSA" | "ES256",
     /** The public JWK carried in each proof header. */
@@ -109,12 +111,12 @@ export class DpopKey {
     const d = typeof jwk.d === "string" ? jwk.d : "";
     if (!d) throw new AttenuoError("a DPoP key must be a private JWK (with `d`)");
     const ed = pub.kty === "OKP";
-    let key: CryptoKey;
+    let key: webcrypto.CryptoKey;
     try {
       // WebCrypto checks that `d` and the public members belong together.
       key = await crypto.subtle.importKey(
         "jwk",
-        { ...pub, d } as JsonWebKey,
+        { ...pub, d } as webcrypto.JsonWebKey,
         ed ? ED25519 : P256,
         false,
         ["sign"],
@@ -131,7 +133,7 @@ export class DpopKey {
     const pair = (await crypto.subtle.generateKey(ED25519, true, [
       "sign",
       "verify",
-    ])) as CryptoKeyPair;
+    ])) as webcrypto.CryptoKeyPair;
     const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
     return DpopKey.fromJwk({ kty: "OKP", crv: ED25519, x: jwk.x, d: jwk.d });
   }
