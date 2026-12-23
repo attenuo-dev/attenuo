@@ -2691,7 +2691,11 @@ async fn a_tenants_own_limits_at_the_cap_take_nothing_from_the_others() {
     .unwrap()
     .0;
     assert_eq!(body["changes"]["changed"], json!(["alpha"]), "{body}");
-    assert_eq!(body["complete"], true, "{body}");
+    assert_eq!(body["changes"]["refused"], json!([]), "{body}");
+    // Only the tenant whose key does not read keeps it from being complete.
+    let nokey = json!([{"name": "nokey", "code": "key_file_invalid"}]);
+    assert_eq!(body["without_keys"], nokey, "{body}");
+    assert_eq!(body["complete"], false, "{body}");
     let after = caps_by_name(&state);
     for name in ["beta", "nokey"] {
         assert_eq!(after[name], before[name], "{name}'s shares");
@@ -2972,7 +2976,7 @@ async fn the_fit_check_uses_the_totals_in_force() {
 
 /// A log line sink for one test: what the subscriber `logs` makes writes here.
 #[derive(Clone, Default)]
-struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(crate) struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for Logged {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -2986,7 +2990,7 @@ impl std::io::Write for Logged {
 
 impl Logged {
     /// A subscriber writing here, to set as the default of this test's thread.
-    fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
+    pub(crate) fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
         // Keeps tracing's cached interest alive whatever other tests drop (as in config.rs).
         static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
         KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
@@ -2998,7 +3002,7 @@ impl Logged {
     }
 
     /// The lines written so far that contain `what`.
-    fn lines(&self, what: &str) -> Vec<String> {
+    pub(crate) fn lines(&self, what: &str) -> Vec<String> {
         String::from_utf8(self.0.lock().unwrap().clone())
             .unwrap()
             .lines()

@@ -28,12 +28,13 @@ use time::OffsetDateTime;
 
 use super::connection::with_full_sync;
 use super::log::{entry_from_row, SqliteAudit, ENTRY_COLUMNS};
-use super::retention::{plan_in, u64_of, PlanScan, ANCHOR_COLUMNS};
+use super::retention::{plan_in, u64_of, PlanScan, Started, ANCHOR_COLUMNS};
 use super::tenant_chain::{stored_chain, TenantTx};
 use super::{seq_to_i64, usize_to_i64};
 use crate::audit_store::AuditRetention;
 use crate::chain::ChainRef;
 use crate::chain_engine::{self, fmt_utc, ChainTx, PruneTx};
+use crate::chains::stamped;
 use crate::checkpoint::{
     verify_with_checkpoints_in, Anchor, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
 };
@@ -402,47 +403,36 @@ impl TenantRetention<'_> {
             .checkpointing
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
-        inner.sealing.refuse_prune(&self.chain)?;
         let chain = &self.chain;
         let tenant = &self.tenant;
-        // The record is the tenant's: it carries the tenant, inside its entry hash.
-        let stamped = |arguments: &Value| -> Result<DecisionRecord, String> {
-            chain.stamp(record(arguments))
-        };
-        let mut made: Option<Result<DecisionRecord, String>> = None;
         // What the store trusts for the chain: an imported section that does not verify under
         // it refuses the prune (`PruneTx::refuse_imported_unverified`).
         let keys = crate::AuditChainsIn::chain_trust(audit, tenant).uncapped_keys();
-        let mut conn = inner.conn.lock()?;
-        // 1. The guards and what is signed, in a read transaction that writes nothing.
-        let start = {
-            let tx = conn.transaction()?;
-            inner.check_single_writer_chain_head(&tx, tenant)?;
-            inner.check_handed_off_chain(&tx, tenant)?;
-            let mut ttx = TenantTx::new(&tx, chain)
-                .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?
-                .with_keys(keys);
-            crate::chains::refuse_imported_boundary(ttx.stored()?, through)?;
-            chain_engine::prune_prepare(&mut ttx, through, archive_sha256, expect, limits, |a| {
-                let r = stamped(a);
-                made = Some(r.clone());
-                r.unwrap_or_else(|_| record(a))
-            })?
-        };
-        if let Some(Err(why)) = made {
-            return Err(AuditError::ChainNotServed(why));
-        }
-        let prepared = match start {
-            chain_engine::PruneStart::Already(outcome) => return Ok(*outcome),
-            chain_engine::PruneStart::Prepared(p) => p,
-        };
-        // 2. The two signatures, version 2 for this chain, with no transaction open.
         // With the chain's own key (plan PR 7), or the store's for a chain never given keys.
         let signer = match inner.chain_keys.signer_for(tenant) {
-            crate::chain_keys::ChainSigner::Store => c.signer(),
-            crate::chain_keys::ChainSigner::Own(s) => s,
-            crate::chain_keys::ChainSigner::None => return Err(AuditError::NoCheckpointSigner),
+            crate::chain_keys::ChainSigner::Store => Some(c.signer()),
+            crate::chain_keys::ChainSigner::Own(s) => Some(s),
+            crate::chain_keys::ChainSigner::None => None,
         };
+        // 1. The guards and what is signed, in a read transaction that writes nothing.
+        let start = audit.start_prune(chain, signer.as_ref(), through, |tx, sealed| {
+            inner.check_single_writer_chain_head(tx, tenant)?;
+            inner.check_handed_off_chain(tx, tenant)?;
+            let mut ttx = TenantTx::new(tx, chain)
+                .ok_or_else(|| AuditError::ChainNotServed("not a tenant chain".into()))?
+                .with_keys(keys.clone());
+            crate::chains::refuse_imported_boundary(ttx.stored()?, through)?;
+            let archive = archive_sha256.clone();
+            chain_engine::prune_prepare(&mut ttx, chain, sealed, through, archive, expect, limits)
+        })?;
+        let (mut conn, checked, seal) = match start {
+            Started::Already(outcome) => return Ok(*outcome),
+            Started::Checked(conn, checked, seal) => (conn, checked, seal),
+        };
+        // The record is the tenant's: it carries the tenant, inside its entry hash.
+        let prepared = checked.prepared(|a| seal.item(stamped(chain, record(a))?))?;
+        let signer = signer.ok_or(AuditError::NoCheckpointSigner)?;
+        // 2. The two signatures, version 2 for this chain, with no transaction open.
         let signed = chain_engine::prune_sign_in(&prepared, &signer, chain, limits.now)?;
         // 3. Everything checked again, then written, in one synced transaction.
         let gate = inner.gate.hold();
@@ -746,6 +736,31 @@ impl AuditRetention for TenantRetention<'_> {
         let Some(a) = tenant_deleting_anchor(&tx, &self.tenant)? else {
             return Ok(PruneStep::default());
         };
+        // Nothing is deleted under an anchor that does not verify under what the store trusts
+        // for the chain, as on Postgres. Trusted keys are read here, under the gate, so a key
+        // dropped meanwhile counts for no delete after it. The key of the store's own signer
+        // counts for a chain it signs, one never given keys: this store's trust does not list
+        // it by itself, as the one on Postgres does.
+        let stored = stored_chain(&tx, &self.tenant)?;
+        let mut trust = crate::AuditChainsIn::chain_trust(self.audit, &self.tenant);
+        if let (crate::chain_keys::ChainSigner::Store, Some(c)) = (
+            inner.chain_keys.signer_for(&self.tenant),
+            inner.checkpointing.as_ref(),
+        ) {
+            let s = c.signer();
+            trust = trust.with_key(s.kid(), s.public_key());
+        }
+        if trust
+            .uncapped_keys()
+            .verify_anchor_in(&stored, &a.anchor)
+            .is_err()
+        {
+            return Err(crate::prune::anchor_refused(
+                &stored,
+                a.anchor.through_seq,
+                crate::prune::ANCHOR_UNSIGNED,
+            ));
+        }
         let b = seq_to_i64(a.anchor.through_seq)?;
         let n = usize_to_i64(batch_rows.max(1));
         let deleted = tx

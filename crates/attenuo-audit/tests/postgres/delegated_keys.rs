@@ -338,7 +338,10 @@ fn the_migration_adds_one_table_and_rewrites_none() {
     let admin = &schema.admin;
     admin
         .execute_batch(&format!(
-            "INSERT INTO {s}.leases (id, expires_at) VALUES ('l', '2030-01-01T00:00:00Z')"
+            "INSERT INTO {s}.leases (id, expires_at) VALUES ('l', '2030-01-01T00:00:00Z');
+             INSERT INTO {s}.console_accounts (id, issuer, external_id, user_name, \
+             user_name_key, state, created_at, updated_at) VALUES \
+             ('a', 'i', 'e', 'n', 'n', 'inactive', 1, 1)"
         ))
         .unwrap();
     // Each table with the name of its file, which a rewrite changes.
@@ -363,10 +366,11 @@ fn the_migration_adds_one_table_and_rewrites_none() {
     let text = |q: &str| admin.with_raw_tx(|tx| tx.value_text(q)).unwrap();
     assert_eq!(
         text(&format!(
-            "SELECT count(*)::text FROM {s}.delegated_keys UNION ALL \
-             SELECT count(*)::text FROM {s}.leases ORDER BY 1 LIMIT 1"
+            "SELECT (SELECT count(*) FROM {s}.delegated_keys) || ' ' || \
+             (SELECT count(*) FROM {s}.leases) || ' ' || \
+             (SELECT string_agg(id || ' ' || state, ', ') FROM {s}.console_accounts)"
         )),
-        "0"
+        "0 1 a inactive"
     );
     let index = text(&format!(
         "SELECT pg_get_indexdef('{s}.delegated_keys_in_force_idx'::regclass)"

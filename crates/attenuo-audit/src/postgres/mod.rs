@@ -142,6 +142,7 @@ mod approvals;
 mod budgets;
 mod cluster;
 mod console;
+mod console_accounts;
 mod delegated_keys;
 mod deliveries;
 pub(crate) mod digest;
@@ -156,6 +157,7 @@ mod log;
 mod migrations;
 mod names;
 mod nodes;
+mod opening;
 mod outbox;
 mod pending;
 mod plain;
@@ -190,7 +192,9 @@ use attenuo_core::TenantId;
 use crate::budget::ValueKey;
 use crate::chain_share::BackgroundJob;
 use crate::error::AuditError;
+use crate::sealed_rows::{with_ready, Ready, StoreSealing, TenantValues, Wanted};
 use crate::spans::SpanKey;
+use crate::value_seal::ValueWriter;
 use crate::window::UserKey;
 #[cfg(any(test, feature = "testing"))]
 pub use cluster::lead_for_tests;
@@ -1173,6 +1177,39 @@ pub(crate) trait Writer {
 
     /// The quotas the writes are held to ([`crate::quota`]).
     fn quotas(&self) -> &crate::TenantQuotas;
+
+    /// Whether a write is committed when it returns, so that what follows it may use the key
+    /// service. In a unit it is not.
+    fn commits(&self) -> bool;
+
+    /// A unit that revoked by user reads the tenant's index keys again once it has committed,
+    /// and fails when that finds a lease `wanted` did not name.
+    fn reread_at_commit(&self, wanted: &Wanted<'_>);
+
+    /// Whether `tenant` is encrypted.
+    fn seals(&self, tenant: &TenantId) -> bool;
+
+    /// How `tenant`'s values are read and looked up; refused while a transaction is open.
+    fn values(&self, tenant: &TenantId) -> Result<TenantValues, AuditError>;
+
+    /// The keys a write of `tenant` seals with, got ready with no transaction open: `again`
+    /// when those of the last call were dropped. A unit keeps them to its end, for the writes
+    /// it makes once its transaction is open.
+    fn ready(&self, tenant: &TenantId, again: bool) -> Result<Ready, AuditError>;
+
+    /// Run `op`, one or more [`run`](Self::run) of `tenant`'s rows, with the tenant's keys
+    /// ready ([`with_ready`]).
+    fn sealing_write<R>(
+        &self,
+        tenant: &TenantId,
+        op: impl FnMut(&ValueWriter<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        let mut again = false;
+        with_ready(
+            || self.ready(tenant, std::mem::replace(&mut again, true)),
+            op,
+        )
+    }
 }
 
 impl Writer for PostgresLeaseStore {
@@ -1195,14 +1232,40 @@ impl Writer for PostgresLeaseStore {
     fn quotas(&self) -> &crate::TenantQuotas {
         &self.quotas
     }
+
+    fn commits(&self) -> bool {
+        true
+    }
+
+    fn reread_at_commit(&self, _: &Wanted<'_>) {}
+
+    fn seals(&self, tenant: &TenantId) -> bool {
+        self.sealing.seals(tenant)
+    }
+
+    fn values(&self, tenant: &TenantId) -> Result<TenantValues, AuditError> {
+        Self::values(self, tenant)
+    }
+
+    fn ready(&self, tenant: &TenantId, _again: bool) -> Result<Ready, AuditError> {
+        Ready::prepare(tenant, self.sealing.tenant(tenant))
+    }
 }
 
 /// The connections of the pool that the tenants other than the default hold (ADR-0039
 /// section 8). Each tenant may hold at most half the pool (at least 1), and all of them
 /// together at most the pool less one eighth of it (at least 1), so one tenant's flood leaves
-/// connections to the others, and all tenants' floods leave some to the default tenant and the
-/// platform's own work. A place is taken before a connection of the pool. A call that finds
-/// the bound reached waits for a place a short while ([`TenantConns::wait`]: 250 ms, or the
+/// connections to the others, and all tenants' floods leave some to the default tenant. A call
+/// of the default tenant or of the platform chain has no bound here and is not counted: it
+/// takes a connection of the pool and no place, and the default tenant's load can fill what the
+/// others leave. The platform's work on a tenant's chain
+/// ([`crate::chain_share::platform_work`], among it the key steps of tenants' keys reloads)
+/// takes no place either. With tenancy on it has a connection of its own
+/// ([`PostgresAudit::with_platform_connection`]), which no other call takes: "the pool" of
+/// these bounds is then what is left without it.
+///
+/// A place is taken before a connection of the pool. A call that finds the bound reached waits
+/// for a place a short while ([`TenantConns::wait`]: 250 ms, or the
 /// pool's checkout timeout when that is shorter), holding no connection, then is refused
 /// ([`crate::chain_share::CONNECTIONS_FULL`]). A place is given back by a guard ([`ConnSlot`])
 /// on every path. With a pool of one connection no room is kept.
@@ -1211,8 +1274,8 @@ impl Writer for PostgresLeaseStore {
 /// the record of a delivery, a tenant's notices, a tenant's export) does not take the tenant's places: each kind has one connection
 /// of its own, for every tenant in turn, and waits for it up to the checkout timeout. The
 /// tenants and the jobs together never hold more than the pool less one connection
-/// ([`TenantConns::outside_default`]), so the default tenant and the platform always keep at
-/// least one, also while every kind of job runs during a flood. With a pool of 16 or more,
+/// ([`TenantConns::outside_default`]), so they always leave at least one to the default
+/// tenant, also while every kind of job runs during a flood. With a pool of 16 or more,
 /// one connection beyond the tenants' total is always left to the jobs; with a smaller pool a
 /// job may wait for a tenant's connection to come back, and the reverse: on a pool of 4 the
 /// tenants and the jobs together hold at most 3, so while three kinds of job hold their
@@ -1397,6 +1460,21 @@ impl Drop for ConnSlot<'_> {
     }
 }
 
+/// Tests: one place of a tenant, held ([`PostgresLeaseStore::hold_tenant_connections`]).
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct TenantConnectionHold<'a> {
+    _slot: ConnSlot<'a>,
+}
+
+/// Tests: a connection of the pool, held ([`PostgresLeaseStore::hold_shared_connections`]).
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub struct SharedConnectionHold<'a> {
+    _conn: pool::Pooled<'a, Connector>,
+}
+
 /// Tests: a background job's connection, held ([`PostgresLeaseStore::hold_job_connections`]).
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
@@ -1423,6 +1501,8 @@ pub struct PostgresLeaseStore {
     run_state_cursor: Mutex<HashMap<String, (u8, i64)>>,
     /// The tenants whose values are all sealed ([`crate::KeyRowsIn::values_sealed_at`]).
     sealed_since: crate::key_rows::SealedSince,
+    /// What seals the values of the encrypted tenants ([`crate::value_seal`]).
+    sealing: StoreSealing,
     /// The node's leader fence: the epoch every write and fenced read is checked with.
     fence: Fence,
     /// The budget keys read from `budget_meta` at open, as [`budget_keys_text`] writes them
@@ -1455,6 +1535,9 @@ struct TestCounters {
     /// Run once in the next write transaction, after its statements, before its admission
     /// check and its `COMMIT`.
     before_write_commit: Hook,
+    /// The `lock_timeout` and `statement_timeout` of the transactions begun while it is set, in
+    /// place of the config's (`set_transaction_timeouts`).
+    timeouts: std::sync::Mutex<Option<(Duration, Duration)>>,
 }
 
 impl std::fmt::Debug for PostgresLeaseStore {
@@ -1748,6 +1831,7 @@ impl PostgresLeaseStore {
             session_cursor: Mutex::default(),
             run_state_cursor: Mutex::default(),
             sealed_since: crate::key_rows::SealedSince::default(),
+            sealing: StoreSealing::default(),
             fence: fence.clone(),
             budget_keys: None,
             quotas: crate::TenantQuotas::new(),
@@ -1756,6 +1840,23 @@ impl PostgresLeaseStore {
         };
         store.check_session()?;
         Ok(store)
+    }
+
+    /// Seal the values of the tenants `sealing` has a sealer for. Test only until a server can
+    /// be configured with customer keys (plan PR 7).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn with_value_sealing(mut self, sealing: Arc<dyn crate::value_seal::ValueSealing>) -> Self {
+        self.sealing = StoreSealing::new(sealing);
+        self
+    }
+
+    /// How an operation reads the values of `tenant`. It can read the store on a connection
+    /// of its own: call it with no transaction open.
+    pub(crate) fn values(&self, tenant: &TenantId) -> Result<TenantValues, AuditError> {
+        TenantValues::new(tenant, self.sealing.tenant(tenant), || {
+            Ok(crate::KeyRowsIn::values_sealed_at(self, tenant)?.is_some())
+        })
     }
 
     fn io_timeout(&self) -> Duration {
@@ -1792,10 +1893,30 @@ impl PostgresLeaseStore {
         if tenant.is_default() || tenant.is_platform() {
             return Ok(None);
         }
+        // Nor does the platform's own work on a tenant's chain: the step that gives it its
+        // keys must not wait on the tenants' load.
+        if crate::chain_share::is_platform_work() {
+            return Ok(None);
+        }
         match current_job() {
             Some(job) => self.tenant_conns.take_job(job).map(Some),
             None => self.tenant_conns.take(tenant).map(Some),
         }
+    }
+
+    /// Keep one connection of the pool for the platform's own work, and count the bounds of the
+    /// tenants and the jobs from the others ([`PostgresAudit::with_platform_connection`]).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] for a pool too small to leave any.
+    pub(crate) fn keep_platform_connection(&mut self) -> Result<(), AuditError> {
+        let shared = self.pool.keep_platform_connection()?;
+        let timeout = self.pool.manager().config.checkout_timeout;
+        let jobs = Arc::clone(&self.tenant_conns.jobs);
+        self.tenant_conns = TenantConns::for_pool(shared, timeout);
+        self.tenant_conns.jobs = jobs;
+        Ok(())
     }
 
     /// Hold the writes to `quotas` ([`crate::quota`]), a handle on another store's: the
@@ -1828,6 +1949,26 @@ impl PostgresLeaseStore {
             .collect()
     }
 
+    /// Tests: take every connection of the pool a call of the default tenant can get now, held
+    /// until dropped: as many calls of the default tenant that wait on the database.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn hold_shared_connections(&self) -> Vec<SharedConnectionHold<'_>> {
+        std::iter::from_fn(|| self.pool.get().ok())
+            .map(|conn| SharedConnectionHold { _conn: conn })
+            .collect()
+    }
+
+    /// Tests: take every place `tenant` can still get among the tenants' connections, held
+    /// until dropped: as many calls of that tenant that wait on the database.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn hold_tenant_connections(&self, tenant: &TenantId) -> Vec<TenantConnectionHold<'_>> {
+        std::iter::from_fn(|| self.tenant_conns.take(tenant).ok())
+            .map(|slot| TenantConnectionHold { _slot: slot })
+            .collect()
+    }
+
     /// The bound of connections one tenant other than the default may hold at once, and of
     /// all of them together.
     pub fn tenant_connection_bounds(&self) -> (usize, usize) {
@@ -1845,6 +1986,14 @@ impl PostgresLeaseStore {
         scope: Scope<'_>,
     ) -> Result<Tx<'c>, AuditError> {
         let c = &self.pool.manager().config;
+        let (lock_timeout, statement_timeout) = (c.lock_timeout, c.statement_timeout);
+        #[cfg(any(test, feature = "testing"))]
+        let (lock_timeout, statement_timeout) = self
+            .counters
+            .timeouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or((lock_timeout, statement_timeout));
         let ms = |d: Duration| d.as_millis().min(i32::MAX as u128);
         // `client_min_messages` so that a role or database set to `error` cannot hide the
         // warning of a commit that was not replicated (`finish`). `synchronous_commit = on`
@@ -1856,8 +2005,8 @@ impl PostgresLeaseStore {
              SET LOCAL synchronous_commit = on; \
              SET LOCAL lock_timeout = {}; SET LOCAL statement_timeout = {}; \
              SET LOCAL idle_in_transaction_session_timeout = {};",
-            ms(c.lock_timeout),
-            ms(c.statement_timeout),
+            ms(lock_timeout),
+            ms(statement_timeout),
             ms(c.idle_in_transaction_timeout)
         );
         if conn.server_version >= 170_000 {
@@ -2205,7 +2354,8 @@ impl PostgresLeaseStore {
     }
 
     /// [`fenced_snapshot`](Self::fenced_snapshot) that may read every tenant's rows: the
-    /// audit prune's plan, whose floor counts every tenant's leases.
+    /// audit prune's plan, whose floor counts every tenant's leases, and the platform's own
+    /// `encryption_state` row, for the console's sessions.
     pub(crate) fn platform_fenced_snapshot<R>(
         &self,
         f: impl FnOnce(&mut Tx<'_>) -> Result<R, AuditError>,
@@ -2453,6 +2603,18 @@ impl PostgresLeaseStore {
             .before_write_commit
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
+    }
+
+    /// Tests: begin every transaction of this handle with these `lock_timeout` and
+    /// `statement_timeout`, in that order, or with the config's again (`None`). So a test can
+    /// open and fill the store under the config's timeouts, and shorten them for one write.
+    #[doc(hidden)]
+    pub fn set_transaction_timeouts(&self, timeouts: Option<(Duration, Duration)>) {
+        *self
+            .counters
+            .timeouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = timeouts;
     }
 
     fn run_before_write_commit(&self) {

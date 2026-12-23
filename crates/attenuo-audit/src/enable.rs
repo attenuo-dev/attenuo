@@ -268,6 +268,24 @@ pub struct ImportRows {
     pub first_own: Option<AuditEntry>,
     /// The platform chain's row with the twin's record id.
     pub twin: Option<AuditEntry>,
+    /// The boundary (`through_seq`) of the chain's newest prune anchor that verifies under the
+    /// trust the read was given. Read only when the oldest own row kept is not the section's
+    /// first; `None` then says that no anchor verifies, or that no trust was given.
+    pub pruned_through: Option<u64>,
+    /// The chain's newest stored prune anchor, in either state, when it does not verify under
+    /// the trust the read was given. `None` when it verifies, when the chain has no anchor, or
+    /// when no trust was given.
+    pub unverified_anchor: Option<UnverifiedAnchor>,
+}
+
+/// A stored prune anchor that does not verify ([`ImportRows::unverified_anchor`]). Both values
+/// are as stored: nothing vouches for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnverifiedAnchor {
+    /// Its boundary (`through_seq`).
+    pub through_seq: u64,
+    /// The `kid` of the key it names as the one that signed it.
+    pub kid: String,
 }
 
 /// Where a store is on the way to tenancy ([`AuditTenancy::tenancy_state`]).
@@ -535,20 +553,42 @@ pub trait AuditTenancy: Send + Sync {
     fn tenancy_facts(&self) -> Result<TenancyFacts, AuditError>;
 
     /// The rows of an import into `tenant`, read in one snapshot: the oldest row the chain
-    /// keeps at or above `first_own`, the first seq of its own section, and the platform
-    /// chain's row whose record has the id `twin`. A plain read, made by any node (on Postgres
-    /// in the platform scope, with no fence, so a node that does not lead judges an import as
-    /// the leader does).
+    /// keeps at or above `first_own`, the first seq of its own section, and the platform chain's
+    /// row whose record has the id `twin`. When the oldest own row kept is a later one, also
+    /// the boundary of the chain's newest prune anchor that verifies under `trust`, the trust
+    /// the chain is about to be given (with, on Postgres, the keys under a ceiling stored for
+    /// the chain, which the store adds to it): read after the rows, and an anchor is stored
+    /// before the first row it covers is deleted. An anchor that does not verify is no reason
+    /// for a row to be gone. With a `trust` given, also the chain's newest stored anchor when
+    /// that one does not verify under it, whether or not the rows it covers are deleted: an
+    /// empty `trust` names that anchor whoever signed it. A plain read, made by any node (on Postgres in the platform scope,
+    /// with no fence, so a node that does not lead judges an import as the leader does).
     ///
     /// # Errors
     ///
-    /// [`AuditError::ChainNotServed`] for `default` or `platform`; a store fault.
+    /// [`AuditError::ChainNotServed`] for `default`; a store fault.
     fn import_rows(
         &self,
         tenant: &TenantId,
         first_own: u64,
         twin: uuid::Uuid,
+        trust: Option<&crate::CheckpointTrust>,
     ) -> Result<ImportRows, AuditError>;
+
+    /// The boundary (`through_seq`) of the newest prune anchor of the chain of `tenant` that
+    /// verifies under `trust` (with, on Postgres, the keys under a ceiling stored for the
+    /// chain, which the store adds to it), whether or not the rows it covers are deleted yet.
+    /// The trust the chain has in force is not read. A plain read, as
+    /// [`import_rows`](Self::import_rows).
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::ChainNotServed`] for `default`; a store fault.
+    fn pruned_through_under(
+        &self,
+        tenant: &TenantId,
+        trust: &crate::CheckpointTrust,
+    ) -> Result<Option<u64>, AuditError>;
 
     /// The store's state ([`judge`] of [`tenancy_facts`](Self::tenancy_facts)).
     ///

@@ -145,6 +145,29 @@ const MIGRATION_21_OBJECTS: &[&str] = &[
     "trigger encryption_state_update",
 ];
 
+/// What migration 22 adds to the schema, as [`objects`] names it: the tables of the accounts
+/// and groups of console operators with their indexes, and the index of the sessions by account.
+const MIGRATION_22_OBJECTS: &[&str] = &[
+    "index console_accounts_external_idx",
+    "index console_accounts_name_idx",
+    "index console_group_members_account_idx",
+    "index console_groups_external_idx",
+    "index console_groups_name_idx",
+    "index console_sessions_account_idx",
+    "table console_accounts",
+    "table console_group_members",
+    "table console_groups",
+    "table console_scim_state",
+];
+
+/// The tables migration 22 adds.
+const ACCOUNT_TABLES: [&str; 4] = [
+    "console_accounts",
+    "console_group_members",
+    "console_groups",
+    "console_scim_state",
+];
+
 /// What the migration of the delegated token keys adds to the schema, as [`objects`] names it.
 const DELEGATED_KEYS_OBJECTS: &[&str] = &[
     "index delegated_keys_in_force_idx",
@@ -154,16 +177,17 @@ const DELEGATED_KEYS_OBJECTS: &[&str] = &[
     "trigger delegated_keys_update",
 ];
 
-/// The number of tables migration 21 adds (`encryption_keys`, `encryption_state`,
-/// `encryption_forget`) and the one after it (`delegated_keys`), new and empty in every
-/// migrated file.
-const TABLES_SINCE_21: usize = 3 + 1;
+/// The number of tables that migration 21 (`encryption_keys`, `encryption_state`,
+/// `encryption_forget`), migration 22 ([`ACCOUNT_TABLES`]) and the one after it
+/// (`delegated_keys`) add, new and empty in every migrated file.
+const TABLES_SINCE_21: usize = 3 + ACCOUNT_TABLES.len() + 1;
 
-/// What migrations 18, 21 and the one after it add, sorted as [`objects`] sorts them.
+/// What migrations 18, 21, 22 and the one after them add, sorted as [`objects`] sorts them.
 fn objects_since_18() -> Vec<&'static str> {
     let mut all: Vec<&str> = MIGRATION_18_OBJECTS
         .iter()
         .chain(MIGRATION_21_OBJECTS)
+        .chain(MIGRATION_22_OBJECTS)
         .chain(DELEGATED_KEYS_OBJECTS)
         .copied()
         .collect();
@@ -233,8 +257,13 @@ fn dump(path: &Path) -> BTreeMap<String, (Vec<String>, Vec<String>)> {
 /// Columns a migration adds with a value in every existing row, as `(table, column)`:
 /// `approvals.position` (migration 2) is each row's rowid, which
 /// `a_version_1_file_keeps_its_approvals_in_order` checks value for value;
-/// `chain_meta.base_seq` (migration 19) is 0 in every row a chain started natively.
-const FILLED_COLUMNS: &[(&str, &str)] = &[("approvals", "position"), ("chain_meta", "base_seq")];
+/// `chain_meta.base_seq` (migration 19) is 0 in every row a chain started natively;
+/// `console_logins.started_at_change` (migration 22) is 0 in a sign-in in progress.
+const FILLED_COLUMNS: &[(&str, &str)] = &[
+    ("approvals", "position"),
+    ("chain_meta", "base_seq"),
+    ("console_logins", "started_at_change"),
+];
 
 /// The `tenant` column migration 11 adds, as [`dump`] reads it in an old row: the text
 /// `default`, from the column's default, on every lease-store table.
@@ -2127,7 +2156,7 @@ fn a_version_10_file_gains_the_tenant_column_and_answers_the_same() {
 
     let store = SqliteLeaseStore::open(&path).unwrap();
     assert_eq!(store.schema().version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 22);
+    assert_eq!(SCHEMA_VERSION, 23);
     assert_eq!(store.schema().migrated_from, Some(10));
     assert_eq!(objects(&path), current_objects());
     let after = dump(&path);
@@ -2203,8 +2232,8 @@ fn a_version_11_file_gains_the_console_tables() {
         after.len(),
         rows.len() + 8 + TABLES_SINCE_21,
         "only the two console tables, the four tenant chain tables, the tenants' export \
-         cursors, the names of tenants, the three tables of the customer-held keys and the \
-         one of the delegated keys are new"
+         cursors, the names of tenants, the three tables of the customer-held keys, the four \
+         tables of the console's accounts and groups and the one of the delegated keys are new"
     );
     for table in [
         "console_logins",
@@ -2272,7 +2301,7 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
     let objects_before = objects(&path);
     let head_before = head(&path);
     let store = SqliteLeaseStore::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 22);
+    assert_eq!(SCHEMA_VERSION, 23);
     assert_eq!(store.schema().version, SCHEMA_VERSION);
     assert_eq!(store.schema().migrated_from, Some(12));
     let objects_after = objects(&path);
@@ -2286,6 +2315,7 @@ fn a_version_12_file_gains_only_the_tenant_chain_tables() {
             || o.contains("tenant_")
             || MIGRATION_18_OBJECTS.contains(&o.as_str())
             || MIGRATION_21_OBJECTS.contains(&o.as_str())
+            || MIGRATION_22_OBJECTS.contains(&o.as_str())
             || DELEGATED_KEYS_OBJECTS.contains(&o.as_str())),
         "{added:?}"
     );
@@ -2515,8 +2545,8 @@ fn migration_16_keeps_every_row() {
             "{index}: {master:?}"
         );
     }
-    // With migration 17's table of the tenants' export cursors, and what migrations 18, 21
-    // and the one after it add.
+    // With migration 17's table of the tenants' export cursors, and what migrations 18, 21,
+    // 22 and the one after them add.
     assert!(added.contains(&"table tenant_export_cursors".to_owned()));
     assert!(objects_since_18()
         .iter()
@@ -3025,6 +3055,7 @@ fn migration_19_keeps_every_row_and_each_chain_native() {
         .chain(
             MIGRATION_21_OBJECTS
                 .iter()
+                .chain(MIGRATION_22_OBJECTS)
                 .chain(DELEGATED_KEYS_OBJECTS)
                 .map(|o| (*o).to_owned()),
         )
@@ -3103,7 +3134,7 @@ fn migration_19_rewrites_no_row_of_a_chain() {
         (size, frames)
     };
     let (small_size, small) = frames(300);
-    let (big_size, big) = frames(3_000);
+    let (big_size, big) = frames(4_000);
     assert!(
         big_size > 5 * small_size,
         "the big file holds far more pages: {small_size} and {big_size} bytes"
@@ -3111,7 +3142,7 @@ fn migration_19_rewrites_no_row_of_a_chain() {
     assert!(small > 0, "the migration writes the schema change");
     assert!(
         big <= small + 4,
-        "the frames written stay flat as the rows grow: {small} for 300, {big} for 3000"
+        "the frames written stay flat as the rows grow: {small} for 300, {big} for 4000"
     );
 }
 
@@ -3496,12 +3527,232 @@ fn the_undo_of_migration_21_gives_the_schema_of_version_20() {
     assert_eq!(triggers_in_order(&undone), triggers_in_order(&twenty));
 }
 
+/// The bounds of the console's tables in the tests of migration 22.
+fn console_limits() -> attenuo_audit::ConsoleLimits {
+    attenuo_audit::ConsoleLimits {
+        idle_seconds: 900,
+        touch_every_seconds: 60,
+        clock_step_seconds: 60,
+        max_sessions: 10,
+        max_sessions_per_subject: 5,
+        max_pending_logins: 10,
+        max_pending_logins_per_client: 5,
+    }
+}
+
+/// Migration 22 on a version 21 file with a sign-in in progress and a session: both stay, a
+/// session made before belongs to no account and names no client id, the new tables are empty,
+/// and a person blocked after the migration cannot finish the sign-in that was started before.
+#[test]
+fn migration_22_keeps_sign_ins_and_sessions_and_adds_empty_account_tables() {
+    use attenuo_audit::{
+        AccountBounds, AccountCreate, AccountRule, ConsoleAccountStore, ConsoleLogin,
+        ConsoleSession, ConsoleSessionStore, NewAccount, SessionPut, UnknownAccounts,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v21.sqlite");
+    let issuer = issuer();
+    write_log(&path, &issuer, 8);
+    let limits = console_limits();
+    let session = ConsoleSession {
+        id_sha256: [3; 32],
+        issuer: "https://idp.example".into(),
+        subject: "s".into(),
+        display: "S".into(),
+        claims: serde_json::Map::new(),
+        role: "viewer".into(),
+        csrf_sha256: [4; 32],
+        auth_time: None,
+        acr: None,
+        created_at: 1_000,
+        last_seen: 1_000,
+        expires_at: 9_000,
+        external_id: None,
+        client_id: None,
+    };
+    {
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        for state in [1, 2] {
+            let login = ConsoleLogin {
+                state_sha256: [state; 32],
+                binding_sha256: [2; 32],
+                client: "192.0.2.1".into(),
+                created_at: 1_000,
+                expires_at: 1_600,
+            };
+            store.console_put_login(&login, &limits, 1_000).unwrap();
+        }
+        store
+            .console_create_session(&session, &limits, 1_000)
+            .unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(attenuo_audit::sqlite::undo_console_accounts_sql())
+            .unwrap();
+        conn.pragma_update(None, "user_version", 21).unwrap();
+    }
+    let rows = dump(&path);
+    let (objects_before, head_before) = (objects(&path), head(&path));
+    assert_eq!(rows["console_logins"].1.len(), 2);
+    assert!(!rows.contains_key("console_accounts"));
+
+    let store = SqliteLeaseStore::open(&path).unwrap();
+    assert_eq!(
+        (store.schema().version, store.schema().migrated_from),
+        (SCHEMA_VERSION, Some(21))
+    );
+    assert_eq!(objects(&path), current_objects());
+    let added: Vec<String> = objects(&path)
+        .into_iter()
+        .filter(|o| !objects_before.contains(o))
+        .collect();
+    // The step after it ran too: from version 21 the open goes through both.
+    let mut want = [MIGRATION_22_OBJECTS, DELEGATED_KEYS_OBJECTS].concat();
+    want.sort_unstable();
+    assert_eq!(added, want);
+    let after = dump(&path);
+    assert_rows_kept(&rows, &after);
+    assert_eq!(after.len(), rows.len() + ACCOUNT_TABLES.len() + 1);
+    for t in ACCOUNT_TABLES.into_iter().chain(["delegated_keys"]) {
+        assert!(after[t].1.is_empty(), "{t} starts empty");
+    }
+    for row in &after["console_logins"].1 {
+        assert!(row.ends_with("|i:0"), "{row}");
+    }
+    assert_eq!(head(&path), head_before);
+    assert_eq!(
+        store
+            .console_peek_session(&[3; 32], &limits, 1_000)
+            .unwrap(),
+        Some(session.clone())
+    );
+
+    // The two sign-ins from before the migration: one finishes, and one is too old after a
+    // block of the person.
+    let bounds = AccountBounds {
+        sessions: limits,
+        max_accounts: 5,
+        max_groups: 5,
+        max_members: 5,
+    };
+    let rule = AccountRule {
+        external_id: "e",
+        unknown: UnknownAccounts::Refuse,
+    };
+    let finish = |state: u8, id: u8| {
+        let state = [state; 32];
+        assert!(store
+            .console_take_login(&state, &limits, 1_000)
+            .unwrap()
+            .is_some());
+        let session = ConsoleSession {
+            id_sha256: [id; 32],
+            ..session.clone()
+        };
+        store
+            .console_finish_sign_in(&state, &session, Some(&rule), &limits, 1_000)
+            .unwrap()
+    };
+    let new = NewAccount {
+        external_id: "e".into(),
+        user_name: Some("s@corp.example".into()),
+        active: true,
+        refused: false,
+    };
+    let made = store
+        .console_create_account(&session.issuer, &new, &bounds, 1_000)
+        .unwrap();
+    let AccountCreate::Created { account, .. } = made else {
+        panic!("{made:?}");
+    };
+    assert_eq!(finish(1, 5), SessionPut::Created { ended: 0 });
+    for active in [false, true] {
+        let update = attenuo_audit::AccountUpdate {
+            active: vec![active],
+            ..Default::default()
+        };
+        store
+            .console_update_account(&session.issuer, &account.id, &update, &bounds, 1_000)
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(finish(2, 6), SessionPut::SignInAgain);
+}
+
+/// The undo of migration 22 gives the schema of a file migrated to 21 and no further.
+#[test]
+fn the_undo_of_migration_22_gives_the_schema_of_version_21() {
+    let mut before = Connection::open_in_memory().unwrap();
+    attenuo_audit::sqlite::migrate_to_for_tests(&mut before, 21).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("undone.sqlite");
+    drop(SqliteAudit::open(&path).unwrap());
+    let undone = Connection::open(&path).unwrap();
+    assert_ne!(shape(&undone), shape(&before));
+    undone
+        .execute_batch(attenuo_audit::sqlite::undo_console_accounts_sql())
+        .unwrap();
+    assert_eq!(shape(&undone), shape(&before));
+    assert_eq!(triggers_in_order(&undone), triggers_in_order(&before));
+}
+
+/// What the tables of migration 22 refuse, whoever writes.
+#[test]
+fn the_account_tables_refuse_what_no_store_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("checks.sqlite");
+    drop(SqliteAudit::open(&path).unwrap());
+    let conn = Connection::open(&path).unwrap();
+    let account = |id: &str, external: &str, key: &str, state: &str| {
+        conn.execute(
+            "INSERT INTO console_accounts (id, issuer, external_id, user_name, user_name_key, \
+             state, created_at, updated_at) VALUES (?1, 'i', ?2, ?3, ?3, ?4, 1, 1)",
+            [id, external, key, state],
+        )
+    };
+    account("a", "e1", "ann", "active").unwrap();
+    account("b", "e2", "ann", "deleted").unwrap();
+    for (id, external, key, state) in [
+        ("c", "e1", "cat", "active"),
+        ("c", "e3", "ann", "inactive"),
+        ("c", "e3", "cat", "gone"),
+    ] {
+        assert!(account(id, external, key, state).is_err(), "{state} {key}");
+    }
+    let refused = [
+        "UPDATE console_accounts SET last_change = -1",
+        "UPDATE console_accounts SET held = 2",
+        "INSERT INTO console_scim_state (id) VALUES (2)",
+        "INSERT INTO console_scim_state (id, issuer) VALUES (1, 'i')",
+        "INSERT INTO console_scim_state (id, issuer, client_id, join_claim, unknown_accounts) \
+         VALUES (1, 'i', 'c', 'oid', 'maybe')",
+        "INSERT INTO console_groups (id, issuer, display_name, display_name_key, created_at, \
+         updated_at) VALUES ('g', 'i', 'G', 'g', 1, 1), ('h', 'i', 'G', 'g', 1, 1)",
+        "INSERT INTO console_groups (id, issuer, display_name, display_name_key, external_id, \
+         created_at, updated_at) VALUES ('g', 'i', 'G', 'g', 'e', 1, 1), \
+         ('h', 'i', 'H', 'h', 'e', 1, 1)",
+    ];
+    for sql in refused {
+        assert!(conn.execute_batch(sql).is_err(), "{sql}");
+    }
+    conn.execute_batch(
+        "INSERT INTO console_scim_state (id, issuer, client_id, join_claim, unknown_accounts) \
+         VALUES (1, 'i', 'c', 'oid', 'allow');
+         INSERT INTO console_groups (id, issuer, display_name, display_name_key, external_id, \
+         created_at, updated_at) VALUES ('g', 'i', 'G', 'g', NULL, 1, 1), \
+         ('h', 'i', 'G', 'g', 'e', 1, 1);",
+    )
+    .unwrap();
+}
+
 /// The migration of the delegated token keys on a file of the version before: every row kept,
-/// the one new table empty with its index and triggers, the same answers and the same head,
-/// and a key can be written.
+/// those of the console's accounts and groups too, the one new table empty with its index and
+/// triggers, the same answers and the same head, and a key can be written.
 #[test]
 fn the_delegated_keys_migration_keeps_every_row_and_adds_an_empty_table() {
-    use attenuo_audit::{DelegatedKeyRow, DelegatedKeysIn};
+    use attenuo_audit::{
+        AccountBounds, AccountCreate, ConsoleAccountStore, DelegatedKeyRow, DelegatedKeysIn,
+        GroupCreate, NewAccount, NewGroup,
+    };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("before.sqlite");
     let issuer = issuer();
@@ -3509,6 +3760,36 @@ fn the_delegated_keys_migration_keeps_every_row_and_adds_an_empty_table() {
     let answers = {
         let store = SqliteLeaseStore::open(&path).unwrap();
         write_tenant_rows(&store);
+        let bounds = AccountBounds {
+            sessions: console_limits(),
+            max_accounts: 5,
+            max_groups: 5,
+            max_members: 5,
+        };
+        let idp = "https://idp.example";
+        let blocked = NewAccount {
+            external_id: "e".into(),
+            user_name: Some("s@corp.example".into()),
+            active: false,
+            refused: false,
+        };
+        let made = store
+            .console_create_account(idp, &blocked, &bounds, 1_000)
+            .unwrap();
+        let AccountCreate::Created { account, .. } = made else {
+            panic!("{made:?}");
+        };
+        let group = NewGroup {
+            display_name: "Admins".into(),
+            external_id: None,
+            members: vec![account.id],
+            refused: false,
+            unread_members: false,
+        };
+        let made = store
+            .console_create_group(idp, &group, &bounds, 1_000)
+            .unwrap();
+        assert!(matches!(made, GroupCreate::Created { .. }), "{made:?}");
         tenant_answers(&store)
     };
     {
@@ -3520,6 +3801,9 @@ fn the_delegated_keys_migration_keeps_every_row_and_adds_an_empty_table() {
     }
     let (rows, objects_before, head_before) = (dump(&path), objects(&path), head(&path));
     assert!(!rows.contains_key("delegated_keys"));
+    for t in ACCOUNT_TABLES {
+        assert_eq!(rows[t].1.len(), 1, "{t} holds a row");
+    }
 
     let store = SqliteLeaseStore::open(&path).unwrap();
     assert_eq!(

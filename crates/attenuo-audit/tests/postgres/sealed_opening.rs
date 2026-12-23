@@ -1,0 +1,174 @@
+//! The Postgres store's signer, and its prune, open the sealed entries a checkpoint would cover
+//! (ADR-0040 section 2): the checks every store passes (`common/opening.rs`,
+//! `common/pruning.rs`).
+
+use std::sync::Arc;
+
+use attenuo_audit::{AuditChainsIn, AuditError, AuditLog, AuditSink, KeyRowsIn, PostgresAudit};
+use attenuo_token::Issuer;
+
+use crate::audit::{issuer, log, signed};
+use crate::common::opening::{
+    a_checkpoint_waits_for_the_keys, a_foreign_entry_latches_the_signer,
+    a_sealed_chain_grows_past_its_bound, a_signer_waits_for_its_sealing,
+    sealed_entries_are_opened_and_signed, Foreign,
+};
+use crate::common::pruning::{
+    a_prune_below_the_keys_copies_nothing, a_prune_not_made_writes_nothing,
+    a_prune_opens_what_came_since, a_prune_over_a_foreign_entry_latches,
+    a_prune_the_guards_answer_asks_for_no_key, a_sealed_chain_is_pruned,
+    a_sealed_chain_is_pruned_under_load, a_signer_goes_on_after_the_prune_of_another_handle,
+    prunes_on_a_chain_with_no_signer,
+};
+use crate::common::sealed::{acme, encrypted, sealing_of, Sealed, PLAIN};
+use crate::common::{record, t0};
+
+use crate::sealed_writer::raise_gate;
+use crate::tenant_chain::ready;
+use crate::Schema;
+
+/// Run `f` on a schema whose default chain and tenant `acme` are encrypted, with a checkpoint
+/// every `every` entries (0: when asked for only).
+fn check(test: &str, every: u64, f: impl FnOnce(&Schema, &Issuer, &Sealed<PostgresAudit>)) {
+    let Some(schema) = ready(test) else {
+        return;
+    };
+    raise_gate(&schema);
+    let issuer = issuer();
+    let log = Arc::new(signed(&schema, &issuer, every));
+    let sealing = sealing_of(&log, &schema.admin as &dyn KeyRowsIn);
+    log.set_record_sealing(sealing.clone()).unwrap();
+    f(&schema, &issuer, &Sealed { log, sealing });
+}
+
+#[test]
+fn sealed_entries_are_opened_once_and_signed() {
+    let test = "sealed_entries_are_opened_once_and_signed";
+    check(test, 0, |schema, issuer, s| {
+        sealed_entries_are_opened_and_signed(s, || signed(schema, issuer, 0));
+    });
+}
+
+#[test]
+fn a_checkpoint_waits_for_keys_that_cannot_be_had() {
+    let test = "a_checkpoint_waits_for_keys_that_cannot_be_had";
+    check(test, 0, |_, _, s| a_checkpoint_waits_for_the_keys(s));
+}
+
+#[test]
+fn a_sealed_chain_grows_past_its_bound_of_unsigned_entries() {
+    let test = "a_sealed_chain_grows_past_its_bound_of_unsigned_entries";
+    check(test, 5, |_, _, s| a_sealed_chain_grows_past_its_bound(s, 5));
+}
+
+#[test]
+fn an_entry_of_another_writer_latches_the_signer() {
+    let test = "an_entry_of_another_writer_latches_the_signer";
+    for t in encrypted() {
+        for foreign in [Foreign::Forged, Foreign::Clear, Foreign::Keys] {
+            check(test, 0, |schema, issuer, s| {
+                let next = || signed(schema, issuer, 0);
+                a_foreign_entry_latches_the_signer(s, &t, foreign, || log(schema), next);
+            });
+        }
+    }
+}
+
+#[test]
+fn a_signer_waits_for_the_sealing_of_its_log() {
+    let test = "a_signer_waits_for_the_sealing_of_its_log";
+    check(test, 0, |schema, issuer, s| {
+        a_signer_waits_for_its_sealing(s, || signed(schema, issuer, 4));
+    });
+}
+
+#[test]
+fn a_sealed_chain_is_pruned_and_goes_on() {
+    let test = "a_sealed_chain_is_pruned_and_goes_on";
+    check(test, 0, |schema, issuer, s| {
+        a_sealed_chain_is_pruned(s, || signed(schema, issuer, 0));
+    });
+}
+
+#[test]
+fn a_prune_below_the_records_of_the_keys_copies_nothing() {
+    let test = "a_prune_below_the_records_of_the_keys_copies_nothing";
+    check(test, 0, |schema, issuer, s| {
+        let clear = signed(schema, issuer, 0);
+        for i in 0..4 {
+            clear.append(record(i)).unwrap();
+            clear.chain_append(&acme(), record(i), PLAIN).unwrap();
+        }
+        clear.checkpoint_signed(t0()).unwrap();
+        clear.chain_checkpoint_signed(&acme(), t0()).unwrap();
+        a_prune_below_the_keys_copies_nothing(s);
+    });
+}
+
+#[test]
+fn a_prune_that_is_not_made_writes_nothing() {
+    let test = "a_prune_that_is_not_made_writes_nothing";
+    check(test, 0, |_, _, s| a_prune_not_made_writes_nothing(s));
+}
+
+#[test]
+fn a_prune_over_an_entry_of_another_writer_latches() {
+    let test = "a_prune_over_an_entry_of_another_writer_latches";
+    for t in encrypted() {
+        for foreign in [Foreign::Forged, Foreign::Clear, Foreign::Keys] {
+            check(test, 0, |schema, _, s| {
+                a_prune_over_a_foreign_entry_latches(s, &t, foreign, || log(schema));
+            });
+        }
+    }
+}
+
+#[test]
+fn a_signer_goes_on_after_another_handles_prune() {
+    let test = "a_signer_goes_on_after_another_handles_prune";
+    check(test, 0, |schema, issuer, s| {
+        a_signer_goes_on_after_the_prune_of_another_handle(s, || signed(schema, issuer, 0));
+    });
+}
+
+#[test]
+fn a_prune_that_a_guard_refuses_asks_for_no_key() {
+    let test = "a_prune_that_a_guard_refuses_asks_for_no_key";
+    check(test, 0, |schema, issuer, s| {
+        a_prune_the_guards_answer_asks_for_no_key(s, || signed(schema, issuer, 0));
+    });
+}
+
+/// The guards answer first where nothing signs too. Here that is the anchor made with the store's
+/// key, which the handle does not trust for a chain that must have a key of its own.
+#[test]
+fn a_chain_with_no_signer_gets_the_guards_answer() {
+    let test = "a_chain_with_no_signer_gets_the_guards_answer";
+    check(test, 0, |_, _, s| {
+        for made in prunes_on_a_chain_with_no_signer(s).into_iter().flatten() {
+            let Err(AuditError::Storage(why)) = &made else {
+                panic!("{made:?}");
+            };
+            assert!(why.contains("does not verify"), "{why}");
+        }
+    });
+}
+
+#[test]
+fn a_prune_opens_what_came_since_its_last_look() {
+    let test = "a_prune_opens_what_came_since_its_last_look";
+    for t in encrypted() {
+        check(test, 0, |schema, _, s| {
+            a_prune_opens_what_came_since(s, &t, Some(log(schema)));
+        });
+        check(test, 0, |_, _, s| {
+            a_prune_opens_what_came_since(s, &t, None)
+        });
+    }
+}
+
+#[test]
+fn a_sealed_chain_is_pruned_while_it_grows() {
+    let test = "a_sealed_chain_is_pruned_while_it_grows";
+    check(test, 0, |_, _, s| a_sealed_chain_is_pruned_under_load(s));
+}

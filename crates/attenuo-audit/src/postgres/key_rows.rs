@@ -6,13 +6,15 @@
 //! behind the leader fence, committed with `synchronous_commit = on`, and changes only the
 //! columns the runtime role may change (`state`, `claimed_by`, `claimed_epoch`, `retired_at`)
 //! or inserts a row; it never deletes one. A read is a snapshot, not fenced: reading a key row
-//! gives no authority, and a standby reads them too.
+//! gives no authority, and a standby reads them too. The platform's sealing time is read for
+//! the console's sessions, which only the leader reads: that read is fenced as theirs are.
 
+use attenuo_core::tenant::PLATFORM;
 use attenuo_core::TenantId;
 use time::OffsetDateTime;
 use tokio_postgres::Row;
 
-use super::{big, fmt_time, get, parse_time, PostgresLeaseStore};
+use super::{big, fmt_time, get, parse_time, PostgresLeaseStore, Tx};
 use crate::error::AuditError;
 use crate::key_rows::{sort_rows, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn};
 
@@ -181,17 +183,31 @@ impl KeyRowsIn for PostgresLeaseStore {
     }
 
     fn values_sealed_at(&self, tenant: &TenantId) -> Result<Option<OffsetDateTime>, AuditError> {
-        self.sealed_since.get_or(tenant, || {
-            let t = tenant.as_str();
-            let at: Option<Option<String>> = self.tenant_snapshot(tenant, |tx| {
-                tx.query_opt(
-                    "SELECT values_sealed_at FROM encryption_state WHERE tenant = $1",
-                    &[&t],
-                )?
-                .map(|r| get(&r, 0))
-                .transpose()
-            })?;
-            at.flatten().as_deref().map(parse_time).transpose()
+        let name = tenant.as_str();
+        self.sealed_since.get_or(name, || {
+            self.tenant_snapshot(tenant, |tx| sealed_since_in(tx, name))
+        })
+    }
+}
+
+/// The time in the `encryption_state` row of `name`.
+fn sealed_since_in(tx: &mut Tx<'_>, name: &str) -> Result<Option<OffsetDateTime>, AuditError> {
+    let at: Option<Option<String>> = tx
+        .query_opt(
+            "SELECT values_sealed_at FROM encryption_state WHERE tenant = $1",
+            &[&name],
+        )?
+        .map(|r| get(&r, 0))
+        .transpose()?;
+    at.flatten().as_deref().map(parse_time).transpose()
+}
+
+impl PostgresLeaseStore {
+    /// [`KeyRowsIn::values_sealed_at`](crate::KeyRowsIn::values_sealed_at) of the platform,
+    /// read in the scope that reads every tenant's row and writes none.
+    pub(super) fn platform_sealed_since(&self) -> Result<Option<OffsetDateTime>, AuditError> {
+        self.sealed_since.get_or(PLATFORM, || {
+            self.platform_fenced_snapshot(|tx| sealed_since_in(tx, PLATFORM))
         })
     }
 }

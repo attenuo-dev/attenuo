@@ -95,6 +95,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
+use attenuo_token::client_assertion::CLIENT_ASSERTION_TYP;
 pub(crate) use attenuo_token::client_assertion::CLIENT_ASSERTION_TYPE;
 
 use crate::client_cert::ClientCertificate;
@@ -819,15 +820,6 @@ const MAX_JTI_BYTES: usize = 256;
 /// Private-key and symmetric-key members of a JWK (RFC 7518 §6.2.2, §6.3.2, §6.4; RFC 8037
 /// §2). None of them may appear in a client's `jwks`.
 const PRIVATE_MEMBERS: &[&str] = &["d", "p", "q", "dp", "dq", "qi", "oth", "k"];
-/// Header `typ` values that mark a JWT as another kind of token. A Workload Authorization
-/// Grant (`crate::idp::wag`) is one, configured or not (ADR-0042).
-const FOREIGN_TYPS: &[&str] = &[
-    attenuo_token::TOKEN_TYPE,
-    "oauth-id-jag+jwt",
-    "at+jwt",
-    "dpop+jwt",
-    crate::idp::wag::WAG_TYP,
-];
 
 impl Clients {
     /// Validate the `[[agents]]` entries.
@@ -1992,7 +1984,8 @@ impl Clients {
     ///
     /// 1. Three base64url JSON parts; a header with `crit` (RFC 7515 section 4.1.11: this
     ///    server understands no extension) and a header `typ` naming another kind of token (a
-    ///    delegation token, an ID-JAG, an access token, a DPoP proof) are refused.
+    ///    delegation token, an approval token, a DPoP proof, an ID-JAG, an access token, a
+    ///    Workload Authorization Grant) are refused.
     /// 2. `iss` and `sub` are non-empty strings and equal, and equal the request's
     ///    `client_id` (`pep_id`) when it names one.
     /// 3. `alg` is in [`CLIENT_ASSERTION_ALGS`] (never `none` or an HMAC), and `kid`, when
@@ -3716,7 +3709,7 @@ fn unverifiable<'a>(
 ) -> Result<Unverifiable<'a>, AssertionError> {
     attenuo_token::jose::check_crit(header).map_err(AssertionError::Malformed)?;
     if let Some(typ) = header.get("typ").and_then(Value::as_str) {
-        if FOREIGN_TYPS.iter().any(|t| crate::idp::typ_is(typ, t)) {
+        if crate::idp::names_another_kind(typ, Some(CLIENT_ASSERTION_TYP)) {
             return Err(AssertionError::Malformed("typ names another kind of token"));
         }
     }
@@ -7202,6 +7195,7 @@ mod tests {
             allowed_algs: vec!["ES256".into()],
             jwks_ttl_seconds: 300,
             clock_skew_seconds: 60,
+            token_types: None,
         }];
         let e = ClientRules::from_config(&config)
             .check(std::slice::from_ref(&entry), &[], now())

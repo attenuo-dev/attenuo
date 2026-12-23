@@ -1,6 +1,6 @@
 # Per-user upstream credentials: plan
 
-- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0 and PR 1 are done: the proxy can ask a source for each request, and no configuration sets one yet, so nothing can be turned on.
+- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0, PR 1, PR 2a, PR 2b and PR 4 are done: step 1 works on a server without tenants, as experimental ([guide](../guides/per-user-credentials.md)). A tenant's file with these settings is still refused.
 - Date: 2026-12-22. Base: `main` at c3649a6, schema 21.
 - Shape: the proxy asks a credential source for each request instead of reading one secret per upstream. The first source exchanges a statement signed by attenuo at the company's broker and stores nothing. The second uses a refresh token that the user gave by signing in once, stored sealed.
 - Builds on: [ADR-0030](../decisions/0030-upstream-credentials.md) (upstream credentials), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) section 11 (the lease check before a send), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) (tenants, egress, the OIDC code), [ADR-0040](../decisions/0040-customer-held-encryption-keys.md) (sealed values, step 2 only).
@@ -96,12 +96,33 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
   - The router finds a source by the name and URL its upstream had when the source was set. When no upstream has them (the public fields were changed afterwards), no upstream without a credential of its own is mounted, and an error log says why. An entry with the source's name but another URL is never mounted without a credential, and the builder refuses a source for a name that two upstreams have. Upstreams with a shared credential or a source of their own are mounted.
   - A failure of the source after the decision costs what an unreachable upstream costs: the call stays charged and an approval stays used. The test uses an authorizer of its own that counts both, because the crate's `StaticAuthorizer` has no budget and no approval that is used up. The server's own counters are tested with a source once a configuration can set one (PR 2b).
   - The proxy puts no time limit on the source. PR 2b bounds it (ADR section 4).
-  - A user's token may have 16 to 16,384 visible characters. PR 2b can set a lower limit.
+  - A user's token may have 16 to 16,384 characters. PR 2b takes only those of a bearer token (RFC 6750 section 2.1).
   - The rule that a user's credential goes only to an `https` or loopback URL is a start check of PR 2a.
   - When the credential for a `DELETE` cannot be had, the session stays bound, so the client can try again.
   - The new cause of `proxy_streams_ended_total` is `upstream_credential_expired`.
   - Two `[[upstreams]]` of one name are refused at server start and when a tenant's file is loaded (a change after PR 1), so no operator's config gives the router two upstreams of one name.
-  - The proxy benchmark is still to be run.
+  - The proxy benchmark shows no change that stands out from its noise. Allowed calls, 3 hops, audit in memory, 4 s measured per cell, 6 runs of each server in alternating order on a virtual machine with 4 CPUs. Median of the 6 runs, before (`0a6d2a02`) and after (`d2bace32`):
+
+    | Upstream | Clients | p50 us, before / after | p99 us, before / after | Calls per second, before / after |
+    |---|---|---|---|---|
+    | no credential | 1 | 1640 / 1654 | 2351 / 2361 | 606 / 602 |
+    | no credential | 8 | 3828 / 3826 | 7281 / 7146 | 2017 / 2017 |
+    | shared secret | 1 | 1605 / 1674 | 2342 / 2326 | 619 / 596 |
+    | shared secret | 8 | 3918 / 3897 | 7387 / 7154 | 1979 / 1990 |
+
+    The runs of one server differ from each other by up to about 30% (556 to 709 calls per second in one cell), so a change of a few percent would not be seen here.
+
+    To repeat it, build each commit in a worktree and a `CARGO_TARGET_DIR` of its own (with a shared one, cargo can take the first build for the second), and check that the two `attenuo-server` files differ. Then, for each run:
+
+    ```sh
+    cargo build --release --locked -p attenuo-bench -p attenuo-server
+    cargo build --release --locked -p attenuo-proxy --features testing --example fake_mcp
+    # Copy attenuo-bench, attenuo-server and examples/fake_mcp of the build to $DIR.
+    $DIR/attenuo-bench --bin-dir $DIR --duration 4 --warmup 1 --concurrency 1,8 --depths 3 \
+      --audit memory --outcomes allow --json out.json --markdown out.md
+    ```
+
+    For the rows with a shared secret, `$DIR/attenuo-server` was a script that adds `[upstreams.credential]` with `kind = "bearer"` to the config the benchmark writes, and then runs the server.
 
   Mutations, each applied by hand, seen to fail and taken back. The number is that of section 2.
 
@@ -154,31 +175,318 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
   - The gate: a run of another provider, of a workload, and one without the claim get `403` and a `deny` record.
 - **Mutations.** Standard 5, 6 and 8. Also: sign with `typ` `attenuo+jwt`; use the same `jti` twice; put an `oid` in `sub_id`; drop each start check in turn.
 - **Must not break.** Token issuance and the JWKS.
+- **As built (2026-12-23).** The statement is `Issuer::issue_user_statement` (`crates/attenuo-token/src/user_statement.rs`). It takes the user's provider, the user key, the claim that is the user key, the agents and the audience as values. The server makes them in one place (`UserKeys::statement` in `crates/attenuo-server/src/user_exchange.rs`) from the `CredentialKey` the proxy asked with, so a statement is about the user and the agents the token is stored under. A key of another provider than the broker's gives none. The signing function applies the rules of a `sub` to the user key itself (`attenuo_token::subject::check_subject`, which the `sub` of every credential taken in at hop 0 has to pass too), and refuses an empty provider, an empty audience and no agents. The settings and their checks are in `crates/attenuo-server/src/config/token_brokers.rs`, for the server's file and for a tenant's. `UserKeys` (`crates/attenuo-server/src/user_exchange.rs`) holds the gate rule. A server or a tenant with any of the settings is checked and then refused with `is not available yet`, before a store is opened. Nothing calls the statement or the gate rule yet.
+
+  What differs from the plan, or was left open by it or the ADR. Where it was open, the stricter reading is built:
+  - The key that signs a token signs the statement: the issuer key, or the delegated key in use ([kms-signer-plan](kms-signer-plan.md#pr-3-delegated-token-keys-security-review), step 3a). ADR section 3 says what that changes. No server has a delegated key yet, so the tests make one in `attenuo-token`.
+  - `attenuo_token::jose::SIGNED_TYPES` has the statement's `typ`. The server's checks of an actor token and a client assertion read that list, and the tests of every place that takes a JWT go through it.
+  - Values that must differ are compared in one normal form, which the [configuration reference](../reference/config.md#how-urls-are-compared) describes. It is stricter than RFC 3986: letter case in a path does not count, nor does a query, nor what follows a `;` in a path segment, also when a `/` is encoded in that. In a `token_url` a `;` in the path, and an encoded `;`, `/`, `\` or `%`, is refused outright: servers read these in different ways, so no comparison is sure to see one endpoint in two spellings. Two `resource` values are compared with their query, so that a server that tells its endpoints apart by it is not refused. `idp` is compared byte for byte.
+  - An `assertion_audience` is refused for every URL under `<public_url>/mcp` and `<public_url>/t`, also when no upstream or tenant has it now. The ADR asks a `client_id` only to differ from the token audience. Here it must also not be one of those URLs.
+  - In a tenant's file the names of the platform are refused beside those of the tenant.
+  - The provider of a broker is compared with `[[wag_issuers]]` in the normal form.
+  - There is no key that names an environment variable for the client secret. `client_auth` has no default. The secret has the length and characters of a shared credential.
+  - `scope`, `resource`, `audience` and `subject_token_type` are checked for their form at start.
+  - `user_key_claim = "sub"` is refused as not available yet too, although it is what unset means.
+  - An upstream of kind `user_exchange` is not mounted by the proxy, also when code gives it a shared credential.
+  - An `oid` that breaks the rules of a `sub` (ADR section 2: 1 to 255 bytes, no control or invisible formatting character, no white space at either end) gives no user key.
+  - `Debug` of a broker and of an upstream's credential shows a URL only when it has a host and no `@`, and without its query and fragment. A secret may stand in any of them by mistake, also in a URL that does not parse.
+  - `UserKeys::statement` refuses a key of another provider than the broker's. It does not know the upstreams, since several may use one broker, so it cannot refuse a key of another upstream (SR-792). PR 2b does that: it chooses the broker by the key's upstream.
+  - The gate is tested in two parts: the rule on its own, and through the proxy with a source that uses it. No configuration can set a source before PR 2b.
+  - The token check of the two SDKs refuses a statement because it has no `chain`, and would refuse it for its header `typ` and for its missing claim `typ` too.
+
+  Mutations, each applied by hand, seen to fail and taken back. The number is that of section 2. The mutation that logs the client secret was first seen by its test in only some runs: a log line that another thread reached first was off for the whole process. The tests now share one subscriber, and it fails every time. No mutation of the table is left without a failing test.
+
+  | Mutation | Failing tests |
+  |---|---|
+  | Sign with `typ` `attenuo+jwt` | `a_broker_that_checks_typ_takes_a_statement_and_no_other_token`, `a_statement_has_exactly_the_members_of_the_adr`, `an_external_signer_signs_a_statement_or_nothing_is_returned` |
+  | Use the same `jti` twice | `each_statement_has_a_jti_of_its_own` |
+  | Put an `oid` in `sub_id` | `a_statement_by_oid_has_no_sub_id_and_never_the_sub` |
+  | Another `sub` in `sub_id` | `a_statement_has_exactly_the_members_of_the_adr` |
+  | attenuo's own issuer in `sub_id` | `a_statement_has_exactly_the_members_of_the_adr` |
+  | A statement that lives 300 seconds | `a_statement_by_oid_has_no_sub_id_and_never_the_sub`, `a_statement_has_exactly_the_members_of_the_adr` |
+  | Sign for an empty user key | `a_statement_with_a_part_missing_is_not_signed` |
+  | 6: take the user of the statement from the name of the agent | `a_statement_by_oid_has_no_sub_id_and_never_the_sub`, `a_statement_has_exactly_the_members_of_the_adr`, `an_external_signer_signs_a_statement_or_nothing_is_returned` |
+  | 5: skip the issuer check in the gate | `a_run_of_another_provider_has_no_user_key` |
+  | 6: read the `sub` whatever `user_key_claim` says | `a_user_key_that_breaks_the_rules_of_a_sub_is_none`, `the_oid_is_the_key_when_the_entry_says_so_and_nothing_stands_in_for_it` |
+  | Take a user key that breaks the rules of a `sub` | `a_user_key_that_breaks_the_rules_of_a_sub_is_none` |
+  | 6: take the user key from the name of the agent | `a_run_of_another_provider_has_no_user_key`, `a_user_key_that_breaks_the_rules_of_a_sub_is_none`, `the_oid_is_the_key_when_the_entry_says_so_and_nothing_stands_in_for_it` |
+  | 6: use the `sub` when the `oid` is missing (gate) | `the_oid_is_the_key_when_the_entry_says_so_and_nothing_stands_in_for_it` |
+  | Compare a broker's `idp` without its final `/` | `a_run_of_another_provider_has_no_user_key`, `a_user_key_that_breaks_the_rules_of_a_sub_is_none`, `the_oid_is_the_key_when_the_entry_says_so_and_nothing_stands_in_for_it` |
+  | Drop the check: `oid` without `attribute_claims` | `the_user_key_is_sub_or_oid_and_oid_must_be_carried` |
+  | Drop the check: form of a broker's `name` | `the_names_and_values_of_a_broker_are_checked` |
+  | Drop the check: two brokers of one name | `the_names_and_values_of_a_broker_are_checked` |
+  | Drop the check: characters of `token_url` | `the_names_and_values_of_a_broker_are_checked` |
+  | 7: Drop the check: `https` or loopback for `token_url` | `no_secret_is_in_an_error_or_in_the_configuration`, `the_names_and_values_of_a_broker_are_checked` |
+  | Drop the check: user info in `token_url` | `no_secret_is_in_an_error_or_in_the_configuration` |
+  | Drop the check: fragment in `token_url` | `the_names_and_values_of_a_broker_are_checked` |
+  | Drop the check: characters of `assertion_audience` | `the_names_and_values_of_a_broker_are_checked` |
+  | Drop the check: `assertion_audience` is a name of attenuo | `the_broker_is_not_named_like_attenuo` |
+  | Drop the check: characters of `client_id` | `no_secret_is_in_an_error_or_in_the_configuration`, `the_names_and_values_of_a_broker_are_checked` |
+  | Drop the check: `client_id` is a token audience | `the_broker_is_not_named_like_attenuo` |
+  | Drop the check: `idp` is an `[[idps]]` issuer | `the_provider_is_an_idps_entry_and_no_wag_issuer` |
+  | Drop the check: `idp` is a `[[wag_issuers]]` issuer | `the_provider_is_an_idps_entry_and_no_wag_issuer` |
+  | Drop the check: range of `max_cache_seconds` | `the_names_and_values_of_a_broker_are_checked` |
+  | Drop the check: `subject_token_type` with `jwt_bearer` | `the_names_and_values_of_a_broker_are_checked` |
+  | Drop the check: form of `subject_token_type` | `the_names_and_values_of_a_broker_are_checked` |
+  | Drop the check: development root mint | `the_development_root_mint_is_refused_with_a_user_credential` |
+  | Drop the check: no `broker` (take the first entry) | `a_user_credential_has_its_own_keys_and_a_safe_url` |
+  | Drop the check: unknown `broker` (take the first entry) | `a_user_credential_has_its_own_keys_and_a_safe_url` |
+  | Drop the check: `audience` with `jwt_bearer` | `each_upstream_has_a_target_of_its_own` |
+  | Drop the check: two upstreams with one target | `each_upstream_has_a_target_of_its_own` |
+  | Drop the check: one target through two brokers with one `token_url` | `each_upstream_has_a_target_of_its_own` |
+  | Drop the check: one provider for each broker | `one_broker_has_the_users_of_one_provider` |
+  | Drop the check: one `token_url`, two providers | `one_broker_has_the_users_of_one_provider` |
+  | Drop the check: one `assertion_audience`, two providers | `one_broker_has_the_users_of_one_provider` |
+  | Drop the check: all files of a broker | `the_files_of_a_broker_are_checked_at_start` |
+  | Drop the check: keys of `user_exchange` with another kind | `a_user_credential_has_its_own_keys_and_a_safe_url` |
+  | Drop the check: `secret_env` with `user_exchange` | `a_user_credential_has_its_own_keys_and_a_safe_url` |
+  | Drop the check: `secret_path` with `user_exchange` | `a_user_credential_has_its_own_keys_and_a_safe_url` |
+  | Drop the check: `header` with `user_exchange` | `a_user_credential_has_its_own_keys_and_a_safe_url` |
+  | Drop the check: `allow_insecure_http` with `user_exchange` | `a_user_credential_has_its_own_keys_and_a_safe_url` |
+  | Drop the check: form of `scope` | `a_user_credential_has_its_own_keys_and_a_safe_url` |
+  | Drop the check: form of `resource` | `a_user_credential_has_its_own_keys_and_a_safe_url` |
+  | Drop the check: form of `audience` | `a_user_credential_has_its_own_keys_and_a_safe_url` |
+  | Drop the check: no target | `each_upstream_has_a_target_of_its_own` |
+  | 7: Drop the check: `https` or loopback for the upstream | `a_user_credential_has_its_own_keys_and_a_safe_url` |
+  | Drop the check: user info in the URL of the upstream | `a_user_credential_has_its_own_keys_and_a_safe_url`, `no_secret_is_in_an_error_or_in_the_configuration` |
+  | Drop the check: characters of the client secret | `the_files_of_a_broker_are_checked_at_start` |
+  | Drop the check: length of the client secret | `the_files_of_a_broker_are_checked_at_start` |
+  | Drop the check: the CA file | `the_files_of_a_broker_are_checked_at_start` |
+  | Drop the check: `assertion_audience` is the issuer | `the_broker_is_not_named_like_attenuo` |
+  | Drop the check: `assertion_audience` is the public URL | `the_broker_is_not_named_like_attenuo` |
+  | Drop the check: a name is the token audience | `the_broker_is_not_named_like_attenuo` |
+  | Drop the check: a name is an MCP endpoint | `the_broker_is_not_named_like_attenuo` |
+  | Drop the check: a name is a tenant's URL | `the_broker_is_not_named_like_attenuo` |
+  | Drop the check: the final refusal | `a_broker_no_upstream_uses_is_a_warning`, `a_good_configuration_is_refused_as_not_available_yet`, `the_files_of_a_broker_are_checked_at_start` and 3 more |
+  | Drop the check: every check of the brokers | `a_broker_no_upstream_uses_is_a_warning`, `a_user_credential_has_its_own_keys_and_a_safe_url`, `each_upstream_has_a_target_of_its_own` and 8 more |
+  | Drop the check: the final refusal of a broker alone | `a_good_configuration_is_refused_as_not_available_yet` |
+  | Drop the check: the final refusal of `user_key_claim` alone | `a_good_configuration_is_refused_as_not_available_yet` |
+  | Leave out of the normal form: every loopback address is `localhost` | `the_normal_form_of_a_url_is_the_same_for_every_spelling` |
+  | Leave out of the normal form: final dot of a host | `the_normal_form_of_a_url_is_the_same_for_every_spelling` |
+  | Leave out of the normal form: percent-decoding | `the_normal_form_of_a_url_is_the_same_for_every_spelling` |
+  | Leave out of the normal form: the default port | `the_normal_form_of_a_url_is_the_same_for_every_spelling` |
+  | Leave out of the normal form: empty segments and a final `/` | `the_normal_form_of_a_url_is_the_same_for_every_spelling` |
+  | Leave out of the normal form: letter case of a path | `the_normal_form_of_a_url_is_the_same_for_every_spelling` |
+  | Leave out of the normal form: letter case of a value that is no URL | `the_normal_form_of_a_url_is_the_same_for_every_spelling` |
+  | Leave out of the normal form: `..` | `the_normal_form_of_a_url_is_the_same_for_every_spelling` |
+  | Leave out of the normal form: an IPv6 address that stands for an IPv4 one | `the_normal_form_of_a_url_is_the_same_for_every_spelling` |
+  | 8: the client secret in the error of a bad secret file | `the_files_of_a_broker_are_checked_at_start` |
+  | 8: the password of `token_url` in `Debug` | `no_secret_is_in_an_error_or_in_the_configuration` |
+  | 8: `token_url` in the error of its user info | `no_secret_is_in_an_error_or_in_the_configuration` |
+  | 8: the value of `client_id` in its error | `no_secret_is_in_an_error_or_in_the_configuration`, `the_names_and_values_of_a_broker_are_checked` |
+  | 8: the client secret in a log line | `a_broker_no_upstream_uses_is_a_warning`, `a_good_configuration_is_refused_as_not_available_yet`, `the_files_of_a_broker_are_checked_at_start` and 3 more |
+  | Tenant: no check of the brokers | `a_brokers_provider_is_compared_within_one_tenant`, `a_tenants_token_broker_is_checked_and_then_refused` |
+  | Tenant: no final refusal | `a_brokers_provider_is_compared_within_one_tenant`, `a_tenants_token_broker_is_checked_and_then_refused` |
+  | Tenant: check only the platform's names | `a_tenants_token_broker_is_checked_and_then_refused` |
+  | Tenant: a client secret outside the tenant's directory | `a_brokers_provider_is_compared_within_one_tenant`, `a_tenants_token_broker_is_checked_and_then_refused`, `a_tenants_token_broker_stays_within_the_tenants_bounds` |
+  | Tenant: a CA file outside the tenant's directory | `a_tenants_token_broker_stays_within_the_tenants_bounds` |
+  | Tenant: no egress rule for `token_url` | `a_tenants_token_broker_stays_within_the_tenants_bounds` |
+  | Tenant: see the platform's brokers | `a_tenants_token_broker_is_checked_and_then_refused` |
+  | Take a statement for an actor token or a client assertion | `a_token_of_another_kind_is_refused_on_its_typ`, `another_kind_of_token_is_known_by_its_typ`, `no_other_type_attenuo_signs_is_a_client_assertion` |
+  | Leave the statement's `typ` out of `SIGNED_TYPES` | `every_typ_this_crate_signs_is_listed` |
+  | 2: mount the upstream with a shared credential | `a_shared_credential_never_stands_in_for_a_users_own` |
+  | 2: make a shared credential of kind `user_exchange` | `a_user_exchange_has_no_shared_secret` |
+  | 6: sign the user key in lower case | `the_user_key_is_the_same_from_the_gate_to_the_statement`, `the_values_are_signed_byte_for_byte` |
+  | 6: sign the user key without white space at its ends | `a_statement_with_a_part_missing_is_not_signed` |
+  | 6: sign the user key with each letter outside ASCII replaced | `a_statement_with_a_part_missing_is_not_signed`, `the_user_key_is_the_same_from_the_gate_to_the_statement`, `the_values_are_signed_byte_for_byte` |
+  | 6: read an attribute called `sub` in place of the `sub` | `the_user_key_is_the_same_from_the_gate_to_the_statement` |
+  | 6: the gate gives the user key in lower case | `a_run_the_broker_does_not_serve_gets_403_and_a_deny_record`, `a_user_key_that_breaks_the_rules_of_a_sub_is_none`, `the_user_key_is_the_same_from_the_gate_to_the_statement` |
+  | 6: the proxy puts the user key in lower case into its `CredentialKey` | `the_user_key_is_the_same_from_the_gate_to_the_statement` |
+  | 6: state an `oid` as if it were the `sub` | `the_user_key_is_the_same_from_the_gate_to_the_statement` |
+  | 5: make a statement from a key of another provider | `a_key_of_another_provider_gives_no_statement` |
+  | 5: compare the provider of a key without its final `/` | `a_key_of_another_provider_gives_no_statement` |
+  | State the broker's `idp` as the `aud` | `the_user_key_is_the_same_from_the_gate_to_the_statement` |
+  | State the `aud` in lower case, or without its final `/` | `the_user_key_is_the_same_from_the_gate_to_the_statement`, `the_values_are_signed_byte_for_byte` |
+  | State the last agent only | `the_agents_of_a_statement_are_nested_as_those_of_the_run`, `the_user_key_is_the_same_from_the_gate_to_the_statement` |
+  | State the last 3 agents only | `act_is_nested_as_in_the_token_of_the_run_at_every_depth`, `the_agents_of_a_statement_are_nested_as_those_of_the_run` |
+  | Nest no more than 8 agents | `act_is_nested_as_in_the_token_of_the_run_at_every_depth` |
+  | Nest the agents the other way round | `a_statement_has_exactly_the_members_of_the_adr`, `act_is_nested_as_in_the_token_of_the_run_at_every_depth`, `the_agents_of_a_statement_are_nested_as_those_of_the_run`, `the_user_key_is_the_same_from_the_gate_to_the_statement` |
+  | Drop the rules of a `sub` when signing, or all but the first | `a_statement_with_a_part_missing_is_not_signed` |
+  | Drop the check: empty provider, empty audience, no agents (each alone) | `a_statement_with_a_part_missing_is_not_signed` |
+  | 8: the user key in the error of a statement, or in `Debug` | `a_statement_with_a_part_missing_is_not_signed` |
+  | A `jti` that counts up, or with 32 random bits and the rest zero | `each_statement_has_a_jti_of_its_own` |
+  | A `jti` of 8 bytes | `a_statement_has_exactly_the_members_of_the_adr`, `each_statement_has_a_jti_of_its_own` |
+  | Sign a statement in the class `Audit` | `an_external_signer_signs_a_statement_or_nothing_is_returned` |
+  | Check only the first `[[token_brokers]]` entry | `the_names_and_values_of_a_broker_are_checked`, `the_provider_is_an_idps_entry_and_no_wag_issuer` |
+  | Read only the files of the first entry | `the_files_of_a_broker_are_checked_at_start` |
+  | Compare each entry with the next one only | `one_broker_has_the_users_of_one_provider` |
+  | Compare `idp` with the first `[[wag_issuers]]` entry only | `the_provider_is_an_idps_entry_and_no_wag_issuer` |
+  | Check `oid` only for a provider that a broker names | `the_user_key_is_sub_or_oid_and_oid_must_be_carried` |
+  | Leave the `audience`, the `resource` or the `scope` out of the target (each alone) | `what_the_rules_allow_passes_every_check` |
+  | Compare the `audience` of two upstreams as it is written | `each_upstream_has_a_target_of_its_own` |
+  | Take `<public_url>/token` for a tenant's URL | `what_the_rules_allow_passes_every_check` |
+  | Take the bare `<public_url>/mcp` and `<public_url>/t` | `the_broker_is_not_named_like_attenuo` |
+  | Another default `subject_token_type` | `the_defaults_of_a_broker` |
+  | Take a value of 2,049 characters | `the_names_and_values_of_a_broker_are_checked` |
+  | Take a `scope` of 2,049 characters, or one with `"` or with `\` | `a_user_credential_has_its_own_keys_and_a_safe_url` |
+  | Refuse a value, or a `scope`, of 2,048 characters | `what_the_rules_allow_passes_every_check` |
+  | Take a `resource` with a letter outside ASCII | `a_user_credential_has_its_own_keys_and_a_safe_url` |
+  | Take an empty `ca_pem_path`; take a client secret with a space at its end, or one of 4,097 characters; refuse one of 16 | `the_files_of_a_broker_are_checked_at_start` |
+  | Leave out of the normal form: the scheme | `the_normal_form_of_a_url_is_the_same_for_every_spelling` |
+  | Leave out of the normal form: the end of a segment at `;` | `the_broker_is_not_named_like_attenuo`, `the_normal_form_of_a_url_is_the_same_for_every_spelling` |
+  | Resolve `..` before a segment is cut at `;` | `the_normal_form_of_a_url_is_the_same_for_every_spelling` |
+  | Compare two `resource` values without the query | `two_resources_may_differ_in_the_query_alone`, `what_the_rules_allow_passes_every_check` |
+  | Compare the query of a `resource` in lower case | `two_resources_may_differ_in_the_query_alone` |
+  | 8: hide in `Debug` only a password in a `token_url` that parses | `no_secret_is_in_an_error_or_in_the_configuration` |
+  | 8: `assertion_audience`, `idp` or `subject_token_type` in `Debug` as it is written (each alone) | `no_secret_is_in_an_error_or_in_the_configuration` |
+  | 8: `resource` or `audience` in `Debug` as it is written (each alone) | `debug_shows_no_secret_of_a_url`, `no_secret_is_in_an_error_or_in_the_configuration` |
+  | 8: in `Debug`, a URL with an `@`, or with its query | `debug_shows_no_secret_of_a_url`, `no_secret_is_in_an_error_or_in_the_configuration` |
+  | 8: in `Debug`, a URL that does not parse or has no host | `debug_shows_no_secret_of_a_url` |
+  | Sign a statement with the issuer key also when a delegated key signs the tokens | `a_broker_with_the_jwks_alone_checks_a_statement_of_either_key`, `no_statement_is_signed_outside_the_times_of_the_delegated_key`, `the_exp_of_a_statement_is_never_after_the_end_of_its_key` |
+  | Sign with the issuer key only when no delegated key may sign | `no_statement_is_signed_outside_the_times_of_the_delegated_key` |
+  | Let a statement live 60 seconds past the time of its delegated key | `the_exp_of_a_statement_is_never_after_the_end_of_its_key` |
+  | Name the issuer key in the `kid` of a statement by a delegated key | `a_broker_with_the_jwks_alone_checks_a_statement_of_either_key`, `the_exp_of_a_statement_is_never_after_the_end_of_its_key` |
+  | One more member in the header, or no `kid` | `a_broker_with_the_jwks_alone_checks_a_statement_of_either_key`, `a_statement_has_exactly_the_members_of_the_adr` |
+  | State the `iss` without its final `/` | `the_values_are_signed_byte_for_byte` |
+  | Cut the name of an agent after 64 characters, or after 1,024 | `a_long_name_of_an_agent_is_stated_whole` |
+  | Take the `user_key_claim` of any `[[idps]]` entry that sets one | `a_run_of_another_provider_has_no_user_key`, `a_user_key_that_breaks_the_rules_of_a_sub_is_none`, `the_oid_is_the_key_when_the_entry_says_so_and_nothing_stands_in_for_it` |
+  | Compare the `idp` of two brokers in the normal form | `one_broker_has_the_users_of_one_provider` |
+  | Compare the `token_url` of two upstreams with its query, or as it is written but for a final `/` | `each_upstream_has_a_target_of_its_own` |
+  | Compare the `audience` of two upstreams with its query | `each_upstream_has_a_target_of_its_own` |
+  | Cut the segments of a path at `;` only after decoding | `the_normal_form_of_a_url_is_the_same_for_every_spelling` |
+  | Accept a `token_url` with a `;` or an encoded separator in its path | `a_token_url_has_a_path_every_server_reads_alike`, `a_tenants_token_broker_is_checked_and_then_refused` |
+  | Refuse such a `token_url` only when the encoded separator is in lower case | `a_token_url_has_a_path_every_server_reads_alike` |
+  | Cut them only before decoding | `the_normal_form_of_a_url_is_the_same_for_every_spelling` |
+  | Cut a value that is no URL with a host at `;` or `?` | `the_normal_form_of_a_url_is_the_same_for_every_spelling` |
+  | Take an empty query of a `resource` for none, or count its first parameter only | `two_resources_may_differ_in_the_query_alone` |
 
 ### PR 2b. The exchange and the memory. Security-marked.
 
-- **Scope.** Both grants, the answer rules, the two lists, the limits, the errors, the counter and the new record value of ADR sections 3 to 7. The settings are accepted, as experimental. A guide with the setup for Keycloak and for an RFC 8693 broker, the checks the operator should turn on at the broker, the clock, what to do about runs from before (ADR section 2), and the limits: Okta, Entra ID, GitHub and Slack do not work with this step. The threat model gets the new asset (user tokens in memory) and the new power of the issuer key.
+- **Scope.** Both grants, the answer rules, the two lists, the limits, the errors, the counter and the new record value of ADR sections 3 to 7. The settings are accepted, as experimental. The source finds the broker of a `CredentialKey` by the key's upstream (`key.user().upstream()` and `url()`) and by nothing else, and refuses a key whose upstream or URL it has no broker for: `UserKeys::statement` checks the provider only, and two brokers may have one provider. When the external signer answers `MessageTooLarge`, the call fails with `upstream_credential_unavailable` (`502`), because an operator has to act and asking again does not help, and one error log a minute names the upstream. It is not `signer_unavailable` with a `Retry-After`, and not the `400` that a token request gets. A guide with the setup for Keycloak and for an RFC 8693 broker, the checks the operator should turn on at the broker, that the broker reads attenuo's keys from the JWKS address and not from a copy, the clock, what to do about runs from before (ADR section 2), and the limits: Okta, Entra ID, GitHub and Slack do not work with this step. The threat model gets the new asset (user tokens in memory) and the new power of the issuer key.
 - **Tests.** Against a fake token endpoint that checks signature, `aud`, `exp`, `iat` and `jti` and answers with the codes that PR 0 saw, and gives each token a name for the user, agents and target it was asked for:
   - the mixed run of PR 1 with the real source: each call carries the token of exactly its user, its agent list and its upstream;
   - the memory key, as a unit test, with each part changed;
+  - two brokers of one provider, each with an upstream: each statement has the `aud` of its upstream's broker, and a key with the name of one upstream and the URL of the other gets none;
   - a denied call and a run the gate refuses: the broker is not asked;
   - the fake broker refuses an agent token and an approval token as an assertion;
   - a token type other than `Bearer`, a missing or wrong `issued_token_type`, a redirect, an answer that is too large, a token with a space or a line break, an `expires_in` below 30: `502`, `upstream_credential_unavailable`, and one log line that names the rule;
   - a `refresh_token` in the answer is nowhere afterwards;
   - with a test clock: expiry 30 seconds early, half the life of one that lives under 60 seconds, the `max_cache_seconds` cap, no `expires_in` (60 seconds to send, an hour to search), huge and negative values;
+  - each signer error gives the code of ADR section 5: `MessageTooLarge` is `502` `upstream_credential_unavailable` with one error log in a minute, and every other kind is `503` `signer_unavailable`;
   - each OAuth error code gives the code of ADR section 5. An `error_description` with a marker text is in the log, cut, and nowhere else; one that quotes the assertion or the client secret is not in the log either;
   - an answer with a wider `scope` than was asked for logs one warning, and an equal set in another order none;
   - 100 calls at once for one user make one fetch, and it goes on when the first client goes away;
   - an upstream that always answers `401`, and a broker that always refuses, each see one request in 10 seconds for one key; after that a new one is made; another user is not affected;
-  - a broker that answers one user with `500`, `429` or text that does not parse still serves another user at once; one that gives no answer is not asked again for 5 seconds, by anyone, and then is; one that hangs for one user and answers another starts no pause;
+  - a broker that answers one user with `500`, `429` or text that does not parse, or closes the connection on that user's requests, still serves another user at once; one that cannot be reached, or hangs for two users, is not asked again for 5 seconds, by anyone, and then is; one that hangs for one user starts no pause, on a quiet server too;
   - the 65th fetch of a broker and the 5th of one user wait for a place, get `503` after 5 seconds, and start no pause;
   - the 10,001st token drops the one nearest to expiry, and the key it belonged to can fetch again at once;
   - a late `401` for an old token leaves the newer one in place;
   - a broker that hangs costs at most 10 seconds, and other upstreams go on;
   - a token that left the first list by age, by a `401` and by the 10,000 limit is still found in an answer. With 70 agent lists of one user, each with a live token, all 70 are found. The 65th older token drops the oldest older one, with a warning, and so do the limits for a whole tenant;
   - the whole suite's output searched for every token, assertion and secret used in it.
-- **Mutations.** Standard 1 to 9. Also: keep a token past its expiry; keep a refusal for ever; remove the 10-second rule; start the 5-second pause on a `500`, or on a wait for a place; let the limit of the second list drop a live token; count the 4 places per agent and not per user; use one list for both purposes; accept `DPoP`; show `error_description` to the agent.
+- **Mutations.** Standard 1 to 9. Also: keep a token past its expiry; keep a refusal for ever; remove the 10-second rule; start the 5-second pause on a `500`, or on a wait for a place; let the limit of the second list drop a live token; count the 4 places per agent and not per user; use one list for both purposes; accept `DPoP`; show `error_description` to the agent; take the first broker of the user's provider and not the one of the upstream.
 - **Must not break.** The shared credentials.
+
+- **As built (2026-12-23).** `crates/attenuo-server/src/user_exchange/`: `source.rs` is the credential source of the server and joins the parts, `broker.rs` makes the one request, `memory.rs` keeps the tokens. `tests/user_exchange.rs` runs a whole server against a fake identity provider, a fake broker with two realms and fake upstreams. The broker checks a statement with the server's published JWKS and nothing else, and keeps for whom it made each token. So a token at an upstream is compared with what attenuo signed.
+
+  The broker of a key is found by the name and the URL of the key's upstream, both, and a key without such a broker gets no token. SR-792 left that to this step. The test is `a_key_gets_the_broker_of_the_upstream_with_its_name_and_its_url`.
+
+  What differs from the plan, or was left open by it or the ADR. Where it was open, the stricter reading is built:
+  - One source and one memory serve all upstreams of the server. The proxy gets the source for an upstream only when the source has a broker for its name and URL. An upstream of this kind without one is not mounted.
+  - A statement is signed on the blocking pool, with the key in force at that moment. With `[issuer.vault]` it counts as a token for `max_signatures_per_second` and is refused at once when there is no slot. The signature and the request touch no store, so they need no scope of the cluster. A standby answers `/mcp/{server}` with `not_leader`, so it signs no statement and asks no broker.
+  - The request to the broker belongs to no request of an agent. So its log lines are in no request's span.
+  - A statement that cannot be made has an outcome of its own (`no_statement`). It says nothing about the broker, so it starts no pause and does not count as an answer. The key rests 10 seconds, as after any failure.
+  - Vault has no known limit for the length of a message. So "too long for the signer" is tested with a signer of the tests and not through a whole server.
+  - `max_cache_seconds` is at least 30 and not 10. A key rests 10 seconds after a fetch, and the life of a token counts from before it, so with a shorter time a token could end before the next one may be fetched.
+  - When an upstream refuses a token that was fetched less than 10 seconds ago, a call for the same user, agents and upstream gets `503` with the time that is left of the 10 seconds. They count from the end of the fetch and not from the refusal.
+  - A longer `Retry-After` of the broker makes the key rest longer, for at most 60 seconds. Only a number of seconds is read, not a date.
+  - Of the 10 seconds for a request, connecting may take 5. An answer that breaks off after its headers is an answer. A connection that closes before is none. It is a failure of its own beside the time-out and the connection that was not made, because the request may be the cause: the key rests, and the broker is not paused.
+  - A time-out pauses the broker when requests of two different users got no answer since it last answered one. The memory keeps one user for each broker to tell.
+  - `access_token` has the characters of a bearer token (`b64token`, RFC 6750 section 2.1) and no other visible ones.
+  - An answer is searched for many tokens with an index of their last 16 bytes, and a whole token is compared only where its end stands (`crates/attenuo-proxy/src/token_index.rs`). The start of signed tokens is the same for all, and the end is not. The first search with a list makes its index, outside the lock of the memory, and it stays with the list. An automaton over the same 16 bytes was tried too. It took several times the memory for each user and was not faster. The number of bytes compared for one answer is bounded. Only tokens that end with one short text over and over, in an answer full of that text, reach the bound. Then the list is searched for one after the other.
+  - `expires_in` must be a whole number and not a string. More than a year counts as a year.
+  - When nothing was asked for as `scope` and the answer names one, a warning says so.
+  - `invalid_grant` and `access_denied` mean that the user is refused with any `4xx` but `429`.
+  - No connection to a broker is kept open between two requests.
+  - A server with `[tenancy]` on refuses these settings in its own file too. No release accepts `[tenancy]` yet, so only a test can see it.
+  - A reload of keys counts from the next statement. A change of a broker, a secret or an upstream needs a restart, as for the other keys of `[[upstreams]]`. A shutdown and `/readyz` do nothing new: a fetch holds no store, and a broker that is down does not make the server unready.
+
+  Mutations, each applied by hand, seen to fail and taken back. The number is that of section 2. The parts were tested with 62 mutations of the request and 82 of the memory, grouped here, and the joining code with 41. The rules of closed connections, of time-outs of two users, of the characters of a token and of the search were tested with 37 more. None is left without a failing test. The tests of the first two groups are unit tests of `broker.rs` and `memory.rs`.
+
+  | Mutation | Failing tests |
+  |---|---|
+  | **The request** | |
+  | 7: follow a redirect; take a `201` | `any_other_status_is_no_token_and_a_redirect_is_not_followed` |
+  | 7: no check of the URL; no pin of `localhost`; no egress check | `a_request_goes_only_where_a_key_fetch_would` |
+  | Use the proxy of the environment for a loopback broker | `a_loopback_broker_is_never_behind_a_proxy` |
+  | Ignore `ca_pem_path` | `the_ca_of_the_entry_is_trusted_and_no_other_certificate_is` |
+  | 20 seconds in all; no limit for connecting; a failed connection counts as a time-out | `a_broker_that_hangs_costs_ten_seconds_and_no_more` |
+  | Id or secret not form-encoded; the secret also in the form; no `requested_token_type`; `subject_token_type` ignored | `a_request_has_the_fields_of_its_grant_and_no_others` |
+  | Leave `audience` out without a word | `a_target_is_that_of_the_entry_and_is_asked_for_whole` |
+  | Take a `429` for a refusal; no limit for `Retry-After` | `a_busy_broker_is_no_refusal_and_its_retry_after_has_a_limit` |
+  | No limit for the size of an answer, by its header or while reading | `an_answer_that_is_too_large_is_not_read` |
+  | Accept `DPoP`, no `token_type`, a wrong `issued_token_type`, a life below 30 seconds, a token with a space, an array | `an_answer_is_read_strictly_and_the_log_names_the_rule` |
+  | Compare the scope the wrong way; no warning when none was asked for | `a_wider_scope_is_a_warning_that_names_broker_and_upstream` |
+  | Take `invalid_client`, or `invalid_request` of a JWT bearer grant, for a refusal of the user | `each_refusal_of_the_broker_is_the_users_or_the_operators` |
+  | Log each failure; one log limit for all kinds | `each_kind_of_failure_is_logged_once_a_minute` |
+  | 8: log a description that quotes the secret or the statement, in any of six forms; do not cut or escape it | `what_the_broker_says_is_cut_escaped_and_never_a_secret` |
+  | 8: a token, a statement or the secret in a log line or in `Debug` | `no_secret_statement_or_token_is_in_a_log_line_or_debug_output` |
+  | An answer that breaks off is no answer; a closed connection is no connection, or a time-out | `an_answer_that_ends_early_is_one_and_a_closed_connection_is_none` |
+  | A time-out counts as a closed connection | `a_broker_that_hangs_costs_ten_seconds_and_no_more` |
+  | 8: the cause of a failed connection has the whole `token_url` | `the_log_of_a_failed_connection_has_no_path_or_query` |
+  | Take a token of any visible characters | `an_answer_is_read_strictly_and_the_log_names_the_rule` |
+  | Keep a connection for the next request | `no_connection_is_kept_between_two_requests` |
+  | Another `Accept` | `a_request_has_the_fields_of_its_grant_and_no_others` |
+  | **The memory** | |
+  | 1: leave the upstream, the URL, the issuer, the user key or the agents out of the key; 9: search another user's list, or nothing | `every_part_of_the_key_counts` |
+  | Keep a token past its end; no half life; no `max_cache_seconds`; count its life from the answer | `a_token_is_sent_until_30_seconds_before_it_expires_and_not_for_longer_than_configured` |
+  | No 10-second rule; keep a refusal for ever; ignore `Retry-After` | `a_key_rests_for_10_seconds_after_a_failure` |
+  | A `401` drops any token of the key | `a_late_refusal_leaves_the_newer_token` |
+  | A `401` ends the rest of the key | `a_refused_token_is_dropped_and_the_next_one_is_fetched_after_the_rest` |
+  | Start the pause on a `500` | `an_answer_starts_no_pause` |
+  | Start the pause on every time-out; a failure of the signer counts as an answer | `a_broker_that_hangs_for_one_user_and_answers_another_is_not_paused` |
+  | Two time-outs of one user start the pause | `a_broker_that_hangs_for_one_user_on_a_quiet_server_is_not_paused` |
+  | An answer does not end the count of users; a pause does; only the last user counts | `a_broker_that_hangs_for_two_users_is_paused_until_it_answers` |
+  | A failed connection ends the count of users | `a_failed_connection_does_not_end_the_count_of_users` |
+  | A time-out of a request sent before the last answer counts | `requests_sent_before_the_last_answer_do_not_count` |
+  | A failed connection waits for a second user | `a_broker_without_an_answer_is_paused_for_everyone` |
+  | A closed connection starts the pause; counts as an answer; counts as a time-out; does not make the key rest | `a_closed_connection_counts_for_its_key_only` |
+  | A paused broker refuses a call whose key's fetch runs | `a_call_joins_a_running_fetch_during_a_pause` |
+  | A call that waited gets a token past its time | `a_waiting_call_does_not_get_a_token_past_its_time` |
+  | Start the pause or the rest after a wait for a place; 65 places | `a_broker_has_64_places` |
+  | Count the 4 places per agent or per upstream, or without the issuer; 5 places | `a_user_has_4_places_at_a_broker` |
+  | A user who waits holds a place of the broker | `a_user_who_waits_takes_no_place_from_others` |
+  | A key whose token was dropped for room still rests | `the_token_nearest_to_its_end_makes_room` |
+  | The limit of the second list drops or counts a live token | `only_tokens_that_are_not_sent_any_more_have_a_limit` |
+  | No limit of the second list for a tenant | `the_limits_of_the_second_list_for_a_tenant` |
+  | One list for both purposes | `a_token_is_searched_for_until_it_expires` |
+  | The same token twice takes two places; the shorter life of the two counts | `the_same_token_again_takes_no_room` |
+  | Ended entries stay | `users_that_never_come_back_do_not_fill_the_memory` |
+  | A fetch that panics or is dropped leaves its key locked | `a_fetch_that_panics_leaves_nothing_locked`, `a_fetch_that_is_dropped_leaves_nothing_locked` |
+  | A fetch belongs to the call that started it | `a_hundred_calls_make_one_fetch_that_outlives_the_first` |
+  | 8: a token or a user in a log line | `no_log_line_holds_a_token_or_a_user` |
+  | A statement that cannot be made counts as an answer; starts a pause; is a `503` | `a_broker_that_hangs_for_one_user_and_answers_another_is_not_paused`, `an_answer_starts_no_pause`, `a_key_rests_for_10_seconds_after_a_failure` |
+  | **The proxy** | |
+  | Search only the first value of a header of an answer | `a_secret_in_any_value_of_a_header_is_found` |
+  | Report the newest token as refused and not the one that was sent | `a_late_refusal_names_the_credential_the_request_carried` |
+  | End a listen stream with the newest token | `a_listen_stream_does_not_take_the_end_of_a_newer_credential` |
+  | Take a token with `"`, with `=` before its end, or of `=` alone; refuse `=` at the end | `a_token_is_held_to_its_bounds` |
+  | Search for each token alone | `a_list_of_any_length_finds_each_of_its_tokens` |
+  | Compare the end of a token only; leave an end, or the start of the answer, out; look at one token of an end; keep tokens that end with another; the wrong way in the bisection | `it_finds_what_a_search_for_each_token_finds` |
+  | No bound on the compared bytes; find nothing when it is reached | `it_gives_up_only_for_tokens_that_repeat_themselves`, `a_list_finds_tokens_that_repeat_themselves` |
+  | **The joining code** | |
+  | Find the upstream by its name only; by its URL only | `a_key_gets_the_broker_of_the_upstream_with_its_name_and_its_url` |
+  | Take the first broker of the provider: for all, for the statement only, for the request only | `a_call_carries_the_token_the_broker_made_for_its_user_and_agents`, `in_a_mixed_run_each_call_carries_exactly_its_own_token` |
+  | Ask for the target of another upstream | `a_call_carries_the_token_the_broker_made_for_its_user_and_agents`, `in_a_mixed_run_each_call_carries_exactly_its_own_token` |
+  | Give each broker the client secret of the other; keep the line end of the file in it | `a_call_carries_the_token_the_broker_made_for_its_user_and_agents` |
+  | 5: no check of the issuer in the gate; read the user by the first broker | `a_key_gets_the_broker_of_the_upstream_with_its_name_and_its_url` |
+  | 5, 6: take the `sub` of any run for the user key | `a_user_known_by_oid_is_never_named_by_sub`, `the_broker_is_not_asked_for_what_is_not_forwarded` |
+  | 4: no lease check after a wait | `a_run_revoked_while_the_broker_thinks_sends_nothing` |
+  | Date the statement by the clock of the system; by the first one ever | `a_listen_stream_ends_with_its_token` |
+  | Keep the issuer key of the start | `a_keys_reload_counts_from_the_next_statement` |
+  | Sign on the thread of the request | `every_place_that_starts_work_says_how_it_is_scoped` |
+  | Too long is a `503`; any failure of the signer is a `502`; log each one; one log limit for all upstreams | `a_signature_that_cannot_be_had_is_for_the_operator_only_when_it_never_comes` |
+  | One `max_cache_seconds` for all brokers | `a_key_gets_the_broker_of_the_upstream_with_its_name_and_its_url` |
+  | 9: search for nothing; do not tell the memory of a `401`; no newest token | `the_proxy_finds_the_tokens_of_the_memory_through_the_source`, `an_answer_with_any_token_of_the_user_is_withheld`, `a_token_the_upstream_refuses_is_not_sent_again` |
+  | 8: log the token, the statement or the client secret | the last lines of every test of `tests/user_exchange.rs` |
+  | Record another kind of credential | `a_call_carries_the_token_the_broker_made_for_its_user_and_agents` |
+  | Mount only the first upstream; count for an upstream with a shared secret too; count every outcome as the first | `a_call_carries_the_token_the_broker_made_for_its_user_and_agents`, `each_failure_of_the_broker_has_its_code_and_none_of_its_text` |
+  | 2: mount an upstream without its source, or with a shared credential beside it | `an_entry_of_kind_user_exchange_is_mounted_with_its_source_only` |
+  | Set a source for an upstream with a shared credential | `a_source_with_a_shared_credential_or_for_no_upstream_is_an_error` |
+  | No warning at start; `max_cache_seconds` of 10 | `a_good_configuration_starts_and_is_called_experimental`, `the_names_and_values_of_a_broker_are_checked` |
+  | Accept the settings with `[tenancy]` on; in a tenant's file | `a_user_credential_of_the_platform_is_refused_with_tenancy_on`, `a_brokers_provider_is_compared_within_one_tenant` |
+
+  Mutation 3 (ask the broker before the decision) is in the table of PR 1, with the code it changes. `the_broker_is_not_asked_for_what_is_not_forwarded` tests the same through a whole server.
 
 ### PR 3. Brokers of tenants. Security-marked.
 
@@ -191,6 +499,14 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
 
 - **Scope.** A script in the style of `scripts/live-keycloak-smoke.sh`, with a local container: one realm signs the user in for attenuo, another is the broker, set up with the JWT authorization grant and a user linked to attenuo's issuer. A real server, a test MCP server that checks the token against the broker realm's keys, and two users. It builds on the script of PR 0. Not in CI, because it needs Docker.
 - **Tests.** Each user is seen as that user at the upstream. A user who is not linked gets `upstream_user_refused`. A user disabled in the broker realm is refused within `max_cache_seconds`.
+- **As built (2026-12-23, Keycloak 26.8.2).** `scripts/live-keycloak-user-exchange-smoke.sh`. It sets the broker realm up by the steps of the guide, and takes attenuo's configuration out of the guide itself. This run used the release archive of Keycloak and not the pinned image. The server needed no change. The script also checks:
+  - two users at two MCP servers at the same time, with one fetch for each user and server, and one `aud` in each token;
+  - a token of one MCP server is refused at the other;
+  - an answer with the token in it is withheld, and the metrics count that and the refusals;
+  - a run that began before its user was disabled is still decided by the policy. The broker realm decides about the token, and the realm of the sign-in only about new runs;
+  - every allowed call has `user_exchange` in its audit record, and no token, statement or client secret is in the log at level `debug`, in the audit export, or in what the agent gets.
+
+  Broken on purpose, the script failed each time: the audience mapper of one scope names another client (`upstream_auth_refused`); a user is not linked (`upstream_user_refused`); two users are linked the wrong way round (each is seen as the other); `assertion_audience` is another realm (`upstream_user_refused` for all); the client keeps `roles` and "Full scope allowed" (more names in `aud`, and roles).
 
 ### PR 5. The table for connections. Security-marked.
 

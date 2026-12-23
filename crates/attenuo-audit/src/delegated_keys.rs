@@ -34,7 +34,7 @@ use crate::error::AuditError;
 use crate::key_rows::valid_key_id;
 
 /// The schema version that adds the table, in SQLite and in Postgres.
-pub(crate) const DELEGATED_KEYS_SCHEMA: u32 = 22;
+pub(crate) const DELEGATED_KEYS_SCHEMA: u32 = 23;
 
 /// The longest node a row holds: a node id is a name of at most 64 characters, `/` and 32 hex
 /// digits.

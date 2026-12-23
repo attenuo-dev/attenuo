@@ -143,6 +143,7 @@ impl Harness {
             credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: None,
             client_ids: BTreeMap::new(),
+            user_key_claim: None,
         }];
         cfg.agents = vec![AgentConfig::with_secret_sha256(
             "planner",
@@ -162,6 +163,7 @@ impl Harness {
             allowed_algs: vec!["ES256".into()],
             jwks_ttl_seconds: 300,
             clock_skew_seconds: 0,
+            token_types: None,
         }];
         cfg.root_grants = vec![RootGrant {
             subject: None,

@@ -16,8 +16,9 @@
 use attenuo_core::TenantId;
 use time::OffsetDateTime;
 
-use super::{get, limit, PostgresLeaseStore};
+use super::{get, limit, PostgresLeaseStore, Writer};
 use crate::error::AuditError;
+use crate::sealed_rows::open_notices;
 use crate::sqlite::{NewNotice, OutboxNotice};
 use crate::store::NoticeOutboxIn;
 
@@ -56,16 +57,19 @@ impl NoticeOutboxIn for PostgresLeaseStore {
     ) -> Result<Option<i64>, AuditError> {
         let at = ms(now);
         let t = tenant.as_str();
-        self.tenant_write(tenant, |tx| {
-            tx.lock_keys([insert_lock(tenant)])?;
-            tx.query_opt(
-                "INSERT INTO notice_outbox (tenant, event_id, kind, approval_id, body, \
-                 created_at) VALUES ($1, $2, $3, $4, $5, $6) \
-                 ON CONFLICT (event_id) DO NOTHING RETURNING id",
-                &[&t, &n.event_id, &n.kind, &n.approval_id, &n.body, &at],
-            )?
-            .map(|r| get(&r, 0))
-            .transpose()
+        self.sealing_write(tenant, |w| {
+            let body = w.notice_body(n.event_id, n.body)?;
+            self.tenant_write(tenant, |tx| {
+                tx.lock_keys([insert_lock(tenant)])?;
+                tx.query_opt(
+                    "INSERT INTO notice_outbox (tenant, event_id, kind, approval_id, body, \
+                     created_at) VALUES ($1, $2, $3, $4, $5, $6) \
+                     ON CONFLICT (event_id) DO NOTHING RETURNING id",
+                    &[&t, &n.event_id, &n.kind, &n.approval_id, &body, &at],
+                )?
+                .map(|r| get(&r, 0))
+                .transpose()
+            })
         })
     }
 
@@ -86,7 +90,8 @@ impl NoticeOutboxIn for PostgresLeaseStore {
                 &[&after, &through, &limit(n), &prefix, &t],
             )
         })?;
-        rows.iter().map(notice).collect()
+        let rows = rows.iter().map(notice).collect::<Result<_, _>>()?;
+        open_notices(rows, || self.values(tenant))
     }
 
     fn outbox_last_open_id_of(

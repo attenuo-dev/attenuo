@@ -44,6 +44,8 @@ During an incident you may know the user or the run rather than a lease. `POST /
 
 Each match is revoked with its descendants, in one transaction, and expired but unrevoked leases are included, since a renewal could otherwise bring them back. Add `--preview` first to see the list without changing anything. The answer lists every revoked lease, and one `admin.lease.revoke` audit record names them (the first 256, with the full count in its digested arguments, which also name the selector and, for a session, the resolved `chain_id`).
 
+Once customer-held encryption keys can be turned on ([ADR-0040](../decisions/0040-customer-held-encryption-keys.md)), a revocation by lease, chain or session works while the key service cannot be reached. A revocation by user needs the keys and fails without them, so revoke by chain or lease then.
+
 ## Two speeds
 
 - An **explicit revoke** takes effect on the next request. There is no lease cache in v0.

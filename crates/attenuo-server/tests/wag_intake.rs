@@ -667,6 +667,7 @@ fn idp_entry(issuer: &str, jwks_url: Option<String>) -> IdpConfig {
         credentials: DEFAULT_IDP_CREDENTIALS.to_vec(),
         ca_pem_path: None,
         client_ids: BTreeMap::new(),
+        user_key_claim: None,
     }
 }
 
@@ -1346,6 +1347,7 @@ async fn an_actor_token_cannot_name_an_agent_under_a_prefix() {
             allowed_algs: vec!["EdDSA".into()],
             jwks_ttl_seconds: 300,
             clock_skew_seconds: 60,
+            token_types: None,
         };
         cfg.actor_trust = vec![
             trust(SubjectToAgent::Sub, false),

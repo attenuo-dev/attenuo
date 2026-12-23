@@ -183,13 +183,21 @@ impl KeyRowsIn for SqliteLeaseStore {
     }
 
     fn values_sealed_at(&self, tenant: &TenantId) -> Result<Option<OffsetDateTime>, AuditError> {
-        self.sealed_since.get_or(tenant, || {
+        self.sealed_since_of(tenant.as_str())
+    }
+}
+
+impl SqliteLeaseStore {
+    /// [`KeyRowsIn::values_sealed_at`](crate::KeyRowsIn::values_sealed_at) of the tenant called
+    /// `name`, or of the platform by its name.
+    pub(super) fn sealed_since_of(&self, name: &str) -> Result<Option<OffsetDateTime>, AuditError> {
+        self.sealed_since.get_or(name, || {
             let at: Option<Option<String>> = self
                 .conn
                 .lock()?
                 .query_row(
                     "SELECT values_sealed_at FROM encryption_state WHERE tenant = ?1",
-                    params![tenant.as_str()],
+                    params![name],
                     |r| r.get(0),
                 )
                 .optional()?;

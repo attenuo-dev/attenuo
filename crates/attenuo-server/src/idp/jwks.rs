@@ -350,16 +350,22 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The builder every key-fetch client starts from, with the built-in web PKI roots; for a
-/// test that swaps the resolver underneath the pin. In a test, the stand-in web roots
-/// ([`STAND_IN_WEB_ROOTS`]) are added here, so a client that must not trust the web PKI is
-/// shown not to trust them either.
-fn fetch_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
+/// `b` that connects `localhost` to `127.0.0.1` or `[::1]` without asking the resolver
+/// ([`fetch_client`] says why).
+pub(crate) fn pin_localhost(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     // The port is ignored: reqwest connects to the URL's port.
     let loopback = [
         std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
         std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
     ];
+    b.resolve_to_addrs("localhost", &loopback)
+}
+
+/// The builder every key-fetch client starts from, with the built-in web PKI roots; for a
+/// test that swaps the resolver underneath the pin. In a test, the stand-in web roots
+/// ([`STAND_IN_WEB_ROOTS`]) are added here, so a client that must not trust the web PKI is
+/// shown not to trust them either.
+fn fetch_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
     let b = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
@@ -367,7 +373,7 @@ fn fetch_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
     // (which then needs a listed range); the platform's connects `localhost` to loopback.
     let b = match build_egress() {
         Some(egress) => egress.apply(b),
-        None => b.resolve_to_addrs("localhost", &loopback),
+        None => pin_localhost(b),
     };
     #[cfg(test)]
     let b = STAND_IN_WEB_ROOTS.with(|r| {

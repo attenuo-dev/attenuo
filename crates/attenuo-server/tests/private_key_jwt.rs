@@ -174,6 +174,7 @@ fn config(keys: &Keys, idp: &Idp) -> Config {
         id_jag_ceiling: None,
         credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
         ca_pem_path: None,
+        user_key_claim: None,
     }];
     cfg.root_grants = vec![RootGrant {
         subject: None,
@@ -723,6 +724,7 @@ async fn actor_auth_modes_treat_an_assertion_as_client_credentials() {
             allowed_algs: vec!["EdDSA".into()],
             jwks_ttl_seconds: 300,
             clock_skew_seconds: 0,
+            token_types: None,
         }];
     })
     .await;

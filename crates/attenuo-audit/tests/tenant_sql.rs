@@ -70,6 +70,24 @@ const PLATFORM_TABLES: &[(&str, &str)] = &[
         "console_sessions",
         "console sessions (schema 12): the same; tenant-scoped console roles are a later item",
     ),
+    (
+        "console_accounts",
+        "the accounts of console operators (schema 22): they belong to the console's one \
+         provider, and each statement names the issuer",
+    ),
+    (
+        "console_groups",
+        "the groups of those accounts (schema 22): the same",
+    ),
+    (
+        "console_group_members",
+        "which account is in which of those groups (schema 22): the same",
+    ),
+    (
+        "console_scim_state",
+        "the change counter of those accounts and the settings that tie a sign-in to one \
+         (schema 22): one row for the store",
+    ),
 ];
 
 /// `(file under crates, snippet, why it needs no tenant)`.
@@ -113,13 +131,13 @@ const NO_TENANT: &[(&str, &str, &str)] = &[
     (
         "attenuo-audit/src/sqlite/compact.rs",
         "SELECT * FROM {} ORDER BY {}",
-        "`attenuo store compact`: the copy of every table, row for row, into the new file. It \
+        "`attenuo audit compact`: the copy of every table, row for row, into the new file. It \
          copies the whole file, every tenant's rows with their `tenant`",
     ),
     (
         "attenuo-audit/src/sqlite/compact.rs",
         "SELECT {alias}, * FROM {} ORDER BY {alias}",
-        "`attenuo store compact`: the same copy, for a table read with its rowid",
+        "`attenuo audit compact`: the same copy, for a table read with its rowid",
     ),
     (
         "attenuo-audit/src/sqlite/import_source.rs",
@@ -484,6 +502,14 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
         "`attenuo store import`: its transactions check that the target is empty and read the \
          copy back for its digest, every tenant's rows; it writes each tenant's rows under \
          that tenant's setting, which platform scope does not replace",
+    ),
+    (
+        "attenuo-audit/src/postgres/key_rows.rs",
+        "platform_fenced_snapshot",
+        1,
+        "the time since when every value of the platform is sealed (`encryption_state`), for \
+         the console's sessions, which are platform rows: the statement names the platform's \
+         row alone, and no tenant's row is read or written",
     ),
     (
         "attenuo-audit/src/postgres/mod.rs",

@@ -20,6 +20,8 @@
 //! snapshot as the head and the checkpoints. A prune therefore has two states only, before and
 //! after, however the deletes are interrupted.
 
+use std::sync::MutexGuard;
+
 use attenuo_core::DecisionRecord;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::Value;
@@ -27,9 +29,13 @@ use time::OffsetDateTime;
 
 use super::connection::with_full_sync;
 use super::log::{checkpoint_at, checkpoint_from_row, SqliteTx};
+use super::tenant_chain::AnyTx;
 use super::{parse_time, seq_to_i64, usize_to_i64, SqliteAudit};
 use crate::audit_store::{AuditLog, AuditRetention};
-use crate::chain_engine::{self, age_cutoff, fmt_utc, PruneTx};
+use crate::chain::ChainRef;
+use crate::chain_engine::{
+    self, age_cutoff, fmt_utc, PruneChecked, PruneStart, PruneTx, SealedRun,
+};
 use crate::checkpoint::{Anchor, Checkpoint, CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
 // `log.rs` names `StoredAnchor` through this module, where it was defined before.
@@ -38,6 +44,7 @@ use crate::prune::{
     AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,
     PrunePlan, PruneStep,
 };
+use crate::record_seal::{prune_not_started, restate, BeforePrune, Ready, PRUNE_ATTEMPTS};
 
 /// `(page_count * page_size, freelist_count * page_size)` of the file `conn` reads.
 fn db_size_of(conn: &Connection) -> Result<(u64, u64), AuditError> {
@@ -505,6 +512,9 @@ impl SqliteAudit {
     /// [`AuditError::Corrupt`] when a stored checkpoint at the head disagrees with the log;
     /// [`AuditError::Poisoned`], [`AuditError::Database`], [`AuditError::TimeFormat`] or
     /// [`AuditError::TimeParse`] when the store fails (the transaction rolls back).
+    ///
+    /// In a log whose records are sealed, new records of its keys may be written before the
+    /// prune is signed; a prune that fails after them leaves them, and the next one finds them.
     pub fn prune_through(
         &self,
         through: u64,
@@ -549,37 +559,36 @@ impl SqliteAudit {
             .checkpointing
             .as_ref()
             .ok_or(AuditError::NoCheckpointSigner)?;
-        self.inner
-            .sealing
-            .refuse_prune(&crate::ChainRef::default_chain())?;
         #[cfg(any(test, feature = "testing"))]
         self.run_prune_hook();
-        let mut conn = self.inner.conn.lock()?;
         // 1. The guards and what is signed, in a read transaction (it writes nothing). First,
         // under the lock: a signer that found a row of this process changed signs nothing
         // more, and neither does a prune, whose checkpoints would sign over that row; and the
         // rows this process handed over still hold (a changed one latches now).
-        let start = {
-            let tx = conn.transaction()?;
-            self.inner.check_handed_off(&tx)?;
+        let chain = ChainRef::default_chain();
+        let signer = c.signer();
+        let start = self.start_prune(&chain, Some(&signer), through, |tx, sealed| {
+            self.inner.check_handed_off(tx)?;
             chain_engine::prune_prepare(
                 &mut SqliteTx {
-                    conn: &tx,
+                    conn: tx,
                     log: Some(self),
                 },
+                &chain,
+                sealed,
                 through,
-                archive_sha256,
+                archive_sha256.clone(),
                 expect,
                 limits,
-                record,
-            )?
+            )
+        })?;
+        let (mut conn, checked, seal) = match start {
+            Started::Already(outcome) => return Ok(*outcome),
+            Started::Checked(conn, checked, seal) => (conn, checked, seal),
         };
-        let prepared = match start {
-            chain_engine::PruneStart::Already(outcome) => return Ok(*outcome),
-            chain_engine::PruneStart::Prepared(p) => p,
-        };
+        let prepared = checked.prepared(|arguments| seal.item(record(arguments)))?;
         // 2. The two signatures, with no transaction open and no gate held.
-        let signed = chain_engine::prune_sign(&prepared, &c.signer(), limits.now)?;
+        let signed = chain_engine::prune_sign(&prepared, &signer, limits.now)?;
         #[cfg(any(test, feature = "testing"))]
         self.run_prune_signed_hook();
         // 3. Everything checked again, then written, in one synced transaction.
@@ -692,6 +701,67 @@ impl SqliteAudit {
         Ok(outcome)
     }
 
+    /// The start of a prune of `chain` through `through`: `prepare`'s answer, and the
+    /// connection's lock, held from that read on, so that no append moves the head.
+    ///
+    /// On a chain whose records are sealed the prune's record is sealed with the keys this
+    /// gets, and every sealed entry up to the head is opened, as before any checkpoint
+    /// (`opening.rs`). On every chain, a key whose last record the prune would take gets a new
+    /// one first. None of that is done under the lock but the opening of what was appended
+    /// since, from memory; so `prepare` may run more than once.
+    ///
+    /// # Errors
+    ///
+    /// What `prepare` answers; [`AuditError::NoCheckpointSigner`] with no `signer`;
+    /// [`AuditError::Sealing`] when the chain's keys cannot be had;
+    /// [`AuditError::SignerLatched`] for an entry this server cannot have written.
+    pub(super) fn start_prune(
+        &self,
+        chain: &ChainRef,
+        signer: Option<&attenuo_token::DetachedSigner>,
+        through: u64,
+        prepare: impl Fn(&Connection, SealedRun) -> Result<PruneStart, AuditError>,
+    ) -> Result<Started<'_>, AuditError> {
+        let sealing = &self.inner.sealing;
+        // The guards first, so that a prune they refuse, and one that was made already, asks for
+        // no key and writes nothing. The same for a chain that nothing signs.
+        let sealed = sealing.sealed_run(chain);
+        if sealed == SealedRun::Opened || signer.is_none() {
+            let mut conn = self.inner.conn.lock()?;
+            let tx = conn.transaction()?;
+            if let PruneStart::Already(outcome) = prepare(&tx, sealed)? {
+                return Ok(Started::Already(outcome));
+            }
+        }
+        let signer = signer.ok_or(AuditError::NoCheckpointSigner)?;
+        for _ in 0..PRUNE_ATTEMPTS {
+            self.inner.open_to_head(chain, signer)?;
+            // After what may take long: the keys are used once the lock is held.
+            let seal = sealing.ready(chain)?;
+            let mut conn = self.inner.conn.lock()?;
+            let tx = conn.transaction()?;
+            let checked = match prepare(&tx, seal.sealed_run())? {
+                PruneStart::Already(outcome) => return Ok(Started::Already(outcome)),
+                PruneStart::Checked(checked) => checked,
+            };
+            let head = (checked.head, checked.head_hash.as_str());
+            let mut any = AnyTx::new(&tx, chain);
+            let left = sealing
+                .before_prune(&seal, signer, chain, through, head, &mut any)
+                .map_err(|e| self.inner.signer.not_opened(e))?;
+            drop(tx);
+            match left {
+                BeforePrune::Nothing => return Ok(Started::Checked(conn, checked, seal)),
+                BeforePrune::Restate(keys) => {
+                    drop(conn);
+                    restate(self, chain, keys)?;
+                }
+                BeforePrune::Open => {}
+            }
+        }
+        Err(prune_not_started())
+    }
+
     /// Tests: make step `step` (1 to 6) of the next prune transactions fail, so that it rolls
     /// back there; 0 turns it off.
     #[cfg(any(test, feature = "testing"))]
@@ -717,6 +787,15 @@ impl SqliteAudit {
     fn fail_prune_at(&self, _step: u8) -> Result<(), AuditError> {
         Ok(())
     }
+}
+
+/// How a prune starts ([`SqliteAudit::start_prune`]).
+pub(super) enum Started<'a> {
+    /// A repeat of a prune made already: its outcome.
+    Already(Box<PruneOutcome>),
+    /// The connection, locked; what was checked under the lock; and what to seal the prune's
+    /// record with.
+    Checked(MutexGuard<'a, Connection>, Box<PruneChecked>, Ready),
 }
 
 /// The checkpoints a prune plan looks at ([`plan_in`]), on one chain's tables.

@@ -794,6 +794,27 @@ async fn a_disabled_tenants_operators_reach_nothing() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+/// A server with tenants does not start with the settings of a user credential (ADR-0046), the
+/// smallest of them included, and says which one.
+#[test]
+fn a_user_credential_of_the_platform_is_refused_with_tenancy_on() {
+    let f = Fixture::new();
+    let mut config = f.config.clone();
+    config.idps.push(
+        serde_json::from_value(json!({"issuer": "https://idp.test", "user_key_claim": "sub"}))
+            .unwrap(),
+    );
+    let e = AppState::from_config_with_tenancy_for_tests(&config)
+        .err()
+        .expect("refused");
+    assert!(
+        format!("{e:#}").contains("[[idps]] user_key_claim is not available yet with tenants"),
+        "{e:#}"
+    );
+    config.idps[0].user_key_claim = None;
+    assert!(AppState::from_config_with_tenancy_for_tests(&config).is_ok());
+}
+
 /// With tenancy on, a `[[admin.operators]]` entry without a scope stops the start, and an
 /// operators reload refuses one; `tenant` names the default tenant only.
 #[test]
@@ -2371,6 +2392,300 @@ async fn an_access_whose_platform_record_may_be_in_its_chain_is_denied_in_both()
     let both = [attenuo_core::Decision::Allow, attenuo_core::Decision::Deny];
     assert_eq!(decisions(records_of(&beta, tool)), both);
     assert_eq!(decisions(platform_records_of(&state, tool)), both);
+}
+
+/// `name` loses its keys on `state`, as a reload that finds a reason to hold it does.
+fn hold(state: &AppState, name: &str) {
+    let why = crate::tenancy::keys::KeyLoadError::Unjudged("held".into());
+    crate::tenancy::hold_one(state, name, why);
+}
+
+/// How many records the chain of `t` has, and the decisions of its platform accesses.
+fn accesses_in(t: &TenantState) -> (usize, Vec<attenuo_core::Decision>) {
+    let all = t.stores.audit.range(1, 10_000).unwrap().len();
+    let records = records_of(t, crate::tenancy::access::TOOL);
+    (all, records.into_iter().map(|r| r.decision).collect())
+}
+
+/// The decisions of the platform chain's records of an access.
+fn accesses_in_platform(state: &AppState) -> Vec<attenuo_core::Decision> {
+    let records = platform_records_of(state, crate::tenancy::access::TOOL);
+    records.into_iter().map(|r| r.decision).collect()
+}
+
+/// A tenant that is held after a platform access checked it and before the access's first
+/// record: the access is answered as for a tenant that is not served, and neither chain has a
+/// record of it.
+#[tokio::test]
+async fn an_access_to_a_tenant_held_before_its_first_record_writes_nothing() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let beta = tenant(&state, "beta").await;
+    let before = accesses_in(&beta);
+    let s = Arc::clone(&state);
+    crate::tenancy::access::hooks::on_tenant_append(&state, "beta", move || hold(&s, "beta"));
+    let (status, body) = access(&app, "beta", &platform_op("admin")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "tenant_unknown", "{body}");
+    assert_eq!(accesses_in(&beta), before);
+    assert!(accesses_in_platform(&state).is_empty());
+    assert!(state.admin_access.is_empty());
+}
+
+/// A tenant that is held after both records of a platform access, before its grant: nothing is
+/// granted, the follow-up `deny` is in the platform chain, and the tenant's chain has no record
+/// after the hold.
+#[tokio::test]
+async fn an_access_to_a_tenant_held_before_its_grant_is_denied_in_the_platform_chain_only() {
+    use attenuo_core::Decision::{Allow, Deny};
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let beta = tenant(&state, "beta").await;
+    let (before, _) = accesses_in(&beta);
+    let s = Arc::clone(&state);
+    let hook: crate::tenancy::TestHook = Arc::new(move |name: &str| hold(&s, name));
+    *state.tenancy().unwrap().before_access_grant.lock().unwrap() = Some(hook);
+    let (status, body) = access(&app, "beta", &platform_op("admin")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "tenant_unknown", "{body}");
+    assert_eq!(accesses_in(&beta), (before + 1, vec![Allow]));
+    assert_eq!(accesses_in_platform(&state), [Allow, Deny]);
+    assert!(state.admin_access.is_empty());
+}
+
+/// The same when the tenant is held before the platform chain's append and that append fails
+/// with its outcome open: the tenant's chain has no record after the hold.
+#[tokio::test]
+async fn an_access_whose_platform_record_fails_after_a_hold_adds_nothing_to_the_tenants_chain() {
+    use attenuo_core::Decision::{Allow, Deny};
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let beta = tenant(&state, "beta").await;
+    let (before, _) = accesses_in(&beta);
+    let s = Arc::clone(&state);
+    crate::tenancy::access::hooks::on_platform_append(&state, "beta", move || {
+        hold(&s, "beta");
+        s.unscoped_audit()
+            .fail_next_commit(attenuo_audit::CommitFault::ErrorAfterCommit, true);
+    });
+    let (status, body) = access(&app, "beta", &platform_op("admin")).await;
+    assert_eq!(body["code"], "admin_action_not_audited", "{status} {body}");
+    assert_eq!(accesses_in(&beta), (before + 1, vec![Allow]));
+    assert_eq!(accesses_in_platform(&state), [Allow, Deny]);
+    assert!(state.admin_access.is_empty());
+}
+
+/// A tenant that is held right after its chain failed the first record of a platform access
+/// with its outcome open: the tenant's chain may hold the record and takes no more, so the
+/// follow-up `deny` is in the platform chain, with the same `access` member. A first record
+/// that surely was not written leaves nothing in either.
+#[tokio::test]
+async fn an_access_whose_first_record_may_be_in_a_chain_held_since_is_denied_in_the_platform_chain()
+{
+    use attenuo_core::Decision::{Allow, Deny};
+    for fault in [
+        attenuo_audit::CommitFault::ErrorAfterCommit,
+        attenuo_audit::CommitFault::BusyLeftOpen,
+    ] {
+        let written = fault == attenuo_audit::CommitFault::ErrorAfterCommit;
+        let f = Fixture::new();
+        let (app, state) = enabled_server(&f, &f.config, None);
+        let beta = tenant(&state, "beta").await;
+        let (before, _) = accesses_in(&beta);
+        let s = Arc::clone(&state);
+        crate::tenancy::access::hooks::on_tenant_append_failed(&state, "beta", move || {
+            hold(&s, "beta");
+        });
+        state.unscoped_audit().fail_next_commit(fault, true);
+        let (status, body) = access(&app, "beta", &platform_op("admin")).await;
+        assert_eq!(body["code"], "admin_action_not_audited", "{status} {body}");
+        assert!(state.admin_access.is_empty());
+        if !written {
+            assert_eq!(accesses_in(&beta), (before, vec![]));
+            assert!(accesses_in_platform(&state).is_empty());
+            continue;
+        }
+        assert_eq!(accesses_in(&beta), (before + 1, vec![Allow]));
+        assert_eq!(accesses_in_platform(&state), [Deny]);
+        let tool = crate::tenancy::access::TOOL;
+        let (allow, deny) = (records_of(&beta, tool), platform_records_of(&state, tool));
+        assert!(allow[0].access.is_some());
+        assert_eq!(deny[0].access, allow[0].access);
+    }
+}
+
+/// When the tenant's chain does not take the follow-up `deny` of an access either, the platform
+/// chain gets it: for a first record that may be in the tenant's chain, and for one that is
+/// there when the platform's own surely was not written and the tenant was held meanwhile.
+#[tokio::test]
+async fn a_deny_the_tenants_chain_does_not_take_goes_in_the_platform_chain() {
+    use attenuo_audit::CommitFault::{BusyLeftOpen, ErrorAfterCommit};
+    use attenuo_core::Decision::{Allow, Deny};
+    // Two commits in a row fail: the first record's, with its outcome open, and the `deny`'s.
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let beta = tenant(&state, "beta").await;
+    let (before, _) = accesses_in(&beta);
+    let s = Arc::clone(&state);
+    crate::tenancy::access::hooks::on_tenant_append_failed(&state, "beta", move || {
+        s.unscoped_audit().fail_next_commit(BusyLeftOpen, true);
+    });
+    state
+        .unscoped_audit()
+        .fail_next_commit(ErrorAfterCommit, true);
+    let (status, body) = access(&app, "beta", &platform_op("admin")).await;
+    assert_eq!(body["code"], "admin_action_not_audited", "{status} {body}");
+    assert_eq!(accesses_in(&beta), (before + 1, vec![Allow]));
+    assert_eq!(accesses_in_platform(&state), [Deny]);
+    assert!(state.admin_access.is_empty());
+
+    // The tenant is held after its record, and the platform's own is surely not written.
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let beta = tenant(&state, "beta").await;
+    let (before, _) = accesses_in(&beta);
+    let s = Arc::clone(&state);
+    crate::tenancy::access::hooks::on_platform_append(&state, "beta", move || {
+        hold(&s, "beta");
+        s.unscoped_audit().fail_next_commit(BusyLeftOpen, true);
+    });
+    let (status, body) = access(&app, "beta", &platform_op("admin")).await;
+    assert_eq!(body["code"], "admin_action_not_audited", "{status} {body}");
+    assert_eq!(accesses_in(&beta), (before + 1, vec![Allow]));
+    assert_eq!(accesses_in_platform(&state), [Deny]);
+    let tool = crate::tenancy::access::TOOL;
+    let (allow, deny) = (records_of(&beta, tool), platform_records_of(&state, tool));
+    assert!(allow[0].access.is_some());
+    assert_eq!(deny[0].access, allow[0].access);
+    assert!(state.admin_access.is_empty());
+}
+
+/// Make `state`'s store refuse every `deny` of a platform access, in the chains `which` (a
+/// condition on the new row) names.
+fn refuse_denies(state: &AppState, which: &str) {
+    let tool = crate::tenancy::access::TOOL;
+    let sql = format!(
+        "CREATE TRIGGER refuse_deny BEFORE INSERT ON tenant_audit \
+         WHEN NEW.tool = '{tool}' AND NEW.decision = 'deny' AND {which} \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+    );
+    state
+        .unscoped_audit()
+        .with_connection(|c| c.execute_batch(&sql).map_err(Into::into))
+        .unwrap();
+}
+
+/// Send the log of the thread that calls it to `logged` from now on: the appends of an access
+/// run on a thread of the blocking pool.
+fn log_this_thread(logged: &super::routes::routes_tests::proxy_tests::Logged) {
+    thread_local! {
+        static LOG: std::cell::RefCell<Option<tracing::subscriber::DefaultGuard>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let guard = tracing::subscriber::set_default(logged.subscriber());
+    LOG.with(|l| *l.borrow_mut() = Some(guard));
+}
+
+/// The lines of a platform access's own log with `level`.
+fn access_lines(
+    logged: &super::routes::routes_tests::proxy_tests::Logged,
+    level: &str,
+) -> Vec<String> {
+    logged.lines(&format!("{level} attenuo_server::tenancy::access:"))
+}
+
+/// What the error says that a chain with a record of an access not granted took no `deny`.
+const OWED: &str = "did not take the deny that says so";
+
+/// What the error says that no chain took a `deny`.
+const NEITHER: &str = "neither the tenant's chain nor the platform's took the deny";
+
+/// An access whose two records were written and whose grant was refused, on a store that takes
+/// no `deny` in the platform chain: the tenant's chain has its own, and one error names the
+/// platform chain and its record, which shows an access that was not granted.
+#[tokio::test]
+async fn a_chain_that_does_not_take_the_deny_it_is_owed_is_an_error_in_the_log() {
+    use attenuo_core::Decision::{Allow, Deny};
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let platform = attenuo_core::TenantId::platform();
+    refuse_denies(&state, &format!("NEW.tenant = '{platform}'"));
+    let beta = tenant(&state, "beta").await;
+    let (before, _) = accesses_in(&beta);
+    state
+        .tenancy()
+        .unwrap()
+        .fail_access_grant
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let logged = super::routes::routes_tests::proxy_tests::Logged::default();
+    let lines = logged.clone();
+    crate::tenancy::access::hooks::on_platform_append(&state, "beta", move || {
+        log_this_thread(&logged);
+    });
+    let (status, body) = access(&app, "beta", &platform_op("admin")).await;
+    assert_eq!(body["code"], "not_leader", "{status} {body}");
+    assert_eq!(accesses_in(&beta), (before + 2, vec![Allow, Deny]));
+    assert_eq!(accesses_in_platform(&state), [Allow]);
+    let record = platform_records_of(&state, crate::tenancy::access::TOOL)[0].id;
+    let errors = access_lines(&lines, "ERROR");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    for part in [
+        OWED,
+        "tenant=beta",
+        &format!("chain={platform}"),
+        &format!("record={record}"),
+    ] {
+        assert!(errors[0].contains(part), "{part}: {errors:?}");
+    }
+    assert!(state.admin_access.is_empty());
+}
+
+/// When neither chain takes the `deny` of an access that was not granted, one error in the
+/// server's log names the access. The tenant's chain, which may hold the first record, has an
+/// error of its own; the platform's, which surely holds none, a warning.
+#[tokio::test]
+async fn an_access_no_chain_says_was_not_granted_is_one_error_in_the_log() {
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let tool = crate::tenancy::access::TOOL;
+    refuse_denies(&state, "TRUE");
+    let audit = state.unscoped_audit();
+    let beta = tenant(&state, "beta").await;
+    let logged = super::routes::routes_tests::proxy_tests::Logged::default();
+    let lines = logged.clone();
+    crate::tenancy::access::hooks::on_tenant_append_failed(&state, "beta", move || {
+        log_this_thread(&logged);
+    });
+    audit.fail_next_commit(attenuo_audit::CommitFault::ErrorAfterCommit, true);
+    let (status, body) = access(&app, "beta", &platform_op("admin")).await;
+    assert_eq!(body["code"], "admin_action_not_audited", "{status} {body}");
+    assert!(accesses_in_platform(&state).is_empty());
+    let allowed = records_of(&beta, tool);
+    assert_eq!(allowed.len(), 1);
+    // The request's own refusal is logged beside it, by the routes.
+    let errors = access_lines(&lines, "ERROR");
+    let (record, access) = (allowed[0].id, allowed[0].access.as_ref().unwrap());
+    let [owed, neither] = errors.as_slice() else {
+        panic!("{errors:?}")
+    };
+    for part in [OWED, "chain=beta", &format!("record={record}")] {
+        assert!(owed.contains(part), "{part}: {owed}");
+    }
+    for part in [
+        NEITHER,
+        "tenant=beta",
+        &format!("tenant_record={record}"),
+        &format!("platform_record={}", access.platform_record_id),
+    ] {
+        assert!(neither.contains(part), "{part}: {neither}");
+    }
+    let warnings = access_lines(&lines, "WARN");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains(&format!("chain={}", attenuo_core::TenantId::platform())),
+        "{warnings:?}"
+    );
+    assert!(state.admin_access.is_empty());
 }
 
 /// The default tenant's keys reload refuses a key of the platform chain (D2 of the tenancy

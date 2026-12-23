@@ -9,9 +9,10 @@
 //! force every tenant that loaded; a tenant whose files are refused keeps what it had (or
 //! stays absent when it never loaded) and is named in `refused` with the reason. The answer is
 //! `200` whenever the new snapshot was put in force, with `"complete": false` when anything was
-//! refused. A `4xx` or `5xx` answer from a reload means, here as for every other reload of the
-//! admin API, that what is in force did not change (the name guard's rows and records,
-//! written before, stay: `crate::tenancy::names`); a partly refused reload did change what is
+//! refused or an enabled tenant has no keys: it is named in `held` (`KeyLoadError::holds`) or in
+//! `without_keys`. A `4xx` or `5xx` answer from a reload means, here as for every other reload
+//! of the admin API, that what is in force did not change (the name guard's rows and records,
+//! written before, stay: `crate::tenancy::names`; so do the holds found); a partly refused reload did change what is
 //! in force, so it is not one. A client that must notice a refusal reads `complete`.
 
 use std::sync::Arc;
@@ -229,8 +230,12 @@ fn not_in_force(
 /// before the swap, on a leader on Postgres in one transaction with the digests in force
 /// (each tenant's, `tenant:<name>`): when it cannot be, nothing changes.
 ///
-/// Answers `200` with what changed, `complete` (whether nothing was refused), the tenants now
-/// in force as `GET /admin/tenants` shows them, and `audit_id`.
+/// Answers `200` with what changed, `held` (each enabled tenant whose keys were read and not
+/// given to it, or taken away, by name with the code of why), `without_keys` (each other
+/// enabled tenant with no keys: its key files or its Vault key could not be used or not read
+/// in time), both as the keyring in force says once the reload is done, whoever took the keys,
+/// `complete` (whether nothing was refused and every enabled tenant has keys), the tenants now in force as
+/// `GET /admin/tenants` shows them, and `audit_id`.
 ///
 /// # Errors
 ///
@@ -307,14 +312,19 @@ pub(crate) async fn reload_tenants(
     // still name the keys the last leader enforced for it, is never given a key made here, nor
     // keys of another digest (`tenant_keys_not_in_force`): it keeps no keys, and its chain is
     // not judged under them.
-    let first = crate::tenancy::keys::first_loads(&state.tenants().keyring(), &next);
+    let seen = state.tenants().keyring();
+    let first = crate::tenancy::keys::first_loads(&seen, &next);
     let kept = crate::cluster_status::kept_tenants(&state);
     let read = crate::tenancy::key_reload::read_first_keys(&state, &tenancy, first, &kept).await;
     let read = not_in_force(&state, read);
     // A tenant whose chain has no key (one added, enabled again, or with no keys till now) is
     // judged against the rollback reference under the keys read before they go in force.
+    // Every step of the tenants' keys from here on is one pass: a store too busy for one of
+    // them is not asked three times for each tenant after it.
+    let pass = attenuo_audit::KeyPass::default();
     let read = crate::tenancy::key_reload::judge_before_keys(
         &state,
+        &pass,
         read,
         crate::tenancy::key_reload::Judge::Keyless,
     )
@@ -327,20 +337,30 @@ pub(crate) async fn reload_tenants(
     // (here, on a node that leads and is not taking over) and agree with its import marker.
     // Before the keyring lock: an append may wait on its chain.
     let imports_of = Arc::clone(&tenancy);
+    let checking = pass.clone();
     // A tenant that has keys, which this reload leaves as they are, is checked too: one whose
     // import no longer agrees, or cannot be read, is held.
-    let (read, refused, imports) = state
+    let (read, imports) = state
         .blocking(move |s| {
+            let _pass = checking.enter();
             s.leadership.may_change()?;
             let audit = &**s.unscoped_audit();
             let imports = crate::tenancy::imports::Imports::read(audit)?;
             let unwritten = crate::tenancy::imports::unwritten_of(s, &imports_of, now);
             let refused = imports.check_keyring(audit, &s.tenants().keyring(), unwritten);
-            Ok::<_, ApiError>((
-                imports.check_reads(audit, read, unwritten),
-                refused,
-                imports,
-            ))
+            // Held at once, before anything of this reload is recorded or in force: a reload
+            // refused from here on (its record cannot be written), or whose request is gone,
+            // leaves them held.
+            let held = {
+                let _keyring = s.tenants().lock_keyring();
+                crate::tenancy::hold_refused(s, refused)
+            };
+            if !held.is_empty() {
+                crate::tenancy::forget_unserved(s);
+            }
+            let before = s.tenants().keyring();
+            let read = imports.check_reads(audit, &before, read, unwritten);
+            Ok::<_, ApiError>((read, imports))
         })
         .await?;
     // The record and the swap: one task on the blocking pool that owns the reload lock, as
@@ -363,9 +383,10 @@ pub(crate) async fn reload_tenants(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let audit_id = state
+    let (audit_id, held, without_keys) = state
         .blocking(move |s| {
             let _reloading = reloading;
+            let _pass = pass.enter();
             #[cfg(test)]
             if let Some(h) = hook {
                 h(RELOAD_TOOL);
@@ -374,21 +395,21 @@ pub(crate) async fn reload_tenants(
             // The tenants' keys (plan PR 7), under the keyring lock from the check of the new
             // keys to the swap: a tenant with keys keeps them (only its own keys reload changes
             // them), a tenant enabled with no keys gets the first ones read above, a tenant
+            // held since those reads began, here or by any other path, stays as it is, a tenant
             // disabled or removed has none. The keyring lock comes before the lock of the
             // digests in force that the record takes (the lock order of
             // `TenantRegistry::lock_keyring`); the record is the default chain's, as the
             // platform's keys reload's, and no tenant's chain is waited on here.
             let _keyring = s.tenants().lock_keyring();
             let before = s.tenants().keyring();
-            let mut keyring = keys_of.keyring_for(
+            let keyring = keys_of.keyring_for(
                 &crate::tenancy::key_reload::platform_kids(s),
                 &s.metrics,
+                &seen,
                 &before,
                 &next,
                 read,
             );
-            crate::tenancy::imports::hold_in(&mut keyring, refused);
-            let keyring = Arc::new(keyring);
             let (in_force, audit_id) = crate::cluster_status::record_reload_with(
                 s,
                 "tenants",
@@ -409,15 +430,18 @@ pub(crate) async fn reload_tenants(
                     chain: crate::routes::RecordChain::Platform,
                 },
             )?;
-            s.leadership.change_memory(|c| {
+            let put = crate::tenancy::put_keyring_in_force(s, &before, keyring, |c| {
                 s.tenants().replace_others(c, next);
-                s.tenants().replace_keyring(c, Arc::clone(&keyring));
                 for name in &ended {
                     s.admin_access.forget_tenant(name);
                 }
-            })?;
-            let refused = crate::state::install_chain_keys(s, &keyring, &before);
-            crate::tenancy::hold_refused(s, refused);
+            });
+            if put.is_err() {
+                // The tenants of the reload may be in force, with those that were to get keys
+                // held.
+                crate::tenancy::forget_unserved(s);
+            }
+            put?;
             let keyring = s.tenants().keyring();
             imports.note_others(&**s.unscoped_audit(), &keyring, &keys_of.import_faults);
             // A tenant given keys, disabled or removed keeps no digest of the last leader's.
@@ -426,7 +450,17 @@ pub(crate) async fn reload_tenants(
             if let Some(w) = in_force {
                 w.done();
             }
-            Ok::<_, ApiError>(audit_id)
+            let (mut held, mut without_keys) = (Vec::new(), Vec::new());
+            for (name, entry) in keyring.iter() {
+                let Err(why) = entry.keys() else { continue };
+                let named = json!({"name": name, "code": why.code()});
+                if why.holds() {
+                    held.push(named);
+                } else {
+                    without_keys.push(named);
+                }
+            }
+            Ok::<_, ApiError>((audit_id, held, without_keys))
         })
         .await?;
     let tenants = state.tenants().others();
@@ -436,10 +470,16 @@ pub(crate) async fn reload_tenants(
         disabled = ?changes.disabled,
         removed = ?changes.removed,
         refused = changes.refused.len(),
+        held = held.len(),
+        without_keys = without_keys.len(),
         "tenants reloaded"
     );
     let mut body = tenants_json(&tenancy, &tenants, None);
-    body["complete"] = json!(changes.complete());
+    // An enabled tenant with no keys serves nothing, whatever the reload changed: the reload is
+    // not complete.
+    body["complete"] = json!(changes.complete() && held.is_empty() && without_keys.is_empty());
+    body["held"] = json!(held);
+    body["without_keys"] = json!(without_keys);
     body["changes"] = changes_json(&tenancy, &changes);
     body["audit_id"] = json!(audit_id);
     Ok(Json(body))

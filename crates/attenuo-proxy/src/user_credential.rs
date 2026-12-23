@@ -2,8 +2,9 @@
 //! [`UserCredentialSource`], where [`crate::credential`] holds one secret per upstream that is
 //! the same for every user.
 //!
-//! No configuration key sets a source yet. It is given through the Rust API
-//! ([`crate::ProxyConfig::with_user_credential_source`]).
+//! A source is given through the Rust API
+//! ([`crate::ProxyConfig::with_user_credential_source`]). The server gives one to each upstream
+//! with `[upstreams.credential] kind = "user_exchange"`.
 //!
 //! The worst failure here is one user's credential sent for another user. So the types carry
 //! who a credential is for, from the verified chain to the request that sends it:
@@ -32,13 +33,14 @@
 //! before the last lease check. A denied call never reaches the source.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use attenuo_core::{AgentId, DelegationChain};
 use time::OffsetDateTime;
 
 use crate::credential::{UpstreamCredential, MIN_SECRET_BYTES};
+use crate::token_index::{Token, TokenIndex};
 
 /// The longest user credential accepted, in bytes: a signed access token can be longer than
 /// the [`crate::credential::MAX_SECRET_BYTES`] of a shared secret.
@@ -206,10 +208,22 @@ struct Held {
 /// A token that cannot be a user credential. The text says the rule, never the token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "the token is not {MIN_SECRET_BYTES} to {MAX_USER_SECRET_BYTES} bytes of printable ASCII \
-     without a space"
+    "the token is not {MIN_SECRET_BYTES} to {MAX_USER_SECRET_BYTES} characters of a bearer token \
+     (letters, digits and -._~+/, with = only at the end)"
 )]
 pub struct InvalidUserToken;
+
+/// Can `token` be a user credential: [`MIN_SECRET_BYTES`] to [`MAX_USER_SECRET_BYTES`] bytes in
+/// the form of a bearer token (`b64token`, RFC 6750 section 2.1)? That is letters, digits and
+/// `-._~+/`, and then `=` only at the end. JSON has to escape none of them, so an answer that
+/// repeats a token holds it as it is.
+pub fn is_bearer_token(token: &str) -> bool {
+    let start = token.trim_end_matches('=');
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b);
+    (MIN_SECRET_BYTES..=MAX_USER_SECRET_BYTES).contains(&token.len())
+        && !start.is_empty()
+        && start.bytes().all(allowed)
+}
 
 impl UserCredential {
     /// The credential `token` of the user and agents of `key`. `stream_end` is the time at
@@ -221,15 +235,13 @@ impl UserCredential {
     ///
     /// # Errors
     ///
-    /// [`InvalidUserToken`] for a token that is not [`MIN_SECRET_BYTES`] to
-    /// [`MAX_USER_SECRET_BYTES`] bytes of printable ASCII without a space.
+    /// [`InvalidUserToken`] for a token that [`is_bearer_token`] refuses.
     pub fn new(
         key: &CredentialKey,
         token: &str,
         stream_end: Option<OffsetDateTime>,
     ) -> Result<Self, InvalidUserToken> {
-        let sized = (MIN_SECRET_BYTES..=MAX_USER_SECRET_BYTES).contains(&token.len());
-        if !sized || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        if !is_bearer_token(token) {
             return Err(InvalidUserToken);
         }
         let credential = UpstreamCredential::bearer(token, key.user().url().to_owned())
@@ -341,34 +353,60 @@ pub enum UserCredentialError {
 /// ([`UserCredentialSource::to_search_for`]). Cheap to clone, so a source can keep one per user
 /// and make a new one only when it changes. `Debug` shows how many it holds.
 #[derive(Clone, Default)]
-pub struct SearchList(Arc<[UserCredential]>);
+pub struct SearchList(Arc<Listed>);
+
+#[derive(Default)]
+struct Listed {
+    credentials: Vec<UserCredential>,
+    /// Made by the first search, so that a list which is made and not used costs little.
+    index: OnceLock<TokenIndex>,
+}
+
+/// So many tokens are searched for one after the other, which takes no longer than one pass with
+/// an index.
+const FEW: usize = 4;
 
 impl SearchList {
     /// Does `body` hold one of the tokens byte for byte ([`UpstreamCredential::appears_in`])?
+    /// It goes over `body` once, however many tokens there are. Only for tokens that end
+    /// with one short text over and over it may search for one after the other.
     pub fn appears_in(&self, body: &[u8]) -> bool {
-        self.0.iter().any(|c| c.credential().appears_in(body))
+        let credentials = &self.0.credentials;
+        let found = (credentials.len() > FEW)
+            .then(|| self.0.index.get_or_init(|| TokenIndex::of(credentials)))
+            .and_then(|index| index.find(credentials, body));
+        found.unwrap_or_else(|| credentials.iter().any(|c| c.credential().appears_in(body)))
     }
 
     /// How many credentials it holds.
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.0.credentials.len()
     }
 
     /// It holds none.
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.0.credentials.is_empty()
+    }
+}
+
+impl Token for UserCredential {
+    fn bytes(&self) -> &[u8] {
+        self.credential().secret()
     }
 }
 
 impl FromIterator<UserCredential> for SearchList {
     fn from_iter<I: IntoIterator<Item = UserCredential>>(credentials: I) -> Self {
-        Self(credentials.into_iter().collect())
+        Self(Arc::new(Listed {
+            credentials: credentials.into_iter().collect(),
+            index: OnceLock::new(),
+        }))
     }
 }
 
 impl std::fmt::Debug for SearchList {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SearchList({} credentials)", self.0.len())
+        write!(f, "SearchList({} credentials)", self.len())
     }
 }
 
@@ -531,11 +569,68 @@ mod tests {
         for bad in [
             "a".repeat(MIN_SECRET_BYTES - 1),
             "a".repeat(MAX_USER_SECRET_BYTES + 1),
-            format!("{} b", "a".repeat(20)),
-            format!("{}\nb", "a".repeat(20)),
+            "=".repeat(20),
+            format!("{}=a", "a".repeat(20)),
+            format!("={}", "a".repeat(20)),
             format!("{}\u{e9}", "a".repeat(20)),
         ] {
             assert_eq!(make(&bad), Err(InvalidUserToken));
+        }
+        // The length counts the `=` at the end.
+        assert!(make(&format!("a{}", "=".repeat(MIN_SECRET_BYTES - 1))).is_ok());
+        assert!(make(&format!("{}=", "a".repeat(MAX_USER_SECRET_BYTES))).is_err());
+        // Every other character of ASCII, at the start, in the middle and at the end.
+        let long = "a".repeat(20);
+        for c in (0..=127).map(char::from) {
+            let allowed = c.is_ascii_alphanumeric() || "-._~+/".contains(c);
+            for (token, ok) in [
+                (format!("{c}{long}"), allowed),
+                (format!("{long}{c}{long}"), allowed),
+                (format!("{long}{c}"), allowed || c == '='),
+            ] {
+                assert_eq!(make(&token).is_ok(), ok, "{c:?}");
+            }
+        }
+    }
+
+    /// A list finds each of its tokens, of a list of any length. A long one does so with its
+    /// index, which is made by the first search and only once, and a short one needs none.
+    #[test]
+    fn a_list_of_any_length_finds_each_of_its_tokens() {
+        let key = key(Some("0-1")).unwrap();
+        for n in [0, 1, FEW, FEW + 1, 300] {
+            let tokens: Vec<String> = (0..=n)
+                .map(|i| format!("head.{i}.{}", format!("{i:03}").repeat(10)))
+                .collect();
+            let make = |t: &String| UserCredential::new(&key, t, None).unwrap();
+            let list: SearchList = tokens[..n].iter().map(make).collect();
+            assert_eq!((list.len(), list.is_empty()), (n, n == 0));
+            for (i, token) in tokens.iter().enumerate() {
+                assert!(list.0.index.get().is_none() || i > 0);
+                // Next to bytes that are not UTF-8.
+                let body = [&[0xff, 0xc3][..], token.as_bytes(), &[0xe2, 0x82]].concat();
+                assert_eq!(list.clone().appears_in(&body), i < n, "{i} of {n}");
+                assert!(!list.appears_in(&token.as_bytes()[..token.len() - 1]));
+                assert_eq!(list.0.index.get().is_some(), n > FEW);
+            }
+        }
+    }
+
+    /// Tokens that repeat themselves, for which the index gives up, are found all the same.
+    #[test]
+    fn a_list_finds_tokens_that_repeat_themselves() {
+        let key = key(Some("0-1")).unwrap();
+        let tokens: Vec<String> = (0..10)
+            .map(|i| format!("{i}{}", "a".repeat(4_000)))
+            .collect();
+        let make = |t: &String| UserCredential::new(&key, t, None).unwrap();
+        let list: SearchList = tokens.iter().map(make).collect();
+        let body = format!("{}!", "a".repeat(3_999)).repeat(5);
+        assert!(!list.appears_in(body.as_bytes()));
+        let index = list.0.index.get().unwrap();
+        assert_eq!(index.find(&list.0.credentials, body.as_bytes()), None);
+        for token in &tokens {
+            assert!(list.appears_in(format!("{body}{token}{body}").as_bytes()));
         }
     }
 

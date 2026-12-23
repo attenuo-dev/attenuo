@@ -2108,6 +2108,29 @@ impl KeyRing {
         .map_err(RingError::Seal)
     }
 
+    /// Open a record sealed under the DEK and the index key of `ready`, from memory as
+    /// [`KeyRing::seal_value_ready`].
+    ///
+    /// # Errors
+    ///
+    /// As [`KeyRing::seal_value_ready`]; [`RingError::NotKept`] for a record under other keys,
+    /// which [`KeyRing::open_record`] may open; [`RingError::Seal`] for one that does not open.
+    pub fn open_record_ready(
+        &self,
+        ready: &ReadyKeys,
+        envelope: &RecordEnvelope,
+    ) -> Result<DecisionRecord, RingError> {
+        let header = envelope.header();
+        if header.dek != ready.dek_id() || header.ix != ready.index_key_id() {
+            return Err(RingError::NotKept);
+        }
+        let (dek, ix) = (&ready.dek.kept, &ready.ix.kept);
+        self.use_ready(&[&dek.handle(), &ix.handle()], ready.generation, || {
+            dek.key.open_record(&ix.key, envelope)
+        })?
+        .map_err(RingError::Seal)
+    }
+
     /// Seal `plaintext` for `cell` under the DEK of `ready`, from memory: no call to the KEK
     /// or the store, and no wait for a key being made. For use under a store's lock or
     /// inside a transaction.

@@ -144,6 +144,7 @@ impl Harness {
             credentials: DEFAULT_IDP_CREDENTIALS.to_vec(),
             ca_pem_path: None,
             client_ids: BTreeMap::new(),
+            user_key_claim: None,
         }];
         cfg.root_grants = ["planner", "signer"]
             .into_iter()
@@ -189,6 +190,7 @@ impl Harness {
             allowed_algs: vec!["EdDSA".into()],
             jwks_ttl_seconds: 300,
             clock_skew_seconds: 60,
+            token_types: None,
         }];
         let (router, state) = attenuo_server::build(&cfg).unwrap();
         Self {

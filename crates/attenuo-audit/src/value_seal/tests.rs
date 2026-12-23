@@ -545,6 +545,8 @@ fn a_clear_value_is_read_until_every_value_is_sealed() {
         match c.holds {
             // A value alone may still be clear before every value is sealed.
             Holds::Value => assert!(before.is_ok(), "{c}: {before:?}"),
+            // A clear call hash says that the arguments are clear (the test below).
+            Holds::Tag if c.column == "call_hash" => assert!(before.is_ok(), "{before:?}"),
             Holds::Tag => assert_refused(before, c, "clear beside a sealed carrier"),
             // The tag is what is refused beside a clear carrier.
             Holds::Carrier { tag, .. } => {
@@ -574,17 +576,25 @@ fn a_sealed_value_with_no_sealer_is_refused() {
     });
 }
 
-/// With no sealer the call hash says what the arguments are: beside a hash they are a
-/// caller's content, whatever they look like, and beside a tag they are never read.
+/// With no sealer, and with one while clear rows are read, the call hash says what the
+/// arguments are: beside a hash they are a caller's content, whatever they look like, also a
+/// whole envelope of the tenant itself, and beside a tag they are never read as clear. Once
+/// every value is sealed nothing is clear, and a text of the form of an envelope is judged as
+/// one.
 #[test]
-fn with_no_sealer_the_call_hash_says_whether_the_arguments_are_clear() {
+fn while_clear_rows_are_read_the_call_hash_says_whether_the_arguments_are_clear() {
     let s = TestSealer::new(TENANT);
     let ready = s.prepare().unwrap();
     let sealed = ValueWriter::new(TENANT, Some(&*ready))
         .approval(&approval("approval-1", "zq"))
         .unwrap();
     let clear = ValueWriter::new(TENANT, None);
-    let reader = ValueReader::new(TENANT, None, false).unwrap();
+    let sealer: &dyn TenantSealer = &s;
+    let readers = [
+        ValueReader::new(TENANT, None, false).unwrap(),
+        ValueReader::new(TENANT, Some(sealer), false).unwrap(),
+    ];
+    let strict = ValueReader::new(TENANT, Some(sealer), true).unwrap();
     for arguments in [
         serde_json::from_str(&sealed.arguments).unwrap(),
         json!({ "sealed": "attenuo-sealed-x" }),
@@ -592,14 +602,29 @@ fn with_no_sealer_the_call_hash_says_whether_the_arguments_are_clear() {
     ] {
         let mut like = approval("approval-1", "zq");
         like.arguments = arguments;
-        let mut cells = clear.approval(&like).unwrap();
-        let read = reader.approval("approval-1", &cells).unwrap();
-        assert_eq!(read.arguments, like.arguments);
-        cells.call_hash.clone_from(&sealed.call_hash);
-        let e = reader.approval("approval-1", &cells).err().unwrap();
-        assert!(matches!(e, AuditError::Sealing { .. }), "{e}");
+        let cells = clear.approval(&like).unwrap();
+        let mut beside_a_tag = cells.clone();
+        beside_a_tag.call_hash.clone_from(&sealed.call_hash);
+        let refused = |reader: &ValueReader<'_>, cells: &ApprovalCells| {
+            let e = reader.approval("approval-1", cells).err().unwrap();
+            assert!(matches!(e, AuditError::Sealing { .. }), "{e}");
+        };
+        for reader in &readers {
+            let read = reader.approval("approval-1", &cells).unwrap();
+            assert_eq!(read.arguments, like.arguments);
+            assert_eq!(read.call_hash, like.call_hash);
+        }
+        refused(&strict, &cells);
+        // Beside the tag the tenant's own envelope is what it is: the sealed arguments.
+        refused(&readers[0], &beside_a_tag);
+        if beside_a_tag.arguments == sealed.arguments {
+            let read = readers[1].approval("approval-1", &beside_a_tag).unwrap();
+            assert_eq!(read.arguments, approval("approval-1", "zq").arguments);
+        } else {
+            refused(&readers[1], &beside_a_tag);
+        }
     }
-    assert!(reader.approval("approval-1", &sealed).is_err());
+    assert!(readers[0].approval("approval-1", &sealed).is_err());
 }
 
 /// Texts that are damaged, or of another sealed form, made from `envelope`.
@@ -665,8 +690,9 @@ fn a_broken_envelope_is_never_clear() {
             let sealed = with(&sealed(&s, t, t.keys[0], "zq"), c, &some(bad.clone()));
             let clear = with(&clear(t, t.keys[0], "zq"), c, &some(bad));
             assert_refused(read(Some(&s), true, t, t.keys[0], &sealed), c, what);
-            assert_refused(read(Some(&s), false, t, t.keys[0], &clear), c, what);
+            // The arguments of a clear row are judged by the hash beside them.
             if c.column != "arguments" {
+                assert_refused(read(Some(&s), false, t, t.keys[0], &clear), c, what);
                 assert_refused(read(None, false, t, t.keys[0], &clear), c, what);
             }
         }

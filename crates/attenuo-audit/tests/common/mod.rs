@@ -1,7 +1,10 @@
 #![allow(dead_code)]
 
 pub mod delegated;
+pub mod opening;
+pub mod pruning;
 pub mod sealed;
+pub mod searching;
 
 use std::collections::BTreeMap;
 

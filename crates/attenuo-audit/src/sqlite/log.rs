@@ -28,7 +28,7 @@ use super::wal::{
 use super::{fmt_time, seq_to_i64, usize_to_i64};
 use crate::audit_store::{AuditLog, StorageFlush};
 use crate::chain::ChainRef;
-use crate::chain_engine::{self, ChainTx, CheckpointTx, Item};
+use crate::chain_engine::{self, Bound, ChainTx, CheckpointTx, Item};
 use crate::checkpoint::{
     verify_with_checkpoints, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
 };
@@ -37,7 +37,8 @@ use crate::export::RecordFilter;
 use crate::log::{
     verify_entries, AuditEntry, AuditSink, VerifyReport, GENESIS_HASH, SEALED_MEMBER,
 };
-use crate::query::{like_contains, EntryFilter, Order};
+use crate::query::{like_contains, EntryFilter, Order, Search};
+use crate::seal::TagField;
 
 /// Columns read back for an entry, in the order `entry_from_row` expects.
 pub(super) const ENTRY_COLUMNS: &str =
@@ -1348,12 +1349,13 @@ impl Inner {
         let mut groups = groups.into_iter();
         let mut failed = None;
         for g in groups.by_ref() {
-            // What goes before an acknowledgement is not held to the bound, as the
-            // acknowledgement is not (`acknowledge_in`): the rows it accepts may be more than
-            // the bound, and nothing is signed before it is written.
-            let every = every.filter(|_| !self.single.ack_pending(g.chain.tenant()));
-            match chain_engine::append_in(&mut AnyTx::new(&tx, &g.chain), g.records, every, g.slack)
-            {
+            // What goes before an acknowledgement is held to no bound, and neither is it.
+            let bound = if self.single.ack_pending(g.chain.tenant()) {
+                Bound::Unbounded
+            } else {
+                Bound::of(g.slack)
+            };
+            match chain_engine::append_in(&mut AnyTx::new(&tx, &g.chain), g.records, every, bound) {
                 Ok(appended) => done.push((g.chain, appended)),
                 Err((e, back)) => {
                     failed = Some((e, back));
@@ -1504,26 +1506,35 @@ impl Inner {
     ) -> Result<(), AuditError> {
         let mut default_checked = false;
         for (chain, appended) in done.iter().filter(|(_, a)| !a.entries.is_empty()) {
-            match chain.tenant() {
-                None => {
-                    self.check_commit(tx, appended)?;
-                    self.check_single_writer(appended)?;
-                    default_checked = true;
-                }
-                Some(t) => {
-                    self.check_commit_chain(tx, chain, appended)?;
-                    if let Some(first) = appended.entries.first() {
-                        self.single
-                            .check_chain(t, (first.seq - 1, &first.prev_hash))?;
-                    }
-                }
-            }
+            self.check_group(tx, chain, appended)?;
+            default_checked |= chain.tenant().is_none();
         }
         if !default_checked && self.single.watching() {
             let (seq, hash) = head_link(tx)?;
             self.single.check((seq, &hash))?;
         }
         Ok(())
+    }
+
+    /// The checks of [`check_groups`](Self::check_groups) on the batch `appended` of `chain`:
+    /// the entry it chains onto, and the boundary it replaces in what the signer checks.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_groups`](Self::check_groups).
+    pub(super) fn check_group(
+        &self,
+        tx: &Connection,
+        chain: &ChainRef,
+        appended: &chain_engine::Appended,
+    ) -> Result<(), AuditError> {
+        let (Some(first), Some(tenant)) = (appended.entries.first(), chain.tenant()) else {
+            self.check_commit(tx, appended)?;
+            return self.check_single_writer(appended);
+        };
+        self.check_commit_chain(tx, chain, appended)?;
+        self.single
+            .check_chain(tenant, (first.seq - 1, &first.prev_hash))
     }
 
     /// What follows every commit that wrote entries on `chain`, with the gate released: the
@@ -2578,11 +2589,12 @@ impl AuditLog for SqliteAudit {
              AND (?3 IS NULL OR kind IN (SELECT value FROM json_each(?3))) \
              AND (?4 IS NULL OR decision = ?4) \
              AND (?5 IS NULL OR reason = ?5) \
-             AND (?6 IS NULL OR originating_subject = ?6) \
-             AND (?7 IS NULL OR agents LIKE ?7 ESCAPE '\\') \
+             AND (?6 IS NULL OR originating_subject IN (SELECT value FROM json_each(?6))) \
+             AND (?7 IS NULL OR EXISTS (SELECT 1 FROM json_each(?7) p \
+                  WHERE agents LIKE p.value ESCAPE '\\')) \
              AND (?8 IS NULL OR leases LIKE ?8 ESCAPE '\\') \
-             AND (?9 IS NULL OR server = ?9) \
-             AND (?10 IS NULL OR tool = ?10) \
+             AND (?9 IS NULL OR server IN (SELECT value FROM json_each(?9))) \
+             AND (?10 IS NULL OR tool IN (SELECT value FROM json_each(?10))) \
              AND (?11 IS NULL OR chain_id = ?11) \
              AND (?12 IS NULL OR julianday(at) >= julianday(?12) - 1.0 / 86400) \
              AND (?13 IS NULL OR julianday(at) <= julianday(?13) + 1.0 / 86400) \
@@ -2596,11 +2608,11 @@ impl AuditLog for SqliteAudit {
             Some(serde_json::to_string(&names)?)
         };
         let decision = filter.decision.as_ref().map(attenuo_core::Decision::as_str);
-        // The columns hold JSON arrays of strings: look for the element as a quoted string.
-        let agent = match &filter.agent {
-            Some(a) => Some(like_contains(&serde_json::to_string(&a.0)?)),
-            None => None,
-        };
+        let search = Search::new(filter, &self.inner.sealing, &ChainRef::default_chain())?;
+        let list = |of: &Option<Vec<String>>| of.as_ref().map(serde_json::to_string).transpose();
+        let (subject, server) = (list(&search.subject)?, list(&search.server)?);
+        let (tool, agent) = (list(&search.tool)?, list(&search.agent_patterns()?)?);
+        // The column holds a JSON array of strings: look for the element as a quoted string.
         let lease = match &filter.lease {
             Some(l) => Some(like_contains(&serde_json::to_string(&l.0)?)),
             None => None,
@@ -2622,11 +2634,11 @@ impl AuditLog for SqliteAudit {
                         &kinds,
                         &decision,
                         &filter.reason,
-                        &filter.subject,
+                        &subject,
                         &agent,
                         &lease,
-                        &filter.server,
-                        &filter.tool,
+                        &server,
+                        &tool,
                         &filter.chain_id,
                         &since,
                         &until,
@@ -2642,7 +2654,7 @@ impl AuditLog for SqliteAudit {
                     Order::Ascending => lo = seq + 1,
                     Order::Descending => hi = seq - 1,
                 }
-                if filter.matches(&entry.record) {
+                if search.matches(&entry.record) {
                     out.push(entry);
                     if out.len() == limit {
                         return Ok(out);
@@ -2717,16 +2729,19 @@ impl AuditLog for SqliteAudit {
         };
         let sql = format!(
             "SELECT {ENTRY_COLUMNS} FROM audit \
-             WHERE kind = ?1 AND tool = ?2 AND decision = ?3 AND seq > ?4 AND {RETAINED} \
+             WHERE kind = ?1 AND tool IN (SELECT value FROM json_each(?2)) AND decision = ?3 \
+             AND seq > ?4 AND {RETAINED} \
              ORDER BY seq LIMIT 1"
         );
-        let conn = self.read_conn()?;
-        Ok(query_entries(
-            &conn,
+        let chain = ChainRef::default_chain();
+        let tools = self.inner.sealing.stored_as(&chain, TagField::Tool, tool)?;
+        let tools = serde_json::to_string(&tools)?;
+        let mut found = query_entries(
+            &*self.read_conn()?,
             &sql,
-            &[&kind.as_str(), &tool, &decision.as_str(), &after],
-        )?
-        .pop())
+            &[&kind.as_str(), &tools, &decision.as_str(), &after],
+        )?;
+        Ok(found.pop())
     }
 
     fn issuance_records(
@@ -3040,10 +3055,12 @@ impl SqliteAudit {
         out
     }
 
-    /// Entries for one originating subject, newest first, at most `limit`.
+    /// Entries for one originating subject, newest first, at most `limit`: also the sealed ones
+    /// of a log with a record sealing ([`SqliteAudit::set_record_sealing`]).
     ///
     /// # Errors
     ///
+    /// [`AuditError::Sealing`] when a key of a sealed log cannot be had,
     /// [`AuditError::Poisoned`] when a writer panicked holding the log's lock,
     /// [`AuditError::Database`] when the query fails, or [`AuditError::Corrupt`] when a row cannot be
     /// decoded.
@@ -3052,8 +3069,21 @@ impl SqliteAudit {
             "SELECT {ENTRY_COLUMNS} FROM audit WHERE originating_subject = ?1 AND {RETAINED} \
              ORDER BY seq DESC LIMIT ?2"
         );
+        let chain = ChainRef::default_chain();
+        let field = TagField::Subject;
+        let subjects = self.inner.sealing.stored_as(&chain, field, subject)?;
         let conn = self.read_conn()?;
-        query_entries(&conn, &sql, &[&subject, &usize_to_i64(limit)])
+        let mut found = Vec::new();
+        for subject in &subjects {
+            found.extend(query_entries(
+                &conn,
+                &sql,
+                &[subject, &usize_to_i64(limit)],
+            )?);
+        }
+        found.sort_unstable_by_key(|e| std::cmp::Reverse(e.seq));
+        found.truncate(limit);
+        Ok(found)
     }
 
     /// Every entry bound to one delegation chain, in order.

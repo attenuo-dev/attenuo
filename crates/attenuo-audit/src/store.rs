@@ -33,9 +33,10 @@
 //! directly; a build without it, the release build, has no such methods.)
 //!
 //! [`LeaseStore`] is the four tenant-taking traits and [`StoreRetention`] together; [`ServerStore`]
-//! adds [`ReplayStore`], [`LeaseTreeIn`], [`NoticeOutbox`], [`NodeMarker`] and
-//! [`ConsoleSessionStore`] (the console's sign-ins and sessions, platform rows), and is what the
-//! server holds. [`MemoryLeaseStore`](crate::MemoryLeaseStore),
+//! adds [`ReplayStore`], [`LeaseTreeIn`], [`NoticeOutbox`], [`NodeMarker`],
+//! [`ConsoleSessionStore`] (the console's sign-ins and sessions, platform rows) and
+//! [`ConsoleAccountStore`] (the accounts and groups of its operators, platform rows), and is
+//! what the server holds. [`MemoryLeaseStore`](crate::MemoryLeaseStore),
 //! [`SqliteLeaseStore`](crate::SqliteLeaseStore) and the Postgres store implement every trait.
 
 use std::collections::BTreeMap;
@@ -48,6 +49,7 @@ use time::OffsetDateTime;
 use crate::approval::{Approval, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf};
 use crate::budget::{ChargeOutcome, CounterSummary, HopLimit};
 use crate::console::ConsoleSessionStore;
+use crate::console_accounts::ConsoleAccountStore;
 use crate::error::AuditError;
 use crate::lease::{
     IssuedLease, LeasePrune, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree, RunLabel,
@@ -1003,14 +1005,34 @@ pub trait StoreRetention: Send + Sync {
 ///
 /// Store faults are listed on [`LeaseStore`].
 pub trait LeaseTree: Send + Sync {
-    /// One lease's row, if known.
+    /// One lease's row, if known. The row of a revoked lease is answered also while the key its
+    /// reason is sealed under cannot be used: see [`LeaseRow::revoke_reason`]. So it is by
+    /// [`rows`](Self::rows) and [`subtree`](Self::subtree).
     ///
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or a query or
-    /// timestamp fault ([`AuditError::Database`], [`AuditError::TimeParse`]) reading the row. An
+    /// timestamp fault ([`AuditError::Database`], [`AuditError::TimeParse`]) reading the row;
+    /// [`AuditError::Sealing`] of kind `Refused` for a stored reason that may not be read. An
     /// unknown lease is `Ok(None)`.
     fn get(&self, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError>;
+
+    /// The rows of the known leases among `leases`, for one view: unknown ids are absent. Once
+    /// a key of a reason cannot be used no key is asked for again, so the view waits for the
+    /// key service once, however many leases it shows.
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get).
+    fn rows(&self, leases: &[&LeaseId]) -> Result<BTreeMap<LeaseId, LeaseRow>, AuditError>;
+
+    /// When one lease stops being active, if it is known and whether or not it is revoked. The
+    /// reason of a revocation is not read, so no key is used and none can fail it.
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get), but for the reason. An unknown lease is `Ok(None)`.
+    fn expires_at(&self, lease: &LeaseId) -> Result<Option<OffsetDateTime>, AuditError>;
 
     /// The parent of each known lease in `leases` (`None` for a root). Unknown ids are absent
     /// from the result. A long list must not hold writers back. The SQLite store reads with
@@ -1036,7 +1058,8 @@ pub trait LeaseTree: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or a query or
-    /// timestamp fault ([`AuditError::Database`], [`AuditError::TimeParse`]) reading the subtree. An
+    /// timestamp fault ([`AuditError::Database`], [`AuditError::TimeParse`]) reading the subtree;
+    /// [`AuditError::Sealing`] of kind `Refused` for a stored reason that may not be read. An
     /// unknown lease is `Ok(None)`.
     fn subtree(
         &self,
@@ -1685,6 +1708,28 @@ pub trait LeaseTreeIn: Send + Sync {
     /// As [`LeaseTree::get`].
     fn get(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError>;
 
+    /// [`LeaseTree::rows`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseTree::rows`].
+    fn rows(
+        &self,
+        tenant: &TenantId,
+        leases: &[&LeaseId],
+    ) -> Result<BTreeMap<LeaseId, LeaseRow>, AuditError>;
+
+    /// [`LeaseTree::expires_at`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseTree::expires_at`].
+    fn expires_at(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+    ) -> Result<Option<OffsetDateTime>, AuditError>;
+
     /// [`LeaseTree::parents`] within `tenant`.
     ///
     /// # Errors
@@ -1971,15 +2016,22 @@ impl<T> TenantServerStore for T where T: TenantLeaseStore + LeaseTree + NoticeOu
 {}
 
 /// Everything the server keeps beside the audit log: [`LeaseStore`], [`ReplayStore`],
-/// [`LeaseTreeIn`], [`NoticeOutboxIn`], [`NodeMarker`] and [`ConsoleSessionStore`] together (and `Debug`, which the
-/// server's notifiers print). Implemented for every type that implements all of them, so
+/// [`LeaseTreeIn`], [`NoticeOutboxIn`], [`NodeMarker`], [`ConsoleSessionStore`] and
+/// [`ConsoleAccountStore`] together (and `Debug`, which the server's notifiers print). Implemented for every type that implements all of them, so
 /// there is nothing to implement here; the server holds one `Arc<dyn ServerStore>`.
 ///
 /// # Errors
 ///
 /// Store faults are listed on [`LeaseStore`].
 pub trait ServerStore:
-    LeaseStore + ReplayStore + LeaseTreeIn + NoticeOutboxIn + NodeMarker + ConsoleSessionStore + Debug
+    LeaseStore
+    + ReplayStore
+    + LeaseTreeIn
+    + NoticeOutboxIn
+    + NodeMarker
+    + ConsoleSessionStore
+    + ConsoleAccountStore
+    + Debug
 {
     /// Tests: the store as [`Any`](std::any::Any), so that the test access below can reach
     /// the SQLite store. Not in a build without the `testing` feature, so code outside the
@@ -1997,6 +2049,7 @@ where
         + NoticeOutboxIn
         + NodeMarker
         + ConsoleSessionStore
+        + ConsoleAccountStore
         + Debug
         + 'static,
 {
@@ -2432,6 +2485,14 @@ mod default_tenant {
     impl<S: LeaseTreeIn + ?Sized> LeaseTree for S {
         fn get(&self, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
             <S as LeaseTreeIn>::get(self, &default(), lease)
+        }
+
+        fn rows(&self, leases: &[&LeaseId]) -> Result<BTreeMap<LeaseId, LeaseRow>, AuditError> {
+            <S as LeaseTreeIn>::rows(self, &default(), leases)
+        }
+
+        fn expires_at(&self, lease: &LeaseId) -> Result<Option<OffsetDateTime>, AuditError> {
+            <S as LeaseTreeIn>::expires_at(self, &default(), lease)
         }
 
         fn parents(

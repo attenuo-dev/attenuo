@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::audit_store::AuditStore;
 use crate::chain_engine::ImportedBy;
-use crate::checkpoint::CheckpointKeys;
+use crate::checkpoint::{CheckpointKeys, CheckpointTrust};
 use crate::enable::AuditTenancy;
 use crate::error::AuditError;
 #[cfg(any(test, feature = "testing"))]
@@ -65,6 +65,10 @@ pub const TENANT_IMPORT_MISMATCH: &str = "tenant_import_mismatch";
 
 /// A tenant held until both `tenant.import` records are written.
 pub const TENANT_IMPORT_PENDING: &str = "tenant_import_pending";
+
+/// The import cannot be judged: its record is missing below the oldest own row kept, and no
+/// keys were given to verify the prune anchor that would cover it. Never read as pruned.
+pub const TENANT_IMPORT_UNJUDGED: &str = "tenant_chain_unjudged";
 
 /// Refusal at a keys load: the tenant's signing key is one of the keys of its imported
 /// section.
@@ -518,19 +522,31 @@ fn judge_marker(
 /// The import into `tenant` as the store holds it: its chain's form, its marker and the two
 /// records. A chain of the imported form needs its marker, and a marker needs a chain of the
 /// imported form; a record found must be the marker's, member for member, the tenant's at
-/// `v2_from_seq` exactly (a record pruned with the rows after it is taken as written, since
-/// the store prunes only past what the tenant wrote itself).
+/// `v2_from_seq` exactly. When the oldest own row kept is a later one, the record is taken as
+/// written only if a prune anchor of the chain that verifies covers every row that is missing
+/// (the store prunes only past what the tenant wrote itself); rows gone with no such anchor
+/// were not pruned. The anchor must verify under `own`, the tenant's own keys as its chain is
+/// about to trust them, with the source's keys added from the marker (which vouch for the
+/// imported section only). With no `own` such an import is not judged.
+///
+/// The newest anchor stored over the record must verify under the same keys, whether its prune
+/// has deleted the record or not, and in either state: an older one that verifies does not
+/// stand for it. With no `own` this is not asked.
 ///
 /// # Errors
 ///
 /// [`AuditError::Tenancy`]: [`TENANT_IMPORT_UNRECORDED`] for an imported chain with no marker,
 /// [`TENANT_IMPORT_MISMATCH`] for a marker that does not parse, names no imported chain, or
-/// whose records are not the ones the server writes for it; a store fault.
+/// whose records are not the ones the server writes for it, and for a record of the tenant's
+/// chain that is missing with no anchor over it that verifies, or over which the newest anchor
+/// does not verify under `own`; [`TENANT_IMPORT_UNJUDGED`] for
+/// one that is missing when `own` is `None`; a store fault.
 pub fn import_progress<S: AuditTenancy + ?Sized>(
     store: &S,
     tenant: &TenantId,
+    own: Option<&CheckpointTrust>,
 ) -> Result<ImportProgress, AuditError> {
-    progress_in(store, &store.tenancy_facts()?, tenant)
+    progress_in(store, &store.tenancy_facts()?, tenant, own)
 }
 
 /// [`import_progress`] with the store's facts already read. On Postgres a plain read, made by
@@ -543,13 +559,22 @@ pub fn progress_in<S: AuditTenancy + ?Sized>(
     store: &S,
     facts: &crate::TenancyFacts,
     tenant: &TenantId,
+    own: Option<&CheckpointTrust>,
 ) -> Result<ImportProgress, AuditError> {
     let Some(marker) = import_in_facts(facts, tenant)? else {
         return Ok(ImportProgress::NotImported);
     };
     // The facts' check: the chain's own section starts one past the source's head.
     let first_own = marker.source_head_seq.saturating_add(1);
-    let rows = store.import_rows(tenant, first_own, marker.platform_record_id)?;
+    let trust = match own {
+        Some(own) => Some(own.clone().with_source_keys(&marker.source_keys()?)),
+        None => None,
+    };
+    let rows = store.import_rows(tenant, first_own, marker.platform_record_id, trust.as_ref())?;
+    let unverified = trust.as_ref().and_then(|trust| {
+        let a = rows.unverified_anchor.as_ref()?;
+        (a.through_seq >= first_own).then(|| newest_unverified(tenant, a, trust))
+    });
     let tenant_done = match &rows.first_own {
         None => false,
         Some(e) if e.seq == first_own => {
@@ -561,9 +586,41 @@ pub fn progress_in<S: AuditTenancy + ?Sized>(
             }
             true
         }
-        // Pruned with the rows after it: written before them.
-        Some(_) => true,
+        // Pruned with the rows after it: written before them. The anchor is stored before the
+        // first row is deleted, so it covers every row a prune took. Only an anchor that
+        // verifies counts: anyone who can insert a row can insert an anchor nobody signed.
+        Some(e)
+            if rows
+                .pruned_through
+                .is_some_and(|b| e.seq <= b.saturating_add(1)) =>
+        {
+            true
+        }
+        Some(e) if trust.is_none() => {
+            return Err(AuditError::Tenancy {
+                code: TENANT_IMPORT_UNJUDGED,
+                detail: format!(
+                    "the oldest row kept of tenant `{tenant}`'s own section is seq {}, and there \
+                     are no keys at hand to tell whether the rows before it were pruned",
+                    e.seq
+                ),
+            });
+        }
+        Some(e) => {
+            let newest = unverified.map(|why| format!("; {why}")).unwrap_or_default();
+            return Err(mismatch(format!(
+                "the `tenant.import` record of tenant `{tenant}`'s own section is missing: the \
+                 oldest row kept of the section is seq {}, and no prune anchor that verifies \
+                 under the tenant's keys covers the rows before it{newest}",
+                e.seq
+            )));
+        }
     };
+    // Only the newest anchor over the record counts, before and after its prune deletes a row:
+    // the prune goes on, and the next check under these keys passes, only when they verify it.
+    if let Some(why) = unverified {
+        return Err(mismatch(why));
+    }
     let platform = TenantId::platform();
     let platform_done = match &rows.twin {
         None => false,
@@ -595,6 +652,66 @@ pub fn progress_in<S: AuditTenancy + ?Sized>(
     }
 }
 
+/// Why the newest prune anchor over the import record of `tenant`, `anchor`, holds the tenant
+/// when it does not verify under `trust`, and what ends that. The `kid` it names is as stored,
+/// so it is shown quoted, escaped and cut. A key that `trust` lacks can be put back. One that it
+/// has did not sign the anchor, and no key changes that.
+fn newest_unverified(
+    tenant: &TenantId,
+    anchor: &crate::UnverifiedAnchor,
+    trust: &CheckpointTrust,
+) -> String {
+    let kid: String = anchor.kid.chars().take(KID_SHOWN).collect();
+    let end = if trust.kids().any(|k| k == anchor.kid) {
+        "is among the keys given: the stored anchor is not one this key signed for this chain, \
+         and no key ends the hold (docs/design/tenancy-enable-and-import.md, section 4.2, \
+         \"Known limits\")"
+    } else {
+        "is not among them: put that key back among the tenant's retired keys"
+    };
+    format!(
+        "the newest prune anchor over the `tenant.import` record of tenant `{tenant}`, through \
+         seq {}, does not verify under the tenant's keys; the key it names, {kid:?}, {end}",
+        anchor.through_seq
+    )
+}
+
+/// How many characters of a stored `kid` an error shows.
+const KID_SHOWN: usize = 64;
+
+/// Whether `new`, the keys a tenant is about to be given, leave out the key that signed the
+/// newest prune anchor over its `tenant.import` record, which verifies under `in_force`, the
+/// keys it has: under `new` the newest anchor at or past the record's position that verifies
+/// is an older one, or none. The record's row may still be there: the anchor is stored first,
+/// and the rows go later. Once they are gone, only that anchor shows that they were pruned.
+/// `false` for a tenant that was not imported, and while nothing covers the record.
+///
+/// # Errors
+///
+/// As [`import_in_facts`]; a store fault.
+pub fn drops_anchor_key<S: AuditTenancy + ?Sized>(
+    store: &S,
+    facts: &crate::TenancyFacts,
+    tenant: &TenantId,
+    in_force: &CheckpointTrust,
+    new: &CheckpointTrust,
+) -> Result<bool, AuditError> {
+    let Some(marker) = import_in_facts(facts, tenant)? else {
+        return Ok(false);
+    };
+    let first_own = marker.source_head_seq.saturating_add(1);
+    let source = marker.source_keys()?;
+    let covering = |own: &CheckpointTrust| {
+        let trust = own.clone().with_source_keys(&source);
+        let through = store.pruned_through_under(tenant, &trust)?;
+        Ok::<_, AuditError>(through.filter(|b| *b >= first_own))
+    };
+    let Some(now) = covering(in_force)? else {
+        return Ok(false);
+    };
+    Ok(covering(new)?.is_none_or(|b| b < now))
+}
+
 /// The point [`complete_import`] reached, for a test hook between its steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportPoint {
@@ -613,7 +730,7 @@ pub enum ImportPoint {
 ///
 /// # Errors
 ///
-/// The refusals of [`import_progress`]; [`AuditError::Tenancy`] with
+/// The refusals of [`import_progress`] under `own`; [`AuditError::Tenancy`] with
 /// [`TENANT_IMPORT_PENDING`] for an append whose outcome is not known (the next run looks the
 /// record up again); the append's own errors. Two runs for one tenant at the same time are the
 /// caller's to keep apart: neither writes a record twice (the store refuses a second record in
@@ -622,10 +739,11 @@ pub enum ImportPoint {
 pub fn complete_import(
     store: &dyn AuditStore,
     tenant: &TenantId,
+    own: Option<&CheckpointTrust>,
     now: OffsetDateTime,
     hook: &mut dyn FnMut(ImportPoint) -> Result<(), AuditError>,
 ) -> Result<ImportProgress, AuditError> {
-    let (marker, tenant_done, platform_done) = match import_progress(store, tenant)? {
+    let (marker, tenant_done, platform_done) = match import_progress(store, tenant, own)? {
         p @ (ImportProgress::NotImported | ImportProgress::Done(_)) => return Ok(p),
         ImportProgress::Pending {
             marker,
@@ -633,8 +751,10 @@ pub fn complete_import(
             platform_done,
         } => (marker, tenant_done, platform_done),
     };
+    // With the slack: the record gives the tenant its keys, so it takes no place of the
+    // tenants' share of the writer or of the connections, which other tenants may fill.
     let opts = ChainOptions {
-        slack: false,
+        slack: true,
         synced: true,
     };
     if !tenant_done {
@@ -646,7 +766,7 @@ pub fn complete_import(
         if let Err(e) = store.chain_append(tenant, record, opts) {
             let there = matches!(&e, AuditError::Tenancy { .. })
                 && matches!(
-                    import_progress(store, tenant)?,
+                    import_progress(store, tenant, own)?,
                     ImportProgress::Done(_)
                         | ImportProgress::Pending {
                             tenant_done: true,
@@ -665,7 +785,7 @@ pub fn complete_import(
             .chain_append(&TenantId::platform(), record, opts)
             .map_err(unknown)?;
     }
-    match import_progress(store, tenant)? {
+    match import_progress(store, tenant, own)? {
         done @ ImportProgress::Done(_) => Ok(done),
         _ => Err(mismatch(format!(
             "the `tenant.import` records of tenant `{tenant}` cannot be read back"

@@ -46,6 +46,7 @@ use tokio_postgres::Row;
 use super::pool::Deadline;
 use super::{big, get, limit, PostgresConfig, PostgresLeaseStore, ServerError, Tx};
 use crate::audit_store::{AuditLog, StorageFlush};
+use crate::chain::ChainRef;
 use crate::chain_engine::{
     self, ChainTx, CheckpointTx, CommitFailure, Committed, Item, Uncertain, SIGNING_BUDGET,
 };
@@ -57,7 +58,8 @@ use crate::log::{
     GENESIS_HASH, SEALED_MEMBER,
 };
 use crate::prune::StoredAnchor;
-use crate::query::{like_contains, EntryFilter, Order};
+use crate::query::{like_contains, EntryFilter, Order, Search};
+use crate::seal::TagField;
 
 pub use crate::log::READER_VERSION;
 
@@ -85,6 +87,8 @@ macro_rules! retained {
         )
     };
 }
+
+pub(super) use retained;
 
 /// Most pending records one append drains.
 pub(super) const MAX_DRAIN: i64 = 256;
@@ -226,6 +230,25 @@ pub(super) struct TestHooks {
     /// How many of the next `chain_apply_trust` calls fail with a store fault, after the
     /// plan's checks (where a fault puts the chain's signer alone in force).
     pub(super) trust_faults: std::sync::atomic::AtomicUsize,
+    /// How many of the next `chain_set_signer` calls that set one fail with a store fault.
+    pub(super) signer_faults: std::sync::atomic::AtomicUsize,
+    /// How many of the next reads of a chain's imported section, each a step that gives the
+    /// chain its keys, answer that the store is overloaded.
+    pub(super) key_step_overloads: std::sync::atomic::AtomicUsize,
+}
+
+/// Tests: whether a fault counted in `left` is still armed; it is then used up.
+#[cfg(any(test, feature = "testing"))]
+pub(super) fn armed(left: &std::sync::atomic::AtomicUsize) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut n = left.load(SeqCst);
+    while n > 0 {
+        match left.compare_exchange(n, n - 1, SeqCst, SeqCst) {
+            Ok(_) => return true,
+            Err(now) => n = now,
+        }
+    }
+    false
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -453,6 +476,33 @@ impl PostgresAudit {
     pub fn with_tenant_quotas(mut self, quotas: crate::TenantQuotas) -> Self {
         self.inner_mut().store.share_quotas(quotas);
         self
+    }
+
+    /// Seal the values this log's change units write, as the lease store the server holds does
+    /// ([`PostgresLeaseStore::with_value_sealing`](super::PostgresLeaseStore)). Test only.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn with_value_sealing(mut self, sealing: Arc<dyn crate::value_seal::ValueSealing>) -> Self {
+        self.inner_mut().store.sealing = crate::sealed_rows::StoreSealing::new(sealing);
+        self
+    }
+
+    /// Keep one connection of this log's pool
+    /// ([`PLATFORM_CONNECTIONS`](crate::chain_share::PLATFORM_CONNECTIONS)) for the platform's
+    /// own work ([`platform_work`](crate::platform_work) and [`key_step`](crate::key_step)):
+    /// the steps that decide whether a tenant has keys, those of every tenant's keys reload
+    /// among them, take that connection only, one after another. No other call takes it: not
+    /// the default tenant's, another tenant's or a background job's. What the tenants and the
+    /// jobs may hold is then counted from the connections left. For a server with tenancy on;
+    /// without this call nothing is kept. Call before the first append.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] for a pool below
+    /// [`smallest_pool`](crate::chain_share::smallest_pool).
+    pub fn with_platform_connection(mut self) -> Result<Self, AuditError> {
+        self.inner_mut().store.keep_platform_connection()?;
+        Ok(self)
     }
 
     /// Trust the checkpoints and anchors signed by `keys` too (the server's JWKS, with the
@@ -1001,6 +1051,54 @@ impl PostgresAudit {
             .store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Tests: the next `n` calls of `chain_set_signer` that set a signer fail with a store
+    /// fault: the chain is then left with no signer and no key.
+    #[doc(hidden)]
+    pub fn fail_next_chain_signers(&self, n: usize) {
+        self.inner
+            .hooks
+            .signer_faults
+            .store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Tests: the next `n` reads of a chain's imported section, which each step that gives a
+    /// chain its signer or its trust makes, answer that the store is overloaded.
+    #[doc(hidden)]
+    pub fn overload_next_key_steps(&self, n: usize) {
+        self.inner
+            .hooks
+            .key_step_overloads
+            .store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Tests: take every connection a call of the default tenant can get now
+    /// ([`super::PostgresLeaseStore::hold_shared_connections`]).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn hold_shared_connections(&self) -> Vec<super::SharedConnectionHold<'_>> {
+        self.inner.store.hold_shared_connections()
+    }
+
+    /// Tests: how many of the reads of [`overload_next_key_steps`](Self::overload_next_key_steps)
+    /// were not made yet.
+    #[doc(hidden)]
+    pub fn key_step_overloads_left(&self) -> usize {
+        self.inner
+            .hooks
+            .key_step_overloads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Tests: [`PostgresLeaseStore::hold_tenant_connections`](super::PostgresLeaseStore::hold_tenant_connections)
+    /// of the audit log's own store.
+    #[doc(hidden)]
+    pub fn hold_tenant_connections(
+        &self,
+        tenant: &attenuo_core::TenantId,
+    ) -> Vec<super::TenantConnectionHold<'_>> {
+        self.inner.store.hold_tenant_connections(tenant)
+    }
+
     /// Tests: run `f` once in the next append's transaction (a drain of pending records
     /// too), after its rows are written and before its admission check and its `COMMIT`: it
     /// holds the fence's share lock and the audit head then.
@@ -1459,9 +1557,13 @@ impl Inner {
             let sealed = self.sealing.sealer(&default_chain).is_some();
             let drained = super::pending::drain_in(&mut ctx, every, sealed)
                 .map_err(|e| not(e, &mut records))?;
-            let appended =
-                chain_engine::append_in(&mut ctx, records.take().unwrap_or_default(), every, slack)
-                    .map_err(CommitFailure::from)?;
+            let appended = chain_engine::append_in(
+                &mut ctx,
+                records.take().unwrap_or_default(),
+                every,
+                chain_engine::Bound::of(slack),
+            )
+            .map_err(CommitFailure::from)?;
             if let Err(e) = ctx.flush() {
                 return Err(CommitFailure::NotCommitted(e, appended.into_items()));
             }
@@ -2154,11 +2256,9 @@ impl AuditLog for PostgresAudit {
         let kinds: Option<Vec<&str>> =
             (!filter.kinds.is_empty()).then(|| filter.kinds.iter().map(|k| k.as_str()).collect());
         let decision = filter.decision.as_ref().map(attenuo_core::Decision::as_str);
-        // The columns hold JSON arrays of strings: look for the element as a quoted string.
-        let agent = match &filter.agent {
-            Some(a) => Some(like_contains(&serde_json::to_string(&a.0)?)),
-            None => None,
-        };
+        let search = Search::new(filter, &self.inner.sealing, &ChainRef::default_chain())?;
+        let agent = search.agent_patterns()?;
+        // The column holds a JSON array of strings: look for the element as a quoted string.
         let lease = match &filter.lease {
             Some(l) => Some(like_contains(&serde_json::to_string(&l.0)?)),
             None => None,
@@ -2175,11 +2275,11 @@ impl AuditLog for PostgresAudit {
                 &kinds,
                 &decision,
                 &filter.reason,
-                &filter.subject,
+                &search.subject,
                 &agent,
                 &lease,
-                &filter.server,
-                &filter.tool,
+                &search.server,
+                &search.tool,
                 &filter.chain_id,
                 &since,
                 &until,
@@ -2196,11 +2296,11 @@ impl AuditLog for PostgresAudit {
                         "AND ($3::text[] IS NULL OR kind = ANY($3)) \
                          AND ($4::text IS NULL OR decision = $4) \
                          AND ($5::text IS NULL OR reason = $5) \
-                         AND ($6::text IS NULL OR originating_subject = $6) \
-                         AND ($7::text IS NULL OR agents LIKE $7 ESCAPE '\\') \
+                         AND ($6::text[] IS NULL OR originating_subject = ANY($6)) \
+                         AND ($7::text[] IS NULL OR agents LIKE ANY($7)) \
                          AND ($8::text IS NULL OR leases LIKE $8 ESCAPE '\\') \
-                         AND ($9::text IS NULL OR server = $9) \
-                         AND ($10::text IS NULL OR tool = $10) \
+                         AND ($9::text[] IS NULL OR server = ANY($9)) \
+                         AND ($10::text[] IS NULL OR tool = ANY($10)) \
                          AND ($11::text IS NULL OR chain_id = $11) \
                          AND ($12::text IS NULL OR at::timestamptz >= \
                               $12::timestamptz - interval '1 second') \
@@ -2219,11 +2319,11 @@ impl AuditLog for PostgresAudit {
                         "AND ($3::text[] IS NULL OR kind = ANY($3)) \
                          AND ($4::text IS NULL OR decision = $4) \
                          AND ($5::text IS NULL OR reason = $5) \
-                         AND ($6::text IS NULL OR originating_subject = $6) \
-                         AND ($7::text IS NULL OR agents LIKE $7 ESCAPE '\\') \
+                         AND ($6::text[] IS NULL OR originating_subject = ANY($6)) \
+                         AND ($7::text[] IS NULL OR agents LIKE ANY($7)) \
                          AND ($8::text IS NULL OR leases LIKE $8 ESCAPE '\\') \
-                         AND ($9::text IS NULL OR server = $9) \
-                         AND ($10::text IS NULL OR tool = $10) \
+                         AND ($9::text[] IS NULL OR server = ANY($9)) \
+                         AND ($10::text[] IS NULL OR tool = ANY($10)) \
                          AND ($11::text IS NULL OR chain_id = $11) \
                          AND ($12::text IS NULL OR at::timestamptz >= \
                               $12::timestamptz - interval '1 second') \
@@ -2242,7 +2342,7 @@ impl AuditLog for PostgresAudit {
                     Order::Ascending => lo = seq.saturating_add(1),
                     Order::Descending => hi = seq.saturating_sub(1),
                 }
-                if filter.matches(&entry.record) {
+                if search.matches(&entry.record) {
                     out.push(entry);
                     if out.len() == n {
                         return Ok(out);
@@ -2308,17 +2408,19 @@ impl AuditLog for PostgresAudit {
         let Ok(after) = i64::try_from(after) else {
             return Ok(None);
         };
+        let chain = ChainRef::default_chain();
+        let tools = self.inner.sealing.stored_as(&chain, TagField::Tool, tool)?;
         Ok(self
             .query_entries(
                 concat!(
                     "SELECT ",
                     entry_columns!(),
-                    " FROM audit WHERE kind = $1 AND tool = $2 AND decision = $3 AND seq > $4 \
+                    " FROM audit WHERE kind = $1 AND tool = ANY($2) AND decision = $3 AND seq > $4 \
                      AND ",
                     retained!("$5"),
                     " ORDER BY seq LIMIT 1"
                 ),
-                &[&kind.as_str(), &tool, &decision.as_str(), &after],
+                &[&kind.as_str(), &tools, &decision.as_str(), &after],
             )?
             .pop())
     }

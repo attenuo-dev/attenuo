@@ -14,7 +14,8 @@
 //! the tenants other than the default, their triggers and their checkpoints (`tenant_chain.rs`);
 //! and each tenant's quotas: their counts' own tenant filters, and migration 16 (`quotas.rs`);
 //! and sealed records, as every kind of write makes them (`sealed_writer.rs`);
-//! and `attenuo store enable-tenancy`, its checks and who may write the marker (`enable.rs`).
+//! and `attenuo store enable-tenancy`, its checks and who may write the marker (`enable.rs`);
+//! and the locks of the accounts of console operators (`console_accounts.rs`).
 //!
 //! The database comes from `ATTENUO_TEST_POSTGRES_URL` (no password in it; `PGPASSWORD` gives
 //! one), as for the conformance suite; without it these tests print why and pass, unless
@@ -39,6 +40,7 @@ mod cluster_lease;
 mod cluster_rules;
 mod cluster_tables;
 mod connection;
+mod console_accounts;
 mod customer_keys;
 mod delegated_keys;
 mod enable;
@@ -56,6 +58,7 @@ mod quotas;
 mod recorded;
 mod replication;
 mod row_security;
+mod sealed_opening;
 mod sealed_writer;
 mod tenant_chain;
 mod tenant_import;
@@ -297,6 +300,10 @@ fn pool_exhaustion_fails_within_the_checkout_timeout() {
     };
     let full = db.downcast_ref::<PoolExhausted>().expect("PoolExhausted");
     assert_eq!(full.size, 1);
+    assert!(
+        attenuo_audit::is_load(&err),
+        "a busy store, not a broken one"
+    );
     assert!(waited >= timeout, "{waited:?}");
     assert!(waited < timeout + Duration::from_secs(10), "{waited:?}");
     assert!(store
@@ -818,10 +825,12 @@ fn the_role_script_limits_the_runtime_role() {
             created_at: 1_000,
             last_seen: 1_000,
             expires_at: 9_000,
+            external_id: None,
+            client_id: None,
         };
         assert!(matches!(
             store
-                .console_finish_sign_in(&first, &session, &limits, 1_000)
+                .console_finish_sign_in(&first, &session, None, &limits, 1_000)
                 .unwrap(),
             SessionPut::Created { .. }
         ));
@@ -841,7 +850,7 @@ fn the_role_script_limits_the_runtime_role() {
             grant: Some((&claims, "viewer")),
         };
         let StepUp::Raised { undo } = store
-            .console_step_up_session(&id, &second, &up, &limits, 1_100)
+            .console_step_up_session(&id, &second, &up, None, &limits, 1_100)
             .unwrap()
         else {
             panic!("the step-up did not raise the session");
@@ -858,6 +867,109 @@ fn the_role_script_limits_the_runtime_role() {
                 sessions: 0,
                 sign_ins: 1
             }
+        );
+    }
+    // And of the accounts and groups of the operators.
+    {
+        use attenuo_audit::{
+            AccountBounds, AccountCreate, AccountUpdate, ConsoleAccountStore, ConsoleLimits,
+            ConsoleSessionStore, GroupChange, GroupCreate, JoinSettings, MemberOp, NewAccount,
+            NewGroup, UnknownAccounts,
+        };
+        let limits = ConsoleLimits {
+            idle_seconds: 900,
+            touch_every_seconds: 60,
+            clock_step_seconds: 60,
+            max_sessions: 4,
+            max_sessions_per_subject: 2,
+            max_pending_logins: 4,
+            max_pending_logins_per_client: 2,
+        };
+        let bounds = AccountBounds {
+            sessions: limits,
+            max_accounts: 100,
+            max_groups: 100,
+            max_members: 100,
+        };
+        let issuer = &fresh("https://idp.example/");
+        let settings = JoinSettings {
+            issuer: issuer.clone(),
+            client_id: "attenuo-console".into(),
+            join_claim: "oid".into(),
+            unknown_accounts: UnknownAccounts::Refuse,
+        };
+        for s in [Some(&settings), None] {
+            assert!(store
+                .console_apply_join_settings(s, &limits, 1_000)
+                .unwrap()
+                .is_some());
+        }
+        let new = NewAccount {
+            external_id: "e".into(),
+            user_name: Some("ann".into()),
+            active: true,
+            refused: false,
+        };
+        let create = || {
+            store
+                .console_create_account(issuer, &new, &bounds, 1_000)
+                .unwrap()
+        };
+        let AccountCreate::Created { account, .. } = create() else {
+            panic!("the account was not created");
+        };
+        let new_group = NewGroup {
+            display_name: "admins".into(),
+            external_id: None,
+            members: vec![account.id.clone()],
+            refused: false,
+            unread_members: false,
+        };
+        let made = store
+            .console_create_group(issuer, &new_group, &bounds, 1_000)
+            .unwrap();
+        let GroupCreate::Created { group, .. } = made else {
+            panic!("{made:?}");
+        };
+        let update = AccountUpdate {
+            active: vec![false],
+            ..AccountUpdate::default()
+        };
+        store
+            .console_update_account(issuer, &account.id, &update, &bounds, 1_000)
+            .unwrap()
+            .unwrap();
+        store
+            .console_delete_account(issuer, &account.id, &bounds, 1_000)
+            .unwrap()
+            .unwrap();
+        // A new id for the row and for its membership.
+        assert!(matches!(
+            create(),
+            AccountCreate::Created { again: true, .. }
+        ));
+        let change = GroupChange {
+            ops: vec![MemberOp::Set {
+                ids: Vec::new(),
+                whole: true,
+            }],
+            ..GroupChange::default()
+        };
+        store
+            .console_change_group(issuer, &group.id, &change, &bounds, 1_000)
+            .unwrap()
+            .unwrap();
+        store
+            .console_delete_group(issuer, &group.id, &bounds, 1_000)
+            .unwrap()
+            .unwrap();
+        store.console_revoke_all(&limits, 1_000).unwrap();
+        assert_eq!(
+            store
+                .console_list_accounts(issuer, true, 0, 10)
+                .unwrap()
+                .total,
+            1
         );
     }
     for ddl in [

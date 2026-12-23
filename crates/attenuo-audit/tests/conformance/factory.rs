@@ -14,13 +14,14 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use attenuo_audit::value_seal::testing::TestSealing;
 use attenuo_audit::{
-    AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, AuditTenancy, ConsoleSessionStore,
-    DelegatedKeysIn, KeyRowsIn, LeasePrune, LeaseStore, LeaseTree, LeaseTreeIn, MemoryAudit,
-    MemoryLeaseStore, NodeMarker, NoticeOutbox, NoticeOutboxIn, PendingRecords, RecordedChanges,
-    RecordedChangesIn, ReplayOutcome, ReplayStore, RunStatePrune, SessionPrune, SetValuesSealed,
-    SqliteAudit, SqliteLeaseStore, StoreRetention, TenantAuditStore, TenantLeaseStore,
-    TenantScoped, TwoStep, WindowPrune,
+    AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, AuditTenancy, ConsoleAccountStore,
+    ConsoleSessionStore, DelegatedKeysIn, KeyRowsIn, LeasePrune, LeaseStore, LeaseTree,
+    LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker, NoticeOutbox, NoticeOutboxIn,
+    PendingRecords, RecordedChanges, RecordedChangesIn, ReplayOutcome, ReplayStore, RunStatePrune,
+    SessionPrune, SetValuesSealed, SqliteAudit, SqliteLeaseStore, StoreRetention, TenantAuditStore,
+    TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
 };
 use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
@@ -89,14 +90,15 @@ impl Cap {
 }
 
 /// The unscoped lease store a backend implements: every tenant's rows, each call naming its
-/// tenant, the replay markers, the console's sign-ins and sessions (platform rows), and the
-/// key rows of customer-held encryption keys, with the test helper that sets a tenant's
-/// sealing time.
+/// tenant, the replay markers, the console's sign-ins, sessions, accounts and groups (platform
+/// rows), and the key rows of customer-held encryption keys, with the test helper that sets a
+/// tenant's sealing time.
 pub trait RawLeases:
     LeaseStore
     + ReplayStore
     + LeaseTreeIn
     + ConsoleSessionStore
+    + ConsoleAccountStore
     + KeyRowsIn
     + DelegatedKeysIn
     + SetValuesSealed
@@ -109,6 +111,7 @@ impl<
             + ReplayStore
             + LeaseTreeIn
             + ConsoleSessionStore
+            + ConsoleAccountStore
             + KeyRowsIn
             + DelegatedKeysIn
             + SetValuesSealed
@@ -230,6 +233,12 @@ pub const OTHER_TENANT: &str = "tenant-b";
 pub struct Options {
     /// Sign a checkpoint every `.1` entries with `.0` ([`Cap::SignedLog`] only).
     pub checkpoints: Option<(DetachedSigner, u64)>,
+    /// Seal every tenant's values with these keys ([`Sealed`]).
+    pub sealing: Option<Arc<TestSealing>>,
+    /// How many connections each Postgres store of the database may open, instead of the
+    /// factory's own number.
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+    pub pool_size: Option<usize>,
 }
 
 /// One handle on a database, for one tenant.
@@ -521,6 +530,33 @@ pub trait Factory: Sync {
         )
     }
 
+    /// A handle on the database of `db` with no sealing, as a process that was given none has
+    /// ([`Cap::RawKeyRows`] only, as the four after it).
+    fn open_unsealed(&self, _db: &Db) -> Db {
+        panic!("{} has no second handle", self.name())
+    }
+
+    /// Run `sql` on the lease store's tables, behind the store.
+    fn exec(&self, _db: &Db, _sql: &str) {
+        panic!("{} cannot change rows behind the store", self.name())
+    }
+
+    /// The one value `sql` selects as text, or `None` when it is `NULL` or there is no row.
+    fn value(&self, _db: &Db, _sql: &str) -> Option<String> {
+        panic!("{} cannot read rows behind the store", self.name())
+    }
+
+    /// The SQL of the bytes column `column` read as text, and of the literal `text` as bytes.
+    fn bytes_sql(&self, _column: &str, _text: &str) -> (String, String) {
+        panic!("{} has no SQL", self.name())
+    }
+
+    /// Everything the lease store's tables hold, as text: on SQLite the bytes of the database
+    /// file and of the files beside it.
+    fn dump(&self, _db: &Db) -> String {
+        panic!("{} cannot read rows behind the store", self.name())
+    }
+
     /// Whether this backend has `cap`.
     fn has(&self, cap: Cap) -> bool {
         self.caps().contains(&cap)
@@ -605,6 +641,70 @@ impl<F: Factory> Factory for OtherTenant<F> {
 
     fn tenant_run(&self) -> bool {
         true
+    }
+}
+
+/// The backend `F` with the values of every tenant and of the platform sealed ([`TestSealing`])
+/// and an index key that changes at every third use, so the rows of a case are tagged under
+/// several keys. Every tenant a case runs for, and the platform, whose rows the console's
+/// sessions are, counts as sealed throughout (`values_sealed_at` is set), so a value a
+/// store wrote clear is refused by the read that finds it, except in the cases of
+/// [`SETS_THE_SEALING_TIME`].
+pub struct Sealed<F>(pub F);
+
+/// The cases that check the sealing time itself, from a database with none set.
+pub const SETS_THE_SEALING_TIME: &[&str] = &[
+    "key_rows_a_second_handle_sees_them",
+    "key_rows_the_sealing_time_of_values_is_each_tenants_own",
+];
+
+thread_local! {
+    /// The case this thread runs, set by `run` (`main.rs`).
+    pub static RUNNING: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+impl<F: Factory> Factory for Sealed<F> {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn caps(&self) -> &'static [Cap] {
+        self.0.caps()
+    }
+
+    fn open_with(&self, mut opts: Options) -> Db {
+        opts.sealing = Some(Arc::new(TestSealing::rotating(3)));
+        let db = self.0.open_with(opts);
+        if !SETS_THE_SEALING_TIME.contains(&RUNNING.get()) {
+            let at = time::macros::datetime!(2026-12-01 00:00 UTC);
+            let other = TenantId::parse(OTHER_TENANT).expect("a tenant name");
+            for t in [TenantId::default_tenant(), TenantId::platform(), other] {
+                db.raw
+                    .set_values_sealed_at_for_tests(&t, Some(at))
+                    .expect("set the sealing time");
+            }
+        }
+        db
+    }
+
+    fn open_second(&self, db: &Db) -> Db {
+        self.0.open_second(db)
+    }
+
+    fn edit(&self, db: &Db, edit: Edit) {
+        self.0.edit(db, edit);
+    }
+
+    fn plant_bad_key_row(&self, db: &Db, id: &str) {
+        self.0.plant_bad_key_row(db, id);
+    }
+
+    fn plant_bad_delegated_key(&self, db: &Db, from: &str, kid: &str) {
+        self.0.plant_bad_delegated_key(db, from, kid);
+    }
+
+    fn tenant_run(&self) -> bool {
+        self.0.tenant_run()
     }
 }
 
@@ -706,13 +806,16 @@ pub struct Sqlite;
 
 /// The stores of a SQLite database, `log` signing checkpoints as `opts` says.
 fn sqlite_db(
-    leases: SqliteLeaseStore,
+    mut leases: SqliteLeaseStore,
     mut log: SqliteAudit,
     opts: &Options,
     file: Option<(Arc<tempfile::TempDir>, PathBuf, Options)>,
 ) -> Db {
     if let Some((signer, every)) = &opts.checkpoints {
         log = log.with_checkpointing(signer.clone(), *every);
+    }
+    if let Some(sealing) = &opts.sealing {
+        leases = leases.with_value_sealing(sealing.clone());
     }
     let log = Arc::new(log);
     let leases = Arc::new(leases);
@@ -878,6 +981,52 @@ impl Factory for Sqlite {
         sqlite_edit(db, edit);
     }
 
+    fn open_unsealed(&self, db: &Db) -> Db {
+        let (dir, path, opts) = db.file.clone().expect("a SQLite handle has its file");
+        let opts = Options {
+            sealing: None,
+            ..opts
+        };
+        Self::open_file(dir, path, opts).for_tenant(db.tenant.clone())
+    }
+
+    fn exec(&self, db: &Db, sql: &str) {
+        db.raw_audit()
+            .with_connection(|c| Ok(c.execute_batch(sql)?))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+
+    fn value(&self, db: &Db, sql: &str) -> Option<String> {
+        db.raw_audit()
+            .with_connection(|c| {
+                let mut stmt = c.prepare(sql)?;
+                let mut rows = stmt.query([])?;
+                Ok(match rows.next()? {
+                    Some(r) => r.get::<_, Option<String>>(0)?,
+                    None => None,
+                })
+            })
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    }
+
+    fn bytes_sql(&self, column: &str, text: &str) -> (String, String) {
+        (
+            format!("CAST({column} AS TEXT)"),
+            format!("CAST('{}' AS BLOB)", text.replace('\'', "''")),
+        )
+    }
+
+    fn dump(&self, db: &Db) -> String {
+        let (dir, _, _) = db.file.clone().expect("a SQLite handle has its file");
+        let mut out = String::new();
+        for entry in std::fs::read_dir(dir.path()).expect("list the directory") {
+            let path = entry.expect("a directory entry").path();
+            let bytes = std::fs::read(&path).expect("read a file of the database");
+            out.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        out
+    }
+
     /// A commitment in capitals, which the table's own check refuses; a writer of the file
     /// sets `ignore_check_constraints`. The log's connection reaches the lease store's
     /// table: both are on the one file.
@@ -974,6 +1123,8 @@ mod pg {
     use std::sync::Arc;
 
     use attenuo_audit::{PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore};
+
+    use attenuo_audit::value_seal::testing::TestSealing;
 
     use super::{Db, Edit, Factory, Options, Parts, POSTGRES_CAPS};
     use crate::factory::Cap;
@@ -1104,6 +1255,10 @@ mod pg {
 
         fn schema(&self, opts: Options) -> Result<Arc<Schema>, attenuo_audit::AuditError> {
             let mut config = self.base.clone();
+            if let Some(size) = opts.pool_size {
+                config.pool_size = size;
+                config.checkout_timeout = std::time::Duration::from_secs(5);
+            }
             config.schema = format!("conformance_{}", uuid::Uuid::new_v4().simple());
             PostgresLeaseStore::migrate(&config)?;
             let fence = attenuo_audit::postgres::lead_for_tests(&config)?;
@@ -1122,10 +1277,17 @@ mod pg {
         }
 
         fn handle(schema: Arc<Schema>) -> Db {
-            let leases = Arc::new(
-                PostgresLeaseStore::open(&schema.runtime, &schema.fence)
-                    .expect("open the Postgres store"),
-            );
+            let sealing = schema.opts.sealing.clone();
+            Self::handle_with(schema, sealing)
+        }
+
+        fn handle_with(schema: Arc<Schema>, sealing: Option<Arc<TestSealing>>) -> Db {
+            let mut leases = PostgresLeaseStore::open(&schema.runtime, &schema.fence)
+                .expect("open the Postgres store");
+            if let Some(sealing) = &sealing {
+                leases = leases.with_value_sealing(sealing.clone());
+            }
+            let leases = Arc::new(leases);
             // The log's units write with the lease store's quotas, as the server opens them.
             let mut log = PostgresAudit::open(&schema.runtime, &schema.fence)
                 .expect("open the Postgres audit log")
@@ -1134,6 +1296,9 @@ mod pg {
                 );
             if let Some((signer, every)) = &schema.opts.checkpoints {
                 log = log.with_checkpointing(signer.clone(), *every);
+            }
+            if let Some(sealing) = &sealing {
+                log = log.with_value_sealing(sealing.clone());
             }
             let log = Arc::new(log);
             Parts {
@@ -1243,6 +1408,62 @@ mod pg {
                     ))
                 })
                 .expect("edit the Postgres database");
+        }
+
+        fn open_unsealed(&self, db: &Db) -> Db {
+            let schema = db.pg.as_ref().expect("a Postgres handle has its schema");
+            Self::handle_with(schema.clone(), None).for_tenant(db.tenant.clone())
+        }
+
+        fn exec(&self, db: &Db, sql: &str) {
+            let schema = db.pg.clone().expect("a Postgres handle has its schema");
+            schema
+                .admin
+                .with_write_tx(|_, tx| tx.batch(sql))
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+
+        fn value(&self, db: &Db, sql: &str) -> Option<String> {
+            let schema = db.pg.clone().expect("a Postgres handle has its schema");
+            // `n` for no value, so that an empty text is told from none.
+            let sql = format!("SELECT coalesce((SELECT 'v' || ({sql})::text), 'n')");
+            let text = schema
+                .admin
+                .with_write_tx(|_, tx| tx.value_text(&sql))
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            text.strip_prefix('v').map(str::to_owned)
+        }
+
+        fn bytes_sql(&self, column: &str, text: &str) -> (String, String) {
+            (
+                format!("convert_from({column}, 'UTF8')"),
+                format!("convert_to({}, 'UTF8')", lit(text)),
+            )
+        }
+
+        fn dump(&self, db: &Db) -> String {
+            [
+                "approvals",
+                "notice_outbox",
+                "lease_subjects",
+                "hop_limits",
+                "leases",
+                "lease_bindings",
+                "console_logins",
+                "console_sessions",
+            ]
+            .iter()
+            .map(|table| {
+                // A row as text shows bytes in hexadecimal.
+                let row = if *table == "notice_outbox" {
+                    "r::text || convert_from(r.body, 'UTF8')"
+                } else {
+                    "r::text"
+                };
+                let sql = format!("SELECT string_agg({row}, ' ') FROM {table} r");
+                self.value(db, &sql).unwrap_or_default()
+            })
+            .collect()
         }
 
         /// A creation time of the stored form that is no time (30 February): the form is a

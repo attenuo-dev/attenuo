@@ -36,6 +36,7 @@ pub mod chain_share;
 pub mod chains;
 pub mod checkpoint;
 pub mod console;
+pub mod console_accounts;
 pub mod delegated_keys;
 pub mod enable;
 pub mod error;
@@ -46,6 +47,7 @@ pub mod lease;
 pub mod log;
 pub mod memory;
 pub mod names;
+mod opening;
 pub mod pending;
 #[cfg(feature = "postgres")]
 pub mod postgres;
@@ -56,7 +58,10 @@ pub mod record_seal;
 pub mod replay;
 pub mod scoped;
 pub mod seal;
+mod sealed_approvals;
+mod sealed_console;
 pub mod sealed_log;
+mod sealed_rows;
 pub mod shipped;
 pub mod spans;
 pub mod sqlite;
@@ -80,8 +85,9 @@ pub use chain::{
     IMPORTED_HEAD_MAX,
 };
 pub use chain_share::{
-    is_tenant_share, BackgroundJob, ChainShare, ChainShares, JobConnections, ShareHold, CHAIN_BUSY,
-    CONNECTIONS_FULL, QUOTA_BUSY, SHARE_FULL,
+    is_load, is_tenant_share, key_step, platform_work, BackgroundJob, ChainShare, ChainShares,
+    InKeyPass, JobConnections, KeyPass, ShareHold, CHAIN_BUSY, CONNECTIONS_FULL, KEY_STEP_TRIES,
+    QUOTA_BUSY, SHARE_FULL,
 };
 pub use chains::{tenant_chain, AuditChainsIn, ChainImport};
 pub use checkpoint::{
@@ -95,11 +101,17 @@ pub use console::{
     ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo,
     CONSOLE_PRUNE_BATCH, TAKEN_CLIENT,
 };
+pub use console_accounts::{
+    AccountBounds, AccountCreate, AccountDeleted, AccountProblem, AccountRule, AccountState,
+    AccountUpdate, AccountUpdated, ConsoleAccount, ConsoleAccountStore, ConsoleGroup,
+    ConsoleGroupWithMembers, GroupChange, GroupChanged, GroupCreate, GroupDeleted, GroupProblem,
+    JoinSettings, MemberOp, NewAccount, NewGroup, Page, UnknownAccounts, MAX_ACCOUNT_TEXT_BYTES,
+};
 pub use delegated_keys::{DelegatedKeyRow, DelegatedKeysIn};
 pub use enable::{
     complete_enable, AuditTenancy, EnableCommand, EnableCommandError, EnableOutcome, EnablePoint,
     EnableReport, ImportRows, InForceMark, TenancyFacts, TenancyMarker, TenancyProgress,
-    TenancyState,
+    TenancyState, UnverifiedAnchor,
 };
 pub use error::{AuditError, DatabaseError, SealingFault};
 pub use export::{
@@ -117,8 +129,8 @@ pub use key_rows::{valid_node_id, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn}
 pub use lease::IssuedRecords;
 pub use lease::{
     approval_last_touched, lease_end, run_state_prunable, session_prunable, tree_prunable,
-    IssuedLease, LeaseNode, LeasePrune, LeaseSelector, LeaseStatus, LeaseSubtree, MemoryLeaseStore,
-    RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
+    IssuedLease, LeaseNode, LeasePrune, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree,
+    MemoryLeaseStore, RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
 };
 pub use log::{
     canonical_record_json, check_format_gate, compute_entry_hash, entry_hash_from_json,

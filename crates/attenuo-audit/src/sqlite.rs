@@ -27,6 +27,7 @@ mod budgets;
 mod compact;
 mod connection;
 mod console;
+mod console_accounts;
 mod delegated_keys;
 mod enable;
 #[cfg(test)]
@@ -50,6 +51,7 @@ mod liveness;
 mod log;
 mod migrations;
 mod names;
+mod opening;
 mod outbox;
 #[cfg(test)]
 mod outcome_tests;
@@ -113,9 +115,10 @@ pub use log::{
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use migrations::{
-    migrate_to_for_tests, undo_console_tables_sql, undo_customer_keys_sql, undo_delegated_keys_sql,
-    undo_imported_chains_sql, undo_tenancy_gate_sql, undo_tenant_chains_sql, undo_tenant_column,
-    undo_tenant_column_sql, undo_tenant_notify_sql, undo_tenant_prune_sql, undo_tenant_quotas_sql,
+    migrate_to_for_tests, undo_console_accounts_sql, undo_console_tables_sql,
+    undo_customer_keys_sql, undo_delegated_keys_sql, undo_imported_chains_sql,
+    undo_tenancy_gate_sql, undo_tenant_chains_sql, undo_tenant_column, undo_tenant_column_sql,
+    undo_tenant_notify_sql, undo_tenant_prune_sql, undo_tenant_quotas_sql,
 };
 pub use migrations::{SchemaState, SCHEMA_VERSION};
 /// The SQLite list, for the Postgres store's check that both lists have the same versions.

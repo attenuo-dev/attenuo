@@ -72,7 +72,7 @@ idp = "https://idp.example.com"                  # whose users: the issuer of on
 client_id = "attenuo-proxy"
 client_auth = "client_secret_basic"              # or "client_secret_post"
 client_secret_path = "/run/secrets/attenuo-broker-secret"
-# max_cache_seconds = 300                        # 10 to 3600
+# max_cache_seconds = 300                        # 30 to 3600
 # ca_pem_path = "/etc/attenuo/broker-ca.pem"
 # subject_token_type = "..."                     # with "token_exchange" only
 
@@ -108,7 +108,7 @@ The setting exists because of `sub` at Entra ID. There, `sub` is different for e
 
 ### 3. The exchange
 
-**What attenuo signs.** A JWT with header `typ` `attenuo-user+jwt`, signed with the issuer key:
+**What attenuo signs.** A JWT with header `typ` `attenuo-user+jwt`, signed with the key that signs attenuo's tokens:
 
 ```json
 {
@@ -123,13 +123,21 @@ The setting exists because of `sub` at Entra ID. There, `sub` is different for e
 }
 ```
 
+- The header has `typ`, `alg` (`EdDSA`) and `kid`, and nothing else.
 - It lives 60 seconds and is used for one request. A retry gets a new one.
 - `sub_id` (RFC 9493) says which provider the user belongs to. `sub` alone does not. With `user_key_claim = "oid"` it is left out: `iss_sub` stands for the provider's own `sub`, and an `oid` is not that.
 - `act` is the chain of agents, nested as in RFC 8693 section 4.1 and as in attenuo's own tokens. The broker then knows that an agent acts for the user, and which one. A broker may ignore it.
 - No email, role, capability or lease goes in. The broker decides what the user may do.
 - The broker checks it with the keys attenuo already publishes at `/.well-known/jwks.json`.
 
-**It cannot be taken for another token, nor another for it.** attenuo's own tokens and this one share a key and an issuer. Three things keep them apart. Every verifier in attenuo requires its own `typ` and refuses this one. The `aud` differs: the server does not start when `assertion_audience` is the `[issuer] audience`, the `[issuer] issuer`, the `public_url` or an MCP endpoint under it. And the broker requires client authentication. An agent holds attenuo tokens signed by the same key, and may be a client of the same broker with a secret of its own, so part of this is up to the broker. The guide tells the operator to allow this grant with attenuo's issuer to attenuo's client only, to check `aud` strictly, to leave off any option that accepts a client id as `aud`, and to check `typ` where the broker can. Keycloak does not look at `typ`, so there `aud` and the client carry this alone. As a second guard the server refuses a `client_id` equal to `[issuer] audience`.
+**With delegated token keys** ([ADR-0041](0041-cloud-kms-and-hsm-signers.md#the-delegated-key), not built into the server yet) the delegated key signs the statement, as it signs a token. A broker can check it with the JWKS alone: a delegated key is an ordinary entry there, listed for as long as anything it signed is good, and before it signs, except the first key after a start or a takeover. It could not check one signed by the issuer key, because in that mode the issuer key is not in the JWKS for tokens. So in that mode the delegated key is the one that has to sign. What it changes:
+
+- In the header only the value of `kid` is another one. No certificate goes with the statement, in a header member or in the payload, and the broker needs none.
+- `exp` is never after the time from which the delegated key is no longer trusted (its `verify_until`). That time is normally at least one token lifetime after the last signature, so the 60 seconds are cut only when the longest token lifetime is shorter than that.
+- When no delegated key may sign, there is no statement (`signer_unavailable`). The issuer key does not take its place.
+- The keys change by themselves, every hour by default. So the broker must read them from the JWKS address and not from a copy, and should read them again when it sees a `kid` it does not know. After a restart or a takeover the server signs at once with a key the broker has not seen (ADR-0041). A broker that keeps its old copy of the JWKS refuses every statement until it reads it again.
+
+**It cannot be taken for another token, nor another for it.** attenuo's own tokens and this one share a key and an issuer. Three things keep them apart. It has a `typ` of its own, and every verifier in attenuo refuses it. The `aud` differs: the server does not start when `assertion_audience` is the `[issuer] audience`, the `[issuer] issuer`, the `public_url` or an MCP endpoint under it. And the broker requires client authentication. An agent holds attenuo tokens signed by the same key, and may be a client of the same broker with a secret of its own, so part of this is up to the broker. The guide tells the operator to allow this grant with attenuo's issuer to attenuo's client only, to check `aud` strictly, to leave off any option that accepts a client id as `aud`, and to check `typ` where the broker can. Keycloak does not look at `typ`, so there `aud` and the client carry this alone. As a second guard the server refuses a `client_id` equal to `[issuer] audience`.
 
 **The request.** One `POST` to `token_url`, form encoded, with attenuo's client authentication.
 
@@ -141,11 +149,11 @@ The setting exists because of `sub` at Entra ID. There, `sub` is different for e
 | `audience` | from the upstream's entry | refused in the config: this grant has no such field |
 | `resource`, `scope` | from the upstream's entry | from the upstream's entry |
 
-**One token for one upstream.** The upstream sees the token and could send it somewhere else. So each upstream must name at least one of `audience`, `resource` and `scope`, and two upstreams whose brokers have the same `token_url` must not name the same three values, with `scope` compared as a set: the server refuses to start otherwise. attenuo cannot check that the broker really made the token narrow. It treats the token as opaque. When the answer has a `scope` with more than was asked for, a warning names the broker and the upstream.
+**One token for one upstream.** The upstream sees the token and could send it somewhere else. So each upstream must name at least one of `audience`, `resource` and `scope`, and two upstreams whose brokers have the same `token_url` must not name the same three values, with `scope` compared as a set and `resource` with its query: the server refuses to start otherwise. attenuo cannot check that the broker really made the token narrow. It treats the token as opaque. When the answer has a `scope` with more than was asked for, a warning names the broker and the upstream.
 
-**The answer** is read strictly: status 200, JSON of at most 64 KiB, `access_token`, `token_type` `Bearer` (any case), and for the token exchange `issued_token_type` equal to the access token type. A `DPoP` or other token type is refused. The token must be 16 to 16,384 bytes of printable ASCII with no space. An `expires_in` below 30 seconds is refused: it would mean a request to the broker for almost every call. A `refresh_token` in the answer is dropped at once and never used.
+**The answer** is read strictly: status 200, JSON of at most 64 KiB, `access_token`, `token_type` `Bearer` (any case), and for the token exchange `issued_token_type` equal to the access token type. A `DPoP` or other token type is refused. The token must have 16 to 16,384 characters, and only those of a bearer token (`b64token`, RFC 6750 section 2.1): letters, digits and `-._~+/`, with `=` only at the end. JSON has to escape none of them, so the search of section 6 finds such a token in an ordinary JSON answer. An `expires_in` below 30 seconds is refused: it would mean a request to the broker for almost every call. A `refresh_token` in the answer is dropped at once and never used.
 
-**Fetch rules.** As for the JWKS fetches: `https://`, or `http://` to a loopback host only; no redirects; no environment proxy for a loopback host; `localhost` pinned; an optional `ca_pem_path` per entry. A tenant's broker goes through the tenant's egress rule, and its secret can only come from a file in the tenant's directory ([ADR-0039](0039-multi-tenancy-and-console-sso.md)).
+**Fetch rules.** As for the JWKS fetches: `https://`, or `http://` to a loopback host only; no redirects; `localhost` pinned; an optional `ca_pem_path` per entry. One rule is of this client alone: it takes no environment proxy for a loopback host, because the request carries the client secret. A tenant's broker goes through the tenant's egress rule, and its secret can only come from a file in the tenant's directory ([ADR-0039](0039-multi-tenancy-and-console-sso.md)).
 
 ### 4. When the token is fetched
 
@@ -170,7 +178,10 @@ An allowed call whose token cannot be had was still decided and recorded as allo
 - One request at a time for one key; others wait for it. The fetch belongs to no single request: it goes on when the client that caused it goes away.
 - At most one fetch in 10 seconds for one key, counted from the end of the last one, whatever came of it. A refusal, a failure, or a `401` from the upstream for a token that new, is answered from memory until then, and nothing is sent. The rule does not hold for a token that was dropped only to make room.
 - **One user's failure stops only that user.** An answer from the broker, whatever it says (`5xx` and `429` included), counts for the key that asked.
-- When the broker gave no answer at all (no connection, or none within the 10 seconds a sent request has), it is not asked again for 5 seconds, for anyone in that tenant. After a time-out the pause starts only when no other request to the broker was answered since that one was sent, so a broker that hangs for one user does not stop the others.
+- When the broker gave no answer, it can be paused: it is not asked again for 5 seconds, for anyone in that tenant. Which case it is decides:
+  - **No connection.** The pause starts at once.
+  - **No answer within the 10 seconds a sent request has.** The pause starts only when requests of two different users got no answer since the broker last answered one. A request that was sent before that last answer does not count. So a broker that hangs for one user does not stop the others, also when nobody else calls. Until the broker answers again, each further time-out pauses it.
+  - **A connection that the broker closes after the request was sent and before a status line.** No pause. The request may be what the broker closed it for, so it counts for the key that asked, as an answer does, and the agent gets the `503` of section 5. It is not an answer: it does not end the count of users above.
 - At most 64 fetches at once per broker, and at most 4 of them for one user, so one user's agents cannot take all the places. One more waits up to 5 seconds for a place, and then gets `503`. That wait is not a failure of the broker and starts no pause.
 
 ### 5. When it fails
@@ -181,7 +192,8 @@ An allowed call whose token cannot be had was still decided and recorded as allo
 | The broker refuses the statement: `invalid_grant`, `access_denied`, and `invalid_request` for a token exchange (RFC 8693 section 2.2.2) | `502`, `-32005`, `upstream_user_refused` | The user is unknown there, not linked, or blocked. The same codes come when the broker does not trust attenuo's key, audience or clock, and then for every user. So a warning names the broker and the code, at most one a minute per broker, and the guide says what it means when all users are refused. |
 | The broker gives no answer, or answers `5xx` or `429`; or no place is free | `503` with `Retry-After`, `upstream_credential_unavailable` | |
 | The broker refuses attenuo itself (`invalid_client`, `unauthorized_client`, `invalid_scope`, `invalid_target`, ...), answers with a redirect, or gives an answer that section 3 refuses | `502`, `-32005`, `upstream_credential_unavailable` | An operator has to act. An error log names the broker and the OAuth error code or the rule, at most once a minute per broker. |
-| The signer is not available | `503` with `Retry-After`, `signer_unavailable` | As for a token ([ADR-0035](0035-external-signer.md)). The code has no JSON-RPC form yet and gets one. |
+| The signer is not available, or no delegated key may sign now | `503` with `Retry-After`, `signer_unavailable` | As for a token ([ADR-0035](0035-external-signer.md)). The code has no JSON-RPC form yet and gets one. |
+| The statement is longer than the signer signs | `502`, `-32005`, `upstream_credential_unavailable` | An operator has to act: asking again does not help. An error log names the upstream, at most once a minute. The statement grows with the names of the agents and with `assertion_audience`. A delegated key has no such limit. |
 | The upstream answers `401` | `502`, `upstream_auth_refused`, as today | The token is also dropped from memory, so a later call fetches a new one, within the limits of section 4. Only the token that request carried is dropped, not a newer one. The call is **not** sent again: a tool call may have had an effect before the `401`. |
 
 The broker's `error_description` is not shown to the agent. It goes to the log, cut and escaped, because it is text from outside, and not at all when it contains the client secret, as it is or in Base64, or 16 characters in a row of the assertion's signature. An `error` code that is not a registered one is cut and escaped too. None of these answers is a `401`: the agent's attenuo token is fine, and an MCP client would start a new sign-in on a `401`.
@@ -192,7 +204,7 @@ ADR-0030 searches every answer of an upstream for the one secret it was sent. He
 
 So there are two lists. One holds the tokens to send (section 4). The other holds the tokens to **search for**: every token attenuo got for this tenant, user and upstream, through any of the user's agents, until the token itself expires (an hour, if the broker did not say). A token leaves the first list early, after `max_cache_seconds` or a `401`, and stays in the second. Every answer of the upstream to this user is searched for all of them, in headers, bodies and each event of a stream, with the list as it is at that moment.
 
-The token a request carried, and every token still in the first list, are always searched for. The second list has a limit only for older ones: 64 per user and upstream, and 50,000 tokens or 64 MiB in all for each tenant. When one is reached the oldest of them goes, is no longer searched for, and a warning says so, at most once a minute. An answer is searched for all tokens in one pass. After a restart or a takeover both lists are empty, so an answer is no longer searched for the tokens from before. The limits ADR-0030 states stay too: a copy in another encoding passes.
+The token a request carried, and every token still in the first list, are always searched for. The second list has a limit only for older ones: 64 per user and upstream, and 50,000 tokens or 64 MiB in all for each tenant. When one is reached the oldest of them goes, is no longer searched for, and a warning says so, at most once a minute. An answer is searched for all tokens in one pass, however many there are. (A list of up to four is searched for one after the other, which is as quick. A list of tokens that end with one short text over and over, as no signed or random token does, may be searched for that way too, which takes longer.) After a restart or a takeover both lists are empty, so an answer is no longer searched for the tokens from before. The limits ADR-0030 states stay too: a copy in another encoding passes.
 
 An upstream that gives one user's token to another user is not caught. It is the same as an upstream that shows one user another's data.
 
@@ -220,9 +232,10 @@ This part is decided in outline. The plan holds its open points, and it gets an 
 - Good, because the first step stores nothing: no migration, no new secret in backups.
 - Bad, because the first step does not work with Okta or Entra ID as the broker, nor with GitHub or Slack directly. Those need the second step.
 - Bad, because the issuer key gets more power. Until now, whoever held it could act through attenuo, and at a service that checks attenuo's tokens by their signature alone. With a broker that trusts attenuo's keys, the holder of the issuer key and of the broker client secret can get a token for any user, for any upstream configured there, and use it outside attenuo. Operators should give attenuo's client at the broker only the scopes it needs, and can keep the key in a signer (ADR-0035).
+- Bad, because with delegated token keys (ADR-0041) the server's memory holds both: the key that signs the statements, and the broker client secret. Who copies that memory can get tokens for any user from another machine, for as long as the broker trusts the key. attenuo's proxies refuse a token made with such a key, because its lease is not in the store, but a broker has no such check. With a signer that signs each statement, this takes access to the signer for as long as it goes on.
 - Bad, because a call can now fail for one more reason, and every upstream call depends on the broker once the memory runs out.
 - Bad, because the operator of the broker has to link users to attenuo's issuer (Keycloak) or write code that maps them (Auth0).
-- Neutral, because each new token costs one signature. With an external signer that is one call to it per user, upstream, agent chain and `max_cache_seconds`. In the terms of [ADR-0041](0041-cloud-kms-and-hsm-signers.md) it is a token signature, and may be made by a delegated key.
+- Neutral, because each new token costs one signature. With an external signer that is one call to it per user, upstream, agent chain and `max_cache_seconds`. In the terms of [ADR-0041](0041-cloud-kms-and-hsm-signers.md) it is a token signature, so with delegated token keys it is made in memory and the signer is not called.
 - Neutral, because the public Rust API of `attenuo-proxy` changes: a credential can be a source that is asked per request.
 
 ### What this does not cover

@@ -1678,7 +1678,64 @@ REVOKE ALL ON FUNCTION encryption_shred(TEXT) FROM PUBLIC;
     encryption_tenant_tables!(row_security)
 );
 
-/// Version 22: the delegated token keys (ADR-0041 section 2), as SQLite's version 22. One new
+/// Version 22: the accounts and groups of console operators (`crate::console_accounts`), as
+/// SQLite's migration 22 has them, with `boolean` for the marks and `bigint` for the numbers.
+/// The runtime role gets `SELECT, INSERT, UPDATE, DELETE` on the four tables
+/// ([`RUNTIME_TABLES`]); the prune role nothing. The columns are added without rewriting a row.
+const V22: &str = "ALTER TABLE console_logins
+    ADD COLUMN started_at_change BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE console_sessions ADD COLUMN external_id TEXT NULL;
+ALTER TABLE console_sessions ADD COLUMN client_id TEXT NULL;
+CREATE INDEX console_sessions_account_idx ON console_sessions (issuer, external_id);
+CREATE TABLE console_accounts (
+    id            TEXT    PRIMARY KEY,
+    issuer        TEXT    NOT NULL,
+    external_id   TEXT    NOT NULL,
+    user_name     TEXT    NOT NULL,
+    user_name_key TEXT    NOT NULL,
+    state         TEXT    NOT NULL CHECK (state IN ('active', 'inactive', 'deleted')),
+    held          BOOLEAN NOT NULL DEFAULT false,
+    last_change   BIGINT  NOT NULL DEFAULT 0 CHECK (last_change >= 0),
+    created_at    BIGINT  NOT NULL,
+    updated_at    BIGINT  NOT NULL
+);
+CREATE UNIQUE INDEX console_accounts_external_idx ON console_accounts (issuer, external_id);
+CREATE UNIQUE INDEX console_accounts_name_idx ON console_accounts (issuer, user_name_key)
+    WHERE state <> 'deleted';
+CREATE TABLE console_groups (
+    id               TEXT    PRIMARY KEY,
+    issuer           TEXT    NOT NULL,
+    display_name     TEXT    NOT NULL,
+    display_name_key TEXT    NOT NULL,
+    external_id      TEXT    NULL,
+    incomplete       BOOLEAN NOT NULL DEFAULT false,
+    created_at       BIGINT  NOT NULL,
+    updated_at       BIGINT  NOT NULL
+);
+CREATE UNIQUE INDEX console_groups_external_idx ON console_groups (issuer, external_id)
+    WHERE external_id IS NOT NULL;
+CREATE UNIQUE INDEX console_groups_name_idx ON console_groups (issuer, display_name_key)
+    WHERE external_id IS NULL;
+CREATE TABLE console_group_members (
+    group_id   TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    PRIMARY KEY (group_id, account_id)
+);
+CREATE INDEX console_group_members_account_idx ON console_group_members (account_id);
+CREATE TABLE console_scim_state (
+    id               BIGINT PRIMARY KEY CHECK (id = 1),
+    change_counter   BIGINT NOT NULL DEFAULT 0 CHECK (change_counter >= 0),
+    unknown_change   BIGINT NOT NULL DEFAULT 0 CHECK (unknown_change >= 0),
+    issuer           TEXT   NULL,
+    client_id        TEXT   NULL,
+    join_claim       TEXT   NULL,
+    unknown_accounts TEXT   NULL CHECK (unknown_accounts IN ('refuse', 'allow')),
+    CHECK ((issuer IS NULL) = (client_id IS NULL)
+        AND (issuer IS NULL) = (join_claim IS NULL)
+        AND (issuer IS NULL) = (unknown_accounts IS NULL))
+);";
+
+/// Version 23: the delegated token keys (ADR-0041 section 2), as SQLite's version 23. One new
 /// table, empty, which no server writes yet.
 ///
 /// `delegated_keys` holds the certificate of each delegated token key, one row per
@@ -1695,7 +1752,7 @@ REVOKE ALL ON FUNCTION encryption_shred(TEXT) FROM PUBLIC;
 ///
 /// The platform scope is set first (the rule of version 13); no other table is read or
 /// changed.
-const V22: &str = concat!(
+const V23: &str = concat!(
     r#"
 SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);
 CREATE TABLE delegated_keys (
@@ -2003,16 +2060,31 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         sql: V21,
     },
     Migration {
+        version: 22,
+        description: "accounts and groups of console operators (ADR-0045): `console_accounts`, \
+                      `console_groups`, `console_group_members` and `console_scim_state`, \
+                      platform tables with no `tenant` column, empty; `console_logins` gets \
+                      `started_at_change` (0 for a sign-in in progress), `console_sessions` \
+                      gets `external_id` and `client_id` (null for a session made before); no \
+                      row is rewritten",
+        // A build of version 21 makes console sessions without looking at `console_accounts`, so
+        // one that took the lease over would let a blocked person in. Its start-up check of the
+        // login's privileges would also refuse the grants on the new tables, but only at its
+        // start; marking the step incompatible makes the refusal plain (`SchemaTooNew`).
+        compatible_from: 22,
+        sql: V22,
+    },
+    Migration {
         version: crate::delegated_keys::DELEGATED_KEYS_SCHEMA,
         description: "delegated token keys (ADR-0041 section 2): `delegated_keys`, empty, with \
                       row-level security and the index `delegated_keys_in_force_idx`; a row is \
                       kept as written but for `withdrawn_at`, which is set once, and is never \
                       deleted (`delegated_keys_guard`); no other table is read or changed",
-        // The start-up check of a build of version 21 refuses a login with grants it does not
+        // The start-up check of a build of version 22 refuses a login with grants it does not
         // know, and the runtime role gets those of the new table; marking the step
         // incompatible makes the refusal plain (`SchemaTooNew`).
         compatible_from: crate::delegated_keys::DELEGATED_KEYS_SCHEMA,
-        sql: V22,
+        sql: V23,
     },
 ];
 
@@ -2046,6 +2118,10 @@ pub(super) const RUNTIME_TABLES: &[&str] = &[
     "lease_prune_runs",
     "console_logins",
     "console_sessions",
+    "console_accounts",
+    "console_groups",
+    "console_group_members",
+    "console_scim_state",
 ];
 
 pub(super) fn key_hex() -> Result<String, AuditError> {
@@ -2520,7 +2596,7 @@ pub(super) fn tenant_tables_at(version: u32) -> Vec<&'static str> {
         14 => super::TENANT_TABLES_14.to_vec(),
         15 | 16 => super::TENANT_TABLES_15.to_vec(),
         17..=20 => super::TENANT_TABLES_17.to_vec(),
-        21 => super::TENANT_TABLES_21.to_vec(),
+        21 | 22 => super::TENANT_TABLES_21.to_vec(),
         _ => super::TENANT_TABLES.to_vec(),
     }
 }
@@ -2685,7 +2761,7 @@ fn guards_at(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
         add(V21_GUARDS, V21);
     }
     if version >= crate::delegated_keys::DELEGATED_KEYS_SCHEMA {
-        add(DELEGATION_GUARDS, V22);
+        add(DELEGATION_GUARDS, V23);
     }
     all
 }
@@ -3244,6 +3320,16 @@ mod tests {
         }
     }
 
+    /// A build of version 21 does not run on version 22, where it would let a person sign in
+    /// whose account is blocked: it refuses the schema (`SchemaTooNew`), at open and at a
+    /// takeover. This build runs on it.
+    #[test]
+    fn a_build_of_version_21_does_not_run_on_version_22() {
+        let step = MIGRATIONS.iter().find(|m| m.version == 22).unwrap();
+        assert!(!runs_on(21, step.version, step.compatible_from));
+        assert!(runs_on(22, step.version, step.compatible_from));
+    }
+
     /// Version 11 adds the column to the tables SQLite's migration 11 adds it to, and to
     /// `lease_sessions`, whose key both rebuild with it; each with a constant default, which
     /// Postgres adds without rewriting the table (ADR-0039 fact 2).
@@ -3508,6 +3594,8 @@ mod tests {
         );
         assert_eq!(tenant_tables_at(20), super::super::TENANT_TABLES_17);
         assert_eq!(tenant_tables_at(21), super::super::TENANT_TABLES_21);
+        assert_eq!(tenant_tables_at(22), super::super::TENANT_TABLES_21);
+        assert_eq!(tenant_tables_at(23), super::super::TENANT_TABLES);
         let guards = guards_at(21);
         for (name, _) in V21_GUARDS {
             let found: Vec<_> = guards.iter().filter(|(n, _, _)| n == name).collect();
@@ -3541,12 +3629,12 @@ mod tests {
             "CREATE POLICY tenant_rows ON delegated_keys AS PERMISSIVE FOR ALL TO PUBLIC ",
             "CREATE POLICY platform_read ON delegated_keys AS PERMISSIVE FOR SELECT TO PUBLIC ",
         ] {
-            assert_eq!(V22.matches(line).count(), 1, "{line}");
+            assert_eq!(V23.matches(line).count(), 1, "{line}");
         }
-        assert_eq!(V22.matches("CREATE TABLE").count(), 1);
-        assert_eq!(V22.matches("ENABLE ROW LEVEL SECURITY").count(), 1);
-        assert_eq!(V22.matches("CREATE POLICY").count(), 2);
-        let first = V22.lines().find(|l| !l.trim().is_empty()).unwrap();
+        assert_eq!(V23.matches("CREATE TABLE").count(), 1);
+        assert_eq!(V23.matches("ENABLE ROW LEVEL SECURITY").count(), 1);
+        assert_eq!(V23.matches("CREATE POLICY").count(), 2);
+        let first = V23.lines().find(|l| !l.trim().is_empty()).unwrap();
         assert_eq!(
             first,
             "SELECT pg_catalog.set_config('attenuo.scope', 'platform', true);"
@@ -3563,11 +3651,11 @@ mod tests {
         };
         assert_eq!(
             guard(at),
-            Some(("delegated_keys_guard", "delegated_keys", V22))
+            Some(("delegated_keys_guard", "delegated_keys", V23))
         );
         assert_eq!(guard(before), None);
-        assert!(function_body(V22, "delegated_keys_guard", "s").is_some());
-        assert!(function_search_path(V22, "delegated_keys_guard", "s").is_some());
+        assert!(function_body(V23, "delegated_keys_guard", "s").is_some());
+        assert!(function_search_path(V23, "delegated_keys_guard", "s").is_some());
         let triggers = |v| {
             expected_triggers(v)
                 .iter()

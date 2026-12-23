@@ -19,15 +19,16 @@ use attenuo_audit::tenant_import::{
     codes, complete_import, import_in_facts, import_progress, import_record, imports_named,
     tenant_import, ImportPoint, ImportProgress, ImportRecord, TenantImport, TenantImportError,
     TenantImportMarker, TenantImportReport, TenantImportTarget, IMPORT_TOOL,
-    TENANT_IMPORT_MISMATCH, TENANT_IMPORT_PENDING, TENANT_IMPORT_UNRECORDED,
+    TENANT_IMPORT_MISMATCH, TENANT_IMPORT_PENDING, TENANT_IMPORT_UNJUDGED,
+    TENANT_IMPORT_UNRECORDED,
 };
 use attenuo_audit::{
     canonical_record_json, entry_hash_from_json, Approval, ApprovalMethod, ApprovalState,
     ApprovalStore, Approver, AuditError, AuditExportCursors, AuditLog, AuditRetention, AuditSink,
     AuditStore, ChainImport, ChainOptions, Checkpoint, CheckpointTrust, ExportSinkSpec,
-    ExportStart, Fence, HopLimit, LeaseRegistry, NewNotice, NoticeOutbox, PostgresAudit,
-    PostgresConfig, PruneLimits, ReplayStore, RunLabel, RunLimits, RunState, SqliteAudit,
-    SqliteLeaseStore, WriterFence, TENANCY_READER_VERSION,
+    ExportStart, Fence, HopLimit, LeaseRegistry, NewNotice, NoticeOutbox, PasswordSource,
+    PostgresAudit, PostgresConfig, PostgresLeaseStore, PruneLimits, ReplayStore, RunLabel,
+    RunLimits, RunState, SqliteAudit, SqliteLeaseStore, WriterFence, TENANCY_READER_VERSION,
 };
 use attenuo_core::fingerprint::{Fingerprint, FingerprintKind};
 use attenuo_core::windows::window_charges;
@@ -38,7 +39,7 @@ use attenuo_token::Issuer;
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 
-use crate::audit::{issuer, jwks_of, keys, now, prune_record};
+use crate::audit::{issuer, jwks_of, keys, keys_of, now, prune_record};
 use crate::common::{chain, record, user};
 use crate::import::{file_digest, Target};
 use crate::import_chains::{enabled_store, hack, options, Keys};
@@ -371,8 +372,13 @@ impl Side {
             "UPDATE audit_meta SET value = '{}' WHERE key = 'tenant_import:{tenant}'",
             marker.to_text()
         );
+        self.hack(&sql);
+    }
+
+    /// Run `sql` behind the store's back, its guards off.
+    fn hack(&self, sql: &str) {
         match self {
-            Self::Sqlite(p) => crate::import_chains::hack(p, &sql),
+            Self::Sqlite(p) => crate::import_chains::hack(p, sql),
             Self::Postgres(t, _) => t
                 .batch(&format!(
                     "BEGIN; SET LOCAL session_replication_role = replica; {sql}; COMMIT"
@@ -634,7 +640,7 @@ fn a_pruned_single_tenant_store_becomes_a_tenant_and_verifies_under_its_key() {
             assert!(!r.ok, "{}: {r:?}", side.name());
         }
         assert!(matches!(
-            import_progress(&*store, &g).unwrap(),
+            import_progress(&*store, &g, None).unwrap(),
             ImportProgress::Pending {
                 tenant_done: false,
                 platform_done: false,
@@ -1213,6 +1219,43 @@ fn a_source_that_served_tenants_is_refused() {
     }
 }
 
+/// A source with a row of customer-held encryption keys is refused, before a value of it is
+/// copied: its values can be sealed under keys the target does not have.
+#[test]
+fn a_source_with_encryption_keys_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let key = crate::import_chains::changed(
+        &source,
+        "key.db",
+        "INSERT INTO encryption_keys (tenant, dek_id, purpose, kek_backend, kek_ref, \
+         kek_version, wrapped, commitment, state, created_at) VALUES ('default', 'd1', \
+         'dek', 'file', 'r', 1, x'00', printf('%064d', 0), 'active', \
+         '2026-01-01T00:00:00Z')",
+    );
+    let sealed = crate::import_chains::changed(
+        &source,
+        "sealed.db",
+        "INSERT INTO encryption_state (tenant, values_sealed_at) \
+         VALUES ('default', '2026-01-01T00:00:00Z')",
+    );
+    for side in sides("a_source_with_encryption_keys_is_refused", dir.path(), &k) {
+        let before = side.state();
+        for (file, table) in [(&key, "encryption_keys"), (&sealed, "encryption_state")] {
+            let why = refused_clean(
+                &side,
+                &before,
+                file,
+                tenant_import(side.target(), &ask("gamma", file, &[&src_key])),
+                "encryption",
+            );
+            assert!(why.contains(table), "{why}");
+        }
+    }
+}
+
 /// The keys given must name every key that signed a retained checkpoint or anchor, and hold
 /// public keys only; the chain must verify under them.
 #[test]
@@ -1478,9 +1521,9 @@ fn a_tenant_with_an_import_marker_is_held_until_both_import_records_exist() {
                 Ok(())
             }
         };
-        assert!(complete_import(&*store, &g, now(), &mut stop).is_err());
+        assert!(complete_import(&*store, &g, None, now(), &mut stop).is_err());
         assert!(matches!(
-            import_progress(&*store, &g).unwrap(),
+            import_progress(&*store, &g, None).unwrap(),
             ImportProgress::Pending {
                 tenant_done: true,
                 platform_done: false,
@@ -1488,7 +1531,7 @@ fn a_tenant_with_an_import_marker_is_held_until_both_import_records_exist() {
             }
         ));
         let mut go = |_: ImportPoint| Ok(());
-        let done = complete_import(&*store, &g, now(), &mut go).unwrap();
+        let done = complete_import(&*store, &g, None, now(), &mut go).unwrap();
         assert_eq!(done, ImportProgress::Done(Box::new(marker.clone())));
         // Done: nothing more is written.
         let platform_head = store
@@ -1496,7 +1539,7 @@ fn a_tenant_with_an_import_marker_is_held_until_both_import_records_exist() {
             .unwrap()
             .unwrap()
             .seq;
-        complete_import(&*store, &g, now(), &mut go).unwrap();
+        complete_import(&*store, &g, None, now(), &mut go).unwrap();
         assert_eq!(
             store
                 .chain_head(&TenantId::platform())
@@ -1519,6 +1562,52 @@ fn a_tenant_with_an_import_marker_is_held_until_both_import_records_exist() {
             .unwrap();
         assert_eq!(twin.record.tool, IMPORT_TOOL);
         assert_eq!(twin.record.originating_subject, marker.subject());
+    }
+}
+
+/// The records of an import take no place of the tenants' share of the writer: they are written
+/// while another tenant holds the whole share, and with a cap for a chain that has none yet.
+/// Any other record of the tenant's is refused then.
+#[test]
+fn an_imports_records_are_written_while_the_writers_share_is_full() {
+    const TEST: &str = "an_imports_records_are_written_while_the_writers_share_is_full";
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    for side in sides(TEST, dir.path(), &k) {
+        let marker = imported(tenant_import(
+            side.target(),
+            &ask("gamma", &source, &[&src_key]),
+        ));
+        let store = side.open(&k);
+        let g = tenant("gamma");
+        store
+            .chain_set_signer(&g, Some(issuer().detached_signer()))
+            .unwrap();
+        store
+            .chain_set_signer(&TenantId::platform(), Some(k.platform.detached_signer()))
+            .unwrap();
+        let shares = store.chain_shares();
+        shares.set_default_cap(1);
+        shares.set_tenants_total(1);
+        let other = attenuo_audit::ChainRef::of(&tenant("acme"));
+        let held = shares.hold(&other, false).unwrap().expect("a place");
+        let done = complete_import(&*store, &g, None, now(), &mut |_| Ok(())).unwrap();
+        assert_eq!(
+            done,
+            ImportProgress::Done(Box::new(marker)),
+            "{}",
+            side.name()
+        );
+        let refused = store.chain_append(&g, record(2000), PLAIN);
+        assert!(
+            matches!(refused, Err(AuditError::Overloaded(_))),
+            "{}: {refused:?}",
+            side.name()
+        );
+        drop(held);
+        store.chain_append(&g, record(2000), PLAIN).unwrap();
     }
 }
 
@@ -1558,7 +1647,7 @@ fn a_first_own_record_other_than_the_import_record_is_refused() {
         }
         assert_eq!(store.chain_head(&g).unwrap().unwrap().seq, 13);
         // The refused record left nothing in the way.
-        let done = complete_import(&*store, &g, now(), &mut |_| Ok(())).unwrap();
+        let done = complete_import(&*store, &g, None, now(), &mut |_| Ok(())).unwrap();
         assert_eq!(done, ImportProgress::Done(Box::new(marker.clone())));
         let twins = || {
             store
@@ -1586,8 +1675,8 @@ fn a_first_own_record_other_than_the_import_record_is_refused() {
         };
         side.rewrite_marker("gamma", &changed);
         for result in [
-            import_progress(&*store, &g),
-            complete_import(&*store, &g, now(), &mut |_| Ok(())),
+            import_progress(&*store, &g, None),
+            complete_import(&*store, &g, None, now(), &mut |_| Ok(())),
         ] {
             match result {
                 Err(AuditError::Tenancy { code, .. }) => {
@@ -1700,7 +1789,7 @@ fn an_imported_chain_needs_the_tenants_key_to_be_served() {
             .chain_set_signer(&TenantId::platform(), Some(k.platform.detached_signer()))
             .unwrap();
         let mut go = |_: ImportPoint| Ok(());
-        complete_import(&*store, &g, now(), &mut go).unwrap();
+        complete_import(&*store, &g, None, now(), &mut go).unwrap();
         let next = store.chain_append(&g, record(2000), PLAIN).unwrap();
         assert_eq!(next.seq, 15);
         assert_eq!(next.record.tenant.as_deref(), Some("gamma"));
@@ -1751,12 +1840,12 @@ fn an_import_without_its_marker_or_chain_is_refused() {
         store
             .chain_import(&planted, &section, &keys(&src_key))
             .unwrap();
-        match import_progress(&*store, &planted) {
+        match import_progress(&*store, &planted, None) {
             Err(AuditError::Tenancy { code, .. }) => assert_eq!(code, TENANT_IMPORT_UNRECORDED),
             other => panic!("expected unrecorded, got {other:?}"),
         }
         assert_eq!(
-            import_progress(&*store, &tenant("acme")).unwrap(),
+            import_progress(&*store, &tenant("acme"), None).unwrap(),
             ImportProgress::NotImported
         );
         drop(store);
@@ -1764,7 +1853,7 @@ fn an_import_without_its_marker_or_chain_is_refused() {
             "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:acme', '{\"state\":\"done\"}')",
         );
         let store = side.open(&k);
-        match import_progress(&*store, &tenant("acme")) {
+        match import_progress(&*store, &tenant("acme"), None) {
             Err(AuditError::Tenancy { code, .. }) => assert_eq!(code, TENANT_IMPORT_MISMATCH),
             other => panic!("expected a mismatch, got {other:?}"),
         }
@@ -1951,16 +2040,252 @@ fn an_import_record_pruned_with_later_rows_reads_as_written() {
         "no-cursor.db",
         "DELETE FROM audit_export_cursors",
     );
-    let sq = dir.path().join("pruned-target");
-    std::fs::create_dir_all(&sq).unwrap();
-    let side = Side::Sqlite(enabled_store(&sq, &k));
+    for side in sides(
+        "an_import_record_pruned_with_later_rows_reads_as_written",
+        dir.path(),
+        &k,
+    ) {
+        let marker = imported(tenant_import(
+            side.target(),
+            &ask("gamma", &source, &[&src_key]),
+        ));
+        let store = side.open(&k);
+        let g = tenant("gamma");
+        let own = issuer();
+        let trust =
+            CheckpointTrust::of_keys(&keys(&own)).with_source_keys(&marker.source_keys().unwrap());
+        store.chain_apply_trust(&g, trust).unwrap();
+        store
+            .chain_set_signer(&g, Some(own.detached_signer()))
+            .unwrap();
+        store
+            .chain_set_signer(&TenantId::platform(), Some(k.platform.detached_signer()))
+            .unwrap();
+        complete_import(
+            &*store,
+            &g,
+            None,
+            crate::common::t0() + Duration::days(1),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        // Records 15 to 18, signed at 16 and at 18.
+        for i in 0..4 {
+            store.chain_append(&g, record(2000 + i), PLAIN).unwrap();
+            if i % 2 == 1 {
+                store.chain_checkpoint_signed(&g, now()).unwrap();
+            }
+        }
+        let retention = store.chain_retention(&g).unwrap();
+        let limits = PruneLimits {
+            min_age: Duration::days(90),
+            sink: None,
+            now: now(),
+        };
+        retention
+            .prune_through_expecting(16, None, &Default::default(), &limits, &prune_record)
+            .unwrap();
+        while !retention.prune_step(100).unwrap().done {}
+        drop(retention);
+        let first = store.chain_range(&g, 14, 1).unwrap();
+        assert!(first.first().is_some_and(|e| e.seq > 14), "{first:?}");
+        let own_keys = CheckpointTrust::of_keys(&keys(&own));
+        assert_eq!(
+            import_progress(&*store, &g, Some(&own_keys)).unwrap(),
+            ImportProgress::Done(Box::new(marker))
+        );
+        // The anchor counts under the keys given, not under those in force on the chain: under
+        // a key that did not sign it (the tenant's files lost the one that did), it covers
+        // nothing. With no key at hand nothing is said of the rows.
+        let other = CheckpointTrust::of_keys(&keys(&issuer()));
+        missing(&*store, &other, side.name());
+        match import_progress(&*store, &g, None) {
+            Err(AuditError::Tenancy { code, .. }) => {
+                assert_eq!(code, TENANT_IMPORT_UNJUDGED, "{}", side.name());
+            }
+            other => panic!("{}: judged with no key: {other:?}", side.name()),
+        }
+        // The same rows without the anchor that says they were pruned.
+        side.hack("DELETE FROM tenant_audit_anchors WHERE tenant = 'gamma' AND through_seq >= 14");
+        missing(&*store, &own_keys, side.name());
+    }
+}
+
+/// `gamma`'s import reads as one that does not agree with its marker.
+#[track_caller]
+fn missing(store: &dyn AuditStore, own: &CheckpointTrust, at: &str) {
+    match import_progress(store, &tenant("gamma"), Some(own)) {
+        Err(AuditError::Tenancy { code, detail }) => {
+            assert_eq!(code, TENANT_IMPORT_MISMATCH, "{at}: {detail}");
+            assert!(
+                detail.contains("no prune anchor that verifies"),
+                "{at}: {detail}"
+            );
+        }
+        other => panic!("{at}: a missing import record read as {other:?}"),
+    }
+}
+
+/// A `tenant.import` record that is gone while a later row of the chain is kept is missing, not
+/// pruned: no anchor covers its place. The anchor the source's own prune left, below the
+/// import, does not count.
+#[test]
+fn an_import_record_missing_with_no_anchor_does_not_agree() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    for side in sides(
+        "an_import_record_missing_with_no_anchor_does_not_agree",
+        dir.path(),
+        &k,
+    ) {
+        let marker = imported(tenant_import(
+            side.target(),
+            &ask("gamma", &source, &[&src_key]),
+        ));
+        let anchors = "SELECT count(*) FROM tenant_audit_anchors WHERE tenant = 'gamma'";
+        assert!(side.int(anchors) > 0, "the source was pruned");
+        let store = side.open(&k);
+        let g = tenant("gamma");
+        let own = issuer();
+        let trust =
+            CheckpointTrust::of_keys(&keys(&own)).with_source_keys(&marker.source_keys().unwrap());
+        store.chain_apply_trust(&g, trust).unwrap();
+        store
+            .chain_set_signer(&g, Some(own.detached_signer()))
+            .unwrap();
+        store
+            .chain_set_signer(&TenantId::platform(), Some(k.platform.detached_signer()))
+            .unwrap();
+        complete_import(&*store, &g, None, now(), &mut |_| Ok(())).unwrap();
+        store.chain_append(&g, record(2000), PLAIN).unwrap();
+        assert_eq!(
+            import_progress(&*store, &g, None).unwrap(),
+            ImportProgress::Done(Box::new(marker.clone()))
+        );
+        side.hack(&format!(
+            "DELETE FROM tenant_audit WHERE tenant = 'gamma' AND seq = {}",
+            marker.source_head_seq + 1
+        ));
+        let own_keys = CheckpointTrust::of_keys(&keys(&own));
+        missing(&*store, &own_keys, side.name());
+        // An anchor nobody signed, planted over its place, says nothing more: the source's own
+        // anchors, which do verify, end below it.
+        store.chain_append(&g, record(2001), PLAIN).unwrap();
+        side.hack(&planted_anchor(15, 16, &own.key_id()));
+        missing(&*store, &own_keys, side.name());
+    }
+}
+
+/// An anchor of `gamma`'s chain through `through` with its prune record at `prune_seq`, naming
+/// the key `kid`, with a signature nobody made.
+fn planted_anchor(through: u64, prune_seq: u64, kid: &str) -> String {
+    let hash = |seq: u64| {
+        format!("(SELECT entry_hash FROM tenant_audit WHERE tenant = 'gamma' AND seq = {seq})")
+    };
+    format!(
+        "INSERT INTO tenant_audit_anchors (tenant, through_seq, through_hash, prune_seq, \
+         prune_entry_hash, previous_through_seq, archive_sha256, at, kid, signature, state, \
+         shipped_at) SELECT 'gamma', {through}, {}, {prune_seq}, {}, max(through_seq), NULL, \
+         '2026-01-01T00:00:00Z', '{kid}', '{}', 'deleting', NULL \
+         FROM tenant_audit_anchors WHERE tenant = 'gamma'",
+        hash(through),
+        hash(prune_seq),
+        "A".repeat(86)
+    )
+}
+
+/// A checkpoint of `gamma`'s chain at `seq`, naming the key `kid`, with a signature nobody made.
+fn planted_checkpoint(seq: u64, kid: &str) -> String {
+    format!(
+        "INSERT INTO tenant_checkpoints (tenant, seq, head_hash, at, kid, signature) \
+         SELECT 'gamma', {seq}, entry_hash, '2026-01-01T00:00:00Z', '{kid}', '{}' \
+         FROM tenant_audit WHERE tenant = 'gamma' AND seq = {seq}",
+        "A".repeat(86)
+    )
+}
+
+/// A row of `gamma`'s own section at `seq` on `prev`, hashed right: what a login with the
+/// INSERT grant can build.
+fn forged_own_row(seq: u64, prev: &str, n: usize) -> String {
+    let mut r = record(n);
+    r.tenant = Some("gamma".into());
+    let json = canonical_record_json(&r).replace('\'', "''");
+    format!(
+        "INSERT INTO tenant_audit (tenant, seq, prev_hash, entry_hash, record_id, at, decision, \
+         reason, originating_subject, agents, chain_depth, chain_digest, leases, server, tool, \
+         arguments_digest, session_id, policy_ids, record_json, kind, chain_id, epoch) \
+         SELECT 'gamma', {seq}, x.p, audit_entry_hash({seq}, x.p, x.j), x.j::json ->> 'id', \
+         x.j::json ->> 'at', x.j::json ->> 'decision', x.j::json ->> 'reason', \
+         x.j::json ->> 'originating_subject', x.j::json ->> 'agents', \
+         (x.j::json ->> 'chain_depth')::bigint, x.j::json ->> 'chain_digest', \
+         x.j::json ->> 'leases', x.j::json ->> 'server', x.j::json ->> 'tool', \
+         x.j::json ->> 'arguments_digest', x.j::json ->> 'session_id', \
+         x.j::json ->> 'policy_ids', x.j, coalesce(x.j::json ->> 'kind', 'decision'), \
+         x.j::json ->> 'chain_id', (SELECT epoch FROM cluster_epoch WHERE id = 1) \
+         FROM (SELECT ({prev})::text AS p, '{json}'::text AS j) x"
+    )
+}
+
+/// The head of `gamma`'s chain moved to `seq` with the hash `hash` (an SQL expression).
+fn forged_head(seq: u64, hash: &str) -> String {
+    format!(
+        "UPDATE tenant_audit_heads SET seq = {seq}, entry_hash = {hash}, \
+         epoch = (SELECT epoch FROM cluster_epoch WHERE id = 1) WHERE tenant = 'gamma'"
+    )
+}
+
+/// A login with the runtime role alone, on the store of a target.
+struct Runtime {
+    login: String,
+    secret: String,
+    config: PostgresConfig,
+}
+
+impl Runtime {
+    fn new(base: &PostgresConfig, target: &Target, dir: &Path) -> Self {
+        let (login, secret) = (crate::fresh("rt"), crate::fresh("pw"));
+        let file = dir.join("pw");
+        crate::write_secret(&file, &format!("{secret}\n"));
+        let mut config = target.config.clone();
+        config.url = crate::replace_user(&base.url, &login);
+        config.password = PasswordSource::File(file);
+        Self {
+            login,
+            secret,
+            config,
+        }
+    }
+
+    /// Run `steps` as the login, in one transaction. The login exists only meanwhile.
+    fn write(&self, side: &Side, steps: &[String]) {
+        side.exec(&format!(
+            "CREATE ROLE {} LOGIN PASSWORD '{}' IN ROLE attenuo_runtime",
+            self.login, self.secret
+        ));
+        let wrote = PostgresLeaseStore::open(&self.config, &Fence::new())
+            .and_then(|rt| rt.execute_batch(&format!("BEGIN; {}; COMMIT", steps.join("; "))));
+        side.exec(&format!("DROP ROLE {}", self.login));
+        wrote.unwrap();
+    }
+}
+
+/// `gamma` imported into `side` with its two records, under a key of its own, and `more` own
+/// records after them. Answers the store, the key and the marker.
+fn gamma_with_records(
+    side: &Side,
+    k: &Keys,
+    source: &Path,
+    src_key: &Issuer,
+    more: usize,
+) -> (Box<dyn AuditStore>, Issuer, TenantImportMarker) {
     let marker = imported(tenant_import(
         side.target(),
-        &ask("gamma", &source, &[&src_key]),
+        &ask("gamma", source, &[src_key]),
     ));
-    let store = side.open(&k);
-    let g = tenant("gamma");
-    let own = issuer();
+    let store = side.open(k);
+    let (g, own) = (tenant("gamma"), issuer());
     let trust =
         CheckpointTrust::of_keys(&keys(&own)).with_source_keys(&marker.source_keys().unwrap());
     store.chain_apply_trust(&g, trust).unwrap();
@@ -1970,35 +2295,286 @@ fn an_import_record_pruned_with_later_rows_reads_as_written() {
     store
         .chain_set_signer(&TenantId::platform(), Some(k.platform.detached_signer()))
         .unwrap();
-    complete_import(
-        &*store,
-        &g,
-        crate::common::t0() + Duration::days(1),
-        &mut |_| Ok(()),
-    )
-    .unwrap();
-    // Records 15 to 18, signed at 16 and at 18.
-    for i in 0..4 {
+    let at = crate::common::t0() + Duration::days(1);
+    complete_import(&*store, &g, None, at, &mut |_| Ok(())).unwrap();
+    for i in 0..more {
         store.chain_append(&g, record(2000 + i), PLAIN).unwrap();
-        if i % 2 == 1 {
-            store.chain_checkpoint_signed(&g, now()).unwrap();
-        }
     }
-    let retention = store.chain_retention(&g).unwrap();
+    (store, own, marker)
+}
+
+/// A prune of `gamma`'s chain through `through`, its anchor stored and nothing deleted.
+fn stored_prune(store: &dyn AuditStore, through: u64) {
     let limits = PruneLimits {
         min_age: Duration::days(90),
         sink: None,
         now: now(),
     };
-    retention
-        .prune_through_expecting(16, None, &Default::default(), &limits, &prune_record)
+    store
+        .chain_retention(&tenant("gamma"))
+        .unwrap()
+        .prune_through_expecting(through, None, &Default::default(), &limits, &prune_record)
         .unwrap();
+}
+
+/// `gamma`'s import does not agree under `own` for the newest anchor over its record, through
+/// `through`. The error names the key the anchor names, `kid`, and says what ends the hold:
+/// that key put back, when `own` lacks it; no key, when `own` has it.
+#[track_caller]
+fn newest_unverified(
+    store: &dyn AuditStore,
+    own: &CheckpointTrust,
+    (through, kid): (u64, &str),
+    at: &str,
+) {
+    match import_progress(store, &tenant("gamma"), Some(own)) {
+        Err(AuditError::Tenancy { code, detail }) => {
+            assert_eq!(code, TENANT_IMPORT_MISMATCH, "{at}: {detail}");
+            let said = format!("the newest prune anchor over the `tenant.import` record of tenant `gamma`, through seq {through}, does not verify");
+            assert!(detail.contains(&said), "{at}: {detail}");
+            assert!(detail.contains(&format!("{kid:?}")), "{at}: {detail}");
+            let known = own.kids().any(|k| k == kid);
+            let put_back = "put that key back among the tenant's retired keys";
+            let planted = "is not one this key signed";
+            let section = "docs/design/tenancy-enable-and-import.md, section 4.2";
+            assert_eq!(detail.contains(put_back), !known, "{at}: {detail}");
+            assert_eq!(detail.contains(planted), known, "{at}: {detail}");
+            assert_eq!(detail.contains(section), known, "{at}: {detail}");
+        }
+        other => panic!("{at}: an anchor no key verifies read as {other:?}"),
+    }
+}
+
+/// The newest anchor stored over an import record must verify under the keys the tenant is
+/// about to get, from the moment it is stored: while its prune has deleted nothing, and also
+/// when an older anchor over the record verifies. With no key at hand this is not asked.
+#[test]
+fn the_newest_anchor_over_an_import_record_must_verify() {
+    const TEST: &str = "the_newest_anchor_over_an_import_record_must_verify";
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = crate::import_chains::changed(
+        &single(dir.path(), "single.db", &src_key),
+        "no-cursor.db",
+        "DELETE FROM audit_export_cursors",
+    );
+    for side in sides(TEST, dir.path(), &k) {
+        let (store, old, marker) = gamma_with_records(&side, &k, &source, &src_key, 2);
+        let g = tenant("gamma");
+        let done = ImportProgress::Done(Box::new(marker.clone()));
+        let under = |i: &[&Issuer]| CheckpointTrust::of_keys(&keys_of(i));
+        let next = issuer();
+        // The anchors the source left are below the record: nothing is asked of them.
+        let read = |own: Option<&CheckpointTrust>| import_progress(&*store, &g, own).unwrap();
+        assert_eq!(read(Some(&under(&[&next]))), done, "{}", side.name());
+
+        let first = store.chain_checkpoint_signed(&g, now()).unwrap().seq;
+        stored_prune(&*store, first);
+        let row = "SELECT count(*) FROM tenant_audit WHERE tenant = 'gamma' AND seq = 14";
+        assert_eq!(side.int(row), 1, "nothing is deleted yet");
+        assert_eq!(read(Some(&under(&[&old]))), done, "{}", side.name());
+        assert_eq!(read(None), done, "{}: no key at hand", side.name());
+        let named = (first, &*old.key_id());
+        newest_unverified(&*store, &under(&[&next]), named, side.name());
+        // Asked under no keys, the store names the newest anchor whoever signed it.
+        let nobody = CheckpointTrust::default();
+        let newest = |twin| store.import_rows(&g, 14, twin, Some(&nobody)).unwrap();
+        assert_eq!(
+            newest(marker.platform_record_id).unverified_anchor,
+            Some(attenuo_audit::UnverifiedAnchor {
+                through_seq: first,
+                kid: old.key_id(),
+            }),
+            "{}",
+            side.name()
+        );
+        // The same anchor with another signature: the key it names is there, and did not make
+        // it.
+        let signature = |to: &str| {
+            side.hack(&format!(
+                "UPDATE tenant_audit_anchors SET signature = {to} \
+                 WHERE tenant = 'gamma' AND through_seq = {first}"
+            ));
+        };
+        let signed = side.text(&format!(
+            "SELECT signature FROM tenant_audit_anchors \
+             WHERE tenant = 'gamma' AND through_seq = {first}"
+        ));
+        signature(&format!("'{}'", "A".repeat(86)));
+        newest_unverified(&*store, &under(&[&old]), named, side.name());
+        newest_unverified(&*store, &under(&[&next]), named, side.name());
+        signature(&format!("'{signed}'"));
+        let retention = store.chain_retention(&g).unwrap();
+        while !retention.prune_step(100).unwrap().done {}
+        drop(retention);
+        assert_eq!(read(Some(&under(&[&old]))), done, "{}", side.name());
+
+        // A second prune, signed with the next key: the first anchor, which the old key
+        // verifies, does not stand for it.
+        let both = under(&[&next, &old]).with_source_keys(&marker.source_keys().unwrap());
+        store.chain_apply_trust(&g, both).unwrap();
+        store
+            .chain_set_signer(&g, Some(next.detached_signer()))
+            .unwrap();
+        for i in 0..2 {
+            store.chain_append(&g, record(2100 + i), PLAIN).unwrap();
+        }
+        let second = store.chain_checkpoint_signed(&g, now()).unwrap().seq;
+        stored_prune(&*store, second);
+        let named = (second, &*next.key_id());
+        newest_unverified(&*store, &under(&[&old]), named, side.name());
+        for own in [under(&[&next]), under(&[&next, &old])] {
+            assert_eq!(read(Some(&own)), done, "{}", side.name());
+        }
+        let retention = store.chain_retention(&g).unwrap();
+        while !retention.prune_step(100).unwrap().done {}
+        missing(&*store, &under(&[&old]), side.name());
+        match import_progress(&*store, &g, Some(&under(&[&old]))) {
+            Err(AuditError::Tenancy { detail, .. }) => {
+                assert!(
+                    detail.contains(&format!("{:?}", next.key_id())),
+                    "the key to put back is named: {detail}"
+                );
+            }
+            other => panic!("{}: {other:?}", side.name()),
+        }
+        assert_eq!(read(Some(&under(&[&next]))), done, "{}", side.name());
+    }
+}
+
+/// How many anchors that name a trusted key and do not verify a read passes over on Postgres
+/// before it gives up (`ANCHOR_SCAN_MAX`).
+const PASSED_OVER: u64 = 256;
+
+/// A login with the runtime role can plant anchors that name the tenant's key above the one
+/// that key signed. The read that asks what a set of keys vouches for passes over 256 of them
+/// and finds the older anchor; with one more it gives up and says so, and that says nothing of
+/// the import: it is not judged as one that does not agree.
+#[test]
+fn a_scan_of_planted_anchors_gives_up_past_its_limit() {
+    const TEST: &str = "a_scan_of_planted_anchors_gives_up_past_its_limit";
+    let Some(config) = crate::base(TEST) else {
+        return;
+    };
+    // Before the schema is made: its migrations grant to the roles that are there.
+    if !crate::audit::roles_ready(TEST, &config) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = crate::import_chains::changed(
+        &single(dir.path(), "single.db", &src_key),
+        "no-cursor.db",
+        "DELETE FROM audit_export_cursors",
+    );
+    let target = postgres_target(&config, dir.path(), &k);
+    let runtime = Runtime::new(&config, &target, dir.path());
+    let side = Side::Postgres(Box::new(target), std::cell::OnceCell::new());
+    let (store, own, _) = gamma_with_records(&side, &k, &source, &src_key, 2);
+    let g = tenant("gamma");
+    let signed = store.chain_checkpoint_signed(&g, now()).unwrap().seq;
+    stored_prune(&*store, signed);
+    let retention = store.chain_retention(&g).unwrap();
     while !retention.prune_step(100).unwrap().done {}
     drop(retention);
+    let trust = CheckpointTrust::of_keys(&keys(&own));
+    let through = || store.pruned_through_under(&g, &trust);
+    assert_eq!(through().unwrap(), Some(signed));
+    // As the schema asks, each planted anchor names the head of the chain as its prune's record
+    // and ends at a row with a checkpoint: the row before, which the login wrote too. The first
+    // row it writes has no such row before it, and no anchor.
+    let head = store.chain_head(&g).unwrap().unwrap().seq;
+    let plant = |from: u64, n: u64| {
+        let hash_at = |seq: u64| {
+            format!("(SELECT entry_hash FROM tenant_audit WHERE tenant = 'gamma' AND seq = {seq})")
+        };
+        let mut steps = vec!["SET LOCAL attenuo.tenant = 'gamma'".to_owned()];
+        for s in from..from + n {
+            steps.push(forged_own_row(s, &hash_at(s - 1), 3000 + s as usize));
+            steps.push(forged_head(s, &hash_at(s)));
+            if s > head + 1 {
+                steps.push(planted_anchor(s - 1, s, &own.key_id()));
+            }
+            steps.push(planted_checkpoint(s, &own.key_id()));
+        }
+        runtime.write(&side, &steps);
+    };
+
+    plant(head + 1, PASSED_OVER + 1);
+    assert_eq!(through().unwrap(), Some(signed), "the older one is found");
+    let newest = head + PASSED_OVER;
+    newest_unverified(&*store, &trust, (newest, &own.key_id()), "at the limit");
+
+    plant(newest + 2, 1);
+    for (what, e) in [
+        ("the read", through().unwrap_err()),
+        (
+            "the import",
+            import_progress(&*store, &g, Some(&trust)).unwrap_err(),
+        ),
+    ] {
+        assert!(matches!(e, AuditError::Storage(_)), "{what}: {e:?}");
+        assert!(
+            e.to_string().contains("more than 256 prune anchor rows"),
+            "{what}: {e}"
+        );
+    }
+}
+
+/// A login with the runtime role alone writes `gamma`'s own section without its import record,
+/// in one transaction and through every guard of the schema: the head moved past the record's
+/// place, two later rows, a checkpoint and a prune anchor over that place. It can sign
+/// neither, so the import does not agree: the missing record does not read as pruned.
+#[test]
+fn an_import_record_left_out_under_an_anchor_nobody_signed_does_not_agree() {
+    const TEST: &str = "an_import_record_left_out_under_an_anchor_nobody_signed_does_not_agree";
+    let Some(config) = crate::base(TEST) else {
+        return;
+    };
+    // Before the schema is made: its migrations grant to the roles that are there.
+    if !crate::audit::roles_ready(TEST, &config) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let target = postgres_target(&config, dir.path(), &k);
+    let runtime = Runtime::new(&config, &target, dir.path());
+    let side = Side::Postgres(Box::new(target), std::cell::OnceCell::new());
+    let marker = imported(tenant_import(
+        side.target(),
+        &ask("gamma", &source, &[&src_key]),
+    ));
+    let store = side.open(&k);
+    let (g, own) = (tenant("gamma"), issuer());
+    let own_keys = CheckpointTrust::of_keys(&keys(&own));
+    assert_eq!(marker.source_head_seq, 13);
+    assert_eq!(store.chain_head(&g).unwrap().unwrap().seq, 13);
+    let hash_at = |seq: u64| {
+        format!("(SELECT entry_hash FROM tenant_audit WHERE tenant = 'gamma' AND seq = {seq})")
+    };
+    let gap = format!("'{}'", "ab".repeat(32));
+    let steps = [
+        "SET LOCAL attenuo.tenant = 'gamma'".to_owned(),
+        forged_head(14, &gap),
+        forged_own_row(15, &gap, 2100),
+        forged_head(15, &hash_at(15)),
+        planted_checkpoint(15, &own.key_id()),
+        forged_own_row(16, &hash_at(15), 2101),
+        forged_head(16, &hash_at(16)),
+        planted_anchor(15, 16, &own.key_id()),
+    ];
+    runtime.write(&side, &steps);
+    assert_eq!(store.chain_head(&g).unwrap().unwrap().seq, 16);
     let first = store.chain_range(&g, 14, 1).unwrap();
-    assert!(first.first().is_some_and(|e| e.seq > 14), "{first:?}");
-    assert_eq!(
-        import_progress(&*store, &g).unwrap(),
-        ImportProgress::Done(Box::new(marker))
-    );
+    assert_eq!(first[0].seq, 15, "no row at the record's place");
+    missing(&*store, &own_keys, side.name());
+    // The step that would write the record and give the tenant its keys refuses it too.
+    match complete_import(&*store, &g, Some(&own_keys), now(), &mut |_| Ok(())) {
+        Err(AuditError::Tenancy { code, .. }) => assert_eq!(code, TENANT_IMPORT_MISMATCH),
+        other => panic!("a chain with no import record was finished: {other:?}"),
+    }
 }

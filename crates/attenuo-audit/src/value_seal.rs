@@ -2,10 +2,10 @@
 //! a store needs to write, read and look up the values of its tables that hold content or an
 //! identity.
 //!
-//! **Not reachable yet.** No store uses this module: `[encryption]` is refused at start until
-//! plan PR 7. This is the first of three parts: the interfaces, the read rules and the one
-//! codec of each table. The lease store and the outbox use them next, then the console's
-//! sessions.
+//! **Not reachable yet.** No operator can turn this on: `[encryption]` is refused at start
+//! until plan PR 7, and only the tests give a store its sealing. The lease store and the
+//! outbox use this module (see `sealed_rows`), and so do the console's sessions (see
+//! `sealed_console`).
 //!
 //! # Interfaces
 //!
@@ -61,9 +61,12 @@
 //! - A tag column is clear only when its carrier is. A tag is checked against the value the
 //!   carrier opens to, made again under the index key the carrier names.
 //!
-//! With no sealer, `approvals.arguments` is told apart by its row's `call_hash`: the server
-//! computes that column, so a hash beside it means the arguments are clear, whatever they look
-//! like. They are the one cell whose whole text a caller chooses.
+//! `approvals.arguments` is the one cell whose whole text a caller chooses, so its form says
+//! nothing. With no sealer, and with one while the tenant's values are not all sealed yet, it is
+//! told apart by its row's `call_hash`: a value there that does not have the form of a tag means the
+//! arguments are clear, whatever they look like, also a whole envelope. The server computes that
+//! column, and clear rows are read in that time anyway, so whoever writes the table gains
+//! nothing by it. Once every value is sealed the rules above hold for this cell too.
 //!
 //! [`ValueWriter`] refuses to store any other clear value that these rules would refuse to
 //! read, so a value that looks like an envelope fails its own write and not a later read.
@@ -290,6 +293,12 @@ pub const SEALED_COLUMNS: [SealedColumn; 16] = [
     CLAIMS,
     SESSION_SUBJECT,
 ];
+
+/// What the views of a revoked lease show in place of its reason while the key the reason is
+/// sealed under cannot be used: the lease is shown as revoked all the same
+/// ([`LeaseTree`](crate::LeaseTree)). It is for people. An operator can give this very text as a
+/// reason, so nothing may decide on it.
+pub const REASON_KEY_UNAVAILABLE: &str = "the reason is sealed and its key cannot be used now";
 
 /// [`AuditError::Sealing`] of kind `Refused` for `column`: `why` says what is wrong and never
 /// holds content.
@@ -589,6 +598,11 @@ impl<'a> ValueWriter<'a> {
     /// refused.
     pub fn new(tenant: &'a str, ready: Option<&'a dyn ReadySealer>) -> Self {
         Self { tenant, ready }
+    }
+
+    /// The tenant whose rows it writes.
+    pub(crate) fn tenant(&self) -> &'a str {
+        self.tenant
     }
 
     /// Whether it seals.
@@ -931,9 +945,10 @@ impl<'a> ValueReader<'a> {
     /// a store or chain fault.
     pub fn approval(&self, id: &str, cells: &ApprovalCells) -> Result<ApprovalContent, AuditError> {
         let stored = cells.arguments.as_bytes();
-        let opened = if self.sealer.is_none() {
-            // The row's hash says what the arguments are; a tag there means they are sealed.
-            clear_beside_clear(&CALL_HASH, &cells.call_hash)?;
+        // The row's hash says what the arguments are, while clear rows are read: a tag there
+        // means that they are sealed, and a hash that they are clear, whatever they look like.
+        let by_hash = self.sealer.is_none() || (!self.values_sealed && !is_tag(&cells.call_hash));
+        let opened = if by_hash {
             Opened::Clear(stored)
         } else {
             self.open(&ARGUMENTS, id, stored)?
@@ -1057,6 +1072,22 @@ impl<'a> ValueReader<'a> {
     pub fn revoke_reason(&self, lease: &str, stored: &str) -> Result<String, AuditError> {
         self.open(&REVOKE_REASON, lease, stored.as_bytes())?
             .text(&REVOKE_REASON)
+    }
+
+    /// The reason `stored` when it is clear, or `None` for an envelope. No key is used.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Sealing`] when the text may not be read, whatever the keys are.
+    pub(crate) fn clear_revoke_reason(&self, stored: &str) -> Result<Option<String>, AuditError> {
+        let sealer = self.sealer.is_some();
+        let form = stored_form(
+            &REVOKE_REASON,
+            stored.as_bytes(),
+            sealer,
+            self.values_sealed,
+        )?;
+        Ok((form == StoredForm::Clear).then(|| stored.to_owned()))
     }
 
     /// The content of the console session whose id has the digest `id_sha256`.

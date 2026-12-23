@@ -254,13 +254,23 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         apply: v21_customer_keys,
     },
     Migration {
+        version: 22,
+        description: "accounts and groups of console operators (ADR-0045): `console_accounts`, \
+                      `console_groups`, `console_group_members` and `console_scim_state`, \
+                      platform tables with no `tenant` column, empty; `console_logins` gets \
+                      `started_at_change` (0 for a sign-in in progress), `console_sessions` \
+                      gets `external_id` and `client_id` (null for a session made before); no \
+                      row is rewritten",
+        apply: v22_console_accounts,
+    },
+    Migration {
         version: crate::delegated_keys::DELEGATED_KEYS_SCHEMA,
         description: "delegated token keys (ADR-0041 section 2): `delegated_keys`, empty, one \
                       row per key of a tenant with the certificate of the authority, and the \
                       index `delegated_keys_in_force_idx`; triggers keep a row as it was \
                       written but for `withdrawn_at`, which is set once, and refuse a \
                       delete; no other table is read or written",
-        apply: v22_delegated_keys,
+        apply: v23_delegated_keys,
     },
 ];
 
@@ -1218,6 +1228,13 @@ fn v21_customer_keys(conn: &Connection) -> Result<(), AuditError> {
     Ok(())
 }
 
+/// Migration 22: the accounts and groups of console operators (see [`crate::console_accounts`]).
+/// `console_scim_state` stays empty: no row reads as zeros and no settings.
+fn v22_console_accounts(conn: &Connection) -> Result<(), AuditError> {
+    conn.execute_batch(super::console_accounts::CONSOLE_ACCOUNTS_SCHEMA)?;
+    Ok(())
+}
+
 /// The check of a column that holds an RFC 3339 time, as [`ENCRYPTION_SCHEMA`] writes it out for
 /// each of its times.
 macro_rules! rfc3339_check {
@@ -1354,7 +1371,7 @@ END;
 
 /// The migration of the delegated token keys (ADR-0041 section 2), as Postgres's of the same
 /// version: [`DELEGATED_KEYS_TABLE`], empty. No server writes it yet.
-fn v22_delegated_keys(conn: &Connection) -> Result<(), AuditError> {
+fn v23_delegated_keys(conn: &Connection) -> Result<(), AuditError> {
     conn.execute_batch(DELEGATED_KEYS_TABLE)?;
     Ok(())
 }
@@ -1413,13 +1430,39 @@ macro_rules! undo_delegated_keys {
     };
 }
 
-/// Tests only (`testing` feature): SQL that takes a current file back to version 21, before
+/// The SQL of [`undo_console_accounts_sql`].
+#[cfg(any(test, feature = "testing"))]
+macro_rules! undo_console_accounts {
+    () => {
+        concat!(
+            undo_delegated_keys!(),
+            "DROP TABLE console_scim_state; DROP TABLE console_group_members; \
+             DROP TABLE console_groups; DROP TABLE console_accounts; \
+             DROP INDEX console_sessions_account_idx; \
+             ALTER TABLE console_sessions DROP COLUMN client_id; \
+             ALTER TABLE console_sessions DROP COLUMN external_id; \
+             ALTER TABLE console_logins DROP COLUMN started_at_change; "
+        )
+    };
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to version 22, before
 /// the migration of the delegated token keys: its table dropped, with its index and triggers.
 /// The other `undo_` SQL of this module, which go back further, do this first.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub fn undo_delegated_keys_sql() -> &'static str {
     undo_delegated_keys!()
+}
+
+/// Tests only (`testing` feature): SQL that takes a current file back to version 21, before
+/// migration 22 (after [`undo_delegated_keys_sql`]): the account and group tables dropped with
+/// their rows, and the columns it added to the console tables. The other `undo_` SQL of this
+/// module, which go back further, do this first.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn undo_console_accounts_sql() -> &'static str {
+    undo_console_accounts!()
 }
 
 /// The SQL of [`undo_customer_keys_sql`] but for the export cursor tables: the encryption
@@ -1505,7 +1548,7 @@ macro_rules! undo_tenant_cursors_wrapped {
 macro_rules! undo_customer_keys {
     () => {
         concat!(
-            undo_delegated_keys!(),
+            undo_console_accounts!(),
             undo_customer_keys_tables!(),
             " ",
             undo_audit_cursors_wrapped!(),
@@ -1516,7 +1559,7 @@ macro_rules! undo_customer_keys {
 }
 
 /// Tests only (`testing` feature): SQL that takes a current file back to version 20, before
-/// migration 21 (after [`undo_delegated_keys_sql`]): the encryption tables dropped,
+/// migration 21 (after [`undo_console_accounts_sql`]): the encryption tables dropped,
 /// `entry_hash_sealed` deleted, the record id indexes made again not unique, and the export
 /// cursor tables made again without `blind_key_wrapped`, their rows copied (it fails on a
 /// cursor whose blind key is wrapped).
@@ -1899,7 +1942,9 @@ pub fn undo_tenant_column(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(concat!(
         "DROP TABLE IF EXISTS chain_meta; DROP TABLE IF EXISTS tenant_audit; \
          DROP TABLE IF EXISTS tenant_checkpoints; DROP TABLE IF EXISTS tenant_audit_anchors; ",
-        "DROP TABLE IF EXISTS console_logins; DROP TABLE IF EXISTS console_sessions;"
+        "DROP TABLE IF EXISTS console_logins; DROP TABLE IF EXISTS console_sessions; \
+         DROP TABLE IF EXISTS console_accounts; DROP TABLE IF EXISTS console_groups; \
+         DROP TABLE IF EXISTS console_group_members; DROP TABLE IF EXISTS console_scim_state;"
     ))?;
     // The index of migration 11 holds the column, so it goes first and comes back after.
     conn.execute_batch("DROP INDEX IF EXISTS run_spans_seq_idx;")?;

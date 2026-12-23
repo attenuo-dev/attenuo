@@ -8,8 +8,8 @@ State of `main` on 2026-12-22, just after 0.6.0. The answers come from reading t
 | --- | --- | --- |
 | [Built, with a condition the ADR sets for itself](#built-with-a-condition-the-adr-sets-for-itself) | 0034, 0035, 0036 | 3 |
 | [Built as an experimental feature](#built-as-an-experimental-feature) | 0042 | 1 |
-| [Partly built](#partly-built) | 0037, 0039, 0040 | 3 |
-| [Not built](#not-built) | 0041, 0043 to 0047 | 6 |
+| [Partly built](#partly-built) | 0037, 0039, 0040, 0046 | 4 |
+| [Not built](#not-built) | 0041, 0043 to 0045, 0047 | 5 |
 
 The 20 ADRs that were built in full (0013, 0014, 0016 to 0033) were accepted on 2026-12-22 and are no longer listed.
 
@@ -36,6 +36,7 @@ The code is complete, but each of these ADRs says that facts written from memory
 | [0037](0037-postgres-and-high-availability.md) | Postgres and high availability | `[store] backend = "postgres"` with one leader and hot standbys, since 0.3.0, marked experimental. | The fork acknowledgement (`audit.fork_ack`, step 4 of the rollback recovery) and part of the fault suite ([plan](../design/postgres-ha-plan.md)). The error code `store_conflict` does not exist: the retry it follows does. It has not run on a managed Postgres. |
 | [0039](0039-multi-tenancy-and-console-sso.md) | Multi-tenancy and console SSO | Console sign-in through OIDC, since 0.3.0, marked experimental. | Tenancy cannot be turned on: the server refuses `[tenancy] enabled = true`. So no running server can have tenants, and `attenuo tenant import` is refused too. The [plan](../design/multi-tenancy-plan.md) and its [part on enabling and importing](../design/tenancy-enable-and-import.md) say which steps are merged. For console sign-in, `client_key_path` is refused as not supported yet. |
 | [0040](0040-customer-held-encryption-keys.md) | Customer-held encryption keys | Nothing an operator can use. | The server refuses a config with an `[encryption]` section, so it seals no stored data. Groundwork is merged; the [plan](../design/byok-plan.md) says which steps. |
+| [0046](0046-per-user-upstream-credentials.md) | Per-user upstream credentials | The first step, experimental and not in a release yet: a token exchanged at a broker the company runs, for each user, on a server without tenants ([guide](../guides/per-user-credentials.md)). Run with a local Keycloak. | Brokers of tenants, and the second step, a sign-in the user does once. The [plan](../design/per-user-credentials-plan.md) says which steps are done. |
 
 ## Not built
 
@@ -44,8 +45,7 @@ The code is complete, but each of these ADRs says that facts written from memory
 | [0041](0041-cloud-kms-and-hsm-signers.md) | Cloud KMS and HSM signers | An operator cannot use a cloud KMS or an HSM: there is no `[issuer.aws_kms]` or `[issuer.gcp_kms]` section. The [plan](../design/kms-signer-plan.md) says which steps are merged. The ADR asks for a probe and a measurement before it is accepted. |
 | [0043](0043-removing-a-tenants-data.md) | Removing a tenant's data | Design only. The owner's answers were recorded on 2026-12-22. It waits for tenancy to be on. The [plan](../design/tenant-removal-plan.md) has the steps. |
 | [0044](0044-usage-counts-per-tenant.md) | Usage counts per tenant | Design only. The owner's answers were recorded on 2026-12-22. It waits until tenancy is on and a hosted version or a user needs the counts. The [plan](../design/usage-counts-plan.md) has the steps. |
-| [0045](0045-saml-and-scim-for-console-operators.md) | SAML and SCIM for console operators | The [bridge guide](../guides/console-saml-bridge.md) is written, with a test script. No code. The owner's answers were recorded on 2026-12-22. The SCIM endpoint is to be built next. The [plan](../design/saml-scim-plan.md) has the steps. |
-| [0046](0046-per-user-upstream-credentials.md) | Per-user upstream credentials | Nothing an operator can use. The proxy can ask a source for a credential for each request, but no configuration sets one. An upstream can have one shared credential (ADR-0030), not one per user. The [plan](../design/per-user-credentials-plan.md) has the steps. |
+| [0045](0045-saml-and-scim-for-console-operators.md) | SAML and SCIM for console operators | The [bridge guide](../guides/console-saml-bridge.md) is written, with a test script. The owner's answers were recorded on 2026-12-22. The store part of the SCIM endpoint is built (plan PR 2): the accounts and groups, and the check of the account at a sign-in and a step-up. Nothing uses it yet: there is no config key, no login rule in the server and no endpoint. The [plan](../design/saml-scim-plan.md) has the steps. |
 | [0047](0047-tokens-signed-with-es256.md) | Tokens signed with ES256 | Design only. attenuo signs and verifies its tokens with Ed25519. It comes after the other steps of the [KMS plan](../design/kms-signer-plan.md). |
 
 ## Keeping this page

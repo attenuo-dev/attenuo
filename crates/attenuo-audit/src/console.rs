@@ -15,6 +15,14 @@
 //! What it does hold in clear: who signed in (issuer, subject, the name shown, the claims the
 //! role mappings read, `acr`), when, and the address key of each sign-in in progress.
 //!
+//! **On an encrypted platform** (ADR-0040 section 6) the name shown and the claims of a session
+//! are sealed with the platform's keys and its subject is a keyed tag; the issuer, `acr`, the
+//! role and the times stay clear. A session is opened outside the transaction of its call, and
+//! the transaction uses it only when its row did not change since. So every use of a session
+//! needs its key, and fails as [`AuditError::Sealing`] when the key cannot be had or a stored
+//! value does not open: that session is refused, and not deleted. A session is deleted by its
+//! id, and one that ended is found, with no key.
+//!
 //! **Bounds, in the statement that writes.** Each call is one transaction, and every bound is
 //! checked in it, with the server's clock passed in ([`ConsoleLimits`]):
 //!
@@ -37,14 +45,19 @@
 //!   [`max_sessions`](ConsoleLimits::max_sessions) (and then changes nothing).
 //! - [`console_finish_sign_in`](ConsoleSessionStore::console_finish_sign_in) is the create of a
 //!   callback: it deletes the taken sign-in and makes the session in one transaction, and
-//!   makes none when the taken sign-in is gone (a revocation deleted it).
+//!   makes none when the taken sign-in is gone (a revocation deleted it). With an
+//!   [`AccountRule`] it looks at the account in the same transaction (see
+//!   [`crate::console_accounts`]), and makes none for an account that may not sign in, or that
+//!   was signed out after the sign-in started. The sign-in holds the change counter of its
+//!   start for that (`started_at_change`), so no clock is compared.
 //! - [`console_touch_session`](ConsoleSessionStore::console_touch_session) deletes a session
 //!   that ended and answers `None`.
 //! - [`console_step_up_session`](ConsoleSessionStore::console_step_up_session) deletes the
 //!   taken sign-in, then raises the `auth_time` of one live session and puts in the claims and
 //!   role of the step-up's ID token, and only when the issuer and subject given are the
 //!   session's own: the account check and the write are one transaction, so a step-up can
-//!   never raise another account's session. Claims that map to no role delete the session.
+//!   never raise another account's session. Claims that map to no role delete the session, and
+//!   so does an account that the [`AccountRule`] refuses.
 //!   It answers what it replaced, and
 //!   [`console_undo_step_up`](ConsoleSessionStore::console_undo_step_up) puts that back while
 //!   the session still holds what the step-up wrote: the server raises first and writes the
@@ -55,7 +68,15 @@
 //!   each request (there is no cache), so a revoked session is refused everywhere from the next
 //!   request on, and a callback that took its sign-in before the revocation finds it gone when
 //!   it comes to make its session: of a revocation and a callback, either the callback made its
-//!   session first and the revocation deletes it, or the callback makes none.
+//!   session first and the revocation deletes it, or the callback makes none. On an encrypted
+//!   platform the account's rows can be under several index keys: the platform's keys are read
+//!   again after the transaction, and another transaction follows when a new one is there, so
+//!   a session stored under it does not stay.
+//! - [`console_revoke_all`](ConsoleSessionStore::console_revoke_all) does the same for every
+//!   account, and marks every group [`incomplete`](crate::ConsoleGroup::incomplete).
+//! - [`console_apply_join_settings`](ConsoleSessionStore::console_apply_join_settings) does what
+//!   `console_revoke_all` does when the settings that tie a sign-in to an account are not the
+//!   stored ones, and stores them.
 //!
 //! **The clock.** A session has ended at `now` when `now` is at or past its absolute end, when
 //! it was last seen [`idle_seconds`](ConsoleLimits::idle_seconds) ago or more, or when it was
@@ -68,13 +89,20 @@
 //! **Postgres.** Every write goes through the leader fence, like the other writes of the
 //! store, and every read is a fenced read: a node that does not lead neither reads nor changes
 //! a session. A create and a put take one advisory lock each (`console_sessions`,
-//! `console_logins`), so the caps hold under concurrent sign-ins on every connection.
+//! `console_logins`), so the caps hold under concurrent sign-ins on every connection. Every
+//! write of an account or a group takes `console_sessions` too, and so does a step-up with an
+//! [`AccountRule`]: a change of an account and a sign-in of the same person never overlap. The
+//! order of the locks is in `postgres/console.rs`.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde_json::{Map, Value};
 
+use crate::console_accounts::{
+    check_rule, AccountRows, AccountRule, JoinSettings, MemoryAccounts, MemoryRows, RuleRefusal,
+    Text,
+};
 use crate::error::AuditError;
 
 /// The key a taken sign-in is kept under: the SHA-256 of a fixed label and the sign-in's
@@ -143,6 +171,12 @@ pub struct ConsoleSession {
     pub last_seen: i64,
     /// Unix seconds; the session ends then however it is used.
     pub expires_at: i64,
+    /// The `external_id` of the account the session belongs to, when the sign-in was checked
+    /// against one ([`AccountRule`]).
+    pub external_id: Option<String>,
+    /// The client id the session was made with at the provider. `None` for a session made
+    /// before schema version 22.
+    pub client_id: Option<String>,
 }
 
 /// The bounds a call enforces, given by the caller on each call.
@@ -168,9 +202,20 @@ pub struct ConsoleLimits {
 impl ConsoleLimits {
     /// Whether `s` has ended at `now` (see the [module docs](self)).
     pub fn session_ended(&self, s: &ConsoleSession, now: i64) -> bool {
-        now >= s.expires_at
-            || now.saturating_sub(s.last_seen) >= self.idle_seconds
-            || s.last_seen > now.saturating_add(self.clock_step_seconds)
+        self.ended(s.last_seen, s.expires_at, now)
+    }
+
+    /// [`session_ended`](Self::session_ended) for a session last seen at `last_seen` whose
+    /// absolute end is `expires_at`.
+    pub(crate) fn ended(&self, last_seen: i64, expires_at: i64, now: i64) -> bool {
+        now >= expires_at
+            || now.saturating_sub(last_seen) >= self.idle_seconds
+            || last_seen > now.saturating_add(self.clock_step_seconds)
+    }
+
+    /// Whether a session last seen at `last_seen` is to be marked as seen at `now`.
+    pub(crate) fn touch_due(&self, last_seen: i64, now: i64) -> bool {
+        now.saturating_sub(last_seen) >= self.touch_every_seconds
     }
 
     /// Whether `l` can still be completed at `now`.
@@ -215,6 +260,15 @@ pub enum SessionPut {
     /// revocation deleted every sign-in in progress, or it ended and was pruned). Nothing was
     /// changed.
     SignInGone,
+    /// Only with an [`AccountRule`]: the person has no account, and the rule refuses that, or no
+    /// account can have the `external_id`. The taken sign-in is used up; nothing else was
+    /// changed. The next two are the same in that.
+    AccountUnknown,
+    /// Only with an [`AccountRule`]: the account is inactive, deleted or held.
+    AccountInactive,
+    /// Only with an [`AccountRule`]: the account was signed out after this sign-in started. A
+    /// new sign-in gets the claims in force now.
+    SignInAgain,
 }
 
 /// What [`ConsoleSessionStore::console_step_up_session`] did.
@@ -227,8 +281,8 @@ pub enum StepUp {
         /// What the step-up replaced, and the `auth_time` it wrote.
         undo: StepUpUndo,
     },
-    /// The session is live but belongs to another account (issuer or subject differ): nothing
-    /// was changed.
+    /// The session is live but belongs to another account (the issuer or the subject differ, or
+    /// the `external_id` of the [`AccountRule`]): nothing was changed.
     OtherAccount,
     /// No live session has that key (unknown, revoked, logged out or ended; an ended one is
     /// deleted).
@@ -239,6 +293,12 @@ pub enum StepUp {
     /// The taken sign-in is gone (a revocation deleted every sign-in in progress): nothing was
     /// changed.
     SignInGone,
+    /// Only with an [`AccountRule`]: the person has no account, and the rule refuses that, or no
+    /// account can have the `external_id`. The session was deleted.
+    AccountUnknown,
+    /// Only with an [`AccountRule`]: the account is inactive, deleted or held. The session was
+    /// deleted.
+    AccountInactive,
 }
 
 /// What a step-up replaced in a session ([`StepUp::Raised`]), and the `auth_time` it wrote: what
@@ -283,10 +343,12 @@ pub struct StepUpRequest<'a> {
     pub grant: Option<(&'a Map<String, Value>, &'a str)>,
 }
 
-/// What [`ConsoleSessionStore::console_revoke_subject`] deleted.
+/// What [`ConsoleSessionStore::console_revoke_subject`],
+/// [`console_revoke_all`](ConsoleSessionStore::console_revoke_all) or
+/// [`console_apply_join_settings`](ConsoleSessionStore::console_apply_join_settings) deleted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConsoleRevoke {
-    /// The account's sessions that were live.
+    /// The sessions that were live: the account's, or everyone's.
     pub sessions: usize,
     /// Sign-ins in progress (every account's).
     pub sign_ins: usize,
@@ -308,12 +370,17 @@ pub struct ConsolePrune {
 /// Every method fails on a store fault: [`AuditError::Poisoned`] when a writer panicked
 /// holding the store's lock, [`AuditError::Database`] when a query or the commit fails,
 /// [`AuditError::Serde`] when the stored claims cannot be read back, and on Postgres
-/// [`AuditError::LeaderFenced`] or [`AuditError::NotLeader`] on a node that does not lead. A
-/// fault changes nothing, and the caller must treat it as a refusal.
+/// [`AuditError::LeaderFenced`] or [`AuditError::NotLeader`] on a node that does not lead. On an
+/// encrypted platform also [`AuditError::Sealing`], when a key cannot be had or a stored value
+/// does not open, and [`AuditError::Storage`] when a session kept changing while it was opened.
+/// A fault changes nothing, except as
+/// [`console_revoke_subject`](Self::console_revoke_subject) says, and the caller must treat it
+/// as a refusal.
 pub trait ConsoleSessionStore: Send + Sync {
     /// Keep `login` until it is taken or ends, making room from the sign-ins not yet taken as
     /// the [module docs](self) say ([`LoginPut::Kept`]); when only taken sign-ins are left at
-    /// the cap, keep nothing ([`LoginPut::Full`]).
+    /// the cap, keep nothing ([`LoginPut::Full`]). The change counter of this moment is stored
+    /// with it, for [`console_finish_sign_in`](Self::console_finish_sign_in).
     ///
     /// # Errors
     ///
@@ -362,6 +429,16 @@ pub trait ConsoleSessionStore: Send + Sync {
     /// the taken sign-in is gone, [`SessionPut::SignInGone`] and nothing changed; at the total
     /// cap, [`SessionPut::Full`] and nothing changed (the taken sign-in stays).
     ///
+    /// With a `rule`, the account of `session.issuer` with the rule's `external_id` is checked
+    /// in the same transaction, after the taken sign-in was deleted: no account under
+    /// [`UnknownAccounts::Refuse`](crate::UnknownAccounts::Refuse), or an `external_id` that
+    /// cannot be stored ([`MAX_ACCOUNT_TEXT_BYTES`](crate::MAX_ACCOUNT_TEXT_BYTES)), is
+    /// [`SessionPut::AccountUnknown`], one that is not
+    /// [`usable`](crate::ConsoleAccount::usable) is [`SessionPut::AccountInactive`], and one
+    /// that was signed out after the sign-in started is [`SessionPut::SignInAgain`] (a person
+    /// without an account: when everyone was). The session is kept with the rule's
+    /// `external_id`, whatever `session` says, and without a rule as `session` has it.
+    ///
     /// # Errors
     ///
     /// A store fault (see [`ConsoleSessionStore`]); an `id_sha256` already stored.
@@ -369,6 +446,7 @@ pub trait ConsoleSessionStore: Send + Sync {
         &self,
         login_state: &[u8; 32],
         session: &ConsoleSession,
+        rule: Option<&AccountRule<'_>>,
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<SessionPut, AuditError>;
@@ -417,6 +495,13 @@ pub trait ConsoleSessionStore: Send + Sync {
     /// `up.grant` is `None` ([`StepUp::NoRole`]). A session of another account is left as it
     /// was ([`StepUp::OtherAccount`]); a session that ended is deleted ([`StepUp::Gone`]).
     ///
+    /// With a `rule`, a session with another `external_id` than the rule's belongs to another
+    /// account, and the account is checked as at a sign-in: when it is refused, the session is
+    /// deleted ([`StepUp::AccountUnknown`], [`StepUp::AccountInactive`]). A rule whose
+    /// `external_id` cannot be stored
+    /// ([`MAX_ACCOUNT_TEXT_BYTES`](crate::MAX_ACCOUNT_TEXT_BYTES)) names no account at all, so it
+    /// is an unknown one.
+    ///
     /// # Errors
     ///
     /// A store fault (see [`ConsoleSessionStore`]).
@@ -425,6 +510,7 @@ pub trait ConsoleSessionStore: Send + Sync {
         id_sha256: &[u8; 32],
         login_state: &[u8; 32],
         up: &StepUpRequest<'_>,
+        rule: Option<&AccountRule<'_>>,
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<StepUp, AuditError>;
@@ -434,11 +520,13 @@ pub trait ConsoleSessionStore: Send + Sync {
     /// while the session still holds what that step-up wrote (`undo.raised_auth_time`,
     /// `up.acr` and `up.grant`'s claims and role). Leaves `last_seen` as it is. Whether it was
     /// put back: `false` when the session is gone or was changed since (a later step-up, say),
-    /// and then nothing changed. With no `up.grant`, `false`.
+    /// and then nothing changed. With no `up.grant`, `false`. After `false` the caller must end
+    /// the session, as after an error.
     ///
     /// # Errors
     ///
-    /// A store fault (see [`ConsoleSessionStore`]).
+    /// A store fault (see [`ConsoleSessionStore`]). The session may then still hold what the
+    /// step-up wrote, so the caller must end it.
     fn console_undo_step_up(
         &self,
         id_sha256: &[u8; 32],
@@ -448,11 +536,15 @@ pub trait ConsoleSessionStore: Send + Sync {
 
     /// Delete every sign-in in progress, pending or taken, then every session of the account
     /// `issuer` and `subject`, ended or not, in one transaction; how many sign-ins and how
-    /// many of the account's live sessions (at `now`) were deleted.
+    /// many of the account's live sessions (at `now`) were deleted. On an encrypted platform a
+    /// further such transaction follows for each index key made meanwhile, and the counts are of
+    /// them all.
     ///
     /// # Errors
     ///
-    /// A store fault (see [`ConsoleSessionStore`]).
+    /// A store fault (see [`ConsoleSessionStore`]). On an encrypted platform a fault after the
+    /// first transaction leaves what it deleted deleted; it is logged with how many, and other
+    /// sessions of the account may be live, so the caller has to try again.
     fn console_revoke_subject(
         &self,
         issuer: &str,
@@ -460,6 +552,34 @@ pub trait ConsoleSessionStore: Send + Sync {
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<ConsoleRevoke, AuditError>;
+
+    /// Delete every sign-in in progress, mark every group
+    /// [`incomplete`](crate::ConsoleGroup::incomplete), and delete every session, in one
+    /// transaction; how many sign-ins and how many live sessions (at `now`) were deleted.
+    ///
+    /// # Errors
+    ///
+    /// A store fault (see [`ConsoleSessionStore`]).
+    fn console_revoke_all(
+        &self,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<ConsoleRevoke, AuditError>;
+
+    /// The join settings in force, `None` when accounts are not used. When they are the stored
+    /// ones, `None` and nothing changed. When they are not, everything
+    /// [`console_revoke_all`](Self::console_revoke_all) deletes is deleted, every group is
+    /// marked, and they are stored, in one transaction. The accounts and the groups stay.
+    ///
+    /// # Errors
+    ///
+    /// A store fault (see [`ConsoleSessionStore`]).
+    fn console_apply_join_settings(
+        &self,
+        settings: Option<&JoinSettings>,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<Option<ConsoleRevoke>, AuditError>;
 
     /// How many sessions are live at `now`.
     ///
@@ -482,8 +602,9 @@ pub trait ConsoleSessionStore: Send + Sync {
     ) -> Result<ConsolePrune, AuditError>;
 }
 
-/// The in-memory sign-ins and sessions of [`MemoryLeaseStore`](crate::MemoryLeaseStore): lost
-/// with the process, the same answers as the SQL stores.
+/// The in-memory sign-ins, sessions, accounts and groups of
+/// [`MemoryLeaseStore`](crate::MemoryLeaseStore): lost with the process, the same answers as the
+/// SQL stores.
 #[derive(Debug, Default)]
 pub(crate) struct MemoryConsole {
     inner: Mutex<MemoryConsoleInner>,
@@ -491,8 +612,16 @@ pub(crate) struct MemoryConsole {
 
 #[derive(Debug, Default)]
 struct MemoryConsoleInner {
-    logins: HashMap<[u8; 32], ConsoleLogin>,
+    logins: HashMap<[u8; 32], StoredLogin>,
     sessions: HashMap<[u8; 32], ConsoleSession>,
+    accounts: MemoryAccounts,
+}
+
+/// A sign-in in progress and the change counter when it started.
+#[derive(Debug, Clone)]
+struct StoredLogin {
+    login: ConsoleLogin,
+    started_at_change: i64,
 }
 
 /// The least recently used first: by `last_seen`, then `created_at`, then the key, as the SQL
@@ -521,15 +650,15 @@ impl MemoryConsole {
         }
         // Worked out on a copy, so that a refusal changes nothing, as the SQL stores roll back.
         let mut logins = inner.logins.clone();
-        logins.retain(|_, l| limits.login_live(l, now));
+        logins.retain(|_, l| limits.login_live(&l.login, now));
         let mut displaced = 0;
         // The client's own oldest first, down to one less than its share. A taken sign-in has
         // the address key `TAKEN_CLIENT`, so it is never the client's.
         loop {
             let mut mine: Vec<(i64, [u8; 32])> = logins
                 .iter()
-                .filter(|(_, l)| l.client == login.client)
-                .map(|(k, l)| (l.created_at, *k))
+                .filter(|(_, l)| l.login.client == login.client)
+                .map(|(k, l)| (l.login.created_at, *k))
                 .collect();
             if mine.len() < limits.max_pending_logins_per_client.max(1) {
                 break;
@@ -541,7 +670,11 @@ impl MemoryConsole {
         // Then, when full, the oldest not yet taken of the client that holds the most of them.
         while logins.len() >= limits.max_pending_logins.max(1) {
             let mut per: HashMap<&str, (usize, i64)> = HashMap::new();
-            for l in logins.values().filter(|l| l.client != TAKEN_CLIENT) {
+            for l in logins
+                .values()
+                .map(|l| &l.login)
+                .filter(|l| l.client != TAKEN_CLIENT)
+            {
                 let e = per.entry(l.client.as_str()).or_insert((0, i64::MAX));
                 e.0 += 1;
                 e.1 = e.1.min(l.created_at);
@@ -561,15 +694,21 @@ impl MemoryConsole {
             };
             let oldest = logins
                 .iter()
-                .filter(|(_, l)| l.client == heaviest)
-                .map(|(k, l)| (l.created_at, *k))
+                .filter(|(_, l)| l.login.client == heaviest)
+                .map(|(k, l)| (l.login.created_at, *k))
                 .min()
                 .expect("the client holds a sign-in")
                 .1;
             logins.remove(&oldest);
             displaced += 1;
         }
-        logins.insert(login.state_sha256, login.clone());
+        logins.insert(
+            login.state_sha256,
+            StoredLogin {
+                login: login.clone(),
+                started_at_change: inner.accounts.change_counter,
+            },
+        );
         inner.logins = logins;
         Ok(LoginPut::Kept { displaced })
     }
@@ -581,18 +720,16 @@ impl MemoryConsole {
         now: i64,
     ) -> Result<Option<ConsoleLogin>, AuditError> {
         let mut inner = self.inner.lock()?;
-        let Some(l) = inner.logins.remove(state_sha256) else {
+        let Some(mut l) = inner.logins.remove(state_sha256) else {
             return Ok(None);
         };
-        if !limits.login_live(&l, now) {
+        if !limits.login_live(&l.login, now) {
             return Ok(None);
         }
-        let taken = ConsoleLogin {
-            client: TAKEN_CLIENT.to_owned(),
-            ..l.clone()
-        };
-        inner.logins.insert(taken_login_key(state_sha256), taken);
-        Ok(Some(l))
+        let as_put = l.login.clone();
+        TAKEN_CLIENT.clone_into(&mut l.login.client);
+        inner.logins.insert(taken_login_key(state_sha256), l);
+        Ok(Some(as_put))
     }
 
     pub(crate) fn create_session(
@@ -608,6 +745,7 @@ impl MemoryConsole {
         &self,
         login_state: &[u8; 32],
         session: &ConsoleSession,
+        rule: Option<&AccountRule<'_>>,
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<SessionPut, AuditError> {
@@ -616,7 +754,12 @@ impl MemoryConsole {
         let Some(taken) = inner.logins.remove(&key) else {
             return Ok(SessionPut::SignInGone);
         };
-        let put = inner.create_session(session, limits, now);
+        if let Some(refusal) =
+            inner.check_rule(&session.issuer, rule, Some(taken.started_at_change))?
+        {
+            return Ok(refusal.into());
+        }
+        let put = inner.create_session(&session_for(session, rule), limits, now);
         if !matches!(put, Ok(SessionPut::Created { .. })) {
             // As the SQL stores roll back: nothing changed.
             inner.logins.insert(key, taken);
@@ -626,6 +769,38 @@ impl MemoryConsole {
 }
 
 impl MemoryConsoleInner {
+    fn rows(&mut self) -> MemoryRows<'_> {
+        MemoryRows {
+            accounts: &mut self.accounts,
+            sessions: &mut self.sessions,
+        }
+    }
+
+    fn check_rule(
+        &mut self,
+        issuer: &str,
+        rule: Option<&AccountRule<'_>>,
+        started_at_change: Option<i64>,
+    ) -> Result<Option<RuleRefusal>, AuditError> {
+        check_rule(&mut self.rows(), issuer, rule, started_at_change)
+    }
+
+    /// Delete every sign-in, mark every group and delete every session.
+    fn end_everything(&mut self, limits: &ConsoleLimits, now: i64) -> ConsoleRevoke {
+        let done = ConsoleRevoke {
+            sessions: self
+                .sessions
+                .values()
+                .filter(|s| !limits.session_ended(s, now))
+                .count(),
+            sign_ins: self.logins.len(),
+        };
+        self.logins.clear();
+        self.accounts.mark_every_group();
+        self.sessions.clear();
+        done
+    }
+
     fn create_session(
         &mut self,
         session: &ConsoleSession,
@@ -694,6 +869,7 @@ impl MemoryConsole {
         id_sha256: &[u8; 32],
         login_state: &[u8; 32],
         up: &StepUpRequest<'_>,
+        rule: Option<&AccountRule<'_>>,
         limits: &ConsoleLimits,
         now: i64,
     ) -> Result<StepUp, AuditError> {
@@ -701,19 +877,26 @@ impl MemoryConsole {
         if inner.logins.remove(&taken_login_key(login_state)).is_none() {
             return Ok(StepUp::SignInGone);
         }
-        let Some(s) = inner.sessions.get_mut(id_sha256) else {
+        let Some(s) = inner.sessions.get(id_sha256) else {
             return Ok(StepUp::Gone);
         };
         if limits.session_ended(s, now) {
             inner.sessions.remove(id_sha256);
             return Ok(StepUp::Gone);
         }
-        if s.issuer != up.issuer || s.subject != up.subject {
+        if !same_account(s, up, rule) {
             return Ok(StepUp::OtherAccount);
+        }
+        if let Some(refusal) = inner.check_rule(up.issuer, rule, None)? {
+            inner.sessions.remove(id_sha256);
+            return Ok(refusal.into());
         }
         let Some((claims, role)) = up.grant else {
             inner.sessions.remove(id_sha256);
             return Ok(StepUp::NoRole);
+        };
+        let Some(s) = inner.sessions.get_mut(id_sha256) else {
+            return Ok(StepUp::Gone);
         };
         let raised = raised_auth_time(s.auth_time, up.auth_time, now);
         let undo = StepUpUndo {
@@ -778,6 +961,54 @@ impl MemoryConsole {
         })
     }
 
+    pub(crate) fn revoke_all(
+        &self,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<ConsoleRevoke, AuditError> {
+        Ok(self.inner.lock()?.end_everything(limits, now))
+    }
+
+    pub(crate) fn apply_join_settings(
+        &self,
+        settings: Option<&JoinSettings>,
+        limits: &ConsoleLimits,
+        now: i64,
+    ) -> Result<Option<ConsoleRevoke>, AuditError> {
+        let mut inner = self.inner.lock()?;
+        if inner.accounts.join.as_ref() == settings {
+            return Ok(None);
+        }
+        inner.accounts.join = settings.cloned();
+        Ok(Some(inner.end_everything(limits, now)))
+    }
+
+    /// Run `f` on the accounts, groups and sessions, and keep what it changed only when it
+    /// succeeds, as the SQL stores roll back.
+    pub(crate) fn account_write<R>(
+        &self,
+        f: impl Fn(&mut dyn AccountRows) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        let mut inner = self.inner.lock()?;
+        let mut accounts = inner.accounts.clone();
+        let mut sessions = inner.sessions.clone();
+        let done = f(&mut MemoryRows {
+            accounts: &mut accounts,
+            sessions: &mut sessions,
+        })?;
+        inner.accounts = accounts;
+        inner.sessions = sessions;
+        Ok(done)
+    }
+
+    /// Run `f` on the accounts and groups, to read them.
+    pub(crate) fn account_read<R>(
+        &self,
+        f: impl Fn(&mut dyn AccountRows) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        f(&mut self.inner.lock()?.rows())
+    }
+
     pub(crate) fn peek_session(
         &self,
         id_sha256: &[u8; 32],
@@ -817,8 +1048,8 @@ impl MemoryConsole {
         let mut logins: Vec<(i64, [u8; 32])> = inner
             .logins
             .iter()
-            .filter(|(_, l)| !limits.login_live(l, now))
-            .map(|(k, l)| (l.expires_at, *k))
+            .filter(|(_, l)| !limits.login_live(&l.login, now))
+            .map(|(k, l)| (l.login.expires_at, *k))
             .collect();
         logins.sort_unstable();
         logins.truncate(max_rows);
@@ -840,6 +1071,53 @@ impl MemoryConsole {
             logins: logins.len(),
             sessions: sessions.len(),
         })
+    }
+}
+
+/// `session` as it is stored under `rule`: with the rule's `external_id`.
+pub(crate) fn session_for(
+    session: &ConsoleSession,
+    rule: Option<&AccountRule<'_>>,
+) -> ConsoleSession {
+    let mut session = session.clone();
+    if let Some(rule) = rule {
+        session.external_id = Some(rule.external_id.to_owned());
+    }
+    session
+}
+
+/// Whether the session `s` is the account's that a step-up names. An `external_id` that no
+/// account can have is not another account's: `check_rule` refuses it, and the session ends.
+pub(crate) fn same_account(
+    s: &ConsoleSession,
+    up: &StepUpRequest<'_>,
+    rule: Option<&AccountRule<'_>>,
+) -> bool {
+    s.issuer == up.issuer
+        && s.subject == up.subject
+        && rule.is_none_or(|r| {
+            s.external_id.as_deref() == Some(r.external_id) || Text::of(r.external_id).is_none()
+        })
+}
+
+impl From<RuleRefusal> for SessionPut {
+    fn from(refusal: RuleRefusal) -> Self {
+        match refusal {
+            RuleRefusal::Unknown => Self::AccountUnknown,
+            RuleRefusal::Inactive => Self::AccountInactive,
+            RuleRefusal::SignInAgain => Self::SignInAgain,
+        }
+    }
+}
+
+impl From<RuleRefusal> for StepUp {
+    fn from(refusal: RuleRefusal) -> Self {
+        match refusal {
+            RuleRefusal::Unknown => Self::AccountUnknown,
+            // A step-up is not checked against the counter, so the last one is never the answer
+            // here. The session is gone in every case.
+            RuleRefusal::Inactive | RuleRefusal::SignInAgain => Self::AccountInactive,
+        }
     }
 }
 

@@ -12,8 +12,8 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use time::OffsetDateTime;
 
 use super::approvals::{
-    approval_from_row, approval_in, approvals_for_call, pending_of_run, pending_of_tenant,
-    APPROVAL_COLUMNS, APPROVAL_COLUMN_COUNT,
+    approval_from_row, approval_in, approvals_for_call, approvals_of_run, pending_of_run,
+    pending_of_tenant, APPROVAL_COLUMNS, APPROVAL_COLUMN_COUNT,
 };
 use super::budgets::{counter_in, prune_windows_in, refund_in, window_in};
 use super::connection::{
@@ -33,6 +33,14 @@ use crate::lease::{
     IssuedLease, LeasePrune, LeasePruneState, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree,
     PruneOps, RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
 };
+use crate::sealed_approvals::{
+    self, as_pending, changed_since, open_all, open_for_call, ApprovalRow, Created, Seen, Taking,
+    Twins,
+};
+use crate::sealed_rows::{
+    open_rows, open_subjects, revoke_until_stable, wanted, with_ready, with_user, Ready, Reason,
+    StoreSealing, StoredLease, StoredReason, StoredReasons, TenantValues, UserWrite, Wanted,
+};
 use crate::spans::{
     distinct_hashes, evictions, message_room, SpanHit, SpanKey, MAX_SEQS_PER_PROBE,
     MAX_SPANS_PER_RUN,
@@ -40,6 +48,7 @@ use crate::spans::{
 use crate::store::{
     ApprovalStoreIn, LeaseRegistryIn, LeaseTreeIn, RunLimitsIn, RunStateIn, StoreRetention,
 };
+use crate::value_seal::{LeaseUser, LeaseUserCells, ValueWriter};
 use crate::window::{UserKey, WindowPrune};
 
 /// Lease registry in SQLite.
@@ -83,6 +92,8 @@ pub struct SqliteLeaseStore {
     /// The tenants whose values are all sealed ([`crate::KeyRowsIn::values_sealed_at`]). Its
     /// lock is never held with `conn`.
     pub(super) sealed_since: crate::key_rows::SealedSince,
+    /// What seals the values of the encrypted tenants ([`crate::value_seal`]).
+    pub(super) sealing: StoreSealing,
     /// The file's schema version and what this open did to it.
     schema: SchemaState,
     /// Tests: every charge commit and the `synchronous` level it ran at.
@@ -263,6 +274,7 @@ impl SqliteLeaseStore {
             lease_prune: Mutex::default(),
             run_state_cursor: Mutex::default(),
             sealed_since: crate::key_rows::SealedSince::default(),
+            sealing: StoreSealing::default(),
             schema,
             #[cfg(test)]
             probe: None,
@@ -337,10 +349,75 @@ impl SqliteLeaseStore {
     }
 }
 
+impl SqliteLeaseStore {
+    /// Seal the values of the tenants `sealing` has a sealer for. Test only until a server can
+    /// be configured with customer keys (plan PR 7).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn with_value_sealing(mut self, sealing: Arc<dyn crate::value_seal::ValueSealing>) -> Self {
+        self.sealing = StoreSealing::new(sealing);
+        self
+    }
+
+    /// How an operation reads the values of `tenant`. It can read the store: call it with no
+    /// lock of the store held.
+    pub(super) fn values(&self, tenant: &TenantId) -> Result<TenantValues, AuditError> {
+        TenantValues::new(tenant, self.sealing.tenant(tenant), || {
+            Ok(crate::KeyRowsIn::values_sealed_at(self, tenant)?.is_some())
+        })
+    }
+
+    /// Run `op`, one write of `tenant`'s rows that takes the store's locks itself, with the
+    /// tenant's keys ready ([`with_ready`]).
+    pub(super) fn sealing_write<R>(
+        &self,
+        tenant: &TenantId,
+        op: impl FnMut(&ValueWriter<'_>) -> Result<R, AuditError>,
+    ) -> Result<R, AuditError> {
+        with_ready(|| Ready::prepare(tenant, self.sealing.tenant(tenant)), op)
+    }
+
+    /// The text of a revocation of `tenant`'s leases ([`Reason`]).
+    fn reason<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        text: &'a str,
+    ) -> Reason<'a, impl FnMut(bool) -> Result<Ready, AuditError> + 'a> {
+        Reason::new(text, move |_| {
+            Ready::prepare(tenant, self.sealing.tenant(tenant))
+        })
+    }
+}
+
 impl LeaseTreeIn for SqliteLeaseStore {
     fn get(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
+        Ok(self.rows(tenant, &[lease])?.remove(lease))
+    }
+
+    fn rows(
+        &self,
+        tenant: &TenantId,
+        leases: &[&LeaseId],
+    ) -> Result<BTreeMap<LeaseId, LeaseRow>, AuditError> {
+        let mut stored = Vec::new();
+        {
+            let conn = self.conn.lock()?;
+            for lease in leases {
+                if let Some(row) = stored_in(&conn, tenant.as_str(), lease)? {
+                    stored.push(((*lease).clone(), row));
+                }
+            }
+        }
+        open_rows(stored, || self.values(tenant))
+    }
+
+    fn expires_at(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+    ) -> Result<Option<OffsetDateTime>, AuditError> {
         let conn = self.conn.lock()?;
-        get_in(&conn, tenant.as_str(), lease)
+        Ok(get_in(&conn, tenant.as_str(), lease)?.map(|r| r.expires_at))
     }
 
     fn parents(
@@ -376,8 +453,15 @@ impl LeaseTreeIn for SqliteLeaseStore {
         lease: &LeaseId,
         max_nodes: usize,
     ) -> Result<Option<LeaseSubtree>, AuditError> {
-        let mut conn = self.conn.lock()?;
-        subtree_in(&mut conn, tenant.as_str(), lease, max_nodes)
+        let read = {
+            let mut conn = self.conn.lock()?;
+            subtree_in(&mut conn, tenant.as_str(), lease, max_nodes)?
+        };
+        let Some((mut tree, reasons)) = read else {
+            return Ok(None);
+        };
+        reasons.open_tree(&mut tree, || self.values(tenant))?;
+        Ok(Some(tree))
     }
 }
 
@@ -686,7 +770,7 @@ fn revoke_in(
     conn: &mut Connection,
     t: &str,
     lease: &LeaseId,
-    reason: &str,
+    reason: &StoredReason<'_>,
     now: OffsetDateTime,
 ) -> Result<u64, AuditError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -722,24 +806,29 @@ fn unrevoked_subtree(
 fn selected_in(
     conn: &mut Connection,
     t: &str,
-    selector: &LeaseSelector,
-    write: Option<(&str, OffsetDateTime)>,
+    wanted: &Wanted<'_>,
+    write: Option<(&StoredReason<'_>, OffsetDateTime)>,
 ) -> Result<SelectorRevocation, AuditError> {
     let tx = if write.is_some() {
         conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?
     } else {
         conn.transaction()?
     };
-    let matched: Vec<LeaseId> = match selector {
-        LeaseSelector::Subject(subject) => tx
-            .prepare_cached(
+    let matched: Vec<LeaseId> = match wanted.selector {
+        LeaseSelector::Subject(_) => {
+            let mut stmt = tx.prepare_cached(
                 "SELECT l.id FROM lease_subjects s JOIN leases l \
                  ON l.id = s.id AND l.tenant = s.tenant \
                  WHERE s.subject = ?1 AND s.tenant = ?2 AND l.revoked_at IS NULL ORDER BY l.id",
-            )?
-            .query_map(params![subject, t], |r| r.get::<_, String>(0))?
-            .map(|r| r.map(LeaseId))
-            .collect::<Result<_, _>>()?,
+            )?;
+            let mut matched = Vec::new();
+            for subject in wanted.subject_values() {
+                for id in stmt.query_map(params![subject, t], |r| r.get::<_, String>(0))? {
+                    matched.push(LeaseId(id?));
+                }
+            }
+            matched
+        }
         LeaseSelector::Chain(root) => chain_matches_in(&tx, t, root)?,
         LeaseSelector::Session(session) => {
             let mut matched = Vec::new();
@@ -771,18 +860,32 @@ fn revoke_subtree(
     tx: &rusqlite::Transaction<'_>,
     t: &str,
     lease: &LeaseId,
-    reason: &str,
+    reason: &StoredReason<'_>,
     now: OffsetDateTime,
 ) -> Result<usize, AuditError> {
-    let changed = tx.execute(
-        concat!(
+    let changed = if reason.per_lease() {
+        let ids = unrevoked_subtree(tx, t, lease)?;
+        let at = fmt_time(now)?;
+        let mut revoke = tx.prepare_cached(
             "UPDATE leases SET revoked_at = ?3, revoke_reason = ?4 \
-             WHERE revoked_at IS NULL AND +tenant = ?2 AND id IN (",
-            subtree_ids!(""),
-            ")"
-        ),
-        params![lease.0, t, fmt_time(now)?, reason],
-    )?;
+             WHERE revoked_at IS NULL AND tenant = ?2 AND id = ?1",
+        )?;
+        let mut changed = 0;
+        for id in &ids {
+            changed += revoke.execute(params![id.0, t, at, reason.of(id)?])?;
+        }
+        changed
+    } else {
+        tx.execute(
+            concat!(
+                "UPDATE leases SET revoked_at = ?3, revoke_reason = ?4 \
+                 WHERE revoked_at IS NULL AND +tenant = ?2 AND id IN (",
+                subtree_ids!(""),
+                ")"
+            ),
+            params![lease.0, t, fmt_time(now)?, reason.of(lease)?],
+        )?
+    };
     // A revoked run's span index ends with it (`crate::spans`): chain ids are root leases.
     tx.execute(
         concat!(
@@ -816,14 +919,16 @@ fn revoke_subtree(
 }
 
 /// [`SqliteLeaseStore::subtree`] inside one read transaction, so the nodes, the count and the
-/// ancestors describe the same moment.
+/// ancestors describe the same moment. The reasons of the revoked leases come beside it, as
+/// stored.
 fn subtree_in(
     conn: &mut Connection,
     t: &str,
     lease: &LeaseId,
     max_nodes: usize,
-) -> Result<Option<LeaseSubtree>, AuditError> {
+) -> Result<Option<(LeaseSubtree, StoredReasons)>, AuditError> {
     let tx = conn.transaction()?;
+    let mut reasons = StoredReasons::default();
     let Some(row) = get_in(&tx, t, lease)? else {
         return Ok(None);
     };
@@ -848,21 +953,27 @@ fn subtree_in(
         ))?;
         let mut rows = stmt.query(params![lease.0, t, fetch])?;
         while let Some(r) = rows.next()? {
-            let (id, row) = lease_row_from(r)?;
-            found.push((LeaseId(id), row));
+            let (id, stored) = lease_row_from(r)?;
+            let id = LeaseId(id);
+            let row = reasons.keep(&id, stored);
+            found.push((id, row));
         }
     }
     let truncated = found.len() > max_nodes;
     let mut nodes = breadth_first(lease, found);
     nodes.truncate(max_nodes);
-    let ancestors = ancestors_of(lease, &row, |id| get_in(&tx, t, id))?;
+    let ancestors = ancestors_of(lease, &row, |id| {
+        Ok(stored_in(&tx, t, id)?.map(|s| reasons.keep(id, s)))
+    })?;
     tx.commit()?;
-    Ok(Some(LeaseSubtree {
+    let tree = LeaseSubtree {
         nodes,
         ancestors,
         would_revoke: u64::try_from(would_revoke).unwrap_or(0),
         truncated,
-    }))
+        keys_unavailable: false,
+    };
+    Ok(Some((tree, reasons)))
 }
 
 /// What [`LeaseSelector::Chain`] matches: the unrevoked leases of the subtree of `root`, or
@@ -902,25 +1013,136 @@ fn sessions_in(
 }
 
 impl SqliteLeaseStore {
+    /// [`LeaseRegistry::register_issued`] in one transaction. A row given back is the sealed
+    /// user of a lease known already, for the caller to compare ([`with_user`]).
+    fn issue(
+        &self,
+        tenant: &TenantId,
+        issued: &IssuedLease,
+        user: &UserWrite<'_>,
+        w: &ValueWriter<'_>,
+        accepted: Option<&LeaseUserCells>,
+    ) -> Result<Option<LeaseUserCells>, AuditError> {
+        let t = tenant.as_str();
+        #[cfg(any(test, feature = "testing"))]
+        self.run_before_register()?;
+        let lease = &issued.lease;
+        let _gate = self.gate.hold();
+        let mut conn = self.conn.lock()?;
+        {
+            let mut prunes = self.lease_prune.lock()?;
+            let prune = prunes.entry(t.to_owned()).or_default();
+            prune.before_revival(lease)?;
+            if let Some(p) = issued.parent.as_ref() {
+                prune.after_write(p);
+            }
+        }
+        // One `BEGIN IMMEDIATE` transaction for the ancestors' read, the lease and every
+        // record that goes with it: a revocation by selector on any handle commits wholly
+        // before this (and the lease is a later grant) or wholly after (and finds the lease
+        // with its subject). An error anywhere drops the transaction, which rolls it all back.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        #[cfg(any(test, feature = "testing"))]
+        self.issue_begun.run(&())?;
+        refuse_revoked_ancestor(&tx, t, issued.parent.as_ref())?;
+        // A lease id is issued once: the same issue again, every field equal, is a no-op, and
+        // anything else on a known id is refused, so nothing of a known lease is overwritten.
+        if let Some(row) = get_in(&tx, t, lease)? {
+            let same = row.parent == issued.parent
+                && row.expires_at == parse_time(&fmt_time(issued.expires_at)?)?
+                && binding_in(&tx, t, lease)?.as_deref() == Some(issued.binding.as_str())
+                && resources_of(&tx, t, lease)? == issued.resources
+                && lease_cnf_of(&tx, t, lease)? == LeaseCnf::Recorded(issued.cnf.clone());
+            return match user_of(&tx, t, lease)? {
+                Some(have) if same => user.compare(w, lease, have, accepted),
+                _ => Err(AuditError::BindingConflict(lease.0.clone())),
+            };
+        }
+        register_in(&tx, t, lease, issued.parent.as_ref(), issued.expires_at)?;
+        // The tenant's quota, counted in the write's own `BEGIN IMMEDIATE` transaction, with
+        // the new lease: no other write runs between the count and the commit.
+        let now = issued.counted_at();
+        if let Some(max) = self.quotas.cap(tenant, crate::QuotaKind::LiveLeases) {
+            if issued.expires_at > now {
+                crate::quota::within(
+                    t,
+                    crate::QuotaKind::LiveLeases,
+                    Some(max),
+                    live_leases(&tx, t, now)?,
+                )?;
+            }
+        }
+        #[cfg(any(test, feature = "testing"))]
+        self.issue_hook.run(&())?;
+        resources_in(&tx, t, lease, &issued.resources)?;
+        cnf_in(&tx, t, lease, issued.cnf.as_ref())?;
+        if let Some(unopened) = user_in(&tx, t, lease, user, w, accepted)? {
+            return Ok(Some(unopened));
+        }
+        bind_in(&tx, t, lease, &issued.binding)?;
+        #[cfg(any(test, feature = "testing"))]
+        if self.commit_hook.is_set() {
+            let records = crate::lease::IssuedRecords {
+                row: get_in(&tx, t, lease)?.map(|r| (r.parent, r.expires_at)),
+                binding: binding_in(&tx, t, lease)?,
+                resources: resources_of(&tx, t, lease)?,
+                cnf: lease_cnf_of(&tx, t, lease)?,
+                user: user_of(&tx, t, lease)?.map(|u| (u.issuer, u.subject)),
+            };
+            self.commit_hook.run(&records)?;
+        }
+        tx.commit()?;
+        Ok(None)
+    }
+
+    /// The recorded user of `lease`.
+    fn user(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<LeaseUser>, AuditError> {
+        let stored = {
+            let conn = self.conn.lock()?;
+            user_of(&conn, tenant.as_str(), lease)?
+        };
+        stored
+            .map(|cells| self.values(tenant)?.reader()?.lease_user(&lease.0, &cells))
+            .transpose()
+    }
+
     /// [`LeaseRegistry::record_subject`] (`issuer` `None`: a recorded issuer is kept and not
     /// compared) or [`LeaseRegistry::record_originating_user`] (`issuer` set: it must be the one
     /// recorded, and none recorded counts as a different one), in one write transaction.
     fn record_user(
         &self,
-        t: &str,
+        tenant: &TenantId,
         lease: &LeaseId,
         issuer: Option<&str>,
         subject: &str,
     ) -> Result<(), AuditError> {
-        let _gate = self.gate.hold();
-        let mut conn = self.conn.lock()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if get_in(&tx, t, lease)?.is_none() {
-            return Err(AuditError::UnknownLease(lease.0.clone()));
-        }
-        user_in(&tx, t, lease, issuer, subject)?;
-        tx.commit()?;
-        Ok(())
+        let t = tenant.as_str();
+        let user = UserWrite {
+            issuer,
+            subject,
+            exact: false,
+        };
+        with_user(
+            &user,
+            lease,
+            || self.values(tenant),
+            |accepted| {
+                self.sealing_write(tenant, |w| {
+                    let _gate = self.gate.hold();
+                    let mut conn = self.conn.lock()?;
+                    let tx =
+                        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    if get_in(&tx, t, lease)?.is_none() {
+                        return Err(AuditError::UnknownLease(lease.0.clone()));
+                    }
+                    let unopened = user_in(&tx, t, lease, &user, w, accepted)?;
+                    if unopened.is_none() {
+                        tx.commit()?;
+                    }
+                    Ok(unopened)
+                })
+            },
+        )
     }
 }
 
@@ -1013,15 +1235,20 @@ fn lease_cnf_of(conn: &Connection, t: &str, lease: &LeaseId) -> Result<LeaseCnf,
     Ok(LeaseCnf::Recorded(cnf))
 }
 
-/// The recorded issuer (if any) and subject of `lease`, on `conn`.
+/// The recorded issuer (if any) and subject of `lease`, as stored, on `conn`.
 fn user_of(
     conn: &Connection,
     t: &str,
     lease: &LeaseId,
-) -> Result<Option<(Option<String>, String)>, AuditError> {
+) -> Result<Option<LeaseUserCells>, AuditError> {
     Ok(conn
         .prepare_cached("SELECT issuer, subject FROM lease_subjects WHERE id = ?1 AND tenant = ?2")?
-        .query_row([&lease.0, t], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_row([&lease.0, t], |row| {
+            Ok(LeaseUserCells {
+                issuer: row.get(0)?,
+                subject: row.get(1)?,
+            })
+        })
         .optional()?)
 }
 
@@ -1117,56 +1344,41 @@ fn cnf_in(
     Ok(())
 }
 
-/// The write-once write of [`LeaseRegistry::record_subject`] (`issuer` `None`) or
-/// [`LeaseRegistry::record_originating_user`] inside the caller's transaction, for a lease the
-/// caller knows exists.
+/// The write-once write of `user` ([`LeaseRegistry::record_subject`] or
+/// [`LeaseRegistry::record_originating_user`]) inside the caller's transaction, for a lease the
+/// caller knows exists. A row given back is a sealed one the caller must open to compare, with
+/// its transaction rolled back ([`with_user`]).
 fn user_in(
     tx: &rusqlite::Transaction<'_>,
     t: &str,
     lease: &LeaseId,
-    issuer: Option<&str>,
-    subject: &str,
-) -> Result<(), AuditError> {
-    let recorded: Option<(String, Option<String>)> = tx
-        .prepare_cached("SELECT subject, issuer FROM lease_subjects WHERE id = ?1 AND tenant = ?2")?
-        .query_row([&lease.0, t], |row| Ok((row.get(0)?, row.get(1)?)))
-        .optional()?;
-    match recorded {
-        // A row without an issuer is a lease from before issuers were kept: the same subject
-        // is accepted and the row is left as it is (never filled in), so re-registering
-        // such a lease after an upgrade is not a conflict.
-        Some((s, i))
-            if s == subject && (issuer.is_none() || i.is_none() || i.as_deref() == issuer) => {}
-        Some(_) => return Err(AuditError::BindingConflict(lease.0.clone())),
-        None => {
-            tx.prepare_cached(
-                "INSERT INTO lease_subjects (tenant, id, subject, issuer) VALUES (?1, ?2, ?3, ?4)",
-            )?
-            .execute(params![t, lease.0, subject, issuer])?;
-        }
+    user: &UserWrite<'_>,
+    w: &ValueWriter<'_>,
+    accepted: Option<&LeaseUserCells>,
+) -> Result<Option<LeaseUserCells>, AuditError> {
+    if let Some(have) = user_of(tx, t, lease)? {
+        return user.write_once().compare(w, lease, have, accepted);
     }
-    Ok(())
+    let cells = w.lease_user(&lease.0, user.issuer, user.subject)?;
+    tx.prepare_cached(
+        "INSERT INTO lease_subjects (tenant, id, subject, issuer) VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![t, lease.0, cells.subject, cells.issuer])?;
+    Ok(None)
 }
 
-fn subject_in(conn: &Connection, t: &str, lease: &LeaseId) -> Result<Option<String>, AuditError> {
-    Ok(conn
-        .prepare_cached("SELECT subject FROM lease_subjects WHERE id = ?1 AND tenant = ?2")?
-        .query_row([&lease.0, t], |row| row.get::<_, String>(0))
-        .optional()?)
-}
-
-/// The recorded subject of every lease in `leases` that has one, with one `IN (...)` query per
-/// [`LEASES_PER_QUERY`] leases.
-fn subjects_in(
+/// The recorded user of every lease in `leases` that has one, as stored, with one `IN (...)`
+/// query per [`LEASES_PER_QUERY`] leases.
+fn users_in(
     conn: &Connection,
     t: &str,
     leases: &[&LeaseId],
-) -> Result<BTreeMap<LeaseId, String>, AuditError> {
+) -> Result<BTreeMap<LeaseId, LeaseUserCells>, AuditError> {
     let mut out = BTreeMap::new();
     for chunk in leases.chunks(LEASES_PER_QUERY) {
         // One cached statement per chunk length; the tenant is `?1`, the ids follow.
         let sql = format!(
-            "SELECT id, subject FROM lease_subjects WHERE tenant = ?1 AND id IN ({})",
+            "SELECT id, subject, issuer FROM lease_subjects WHERE tenant = ?1 AND id IN ({})",
             vec!["?"; chunk.len()].join(",")
         );
         let mut stmt = conn.prepare_cached(&sql)?;
@@ -1174,7 +1386,11 @@ fn subjects_in(
             std::iter::once(t).chain(chunk.iter().map(|l| l.0.as_str())),
         ))?;
         while let Some(row) = rows.next()? {
-            out.insert(LeaseId(row.get::<_, String>(0)?), row.get::<_, String>(1)?);
+            let cells = LeaseUserCells {
+                subject: row.get(1)?,
+                issuer: row.get(2)?,
+            };
+            out.insert(LeaseId(row.get(0)?), cells);
         }
     }
     Ok(out)
@@ -1228,28 +1444,42 @@ fn rows_in(
             std::iter::once(t).chain(chunk.iter().map(|l| l.0.as_str())),
         ))?;
         while let Some(row) = rows.next()? {
-            out.push(lease_row_from(row)?);
+            let (id, stored) = lease_row_from(row)?;
+            out.push((id, stored.row));
         }
     }
     Ok(out)
 }
 
 /// Decode `id, parent, expires_at, revoked_at, revoke_reason` (in that order).
-fn lease_row_from(row: &Row<'_>) -> Result<(String, LeaseRow), AuditError> {
+fn lease_row_from(row: &Row<'_>) -> Result<(String, StoredLease), AuditError> {
     let expires_at: String = row.get(2)?;
     let revoked_at: Option<String> = row.get(3)?;
     Ok((
         row.get::<_, String>(0)?,
-        LeaseRow {
-            parent: row.get::<_, Option<String>>(1)?.map(LeaseId),
-            expires_at: parse_time(&expires_at)?,
-            revoked_at: revoked_at.as_deref().map(parse_time).transpose()?,
-            revoke_reason: row.get(4)?,
+        StoredLease {
+            row: LeaseRow {
+                parent: row.get::<_, Option<String>>(1)?.map(LeaseId),
+                expires_at: parse_time(&expires_at)?,
+                revoked_at: revoked_at.as_deref().map(parse_time).transpose()?,
+                revoke_reason: None,
+            },
+            reason: row.get(4)?,
         },
     ))
 }
 
+/// The row of `lease` for a check of it: with no reason of its revocation ([`StoredLease`]).
 fn get_in(conn: &Connection, t: &str, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
+    Ok(stored_in(conn, t, lease)?.map(|s| s.row))
+}
+
+/// The row of `lease` as stored.
+fn stored_in(
+    conn: &Connection,
+    t: &str,
+    lease: &LeaseId,
+) -> Result<Option<StoredLease>, AuditError> {
     let mut stmt = conn.prepare_cached(
         "SELECT parent, expires_at, revoked_at, revoke_reason FROM leases \
          WHERE id = ?1 AND tenant = ?2",
@@ -1266,11 +1496,14 @@ fn get_in(conn: &Connection, t: &str, lease: &LeaseId) -> Result<Option<LeaseRow
         .optional()?;
     match row {
         None => Ok(None),
-        Some((parent, expires_at, revoked_at, revoke_reason)) => Ok(Some(LeaseRow {
-            parent: parent.map(LeaseId),
-            expires_at: parse_time(&expires_at)?,
-            revoked_at: revoked_at.as_deref().map(parse_time).transpose()?,
-            revoke_reason,
+        Some((parent, expires_at, revoked_at, reason)) => Ok(Some(StoredLease {
+            row: LeaseRow {
+                parent: parent.map(LeaseId),
+                expires_at: parse_time(&expires_at)?,
+                revoked_at: revoked_at.as_deref().map(parse_time).transpose()?,
+                revoke_reason: None,
+            },
+            reason,
         })),
     }
 }
@@ -1342,78 +1575,20 @@ impl LeaseRegistryIn for SqliteLeaseStore {
     }
 
     fn register_issued(&self, tenant: &TenantId, issued: &IssuedLease) -> Result<(), AuditError> {
-        let t = tenant.as_str();
         crate::approval::check_cnf(issued.cnf.as_ref())?;
-        #[cfg(any(test, feature = "testing"))]
-        self.run_before_register()?;
-        let lease = &issued.lease;
-        let _gate = self.gate.hold();
-        let mut conn = self.conn.lock()?;
-        {
-            let mut prunes = self.lease_prune.lock()?;
-            let prune = prunes.entry(t.to_owned()).or_default();
-            prune.before_revival(lease)?;
-            if let Some(p) = issued.parent.as_ref() {
-                prune.after_write(p);
-            }
-        }
-        // One `BEGIN IMMEDIATE` transaction for the ancestors' read, the lease and every
-        // record that goes with it: a revocation by selector on any handle commits wholly
-        // before this (and the lease is a later grant) or wholly after (and finds the lease
-        // with its subject). An error anywhere drops the transaction, which rolls it all back.
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        #[cfg(any(test, feature = "testing"))]
-        self.issue_begun.run(&())?;
-        refuse_revoked_ancestor(&tx, t, issued.parent.as_ref())?;
-        // A lease id is issued once: the same issue again, every field equal, is a no-op, and
-        // anything else on a known id is refused, so nothing of a known lease is overwritten.
-        if let Some(row) = get_in(&tx, t, lease)? {
-            let same = row.parent == issued.parent
-                && row.expires_at == parse_time(&fmt_time(issued.expires_at)?)?
-                && binding_in(&tx, t, lease)?.as_deref() == Some(issued.binding.as_str())
-                && resources_of(&tx, t, lease)? == issued.resources
-                && lease_cnf_of(&tx, t, lease)? == LeaseCnf::Recorded(issued.cnf.clone())
-                && user_of(&tx, t, lease)?
-                    == Some((Some(issued.issuer.clone()), issued.subject.clone()));
-            return if same {
-                Ok(())
-            } else {
-                Err(AuditError::BindingConflict(lease.0.clone()))
-            };
-        }
-        register_in(&tx, t, lease, issued.parent.as_ref(), issued.expires_at)?;
-        // The tenant's quota, counted in the write's own `BEGIN IMMEDIATE` transaction, with
-        // the new lease: no other write runs between the count and the commit.
-        let now = issued.counted_at();
-        if let Some(max) = self.quotas.cap(tenant, crate::QuotaKind::LiveLeases) {
-            if issued.expires_at > now {
-                crate::quota::within(
-                    t,
-                    crate::QuotaKind::LiveLeases,
-                    Some(max),
-                    live_leases(&tx, t, now)?,
-                )?;
-            }
-        }
-        #[cfg(any(test, feature = "testing"))]
-        self.issue_hook.run(&())?;
-        resources_in(&tx, t, lease, &issued.resources)?;
-        cnf_in(&tx, t, lease, issued.cnf.as_ref())?;
-        user_in(&tx, t, lease, Some(&issued.issuer), &issued.subject)?;
-        bind_in(&tx, t, lease, &issued.binding)?;
-        #[cfg(any(test, feature = "testing"))]
-        if self.commit_hook.is_set() {
-            let records = crate::lease::IssuedRecords {
-                row: get_in(&tx, t, lease)?.map(|r| (r.parent, r.expires_at)),
-                binding: binding_in(&tx, t, lease)?,
-                resources: resources_of(&tx, t, lease)?,
-                cnf: lease_cnf_of(&tx, t, lease)?,
-                user: user_of(&tx, t, lease)?,
-            };
-            self.commit_hook.run(&records)?;
-        }
-        tx.commit()?;
-        Ok(())
+        let user = UserWrite {
+            issuer: Some(&issued.issuer),
+            subject: &issued.subject,
+            exact: true,
+        };
+        with_user(
+            &user,
+            &issued.lease,
+            || self.values(tenant),
+            |accepted| {
+                self.sealing_write(tenant, |w| self.issue(tenant, issued, &user, w, accepted))
+            },
+        )
     }
 
     fn revoke(
@@ -1424,23 +1599,25 @@ impl LeaseRegistryIn for SqliteLeaseStore {
         now: OffsetDateTime,
     ) -> Result<u64, AuditError> {
         let t = tenant.as_str();
-        let _gate = self.gate.hold();
-        let mut conn = self.conn.lock()?;
-        // A revocation must survive a power failure even when the store runs at `normal`. The
-        // answer is the revocation's: a failure to lower `synchronous` again afterwards is
-        // logged, not returned, because the revocation has committed (SR-51).
-        let relaxed = self
-            .durability
-            .filter(|d| *d != Durability::Full)
-            .map(Durability::level);
-        self.lease_prune
-            .lock()?
-            .entry(t.to_owned())
-            .or_default()
-            .after_write(lease);
-        with_full_sync(&mut conn, relaxed, |conn| {
-            revoke_in(conn, t, lease, reason, now)
-        })?
+        self.reason(tenant, reason).run(|reason| {
+            let _gate = self.gate.hold();
+            let mut conn = self.conn.lock()?;
+            // A revocation must survive a power failure even when the store runs at `normal`.
+            // The answer is the revocation's: a failure to lower `synchronous` again afterwards
+            // is logged, not returned, because the revocation has committed (SR-51).
+            let relaxed = self
+                .durability
+                .filter(|d| *d != Durability::Full)
+                .map(Durability::level);
+            self.lease_prune
+                .lock()?
+                .entry(t.to_owned())
+                .or_default()
+                .after_write(lease);
+            with_full_sync(&mut conn, relaxed, |conn| {
+                revoke_in(conn, t, lease, reason, now)
+            })?
+        })
     }
 
     fn renew(
@@ -1575,8 +1752,7 @@ impl LeaseRegistryIn for SqliteLeaseStore {
         lease: &LeaseId,
         subject: &str,
     ) -> Result<(), AuditError> {
-        let t = tenant.as_str();
-        self.record_user(t, lease, None, subject)
+        self.record_user(tenant, lease, None, subject)
     }
 
     fn record_originating_user(
@@ -1586,8 +1762,7 @@ impl LeaseRegistryIn for SqliteLeaseStore {
         issuer: &str,
         subject: &str,
     ) -> Result<(), AuditError> {
-        let t = tenant.as_str();
-        self.record_user(t, lease, Some(issuer), subject)
+        self.record_user(tenant, lease, Some(issuer), subject)
     }
 
     fn originating_user(
@@ -1595,21 +1770,12 @@ impl LeaseRegistryIn for SqliteLeaseStore {
         tenant: &TenantId,
         lease: &LeaseId,
     ) -> Result<Option<(String, String)>, AuditError> {
-        let t = tenant.as_str();
-        let conn = self.conn.lock()?;
-        let row: Option<(Option<String>, String)> = conn
-            .prepare_cached(
-                "SELECT issuer, subject FROM lease_subjects WHERE id = ?1 AND tenant = ?2",
-            )?
-            .query_row([&lease.0, t], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
-        Ok(row.and_then(|(issuer, subject)| Some((issuer?, subject))))
+        let user = self.user(tenant, lease)?;
+        Ok(user.and_then(|u| Some((u.issuer?, u.subject))))
     }
 
     fn subject(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<String>, AuditError> {
-        let t = tenant.as_str();
-        let conn = self.conn.lock()?;
-        subject_in(&conn, t, lease)
+        Ok(self.user(tenant, lease)?.map(|u| u.subject))
     }
 
     fn subjects(
@@ -1617,9 +1783,11 @@ impl LeaseRegistryIn for SqliteLeaseStore {
         tenant: &TenantId,
         leases: &[&LeaseId],
     ) -> Result<BTreeMap<LeaseId, String>, AuditError> {
-        let t = tenant.as_str();
-        let conn = self.conn.lock()?;
-        subjects_in(&conn, t, leases)
+        let stored = {
+            let conn = self.conn.lock()?;
+            users_in(&conn, tenant.as_str(), leases)?
+        };
+        open_subjects(stored, || self.values(tenant))
     }
 
     fn preview_selected(
@@ -1628,8 +1796,9 @@ impl LeaseRegistryIn for SqliteLeaseStore {
         selector: &LeaseSelector,
     ) -> Result<SelectorRevocation, AuditError> {
         let t = tenant.as_str();
+        let wanted = wanted(selector, || self.values(tenant))?;
         let mut conn = self.conn.lock()?;
-        selected_in(&mut conn, t, selector, None)
+        selected_in(&mut conn, t, &wanted, None)
     }
 
     fn revoke_selected(
@@ -1640,22 +1809,31 @@ impl LeaseRegistryIn for SqliteLeaseStore {
         now: OffsetDateTime,
     ) -> Result<SelectorRevocation, AuditError> {
         let t = tenant.as_str();
-        let _gate = self.gate.hold();
-        let mut conn = self.conn.lock()?;
-        // Synced like a single revocation (SR-51).
-        let relaxed = self
-            .durability
-            .filter(|d| *d != Durability::Full)
-            .map(Durability::level);
-        let out = with_full_sync(&mut conn, relaxed, |conn| {
-            selected_in(conn, t, selector, Some((reason, now)))
-        })??;
-        let mut prunes = self.lease_prune.lock()?;
-        let prune = prunes.entry(t.to_owned()).or_default();
-        for id in &out.revoked {
-            prune.after_write(id);
-        }
-        Ok(out)
+        let mut reason = self.reason(tenant, reason);
+        revoke_until_stable(
+            selector,
+            || self.values(tenant),
+            |wanted| {
+                reason.run(|reason| {
+                    let _gate = self.gate.hold();
+                    let mut conn = self.conn.lock()?;
+                    // Synced like a single revocation (SR-51).
+                    let relaxed = self
+                        .durability
+                        .filter(|d| *d != Durability::Full)
+                        .map(Durability::level);
+                    let out = with_full_sync(&mut conn, relaxed, |conn| {
+                        selected_in(conn, t, wanted, Some((reason, now)))
+                    })??;
+                    let mut prunes = self.lease_prune.lock()?;
+                    let prune = prunes.entry(t.to_owned()).or_default();
+                    for id in &out.revoked {
+                        prune.after_write(id);
+                    }
+                    Ok(out)
+                })
+            },
+        )
     }
 
     fn check_all(
@@ -1994,32 +2172,26 @@ fn reader_file(conn: &Connection) -> Result<Option<PathBuf>, AuditError> {
     Ok(mode.eq_ignore_ascii_case("wal").then_some(path))
 }
 
-impl ApprovalStoreIn for SqliteLeaseStore {
-    fn pending_approvals(
+impl SqliteLeaseStore {
+    /// The approvals of the run `chain_id` in `state`, as stored.
+    fn run_approvals(
         &self,
         tenant: &TenantId,
-        limit: usize,
-    ) -> Result<Vec<Approval>, AuditError> {
-        let t = tenant.as_str();
+        chain_id: &LeaseId,
+        state: ApprovalState,
+    ) -> Result<Vec<ApprovalRow>, AuditError> {
         let conn = self.conn.lock()?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE state = 'pending' AND tenant = ?2 \
-             ORDER BY rowid LIMIT ?1"
-        ))?;
-        let mut rows = stmt.query(params![limit, t])?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
-            out.push(approval_from_row(r)?);
-        }
-        Ok(out)
+        approvals_of_run(&conn, tenant.as_str(), chain_id, state)
     }
 
-    fn create_approval(
+    /// [`ApprovalStore::create_approval`] in one transaction.
+    fn create_once(
         &self,
         tenant: &TenantId,
         approval: &Approval,
-    ) -> Result<(Approval, bool), AuditError> {
+        twins: &Twins,
+        w: &ValueWriter<'_>,
+    ) -> Result<Created, AuditError> {
         let t = tenant.as_str();
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
@@ -2030,17 +2202,14 @@ impl ApprovalStoreIn for SqliteLeaseStore {
             get_in(&tx, t, &approval.lease)?.as_ref(),
             now,
         )?;
-        if let Some(existing) = approvals_for_call(
-            &tx,
-            t,
-            &approval.chain_id,
-            &approval.call_hash,
-            ApprovalState::Pending,
-        )?
-        .into_iter()
-        .find(|a| rules::reusable(a, approval, now))
-        {
-            return Ok((existing, false));
+        let pending = ApprovalState::Pending;
+        let rows = if twins.by_call_hash() {
+            approvals_for_call(&tx, t, &approval.chain_id, &twins.calls, pending)?
+        } else {
+            approvals_of_run(&tx, t, &approval.chain_id, pending)?
+        };
+        if let Some(found) = twins.find(approval, rows) {
+            return Ok(found);
         }
         let pending = pending_of_run(&tx, t, &approval.chain_id, now)?;
         rules::below_pending_cap(&approval.chain_id, pending)?;
@@ -2053,12 +2222,8 @@ impl ApprovalStoreIn for SqliteLeaseStore {
                 pending_of_tenant(&tx, t, now)?.saturating_add(1),
             )?;
         }
-        let mut stored = approval.clone();
-        stored.state = ApprovalState::Pending;
-        stored.approver = None;
-        stored.decided_at = None;
-        stored.consumed_by = None;
-        stored.expires_at = stored.expires_at.min(lease_expiry);
+        let stored = as_pending(approval, lease_expiry);
+        let cells = w.approval(&stored)?;
         tx.prepare_cached(
             "INSERT INTO approvals (id, chain_id, lease, call_hash, server, tool, arguments, \
              labels, decision_id, chain, created_at, expires_at, state, jkt, untrusted_args, \
@@ -2069,168 +2234,44 @@ impl ApprovalStoreIn for SqliteLeaseStore {
             stored.id,
             stored.chain_id.0,
             stored.lease.0,
-            stored.call_hash,
-            stored.server,
-            stored.tool,
-            serde_json::to_string(&stored.arguments)?,
-            serde_json::to_string(&stored.labels)?,
+            cells.call_hash,
+            cells.server,
+            cells.tool,
+            cells.arguments,
+            cells.labels,
             stored.decision_id,
-            serde_json::to_string(&stored.chain)?,
+            cells.chain,
             fmt_time(stored.created_at)?,
             fmt_time(stored.expires_at)?,
             stored.state.as_str(),
             stored.jkt,
-            (!stored.untrusted_args.is_empty())
-                .then(|| serde_json::to_string(&stored.untrusted_args))
-                .transpose()?,
+            cells.untrusted_args,
             stored.x5t_s256,
             t,
         ])?;
         tx.commit()?;
-        Ok((stored, true))
+        Ok(Created::New(Box::new(stored)))
     }
 
-    fn approval(&self, tenant: &TenantId, id: &str) -> Result<Option<Approval>, AuditError> {
-        let t = tenant.as_str();
-        let conn = self.conn.lock()?;
-        approval_in(&conn, t, id)
-    }
-
-    fn approvals_for_call(
+    /// The transaction of a take: pick among the rows `read` gives and consume the one picked.
+    fn take_once(
         &self,
         tenant: &TenantId,
-        chain_id: &LeaseId,
-        call_hash: &str,
-        state: ApprovalState,
-    ) -> Result<Vec<Approval>, AuditError> {
-        let t = tenant.as_str();
-        let conn = self.conn.lock()?;
-        approvals_for_call(&conn, t, chain_id, call_hash, state)
-    }
-
-    fn approvals(
-        &self,
-        tenant: &TenantId,
-        chain_id: Option<&LeaseId>,
-        state: Option<ApprovalState>,
-        before: Option<u64>,
-        limit: usize,
-    ) -> Result<Vec<(u64, Approval)>, AuditError> {
-        let t = tenant.as_str();
-        let conn = self.conn.lock()?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        // The position is the `position` column (schema version 2), an `INTEGER PRIMARY KEY
-        // AUTOINCREMENT`: it follows insertion order, which is creation order, a row keeps it
-        // (it is the rowid, which `VACUUM` keeps for such a column), and SQLite never gives it
-        // again, even after the newest rows are deleted. A bound is always passed, so the scan
-        // is a range of the table's b-tree from `before` down, however deep the page is.
-        let before = before.map_or(i64::MAX, |b| i64::try_from(b).unwrap_or(i64::MAX));
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {APPROVAL_COLUMNS}, position FROM approvals \
-             WHERE position < ?3 AND +tenant = ?5 AND (?1 IS NULL OR chain_id = ?1) \
-             AND (?2 IS NULL OR state = ?2) ORDER BY position DESC LIMIT ?4"
-        ))?;
-        let mut rows = stmt.query(params![
-            chain_id.map(|c| c.0.as_str()),
-            state.as_ref().map(ApprovalState::as_str),
-            before,
-            limit,
-            t
-        ])?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
-            let pos: i64 = r.get(APPROVAL_COLUMN_COUNT)?;
-            out.push((u64::try_from(pos).unwrap_or(0), approval_from_row(r)?));
-        }
-        Ok(out)
-    }
-
-    fn decide_approval(
-        &self,
-        tenant: &TenantId,
-        id: &str,
-        grant: bool,
-        approver: &Approver,
-        now: OffsetDateTime,
-    ) -> Result<Approval, AuditError> {
-        let t = tenant.as_str();
-        let _gate = self.gate.hold();
-        let mut conn = self.conn.lock()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut a =
-            approval_in(&tx, t, id)?.ok_or_else(|| AuditError::UnknownApproval(id.to_owned()))?;
-        rules::decidable(&a, now)?;
-        rules::live_lease(&a.lease, get_in(&tx, t, &a.lease)?.as_ref(), now)?;
-        a.state = if grant {
-            ApprovalState::Granted
-        } else {
-            ApprovalState::Declined
-        };
-        a.approver = Some(approver.clone());
-        a.decided_at = Some(now);
-        tx.execute(
-            "UPDATE approvals SET state = ?2, approver_subject = ?3, approver_method = ?4, \
-             decided_at = ?5 WHERE id = ?1 AND tenant = ?6 AND state = 'pending'",
-            params![
-                id,
-                a.state.as_str(),
-                approver.subject,
-                approver.method.as_str(),
-                fmt_time(now)?,
-                t
-            ],
-        )?;
-        tx.commit()?;
-        Ok(a)
-    }
-
-    fn take_approval(
-        &self,
-        tenant: &TenantId,
-        chain_id: &LeaseId,
-        lease: &LeaseId,
-        call_hash: &str,
-        holder: Holder<'_>,
+        taking: &Taking<'_>,
+        seen: &Seen,
         decision_id: &str,
-        now: OffsetDateTime,
+        read: impl FnOnce(&Connection) -> Result<Vec<ApprovalRow>, AuditError>,
     ) -> Result<ApprovalTake, AuditError> {
         let t = tenant.as_str();
-        // Read first, without the write gate or a write transaction (A-4): almost every call
-        // has no granted approval, and then there is nothing to consume. The read can only
-        // answer "nothing to consume": a row it finds is taken, or not, by the write
-        // transaction below, which reads the lease and the row again under the write lock. A
-        // grant committed after this read is left for the next call, as if it had landed
-        // after this one.
-        {
-            let conn = self.conn.lock()?;
-            let any = approvals_for_call(&conn, t, chain_id, call_hash, ApprovalState::Granted)?
-                .iter()
-                .any(|a| rules::usable(a, chain_id, lease, call_hash, now));
-            if !any {
-                #[cfg(any(test, feature = "testing"))]
-                {
-                    drop(conn);
-                    self.run_after_approval_read()?;
-                }
-                return Ok(ApprovalTake::Nothing);
-            }
-        }
-        #[cfg(any(test, feature = "testing"))]
-        self.run_after_approval_read()?;
         let _gate = self.gate.hold();
         let mut conn = self.conn.lock()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if rules::live_lease(lease, get_in(&tx, t, lease)?.as_ref(), now).is_err() {
+        let lease = get_in(&tx, t, taking.lease)?;
+        if rules::live_lease(taking.lease, lease.as_ref(), taking.now).is_err() {
             return Ok(ApprovalTake::Nothing);
         }
-        let mut usable: Vec<Approval> =
-            approvals_for_call(&tx, t, chain_id, call_hash, ApprovalState::Granted)?
-                .into_iter()
-                .filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
-                .collect();
-        // A request without the binding an approval was asked for with consumes nothing.
-        let mut a = match rules::pick(usable.iter().enumerate(), holder) {
-            Ok(i) => usable.swap_remove(i),
+        let mut a = match taking.pick(seen, read(&tx)?)? {
+            Ok(a) => a,
             Err(other) => return Ok(other),
         };
         let changed = tx.execute(
@@ -2246,6 +2287,220 @@ impl ApprovalStoreIn for SqliteLeaseStore {
         a.consumed_by = Some(decision_id.to_owned());
         Ok(ApprovalTake::Consumed(Box::new(a)))
     }
+}
+
+impl ApprovalStoreIn for SqliteLeaseStore {
+    fn pending_approvals(
+        &self,
+        tenant: &TenantId,
+        limit: usize,
+    ) -> Result<Vec<Approval>, AuditError> {
+        let t = tenant.as_str();
+        let mut out = Vec::new();
+        {
+            let conn = self.conn.lock()?;
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE state = 'pending' AND tenant = ?2 \
+                 ORDER BY rowid LIMIT ?1"
+            ))?;
+            let mut rows = stmt.query(params![limit, t])?;
+            while let Some(r) = rows.next()? {
+                out.push(approval_from_row(r)?);
+            }
+        }
+        open_all(out, || self.values(tenant))
+    }
+
+    fn create_approval(
+        &self,
+        tenant: &TenantId,
+        approval: &Approval,
+    ) -> Result<(Approval, bool), AuditError> {
+        sealed_approvals::create(
+            approval,
+            || {
+                if !self.sealing.seals(tenant) {
+                    return Ok(Twins::clear(approval));
+                }
+                let pending =
+                    self.run_approvals(tenant, &approval.chain_id, ApprovalState::Pending)?;
+                Twins::look(approval, &pending, || self.values(tenant))
+            },
+            |twins| self.sealing_write(tenant, |w| self.create_once(tenant, approval, twins, w)),
+            || self.values(tenant),
+        )
+    }
+
+    fn approval(&self, tenant: &TenantId, id: &str) -> Result<Option<Approval>, AuditError> {
+        let stored = {
+            let conn = self.conn.lock()?;
+            approval_in(&conn, tenant.as_str(), id)?
+        };
+        stored
+            .map(|row| row.open(&self.values(tenant)?.reader()?))
+            .transpose()
+    }
+
+    fn approvals_for_call(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        call_hash: &str,
+        state: ApprovalState,
+    ) -> Result<Vec<Approval>, AuditError> {
+        if self.sealing.seals(tenant) {
+            let rows = self.run_approvals(tenant, chain_id, state)?;
+            return open_for_call(rows, call_hash, || self.values(tenant));
+        }
+        let calls = [call_hash.to_owned()];
+        let rows = {
+            let conn = self.conn.lock()?;
+            approvals_for_call(&conn, tenant.as_str(), chain_id, &calls, state)?
+        };
+        open_all(rows, || self.values(tenant))
+    }
+
+    fn approvals(
+        &self,
+        tenant: &TenantId,
+        chain_id: Option<&LeaseId>,
+        state: Option<ApprovalState>,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<(u64, Approval)>, AuditError> {
+        let t = tenant.as_str();
+        let mut positions = Vec::new();
+        let mut found = Vec::new();
+        {
+            let conn = self.conn.lock()?;
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            // The position is the `position` column (schema version 2), an `INTEGER PRIMARY KEY
+            // AUTOINCREMENT`: it follows insertion order, which is creation order, a row keeps it
+            // (it is the rowid, which `VACUUM` keeps for such a column), and SQLite never gives it
+            // again, even after the newest rows are deleted. A bound is always passed, so the scan
+            // is a range of the table's b-tree from `before` down, however deep the page is.
+            let before = before.map_or(i64::MAX, |b| i64::try_from(b).unwrap_or(i64::MAX));
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {APPROVAL_COLUMNS}, position FROM approvals \
+                 WHERE position < ?3 AND +tenant = ?5 AND (?1 IS NULL OR chain_id = ?1) \
+                 AND (?2 IS NULL OR state = ?2) ORDER BY position DESC LIMIT ?4"
+            ))?;
+            let mut rows = stmt.query(params![
+                chain_id.map(|c| c.0.as_str()),
+                state.as_ref().map(ApprovalState::as_str),
+                before,
+                limit,
+                t
+            ])?;
+            while let Some(r) = rows.next()? {
+                let pos: i64 = r.get(APPROVAL_COLUMN_COUNT)?;
+                positions.push(u64::try_from(pos).unwrap_or(0));
+                found.push(approval_from_row(r)?);
+            }
+        }
+        let found = open_all(found, || self.values(tenant))?;
+        Ok(positions.into_iter().zip(found).collect())
+    }
+
+    fn decide_approval(
+        &self,
+        tenant: &TenantId,
+        id: &str,
+        grant: bool,
+        approver: &Approver,
+        now: OffsetDateTime,
+    ) -> Result<Approval, AuditError> {
+        let t = tenant.as_str();
+        let unknown = || AuditError::UnknownApproval(id.to_owned());
+        let seen = if self.sealing.seals(tenant) {
+            let row = {
+                let conn = self.conn.lock()?;
+                approval_in(&conn, t, id)?.ok_or_else(unknown)?
+            };
+            rules::decidable(&row.facts(), now)?;
+            Seen::one(tenant, &row, &self.values(tenant)?)?
+        } else {
+            Seen::clear(tenant, "")
+        };
+        self.sealing_write(tenant, |w| {
+            let _gate = self.gate.hold();
+            let mut conn = self.conn.lock()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let row = approval_in(&tx, t, id)?.ok_or_else(unknown)?;
+            let whole = seen.whole(&row)?;
+            rules::decidable(&row.facts(), now)?;
+            let mut a = whole.ok_or_else(|| changed_since(id))?;
+            rules::live_lease(&a.lease, get_in(&tx, t, &a.lease)?.as_ref(), now)?;
+            a.state = if grant {
+                ApprovalState::Granted
+            } else {
+                ApprovalState::Declined
+            };
+            a.approver = Some(approver.clone());
+            a.decided_at = Some(now);
+            tx.execute(
+                "UPDATE approvals SET state = ?2, approver_subject = ?3, approver_method = ?4, \
+                 decided_at = ?5 WHERE id = ?1 AND tenant = ?6 AND state = 'pending'",
+                params![
+                    id,
+                    a.state.as_str(),
+                    w.approver_subject(id, &approver.subject)?,
+                    approver.method.as_str(),
+                    fmt_time(now)?,
+                    t
+                ],
+            )?;
+            tx.commit()?;
+            Ok(a)
+        })
+    }
+
+    fn take_approval(
+        &self,
+        tenant: &TenantId,
+        chain_id: &LeaseId,
+        lease: &LeaseId,
+        call_hash: &str,
+        holder: Holder<'_>,
+        decision_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<ApprovalTake, AuditError> {
+        let t = tenant.as_str();
+        let granted = ApprovalState::Granted;
+        let taking = Taking {
+            chain_id,
+            lease,
+            call_hash,
+            holder,
+            now,
+        };
+        // Read first, without the write gate or a write transaction (A-4): almost every call
+        // has no granted approval, and then there is nothing to consume. The read can only
+        // answer "nothing to consume": a row it finds is taken, or not, by the write
+        // transaction below, which reads the lease and the row again under the write lock. A
+        // grant committed after this read is left for the next call, as if it had landed
+        // after this one.
+        let seen = if self.sealing.seals(tenant) {
+            let rows = self.run_approvals(tenant, chain_id, granted)?;
+            taking.look(tenant, rows, || self.values(tenant))?
+        } else {
+            let seen = Seen::clear(tenant, call_hash);
+            let rows = {
+                let conn = self.conn.lock()?;
+                approvals_for_call(&conn, t, chain_id, &seen.calls, granted)?
+            };
+            taking.any(&seen, &rows)?.then_some(seen)
+        };
+        #[cfg(any(test, feature = "testing"))]
+        self.run_after_approval_read()?;
+        let Some(seen) = seen else {
+            return Ok(ApprovalTake::Nothing);
+        };
+        self.take_once(tenant, &taking, &seen, decision_id, |tx| {
+            approvals_for_call(tx, t, chain_id, &seen.calls, granted)
+        })
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn take_approval_by_id(
@@ -2260,32 +2515,29 @@ impl ApprovalStoreIn for SqliteLeaseStore {
         now: OffsetDateTime,
     ) -> Result<ApprovalTake, AuditError> {
         let t = tenant.as_str();
-        let _gate = self.gate.hold();
-        let mut conn = self.conn.lock()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if rules::live_lease(lease, get_in(&tx, t, lease)?.as_ref(), now).is_err() {
-            return Ok(ApprovalTake::Nothing);
-        }
-        let Some(mut a) =
-            approval_in(&tx, t, id)?.filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
-        else {
-            return Ok(ApprovalTake::Nothing);
+        let taking = Taking {
+            chain_id,
+            lease,
+            call_hash,
+            holder,
+            now,
         };
-        if !holder.satisfies(&a) {
-            return Ok(ApprovalTake::OtherHolder(a.id));
-        }
-        let changed = tx.execute(
-            "UPDATE approvals SET state = 'consumed', consumed_by = ?2 \
-             WHERE id = ?1 AND tenant = ?3 AND state = 'granted'",
-            params![a.id, decision_id, t],
-        )?;
-        if changed != 1 {
-            return Ok(ApprovalTake::Nothing);
-        }
-        tx.commit()?;
-        a.state = ApprovalState::Consumed;
-        a.consumed_by = Some(decision_id.to_owned());
-        Ok(ApprovalTake::Consumed(Box::new(a)))
+        let read = |conn: &Connection| -> Result<Vec<ApprovalRow>, AuditError> {
+            Ok(approval_in(conn, t, id)?.into_iter().collect())
+        };
+        let seen = if self.sealing.seals(tenant) {
+            let rows = {
+                let conn = self.conn.lock()?;
+                read(&conn)?
+            };
+            match taking.look(tenant, rows, || self.values(tenant))? {
+                Some(seen) => seen,
+                None => return Ok(ApprovalTake::Nothing),
+            }
+        } else {
+            Seen::clear(tenant, call_hash)
+        };
+        self.take_once(tenant, &taking, &seen, decision_id, read)
     }
 
     fn restore_approval(
@@ -2403,22 +2655,23 @@ impl RunLimitsIn for SqliteLeaseStore {
         limits: &[HopLimit],
     ) -> Result<(), AuditError> {
         let t = tenant.as_str();
-        let json = serde_json::to_string(limits)
-            .map_err(|e| AuditError::Storage(format!("hop limits do not serialize: {e}")))?;
-        let _gate = self.gate.hold();
-        let conn = self.conn.lock()?;
-        let changed = conn
-            .prepare_cached(
-                "INSERT INTO hop_limits (lease, limits, tenant) VALUES (?1, ?2, ?3) \
-                 ON CONFLICT (lease) DO UPDATE SET limits = excluded.limits \
-                 WHERE hop_limits.tenant = excluded.tenant",
-            )?
-            .execute(params![lease.0, json, t])?;
-        if changed == 0 {
-            // Another tenant holds a row under this lease id.
-            return Err(AuditError::HeldByOtherTenant(lease.0.clone()));
-        }
-        Ok(())
+        self.sealing_write(tenant, |w| {
+            let text = w.hop_limits(&lease.0, limits)?;
+            let _gate = self.gate.hold();
+            let conn = self.conn.lock()?;
+            let changed = conn
+                .prepare_cached(
+                    "INSERT INTO hop_limits (lease, limits, tenant) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT (lease) DO UPDATE SET limits = excluded.limits \
+                     WHERE hop_limits.tenant = excluded.tenant",
+                )?
+                .execute(params![lease.0, text, t])?;
+            if changed == 0 {
+                // Another tenant holds a row under this lease id.
+                return Err(AuditError::HeldByOtherTenant(lease.0.clone()));
+            }
+            Ok(())
+        })
     }
 
     fn hop_limits(
@@ -2427,16 +2680,16 @@ impl RunLimitsIn for SqliteLeaseStore {
         lease: &LeaseId,
     ) -> Result<Option<Vec<HopLimit>>, AuditError> {
         let t = tenant.as_str();
-        let conn = self.conn.lock()?;
-        let json: Option<String> = conn
-            .prepare_cached("SELECT limits FROM hop_limits WHERE lease = ?1 AND tenant = ?2")?
-            .query_row(params![lease.0, t], |r| r.get(0))
-            .optional()?;
-        json.map(|j| {
-            serde_json::from_str(&j)
-                .map_err(|e| AuditError::Storage(format!("hop limits of `{}`: {e}", lease.0)))
-        })
-        .transpose()
+        let stored: Option<String> = {
+            let conn = self.conn.lock()?;
+            let mut stmt = conn
+                .prepare_cached("SELECT limits FROM hop_limits WHERE lease = ?1 AND tenant = ?2")?;
+            stmt.query_row(params![lease.0, t], |r| r.get(0))
+                .optional()?
+        };
+        stored
+            .map(|s| self.values(tenant)?.reader()?.hop_limits(&lease.0, &s))
+            .transpose()
     }
 
     fn budget_summary(

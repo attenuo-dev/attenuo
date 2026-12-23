@@ -251,7 +251,9 @@ pub struct ChangeFailed {
     /// keep it as unsettled when the record may be in the log). On an atomic store it is so
     /// only when the commit's outcome is unknown ([`AuditError::may_be_in_log`]): the change
     /// and its records are then in the store together, or neither is, and the caller treats
-    /// it as before too. Otherwise nothing of the unit is in the store.
+    /// it as before too; or when a revocation by user committed with its records and other
+    /// leases of the user may be active ([`AuditError::Sealing`]): the caller revokes again.
+    /// Otherwise nothing of the unit is in the store.
     pub applied: bool,
 }
 

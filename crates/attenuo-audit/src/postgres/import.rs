@@ -63,11 +63,12 @@
 //! something else than its columns is refused (`bad_value`).
 //!
 //! **Not copied.** The console's sign-ins in progress and sessions ([`NOT_COPIED_TABLES`]):
-//! operators sign in again. `checkpoint_deliveries` starts empty (SQLite kept the sink's progress in
-//! memory): the first leader ships the newest checkpoint again, and a prune waits for a
-//! delivery after the import. The leader rows stay at epoch 0, so the first node to start
-//! is the first leader. Rows below the newest anchor that a prune had not deleted yet are not
-//! retained and not copied. The schema version history is Postgres's own.
+//! operators sign in again. Their accounts and groups are copied, with the change counter, so
+//! that a person who was blocked stays blocked. `checkpoint_deliveries` starts empty (SQLite
+//! kept the sink's progress in memory): the first leader ships the newest checkpoint again,
+//! and a prune waits for a delivery after the import. The leader rows stay at epoch 0, so the
+//! first node to start is the first leader. Rows below the newest anchor that a prune had not
+//! deleted yet are not retained and not copied. The schema version history is Postgres's own.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -480,6 +481,62 @@ pub(crate) const TABLES: &[TableSpec] = &[
         ],
         sqlite_order: "tenant, kid",
         pg_order: "tenant COLLATE \"C\", kid COLLATE \"C\"",
+        overriding: false,
+    },
+    TableSpec {
+        name: "console_accounts",
+        columns: &[
+            ("id", Text),
+            ("issuer", Text),
+            ("external_id", Text),
+            ("user_name", Text),
+            ("user_name_key", Text),
+            ("state", Text),
+            ("held", Bool),
+            ("last_change", Int),
+            ("created_at", Int),
+            ("updated_at", Int),
+        ],
+        sqlite_order: "id",
+        pg_order: "id COLLATE \"C\"",
+        overriding: false,
+    },
+    TableSpec {
+        name: "console_groups",
+        columns: &[
+            ("id", Text),
+            ("issuer", Text),
+            ("display_name", Text),
+            ("display_name_key", Text),
+            ("external_id", OptText),
+            ("incomplete", Bool),
+            ("created_at", Int),
+            ("updated_at", Int),
+        ],
+        sqlite_order: "id",
+        pg_order: "id COLLATE \"C\"",
+        overriding: false,
+    },
+    TableSpec {
+        name: "console_group_members",
+        columns: &[("group_id", Text), ("account_id", Text)],
+        sqlite_order: "group_id, account_id",
+        pg_order: "group_id COLLATE \"C\", account_id COLLATE \"C\"",
+        overriding: false,
+    },
+    TableSpec {
+        name: "console_scim_state",
+        columns: &[
+            ("id", Int),
+            ("change_counter", Int),
+            ("unknown_change", Int),
+            ("issuer", OptText),
+            ("client_id", OptText),
+            ("join_claim", OptText),
+            ("unknown_accounts", OptText),
+        ],
+        sqlite_order: "id",
+        pg_order: "id",
         overriding: false,
     },
     TableSpec {
@@ -1140,6 +1197,10 @@ pub(crate) const NON_EMPTY: &str = "SELECT array_remove(ARRAY[ \
      CASE WHEN EXISTS (SELECT 1 FROM audit_export_cursors) THEN 'audit_export_cursors' END, \
      CASE WHEN EXISTS (SELECT 1 FROM console_logins) THEN 'console_logins' END, \
      CASE WHEN EXISTS (SELECT 1 FROM console_sessions) THEN 'console_sessions' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM console_accounts) THEN 'console_accounts' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM console_groups) THEN 'console_groups' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM console_group_members) THEN 'console_group_members' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM console_scim_state) THEN 'console_scim_state' END, \
      CASE WHEN EXISTS (SELECT 1 FROM chain_meta) THEN 'chain_meta' END, \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_audit_heads) THEN 'tenant_audit_heads' END, \
      CASE WHEN EXISTS (SELECT 1 FROM tenant_audit) THEN 'tenant_audit' END, \
@@ -1344,6 +1405,12 @@ pub(crate) fn row_check(
         "checkpoints" => &[("seq", 0, "seq >= 0")],
         "audit_anchors" => &[("through_seq", 1, "through_seq > 0")],
         "run_span_counts" => &[("spans", 1, "spans > 0")],
+        "console_accounts" => &[("last_change", 0, "last_change >= 0")],
+        "console_scim_state" => &[
+            ("id", 1, "id = 1"),
+            ("change_counter", 0, "change_counter >= 0"),
+            ("unknown_change", 0, "unknown_change >= 0"),
+        ],
         "audit_export_cursors" => &[
             ("delivered_seq", 0, "delivered_seq >= 0"),
             ("last_sent_seq", 0, "last_sent_seq >= 0"),
@@ -1370,6 +1437,27 @@ pub(crate) fn row_check(
             }
         }
     }
+    let text_at = |name: &str| {
+        column(name).and_then(|i| match &values[i] {
+            Value::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+    };
+    let words: &[(&str, &[&str], &str)] = match spec.name {
+        "console_accounts" => &[(
+            "state",
+            &["active", "inactive", "deleted"],
+            "active, inactive or deleted",
+        )],
+        "console_scim_state" => &[("unknown_accounts", &["refuse", "allow"], "refuse or allow")],
+        _ => &[],
+    };
+    for (name, allowed, rule) in words {
+        if let Some(v) = text_at(name).filter(|v| !allowed.contains(v)) {
+            let shown = format!("{:?}", v.chars().take(64).collect::<String>());
+            return Err(bad(key(), name, shown, rule));
+        }
+    }
     match spec.name {
         "delegated_keys" => {
             if let Err(e) = delegated_key_check(values) {
@@ -1386,6 +1474,21 @@ pub(crate) fn row_check(
                         text(0)
                     ),
                 ));
+            }
+        }
+        "console_scim_state" => {
+            let settings = ["issuer", "client_id", "join_claim", "unknown_accounts"];
+            let set = settings.iter().filter(|n| text_at(n).is_some()).count();
+            if set != 0 && set != settings.len() {
+                return Err(bad(
+                    key(),
+                    "issuer",
+                    "set without the settings that go with it, or left out beside them".into(),
+                    "issuer, client_id, join_claim and unknown_accounts are all set or all null",
+                ));
+            }
+            if int_at("id").is_some_and(|id| id != 1) {
+                return Err(bad(key(), "id", key(), "id = 1"));
             }
         }
         "audit" => {

@@ -1401,7 +1401,8 @@ fn the_retained_clause_keeps_each_read_on_its_index() {
              ORDER BY seq"
         ),
         format!(
-            "SELECT {ENTRY_COLUMNS} FROM audit WHERE kind = ?1 AND tool = ?2 AND decision = ?3 \
+            "SELECT {ENTRY_COLUMNS} FROM audit WHERE kind = ?1 \
+             AND tool IN (SELECT value FROM json_each(?2)) AND decision = ?3 \
              AND seq > ?4 AND {RETAINED} ORDER BY seq LIMIT 1"
         ),
         format!(
@@ -1771,7 +1772,7 @@ pub(super) fn revocation(i: i64) -> DecisionRecord {
 #[test]
 fn a_batch_owes_one_checkpoint_at_its_last_boundary_or_its_head_after_a_gap() {
     use crate::chain_engine::memory::MemoryChain;
-    use crate::chain_engine::{append_in, owed_in, ChainTx};
+    use crate::chain_engine::{append_in, owed_in, ChainTx, SealedRun};
     // (observed, head, newest checkpoint, every) -> owed
     for (observed, head, last, every, owed) in [
         (0, 1, 0, 0, None),
@@ -1802,7 +1803,13 @@ fn a_batch_owes_one_checkpoint_at_its_last_boundary_or_its_head_after_a_gap() {
         let records = (1..=i64::try_from(head).unwrap())
             .map(|i| record(i).into())
             .collect();
-        assert!(append_in(&mut chain, records, None, false).is_ok());
+        assert!(append_in(
+            &mut chain,
+            records,
+            None,
+            crate::chain_engine::Bound::Ordinary
+        )
+        .is_ok());
         if last > 0 {
             let hash = chain.entries[&last].0.entry_hash.clone();
             assert!(chain
@@ -1817,7 +1824,7 @@ fn a_batch_owes_one_checkpoint_at_its_last_boundary_or_its_head_after_a_gap() {
                 .unwrap());
         }
         let observed = (observed != u64::MAX).then_some(observed);
-        let (h, targets) = owed_in(&mut chain, every, observed, None).unwrap();
+        let (h, targets) = owed_in(&mut chain, every, observed, None, SealedRun::Refuse).unwrap();
         assert_eq!(h, head);
         assert!(targets.len() <= 1);
         assert_eq!(

@@ -3,8 +3,8 @@
 
 use attenuo_core::{DecisionRecord, TenantId};
 
-use super::big;
-use super::log::{entry_columns, entry_of, PostgresAudit};
+use super::log::PostgresAudit;
+use super::opening::{key_entries, tenant_key_entries};
 use crate::chain::ChainRef;
 use crate::chains::{stamped, AuditChainsIn};
 use crate::error::AuditError;
@@ -35,43 +35,18 @@ impl ChainKeyRecords for PostgresAudit {
         tool: &str,
     ) -> Result<Vec<DecisionRecord>, AuditError> {
         check_key_tool(tool)?;
-        // Above the anchor this handle trusts, as every read is. No key record names a
-        // chain id, which narrows the read by an index in both tables.
-        let rows = if tenant.is_default() {
-            self.inner.store.fenced_snapshot(|tx| {
-                let floor = self.inner.floor(tx)?;
-                tx.query(
-                    concat!(
-                        "SELECT ",
-                        entry_columns!(),
-                        " FROM audit WHERE chain_id IS NULL AND kind = 'admin' AND tool = $1 \
-                         AND seq > $2 AND seq <= (SELECT seq FROM audit_head WHERE id = 1) \
-                         ORDER BY seq"
-                    ),
-                    &[&tool, &floor],
-                )
-            })?
+        // Above the anchor this handle trusts, as every read is.
+        let entries = if tenant.is_default() {
+            self.inner
+                .store
+                .fenced_snapshot(|tx| key_entries(tx, &self.inner.trust, tool))?
         } else {
-            let chain = ChainRef::of(tenant);
             let trust = self.inner.trust_of(tenant);
-            let t = tenant.as_str();
-            self.inner.store.tenant_fenced_snapshot(tenant, |tx| {
-                let floor = super::trust::tenant_trusted_anchor(tx, &trust, &chain)?
-                    .map_or(0, |a| a.anchor.through_seq);
-                let floor = big(floor, "seq")?;
-                tx.query(
-                    concat!(
-                        "SELECT ",
-                        entry_columns!(),
-                        " FROM tenant_audit WHERE tenant = $3 AND chain_id IS NULL \
-                         AND kind = 'admin' AND tool = $1 AND seq > $2 AND seq <= \
-                         (SELECT seq FROM tenant_audit_heads WHERE tenant = $3) ORDER BY seq"
-                    ),
-                    &[&tool, &floor, &t],
-                )
-            })?
+            let chain = ChainRef::of(tenant);
+            self.inner
+                .store
+                .tenant_fenced_snapshot(tenant, |tx| tenant_key_entries(tx, &trust, &chain, tool))?
         };
-        let entries: Result<Vec<_>, _> = rows.iter().map(entry_of).collect();
-        key_records_of(tenant, entries?)
+        key_records_of(tenant, entries)
     }
 }

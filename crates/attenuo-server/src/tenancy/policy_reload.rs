@@ -33,7 +33,9 @@
 //! the path rule (`crate::tenancy::paths::MAX_FILE_BYTES`), whatever `max_policy_bytes` says.
 //!
 //! **Order and locks.** It holds the tenants reload's lock from its first read to its swap, so
-//! a tenants reload, a guard reload or another policy reload never crosses it. A node that no
+//! a tenants reload, a guard reload or another policy reload never crosses it. A tenant that lost
+//! its keys while the reload waited for the lock, or before its record, is answered `404
+//! tenant_unknown`: nothing goes in its chain and its policies stay. A node that no
 //! longer serves the request's term answers `503 not_leader` before anything is written. The
 //! `allow` record goes in the tenant's own chain before the swap; when it cannot be written,
 //! nothing changes (`admin_action_not_audited`). On a leader on Postgres the digests in force
@@ -191,6 +193,11 @@ pub(crate) async fn reload_tenant_policies(
         .filter(TenantEntry::enabled)
         .ok_or_else(unknown)?;
     let old = entry.spec.clone().ok_or_else(unknown)?;
+    // What held the lock before this one may have taken the tenant's keys away (a tenants
+    // reload that holds it): the route was open when the request came in, not any more.
+    if state.tenants().routable(&id).is_none() {
+        return Err(held(tenant));
+    }
     let policy_path = old.file.policy.policies_path.clone().ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
@@ -384,6 +391,11 @@ pub(crate) async fn reload_tenant_policies(
             let _reloading = reloading;
             // A node that lost its term writes nothing and changes nothing.
             s.leadership.may_change()?;
+            // Asked again right before the record: the tenant's own keys reload, which does
+            // not take the reload lock, may hold the tenant too.
+            if s.tenants().routable(&record_tenant).is_none() {
+                return Err(held(&name));
+            }
             // The `allow` in the tenant's own chain, before the swap: applied only with it.
             let record = crate::routes::admin_record(
                 &who,
@@ -436,6 +448,16 @@ pub(crate) async fn reload_tenant_policies(
     }))
 }
 
+/// `404 tenant_unknown` for a tenant that has no keys now (held, disabled or removed), the
+/// answer its routes give then: nothing goes in its chain.
+fn held(tenant: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "tenant_unknown",
+        format!("tenant `{tenant}` is not served now: it has no keys here; {UNCHANGED}"),
+    )
+}
+
 fn files_changed(tenancy: &Tenancy, tenant: &str, why: &str) -> ApiError {
     ApiError::new(
         StatusCode::CONFLICT,
@@ -449,7 +471,9 @@ fn files_changed(tenancy: &Tenancy, tenant: &str, why: &str) -> ApiError {
 }
 
 /// Record a refused reload as a `deny` in the tenant's chain, whose reason is the refusal's
-/// code, and hand the refusal back. A failure to record is logged.
+/// code, and hand the refusal back; in the platform's records for a tenant that lost its keys
+/// meanwhile, whose chain takes none
+/// ([`crate::tenancy::key_reload::chain_takes_no_record`]). A failure to record is logged.
 async fn refused(
     state: &Arc<AppState>,
     id: &TenantId,
@@ -463,16 +487,18 @@ async fn refused(
     let tenant = id.clone();
     let _ = state
         .blocking(move |s| {
-            let record = crate::routes::admin_record(
-                &who,
-                TOOL,
-                Decision::Deny,
-                &reason,
-                Vec::new(),
-                args,
-                now,
-            );
+            let (deny, leases) = (Decision::Deny, Vec::new());
+            if crate::tenancy::key_reload::chain_takes_no_record(s, tenant.as_str()) {
+                return crate::routes::audit_platform(
+                    s, &who, TOOL, deny, &reason, leases, args, now,
+                )
+                .map(drop)
+                .map_err(|e| e.detail);
+            }
+            let record = crate::routes::admin_record(&who, TOOL, deny, &reason, leases, args, now);
             attenuo_audit::AuditSink::append(s.stores_of(tenant).audit.as_ref(), record)
+                .map(drop)
+                .map_err(|e| e.to_string())
         })
         .await
         .inspect_err(|e| tracing::error!(error = %e, "refused tenant policy reload not audited"));

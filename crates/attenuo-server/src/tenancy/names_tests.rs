@@ -436,6 +436,26 @@ async fn a_missing_directory_never_retires_a_name() {
     assert!(s.serves("acme"));
 }
 
+/// A store too busy for the first try of each read of the tenant names is asked again: a tenants
+/// reload goes on, serves the tenants it served, and refuses a retired name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_store_is_asked_again_for_the_tenant_names() {
+    let f = Fixture::new();
+    f.tenant("acme", true);
+    f.tenant("beta", false);
+    let s = f.start();
+    assert_eq!(s.retire("beta").await.0, StatusCode::OK);
+    f.tenant("beta", true);
+    let audit = &**s.state.unscoped_audit();
+    crate::tenancy::names::hooks::start(audit);
+    s.reload().await;
+    // The names, the last act of acme's and of beta's, and the counts of beta's.
+    assert_eq!(crate::tenancy::names::hooks::end(audit), 4);
+    assert!(s.serves("acme") && !s.serves("beta"));
+    let why = s.last_error("beta").expect("beta is refused");
+    assert!(why.contains("tenant_name_retired"), "{why}");
+}
+
 /// A disabled tenant keeps its name: through a reload and a restart its row stays served,
 /// and enabling it again serves it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -776,6 +796,90 @@ async fn a_confirmed_reuse_waits_while_a_takeover_holds() {
     s.reload().await;
     assert_eq!(s.records_in(&acme, TOOL_TENANT_NAME_REUSED).len(), 1);
     assert!(s.serves("acme"));
+}
+
+/// A confirmed reuse of a name whose old chain's import does not agree with its marker is
+/// refused for that directory only: nothing is written in the chain, the row stays retired, and
+/// the reload loads the other tenants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reuse_of_a_name_whose_import_does_not_agree_is_refused_alone() {
+    let mut f = Fixture::new();
+    f.tenant("acme", true);
+    let s = f.start();
+    s.activity("acme", 4);
+    s.signed("acme");
+    f.tenant("acme", false);
+    s.reload().await;
+    assert_eq!(s.retire("acme").await.0, StatusCode::OK);
+    drop(s);
+    f.tenant("acme", true);
+    let confirm = confirm_in(&f.start().last_error("acme").unwrap());
+    f.reuse(&[("acme", &confirm)]);
+    let s = f.start();
+    // A marker for a chain that was not imported.
+    rusqlite::Connection::open(&f.config.audit.sqlite_path)
+        .unwrap()
+        .execute(
+            "INSERT INTO audit_meta (key, value) VALUES ('tenant_import:acme', '{}')",
+            [],
+        )
+        .unwrap();
+    f.tenant("beta", true);
+    let body = s.reload().await;
+    let why = s.last_error("acme").unwrap();
+    assert!(why.contains("tenant_import_mismatch"), "{why}");
+    assert_eq!(body["changes"]["added"], json!(["beta"]), "{body}");
+    let acme = tenant_id("acme");
+    assert!(s.records_in(&acme, TOOL_TENANT_NAME_REUSED).is_empty());
+    assert_eq!(s.row("acme"), Some(NameState::Retired));
+    assert!(!s.serves("acme"));
+    assert!(s.serves("beta"));
+}
+
+/// A tenant's own keys that Vault does not give now may be read later; those of a broken key
+/// file, or of a Vault key the config does not pin, not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_keys_vault_may_give_later_are_worth_another_try() {
+    let f = Fixture::new();
+    f.tenant("acme", true);
+    let s = f.start();
+    let spec = s.state.tenants().others().entries["acme"]
+        .spec
+        .clone()
+        .unwrap();
+    let ask = |config: &Config| {
+        let tenancy = crate::tenancy::Tenancy::from_config(config)
+            .unwrap()
+            .unwrap();
+        tokio::task::block_in_place(|| {
+            crate::tenancy::names::own_keys_of(&s.state, &tenancy, &spec)
+        })
+        .map(drop)
+        .map_err(|e| (e.why, e.retry))
+    };
+    assert_eq!(ask(&f.config), Ok(()));
+    std::fs::write(f.key_file("acme"), "no key").unwrap();
+    assert_eq!(ask(&f.config), Err(("key_file_invalid".into(), false)));
+    // Nothing answers at that address.
+    let mut vault = f.config.clone();
+    vault.issuer.vault = Some(
+        toml::from_str(
+            "address = \"http://127.0.0.1:1\"\nmount = \"transit\"\nkey = \"main\"\n\
+             key_version = 1\nexpected_kids = [\"main-kid\"]\ntoken_env = \"PATH\"\n",
+        )
+        .unwrap(),
+    );
+    vault.issuer.private_key_pem_path = None;
+    let t = vault.tenancy.as_mut().unwrap();
+    t.keys_directory = None;
+    let pins = "key_prefix = \"tenant-\"\n[platform]\nkey_version = 1\n\
+                expected_kids = [\"platform-kid\"]\n";
+    t.vault = Some(toml::from_str(pins).unwrap());
+    assert_eq!(ask(&vault), Err(("keys_signer_failed".into(), false)));
+    let pin = "[tenants.acme]\nkey_version = 1\nexpected_kids = [\"acme-kid\"]\n";
+    let t = vault.tenancy.as_mut().unwrap();
+    t.vault = Some(toml::from_str(&format!("{pins}{pin}")).unwrap());
+    assert_eq!(ask(&vault), Err(("keys_signer_failed".into(), true)));
 }
 
 /// The current confirmation is not enough: the tenant's keys must verify the old chain's

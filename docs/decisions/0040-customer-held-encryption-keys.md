@@ -103,9 +103,11 @@ The query columns of a sealed row hold copies of the header's tags (or `''` for 
 | `hop_limits` | `limits` | `lease` | |
 | `leases` | `revoke_reason` | ids, parent, times: enforcement on every call | |
 | `audit_pending` (Postgres) | `record_json` is the record's envelope | `record_id`, `slack`, `created_at`, `tenant` | |
-| `console_sessions` | `display`, `claims` | digests, role, times | `subject` (platform index key) |
+| `console_sessions` | `display`, `claims` | digests, role, times, `client_id`, and `external_id`, which is empty while `[admin_ui.scim]` is off (next row) | `subject` (platform index key) |
+| `console_accounts`, `console_groups`, `console_group_members`, `console_scim_state` ([ADR-0045](0045-saml-and-scim-for-console-operators.md)) | nothing yet | all, user names and the provider's ids included. Not designed: until it is, `[encryption]` and `[admin_ui.scim]` do not run together | |
 | `lease_sessions`, `lease_cnf`, `lease_resources`, `lease_bindings`, `run_labels`, `run_spans`, `run_span_counts`, `budget_*`, `user_windows*`, `used_credentials`, cluster tables | nothing | digests, HMACs, random ids, thumbprints, counters, configured names (capability patterns, resource URLs, upstream names) read on every call | |
 | `checkpoints`, `audit_anchors`, `chain_meta`, export cursors | nothing | hashes, signatures, positions | |
+| `delegated_keys` ([ADR-0041](0041-cloud-kms-and-hsm-signers.md)) | nothing | certificates of public keys, key ids, node names, times | |
 
 **Rollback of a sealed cell.** The associated data of a value names its tenant, table, column and row key, so a value cannot be moved to another cell. It does not carry a version, so someone who can write the table can put back an older ciphertext of the same cell (an earlier `approver_subject`, `claims` or `limits`). That is a rollback of enforcement state, which the database writer can already do to any clear row (the database is inside the trust boundary for integrity, ADR-0037 section 8; attacker A11 with write access, section 9). A version in the associated data would not stop it either: the writer rolls back the version column with the value, and nothing outside the database holds the current version. The audit chain, which is hashed and signed, is where the evidence of each change lives.
 
@@ -426,15 +428,16 @@ The second step (plan PR 2, `crates/attenuo-kms`) fixed these details of section
 9. **No single flight.** Concurrent requests that find a key due at once each call the KMS; plan PR 9 adds one call per key and a pause between tries during an outage (built: amendment of 2026-12-22).
 10. **Marking the process not dumpable** is the program's choice, made once at start, not a side effect of building a cache or a key file wrapper.
 
-### Amendment (2026-12-22): sealed values, the parts before the stores
+### Amendment (2026-12-22): sealed values
 
-The first part of plan PR 6 (`crates/attenuo-audit/src/value_seal.rs`, `crates/attenuo-server/src/encryption/sealer.rs`) fixed these details of sections 1, 4 and 6. No store uses it yet.
+The first part of plan PR 6 (`crates/attenuo-audit/src/value_seal.rs`, `crates/attenuo-server/src/encryption/sealer.rs`) fixed the first five of these details of sections 1, 4 and 6, and its last part (the console's sessions) the sixth. The SQLite and the Postgres store use it when they are given keys, which no config does yet.
 
 1. **The sealer sits in the stores**, SQLite and Postgres, not in the handle that names a tenant for them. The stores compare values and build records inside their transactions, where the handle cannot reach. The keys are got ready before the store takes its lock or opens its transaction, because the key rows are in the same store; inside, sealing works from memory only.
-2. **Which revocations need only clear state** (section 4). A revocation by lease, by chain or by session does. It never fails for a key; with no key to seal the operator's reason with, the lease row is written with no reason, and the audit record has it as far as that record can hold content. A revocation by user looks leases up by the tag of the subject, so it needs every index key of the tenant. When one of them cannot be used it fails and changes nothing, rather than revoke some of the user's leases and report that it revoked all.
+2. **Which revocations need only clear state** (section 4). A revocation by lease, by chain or by session does. It never fails for a key; with no key to seal the operator's reason with, the lease row is written with no reason, and the reason is then only in the answer, the `lease.revoked` notice and the server's log: the audit record of a revocation holds a digest that covers the reason, not its text. A revocation by user looks leases up by the tag of the subject, so it needs every index key of the tenant. When one of them cannot be used it fails and changes nothing, rather than revoke some of the user's leases and report that it revoked all. When it finds that only after a first pass has committed, it fails too, what was revoked stays revoked, and the answer says so.
 3. **Row keys in the associated data** (section 5). They are the primary key of the table, except `id` for `approvals` and `event_id` for `notice_outbox`. The primary keys of those two (on SQLite for `approvals`, on both stores for `notice_outbox`) are numbers the database gives at the insert, when the value is already sealed. The columns used are unique and never change.
 4. **What a tagged column holds** (section 1). Only the tag. The value and the id of the index key the tag was made under are in the envelope of a sibling cell of the row: `call_hash` in `approvals.arguments`, `subject` in `lease_subjects.issuer`, `subject` in `console_sessions.display`. A read makes the tag again from them and refuses the row when it differs, so a tag cannot be changed on its own.
 5. **A lookup covers every index key the tenant's audit chain vouches for**, also the lookup of an identical approval. The chain, not the key rows, says which keys those are: a vouched key that cannot be used fails the lookup, and a key row the chain does not know is ignored.
+6. **The console during an outage** (section 4). A console session is a platform row and needs the platform's keys. While they cannot be had, a sign-in, a step-up and every use of a session are refused with a 503 and change nothing; the admin token still works. A key that was withdrawn makes the answer a 500: a sign-in and a use of a session still change nothing, but a step-up ends its session, since the server cannot read then what the session holds. A logout needs no key: it deletes the session by the digest of its id, and its audit record names no account when the session could not be opened. Ending an account's sessions by `sub` looks them up by tag, so it needs every index key of the platform: it fails and changes nothing when one cannot be used. When the keys are lost after it ended some sessions, it is an error too, those stay ended, and it has to be tried again. Whether a session ended is known from its clear times, so sessions still end in time, and are deleted, with no key.
 
 ### Amendment (2026-12-22): the Vault backend as built
 
@@ -456,6 +459,9 @@ The writer (plan PR 5, `crates/attenuo-audit/src/record_seal.rs`) fixed these de
 2. **A key's record is appended by itself**, and is durable before anything is sealed under the key, not in one batch with the first sealed record. A column value sealed under the key waits for the same record. The chain can hold the record of one key more than once; the copies must agree, or the key is refused.
 3. **A pending record on Postgres is sealed when it is written**, not when it reaches the chain.
 4. **`tenant.import` stays in the clear where it starts an imported chain's own section**, before any key of the tenant is in that chain. Its copy in the platform's chain is sealed as any other record there.
+5. **A prune keeps the records of the keys.** Before the entries go, each key whose last record is among them gets a new one at the end of the chain, the same but for its id and its time. So the retained chain vouches for every key the tenant has, whatever was pruned.
+6. **The prune opens what its checkpoint covers**, as the signer does, and seals its own record.
+7. **A search uses every index key of the chain**, not only those of the range (section 6). A chain makes one a month, so the list stays short, and the chain says at once which keys there are. A key that cannot be had fails the search.
 
 ### 10. Out of scope
 

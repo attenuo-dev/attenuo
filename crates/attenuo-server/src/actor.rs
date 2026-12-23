@@ -12,13 +12,15 @@
 //! # Verification ([`ActorTrustRegistry::verify`])
 //!
 //! 1. Header and payload decode. A header with `crit` is refused (RFC 7515 section 4.1.11:
-//!    this server understands no extension). A header `typ` naming another kind of token (`attenuo+jwt`,
-//!    `oauth-id-jag+jwt`, `at+jwt`, `oauth-wag+jwt`) is refused, so a delegation token, an
-//!    ID-JAG, an access token or a Workload Authorization Grant cannot double as an actor
-//!    token.
+//!    this server understands no extension). A header `typ` that is not a string, or that names
+//!    another kind of token ([`crate::idp::names_another_kind`]), is refused, so nothing attenuo
+//!    signs (a delegation token, an approval token, a DPoP proof, a client assertion), no
+//!    ID-JAG, no access token and no Workload Authorization Grant can double as an actor token.
 //! 2. The entry is chosen from the unverified `iss` and `sub`: an entry with `issuer` needs the
 //!    same `iss`; an entry with `spiffe_trust_domain` needs `sub` to be a SPIFFE ID in that
-//!    trust domain. No match is refused before any network call.
+//!    trust domain. No match is refused before any network call. Then the header `typ` must be
+//!    absent, `JWT` or `JOSE`, or one of the entry's `token_types`, which a SPIFFE entry cannot
+//!    have (JWT-SVID section 2.3). Any other is refused, also before any network call.
 //! 3. `alg` must be one of the entry's `allowed_algs` (asymmetric only); the key is looked up by
 //!    `kid`.
 //! 4. Signature; then `iss` (when the entry names one), `aud` (string or array containing the
@@ -36,6 +38,7 @@
 use std::str::FromStr;
 use std::time::Duration;
 
+use attenuo_token::jose::typ_is;
 use axum::http::StatusCode;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -51,25 +54,19 @@ use crate::idp::numeric_date;
 /// RFC 8693 §3 token type the `actor_token_type` must name.
 pub(crate) const ACTOR_TOKEN_TYPE: &str = attenuo_token::JWT_TOKEN_TYPE_URN;
 
+/// The header `typ` values every entry takes, as it takes a token with none: they say that the
+/// token is a JWT, or a compact JWS, and not which kind.
+const PLAIN_TYPES: [&str; 2] = ["JWT", "JOSE"];
+
 /// Timeout for JWKS requests.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Header `typ` values that mark a token as something other than an identity assertion.
-/// A Workload Authorization Grant (`crate::idp::wag`) is refused too, configured or not: a WIP
-/// may sign its WAGs with the key and audience of an `[[actor_trust]]` entry (ADR-0042).
-const FOREIGN_TYPS: &[&str] = &[
-    attenuo_token::TOKEN_TYPE,
-    "oauth-id-jag+jwt",
-    "at+jwt",
-    crate::idp::wag::WAG_TYP,
-];
 
 /// A rejected actor token.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ActorTokenError {
     #[error("actor_token is not a well-formed JWT: {0}")]
     Malformed(String),
-    #[error("actor_token typ `{0}` names another kind of token")]
+    #[error("actor_token header typ is not accepted: {0}")]
     TypMismatch(String),
     #[error("actor_token issuer {0} is not a trusted [[actor_trust]] entry")]
     UntrustedIssuer(String),
@@ -261,6 +258,16 @@ impl Entry {
         }
         true
     }
+
+    /// Does this entry take a token with the header `typ` `typ`?
+    fn takes_type(&self, typ: &str) -> bool {
+        let listed = self.config.token_types.iter().flatten();
+        PLAIN_TYPES
+            .iter()
+            .copied()
+            .chain(listed.map(String::as_str))
+            .any(|t| typ_is(typ, t))
+    }
 }
 
 /// The configured `[[actor_trust]]` entries, each with its key cache.
@@ -320,11 +327,16 @@ impl ActorTrustRegistry {
         let (header, payload) = peek(token)?;
         attenuo_token::jose::check_crit(&header)
             .map_err(|why| ActorTokenError::Malformed(why.into()))?;
-        if let Some(typ) = header.get("typ").and_then(Value::as_str) {
-            if FOREIGN_TYPS.iter().any(|t| crate::idp::typ_is(typ, t)) {
-                return Err(ActorTokenError::TypMismatch(typ.to_owned()));
+        let typ = match header.get("typ") {
+            None => None,
+            Some(Value::String(typ)) if crate::idp::names_another_kind(typ, None) => {
+                return Err(ActorTokenError::TypMismatch(format!(
+                    "`{typ}` names another kind of token"
+                )));
             }
-        }
+            Some(Value::String(typ)) => Some(typ.as_str()),
+            Some(_) => return Err(ActorTokenError::TypMismatch("it is not a string".into())),
+        };
         let iss = payload.get("iss").and_then(Value::as_str);
         let sub = payload.get("sub").and_then(Value::as_str);
         let entry = self
@@ -338,6 +350,11 @@ impl ActorTrustRegistry {
                     (None, None) => "(no iss, no sub)".into(),
                 })
             })?;
+        if let Some(typ) = typ.filter(|t| !entry.takes_type(t)) {
+            return Err(ActorTokenError::TypMismatch(format!(
+                "`{typ}` is neither `JWT`, `JOSE` nor one of the entry's token_types"
+            )));
+        }
 
         let alg_name = header.get("alg").and_then(Value::as_str).unwrap_or("");
         let alg = Algorithm::from_str(alg_name)
@@ -452,6 +469,15 @@ fn build_entry(cfg: &ActorTrustConfig, client: &reqwest::Client) -> anyhow::Resu
         }
         _ => {}
     }
+    if let Some(types) = &cfg.token_types {
+        if trust_domain.is_some() {
+            return Err(fail(
+                "token_types cannot be set with spiffe_trust_domain: the header typ of a \
+                 JWT-SVID is JWT, JOSE or absent",
+            ));
+        }
+        check_token_types(types).map_err(|e| fail(&format!("token_types {e}")))?;
+    }
     if cfg.allowed_algs.is_empty() {
         return Err(fail("allowed_algs is empty"));
     }
@@ -479,6 +505,46 @@ fn build_entry(cfg: &ActorTrustConfig, client: &reqwest::Client) -> anyhow::Resu
         algs,
         jwks,
     })
+}
+
+/// The rules of an entry's `token_types`: a non-empty list of media type names without
+/// `application/`, each once, none of them [`PLAIN_TYPES`] and none another kind of token
+/// ([`crate::idp::names_another_kind`]).
+fn check_token_types(types: &[String]) -> Result<(), String> {
+    if types.is_empty() {
+        return Err("is empty: leave it out to accept only JWT, JOSE or no typ".into());
+    }
+    for (i, typ) in types.iter().enumerate() {
+        if crate::idp::names_another_kind(typ, None) {
+            return Err(format!(
+                "holds {typ:?}, which names a kind of token that is never an actor token"
+            ));
+        }
+        if PLAIN_TYPES.iter().any(|t| typ_is(typ, t)) {
+            return Err(format!(
+                "holds {typ:?}, which every entry accepts: leave it out"
+            ));
+        }
+        if !is_media_subtype(typ) {
+            return Err(format!(
+                "holds {typ:?}, which is not a media type name without `application/`, such as \
+                 `example+jwt`"
+            ));
+        }
+        if types[..i].iter().any(|t| typ_is(typ, t)) {
+            return Err(format!("holds {typ:?} twice (letter case does not count)"));
+        }
+    }
+    Ok(())
+}
+
+/// Is `name` the name of a media subtype (RFC 6838 section 4.2)?
+fn is_media_subtype(name: &str) -> bool {
+    name.len() <= 127
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
 }
 
 /// Only asymmetric JWS algorithms: an HMAC "key" in a public JWKS would let anyone mint tokens.
@@ -677,6 +743,7 @@ mod tests {
             allowed_algs: vec!["ES256".into(), "RS256".into()],
             jwks_ttl_seconds: 300,
             clock_skew_seconds: 60,
+            token_types: None,
         }
     }
 
@@ -841,6 +908,33 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(e.description(), "actor_token_malformed", "{crit}");
+        }
+    }
+
+    /// A token of another kind is refused on its `typ`, before the entry is chosen: attenuo's
+    /// own token, and the statement it signs for a token broker (ADR-0046).
+    #[tokio::test]
+    async fn a_token_of_another_kind_is_refused_on_its_typ() {
+        let enc = |v: Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v).unwrap());
+        let reg = ActorTrustRegistry::from_config(&[spiffe_cfg()]).unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
+        for (typ, want) in [
+            ("JWT", "actor_token_untrusted_issuer"),
+            ("attenuo+jwt", "actor_token_typ_mismatch"),
+            ("attenuo-user+jwt", "actor_token_typ_mismatch"),
+            ("application/Attenuo-User+JWT", "actor_token_typ_mismatch"),
+        ] {
+            let token = format!(
+                "{}.{}.{}",
+                enc(serde_json::json!({"alg": "ES256", "kid": "k1", "typ": typ})),
+                enc(
+                    serde_json::json!({"sub": "spiffe://evil.org/a", "aud": "attenuo",
+                                       "exp": 1_000_100})
+                ),
+                enc(serde_json::json!("sig")),
+            );
+            let e = reg.verify(&token, now).await.unwrap_err();
+            assert_eq!(e.description(), want, "{typ}");
         }
     }
 

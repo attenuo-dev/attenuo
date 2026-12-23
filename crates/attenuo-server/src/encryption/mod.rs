@@ -37,3 +37,5 @@ mod ring_tests;
 mod ring_value_tests;
 #[cfg(test)]
 mod sealer_tests;
+#[cfg(test)]
+pub(crate) mod store_tests;

@@ -18,7 +18,6 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::StatusCode;
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -38,17 +37,31 @@ const VIEWERS: &str = "attenuo-viewers";
 struct IdpKey {
     encoding: EncodingKey,
     x: String,
+    /// Its `kid` and its private key, for an issuer that signs other kinds of token with it.
+    kid: String,
+    pem: String,
 }
 
 impl IdpKey {
     fn generate() -> Self {
-        let rng = ring::rand::SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let issuer = attenuo_token::Issuer::generate(second_issuer(""));
+        let pem = issuer.private_key_pem();
         Self {
-            encoding: EncodingKey::from_ed_der(pkcs8.as_ref()),
-            x: URL_SAFE_NO_PAD.encode(pair.public_key().as_ref()),
+            encoding: EncodingKey::from_ed_pem(pem.as_bytes()).unwrap(),
+            x: URL_SAFE_NO_PAD.encode(issuer.detached_signer().public_key()),
+            kid: issuer.key_id(),
+            pem,
         }
+    }
+}
+
+/// A second issuer, whose tokens name `issuer` and are for the console's client.
+fn second_issuer(issuer: &str) -> attenuo_token::IssuerConfig {
+    attenuo_token::IssuerConfig {
+        issuer: issuer.into(),
+        audience: CLIENT_ID.into(),
+        max_depth: 4,
+        default_ttl: time::Duration::seconds(300),
     }
 }
 
@@ -69,6 +82,8 @@ struct Knobs {
     hs256: bool,
     /// Put `crit` in the ID token's header (RFC 7515 section 4.1.11).
     crit: bool,
+    /// Answer this in place of an ID token.
+    raw: Option<String>,
     /// Change the ID token's claims.
     claims: Option<ClaimsTweak>,
     /// Hold the token endpoint: it says it was reached, then waits to be released.
@@ -122,6 +137,9 @@ impl IdpShared {
 
     fn id_token(&self, nonce: &str, fresh: bool) -> String {
         let knobs = self.knobs.lock().unwrap().clone();
+        if let Some(token) = knobs.raw {
+            return token;
+        }
         let now = self.now();
         let issuer = self.issuer.lock().unwrap().clone();
         let auth_time = if fresh { now } else { now - 5 };
@@ -138,7 +156,7 @@ impl IdpShared {
         }
         if knobs.hs256 {
             let mut h = Header::new(Algorithm::HS256);
-            h.kid = Some("k1".into());
+            h.kid = Some(self.key.kid.clone());
             return jsonwebtoken::encode(&h, &claims, &EncodingKey::from_secret(b"public"))
                 .unwrap();
         }
@@ -147,13 +165,13 @@ impl IdpShared {
             let enc = |v: Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v).unwrap());
             return format!(
                 "{}.{}.{}",
-                enc(json!({"alg": "EdDSA", "kid": "k1", "crit": ["exp"]})),
+                enc(json!({"alg": "EdDSA", "kid": self.key.kid, "crit": ["exp"]})),
                 enc(Value::Object(claims)),
                 URL_SAFE_NO_PAD.encode(b"unsigned"),
             );
         }
         let mut h = Header::new(Algorithm::EdDSA);
-        h.kid = Some("k1".into());
+        h.kid = Some(self.key.kid.clone());
         let key = if knobs.other_key {
             &self.other
         } else {
@@ -181,7 +199,7 @@ async fn discovery(AxState(s): AxState<IdpShared>) -> Json<Value> {
 async fn jwks(AxState(s): AxState<IdpShared>) -> Json<Value> {
     Json(
         json!({"keys": [{"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig",
-                          "kid": "k1", "x": s.key.x}]}),
+                          "kid": s.key.kid, "x": s.key.x}]}),
     )
 }
 
@@ -991,6 +1009,75 @@ async fn each_bad_id_token_is_refused() {
     assert_eq!(h.live().await, 1);
 }
 
+/// An approval token or a delegation token of a second issuer does not sign an operator in, nor
+/// does any other type attenuo signs: the provider's key signs it, and its `iss`, `aud`, `sub`
+/// and `exp` fit. The same claims as an ID token pass that check and fail the next one, for
+/// they have no `nonce`.
+#[tokio::test]
+async fn no_type_attenuo_signs_is_a_console_id_token() {
+    use attenuo_core::{AgentId, Capability, CapabilitySet, Clock, OriginatingUser};
+    use attenuo_token::jose::SIGNED_TYPES;
+    let h = H::start().await;
+    let key = h.idp.shared.key.clone();
+    let now = h.clock.now_utc();
+    let second = attenuo_token::Issuer::from_pem(second_issuer(&h.idp.issuer), &key.pem).unwrap();
+    let approval = second
+        .issue_approval(&attenuo_token::ApprovalGrant {
+            approval_id: "a1",
+            approver: "alice-0001",
+            by: "user",
+            chain_id: "lease-0",
+            lease: "lease-1",
+            call_hash: "ch",
+            granted_at: now,
+            expires_at: now + time::Duration::seconds(300),
+            jkt: None,
+            x5t_s256: None,
+        })
+        .unwrap();
+    let user = OriginatingUser {
+        subject: "alice-0001".into(),
+        issuer: "https://idp.second.test".into(),
+        authenticated_at: now,
+        attributes: Default::default(),
+    };
+    let caps = CapabilitySet::from_iter([Capability::new("github", "read_file")]);
+    let delegation = second
+        .issue_root(user, AgentId::new("planner"), caps, None, now)
+        .unwrap()
+        .token;
+    for real in [approval, delegation] {
+        let payload = real.split('.').nth(1).unwrap();
+        let claims: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+        let retyped = |typ: &str| {
+            let mut header = Header::new(Algorithm::EdDSA);
+            header.typ = Some(typ.into());
+            header.kid = Some(key.kid.clone());
+            jsonwebtoken::encode(&header, &claims, &key.encoding).unwrap()
+        };
+        let mut refused = vec![real.clone()];
+        for typ in SIGNED_TYPES {
+            refused.push(retyped(typ));
+            refused.push(retyped(&typ.to_ascii_uppercase()));
+            refused.push(retyped(&format!("application/{typ}")));
+        }
+        for token in refused {
+            h.idp.knobs(|k| k.raw = Some(token));
+            let (st, c, body) = h.sign_in_refused().await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(c, "console_login_id_token_invalid", "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["detail"], "typ_mismatch", "{body}");
+        }
+        h.idp.knobs(|k| k.raw = Some(retyped("JWT")));
+        let (_, c, body) = h.sign_in_refused().await;
+        assert_eq!(c, "console_login_id_token_invalid", "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["detail"], "nonce_mismatch", "{body}");
+    }
+}
+
 /// An ID token whose `sub` this server cannot use, or whose header has `crit`, is refused, and
 /// the refusal is logged at WARN once per issuer and reason a minute: every sign-in through
 /// that provider fails the same way until it is fixed there. Another refusal (a bad signature)
@@ -1665,6 +1752,32 @@ async fn the_database_holds_no_secret_of_a_sign_in() {
     }
 }
 
+/// A session names the client id it was signed in with, and no account while accounts are not
+/// configured.
+#[tokio::test]
+async fn a_session_keeps_the_client_id_of_its_sign_in() {
+    use attenuo_audit::ConsoleSessionStore;
+    let h = H::start().await;
+    let session = h.sign_in().await;
+    let id: [u8; 32] = Sha256::digest(URL_SAFE_NO_PAD.decode(&session).unwrap()).into();
+    let limits = attenuo_audit::ConsoleLimits {
+        idle_seconds: 900,
+        touch_every_seconds: 60,
+        clock_step_seconds: 60,
+        max_sessions: 10,
+        max_sessions_per_subject: 5,
+        max_pending_logins: 10,
+        max_pending_logins_per_client: 5,
+    };
+    let store = attenuo_audit::SqliteLeaseStore::open(h.dir.path().join("audit.sqlite")).unwrap();
+    let row = store
+        .console_peek_session(&id, &limits, h.state.now().unix_timestamp())
+        .unwrap()
+        .expect("the session is stored");
+    assert_eq!(row.client_id.as_deref(), Some(CLIENT_ID));
+    assert_eq!(row.external_id, None);
+}
+
 /// Sessions and sign-ins survive a restart on the same database file: a signed-in browser
 /// stays signed in, and a sign-in started before the restart completes after it.
 #[tokio::test]
@@ -2221,6 +2334,7 @@ fn each_refusal_answers_its_own_code() {
         Refusal::SessionsFull,
         Refusal::TenantSessionsFull,
         Refusal::IdpUnavailable,
+        Refusal::KeysUnavailable,
         Refusal::Store,
         Refusal::StepUpAuthTimeMissing,
         Refusal::StepUpNotFresh,

@@ -49,6 +49,13 @@
 [approval token]
 649
 
+[user statement] agents, bytes
+1 535
+2 580
+3 626
+5 715
+8 858
+
 [self-test]
 53
 

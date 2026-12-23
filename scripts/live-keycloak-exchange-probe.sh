@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # Asks a real Keycloak how it treats the statement ADR-0046 wants attenuo to sign (PR 0 of
-# docs/design/per-user-credentials-plan.md).
+# docs/design/per-user-credentials-plan.md), and what is in the tokens it gives for one when it
+# is set up by the steps of docs/guides/per-user-credentials.md.
 #
 #   scripts/live-keycloak-exchange-probe.sh
 #
 # Starts Keycloak in dev mode (pinned image, host network, 127.0.0.1 only) and sets it up with
 # kcadm.sh inside the container: realm `corp`, an identity provider of type "JWT Authorization
 # Grant" that reads its keys from a JWKS this script serves on loopback, a confidential client
-# `attenuo-proxy` that may use the grant, one (`other-client`) that may not, and three users
-# linked to that provider: alice, bob, and carol, who is disabled. An Ed25519 key is made for
-# the run, and openssl signs the assertions. No attenuo binary is built or run: this checks
-# Keycloak, not attenuo.
+# `attenuo-proxy` that may use the grant and is set up by the guide, one (`default-client`) that
+# may use it and keeps Keycloak's defaults, one (`other-client`) that may not, and three users
+# linked to that provider: alice, bob, and carol, who is disabled. alice has a role in each of
+# three more clients, which stand for MCP servers. An Ed25519 key is made for the run, and
+# openssl signs the assertions. No attenuo binary is built or run: this checks Keycloak, not
+# attenuo.
 #
 # Each case prints Keycloak's status, OAuth error code and description. A case with an expected
 # answer fails the script when the answer differs. Cases marked "seen" have none: their answer
@@ -85,6 +88,7 @@ say "Keycloak: $KEYCLOAK_IMAGE"
 KC_BOOTSTRAP_ADMIN_PASSWORD="$(cat "$WORK/kc-admin.pw")" \
 docker run -d --name "$CONTAINER" --network host \
   -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD \
+  -e LIQUIBASE_ANALYTICS_ENABLED=false \
   "$KEYCLOAK_IMAGE" start-dev --http-port="$KC_PORT" --http-host=127.0.0.1 >/dev/null
 for _ in $(seq 1 120); do
   curl -sf "$KC/realms/master" >/dev/null 2>&1 && break
@@ -102,31 +106,70 @@ kc create realms -s realm=corp -s enabled=true
 kc create identity-provider/instances -r corp -s alias=attenuo -s providerId=jwt-authorization-grant \
   -s enabled=true -s "config.issuer=$ISSUER" -s config.useJwksUrl=true \
   -s "config.jwksUrl=$ISSUER/jwks.json" -s config.jwtAuthorizationGrantEnabled=true
-new_client() {  # name, grant enabled -> writes the secret
+new_client() {  # name, grant enabled -> writes the id and the secret
   local id
   id="$(kc create clients -r corp -s clientId="$1" -s protocol=openid-connect -s publicClient=false \
     -s standardFlowEnabled=false -s directAccessGrantsEnabled=false \
     -s "attributes.\"oauth2.jwt.authorization.grant.enabled\"=$2" \
     -s 'attributes."oauth2.jwt.authorization.grant.idp"=attenuo' -i)"
+  echo "$id" > "$WORK/$1.id"
   kc get "clients/$id/client-secret" -r corp --fields value --format csv --noquotes > "$WORK/$1.secret"
 }
 new_client attenuo-proxy true
+new_client default-client true
 new_client other-client false
 new_user() {  # name, key at the company's provider, enabled
   local id
   id="$(kc create users -r corp -s username="$1" -s enabled="$3" -s email="$1@example.com" \
     -s emailVerified=true -s firstName="$1" -s lastName=Test -i)"
+  echo "$id" > "$WORK/$1.id"
   kc create "users/$id/federated-identity/attenuo" -r corp -s userId="$2" -s userName="$1"
 }
 new_user alice u-1001 true
 new_user bob u-1002 true
 new_user carol u-1003 false
 
+say "MCP servers with roles for alice, and one client scope for each (kcadm.sh)"
+kc create roles -r corp -s name=payroll
+kc add-roles -r corp --uusername alice --rolename payroll
+for server in jira-mcp crm-mcp wiki-mcp; do
+  id="$(kc create clients -r corp -s clientId="$server" -s standardFlowEnabled=false -i)"
+  echo "$id" > "$WORK/$server.id"
+  kc create "clients/$id/roles" -r corp -s name="$server-writer"
+  kc add-roles -r corp --uusername alice --cclientid "$server" --rolename "$server-writer"
+done
+new_scope() {  # name, "client" or "custom", the audience -> an optional scope of attenuo-proxy
+  local id
+  id="$(kc create client-scopes -r corp -s name="$1" -s protocol=openid-connect \
+    -s 'attributes."include.in.token.scope"=true' -i)"
+  echo "$id" > "$WORK/$1.scope"
+  kc create "client-scopes/$id/protocol-mappers/models" -r corp -s name=audience \
+    -s protocol=openid-connect -s protocolMapper=oidc-audience-mapper \
+    -s "config.\"included.$2.audience\"=$3" -s 'config."access.token.claim"=true'
+  kc update "clients/$(cat "$WORK/attenuo-proxy.id")/optional-client-scopes/$id" -r corp
+}
+new_scope jira client jira-mcp
+new_scope crm custom https://crm-mcp.example.com/mcp
+new_scope wiki client wiki-mcp
+# Only users with this role get the scope `wiki`.
+kc create "client-scopes/$(cat "$WORK/wiki.scope")/scope-mappings/clients/$(cat "$WORK/wiki-mcp.id")" \
+  -r corp -b "[$(kc get "clients/$(cat "$WORK/wiki-mcp.id")/roles/wiki-mcp-writer" -r corp)]"
+default_scope() {  # name -> the id of one of Keycloak's own client scopes
+  kc get client-scopes -r corp --fields id,name --format csv --noquotes | grep ",$1\$" | cut -d, -f1
+}
+kc update "clients/$(cat "$WORK/attenuo-proxy.id")" -r corp -s fullScopeAllowed=false
+for name in roles profile email; do
+  kc delete "clients/$(cat "$WORK/attenuo-proxy.id")/default-client-scopes/$(default_scope "$name")" -r corp
+done
+# What the Evaluate page of the console shows.
+kc get "clients/$(cat "$WORK/attenuo-proxy.id")/evaluate-scopes/generate-example-access-token?scope=jira&userId=$(cat "$WORK/alice.id")" \
+  -r corp > "$WORK/evaluate.json"
+
 # --- the cases ---------------------------------------------------------------------------------
 cat > "$WORK/probe.py" <<'PY'
 import base64, json, secrets, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 
-realm, issuer, work = sys.argv[1:]
+realm, issuer, work, part = sys.argv[1:]
 token_url = f"{realm}/protocol/openid-connect/token"
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 bad = []
@@ -187,16 +230,65 @@ def payload(token):
     return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
 
 
+def user_id(name):
+    return open(f"{work}/{name}.id").read().strip()
+
+
+def token(name, answer, user, aud, scope, roles=None):
+    """The access token is for `user`, has exactly this `aud`, `scope` and these client roles, no
+    role of the realm, and no name or email address."""
+    body = case(name, "ok", answer)
+    if "access_token" not in body:
+        return
+    got = payload(body["access_token"])
+    print("     aud", got.get("aud"), "| scope", got.get("scope"), "| client roles", got.get("resource_access"))
+    extra = {"realm_access", "email", "name", "preferred_username"} & set(got)
+    if (got.get("sub"), got.get("aud"), got.get("scope"), got.get("resource_access")) != (
+            user_id(user), aud, scope, roles) or extra:
+        print(f"FAIL {name}: not the token that was expected; more in it: {sorted(extra)}")
+        bad.append(name)
+
+
+def account_status(token):
+    """What Keycloak's own account API answers to the token."""
+    req = urllib.request.Request(f"{realm}/account", headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/json"})
+    try:
+        with opener.open(req) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def finish():
+    if bad:
+        sys.exit("not as expected: " + ", ".join(bad))
+    sys.exit(0)
+
+
+if part == "skew":
+    case("iat 5 s ahead, allowed clock skew 10", "ok",
+         ask(sign(claims(iat=int(time.time()) + 5)), scope="jira"))
+    finish()
+
+if part == "roles":
+    writer = {"wiki-mcp": {"roles": ["wiki-mcp-writer"]}}
+    token("scope wiki, with the scope roles", ask(sign(claims()), scope="wiki"),
+          "alice", "wiki-mcp", "wiki", writer)
+    token("scope jira, with the scope roles", ask(sign(claims()), scope="jira"),
+          "alice", "jira-mcp", "jira")
+    finish()
+
 first = sign(claims())
 body = case("Ed25519, typ attenuo-user+jwt, sub_id and act", "ok", ask(first))
 if "access_token" in body:
     got = payload(body["access_token"])
     print("     answer members:", sorted(body), "expires_in", body.get("expires_in"))
-    print("     access token user:", got.get("preferred_username"), "| act in it:", "act" in got)
-    if got.get("preferred_username") != "alice" or "refresh_token" in body:
+    print("     access token is for alice:", got.get("sub") == user_id("alice"), "| act in it:", "act" in got)
+    if got.get("sub") != user_id("alice") or "refresh_token" in body:
         bad.append("alice's token")
 body = case("another user", "ok", ask(sign(claims("u-1002"))))
-if "access_token" in body and payload(body["access_token"]).get("preferred_username") != "bob":
+if "access_token" in body and payload(body["access_token"]).get("sub") != user_id("bob"):
     bad.append("bob's token")
 case("the same assertion again", "refused", ask(first))
 case("a user who is not linked", "refused", ask(sign(claims("u-9999"))))
@@ -214,9 +306,44 @@ case("no jti", "refused", ask(sign(claims(jti=None))))
 case("typ attenuo+jwt with the right aud", None, ask(sign(claims(), typ="attenuo+jwt")))
 case("iat 5 s ahead of Keycloak's clock", None, ask(sign(claims(iat=int(time.time()) + 5))))
 
-if bad:
-    sys.exit("not as expected: " + ", ".join(bad))
+# What is in the token of a client with Keycloak's defaults.
+body = case("Keycloak's defaults, no scope", "ok", ask(sign(claims()), client="default-client"))
+wide = body.get("access_token")
+if wide:
+    got = payload(wide)
+    for claim in ("aud", "scope", "realm_access", "resource_access"):
+        print(f"     {claim}:", json.dumps(got.get(claim)))
+    print("     Keycloak's account API answers it with", account_status(wide))
+case("Keycloak's defaults, a scope the client does not have", "invalid_scope",
+     ask(sign(claims()), client="default-client", scope="jira"))
+
+# What is in the token of the client that was set up by the guide.
+token("scope jira", ask(sign(claims()), scope="jira"), "alice", "jira-mcp", "jira")
+token("scope crm, a custom audience", ask(sign(claims()), scope="crm"), "alice",
+      "https://crm-mcp.example.com/mcp", "crm")
+token("scope jira, another user", ask(sign(claims("u-1002")), scope="jira"), "bob", "jira-mcp", "jira")
+token("no scope", ask(sign(claims())), "alice", None, "")
+token("resource and no scope", ask(sign(claims()), resource="https://jira-mcp.example.com/mcp"),
+      "alice", None, "")
+token("scope wiki, a user with its role", ask(sign(claims()), scope="wiki"), "alice", "wiki-mcp", "wiki")
+token("scope wiki, a user without its role", ask(sign(claims("u-1002")), scope="wiki"), "bob", None, "")
+body = ask(sign(claims()), scope="jira")[1]
+if "access_token" in body and account_status(body["access_token"]) != 401:
+    bad.append("the account API takes the token for jira")
+shown = json.load(open(f"{work}/evaluate.json"))
+print("     the Evaluate page shows aud", shown.get("aud"), "| scope", shown.get("scope"))
+if (shown.get("aud"), shown.get("scope")) != ("jira-mcp", "jira") or "resource_access" in shown:
+    bad.append("the Evaluate page")
+finish()
 PY
 say "assertions"
-python3 -I "$WORK/probe.py" "$KC/realms/corp" "$ISSUER" "$WORK"
+python3 -I "$WORK/probe.py" "$KC/realms/corp" "$ISSUER" "$WORK" main
+
+say "with Keycloak's scope \`roles\` given back to attenuo-proxy"
+kc update "clients/$(cat "$WORK/attenuo-proxy.id")/default-client-scopes/$(default_scope roles)" -r corp
+python3 -I "$WORK/probe.py" "$KC/realms/corp" "$ISSUER" "$WORK" roles
+
+say "with an allowed clock skew of 10 seconds"
+kc update identity-provider/instances/attenuo -r corp -s config.jwtAuthorizationGrantAllowedClockSkew=10
+python3 -I "$WORK/probe.py" "$KC/realms/corp" "$ISSUER" "$WORK" skew
 say "done"

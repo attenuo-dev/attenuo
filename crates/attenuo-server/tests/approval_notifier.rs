@@ -802,3 +802,51 @@ async fn an_approval_that_expired_while_down_gets_its_notice_on_start_once() {
     assert_eq!(types, ["approval.pending", "approval.expired"]);
     assert_eq!(h.metric("attenuo_approval_notify_outbox_rows"), 0);
 }
+
+/// The arguments of a call are the caller's own text, and a release that knew no sealed values
+/// stored any of them: ones of the form of a sealed value are content on a server without
+/// encryption. The approvals are listed, and the notifier starts watching each of them.
+#[tokio::test]
+async fn arguments_of_the_form_of_a_sealed_value_do_not_stop_the_notifiers_start() {
+    const ENV: &str = "ATTENUO_TEST_NOTIFY_SECRET_SEALED_FORM";
+    let (url, dead) = dead_receiver().await;
+    let h = Harness::start(&url, ENV, |c| {
+        c.approvals.ttl_seconds = 1;
+        hanging(c);
+    })
+    .await;
+    let token = h.root().await;
+    let like = h.gated(&token, "alice/like").await;
+    let other = h.gated(&token, "alice/other").await;
+    hang_up(dead).await;
+    let clock = h.clock.clone();
+    let dir = h.stop().await;
+    let db = rusqlite::Connection::open(dir.path().join("audit.sqlite")).unwrap();
+    let changed = db
+        .execute(
+            r#"UPDATE approvals SET arguments = '{"sealed":"attenuo-sealed-x"}' WHERE id = ?1"#,
+            [&like],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(db);
+    // Down until after both expired.
+    clock.advance(Duration::from_secs(10));
+
+    let (r, hook) = receiver(0).await;
+    let h = Harness::start_in(dir, clock, &hook.url("/hook"), ENV, |_| {}).await;
+    h.advance(Duration::from_secs(1));
+    r.wait_for_approval("approval.expired", &like).await;
+    r.wait_for_approval("approval.expired", &other).await;
+    let resp = h
+        .client
+        .get(h.server.url("/admin/approvals"))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let list = resp.text().await.unwrap();
+    assert!(list.contains(&like) && list.contains(&other), "{list}");
+    h.quiesce().await;
+}

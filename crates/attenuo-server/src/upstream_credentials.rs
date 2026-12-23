@@ -19,7 +19,7 @@ use attenuo_proxy::credential::{credential_header, MAX_SECRET_BYTES};
 use attenuo_proxy::{CredentialConfig, CredentialKind, UpstreamCredential, UpstreamCredentials};
 use zeroize::Zeroizing;
 
-use crate::config::{url_host_is_loopback, Config};
+use crate::config::{check_exchange_keys, url_host_is_loopback, Config};
 
 impl Config {
     /// Check every `[upstreams.credential]` as the file states it (the secrets are read by
@@ -32,7 +32,10 @@ impl Config {
     /// `kind = "header"`; a header name that is not valid or that the proxy or HTTP sets; an
     /// upstream `url` that is not an `http(s)://` URL with a host, carries user info, or is
     /// plain `http://` to a host that is not loopback without `allow_insecure_http`; or
-    /// `allow_insecure_http` with an `https://` or loopback URL. The message names the
+    /// `allow_insecure_http` with an `https://` or loopback URL. For `kind = "user_exchange"`
+    /// (ADR-0046) the keys differ: any of the above is refused, one of `audience`, `resource`
+    /// and `scope` is needed, and those three and `broker` are refused with every other kind.
+    /// The broker itself is checked by [`Config::check_token_brokers`]. The message names the
     /// upstream, never a secret.
     pub fn check_upstream_credentials(&self) -> anyhow::Result<()> {
         for u in &self.upstreams {
@@ -46,6 +49,10 @@ impl Config {
 
 fn check_one(name: &str, url: &str, c: &CredentialConfig) -> anyhow::Result<()> {
     let at = format!("[[upstreams]] `{name}` credential");
+    check_exchange_keys(&at, url, c)?;
+    if c.kind == CredentialKind::UserExchange {
+        return Ok(());
+    }
     match (&c.secret_env, &c.secret_path) {
         (None, None) => anyhow::bail!(
             "{at}: set secret_env (an environment variable) or secret_path (a file) to say \
@@ -80,7 +87,7 @@ fn check_one(name: &str, url: &str, c: &CredentialConfig) -> anyhow::Result<()> 
         (CredentialKind::Header, Some(h)) => {
             credential_header(h).map_err(|e| anyhow::anyhow!("{at}: header: {e}"))?;
         }
-        (CredentialKind::Bearer, None) => {}
+        (CredentialKind::Bearer, None) | (CredentialKind::UserExchange, _) => {}
     }
     let parsed = reqwest::Url::parse(url)
         .map_err(|e| anyhow::anyhow!("{at}: the upstream url is not a URL: {e}"))?;
@@ -136,7 +143,7 @@ pub(crate) fn env_name_ok(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Read the secret of every `[upstreams.credential]` of `config`, with `env` as the
+/// Read the shared secret of every `[upstreams.credential]` of `config`, with `env` as the
 /// environment ([`std::env::var_os`] at start). Call after
 /// [`Config::check_upstream_credentials`].
 ///
@@ -154,7 +161,12 @@ pub fn resolve(
 ) -> anyhow::Result<UpstreamCredentials> {
     let mut out = UpstreamCredentials::new();
     for u in &config.upstreams {
-        let Some(c) = &u.credential else { continue };
+        // A user's own credential has no secret here: a source gives it
+        // ([`crate::user_exchange`]), and the proxy never mounts such an upstream without one.
+        let shared = |c: &&CredentialConfig| c.kind != CredentialKind::UserExchange;
+        let Some(c) = u.credential.as_ref().filter(shared) else {
+            continue;
+        };
         let at = format!("[[upstreams]] `{}` credential", u.name);
         let (source, secret) = read_secret(
             &at,

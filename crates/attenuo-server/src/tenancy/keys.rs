@@ -138,6 +138,10 @@ impl std::fmt::Debug for KeySource {
     }
 }
 
+/// The code of a tenant held because its audit chain did not take its keys
+/// ([`KeyLoadError::Chain`]).
+pub const TENANT_CHAIN_UNKEYED: &str = "tenant_chain_unkeyed";
+
 /// Why a tenant has no keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyLoadError {
@@ -165,11 +169,16 @@ pub enum KeyLoadError {
     /// digest of the keys read (none for `tenant_key_imported`, whose keys are refused as
     /// another's).
     Import(&'static str, Unjudged),
+    /// The tenant's keys were read and may be its own, but its audit chain did not take them:
+    /// the store failed or does not serve the chain (`tenant_chain_unkeyed`), or another chain
+    /// still holds one of them (`tenant_key_shared`). The tenant is held: with its keys in
+    /// force it would be served with a chain nothing signs. The code, then why with the digest
+    /// of the keys read.
+    Chain(&'static str, Unjudged),
 }
 
-/// Why a tenant's keys are held ([`KeyLoadError::Unjudged`], [`KeyLoadError::Import`]): the
-/// text shown, and the
-/// cluster digest of the keys read and held (the one their files give,
+/// Why a tenant's keys are held ([`KeyLoadError::Unjudged`], [`KeyLoadError::Import`],
+/// [`KeyLoadError::Chain`]): the text shown, and the cluster digest of the keys read and held (the one their files give,
 /// `crate::cluster_status::keys_digest`), when keys were read. A held tenant signs and verifies
 /// nothing, but its files hold those keys: the cluster's digests compare it by them, so a node
 /// that holds a tenant it cannot judge does not differ from a leader that served the same key
@@ -205,11 +214,18 @@ impl Unjudged {
     pub(crate) fn holding(before: Result<Arc<IssuerKeys>, &KeyLoadError>, shown: String) -> Self {
         match before {
             Ok(keys) => Self::of(shown, Some(&keys)),
-            Err(KeyLoadError::Unjudged(held) | KeyLoadError::Import(_, held)) => {
-                held.with_shown(shown)
-            }
+            Err(
+                KeyLoadError::Unjudged(held)
+                | KeyLoadError::Import(_, held)
+                | KeyLoadError::Chain(_, held),
+            ) => held.with_shown(shown),
             Err(_) => shown.into(),
         }
+    }
+
+    /// The text shown.
+    pub(crate) fn shown(&self) -> &str {
+        &self.shown
     }
 
     /// The cluster digest of the keys held, when keys were read.
@@ -241,8 +257,40 @@ impl KeyLoadError {
             Self::Shared(_) => "tenant_key_shared",
             Self::Unjudged(_) => "tenant_chain_unjudged",
             Self::NotInForce(_) => "tenant_keys_not_in_force",
-            Self::Import(code, _) => code,
+            Self::Import(code, _) | Self::Chain(code, _) => code,
         }
+    }
+
+    /// Whether the tenant is held: its keys were read, and it was not given them. `false` when
+    /// its own key files or its Vault key could not be used or not read in time. Either way it
+    /// has no routes, its keys reload among them: once the cause is gone, a tenants reload, a
+    /// takeover or a start gives it its keys.
+    pub(crate) fn holds(&self) -> bool {
+        !matches!(self, Self::File(..) | Self::Signer(_))
+    }
+
+    /// The hold of a tenant whose chain did not take `keys`: `e` is the store's answer.
+    pub(crate) fn of_chain(e: &attenuo_audit::AuditError, keys: &IssuerKeys) -> Self {
+        let code = match e {
+            attenuo_audit::AuditError::KeyOfAnotherChain(_) => "tenant_key_shared",
+            _ => TENANT_CHAIN_UNKEYED,
+        };
+        let shown = format!(
+            "its keys could not be put on its audit chain: {e}; it has no keys until a tenants \
+             reload puts them there"
+        );
+        Self::Chain(code, Unjudged::of(shown, Some(keys)))
+    }
+
+    /// The hold of a tenant for as long as it takes to put its new `keys` on its chain.
+    pub(crate) fn being_given(keys: &IssuerKeys) -> Self {
+        Self::Chain(
+            TENANT_CHAIN_UNKEYED,
+            Unjudged::of(
+                "its keys are being put on its audit chain".into(),
+                Some(keys),
+            ),
+        )
     }
 }
 
@@ -253,7 +301,9 @@ impl std::fmt::Display for KeyLoadError {
             | Self::Signer(shown)
             | Self::Shared(shown)
             | Self::NotInForce(shown) => f.write_str(shown),
-            Self::Unjudged(held) | Self::Import(_, held) => f.write_str(&held.shown),
+            Self::Unjudged(held) | Self::Import(_, held) | Self::Chain(_, held) => {
+                f.write_str(&held.shown)
+            }
         }
     }
 }
@@ -1355,7 +1405,10 @@ pub(crate) fn first_loads(
 /// ([`reload_tenant_keys`](crate::tenancy::key_reload::reload_tenant_keys)) changes the keys of
 /// a tenant that has them. An enabled tenant with no entry (added, or enabled again), or whose
 /// entry holds no keys, gets the keys `read` holds for it, read with no lock held before
-/// ([`first_loads`]; one `read` does not hold fails closed). A tenant that is disabled, never
+/// ([`first_loads`]), and only while its entry in `old` is the one in `seen`, the keyring those
+/// reads began from: an entry put in force since (the tenant was held for another cause) stays,
+/// with no keys and why. So does the entry of one `read` does not hold; one with no entry that
+/// `read` does not hold fails closed. A tenant that is disabled, never
 /// loaded, or gone from `tenants` has no entry. The new keys are checked against the platform's
 /// keys (`platform_kids`), then every `kid` two tenants claim is settled by [`settle`], the
 /// kept entries among the claimants: the same rule as at a start, which has no entry to keep.
@@ -1363,6 +1416,7 @@ pub(crate) fn first_loads(
 pub(crate) fn next_keyring(
     platform_kids: &BTreeSet<String>,
     metrics: &Metrics,
+    seen: &Keyring,
     old: &Keyring,
     tenants: &crate::tenancy::Tenants,
     mut read: BTreeMap<String, KeyRead>,
@@ -1374,7 +1428,12 @@ pub(crate) fn next_keyring(
             continue;
         }
         let kept = old.get(name);
-        if let Some(kept) = kept.filter(|k| k.keys().is_ok()) {
+        // Also one with no keys whose key this pass did not read, or whose entry is not the one
+        // the reads began from: it was held since, and what holds it stands.
+        let read_from = |k: &Arc<TenantKeys>| {
+            read.contains_key(name) && seen.get(name).is_some_and(|s| Arc::ptr_eq(s, k))
+        };
+        if let Some(kept) = kept.filter(|k| k.keys().is_ok() || !read_from(k)) {
             next.insert(name.clone(), Arc::clone(kept));
             continue;
         }

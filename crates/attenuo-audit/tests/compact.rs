@@ -1196,6 +1196,109 @@ fn a_column_named_like_the_rowid() {
     );
 }
 
+/// The accounts and groups of console operators (schema 22) are in a compacted file and in a
+/// backup, row for row, the change counter and the join settings with them: a blocked person
+/// stays blocked in both.
+#[test]
+fn a_compaction_and_a_backup_carry_the_accounts_and_groups() {
+    use attenuo_audit::{
+        AccountBounds, AccountCreate, AccountUpdate, ConsoleAccountStore, ConsoleLimits,
+        ConsoleSessionStore, JoinSettings, NewAccount, NewGroup, UnknownAccounts,
+    };
+    const IDP: &str = "https://idp.example";
+    let limits = ConsoleLimits {
+        idle_seconds: 900,
+        touch_every_seconds: 60,
+        clock_step_seconds: 60,
+        max_sessions: 4,
+        max_sessions_per_subject: 2,
+        max_pending_logins: 4,
+        max_pending_logins_per_client: 2,
+    };
+    let bounds = AccountBounds {
+        sessions: limits,
+        max_accounts: 10,
+        max_groups: 10,
+        max_members: 10,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = small_file(dir.path(), &issuer());
+    {
+        let store = SqliteLeaseStore::open(&path).unwrap();
+        let settings = JoinSettings {
+            issuer: IDP.into(),
+            client_id: "attenuo-console".into(),
+            join_claim: "oid".into(),
+            unknown_accounts: UnknownAccounts::Refuse,
+        };
+        store
+            .console_apply_join_settings(Some(&settings), &limits, 1_000)
+            .unwrap();
+        let ids: Vec<String> = ["ann", "bob"]
+            .iter()
+            .map(|who| {
+                let new = NewAccount {
+                    external_id: format!("ext-{who}"),
+                    user_name: Some(format!("{who}@corp.example")),
+                    active: true,
+                    refused: false,
+                };
+                match store
+                    .console_create_account(IDP, &new, &bounds, 1_000)
+                    .unwrap()
+                {
+                    AccountCreate::Created { account, .. } => account.id,
+                    other => panic!("{other:?}"),
+                }
+            })
+            .collect();
+        let group = NewGroup {
+            display_name: "Admins".into(),
+            external_id: Some("ext-g".into()),
+            members: ids.clone(),
+            refused: false,
+            unread_members: false,
+        };
+        store
+            .console_create_group(IDP, &group, &bounds, 1_000)
+            .unwrap();
+        let off = AccountUpdate {
+            active: vec![false],
+            ..AccountUpdate::default()
+        };
+        store
+            .console_update_account(IDP, &ids[0], &off, &bounds, 1_000)
+            .unwrap()
+            .unwrap();
+    }
+    let rows = |path: &Path| -> Vec<String> {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        [
+            "SELECT id || state || held || last_change || user_name_key FROM console_accounts \
+             ORDER BY id",
+            "SELECT id || display_name || external_id || incomplete FROM console_groups",
+            "SELECT group_id || account_id FROM console_group_members ORDER BY account_id",
+            "SELECT id || change_counter || unknown_change || issuer || client_id || join_claim \
+             || unknown_accounts FROM console_scim_state",
+        ]
+        .iter()
+        .flat_map(|sql| {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let found = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            found.collect::<Result<Vec<_>, _>>().unwrap()
+        })
+        .collect()
+    };
+    let before = rows(&path);
+    assert_eq!(before.len(), 2 + 1 + 2 + 1, "{before:?}");
+    assert!(before.iter().any(|r| r.contains("inactive")), "{before:?}");
+    let copy = dir.path().join("copy.sqlite");
+    attenuo_audit::sqlite::backup(&path, &copy).unwrap();
+    assert_eq!(rows(&copy), before, "the backup");
+    compact(&path, options()).unwrap();
+    assert_eq!(rows(&path), before, "the compacted file");
+}
+
 /// The delegated token keys are in a compacted file and in a backup, row for row: a withdrawn
 /// key stays withdrawn in both, and a key in force keeps its certificate.
 #[test]

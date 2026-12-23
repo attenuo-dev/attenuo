@@ -482,21 +482,29 @@ impl PostgresAudit {
     }
 
     /// [`delivered_through`](Self::delivered_through) of the chain `chain`: the highest
-    /// checkpoint seq of that chain a verified delivery row of this handle's sink names.
+    /// checkpoint seq of that chain a verified delivery row of this handle's sink names. For a
+    /// tenant's chain it is a step of the check that decides whether the tenant has keys
+    /// ([`crate::key_step`]), as [`rollback_view_in`](Self::rollback_view_in) is; for the
+    /// default chain it is a call like any other.
     ///
     /// # Errors
     ///
     /// A store fault.
     pub fn delivered_through_in(&self, chain: &ChainRef) -> Result<Option<u64>, AuditError> {
+        if chain.tenant().is_none() {
+            return self.delivered_through();
+        }
         let Some(sink) = self.inner.delivery_sink.clone() else {
             return Ok(None);
         };
         let trust = &self.inner.trust;
-        self.inner.store.snapshot(|tx| {
-            Ok(
-                newest_verified_in(tx, trust, chain, &sink, DeliveryKind::Checkpoint)?
-                    .map(|d| d.seq),
-            )
+        crate::chain_share::key_step(|| {
+            self.inner.store.snapshot(|tx| {
+                Ok(
+                    newest_verified_in(tx, trust, chain, &sink, DeliveryKind::Checkpoint)?
+                        .map(|d| d.seq),
+                )
+            })
         })
     }
 
@@ -523,37 +531,41 @@ impl PostgresAudit {
         let chain_trust = self.inner.trust_of(tenant);
         let sink = self.inner.delivery_sink.clone();
         let t = tenant.as_str();
-        self.inner.store.tenant_snapshot(tenant, |tx| {
-            let head = tx.query_opt(
-                "SELECT seq, entry_hash FROM tenant_audit_heads WHERE tenant = $1",
-                &[&t],
-            )?;
-            let mut view = match head {
-                Some(h) => super::RollbackView {
-                    head_seq: seq_of(get(&h, 0)?)?,
-                    head_hash: get(&h, 1)?,
-                    ..Default::default()
-                },
-                None => super::RollbackView {
-                    head_seq: 0,
-                    head_hash: chain.genesis_hash(),
-                    ..Default::default()
-                },
-            };
-            if let Some(seq) = reference_seq {
-                view.entry_at_reference =
-                    super::tenant_chain::tenant_entry_at(tx, chain, seq)?.map(|e| e.entry_hash);
-                view.checkpoint_at_reference =
-                    super::trust::tenant_checkpoint_row_at(tx, &chain_trust, chain, seq)?;
-            }
-            view.anchor = super::trust::tenant_signed_anchor(tx, &chain_trust, chain)?
-                .map(|a| (a.anchor.through_seq, a.anchor.through_hash));
-            if let Some(sink) = &sink {
-                view.delivered_seq =
-                    newest_verified_in(tx, trust, chain, sink, DeliveryKind::Checkpoint)?
-                        .map(|d| d.seq);
-            }
-            Ok(view)
+        // The platform's check of the chain, which decides whether its tenant has keys: not on
+        // the tenants' share of the connections.
+        crate::chain_share::key_step(|| {
+            self.inner.store.tenant_snapshot(tenant, |tx| {
+                let head = tx.query_opt(
+                    "SELECT seq, entry_hash FROM tenant_audit_heads WHERE tenant = $1",
+                    &[&t],
+                )?;
+                let mut view = match head {
+                    Some(h) => super::RollbackView {
+                        head_seq: seq_of(get(&h, 0)?)?,
+                        head_hash: get(&h, 1)?,
+                        ..Default::default()
+                    },
+                    None => super::RollbackView {
+                        head_seq: 0,
+                        head_hash: chain.genesis_hash(),
+                        ..Default::default()
+                    },
+                };
+                if let Some(seq) = reference_seq {
+                    view.entry_at_reference =
+                        super::tenant_chain::tenant_entry_at(tx, chain, seq)?.map(|e| e.entry_hash);
+                    view.checkpoint_at_reference =
+                        super::trust::tenant_checkpoint_row_at(tx, &chain_trust, chain, seq)?;
+                }
+                view.anchor = super::trust::tenant_signed_anchor(tx, &chain_trust, chain)?
+                    .map(|a| (a.anchor.through_seq, a.anchor.through_hash));
+                if let Some(sink) = &sink {
+                    view.delivered_seq =
+                        newest_verified_in(tx, trust, chain, sink, DeliveryKind::Checkpoint)?
+                            .map(|d| d.seq);
+                }
+                Ok(view)
+            })
         })
     }
 

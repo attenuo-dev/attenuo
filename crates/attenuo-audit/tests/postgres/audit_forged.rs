@@ -485,6 +485,49 @@ fn untriggered(schema: &Schema, stmt: &str) {
     .unwrap();
 }
 
+/// The entry at the head, which the prune's record is chained to and its "before" checkpoint
+/// names, must be there, hash and link when another handle prunes.
+#[test]
+fn a_prune_signs_no_head_that_does_not_hold_together() {
+    let test = "a_prune_signs_no_head_that_does_not_hold_together";
+    let hash = "repeat('a', 64)";
+    for (stmt, detail) in [
+        ("DELETE FROM audit WHERE seq = 7".to_string(), "missing"),
+        (
+            format!(
+                "UPDATE audit SET entry_hash = {hash} WHERE seq = 7; \
+                 UPDATE audit_head SET entry_hash = {hash}"
+            ),
+            "does not hash",
+        ),
+        (
+            format!("UPDATE audit SET entry_hash = {hash} WHERE seq = 6"),
+            "does not link",
+        ),
+    ] {
+        let Some(schema) = setup(test) else {
+            return;
+        };
+        let issuer = issuer();
+        let a = signed(&schema, &issuer, 4);
+        for i in 0..7 {
+            a.append(record(i)).unwrap();
+            a.settle_checkpoints().unwrap();
+        }
+        untriggered(&schema, &stmt);
+        let next = signed(&schema, &issuer, 4);
+        let e = next
+            .prune_through_expecting(4, None, &Default::default(), &limits(), &prune_record)
+            .unwrap_err();
+        assert!(
+            matches!(&e, AuditError::Corrupt { seq: 7, detail: d } if d.contains(detail)),
+            "{stmt}: {e:?}"
+        );
+        holds(&schema, "(SELECT count(*) FROM checkpoints) = 1");
+        holds(&schema, "(SELECT count(*) FROM audit_anchors) = 0");
+    }
+}
+
 /// A prune step checks the anchor's own signature: a real key id and signature over other
 /// bytes, everything else right, is refused.
 #[test]

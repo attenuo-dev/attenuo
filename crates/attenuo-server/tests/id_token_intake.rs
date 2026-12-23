@@ -150,6 +150,7 @@ fn config_trusting(idp: &EcIdp) -> Config {
         credentials: attenuo_server::config::DEFAULT_IDP_CREDENTIALS.to_vec(),
         ca_pem_path: None,
         client_ids: BTreeMap::from([("planner".to_string(), CLIENT_AUD.to_string())]),
+        user_key_claim: None,
     }];
     cfg.agents = vec![AgentConfig::with_secret_sha256(
         "planner",
@@ -253,6 +254,7 @@ async fn server_with_two_clients(idp: &EcIdp) -> Spawned {
             ("planner".to_string(), "planner-app".to_string()),
             ("coder".to_string(), "coder-app".to_string()),
         ]),
+        user_key_claim: None,
     }];
     let secret = |id: &str| hex::encode(Sha256::digest(format!("{id}-secret").as_bytes()));
     cfg.agents = ["planner", "coder", "reviewer"]
