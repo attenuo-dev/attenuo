@@ -375,7 +375,7 @@ fn next_steps(store: &AnyStore, report: &EnableReport) -> Vec<String> {
     let postgres = matches!(store, AnyStore::Postgres(_));
     let backup = "back up the platform key at once: no server starts on this store without it. \
                   With [tenancy] keys_directory the first server made it, in \
-                  <keys_directory>/platform/signing.pem"
+                  <keys_directory>/platform/signing.pem; with [tenancy.vault], back Vault up"
         .to_owned();
     let config = "[server] public_url and the [tenancy] section with its directory, egress_allow \
                   and the place of the keys, and a scope or a tenant on every \
@@ -399,10 +399,10 @@ fn next_steps(store: &AnyStore, report: &EnableReport) -> Vec<String> {
             );
             out.push(backup.clone());
             out.push(
-                "give every other node the same platform key, then start it: share \
-                 keys_directory between the nodes, or copy platform/signing.pem from the first \
-                 one"
-                .to_owned(),
+                "give every other node the same platform key, then start it: with \
+                 keys_directory, share it between the nodes or copy platform/signing.pem from \
+                 the first one; with [tenancy.vault], every node has the same pin"
+                    .to_owned(),
             );
         } else {
             out.push("start the server: it finishes turning tenancy on".to_owned());

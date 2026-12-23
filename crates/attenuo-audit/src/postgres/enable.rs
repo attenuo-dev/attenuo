@@ -466,7 +466,7 @@ impl AuditTenancy for PostgresAudit {
 /// # Errors
 ///
 /// [`EnableCommandError::Refused`], with nothing written: `schema_not_current`, `not_owner`
-/// (the login is not a member of the role that owns the tables), `in_use` (a node's lease is
+/// (the login does not have the rights of the role that owns the tables), `in_use` (a node's lease is
 /// in the future by the database's clock, or another session holds the migration's lock),
 /// `session_moved`, `import_pending`, `tenant_rows`, `prune_unfinished`, `chain_broken`, and the refusals of
 /// [`judge`](crate::enable::judge), and `operator_invalid`;
@@ -562,8 +562,18 @@ fn enable_on_one_session(
         };
         // The search path is set again for this transaction, so on another server session the
         // lock names the same table and the check of the session below is what refuses.
+        // The server's limits for a call of a running store are too short for a page of the walk
+        // and for the commit: a statement has the budget the client gives it, and the
+        // transaction as long as the walk takes.
+        let millis = budget.as_millis().min(i32::MAX as u128);
+        let whole = if tx.conn.server_version >= 170_000 {
+            " SET LOCAL transaction_timeout = 0;"
+        } else {
+            ""
+        };
         let begin = format!(
-            "{mode} SET LOCAL search_path TO {};{}{lock}",
+            "{mode} SET LOCAL search_path TO {}; SET LOCAL statement_timeout = {millis}; \
+             SET LOCAL idle_in_transaction_session_timeout = {millis};{whole}{}{lock}",
             config.schema,
             Scope::Platform.settings_sql()?
         );
@@ -821,38 +831,34 @@ fn checks_report(
             "the store holds a tenant chain but no tenancy marker",
         ));
     }
-    default_chain_verifies(tx, facts.default_anchor, budget)?;
+    default_chain_verifies(tx, budget)?;
     Ok(None)
 }
 
-/// Refuse a default chain that does not verify by hash from the anchor through `after`, the
-/// one the store's facts stand on (or from its genesis). The command holds no key, so that is
-/// the newest anchor the prune role marked done; a newer one still deleting is passed over,
+/// Refuse a default chain that does not verify by hash from the anchor the store's facts stand
+/// on ([`facts_in`]), or from its genesis, to the head the store keeps. The command holds no
+/// key, so that is the newest anchor the prune role marked done; a newer one still deleting is passed over,
 /// since the runtime role may insert such a row. The rows below it are then still there and
 /// are walked, or a prune has begun to delete them: that is `prune_unfinished`, not a broken
 /// chain. No keys: the signed verify is the server's.
 fn default_chain_verifies(
     tx: &mut Tx<'_>,
-    after: Option<u64>,
     budget: std::time::Duration,
 ) -> Result<(), EnableCommandError> {
     const PAGE: i64 = 1000;
-    let first = match after {
+    let first = match super::trust::trusted_anchor(tx, &super::trust::Trust::default())? {
         None => (1u64, crate::log::GENESIS_HASH.to_string()),
-        Some(through) => {
-            let row = tx.query_one(
-                "SELECT through_hash FROM audit_anchors WHERE through_seq = $1",
-                &[&super::big(through, "seq")?],
-            )?;
-            (through.saturating_add(1), get(&row, 0)?)
-        }
+        Some(a) => (
+            a.anchor.through_seq.saturating_add(1),
+            a.anchor.through_hash,
+        ),
     };
     let mut next = i64::try_from(first.0).unwrap_or(i64::MAX);
     // A prune deletes the lowest rows first, up to its anchor: the rows it took are missing
     // from the start of what is walked here.
     let unfinished: Option<i64> = get(
         &tx.query_one(
-            "SELECT (SELECT max(a.through_seq) FROM audit_anchors a WHERE a.state = 'deleting' \
+            "SELECT (SELECT min(a.through_seq) FROM audit_anchors a WHERE a.state = 'deleting' \
              AND x.low > $1 AND a.through_seq >= x.low - 1) \
              FROM (SELECT min(seq) AS low FROM audit WHERE seq >= $1) x",
             &[&next],
@@ -919,6 +925,20 @@ fn default_chain_verifies(
         }
     }
     tx.deadline = Deadline::after(budget);
+    if report.is_none() {
+        // The last row walked is the head: rows gone from the end link to nothing that is left.
+        let row = tx.query_one("SELECT seq, entry_hash FROM audit_head WHERE id = 1", &[])?;
+        let (seq, hash): (i64, String) = (get(&row, 0)?, get(&row, 1)?);
+        if expected != Some((super::log::seq_of(seq)?.saturating_add(1), hash)) {
+            return Err(EnableCommandError::refused(
+                REFUSED_CHAIN_BROKEN,
+                format!(
+                    "the audit log does not end at its head, seq {seq}: run `attenuo audit \
+                     verify` first"
+                ),
+            ));
+        }
+    }
     match report {
         None => Ok(()),
         Some(r) => Err(EnableCommandError::refused(

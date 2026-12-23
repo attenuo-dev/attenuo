@@ -920,8 +920,8 @@ pub enum EnableReport {
 pub const REFUSED_IN_USE: &str = "in_use";
 /// The command's refusal: the schema is not this build's.
 pub const REFUSED_SCHEMA_NOT_CURRENT: &str = "schema_not_current";
-/// The command's refusal (Postgres): the login is not a member of the role that owns the
-/// schema's tables.
+/// The command's refusal (Postgres): the login does not have the rights of the role that
+/// owns the schema's tables.
 pub const REFUSED_NOT_OWNER: &str = "not_owner";
 /// The command's refusal: a `store import` into the Postgres schema did not finish.
 pub const REFUSED_IMPORT_PENDING: &str = "import_pending";

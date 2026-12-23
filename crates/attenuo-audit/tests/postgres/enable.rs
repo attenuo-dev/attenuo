@@ -512,6 +512,31 @@ fn the_format_tenancy_needs_is_activated_by_the_command_alone() {
     assert_eq!((same.before, same.after), (2, 2));
 }
 
+/// A statement of the command may take longer than a call of a running store may: the walk of a
+/// long log and its commit do.
+#[test]
+fn a_statement_may_outlast_the_stores_own_limit() {
+    let Some(base) = base("a_statement_may_outlast_the_stores_own_limit") else {
+        return;
+    };
+    let db = Stopped::new(&base, 1);
+    db.dropper
+        .execute_batch(&format!(
+            "CREATE FUNCTION {0}.slow() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_sleep(1.5); RETURN NULL; END $$; \
+             CREATE TRIGGER slow AFTER INSERT ON {0}.audit_meta \
+             FOR EACH ROW EXECUTE FUNCTION {0}.slow()",
+            db.config.schema
+        ))
+        .unwrap();
+    let mut config = db.config.clone();
+    config.statement_timeout = std::time::Duration::from_secs(1);
+    assert!(matches!(
+        enable_tenancy(&config, &ask(false)).unwrap(),
+        EnableReport::Marked(_)
+    ));
+}
+
 /// What a pooler that changes or resets the server session leaves the command with, without a
 /// pooler: the session's lock is gone when the transaction begins, so it is refused, even when
 /// the lock is free; the session's search path is gone, and the transaction still reads and
@@ -609,6 +634,13 @@ fn an_unfinished_prune_neither_hides_a_row_nor_reads_as_a_broken_chain() {
     both(None);
     sql("UPDATE {s}.audit SET prev_hash = entry_hash WHERE seq = 5");
     both(Some("chain_broken"));
+    sql("UPDATE {s}.audit a SET prev_hash = k.prev_hash FROM {s}.kept k WHERE k.seq = a.seq");
+    both(None);
+    // The newest row is gone: what is left links up, and does not end at the head.
+    sql("DELETE FROM {s}.audit WHERE seq = 7");
+    both(Some("chain_broken"));
+    sql("INSERT INTO {s}.audit SELECT * FROM {s}.kept WHERE seq = 7");
+    both(None);
     // The same gap with no anchor at all.
     sql("DELETE FROM {s}.audit_anchors");
     both(Some("chain_broken"));

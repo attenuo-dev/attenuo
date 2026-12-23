@@ -878,7 +878,7 @@ Run it with every server stopped, on a store you have just backed up: a backup m
 | `latched` | SQLite: the single-writer latch closed on the file ([`audit single-writer`](#audit-single-writer---db-path)). |
 | `tenant_rows` | The store holds a tenant chain but no tenancy marker. |
 | `prune_unfinished` | Postgres: a prune of the audit log began to delete rows and did not finish. Start the server, without tenancy, until it has finished the prune (the anchor's `state` is `done`), and stop it. |
-| `chain_broken` | The audit log does not verify by hash, from the anchor of its last finished prune on, or from its first entry. |
+| `chain_broken` | The audit log does not verify by hash, from its first entry or its last prune on (on Postgres, its last finished prune), to its newest entry. |
 | `tenant_rows_without_tenancy`, `tenancy_marker_mismatch`, `tenancy_records_mismatch` | What the store holds of tenancy does not agree with itself: it was changed outside attenuo. |
 
 **What it writes.** In one transaction, the tenancy marker (who ran the command, when, the head of the audit log, and the ids of the two records to come) and the store's `min_reader_version`, raised to 2: an older build refuses the store from then on. The state is then `pending`. The first server that starts with `[tenancy] enabled = true` (on Postgres, the first node that takes the lead) makes the platform chain's key when it is kept in files, and writes the two records: the first one of the platform chain, which names the platform key's `kid`, and one in the default chain. The state is then `enabled`. Run on a store that is `pending` or `enabled` already, with every server stopped, the command reports what it finds, writes nothing and exits 0.
