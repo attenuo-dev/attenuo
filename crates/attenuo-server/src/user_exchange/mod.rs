@@ -12,6 +12,17 @@
 //! [`CredentialKey`], in one place. A user's token is stored under that key, and what attenuo
 //! signs for the broker to get the token is made from the same key ([`UserKeys::statement`]).
 //! So a statement cannot be about another user or other agents than the token is kept for.
+//!
+//! `UserExchange` (`source.rs`) is the source the proxy asks. It joins the request to the
+//! broker (`broker.rs`) and the memory of the tokens (`memory.rs`).
+
+mod broker;
+mod fetch;
+mod memory;
+mod source;
+
+pub(crate) use memory::{CountOutcomes, Outcome};
+pub(crate) use source::UserExchange;
 
 use attenuo_core::DelegationChain;
 use attenuo_proxy::CredentialKey;

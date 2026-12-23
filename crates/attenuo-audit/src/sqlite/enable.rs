@@ -240,6 +240,23 @@ fn pruned_through_in(
         .map(|a| a.anchor.through_seq))
 }
 
+/// The newest anchor stored for the chain of `tenant`, in either state, when it does not verify
+/// under `trust`, read on `conn`.
+fn unverified_anchor_in(
+    conn: &rusqlite::Connection,
+    tenant: &attenuo_core::TenantId,
+    trust: &crate::CheckpointTrust,
+) -> Result<Option<crate::UnverifiedAnchor>, AuditError> {
+    let chain = super::tenant_chain::stored_chain(conn, tenant)?;
+    let keys = trust.uncapped_keys();
+    Ok(super::tenant_retention::tenant_newest_anchor(conn, tenant)?
+        .filter(|a| keys.verify_anchor_in(&chain, &a.anchor).is_err())
+        .map(|a| crate::UnverifiedAnchor {
+            through_seq: a.anchor.through_seq,
+            kid: a.anchor.kid,
+        }))
+}
+
 impl AuditTenancy for SqliteAudit {
     fn tenancy_facts(&self) -> Result<TenancyFacts, AuditError> {
         let mut conn = self.read_conn()?;
@@ -277,10 +294,14 @@ impl AuditTenancy for SqliteAudit {
                 &twin.to_string(),
             )?,
             pruned_through: None,
+            unverified_anchor: None,
         };
         let gone = rows.first_own.as_ref().is_some_and(|e| e.seq > section);
-        if let (true, Some(trust)) = (gone, trust) {
-            rows.pruned_through = pruned_through_in(&tx, tenant, trust)?;
+        if let Some(trust) = trust {
+            if gone {
+                rows.pruned_through = pruned_through_in(&tx, tenant, trust)?;
+            }
+            rows.unverified_anchor = unverified_anchor_in(&tx, tenant, trust)?;
         }
         Ok(rows)
     }

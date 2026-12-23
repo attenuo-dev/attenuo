@@ -1,6 +1,6 @@
 # Per-user upstream credentials: plan
 
-- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0, PR 1 and PR 2a are done: the proxy can ask a source for each request, attenuo can sign the statement for a broker, and the settings are read and checked. A server with any of the settings refuses to start, so nothing can be turned on.
+- Status: proposed, with [ADR-0046](../decisions/0046-per-user-upstream-credentials.md). PR 0, PR 1, PR 2a, PR 2b and PR 4 are done: step 1 works on a server without tenants, as experimental ([guide](../guides/per-user-credentials.md)). A tenant's file with these settings is still refused.
 - Date: 2026-12-22. Base: `main` at c3649a6, schema 21.
 - Shape: the proxy asks a credential source for each request instead of reading one secret per upstream. The first source exchanges a statement signed by attenuo at the company's broker and stores nothing. The second uses a refresh token that the user gave by signing in once, stored sealed.
 - Builds on: [ADR-0030](../decisions/0030-upstream-credentials.md) (upstream credentials), [ADR-0037](../decisions/0037-postgres-and-high-availability.md) section 11 (the lease check before a send), [ADR-0039](../decisions/0039-multi-tenancy-and-console-sso.md) (tenants, egress, the OIDC code), [ADR-0040](../decisions/0040-customer-held-encryption-keys.md) (sealed values, step 2 only).
@@ -96,7 +96,7 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
   - The router finds a source by the name and URL its upstream had when the source was set. When no upstream has them (the public fields were changed afterwards), no upstream without a credential of its own is mounted, and an error log says why. An entry with the source's name but another URL is never mounted without a credential, and the builder refuses a source for a name that two upstreams have. Upstreams with a shared credential or a source of their own are mounted.
   - A failure of the source after the decision costs what an unreachable upstream costs: the call stays charged and an approval stays used. The test uses an authorizer of its own that counts both, because the crate's `StaticAuthorizer` has no budget and no approval that is used up. The server's own counters are tested with a source once a configuration can set one (PR 2b).
   - The proxy puts no time limit on the source. PR 2b bounds it (ADR section 4).
-  - A user's token may have 16 to 16,384 visible characters. PR 2b can set a lower limit.
+  - A user's token may have 16 to 16,384 characters. PR 2b takes only those of a bearer token (RFC 6750 section 2.1).
   - The rule that a user's credential goes only to an `https` or loopback URL is a start check of PR 2a.
   - When the credential for a `DELETE` cannot be had, the session stays bound, so the client can try again.
   - The new cause of `proxy_streams_ended_total` is `upstream_credential_expired`.
@@ -190,7 +190,7 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
   - An upstream of kind `user_exchange` is not mounted by the proxy, also when code gives it a shared credential.
   - An `oid` that breaks the rules of a `sub` (ADR section 2: 1 to 255 bytes, no control or invisible formatting character, no white space at either end) gives no user key.
   - `Debug` of a broker and of an upstream's credential shows a URL only when it has a host and no `@`, and without its query and fragment. A secret may stand in any of them by mistake, also in a URL that does not parse.
-  - `UserKeys::statement` refuses a key of another provider than the broker's. It does not know the upstreams, since several may use one broker, so it cannot refuse a key of another upstream. PR 2b has to choose the broker from the key's upstream.
+  - `UserKeys::statement` refuses a key of another provider than the broker's. It does not know the upstreams, since several may use one broker, so it cannot refuse a key of another upstream (SR-792). PR 2b does that: it chooses the broker by the key's upstream.
   - The gate is tested in two parts: the rule on its own, and through the proxy with a source that uses it. No configuration can set a source before PR 2b.
   - The token check of the two SDKs refuses a statement because it has no `chain`, and would refuse it for its header `typ` and for its missing claim `typ` too.
 
@@ -367,7 +367,7 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
   - an answer with a wider `scope` than was asked for logs one warning, and an equal set in another order none;
   - 100 calls at once for one user make one fetch, and it goes on when the first client goes away;
   - an upstream that always answers `401`, and a broker that always refuses, each see one request in 10 seconds for one key; after that a new one is made; another user is not affected;
-  - a broker that answers one user with `500`, `429` or text that does not parse still serves another user at once; one that gives no answer is not asked again for 5 seconds, by anyone, and then is; one that hangs for one user and answers another starts no pause;
+  - a broker that answers one user with `500`, `429` or text that does not parse, or closes the connection on that user's requests, still serves another user at once; one that cannot be reached, or hangs for two users, is not asked again for 5 seconds, by anyone, and then is; one that hangs for one user starts no pause, on a quiet server too;
   - the 65th fetch of a broker and the 5th of one user wait for a place, get `503` after 5 seconds, and start no pause;
   - the 10,001st token drops the one nearest to expiry, and the key it belonged to can fetch again at once;
   - a late `401` for an old token leaves the newer one in place;
@@ -376,6 +376,117 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
   - the whole suite's output searched for every token, assertion and secret used in it.
 - **Mutations.** Standard 1 to 9. Also: keep a token past its expiry; keep a refusal for ever; remove the 10-second rule; start the 5-second pause on a `500`, or on a wait for a place; let the limit of the second list drop a live token; count the 4 places per agent and not per user; use one list for both purposes; accept `DPoP`; show `error_description` to the agent; take the first broker of the user's provider and not the one of the upstream.
 - **Must not break.** The shared credentials.
+
+- **As built (2026-12-23).** `crates/attenuo-server/src/user_exchange/`: `source.rs` is the credential source of the server and joins the parts, `broker.rs` makes the one request, `memory.rs` keeps the tokens. `tests/user_exchange.rs` runs a whole server against a fake identity provider, a fake broker with two realms and fake upstreams. The broker checks a statement with the server's published JWKS and nothing else, and keeps for whom it made each token. So a token at an upstream is compared with what attenuo signed.
+
+  The broker of a key is found by the name and the URL of the key's upstream, both, and a key without such a broker gets no token. SR-792 left that to this step. The test is `a_key_gets_the_broker_of_the_upstream_with_its_name_and_its_url`.
+
+  What differs from the plan, or was left open by it or the ADR. Where it was open, the stricter reading is built:
+  - One source and one memory serve all upstreams of the server. The proxy gets the source for an upstream only when the source has a broker for its name and URL. An upstream of this kind without one is not mounted.
+  - A statement is signed on the blocking pool, with the key in force at that moment. With `[issuer.vault]` it counts as a token for `max_signatures_per_second` and is refused at once when there is no slot. The signature and the request touch no store, so they need no scope of the cluster. A standby answers `/mcp/{server}` with `not_leader`, so it signs no statement and asks no broker.
+  - The request to the broker belongs to no request of an agent. So its log lines are in no request's span.
+  - A statement that cannot be made has an outcome of its own (`no_statement`). It says nothing about the broker, so it starts no pause and does not count as an answer. The key rests 10 seconds, as after any failure.
+  - Vault has no known limit for the length of a message. So "too long for the signer" is tested with a signer of the tests and not through a whole server.
+  - `max_cache_seconds` is at least 30 and not 10. A key rests 10 seconds after a fetch, and the life of a token counts from before it, so with a shorter time a token could end before the next one may be fetched.
+  - When an upstream refuses a token that was fetched less than 10 seconds ago, a call for the same user, agents and upstream gets `503` with the time that is left of the 10 seconds. They count from the end of the fetch and not from the refusal.
+  - A longer `Retry-After` of the broker makes the key rest longer, for at most 60 seconds. Only a number of seconds is read, not a date.
+  - Of the 10 seconds for a request, connecting may take 5. An answer that breaks off after its headers is an answer. A connection that closes before is none. It is a failure of its own beside the time-out and the connection that was not made, because the request may be the cause: the key rests, and the broker is not paused.
+  - A time-out pauses the broker when requests of two different users got no answer since it last answered one. The memory keeps one user for each broker to tell.
+  - `access_token` has the characters of a bearer token (`b64token`, RFC 6750 section 2.1) and no other visible ones.
+  - An answer is searched for many tokens with an index of their last 16 bytes, and a whole token is compared only where its end stands (`crates/attenuo-proxy/src/token_index.rs`). The start of signed tokens is the same for all, and the end is not. The first search with a list makes its index, outside the lock of the memory, and it stays with the list. An automaton over the same 16 bytes was tried too. It took several times the memory for each user and was not faster. The number of bytes compared for one answer is bounded. Only tokens that end with one short text over and over, in an answer full of that text, reach the bound. Then the list is searched for one after the other.
+  - `expires_in` must be a whole number and not a string. More than a year counts as a year.
+  - When nothing was asked for as `scope` and the answer names one, a warning says so.
+  - `invalid_grant` and `access_denied` mean that the user is refused with any `4xx` but `429`.
+  - No connection to a broker is kept open between two requests.
+  - A server with `[tenancy]` on refuses these settings in its own file too. No release accepts `[tenancy]` yet, so only a test can see it.
+  - A reload of keys counts from the next statement. A change of a broker, a secret or an upstream needs a restart, as for the other keys of `[[upstreams]]`. A shutdown and `/readyz` do nothing new: a fetch holds no store, and a broker that is down does not make the server unready.
+
+  Mutations, each applied by hand, seen to fail and taken back. The number is that of section 2. The parts were tested with 62 mutations of the request and 82 of the memory, grouped here, and the joining code with 41. The rules of closed connections, of time-outs of two users, of the characters of a token and of the search were tested with 37 more. None is left without a failing test. The tests of the first two groups are unit tests of `broker.rs` and `memory.rs`.
+
+  | Mutation | Failing tests |
+  |---|---|
+  | **The request** | |
+  | 7: follow a redirect; take a `201` | `any_other_status_is_no_token_and_a_redirect_is_not_followed` |
+  | 7: no check of the URL; no pin of `localhost`; no egress check | `a_request_goes_only_where_a_key_fetch_would` |
+  | Use the proxy of the environment for a loopback broker | `a_loopback_broker_is_never_behind_a_proxy` |
+  | Ignore `ca_pem_path` | `the_ca_of_the_entry_is_trusted_and_no_other_certificate_is` |
+  | 20 seconds in all; no limit for connecting; a failed connection counts as a time-out | `a_broker_that_hangs_costs_ten_seconds_and_no_more` |
+  | Id or secret not form-encoded; the secret also in the form; no `requested_token_type`; `subject_token_type` ignored | `a_request_has_the_fields_of_its_grant_and_no_others` |
+  | Leave `audience` out without a word | `a_target_is_that_of_the_entry_and_is_asked_for_whole` |
+  | Take a `429` for a refusal; no limit for `Retry-After` | `a_busy_broker_is_no_refusal_and_its_retry_after_has_a_limit` |
+  | No limit for the size of an answer, by its header or while reading | `an_answer_that_is_too_large_is_not_read` |
+  | Accept `DPoP`, no `token_type`, a wrong `issued_token_type`, a life below 30 seconds, a token with a space, an array | `an_answer_is_read_strictly_and_the_log_names_the_rule` |
+  | Compare the scope the wrong way; no warning when none was asked for | `a_wider_scope_is_a_warning_that_names_broker_and_upstream` |
+  | Take `invalid_client`, or `invalid_request` of a JWT bearer grant, for a refusal of the user | `each_refusal_of_the_broker_is_the_users_or_the_operators` |
+  | Log each failure; one log limit for all kinds | `each_kind_of_failure_is_logged_once_a_minute` |
+  | 8: log a description that quotes the secret or the statement, in any of six forms; do not cut or escape it | `what_the_broker_says_is_cut_escaped_and_never_a_secret` |
+  | 8: a token, a statement or the secret in a log line or in `Debug` | `no_secret_statement_or_token_is_in_a_log_line_or_debug_output` |
+  | An answer that breaks off is no answer; a closed connection is no connection, or a time-out | `an_answer_that_ends_early_is_one_and_a_closed_connection_is_none` |
+  | A time-out counts as a closed connection | `a_broker_that_hangs_costs_ten_seconds_and_no_more` |
+  | 8: the cause of a failed connection has the whole `token_url` | `the_log_of_a_failed_connection_has_no_path_or_query` |
+  | Take a token of any visible characters | `an_answer_is_read_strictly_and_the_log_names_the_rule` |
+  | Keep a connection for the next request | `no_connection_is_kept_between_two_requests` |
+  | Another `Accept` | `a_request_has_the_fields_of_its_grant_and_no_others` |
+  | **The memory** | |
+  | 1: leave the upstream, the URL, the issuer, the user key or the agents out of the key; 9: search another user's list, or nothing | `every_part_of_the_key_counts` |
+  | Keep a token past its end; no half life; no `max_cache_seconds`; count its life from the answer | `a_token_is_sent_until_30_seconds_before_it_expires_and_not_for_longer_than_configured` |
+  | No 10-second rule; keep a refusal for ever; ignore `Retry-After` | `a_key_rests_for_10_seconds_after_a_failure` |
+  | A `401` drops any token of the key | `a_late_refusal_leaves_the_newer_token` |
+  | A `401` ends the rest of the key | `a_refused_token_is_dropped_and_the_next_one_is_fetched_after_the_rest` |
+  | Start the pause on a `500` | `an_answer_starts_no_pause` |
+  | Start the pause on every time-out; a failure of the signer counts as an answer | `a_broker_that_hangs_for_one_user_and_answers_another_is_not_paused` |
+  | Two time-outs of one user start the pause | `a_broker_that_hangs_for_one_user_on_a_quiet_server_is_not_paused` |
+  | An answer does not end the count of users; a pause does; only the last user counts | `a_broker_that_hangs_for_two_users_is_paused_until_it_answers` |
+  | A failed connection ends the count of users | `a_failed_connection_does_not_end_the_count_of_users` |
+  | A time-out of a request sent before the last answer counts | `requests_sent_before_the_last_answer_do_not_count` |
+  | A failed connection waits for a second user | `a_broker_without_an_answer_is_paused_for_everyone` |
+  | A closed connection starts the pause; counts as an answer; counts as a time-out; does not make the key rest | `a_closed_connection_counts_for_its_key_only` |
+  | A paused broker refuses a call whose key's fetch runs | `a_call_joins_a_running_fetch_during_a_pause` |
+  | A call that waited gets a token past its time | `a_waiting_call_does_not_get_a_token_past_its_time` |
+  | Start the pause or the rest after a wait for a place; 65 places | `a_broker_has_64_places` |
+  | Count the 4 places per agent or per upstream, or without the issuer; 5 places | `a_user_has_4_places_at_a_broker` |
+  | A user who waits holds a place of the broker | `a_user_who_waits_takes_no_place_from_others` |
+  | A key whose token was dropped for room still rests | `the_token_nearest_to_its_end_makes_room` |
+  | The limit of the second list drops or counts a live token | `only_tokens_that_are_not_sent_any_more_have_a_limit` |
+  | No limit of the second list for a tenant | `the_limits_of_the_second_list_for_a_tenant` |
+  | One list for both purposes | `a_token_is_searched_for_until_it_expires` |
+  | The same token twice takes two places; the shorter life of the two counts | `the_same_token_again_takes_no_room` |
+  | Ended entries stay | `users_that_never_come_back_do_not_fill_the_memory` |
+  | A fetch that panics or is dropped leaves its key locked | `a_fetch_that_panics_leaves_nothing_locked`, `a_fetch_that_is_dropped_leaves_nothing_locked` |
+  | A fetch belongs to the call that started it | `a_hundred_calls_make_one_fetch_that_outlives_the_first` |
+  | 8: a token or a user in a log line | `no_log_line_holds_a_token_or_a_user` |
+  | A statement that cannot be made counts as an answer; starts a pause; is a `503` | `a_broker_that_hangs_for_one_user_and_answers_another_is_not_paused`, `an_answer_starts_no_pause`, `a_key_rests_for_10_seconds_after_a_failure` |
+  | **The proxy** | |
+  | Search only the first value of a header of an answer | `a_secret_in_any_value_of_a_header_is_found` |
+  | Report the newest token as refused and not the one that was sent | `a_late_refusal_names_the_credential_the_request_carried` |
+  | End a listen stream with the newest token | `a_listen_stream_does_not_take_the_end_of_a_newer_credential` |
+  | Take a token with `"`, with `=` before its end, or of `=` alone; refuse `=` at the end | `a_token_is_held_to_its_bounds` |
+  | Search for each token alone | `a_list_of_any_length_finds_each_of_its_tokens` |
+  | Compare the end of a token only; leave an end, or the start of the answer, out; look at one token of an end; keep tokens that end with another; the wrong way in the bisection | `it_finds_what_a_search_for_each_token_finds` |
+  | No bound on the compared bytes; find nothing when it is reached | `it_gives_up_only_for_tokens_that_repeat_themselves`, `a_list_finds_tokens_that_repeat_themselves` |
+  | **The joining code** | |
+  | Find the upstream by its name only; by its URL only | `a_key_gets_the_broker_of_the_upstream_with_its_name_and_its_url` |
+  | Take the first broker of the provider: for all, for the statement only, for the request only | `a_call_carries_the_token_the_broker_made_for_its_user_and_agents`, `in_a_mixed_run_each_call_carries_exactly_its_own_token` |
+  | Ask for the target of another upstream | `a_call_carries_the_token_the_broker_made_for_its_user_and_agents`, `in_a_mixed_run_each_call_carries_exactly_its_own_token` |
+  | Give each broker the client secret of the other; keep the line end of the file in it | `a_call_carries_the_token_the_broker_made_for_its_user_and_agents` |
+  | 5: no check of the issuer in the gate; read the user by the first broker | `a_key_gets_the_broker_of_the_upstream_with_its_name_and_its_url` |
+  | 5, 6: take the `sub` of any run for the user key | `a_user_known_by_oid_is_never_named_by_sub`, `the_broker_is_not_asked_for_what_is_not_forwarded` |
+  | 4: no lease check after a wait | `a_run_revoked_while_the_broker_thinks_sends_nothing` |
+  | Date the statement by the clock of the system; by the first one ever | `a_listen_stream_ends_with_its_token` |
+  | Keep the issuer key of the start | `a_keys_reload_counts_from_the_next_statement` |
+  | Sign on the thread of the request | `every_place_that_starts_work_says_how_it_is_scoped` |
+  | Too long is a `503`; any failure of the signer is a `502`; log each one; one log limit for all upstreams | `a_signature_that_cannot_be_had_is_for_the_operator_only_when_it_never_comes` |
+  | One `max_cache_seconds` for all brokers | `a_key_gets_the_broker_of_the_upstream_with_its_name_and_its_url` |
+  | 9: search for nothing; do not tell the memory of a `401`; no newest token | `the_proxy_finds_the_tokens_of_the_memory_through_the_source`, `an_answer_with_any_token_of_the_user_is_withheld`, `a_token_the_upstream_refuses_is_not_sent_again` |
+  | 8: log the token, the statement or the client secret | the last lines of every test of `tests/user_exchange.rs` |
+  | Record another kind of credential | `a_call_carries_the_token_the_broker_made_for_its_user_and_agents` |
+  | Mount only the first upstream; count for an upstream with a shared secret too; count every outcome as the first | `a_call_carries_the_token_the_broker_made_for_its_user_and_agents`, `each_failure_of_the_broker_has_its_code_and_none_of_its_text` |
+  | 2: mount an upstream without its source, or with a shared credential beside it | `an_entry_of_kind_user_exchange_is_mounted_with_its_source_only` |
+  | Set a source for an upstream with a shared credential | `a_source_with_a_shared_credential_or_for_no_upstream_is_an_error` |
+  | No warning at start; `max_cache_seconds` of 10 | `a_good_configuration_starts_and_is_called_experimental`, `the_names_and_values_of_a_broker_are_checked` |
+  | Accept the settings with `[tenancy]` on; in a tenant's file | `a_user_credential_of_the_platform_is_refused_with_tenancy_on`, `a_brokers_provider_is_compared_within_one_tenant` |
+
+  Mutation 3 (ask the broker before the decision) is in the table of PR 1, with the code it changes. `the_broker_is_not_asked_for_what_is_not_forwarded` tests the same through a whole server.
 
 ### PR 3. Brokers of tenants. Security-marked.
 
@@ -388,6 +499,14 @@ Step 1 waits for nothing but the ADR. It already follows the recommended answer 
 
 - **Scope.** A script in the style of `scripts/live-keycloak-smoke.sh`, with a local container: one realm signs the user in for attenuo, another is the broker, set up with the JWT authorization grant and a user linked to attenuo's issuer. A real server, a test MCP server that checks the token against the broker realm's keys, and two users. It builds on the script of PR 0. Not in CI, because it needs Docker.
 - **Tests.** Each user is seen as that user at the upstream. A user who is not linked gets `upstream_user_refused`. A user disabled in the broker realm is refused within `max_cache_seconds`.
+- **As built (2026-12-23, Keycloak 26.8.2).** `scripts/live-keycloak-user-exchange-smoke.sh`. It sets the broker realm up by the steps of the guide, and takes attenuo's configuration out of the guide itself. This run used the release archive of Keycloak and not the pinned image. The server needed no change. The script also checks:
+  - two users at two MCP servers at the same time, with one fetch for each user and server, and one `aud` in each token;
+  - a token of one MCP server is refused at the other;
+  - an answer with the token in it is withheld, and the metrics count that and the refusals;
+  - a run that began before its user was disabled is still decided by the policy. The broker realm decides about the token, and the realm of the sign-in only about new runs;
+  - every allowed call has `user_exchange` in its audit record, and no token, statement or client secret is in the log at level `debug`, in the audit export, or in what the agent gets.
+
+  Broken on purpose, the script failed each time: the audience mapper of one scope names another client (`upstream_auth_refused`); a user is not linked (`upstream_user_refused`); two users are linked the wrong way round (each is seen as the other); `assertion_audience` is another realm (`upstream_user_refused` for all); the client keeps `roles` and "Full scope allowed" (more names in `aud`, and roles).
 
 ### PR 5. The table for connections. Security-marked.
 

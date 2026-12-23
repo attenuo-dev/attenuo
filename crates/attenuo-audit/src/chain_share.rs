@@ -159,13 +159,37 @@ thread_local! {
     static PLATFORM_WORK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Run `f` on this thread as the platform's own work: its store calls for a tenant take a
-/// connection as the default tenant's calls do, outside the tenants' bound
-/// ([`CONNECTIONS_FULL`]), and none of the tenants' places. For the steps that decide whether
-/// a tenant has keys (its chain is judged, its import read, its signer and trust put on its
-/// chain): neither the tenant's own calls nor other tenants' may hold those off. The rows a
-/// call may read stay those of its tenant. What ran before comes back after, also when `f`
-/// unwinds.
+/// The connections of a Postgres pool that a server with tenancy on keeps for the platform's
+/// own work ([`platform_work`]): no call of the default tenant, of another tenant or of a
+/// [`BackgroundJob`] takes them.
+pub const PLATFORM_CONNECTIONS: usize = 1;
+
+/// The connections of a pool of `size` left to every other call once
+/// [`PLATFORM_CONNECTIONS`] are kept: `None` when that leaves none. The bounds of the tenants
+/// and of the jobs are counted from these.
+#[cfg(feature = "postgres")]
+pub(crate) fn shared_connections(size: usize) -> Option<usize> {
+    size.checked_sub(PLATFORM_CONNECTIONS).filter(|n| *n > 0)
+}
+
+/// The smallest pool a server may have: one connection, and with tenancy on
+/// [`PLATFORM_CONNECTIONS`] more.
+pub const fn smallest_pool(tenancy_on: bool) -> usize {
+    if tenancy_on {
+        1 + PLATFORM_CONNECTIONS
+    } else {
+        1
+    }
+}
+
+/// Run `f` on this thread as the platform's own work: its store calls for a tenant take none
+/// of the tenants' places ([`CONNECTIONS_FULL`]). On a Postgres store that keeps a connection
+/// for this work (`PostgresAudit::with_platform_connection`, tenancy on) they take that one,
+/// one after another; on any other they take one as the default tenant's calls do. For the
+/// steps that decide whether a tenant has keys (its chain is judged, its import read, its
+/// signer and trust put on its chain): neither the tenant's own calls nor another tenant's may
+/// hold those off. The rows a call may read stay those of its tenant. What ran before comes
+/// back after, also when `f` unwinds.
 pub fn platform_work<R>(f: impl FnOnce() -> R) -> R {
     struct Back(bool);
     impl Drop for Back {
@@ -186,6 +210,56 @@ pub(crate) fn is_platform_work() -> bool {
 thread_local! {
     /// Whether this thread is in a [`key_step`].
     static IN_KEY_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The pass this thread makes its [`key_step`]s for, if any.
+    static KEY_PASS: std::cell::RefCell<Option<KeyPass>> = const { std::cell::RefCell::new(None) };
+}
+
+/// One pass over many chains' key steps: one tenants reload, a takeover's re-read, one start.
+/// Once a [`key_step`] of the pass ended as load after its last try, every later one of the
+/// pass is made once, with no pause: the store is known to be too busy, and what waits for the
+/// pass waits no longer than it must. A clone is the same pass, for the steps the pass makes on
+/// another thread. A new pass starts fresh.
+#[derive(Debug, Clone, Default)]
+pub struct KeyPass(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl KeyPass {
+    /// Count this thread's key steps to the pass until the guard is dropped. What was counted
+    /// before is back then.
+    #[must_use = "the pass is left when the guard is dropped"]
+    pub fn enter(&self) -> InKeyPass {
+        InKeyPass {
+            before: KEY_PASS.with(|p| p.replace(Some(self.clone()))),
+            _thread: std::marker::PhantomData,
+        }
+    }
+
+    /// How often a key step of the pass is made now.
+    fn tries(&self) -> u32 {
+        if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            1
+        } else {
+            KEY_STEP_TRIES
+        }
+    }
+
+    /// A key step of the pass ended as load.
+    fn overloaded(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// This thread's key steps count to a pass ([`KeyPass::enter`]).
+#[derive(Debug)]
+pub struct InKeyPass {
+    before: Option<KeyPass>,
+    /// The guard belongs to the thread that made it.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for InKeyPass {
+    fn drop(&mut self) {
+        KEY_PASS.with(|p| p.replace(self.before.take()));
+    }
 }
 
 /// How often [`key_step`] makes a call the store was too busy for.
@@ -197,8 +271,10 @@ const KEY_STEP_PAUSE: Duration = Duration::from_millis(50);
 /// [`platform_work`] for one store call of the step that gives a tenant's chain its keys, made
 /// again when the store was only too busy to answer ([`is_load`]), [`KEY_STEP_TRIES`] times at
 /// most. A busy store says nothing of the tenant, and a fault at this step takes its keys away.
+/// The reads of the tenants' names at a start and a tenants reload are made in the same way.
 /// `f` must be a call that wrote nothing when it answers such an error. A step made inside
 /// another is made once: only the outermost one is tried again, so the tries never multiply.
+/// In a pass where a step ended as load it is made once too ([`KeyPass`]).
 ///
 /// # Errors
 ///
@@ -214,15 +290,24 @@ pub fn key_step<R>(mut f: impl FnMut() -> Result<R, AuditError>) -> Result<R, Au
         return platform_work(f);
     }
     let _out = Out;
+    let pass = KEY_PASS.with(|p| p.borrow().clone());
+    let tries = pass.as_ref().map_or(KEY_STEP_TRIES, KeyPass::tries);
     let mut tried = 1;
     loop {
         match platform_work(&mut f) {
-            Err(e) if is_load(&e) && tried < KEY_STEP_TRIES => {
-                tracing::warn!(error = %e, tried, "the store was too busy for a step of a tenant's keys: trying again");
+            Err(e) if is_load(&e) && tried < tries => {
+                tracing::warn!(error = %e, tried, "the store was too busy for a step of a tenant's keys or a read of its name: trying again");
                 std::thread::sleep(KEY_STEP_PAUSE * tried);
                 tried += 1;
             }
-            out => return out,
+            out => {
+                if let (Err(e), Some(pass)) = (&out, &pass) {
+                    if is_load(e) {
+                        pass.overloaded();
+                    }
+                }
+                return out;
+            }
         }
     }
 }
@@ -713,6 +798,49 @@ mod tests {
 
     fn t(name: &str) -> TenantId {
         TenantId::parse(name).unwrap()
+    }
+
+    /// Once a step of a pass ended as load, each later one of the pass is made once, on another
+    /// thread too; a step that ended otherwise changes nothing. Outside the pass, and in a new
+    /// one, a step has all its tries, and leaving an inner pass goes back to the outer one.
+    #[test]
+    fn a_pass_whose_step_was_overloaded_asks_once_from_then_on() {
+        let made = &std::sync::atomic::AtomicU32::new(0);
+        let count = |f: &dyn Fn()| {
+            made.store(0, std::sync::atomic::Ordering::SeqCst);
+            f();
+            made.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let answers = |e: fn() -> AuditError| {
+            move || {
+                key_step(|| -> Result<(), AuditError> {
+                    made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err(e())
+                })
+                .unwrap_err();
+            }
+        };
+        let busy = answers(|| AuditError::Overloaded("busy"));
+        let broken = answers(|| AuditError::Storage("broken".into()));
+        let pass = KeyPass::default();
+        {
+            let _in = pass.enter();
+            assert_eq!(count(&broken), 1);
+            assert_eq!([count(&busy), count(&busy), count(&busy)], [3, 1, 1]);
+            {
+                let other = KeyPass::default();
+                let _in = other.enter();
+                assert_eq!([count(&busy), count(&busy)], [3, 1]);
+            }
+            assert_eq!(count(&busy), 1, "back in the outer pass");
+        }
+        assert_eq!([count(&busy), count(&busy)], [3, 3], "in no pass");
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _in = pass.enter();
+                assert_eq!(count(&busy), 1, "the same pass on another thread");
+            });
+        });
     }
 
     /// A step inside a step is made once, so a store that stays too busy is asked

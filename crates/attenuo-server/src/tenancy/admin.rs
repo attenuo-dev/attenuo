@@ -312,14 +312,19 @@ pub(crate) async fn reload_tenants(
     // still name the keys the last leader enforced for it, is never given a key made here, nor
     // keys of another digest (`tenant_keys_not_in_force`): it keeps no keys, and its chain is
     // not judged under them.
-    let first = crate::tenancy::keys::first_loads(&state.tenants().keyring(), &next);
+    let seen = state.tenants().keyring();
+    let first = crate::tenancy::keys::first_loads(&seen, &next);
     let kept = crate::cluster_status::kept_tenants(&state);
     let read = crate::tenancy::key_reload::read_first_keys(&state, &tenancy, first, &kept).await;
     let read = not_in_force(&state, read);
     // A tenant whose chain has no key (one added, enabled again, or with no keys till now) is
     // judged against the rollback reference under the keys read before they go in force.
+    // Every step of the tenants' keys from here on is one pass: a store too busy for one of
+    // them is not asked three times for each tenant after it.
+    let pass = attenuo_audit::KeyPass::default();
     let read = crate::tenancy::key_reload::judge_before_keys(
         &state,
+        &pass,
         read,
         crate::tenancy::key_reload::Judge::Keyless,
     )
@@ -332,10 +337,12 @@ pub(crate) async fn reload_tenants(
     // (here, on a node that leads and is not taking over) and agree with its import marker.
     // Before the keyring lock: an append may wait on its chain.
     let imports_of = Arc::clone(&tenancy);
+    let checking = pass.clone();
     // A tenant that has keys, which this reload leaves as they are, is checked too: one whose
     // import no longer agrees, or cannot be read, is held.
     let (read, imports) = state
         .blocking(move |s| {
+            let _pass = checking.enter();
             s.leadership.may_change()?;
             let audit = &**s.unscoped_audit();
             let imports = crate::tenancy::imports::Imports::read(audit)?;
@@ -379,6 +386,7 @@ pub(crate) async fn reload_tenants(
     let (audit_id, held, without_keys) = state
         .blocking(move |s| {
             let _reloading = reloading;
+            let _pass = pass.enter();
             #[cfg(test)]
             if let Some(h) = hook {
                 h(RELOAD_TOOL);
@@ -397,6 +405,7 @@ pub(crate) async fn reload_tenants(
             let keyring = keys_of.keyring_for(
                 &crate::tenancy::key_reload::platform_kids(s),
                 &s.metrics,
+                &seen,
                 &before,
                 &next,
                 read,

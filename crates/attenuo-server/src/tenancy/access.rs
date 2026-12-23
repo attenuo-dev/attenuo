@@ -31,9 +31,18 @@
 //! reason `admin_action_not_audited` follows in the tenant's chain; when both were written and
 //! the grant itself is refused (the node lost its term, a tenants reload changed, disabled
 //! or removed the tenant after it was checked, an operators reload removed or changed the
-//! credential that asked, or it expired), a `deny` follows in both chains. So
-//! no log shows a grant that was never made. The follow-ups are best effort: one that cannot
-//! be written is logged.
+//! credential that asked, or it expired), a `deny` follows in both chains. So each chain that
+//! holds an `allow` of an access that was not granted, or may hold one, is owed a `deny`. The
+//! follow-ups are best effort: when the tenant's chain does not take its `deny`, the platform's
+//! chain is tried. The server's log says what is missing:
+//!
+//! - a chain that is owed a `deny` and does not take it: an error with the tenant, the chain and
+//!   the id of that chain's record;
+//! - the tenant's chain when the tenant has no keys by then: a warning with the id of that
+//!   chain's record, since that chain is not asked;
+//! - the platform's chain when it is tried only in place of the tenant's, and its own record is
+//!   surely not there: a warning;
+//! - neither chain took a `deny`: one more error with the ids of both records.
 //!
 //! **A tenant that lost its keys.** The chain of a tenant that is held, or that was disabled or
 //! removed, takes no record of the server's
@@ -365,32 +374,69 @@ async fn access_of(
             };
             let refused =
                 |e: attenuo_audit::AuditError| crate::routes::not_audited(TOOL, &ApiError::from(e));
-            // A follow-up `deny` in the chain of `audit`, best effort: a failure is logged.
-            let follow_up = |audit: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>| {
-                if let Err(also) = append(audit, record(Decision::Deny, NOT_AUDITED, None)) {
+            // A follow-up `deny` in the chain of `audit`, best effort. Whether it was written.
+            // `owed` is the id of the chain's own record when the chain holds it or may hold it:
+            // without the `deny` that chain shows an access that was not granted.
+            let follow_up = |audit: &attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>,
+                             owed: Option<uuid::Uuid>| {
+                let Err(also) = append(audit, record(Decision::Deny, NOT_AUDITED, None)) else {
+                    return true;
+                };
+                if let Some(id) = owed {
                     tracing::error!(
                         tenant = %t,
                         chain = %audit.tenant(),
+                        record = %id,
                         error = %also,
-                        "the follow-up deny of a platform access not granted was not audited"
+                        "a chain that has, or may have, the record of a platform access not \
+                         granted did not take the deny that says so"
+                    );
+                } else {
+                    tracing::warn!(
+                        tenant = %t,
+                        chain = %audit.tenant(),
+                        error = %also,
+                        "a chain did not take the follow-up deny of a platform access not \
+                         granted"
                     );
                 }
+                false
             };
             // The chain of a tenant that has no keys by now takes no record. The default
             // tenant is never held, and is not in the keyring.
             let closed = || {
                 !t.is_default() && crate::tenancy::key_reload::chain_takes_no_record(s, t.as_str())
             };
-            // The follow-up in the tenant's chain, which asks again.
+            // The follow-up in the tenant's chain, which asks again. Whether it was written: not
+            // when the tenant has no keys by now.
             let tenant_follow_up = || {
                 if closed() {
                     tracing::warn!(
                         tenant = %t,
+                        record = %tenant_record_id,
                         "the tenant lost its keys while an access to it was recorded: its chain \
                          gets no follow-up deny, and no access was granted"
                     );
-                } else {
-                    follow_up(&tenant_chain);
+                    return false;
+                }
+                follow_up(&tenant_chain, Some(tenant_record_id))
+            };
+            // The follow-ups of an access that was not granted and may have a record in the
+            // tenant's chain: the `deny` there, and in the platform's chain when that one is
+            // owed its own (`platform_too`) or the tenant's took none. Best effort: when neither
+            // chain took one, the log alone says that nothing was granted.
+            let not_granted = |platform_too: bool| {
+                let told = tenant_follow_up();
+                let owed = platform_too.then_some(platform_record_id);
+                let told_platform = two && (platform_too || !told) && follow_up(&platform, owed);
+                if !told && !told_platform {
+                    tracing::error!(
+                        tenant = %t,
+                        tenant_record = %tenant_record_id,
+                        platform_record = %platform_record_id,
+                        "a platform access was not granted, and neither the tenant's chain nor \
+                         the platform's took the deny that says so"
+                    );
                 }
             };
             #[cfg(test)]
@@ -405,10 +451,13 @@ async fn access_of(
                 Some(tenant_record_id),
             );
             // A failed append whose record may be in its chain (`may_be_in_log`) gets its
-            // follow-up `deny` there too, as an allowed record of each chain does.
+            // follow-up `deny` there too, as an allowed record of each chain does. When that is
+            // not written, or the tenant has no keys by then, the platform's chain is tried.
             if let Err(e) = append(&tenant_chain, first) {
+                #[cfg(test)]
+                hooks::after_tenant_append_failed(s, t.as_str());
                 if follow_ups(Some(&e), None).0 {
-                    tenant_follow_up();
+                    not_granted(false);
                 }
                 return Err(refused(e));
             }
@@ -422,12 +471,12 @@ async fn access_of(
                 #[cfg(test)]
                 hooks::before_platform_append(s, t.as_str());
                 if let Err(e) = append(&platform, second) {
+                    // The tenant's chain holds an `allow`: it is owed a `deny` always. When it
+                    // takes none, the platform's is tried though its own record is surely not
+                    // there.
                     let (tenant_too, platform_too) = follow_ups(None, Some(&e));
                     if tenant_too {
-                        tenant_follow_up();
-                    }
-                    if platform_too {
-                        follow_up(&platform);
+                        not_granted(platform_too);
                     }
                     return Err(refused(e));
                 }
@@ -436,10 +485,7 @@ async fn access_of(
             // records, and only for the tenant as it was checked, until the end the records
             // carry. Refused, both chains get their `deny`, the tenant's only while it has keys.
             if let Err(e) = grant(s, &who, &t, mark, until, now) {
-                tenant_follow_up();
-                if two {
-                    follow_up(&platform);
-                }
+                not_granted(true);
                 return Err(e);
             }
             let (audit_id, platform_audit_id) = (tenant_record_id, platform_record_id);
@@ -471,6 +517,7 @@ pub(crate) mod hooks {
 
     static BEFORE_TENANT: Hooks = Mutex::new(BTreeMap::new());
     static BEFORE_PLATFORM: Hooks = Mutex::new(BTreeMap::new());
+    static TENANT_FAILED: Hooks = Mutex::new(BTreeMap::new());
 
     fn key(state: &crate::AppState, tenant: &str) -> (usize, String) {
         (std::ptr::from_ref(state) as usize, tenant.to_owned())
@@ -513,6 +560,20 @@ pub(crate) mod hooks {
         set(&BEFORE_PLATFORM, key(state, tenant), Box::new(f));
     }
 
+    /// Run `f` once, when the tenant's chain fails the first record of the next access to
+    /// `tenant` on `state`, before any follow-up.
+    pub(crate) fn on_tenant_append_failed(
+        state: &crate::AppState,
+        tenant: &str,
+        f: impl FnOnce() + Send + 'static,
+    ) {
+        set(&TENANT_FAILED, key(state, tenant), Box::new(f));
+    }
+
+    pub(super) fn after_tenant_append_failed(state: &crate::AppState, tenant: &str) {
+        run(&TENANT_FAILED, &key(state, tenant));
+    }
+
     pub(super) fn before_tenant_append(state: &crate::AppState, tenant: &str) {
         run(&BEFORE_TENANT, &key(state, tenant));
     }
@@ -529,7 +590,7 @@ mod tests {
     use super::follow_ups;
 
     /// The tenant chain's append fails: a follow-up there only when its record may be in it,
-    /// none in the platform chain (nothing was written there). The platform chain's fails:
+    /// none owed to the platform chain (nothing was written there). The platform chain's fails:
     /// the tenant chain's written record always gets one, the platform chain's when its record
     /// may be in it.
     #[test]
