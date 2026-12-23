@@ -21,6 +21,7 @@ use attenuo_proxy::{
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
+use futures_util::StreamExt as _;
 use serde_json::{json, Value};
 
 const SERVER: &str = "github";
@@ -117,12 +118,17 @@ async fn proxy(
     statuses.get.store(get, Ordering::SeqCst);
     statuses.delete.store(delete, Ordering::SeqCst);
     let up = upstream(statuses).await;
-    let url = up.url("/mcp");
+    let (proxy, authorizer) = proxy_to(&up.url("/mcp"), credential).await;
+    (proxy, up, authorizer)
+}
+
+/// [`proxy`] in front of the upstream at `url`.
+async fn proxy_to(url: &str, credential: bool) -> (Spawned, Arc<StaticAuthorizer>) {
     let authorizer = Arc::new(StaticAuthorizer::new().with_chain(
         "alice",
         test_chain("user:alice", "agent:a", [Capability::new(SERVER, "read_*")]),
     ));
-    let mut upstream_config = UpstreamConfig::new(SERVER, &url);
+    let mut upstream_config = UpstreamConfig::new(SERVER, url);
     if credential {
         upstream_config = upstream_config.with_credential(
             CredentialConfig::new(CredentialKind::Bearer).with_secret_env("UNUSED_IN_THE_PROXY"),
@@ -133,7 +139,7 @@ async fn proxy(
         let mut credentials = UpstreamCredentials::new();
         credentials.insert(
             SERVER,
-            UpstreamCredential::new(CredentialKind::Bearer, None, "relay-paths-secret", &url)
+            UpstreamCredential::new(CredentialKind::Bearer, None, "relay-paths-secret", url)
                 .unwrap(),
         );
         cfg = cfg.with_credentials(credentials);
@@ -145,7 +151,7 @@ async fn proxy(
     ))
     .await
     .unwrap();
-    (proxy, up, authorizer)
+    (proxy, authorizer)
 }
 
 async fn send(
@@ -318,5 +324,98 @@ async fn every_sse_relay_path_records_what_the_upstream_sends_on_its_own() {
                 .any(|m| m.message.tool == "notifications/message"),
             "{path}: the record was tried"
         );
+    }
+}
+
+/// Tells when the body that holds it is dropped.
+struct Dropped(tokio::sync::mpsc::UnboundedSender<()>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// An event that holds the upstream's credential ends the relayed stream at once, on a `POST`
+/// and on the listen stream: the client gets the error event and the end of the body, and the
+/// upstream's body is closed, though the upstream sends nothing more and keeps it open.
+#[tokio::test]
+async fn a_cut_stream_ends_without_another_event_of_the_upstream() {
+    let (closed, mut closes) = tokio::sync::mpsc::unbounded_channel();
+    let answer = move |headers: HeaderMap| async move {
+        let sent = headers[header::AUTHORIZATION].to_str().unwrap().to_owned();
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/message",
+            "params": {"level": "info", "data": sent}});
+        let event = Ok::<_, std::io::Error>(format!("data: {note}\n\n"));
+        let held = Dropped(closed);
+        let quiet = futures_util::stream::pending().inspect(move |_: &Result<_, _>| {
+            let _ = &held;
+        });
+        let events = futures_util::stream::iter([event]).chain(quiet);
+        let body = axum::body::Body::from_stream(events);
+        ([(header::CONTENT_TYPE, "text/event-stream")], body)
+    };
+    let up = spawn_router(axum::Router::new().route("/mcp", post(answer.clone()).get(answer)))
+        .await
+        .unwrap();
+    let (proxy, authorizer) = proxy_to(&up.url("/mcp"), true).await;
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "read_file", "arguments": {}}});
+    for (n, method) in [reqwest::Method::POST, reqwest::Method::GET]
+        .into_iter()
+        .enumerate()
+    {
+        let answer = send(&proxy, method.clone(), None, call.clone()).await;
+        assert_eq!(answer.status(), StatusCode::OK, "{method}");
+        let text = tokio::time::timeout(Duration::from_secs(10), answer.text())
+            .await
+            .unwrap_or_else(|_| panic!("{method}: the stream stayed open"))
+            .unwrap();
+        assert!(text.contains("upstream_invalid_response"), "{method}");
+        assert!(!text.contains("relay-paths-secret"), "{method}");
+        assert_eq!(authorizer.credential_echoes(), n + 1);
+        tokio::time::timeout(Duration::from_secs(10), closes.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{method}: the upstream's body stayed open"));
+    }
+}
+
+/// An upstream whose stream breaks off is not relayed as one that ended: the client gets what
+/// came before the break and then a broken body, with a credential for the upstream or without.
+#[tokio::test]
+async fn a_stream_that_breaks_off_does_not_end_cleanly() {
+    let answer = || async {
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/message",
+            "params": {"level": "info", "data": "before-the-break"}});
+        let events = futures_util::stream::iter([format!("data: {note}\n\n")]).map(Ok);
+        // The break comes a moment later, so that the event before it is on its way.
+        let broken = futures_util::stream::once(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Err(std::io::Error::other("the upstream broke off"))
+        });
+        let body = axum::body::Body::from_stream(events.chain(broken));
+        ([(header::CONTENT_TYPE, "text/event-stream")], body)
+    };
+    let up = spawn_router(axum::Router::new().route("/mcp", post(answer).get(answer)))
+        .await
+        .unwrap();
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "read_file", "arguments": {}}});
+    for credential in [true, false] {
+        let (proxy, _) = proxy_to(&up.url("/mcp"), credential).await;
+        for method in [reqwest::Method::POST, reqwest::Method::GET] {
+            let case = format!("{method}, credential: {credential}");
+            let answer = send(&proxy, method, None, call.clone()).await;
+            assert_eq!(answer.status(), StatusCode::OK, "{case}");
+            let chunks: Vec<_> = answer.bytes_stream().collect().await;
+            let (last, before) = chunks.split_last().unwrap();
+            assert!(last.is_err(), "{case}: the body ended cleanly");
+            let text: Vec<u8> = before
+                .iter()
+                .flat_map(|c| c.as_ref().unwrap().to_vec())
+                .collect();
+            let text = String::from_utf8(text).unwrap();
+            assert!(text.contains("before-the-break"), "{case}: {text}");
+        }
     }
 }

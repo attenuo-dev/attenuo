@@ -1,6 +1,6 @@
 [package]
 name = "attenuo-kms"
-description = "Key wrapping for attenuo's customer-held encryption keys: the KeyWrapper interface, the file backend and the per-tenant key cache"
+description = "Key wrapping for attenuo's customer-held encryption keys: the KeyWrapper interface, the file and Vault Transit backends and the per-tenant key cache"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,9 +21,16 @@ testing = []
 # The canonical JSON of the wrap context (the associated data) and tenant names.
 attenuo-core = { workspace = true }
 base64 = { workspace = true }
+# The Vault client, at the versions and features the workspace already uses: HTTP over rustls,
+# and a request body whose buffer is zeroed when it is sent (`Bytes::from_owner`).
+bytes = { workspace = true }
+reqwest = { workspace = true }
 ring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 zeroize = { workspace = true }
 
@@ -34,6 +41,13 @@ zeroize = { workspace = true }
 rustix = { workspace = true, features = ["fs", "process", "time"] }
 
 [dev-dependencies]
+# The certificates of the fake Vault's HTTPS tests, at the versions the server's tests use.
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+# Every log line of a test process, to check that none holds a secret.
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
 # Enables the `testing` hooks for this crate's own integration tests.
 attenuo-kms = { path = ".", features = ["testing"] }
 tempfile = { workspace = true }
