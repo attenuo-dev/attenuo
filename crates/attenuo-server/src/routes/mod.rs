@@ -528,7 +528,8 @@ pub(crate) enum Slack {
 /// ([`attenuo_audit::AuditLog::append_with_slack`]): while the log is at its bound of
 /// unsigned entries and the external signer cannot sign, up to `min(64, checkpoint_every)`
 /// such records are written anyway. Only those actions, and only when they changed something, use it; nothing an agent
-/// or an unauthenticated caller can cause does.
+/// or an unauthenticated caller can cause does, but for the records of an encrypted tenant's
+/// keys, which the store appends itself.
 ///
 /// Returns the record's id, or `None` when it could not be written even so: the slack is used
 /// up, or the log fails. The action stands then; the record it would have had, with its

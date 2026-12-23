@@ -25,10 +25,10 @@
 
 use std::time::{Duration, Instant};
 
-use attenuo_core::{DecisionRecord, LeaseId, TenantId};
+use attenuo_core::{Decision, DecisionRecord, LeaseId, RecordKind, TenantId};
 use time::OffsetDateTime;
 
-use super::log::{pending_json, seq_of, PgChainTx, PostgresAudit, MAX_DRAIN};
+use super::log::{seq_of, PgChainTx, PostgresAudit, MAX_DRAIN};
 use super::tenant_chain::PgTenantTx;
 use super::trust::Trust;
 use super::{fmt_time, get, Tx, Writer};
@@ -37,11 +37,13 @@ use tokio_postgres::Row;
 
 use crate::audit_store::AuditLog;
 use crate::chain::ChainRef;
-use crate::chain_engine::{self, ChainTx};
-use crate::error::AuditError;
+use crate::chain_engine::{self, ChainTx, Item};
+use crate::error::{AuditError, SealingFault};
 use crate::lease::{LeaseSelector, SelectorRevocation};
 use crate::log::AuditEntry;
 use crate::pending::{PendingRecordsIn, Recorded};
+use crate::record_seal::{stays_clear, Ready};
+use crate::seal::RecordEnvelope;
 use crate::sealed_rows::revoke_until_stable;
 use crate::{ordinary_tail_limit, slack_eligible, slack_tail_limit};
 
@@ -142,9 +144,18 @@ impl DrainTx for PgTenantTx<'_, '_> {
 /// A store fault, or [`AuditError::Corrupt`] for a pending row that does not decode or names
 /// another record id: the append fails, and the row stays.
 ///
+/// With `sealed`, the chain's records are sealed (`crate::record_seal`): each row was sealed
+/// when it was written, or is one its chain takes in the clear, and any other row is refused.
+/// The slack of a sealed row is believed only where its header says a lease revocation that
+/// was allowed, which is all the header tells of the record.
+///
 /// Nothing is drained while an imported chain waits for the first record of its own section:
 /// that record goes first, and the append after it drains the rows.
-pub(super) fn drain_in<T: DrainTx>(ctx: &mut T, every: Option<u64>) -> Result<Drained, AuditError> {
+pub(super) fn drain_in<T: DrainTx>(
+    ctx: &mut T,
+    every: Option<u64>,
+    sealed: bool,
+) -> Result<Drained, AuditError> {
     if chain_engine::awaits_import_record(ctx)? {
         return Ok(Drained::default());
     }
@@ -171,12 +182,17 @@ pub(super) fn drain_in<T: DrainTx>(ctx: &mut T, every: Option<u64>) -> Result<Dr
         let record_id: String = get(row, 1)?;
         let json: String = get(row, 2)?;
         let slack: bool = get(row, 3)?;
-        let record: DecisionRecord =
-            serde_json::from_str(&json).map_err(|e| AuditError::Corrupt {
+        let item = item_of(&json).map_err(|e| AuditError::Corrupt {
+            seq: 0,
+            detail: format!("pending record {id} does not decode: {e}"),
+        })?;
+        if sealed && !item.is_sealed() && !stays_clear(&item.record) {
+            return Err(AuditError::Corrupt {
                 seq: 0,
-                detail: format!("pending record {id} does not decode: {e}"),
-            })?;
-        if record.id.to_string() != record_id {
+                detail: format!("pending record {id} is not sealed, in a log of sealed records"),
+            });
+        }
+        if item.record.id.to_string() != record_id {
             return Err(AuditError::Corrupt {
                 seq: 0,
                 detail: format!("pending record {id} names another record id"),
@@ -186,7 +202,7 @@ pub(super) fn drain_in<T: DrainTx>(ctx: &mut T, every: Option<u64>) -> Result<Dr
         let fits = match limits {
             None => true,
             Some((ordinary, slack_limit)) => {
-                let limit = if slack && slack_eligible(&record) {
+                let limit = if slack && may_slack(&item) {
                     slack_limit
                 } else {
                     ordinary
@@ -197,7 +213,7 @@ pub(super) fn drain_in<T: DrainTx>(ctx: &mut T, every: Option<u64>) -> Result<Dr
         if fits {
             next += 1;
             ids.push(id);
-            records.push(record);
+            records.push(item);
         }
     }
     if records.is_empty() {
@@ -205,18 +221,40 @@ pub(super) fn drain_in<T: DrainTx>(ctx: &mut T, every: Option<u64>) -> Result<Dr
     }
     // A pending record whose id is in the log already is not chained a second time: its row
     // was written beside one that is there (fail closed, as for a row that does not decode).
-    let taken: Vec<String> = records.iter().map(|r| r.id.to_string()).collect();
+    let taken: Vec<String> = records.iter().map(|r| r.record.id.to_string()).collect();
     if let Some(id) = ctx.chained_already(&taken)? {
         return Err(AuditError::Corrupt {
             seq: 0,
             detail: format!("pending record {id} is in the audit log already"),
         });
     }
-    let appended = chain_engine::append_in(ctx, records, None, false).map_err(|(e, _)| e)?;
+    let appended = chain_engine::append_in(ctx, records, None, chain_engine::Bound::Ordinary)
+        .map_err(|(e, _)| e)?;
     Ok(Drained {
         ids,
         entries: appended.entries,
     })
+}
+
+/// What a pending row holds: a record's canonical JSON, or a sealed record's envelope.
+fn item_of(json: &str) -> Result<Item, String> {
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    if value.get("sealed").is_some() {
+        let envelope = RecordEnvelope::parse(json).map_err(|e| e.to_string())?;
+        return Item::of_envelope(envelope).map_err(|e| e.to_string());
+    }
+    let record: DecisionRecord = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    Ok(record.into())
+}
+
+/// Whether the pending record may use the slack its row asks for.
+fn may_slack(item: &Item) -> bool {
+    let r = &item.record;
+    if item.is_sealed() {
+        r.kind == RecordKind::LeaseRevoke && r.decision == Decision::Allow
+    } else {
+        slack_eligible(r)
+    }
 }
 
 /// Delete the drained pending rows, in the append's transaction, after their entries.
@@ -307,16 +345,17 @@ fn insert_pending(
     audit: &PostgresAudit,
     tx: &mut Tx<'_>,
     tenant: &TenantId,
-    record: &DecisionRecord,
+    record: &Item,
     slack: bool,
     now: OffsetDateTime,
 ) -> Result<String, AuditError> {
     // The record format gate, before the row is durable: a record of a format above the
     // store's `min_reader_version` never becomes a pending row that a drain would then refuse.
     if record.format_version() > attenuo_core::RECORD_FORMAT_FIRST {
-        crate::log::check_format_gate(record, super::log::min_reader_version_in(tx)?)?;
+        let min = super::log::min_reader_version_in(tx)?;
+        crate::log::check_format(record.format_version(), min)?;
     }
-    let (id, json) = pending_json(record);
+    let (id, json) = (record.record.id.to_string(), record.stored_json());
     super::log::storable(&json)?;
     let at = fmt_time(now)?;
     let t = tenant.as_str();
@@ -356,22 +395,42 @@ impl PostgresAudit {
             }
         };
         self.ensure_threads();
+        // Sealed when it is written, not when it is drained: a pending row leaves only for the
+        // entry that holds the same text. The keys are got ready before the transaction.
+        let of_chain = chain.clone().unwrap_or_else(ChainRef::default_chain);
+        let mut seal = self.inner.sealing.ready(&of_chain)?;
         let every = self.inner.checkpointing.as_ref().map(|c| c.every);
         let backend = self.inner.signer_backend();
         // The chain's own trust counts its checkpoints for the bound (plan PR 7).
         let chain_trust = self.inner.trust_of(tenant);
-        let out = self.inner.store.tenant_write(tenant, |tx| {
-            tx.batch("SET LOCAL synchronous_commit = on")?;
-            let (value, record, slack) = f(tx)?;
-            let record = stamp(record)?;
-            let record_id = insert_pending(self, tx, tenant, &record, slack, now)?;
-            if bounded {
-                check_bound(tx, tenant, every, backend, &chain_trust)?;
-                #[cfg(any(test, feature = "testing"))]
-                super::log::take_hook(&self.inner.hooks.after_bound_check);
+        let mut write = |seal: &Ready| {
+            self.inner.store.tenant_write(tenant, |tx| {
+                tx.batch("SET LOCAL synchronous_commit = on")?;
+                let (value, record, slack) = f(tx)?;
+                // Decided on the record itself: a sealed one does not show its tool.
+                let slack = slack && slack_eligible(&record);
+                let record = seal.item(stamp(record)?)?;
+                let record_id = insert_pending(self, tx, tenant, &record, slack, now)?;
+                if bounded {
+                    check_bound(tx, tenant, every, backend, &chain_trust)?;
+                    #[cfg(any(test, feature = "testing"))]
+                    super::log::take_hook(&self.inner.hooks.after_bound_check);
+                }
+                Ok(Recorded { value, record_id })
+            })
+        };
+        let out = match write(&seal) {
+            // The keys were dropped since they were got ready, and nothing was written: once
+            // more.
+            Err(AuditError::Sealing {
+                kind: SealingFault::Unavailable,
+                ..
+            }) if seal.seals() => {
+                seal = self.inner.sealing.ready(&of_chain)?;
+                write(&seal)?
             }
-            Ok(Recorded { value, record_id })
-        })?;
+            out => out?,
+        };
         self.inner.drain.wake();
         Ok(out)
     }

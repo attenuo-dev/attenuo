@@ -43,7 +43,7 @@ use super::trust::{self, Trust};
 use super::{big, get, limit, PostgresLeaseStore, Tx};
 use crate::chain::{ChainMeta, ChainRef, CHAIN_GENESIS_VERSION};
 use crate::chain_engine::{
-    self, ChainTx, CheckpointTx, CommitFailure, Committed, ImportedBy, Uncertain,
+    self, ChainTx, CheckpointTx, CommitFailure, Committed, ImportedBy, Item, Uncertain,
 };
 use crate::chains::{
     check_import, signed_floor, stamped, tenant_chain, AuditChainsIn, ChainImport,
@@ -441,7 +441,7 @@ impl Inner {
         &self,
         chain: &ChainRef,
         tenant: &TenantId,
-        records: Vec<DecisionRecord>,
+        records: Vec<Item>,
         slack: bool,
     ) -> Committed {
         let inner = self;
@@ -492,13 +492,13 @@ impl Inner {
         let mut records = Some(records);
         let body =
             (|| -> Result<(super::pending::Drained, chain_engine::Appended), CommitFailure> {
-                let not = |e: AuditError, r: &mut Option<Vec<DecisionRecord>>| {
+                let not = |e: AuditError, r: &mut Option<Vec<Item>>| {
                     CommitFailure::NotCommitted(e, r.take().unwrap_or_default())
                 };
                 // The lock of the chain's head not granted in time (held by another node, or
                 // by a slack batch) is the chain being busy: `Overloaded`, a 503. Any other
                 // lock timeout (the fence's epoch row, during a takeover) stays a store fault.
-                let busy = |e: AuditError, r: &mut Option<Vec<DecisionRecord>>| {
+                let busy = |e: AuditError, r: &mut Option<Vec<Item>>| {
                     not(super::busy_if_lock_timeout(e), r)
                 };
                 store
@@ -519,32 +519,27 @@ impl Inner {
                     .check_head_chain(tenant, (head.0, &head.1))
                     .map_err(|e| not(e, &mut records))?;
                 // The tenant's pending records first, into its own chain only (schema 15).
-                let drained =
-                    super::pending::drain_in(&mut ctx, every).map_err(|e| not(e, &mut records))?;
+                let sealed = inner.sealing.sealer(chain).is_some();
+                let drained = super::pending::drain_in(&mut ctx, every, sealed)
+                    .map_err(|e| not(e, &mut records))?;
                 let appended = chain_engine::append_in(
                     &mut ctx,
                     records.take().unwrap_or_default(),
                     every,
-                    slack,
+                    chain_engine::Bound::of(slack),
                 )
                 .map_err(CommitFailure::from)?;
-                let back = |appended: chain_engine::Appended| {
-                    let mut r: Vec<DecisionRecord> =
-                        appended.entries.into_iter().map(|e| e.record).collect();
-                    r.extend(appended.rest);
-                    r
-                };
                 if let Err(e) = ctx.flush() {
-                    return Err(CommitFailure::NotCommitted(e, back(appended)));
+                    return Err(CommitFailure::NotCommitted(e, appended.into_items()));
                 }
                 if let Err(e) = super::pending::delete_drained(&mut ctx, &drained.ids) {
-                    return Err(CommitFailure::NotCommitted(e, back(appended)));
+                    return Err(CommitFailure::NotCommitted(e, appended.into_items()));
                 }
                 if !store.leader_fence().admitted_here() {
                     let e = AuditError::LeaderFenced {
                         epoch: store.leader_fence().held_epoch(),
                     };
-                    return Err(CommitFailure::NotCommitted(e, back(appended)));
+                    return Err(CommitFailure::NotCommitted(e, appended.into_items()));
                 }
                 Ok((drained, appended))
             })();
@@ -559,7 +554,11 @@ impl Inner {
             let _ = PostgresLeaseStore::finish(&mut tx, "ROLLBACK");
             return Ok((appended.entries, appended.rest));
         }
-        let (left_open, error) = match inner.send_commit(&mut tx, None) {
+        #[cfg(any(test, feature = "testing"))]
+        let fault = inner.tenant_commit_fault(&mut tx, tenant);
+        #[cfg(not(any(test, feature = "testing")))]
+        let fault = None;
+        let (left_open, error) = match inner.send_commit(&mut tx, fault) {
             Ok(()) => {
                 drop(tx);
                 drop(conn);
@@ -1197,6 +1196,15 @@ fn chain_heads_in(tx: &mut Tx<'_>) -> Result<Vec<(TenantId, u64)>, AuditError> {
     Ok(heads)
 }
 
+/// Why [`PostgresAudit::with_stored_ceilings`] is asked for a trust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ceilings {
+    /// It is put in force: a key it leaves out is logged.
+    PutInForce,
+    /// It answers a question and nothing changes: nothing is logged.
+    Asked,
+}
+
 /// Keys a chain takes from the other chains, each with how it holds it, for the log
 /// (`take_from_others`).
 type Taken = Vec<(String, &'static str)>;
@@ -1208,14 +1216,18 @@ fn bound_of(v: u64) -> i64 {
 
 impl PostgresAudit {
     /// The `kid`s that signed a row of the imported section of the chain of `tenant`
-    /// (`trust::tenant_imported_kids`).
-    fn imported_kids(
+    /// (`trust::tenant_imported_kids`), read as a step of the chain's keys
+    /// ([`crate::key_step`]).
+    pub(super) fn imported_kids(
         &self,
         tenant: &TenantId,
     ) -> Result<std::collections::BTreeSet<String>, AuditError> {
-        self.inner.store.tenant_snapshot(tenant, |tx| {
-            let chain = stored_in(tx, tenant)?;
-            trust::tenant_imported_kids(tx, &chain)
+        crate::chain_share::key_step(|| {
+            self.load_fault()?;
+            self.inner.store.tenant_snapshot(tenant, |tx| {
+                let chain = stored_in(tx, tenant)?;
+                trust::tenant_imported_kids(tx, &chain)
+            })
         })
     }
 }
@@ -1239,7 +1251,10 @@ impl AuditChainsIn for PostgresAudit {
             // A store fault leaves the chain with no signer and no key (fail closed): neither
             // the new signer, which is not checked, nor the old one, which the new keys may
             // have dropped, signs or is trusted until the chain's keys are given again.
-            let imported = match self.imported_kids(tenant) {
+            let imported = match self
+                .signer_fault()
+                .and_then(|()| self.imported_kids(tenant))
+            {
                 Ok(i) => i,
                 Err(e) => {
                     self.inner.chain_keys.set_signer_pg(tenant, None);
@@ -1296,16 +1311,23 @@ impl AuditChainsIn for PostgresAudit {
         // A store fault from here on puts in force a trust of the chain's signer alone and
         // answers the fault: the keys this plan left out are no longer trusted (fail closed),
         // and the rows other keys signed read as unsigned until the keys are given again.
-        let imported = match self.trust_fault().and_then(|()| self.imported_kids(tenant)) {
-            Ok(i) => i,
-            Err(e) => return Err(self.fail_closed(tenant, e)),
+        // A chain whose keys are taken away holds none a source store could have signed with:
+        // nothing is read, so closing a chain waits for no busy store.
+        let imported = if signer.is_none() && plan.kids().next().is_none() {
+            std::collections::BTreeSet::new()
+        } else {
+            match self.trust_fault().and_then(|()| self.imported_kids(tenant)) {
+                Ok(i) => i,
+                Err(e) => return Err(self.fail_closed(tenant, e)),
+            }
         };
         let mut taken = match self.settle_contested(tenant, &mut plan, signer.as_deref(), contested)
         {
             Ok(t) => t,
             Err(e) => return Err(self.fail_closed(tenant, e)),
         };
-        let (plan, from_stored) = match self.with_stored_ceilings(tenant, plan, &imported) {
+        let stored = self.with_stored_ceilings(tenant, plan, &imported, Ceilings::PutInForce);
+        let (plan, from_stored) = match stored {
             Ok(p) => p,
             Err(e) => return Err(self.fail_closed(tenant, e)),
         };
@@ -1398,6 +1420,9 @@ impl AuditChainsIn for PostgresAudit {
         // (`commit_tenant`), so the appends of one chain that wait on its head hold at most
         // that bound of the pool.
         let _held = self.inner.shares.hold(&chain, opts.slack)?;
+        // Sealed before the chain's turn, a place or a connection is taken, as an append to the
+        // default chain.
+        let record = self.inner.sealing.item(&chain, record)?;
         let deadline = std::time::Instant::now() + crate::SIGNING_BUDGET;
         let mut out = chain_engine::append_batch(
             vec![record],
@@ -2021,13 +2046,15 @@ impl PostgresAudit {
     /// `plan` holds as a source store's key, or to a key that signed a row of the imported
     /// section (`imported`: such a key vouches for that section only). Each row left out is
     /// logged, and so is a key the chain trusted under a ceiling (in force, or in `plan`) that
-    /// no stored row keeps and `plan` does not list.
-    fn with_stored_ceilings(
+    /// no stored row keeps and `plan` does not list; neither when `purpose` is [`Ceilings::Asked`].
+    pub(super) fn with_stored_ceilings(
         &self,
         tenant: &TenantId,
         mut plan: crate::CheckpointTrust,
         imported: &std::collections::BTreeSet<String>,
+        purpose: Ceilings,
     ) -> Result<(crate::CheckpointTrust, Taken), AuditError> {
+        let told = purpose == Ceilings::PutInForce;
         // The keys a stored row must be signed by: neither a source store's key nor a key
         // under a ceiling (a retired key, which signs no ceiling of another).
         let signers = plan.own_uncapped_keys();
@@ -2048,23 +2075,27 @@ impl PostgresAudit {
         let found = if signers.is_empty() {
             Vec::new()
         } else {
-            self.inner.store.tenant_snapshot(tenant, |tx| {
-                let chain = stored_in(tx, tenant)?;
-                let stored = super::nodes::verified_chain_ceilings(tx, tenant, &signers)?;
-                let mut found = Vec::with_capacity(stored.len());
-                for (kid, (key, ceiling)) in stored {
-                    let why = if plan.source.contains_key(&kid) {
-                        Some("is a source store's key")
-                    } else if imported.contains(&kid) {
-                        Some("signed a row of the chain's imported section")
-                    } else if !trust::tenant_signed_at_or_below(tx, &chain, &kid, &key, ceiling)? {
-                        Some("signed no retained row of the chain at or below the ceiling")
-                    } else {
-                        None
-                    };
-                    found.push((kid, key, ceiling, why));
-                }
-                Ok(found)
+            crate::chain_share::key_step(|| {
+                self.inner.store.tenant_snapshot(tenant, |tx| {
+                    let chain = stored_in(tx, tenant)?;
+                    let stored = super::nodes::verified_chain_ceilings(tx, tenant, &signers)?;
+                    let mut found = Vec::with_capacity(stored.len());
+                    for (kid, (key, ceiling)) in stored {
+                        let why = if plan.source.contains_key(&kid) {
+                            Some("is a source store's key")
+                        } else if imported.contains(&kid) {
+                            Some("signed a row of the chain's imported section")
+                        } else if !trust::tenant_signed_at_or_below(
+                            tx, &chain, &kid, &key, ceiling,
+                        )? {
+                            Some("signed no retained row of the chain at or below the ceiling")
+                        } else {
+                            None
+                        };
+                        found.push((kid, key, ceiling, why));
+                    }
+                    Ok(found)
+                })
             })?
         };
         let mut taken = Vec::new();
@@ -2074,12 +2105,14 @@ impl PostgresAudit {
                 None => self.held_elsewhere(tenant, &kid)?,
             };
             if let Some(why) = why {
-                tracing::warn!(
-                    tenant = %tenant,
-                    kid = %kid,
-                    "a stored key ceiling of the chain names a key that {why}: the key is not \
-                     trusted under that ceiling"
-                );
+                if told {
+                    tracing::warn!(
+                        tenant = %tenant,
+                        kid = %kid,
+                        "a stored key ceiling of the chain names a key that {why}: the key is \
+                         not trusted under that ceiling"
+                    );
+                }
                 continue;
             }
             plan.ceilings.insert(kid.clone(), ceiling);
@@ -2089,7 +2122,7 @@ impl PostgresAudit {
         }
         for kid in before
             .iter()
-            .filter(|k| !plan.ceilings.contains_key(*k) && !plan.keys.contains_key(*k))
+            .filter(|k| told && !plan.ceilings.contains_key(*k) && !plan.keys.contains_key(*k))
         {
             tracing::warn!(
                 tenant = %tenant,
@@ -2204,9 +2237,11 @@ impl PostgresAudit {
     ///
     /// A store fault.
     fn chain_used(&self, tenant: &TenantId, kid: &str, key: &[u8]) -> Result<bool, AuditError> {
-        self.inner.store.tenant_snapshot(tenant, |tx| {
-            let chain = stored_in(tx, tenant)?;
-            trust::tenant_signed_at_or_below(tx, &chain, kid, key, u64::MAX)
+        crate::chain_share::key_step(|| {
+            self.inner.store.tenant_snapshot(tenant, |tx| {
+                let chain = stored_in(tx, tenant)?;
+                trust::tenant_signed_at_or_below(tx, &chain, kid, key, u64::MAX)
+            })
         })
     }
 
@@ -2324,21 +2359,28 @@ impl PostgresAudit {
     /// without the test hooks.
     fn trust_fault(&self) -> Result<(), AuditError> {
         #[cfg(any(test, feature = "testing"))]
-        {
-            use std::sync::atomic::Ordering::SeqCst;
-            let faults = &self.inner.hooks.trust_faults;
-            let mut left = faults.load(SeqCst);
-            while left > 0 {
-                match faults.compare_exchange(left, left - 1, SeqCst, SeqCst) {
-                    Ok(_) => {
-                        return Err(AuditError::Storage(
-                            "a store fault put in by a test while the chain's keys were given"
-                                .into(),
-                        ))
-                    }
-                    Err(now) => left = now,
-                }
-            }
+        if super::log::armed(&self.inner.hooks.trust_faults) {
+            return Err(put_in_by_a_test());
+        }
+        Ok(())
+    }
+
+    /// Tests: as [`trust_fault`](Self::trust_fault), in `chain_set_signer`
+    /// ([`PostgresAudit::fail_next_chain_signers`]).
+    fn signer_fault(&self) -> Result<(), AuditError> {
+        #[cfg(any(test, feature = "testing"))]
+        if super::log::armed(&self.inner.hooks.signer_faults) {
+            return Err(put_in_by_a_test());
+        }
+        Ok(())
+    }
+
+    /// Tests: a store too busy for one read of a step that gives a chain its keys
+    /// ([`PostgresAudit::overload_next_key_steps`]).
+    fn load_fault(&self) -> Result<(), AuditError> {
+        #[cfg(any(test, feature = "testing"))]
+        if super::log::armed(&self.inner.hooks.key_step_overloads) {
+            return Err(AuditError::Overloaded(crate::chain_share::CONNECTIONS_FULL));
         }
         Ok(())
     }
@@ -2365,6 +2407,11 @@ impl PostgresAudit {
             .put_trust_pg(tenant, crate::CheckpointTrust::default());
         e
     }
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn put_in_by_a_test() -> AuditError {
+    AuditError::Storage("a store fault put in by a test while the chain's keys were given".into())
 }
 
 impl crate::chain_keys::ChainKeys<super::trust::Trust> {

@@ -1,7 +1,7 @@
 //! Signed approval tokens (output labelling, design section 3.7, ADR-0009).
 //!
 //! When a gated call's approval is granted, the server hands out a JWT signed with the same
-//! issuer key as its delegation tokens (same `kid`, same JWKS), with header
+//! key as its delegation tokens (same `kid`, same JWKS), with header
 //! `typ: attenuo-approval+jwt` and these claims:
 //!
 //! | Claim | Value |
@@ -13,7 +13,7 @@
 //! | `lease` | the lease of the hop that made the gated call |
 //! | `ch` | the call hash (`ToolCall::call_hash`) |
 //! | `iat` | when the approval was granted |
-//! | `exp` | the approval's `expires_at` |
+//! | `exp` | the approval's `expires_at`, or the `verify_until` of the delegated key that signs if that is earlier |
 //! | `jti` | the approval id |
 //! | `cnf.jkt` | the calling hop's key thumbprint, when the request that asked for the approval proved possession of that hop's DPoP key |
 //! | `cnf.x5t#S256` | the calling hop's certificate thumbprint, when the request that asked for the approval showed that hop's TLS client certificate |
@@ -32,7 +32,7 @@ use time::OffsetDateTime;
 
 use crate::dpop::Confirmation;
 use crate::error::TokenError;
-use crate::issuer::Issuer;
+use crate::issuer::{Issuer, TokenKey};
 use crate::verifier::Verifier;
 
 /// Header `typ` of an approval token.
@@ -163,18 +163,57 @@ impl ApprovalClaims {
     }
 }
 
+/// An approval token and when it expires ([`Issuer::issue_approval_at`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedApproval {
+    /// The signed JWT.
+    pub token: String,
+    /// Its `exp`: the grant's `expires_at`, or an earlier time when the delegated key that
+    /// signed is not trusted for that long.
+    pub expires_at: OffsetDateTime,
+}
+
 impl Issuer {
     /// Sign an approval token for a granted approval (see the module docs), with the current
-    /// key and its `kid`.
+    /// key and its `kid`. For an issuer that signs with the issuer key; one that signs with a
+    /// delegated key needs the time, so use [`Issuer::issue_approval_at`] when it may be one.
     ///
     /// # Errors
     ///
+    /// [`TokenError::Key`] when the issuer signs with a delegated key
+    /// ([`Issuer::with_delegated_tokens`]): the key may be past its time, and nothing here says
+    /// what time it is; [`TokenError::Signer`] when it has no such key;
     /// [`TokenError::Key`] or [`TokenError::Malformed`] if `jsonwebtoken` cannot encode or sign
     /// the claims, which does not happen with the issuer's Ed25519 key;
     /// [`TokenError::Malformed`] for a grant with both `jkt` and `x5t_s256`;
     /// [`TokenError::Signer`] when an external signer holds the key and gives no usable
     /// signature.
     pub fn issue_approval(&self, grant: &ApprovalGrant<'_>) -> Result<String, TokenError> {
+        Ok(self.sign_approval(grant, &self.token_key(None)?)?.token)
+    }
+
+    /// [`Issuer::issue_approval`] at `now`, for any issuer: a delegated key signs only within
+    /// the times of its certificate, and no approval that expires after its `verify_until`. With
+    /// the issuer key `now` changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Issuer::issue_approval`], and [`TokenError::Signer`] when `now` is outside the
+    /// times of the delegated key in use, in place of the error for a missing time.
+    pub fn issue_approval_at(
+        &self,
+        grant: &ApprovalGrant<'_>,
+        now: OffsetDateTime,
+    ) -> Result<IssuedApproval, TokenError> {
+        self.sign_approval(grant, &self.token_key(Some(now))?)
+    }
+
+    pub(crate) fn sign_approval(
+        &self,
+        grant: &ApprovalGrant<'_>,
+        key: &TokenKey<'_>,
+    ) -> Result<IssuedApproval, TokenError> {
+        let expires_at = key.expiry(grant.expires_at);
         let cnf = match (grant.jkt, grant.x5t_s256) {
             (Some(_), Some(_)) => {
                 return Err(TokenError::Malformed(
@@ -194,14 +233,17 @@ impl Issuer {
             lease: grant.lease.to_owned(),
             ch: grant.call_hash.to_owned(),
             iat: grant.granted_at.unix_timestamp(),
-            exp: grant.expires_at.unix_timestamp(),
+            exp: expires_at.unix_timestamp(),
             jti: grant.approval_id.to_owned(),
             cnf,
         };
         let mut header = Header::new(Algorithm::EdDSA);
         header.typ = Some(APPROVAL_TOKEN_TYPE.to_owned());
-        header.kid = Some(self.key_id());
-        self.sign_jws(&header, &claims)
+        header.kid = Some(key.kid());
+        Ok(IssuedApproval {
+            token: key.sign_jws(&header, &claims)?,
+            expires_at,
+        })
     }
 }
 
@@ -226,7 +268,7 @@ impl Verifier {
         token: &str,
         now: OffsetDateTime,
     ) -> Result<ApprovalClaims, TokenError> {
-        let (header, claims) = self.decode_signed::<ApprovalClaims>(token)?;
+        let (header, claims) = self.decode_signed::<ApprovalClaims>(token, now)?;
         if header.typ.as_deref() != Some(APPROVAL_TOKEN_TYPE) {
             return Err(TokenError::WrongType);
         }

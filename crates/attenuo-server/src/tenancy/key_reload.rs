@@ -50,6 +50,7 @@ use crate::error::ApiError;
 use crate::issuer_keys::IssuerKeys;
 use crate::operators::AdminIdentity;
 use crate::state::AppState;
+use crate::tenancy::imports::{Imports, NotTaken, Unwritten};
 use crate::tenancy::keys::{
     contest_kids, kids_of, shared_kid, Claim, KeyLoadError, KeyRead, Missing,
 };
@@ -322,10 +323,60 @@ fn settle_against(
     }
 }
 
-/// The answer of a tenant's keys reload refused for an import, by the code of `why`, ending
+/// What a refusal says it left, for a tenant held.
+const HELD: &str = "the tenant is held with no keys until a tenants reload puts its keys in force";
+
+/// Hold the tenant `id` for `why`, its import that does not agree, when `entry` is still in
+/// force and has keys; whether it is held. The hold keeps the digest of the keys it had, the
+/// ones the digests in force name.
+async fn hold_for_import(
+    state: &Arc<AppState>,
+    entry: &Arc<crate::tenancy::keys::TenantKeys>,
+    id: &TenantId,
+    why: &KeyLoadError,
+) -> bool {
+    let (entry, id, code, shown) = (Arc::clone(entry), id.clone(), why.code(), why.to_string());
+    state
+        .blocking(move |s| {
+            {
+                let _keyring = s.tenants().lock_keyring();
+                let in_force = s
+                    .tenants()
+                    .tenant_keys(id.as_str())
+                    .is_some_and(|e| Arc::ptr_eq(&e, &entry));
+                if !in_force || entry.keys().is_err() {
+                    return in_force;
+                }
+                let held = crate::tenancy::keys::Unjudged::holding(entry.keys(), shown);
+                crate::tenancy::hold_one(s, id.as_str(), KeyLoadError::Import(code, held));
+            }
+            crate::tenancy::forget_unserved(s);
+            true
+        })
+        .await
+}
+
+/// The refusal of new keys that leave out the key of the prune anchor over the tenant's import
+/// record ([`NotTaken::DropsAnchorKey`]). No flag of the reload overrides it.
+fn drops_anchor_key(tenant: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "keys_reload_drops_audit_key",
+        format!(
+            "tenant `{tenant}`: the new verifying keys leave out the key that signed the newest \
+             prune anchor over the chain's `tenant.import` record. Without it nothing shows that \
+             the record was pruned, and the tenant would be held. Keep the key among the \
+             tenant's retired keys until a later prune has stored an anchor signed with a key \
+             that stays; {{\"allow_drop_audit_key\": true}} does not drop it; {UNCHANGED}"
+        ),
+    )
+}
+
+/// The answer of a tenant's keys reload refused for a chain that was not judged or did not take
+/// the keys, for an import, or for a key of another, by the code of `why`, ending
 /// with `after`: what the refusal leaves. `why` itself may name another tenant or show the
 /// store's error, and is for the log.
-fn import_refusal(tenant: &str, why: &KeyLoadError, after: &str) -> ApiError {
+fn hold_refusal(tenant: &str, why: &KeyLoadError, after: &str) -> ApiError {
     use attenuo_audit::tenant_import as import;
     let text = |why: &str| format!("tenant `{tenant}`: {why}; {after}");
     match why.code() {
@@ -336,6 +387,21 @@ fn import_refusal(tenant: &str, why: &KeyLoadError, after: &str) -> ApiError {
             text("its import records cannot be read or written now (the cause is in the server log)"),
         )
         .with_description("tenant_import_pending"),
+        "tenant_chain_unjudged" => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            text(
+                "its audit chain could not be judged against the rollback reference under the keys \
+                 read (the cause is in the server log)",
+            ),
+        )
+        .with_description("tenant_chain_unjudged"),
+        crate::tenancy::keys::TENANT_CHAIN_UNKEYED => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            text("its audit chain did not take the keys read (the cause is in the server log)"),
+        )
+        .with_description("tenant_chain_unkeyed"),
         import::TENANT_IMPORT_MISMATCH => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "tenant_import_mismatch",
@@ -369,8 +435,10 @@ fn import_refusal(tenant: &str, why: &KeyLoadError, after: &str) -> ApiError {
 ///
 /// # Errors
 ///
-/// Nothing changes on any error but one: a tenant whose import stops agreeing, or cannot be
-/// read, between the check and the swap is held with no keys, and the answer says so. 409 `reload_unavailable` with tenancy off; 404
+/// Nothing changes on any error but these, which leave the tenant held with no keys, and the
+/// answer says so: its import does not agree with its import marker, under the new keys and
+/// under those in force; or its chain does not take the keys (503
+/// `temporarily_unavailable`, `tenant_chain_unkeyed`, for a store fault). 409 `reload_unavailable` with tenancy off; 404
 /// `tenant_unknown` for a tenant the registry holds no keys for (unknown, never loaded,
 /// disabled, or the default, whose keys reload is `POST /admin/keys/reload`), also when a
 /// tenants reload removed, disabled or loaded it again while this one ran; 422 `key_file_unreadable`,
@@ -383,7 +451,7 @@ fn import_refusal(tenant: &str, why: &KeyLoadError, after: &str) -> ApiError {
 /// `tenant_import_mismatch` or `tenant_import_unrecorded` and 503 `temporarily_unavailable`
 /// (`tenant_import_pending`) for a tenant held for its import (`crate::tenancy::imports`).
 /// The 422s are audited as a `deny` in the tenant's chain, or in the platform chain while the
-/// tenant's chain takes no record because its import is not finished.
+/// tenant is held for its import or because its chain has no key.
 /// `admin_action_not_audited`, and nothing changes, when the record cannot be written for a
 /// reload sent with `allow_drop_current` or `allow_drop_audit_key`, or for one
 /// that drops a key on a leader on Postgres (see the module docs).
@@ -498,15 +566,31 @@ pub async fn reload_tenant_keys(
     let read = match read {
         Ok(k) => {
             let (reading, name) = (Arc::clone(&tenancy), tenant.to_owned());
-            state
+            let in_force = current.clone();
+            let kid_args = json!({
+                "signing_kid": k.issuer.key_id(),
+                "previous_signing_kid": current.as_ref().map(|c| c.issuer.key_id()),
+                "verifying_kids": k.kids(),
+            });
+            let checked = state
                 .blocking(move |s| {
                     s.leadership.may_change()?;
                     let audit = &**s.unscoped_audit();
-                    let imports = crate::tenancy::imports::Imports::read(audit)?;
+                    let imports = Imports::read_for_reload(s)?;
                     let unwritten = crate::tenancy::imports::unwritten_of(s, &reading, now);
-                    Ok::<_, ApiError>(imports.check(audit, &name, &k, unwritten).map(|()| k))
+                    let checked =
+                        imports.check_new(audit, &name, in_force.as_deref(), &k, unwritten);
+                    Ok::<_, ApiError>(checked.map(|()| k))
                 })
-                .await?
+                .await?;
+            match checked {
+                Ok(k) => Ok(k),
+                Err(NotTaken::DropsAnchorKey) => {
+                    let refusal = drops_anchor_key(tenant);
+                    return Err(refused(state, &id, who, kid_args, refusal, now).await);
+                }
+                Err(NotTaken::Refused(e)) => Err(e),
+            }
         }
         Err(e) => Err(e),
     };
@@ -522,15 +606,21 @@ pub async fn reload_tenant_keys(
                 "a tenant's keys reload is refused"
             );
             let text = format!("tenant `{tenant}`: {e}; {UNCHANGED}");
+            // An import that does not agree with its marker, or has none, is no reason to keep
+            // the keys in force: the tenant is held. One that could not be read says nothing of
+            // the import: the tenant keeps what it has.
+            let hold = matches!(
+                &e,
+                KeyLoadError::Import(code, _) if crate::tenancy::imports::disagrees(code)
+            );
+            let after = if hold && hold_for_import(state, &entry, &id, &e).await {
+                HELD
+            } else {
+                UNCHANGED
+            };
             let refusal = match e {
-                KeyLoadError::Unjudged(_) => ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "temporarily_unavailable",
-                    text,
-                )
-                .with_description("tenant_chain_unjudged"),
-                e @ (KeyLoadError::Import(..) | KeyLoadError::Shared(_)) => {
-                    import_refusal(tenant, &e, UNCHANGED)
+                KeyLoadError::Unjudged(_) | KeyLoadError::Import(..) | KeyLoadError::Shared(_) => {
+                    hold_refusal(tenant, &e, after)
                 }
                 KeyLoadError::NotInForce(_) => ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -590,20 +680,52 @@ pub async fn reload_tenant_keys(
     }
     // The keys that signed what the tenant's chain holds, and the key that signs it now.
     let stores_tenant = id.clone();
-    let audit_kids = state
+    let in_force = current.clone();
+    let (new, audit_kids) = state
         .blocking(move |s| {
             let stores = s.stores_of(stores_tenant.clone());
             let mut kids = stores.audit.signing_kids()?;
             kids.extend(stores.audit.checkpoint_signer_kid());
             // The keys of the store an imported tenant came from are no keys of its own: they
             // are given to its chain from the import marker each time, so no reload drops them.
+            // Its import is asked again: it may have stopped agreeing since it was checked, or a
+            // prune may have stored an anchor or deleted rows.
             let audit = &**s.unscoped_audit();
-            if let Some(source) = crate::tenancy::imports::source_keys(audit, &stores_tenant)? {
-                kids.retain(|k| !source.kids.contains(k));
+            let name = stores_tenant.as_str();
+            let imports = Imports::read_for_reload(s)?;
+            let later = Unwritten::Later;
+            if let Err(e) = imports.check_new(audit, name, in_force.as_deref(), &new, later) {
+                return Ok((new, Err(e)));
             }
-            Ok::<_, attenuo_audit::AuditError>(kids)
+            if let Some(source) = imports.source_kids(name) {
+                kids.retain(|k| !source.contains(k));
+            }
+            Ok::<_, attenuo_audit::AuditError>((new, Ok(kids)))
         })
         .await?;
+    let audit_kids = match audit_kids {
+        Ok(kids) => kids,
+        Err(NotTaken::DropsAnchorKey) => {
+            let refusal = drops_anchor_key(tenant);
+            return Err(refused(state, &id, who, kid_args(), refusal, now).await);
+        }
+        Err(NotTaken::Refused(why)) => {
+            tracing::warn!(
+                tenant = %tenant,
+                code = why.code(),
+                reason = %why,
+                "a tenant's keys reload is refused"
+            );
+            let hold = crate::tenancy::imports::disagrees(why.code());
+            let after = if hold && hold_for_import(state, &entry, &id, &why).await {
+                HELD
+            } else {
+                UNCHANGED
+            };
+            let refusal = hold_refusal(tenant, &why, after);
+            return Err(refused(state, &id, who, kid_args(), refusal, now).await);
+        }
+    };
     let dropped_audit: Vec<String> = audit_kids
         .into_iter()
         .filter(|k| !new_kids.contains(k))
@@ -839,13 +961,67 @@ pub async fn reload_tenant_keys(
             let refusal = {
                 // From the checks to the swap, under the keyring lock: every other change of a
                 // tenant's keys or the platform's waits, so the checks hold when the keys go in
-                // force. Nothing in here waits on a chain.
+                // force. Nothing in here waits for another task's use of a chain. The steps
+                // that read the import and give the chain its keys do wait on the store, each
+                // for up to three tries when it is too busy (`key_step`).
                 let _keyring = s.tenants().lock_keyring();
-                if let Some(text) = hold_text.filter(|_| registered(s)) {
+                let settled = if !registered(s) {
+                    Err(gone())
+                } else if hold_text.is_some() {
+                    // No other tenant loses a key to keys that are not put in force.
+                    Ok(BTreeMap::new())
+                } else {
+                    // Checked again against the keys in force now: another tenant's keys
+                    // reload, a tenants reload, or the platform's keys reload may have put the
+                    // same key in force since the first check. The keyless claims are those of
+                    // the first check (a read cannot wait under this lock), so they can only
+                    // repeat its answer; they are passed so that both checks settle one claim
+                    // set.
+                    settle_against(s, &name, &new, &keyless).map_err(|e| shared_refusal(&e))
+                };
+                let mut refusal = settled.as_ref().err().cloned();
+                // Whether its import still lets it have these keys, before any of them is in
+                // force. An import that does not agree, under the keys in force either,
+                // holds the tenant at once: it is never served with a chain that has no
+                // key. For any other cause a tenant that has keys keeps them.
+                let settled = settled.ok().and_then(|losers| {
+                    let audit = &**s.unscoped_audit();
+                    let had = entry.keys().ok();
+                    let checked = Imports::read_for_reload(s)
+                        .map_err(|e| NotTaken::Refused(crate::tenancy::imports::held_for(e, &new)))
+                        .and_then(|i| {
+                            let later = Unwritten::Later;
+                            i.check_new(audit, &name, had.as_deref(), &new, later)
+                        });
+                    match checked {
+                        Ok(()) => Some(losers),
+                        Err(NotTaken::DropsAnchorKey) => {
+                            refusal = Some(drops_anchor_key(&name));
+                            None
+                        }
+                        Err(NotTaken::Refused(why)) => {
+                            tracing::warn!(
+                                tenant = %name,
+                                code = why.code(),
+                                reason = %why,
+                                "a tenant's keys reload is refused"
+                            );
+                            let disagrees = crate::tenancy::imports::disagrees(why.code());
+                            if had.is_some() && !disagrees {
+                                refusal = Some(hold_refusal(&name, &why, UNCHANGED));
+                            } else {
+                                refusal = Some(hold_refusal(&name, &why, HELD));
+                                crate::tenancy::hold_one(s, &name, why);
+                                holders_changed = true;
+                            }
+                            None
+                        }
+                    }
+                });
+                if let (Some(_), Some(text)) = (&settled, hold_text) {
                     // Held: the tenant's entry has no keys and its chain neither signs nor
                     // trusts, so nothing the dropped keys signed counts, and the new keys go
-                    // in force only through a reload that judges the chain. No other tenant
-                    // loses a key to keys that are not put in force.
+                    // in force only through a reload that judges the chain.
                     s.leadership.change_memory(|c| {
                         let mut next = (*s.tenants().keyring()).clone();
                         next.insert(
@@ -860,94 +1036,84 @@ pub async fn reload_tenant_keys(
                         );
                         s.tenants().replace_keyring(c, Arc::new(next));
                     })?;
-                    crate::state::install_chain_key(s, &name, None);
+                    crate::state::close_chain(s, &name);
                     holders_changed = true;
-                    None
-                } else {
-                    let settled = if registered(s) {
-                        // Checked again against the keys in force now: another tenant's keys
-                        // reload, a tenants reload, or the platform's keys reload may have put the
-                        // same key in force since the first check. The keyless claims are those of
-                        // the first check (a read cannot wait under this lock), so they can only
-                        // repeat its answer; they are passed so that both checks settle one claim
-                        // set.
-                        settle_against(s, &name, &new, &keyless).map_err(|e| shared_refusal(&e))
-                    } else {
-                        Err(gone())
+                } else if let Some(losers) = settled {
+                    // The tenants that list among their retired keys a key this one signs with
+                    // lose their keys first ([`contest`]), so the store never sees one key on
+                    // two chains. Then the verifying set, then the chain's signer and trust: a
+                    // checkpoint signed with the new key is never checked against a set
+                    // without it. A tenant with no keys gets them in force only once its
+                    // chain has them: it is not routable before.
+                    let (swap, fresh) = match entry.shared() {
+                        Some(shared) => (Some((shared, new)), None),
+                        None => (None, Some(Arc::new(entry.with_keys(new)))),
                     };
-                    let mut refusal = settled.as_ref().err().cloned();
-                    if let Ok(losers) = settled {
-                        // The tenants that list among their retired keys a key this one signs with
-                        // lose their keys first ([`contest`]), so the store never sees one key on
-                        // two chains. Then the verifying set, then the chain's signer and trust: a
-                        // checkpoint signed with the new key is never checked against a set
-                        // without it.
-                        s.leadership.change_memory(|c| {
-                            if !losers.is_empty() {
-                                let mut next = (*s.tenants().keyring()).clone();
-                                for (lost, why) in &losers {
-                                    if let Some(k) = next.get(lost) {
-                                        let refused =
-                                            k.replaced(k.issuer_url().to_owned(), Err(why.clone()));
-                                        next.insert(lost.clone(), Arc::new(refused));
-                                    }
-                                }
-                                s.tenants().replace_keyring(c, Arc::new(next));
-                            }
-                            match entry.shared() {
-                                Some(shared) => {
-                                    shared.swap(new, c);
-                                    // In place: no new keys entry, so say that the keys changed.
-                                    s.tenants().note_reload();
-                                }
-                                None => {
-                                    let mut next = (*s.tenants().keyring()).clone();
-                                    next.insert(name.clone(), Arc::new(entry.with_keys(new)));
-                                    s.tenants().replace_keyring(c, Arc::new(next));
+                    s.leadership.change_memory(|c| {
+                        if !losers.is_empty() {
+                            let mut next = (*s.tenants().keyring()).clone();
+                            for (lost, why) in &losers {
+                                if let Some(k) = next.get(lost) {
+                                    let refused =
+                                        k.replaced(k.issuer_url().to_owned(), Err(why.clone()));
+                                    next.insert(lost.clone(), Arc::new(refused));
                                 }
                             }
-                        })?;
-                        holders_changed |= !losers.is_empty();
-                        for (lost, why) in &losers {
-                            tracing::warn!(
-                                tenant = %lost,
-                                error = %why,
-                                "a tenant's key is another tenant's signing key: the tenant is \
-                                 refused it and fails closed"
-                            );
-                            s.metrics.tenant_key_shared();
-                            crate::state::install_chain_key(s, lost, None);
+                            s.tenants().replace_keyring(c, Arc::new(next));
                         }
-                        let now_in_force = s.tenants().tenant_keys(&name);
-                        match crate::state::install_chain_key(s, &name, now_in_force.as_deref()) {
-                            crate::state::ChainKey::Done => {}
-                            // Not expected: the checks above hold under the keyring lock.
-                            crate::state::ChainKey::AnotherChains => {
-                                tracing::error!(
-                                    tenant = %name,
-                                    "the tenant's chain keys are another chain's: its chain has \
-                                     no key and fails closed"
-                                );
-                                crate::state::install_chain_key(s, &name, None);
-                            }
-                            // Its import stopped agreeing since it was checked, or cannot be
-                            // read: the tenant is held, and the answer says so.
-                            crate::state::ChainKey::Refused(why) => {
-                                refusal = Some(import_refusal(
-                                    &name,
-                                    &why.why,
-                                    "the tenant is held with no keys until a tenants reload \
-                                     finds its import in order",
-                                ));
-                                crate::tenancy::hold_refused(s, [(name.clone(), why)].into());
-                                holders_changed = true;
-                            }
+                        if let Some((shared, new)) = swap {
+                            shared.swap(new, c);
+                            // In place: no new keys entry, so say that the keys changed.
+                            s.tenants().note_reload();
                         }
-                        // The tenant has keys now: a digest kept for it goes.
-                        crate::cluster_status::prune_kept(s);
+                    })?;
+                    holders_changed |= !losers.is_empty();
+                    for (lost, why) in &losers {
+                        tracing::warn!(
+                            tenant = %lost,
+                            error = %why,
+                            "a tenant's key is another tenant's signing key: the tenant is \
+                             refused it and fails closed"
+                        );
+                        s.metrics.tenant_key_shared();
+                        crate::state::close_chain(s, lost);
                     }
-                    refusal
+                    // Its chain did not take the keys, for any cause (the store failed, or
+                    // another chain holds one): the tenant is held, then its chain closed,
+                    // and the answer says so.
+                    let audit = &**s.unscoped_audit();
+                    let given = fresh.as_ref().unwrap_or(&entry).keys().map_or(Ok(()), |k| {
+                        crate::state::give_chain_key(audit, &name, &k, false)
+                    });
+                    #[cfg(test)]
+                    crate::tenancy::run_before_keys_in_force(s);
+                    match (given, fresh) {
+                        (Err(why), _) => {
+                            let why = why.into_refused().why;
+                            refusal = Some(hold_refusal(&name, &why, HELD));
+                            crate::tenancy::hold_one(s, &name, why);
+                            holders_changed = true;
+                        }
+                        (Ok(()), Some(fresh)) => {
+                            let put = s.leadership.change_memory(|c| {
+                                let mut next = (*s.tenants().keyring()).clone();
+                                next.insert(name.clone(), fresh);
+                                s.tenants().replace_keyring(c, Arc::new(next));
+                            });
+                            if let Err(e) = put {
+                                // The term ended meanwhile: the tenant stays with no keys,
+                                // and so do those that lost a key above. Their workers stop.
+                                crate::state::close_chain(s, &name);
+                                crate::tenancy::forget_unserved(s);
+                                return Err(e);
+                            }
+                        }
+                        (Ok(()), None) => {}
+                    }
+                    // The tenant has keys now: a digest kept for it goes.
+                    crate::cluster_status::prune_kept(s);
                 }
+                refusal
             };
             if holders_changed {
                 // A tenant got keys or lost them: its workers follow ([`crate::tenancy::workers::runs`]).
@@ -1056,22 +1222,40 @@ fn write_refusal_reason(
     );
     #[cfg(test)]
     record_hook(state, tenant.as_str());
-    let written =
-        attenuo_audit::AuditSink::append(state.stores_of(tenant.clone()).audit.as_ref(), record);
-    let Err(e) = written else { return };
-    // An imported chain takes no record before its import record: the `deny` goes in the
-    // platform chain, which names the tenant.
-    let written = if crate::tenancy::imports::refused_for_import(&e) {
-        let leases = Vec::new();
-        crate::routes::audit_platform(state, &who, TOOL, Decision::Deny, reason, leases, args, now)
-            .map(drop)
-            .map_err(|e| e.detail)
-    } else {
-        Err(e.to_string())
-    };
-    if let Err(e) = written {
-        tracing::error!(error = %e, "a refused tenant keys reload was not audited");
+    // No `deny` goes in the chain of a tenant with no keys: nothing vouches for what follows
+    // the hold there, and the store checks an import's marker for the chain's first own record
+    // only. It goes in the platform chain, which names the tenant. (The `allow` of a reload that
+    // gives such a tenant its keys goes in its own chain before the chain has them, once its
+    // import was checked.)
+    if !chain_takes_no_record(state, tenant.as_str()) {
+        let audit = state.stores_of(tenant.clone()).audit;
+        match attenuo_audit::AuditSink::append(audit.as_ref(), record) {
+            Ok(_) => return,
+            // An imported chain takes no record before its import record either.
+            Err(e) if crate::tenancy::imports::refused_for_import(&e) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "a refused tenant keys reload was not audited");
+                return;
+            }
+        }
     }
+    let leases = Vec::new();
+    let written =
+        crate::routes::audit_platform(state, &who, TOOL, Decision::Deny, reason, leases, args, now);
+    if let Err(e) = written {
+        tracing::error!(error = %e.detail, "a refused tenant keys reload was not audited");
+    }
+}
+
+/// Whether `tenant` has no keys, whatever the cause: they are held or could not be read, or it
+/// has no entry (it was disabled, removed or retired meanwhile, and its chain closed). Nothing
+/// signs its chain, so the server writes no record of its own there meanwhile. The store does
+/// not ask: it takes a record in the chain of a retired name too.
+pub(crate) fn chain_takes_no_record(state: &AppState, tenant: &str) -> bool {
+    state
+        .tenants()
+        .tenant_keys(tenant)
+        .is_none_or(|e| e.keys().is_err())
 }
 
 /// The longest one tenant's key read may take at a takeover or a tenants reload: a tenant
@@ -1464,9 +1648,11 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
     let mut read = state
         .blocking(move |s| {
             let audit = &**s.unscoped_audit();
-            let imports = crate::tenancy::imports::Imports::read(audit)?;
-            let later = crate::tenancy::imports::Unwritten::Later;
-            Ok::<_, ApiError>(imports.check_reads(audit, read, later))
+            let imports = Imports::read(audit)?;
+            // The keys this node has in memory: a tenant whose files leave out the key of the
+            // anchor over its import record, which one of those is, is held.
+            let before = s.tenants().keyring();
+            Ok::<_, ApiError>(imports.check_reads(audit, &before, read, Unwritten::Later))
         })
         .await?;
     state
@@ -1495,18 +1681,11 @@ pub(crate) async fn reread_for_takeover(state: &Arc<AppState>) -> Result<(), Api
                 fresh.push((name.clone(), Arc::new(entry.replaced(url, keys))));
             }
             crate::tenancy::keys::settle(&mut next, fresh, &platform_kids(s), &s.metrics);
-            let next = Arc::new(next);
-            s.leadership.change_memory(|c| {
-                s.tenants().replace_keyring(c, Arc::clone(&next));
-            })?;
-            let refused = crate::state::install_chain_keys(s, &next, &before);
-            crate::tenancy::hold_refused(s, refused);
+            let tenants = next.len();
+            crate::tenancy::put_keyring_in_force(s, &before, next, |_| {})?;
             // Each tenant's workers follow who has keys now.
             crate::tenancy::forget_unserved(s);
-            tracing::info!(
-                tenants = next.len(),
-                "takeover: every tenant's keys were read again"
-            );
+            tracing::info!(tenants, "takeover: every tenant's keys were read again");
             Ok::<_, ApiError>(())
         })
         .await
@@ -1572,11 +1751,5 @@ pub(crate) fn platform_keys_win(state: &AppState, kids: &BTreeSet<String>) -> Re
     if lost.is_empty() {
         return Ok(());
     }
-    let next = Arc::new(next);
-    state.leadership.change_memory(|c| {
-        state.tenants().replace_keyring(c, Arc::clone(&next));
-    })?;
-    let refused = crate::state::install_chain_keys(state, &next, &before);
-    crate::tenancy::hold_refused(state, refused);
-    Ok(())
+    crate::tenancy::put_keyring_in_force(state, &before, next, |_| {})
 }

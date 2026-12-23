@@ -190,7 +190,8 @@ pub struct ProxyConfig {
     /// [`ProxyConfig::with_user_credential_source`]; no configuration key sets one. An upstream
     /// has a shared credential or a source, never both: one with both is not mounted. A source
     /// counts only for the name and URL its upstream had when it was set. When no upstream has
-    /// them any more, no upstream without a credential of its own is mounted. Never serialized. Default: none.
+    /// them any more, no upstream without a credential of its own is mounted. Never serialized.
+    /// Default: none.
     #[serde(skip)]
     pub user_credentials: UserCredentialSources,
     /// The URL of the OAuth 2.0 Protected Resource Metadata document (RFC 9728) of each

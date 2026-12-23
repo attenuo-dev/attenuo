@@ -617,11 +617,8 @@ fn a_platform_chain_without_its_first_record_refuses_every_key() {
     assert!(format!("{e:#}").contains(PLATFORM_KEY_MISMATCH), "{e:#}");
 }
 
-/// A key already there on a store whose platform chain is empty is taken up, with a log line
-/// that names its kid.
-#[test]
-fn a_key_taken_up_is_logged_with_its_kid() {
-    use std::io::Write as _;
+/// Run `f` and answer what it logged on this thread.
+fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
     #[derive(Clone, Default)]
     struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
     impl std::io::Write for Lines {
@@ -633,6 +630,21 @@ fn a_key_taken_up_is_logged_with_its_kid() {
             Ok(())
         }
     }
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, f);
+    let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
+
+/// A key already there on a store whose platform chain is empty is taken up, with a log line
+/// that names its kid.
+#[test]
+fn a_key_taken_up_is_logged_with_its_kid() {
     let (f, _) = Fixture::new().pending();
     f.private_key_dir();
     std::fs::write(f.key_file(), f.new_key_pem().as_bytes()).unwrap();
@@ -640,24 +652,14 @@ fn a_key_taken_up_is_logged_with_its_kid() {
     let pending = f.store().tenancy_state().unwrap();
     let metrics = crate::metrics::Metrics::new();
     let source = crate::tenancy::keys::KeySource::Directory(f.root.join("keys"));
-    let lines = Lines::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .finish();
-    let key = tracing::subscriber::with_default(subscriber, || {
+    let (key, text) = logged(|| {
         check_key(
             &pending,
             read_key(&source, &f.config, &metrics),
             &BTreeSet::new(),
         )
-    })
-    .unwrap();
-    assert!(matches!(key, PlatformKey::Use(_)));
-    let mut out = lines.0.lock().unwrap().clone();
-    out.flush().unwrap();
-    let text = String::from_utf8(out).unwrap();
+    });
+    assert!(matches!(key.unwrap(), PlatformKey::Use(_)));
     assert!(text.contains("taken up") && text.contains(&kid), "{text}");
     assert!(!text.contains("PRIVATE"), "{text}");
 }
@@ -987,7 +989,7 @@ fn a_start_writes_an_imported_tenants_import_records_and_serves_it() {
         );
         let audit = state.unscoped_audit();
         assert_eq!(
-            attenuo_audit::tenant_import::import_progress(&**audit, &gamma).unwrap(),
+            attenuo_audit::tenant_import::import_progress(&**audit, &gamma, None).unwrap(),
             attenuo_audit::tenant_import::ImportProgress::Done(Box::new(marker.clone())),
             "start {start}"
         );
@@ -1032,7 +1034,7 @@ fn an_imported_key_as_the_tenants_signer_is_refused() {
     let audit = state.unscoped_audit();
     assert_eq!(audit.chain_signer_kid(&gamma), None);
     assert!(matches!(
-        attenuo_audit::tenant_import::import_progress(&**audit, &gamma).unwrap(),
+        attenuo_audit::tenant_import::import_progress(&**audit, &gamma, None).unwrap(),
         attenuo_audit::tenant_import::ImportProgress::Pending {
             tenant_done: false,
             platform_done: false,
@@ -1088,14 +1090,19 @@ fn keys_holding_a_source_key_give_an_imported_chain_no_signer() {
     // The tenant's keys swapped for its source's.
     let copy = attenuo_token::Issuer::from_pem(config, &source.private_key_pem()).unwrap();
     let stolen = entry.with_keys(crate::issuer_keys::IssuerKeys::new(copy).unwrap());
-    crate::state::install_chain_key_on(&**audit, "gamma", Some(&stolen));
+    let given = |entry: &crate::tenancy::keys::TenantKeys| {
+        let keys = entry.keys().unwrap_or_else(|e| panic!("{e}"));
+        crate::state::give_chain_key_or_close(&**audit, "gamma", &keys)
+    };
+    let refused = given(&stolen).unwrap_err().into_refused();
+    assert_eq!(refused.why.code(), "tenant_key_imported");
     assert_eq!(
         audit.chain_signer_kid(&gamma),
         None,
         "a source's key signs nothing of the tenant's"
     );
     // Its own keys again: served as before, the source's key for the imported section only.
-    crate::state::install_chain_key_on(&**audit, "gamma", Some(&entry));
+    given(&entry).unwrap();
     assert_eq!(audit.chain_signer_kid(&gamma), Some(own));
     let r = audit
         .chain_verify_signed(&gamma, &audit.chain_trust(&gamma).uncapped_keys())
@@ -1203,7 +1210,7 @@ pub(crate) fn served_with_its_records(
     assert!(state.tenants().routable(&gamma()).is_some(), "not routed");
     assert_eq!(import_records(&**audit), (1, 1));
     assert_eq!(
-        attenuo_audit::tenant_import::import_progress(&**audit, &gamma()).unwrap(),
+        attenuo_audit::tenant_import::import_progress(&**audit, &gamma(), None).unwrap(),
         attenuo_audit::tenant_import::ImportProgress::Done(Box::new(marker.clone())),
     );
     let trust = audit.chain_trust(&gamma()).uncapped_keys();
@@ -1438,7 +1445,7 @@ async fn a_start_and_a_tenants_reload_check_the_imports_of_tenants_with_no_keys(
             let names: Vec<&str> = found.keys().map(String::as_str).collect();
             assert_eq!(names, ["gamma", "zeta"], "{at}");
             for why in found.values() {
-                assert!(why.contains("tenant_import_mismatch"), "{at}: {why}");
+                assert!(why.why.contains("tenant_import_mismatch"), "{at}: {why:?}");
             }
             assert!(state.tenants().routable(&gamma()).is_none(), "{at}");
         };
@@ -1570,6 +1577,16 @@ fn not_served(state: &AppState, code: &str, after: &str) {
     assert_eq!(audit.chain_trust(&gamma()).kids().count(), 0, "{after}");
 }
 
+/// `gamma` is served: it has keys and a route, and its chain a signer and a trust.
+#[track_caller]
+fn still_served(state: &AppState, after: &str) {
+    assert_eq!(held(state), None, "{after}");
+    assert!(state.tenants().routable(&gamma()).is_some(), "{after}");
+    let audit = state.unscoped_audit();
+    assert!(audit.chain_signer_kid(&gamma()).is_some(), "{after}");
+    assert!(audit.chain_trust(&gamma()).kids().count() > 0, "{after}");
+}
+
 /// Three ways the import of a served `gamma` stops agreeing in the store `db`, each with the
 /// code of the hold: its marker gone, its marker naming another head, and its import record
 /// not readable (a store fault).
@@ -1608,7 +1625,9 @@ async fn a_tenants_reload_holds_a_served_tenant_whose_import_stops_agreeing() {
 
 /// An import that stops agreeing between a reload's check and its swap: the tenant's chain is
 /// refused its keys, and the tenant is held with them, never served with a chain nothing
-/// signs. So with a tenants reload and with the tenant's keys reload, which answers why.
+/// signs. So with a tenants reload and with the tenant's keys reload, which answers why. A
+/// keys reload asks before it puts anything in force, so when it cannot read the import, which
+/// says nothing of it, the tenant keeps the keys it had.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tenant_whose_chain_is_refused_its_keys_for_its_import_is_held() {
     for by_keys_reload in [true, false] {
@@ -1628,7 +1647,12 @@ async fn a_tenant_whose_chain_is_refused_its_keys_for_its_import_is_held() {
                 std::fs::write(&key, &**f.new_key_pem()).unwrap();
                 let refused = reload_gammas_keys(&state).await.expect_err(code);
                 assert_eq!(refused.stable_code(), code, "{refused:?}");
-                assert!(!refused.detail.contains("unchanged"), "{refused:?}");
+                let kept = code == "tenant_import_pending";
+                assert_eq!(refused.detail.contains("unchanged"), kept, "{refused:?}");
+                if kept {
+                    still_served(&state, "its keys reload");
+                    continue;
+                }
             } else {
                 reload_tenants(&state).await;
             }
@@ -1661,25 +1685,1126 @@ async fn a_refused_keys_reload_names_no_other_tenant() {
         .is_some());
 }
 
+/// The refusals of a keys reload of the served `gamma` in the ways of [`SPOILED`], each with the
+/// state after it, the code and what the store said.
+async fn refused_for_a_spoiled_import(
+    n: usize,
+) -> (
+    Fixture,
+    std::sync::Arc<AppState>,
+    crate::error::ApiError,
+    String,
+) {
+    let (code, table, sql) = SPOILED[n];
+    let (f, state, _) = gamma_served().await;
+    with_triggers_off(&f.db(), table, sql);
+    let keys = state.tenants().keyring()["gamma"].keys().unwrap();
+    let own = attenuo_audit::CheckpointTrust::of_keys(&keys.checkpoint_keys);
+    let audit = state.unscoped_audit();
+    let why = attenuo_audit::tenant_import::import_progress(&**audit, &gamma(), Some(&own))
+        .expect_err(code);
+    // What the store says, without the code the server's own answer has too.
+    let said = match why {
+        attenuo_audit::AuditError::Tenancy { detail, .. } => detail,
+        e => e.to_string(),
+    };
+    let refused = reload_gammas_keys(&state).await.expect_err(code);
+    assert_eq!(refused.stable_code(), code, "{refused:?}");
+    (f, state, refused, said)
+}
+
 /// The answer of a refused keys reload holds no text of the store's: not its error, and not
-/// what differs in the import.
+/// what differs in the import. Read in the body the caller gets, against the parts of what the
+/// store said and the names of what it reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_keys_reload_shows_no_text_of_the_store() {
+    for (n, (code, ..)) in SPOILED.iter().enumerate() {
+        let (_f, _state, refused, said) = refused_for_a_spoiled_import(n).await;
+        let answer = axum::response::IntoResponse::into_response(refused);
+        let body = axum::body::to_bytes(answer.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains(code), "{body}");
+        assert!(!body.contains(&said), "{said:?} in {body}");
+        // Every run of three words of it. For a missing marker the store says only that, and
+        // so does the server.
+        if *code != "tenant_import_unrecorded" {
+            let words: Vec<&str> = said.split_whitespace().collect();
+            assert!(words.len() >= 3, "{said}");
+            for part in words.windows(3) {
+                let part = part.join(" ");
+                assert!(!body.contains(&part), "{part:?} in {body}");
+            }
+        }
+        for name in [
+            "audit_meta",
+            "record_json",
+            "spoiled",
+            "seq",
+            "line 1",
+            "column",
+            "could not be checked",
+        ] {
+            assert!(!body.contains(name), "{name:?} in {body}");
+        }
+    }
+}
+
+/// A served tenant's keys reload that finds its import does not agree, or finds no marker,
+/// holds the tenant and says so. When the import cannot be read, which says nothing of it, the
+/// tenant keeps what it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keys_reload_holds_a_tenant_whose_import_does_not_agree() {
+    for (n, (code, ..)) in SPOILED.into_iter().enumerate() {
+        let (_f, state, refused, _) = refused_for_a_spoiled_import(n).await;
+        if code == "tenant_import_pending" {
+            assert_eq!(held(&state), None);
+            assert!(state.tenants().routable(&gamma()).is_some());
+            let audit = state.unscoped_audit();
+            assert!(audit.chain_signer_kid(&gamma()).is_some());
+            assert!(refused.detail.contains("unchanged"), "{refused:?}");
+        } else {
+            not_served(&state, code, "its keys reload");
+            assert!(refused.detail.contains("is held"), "{refused:?}");
+            assert!(!refused.detail.contains("unchanged"), "{refused:?}");
+        }
+    }
+}
+
+/// A `deny` of a refused keys reload goes in the platform chain, not in the chain of the
+/// tenant the reload held, though that chain has own records already: the store would take it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_tenants_chain_takes_no_deny() {
+    for (n, (code, ..)) in SPOILED.into_iter().enumerate().take(2) {
+        let (f, state, ..) = refused_for_a_spoiled_import(n).await;
+        let deny = |tenant: &str| -> i64 {
+            rusqlite::Connection::open(f.db())
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM tenant_audit WHERE tenant = ?1 AND reason = ?2",
+                    [tenant, code],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!((deny("gamma"), deny("platform")), (0, 1), "{code}");
+        // Held now: its next keys reload is refused the same way.
+        reload_gammas_keys(&state).await.expect_err(code);
+        assert_eq!((deny("gamma"), deny("platform")), (0, 2), "{code}");
+    }
+}
+
+/// So for a tenant held because its chain cannot be judged, or because another chain holds one
+/// of its keys: a `deny` of its keys reload goes in the platform chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_tenants_chain_takes_no_deny_whatever_holds_it() {
+    use crate::tenancy::keys::KeyLoadError;
+    for why in [
+        KeyLoadError::Unjudged("held".into()),
+        KeyLoadError::Shared("held".to_owned()),
+        KeyLoadError::NotInForce("held".to_owned()),
+    ] {
+        let code = why.code();
+        let (f, state, _) = gamma_served().await;
+        {
+            let _keyring = state.tenants().lock_keyring();
+            crate::tenancy::hold_one(&state, "gamma", why);
+        }
+        std::fs::write(f.root.join("keys/gamma/signing.pem"), "no key").unwrap();
+        let refused = reload_gammas_keys(&state).await.expect_err("no key");
+        assert_eq!(refused.stable_code(), "key_file_invalid", "{refused:?}");
+        let deny = |chain: &TenantId| {
+            let of = state.unscoped_audit().chain_range(chain, 1, 1000).unwrap();
+            of.iter()
+                .filter(|e| e.record.reason == "key_file_invalid")
+                .count()
+        };
+        assert_eq!(
+            (deny(&gamma()), deny(&TenantId::platform())),
+            (0, 1),
+            "{code}"
+        );
+    }
+}
+
+/// A tenant's policy reload that waited behind a tenants reload which held the tenant is
+/// refused: nothing is written in the chain of the tenant, and its policies stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_reload_behind_a_reload_that_holds_the_tenant_is_refused() {
+    let (f, state, _) = gamma_served().await;
+    let dir = f.root.join("tenants/gamma");
+    std::fs::write(
+        dir.join("policy.cedar"),
+        "permit(principal, action, resource);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(crate::tenancy::spec::TENANT_FILE),
+        "[policy]\npolicies_path = \"policy.cedar\"\nunknown_tools = \"allow\"\n",
+    )
+    .unwrap();
+    reload_tenants(&state).await;
+    assert_eq!(held(&state), None);
+    let policies = |s: &AppState| {
+        let others = s.tenants().others();
+        let spec = others.entries["gamma"].spec.clone().unwrap();
+        spec.digest.clone()
+    };
+    let (before, rows) = (policies(&state), chain_rows(&f, "gamma"));
+
+    let queued = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (kept, s, db) = (
+        std::sync::Arc::clone(&queued),
+        std::sync::Arc::clone(&state),
+        f.db(),
+    );
+    let (runtime, once) = (tokio::runtime::Handle::current(), std::sync::Once::new());
+    // The tenants reload holds the reload lock here, past its own check of the import.
+    let hook: crate::tenancy::TestHook = std::sync::Arc::new(move |_: &str| {
+        once.call_once(|| {
+            // New policies, written after the tenants reload read the files.
+            let policy = "forbid(principal, action, resource);\n";
+            std::fs::write(dir.join("policy.cedar"), policy).unwrap();
+            let s = std::sync::Arc::clone(&s);
+            *kept.lock().unwrap() = Some(runtime.spawn(async move {
+                let who = crate::operators::AdminIdentity::legacy();
+                crate::tenancy::policy_reload::reload_tenant_policies(&s, "gamma", who).await
+            }));
+            // It is at the lock by then; behind it either way.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            with_triggers_off(&db, "tenant_checkpoints", CHAIN_FAULT);
+        });
+    });
+    *state.tenancy().unwrap().before_keyring_lock.lock().unwrap() = Some(hook);
+    reload_tenants(&state).await;
+    not_served(&state, crate::tenancy::keys::TENANT_CHAIN_UNKEYED, "held");
+    let waited = queued.lock().unwrap().take().expect("it was sent");
+    let refused = waited.await.unwrap().expect_err("the tenant is held");
+    assert_eq!(refused.status.as_u16(), 404, "{refused:?}");
+    assert_eq!(refused.stable_code(), "tenant_unknown", "{refused:?}");
+    assert_eq!(chain_rows(&f, "gamma"), rows, "a record in a held chain");
+    assert_eq!(policies(&state), before, "the new policies are in force");
+}
+
+/// The rows of the chain of `tenant` in the store of `f`.
+fn chain_rows(f: &Fixture, tenant: &str) -> i64 {
+    rusqlite::Connection::open(f.db())
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM tenant_audit WHERE tenant = ?1",
+            [tenant],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// A tenant that keeps its keys, whose chain is refused them because another chain holds one,
+/// is held like for any other cause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_tenant_whose_key_another_chain_holds_is_held() {
+    let (_f, state, _) = gamma_served().await;
+    let once = std::sync::Once::new();
+    let s = std::sync::Arc::clone(&state);
+    let hook: crate::tenancy::TestHook = std::sync::Arc::new(move |_: &str| {
+        once.call_once(|| {
+            let keys = s.tenants().keyring()["gamma"].keys().unwrap();
+            let audit = s.unscoped_audit();
+            crate::state::close_chain(&s, "gamma");
+            audit
+                .chain_set_signer(
+                    &TenantId::parse("other").unwrap(),
+                    Some(keys.issuer.detached_signer()),
+                )
+                .unwrap();
+        });
+    });
+    *state.tenancy().unwrap().before_keyring_lock.lock().unwrap() = Some(hook);
+    reload_tenants(&state).await;
+    not_served(&state, "tenant_key_shared", "a tenants reload");
+}
+
+/// The answer of a tenants reload names each tenant that is held, with its code, and is not
+/// `complete` then; one that holds none is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenants_reload_names_the_tenants_it_held() {
+    let answer = |state: &std::sync::Arc<AppState>| {
+        crate::tenancy::admin::reload_tenants(
+            axum::extract::State(std::sync::Arc::clone(state)),
+            axum::Extension(crate::operators::AdminIdentity::legacy()),
+        )
+    };
+    for (code, table, sql) in SPOILED {
+        let (f, state, _) = gamma_served().await;
+        tenant_with_key(&f, "zeta", &f.new_key_pem());
+        let fine = answer(&state).await.unwrap().0;
+        assert_eq!(fine["held"], serde_json::json!([]), "{fine}");
+        assert_eq!(fine["complete"], true, "{fine}");
+        with_triggers_off(&f.db(), table, sql);
+        for _ in 0..2 {
+            let body = answer(&state).await.unwrap().0;
+            let want = serde_json::json!([{"name": "gamma", "code": code}]);
+            assert_eq!(body["held"], want, "{body}");
+            assert_eq!(body["complete"], false, "{body}");
+        }
+    }
+}
+
+/// A row of the imported section of `gamma` whose `kid` does not read: the store fails as it
+/// puts a signer or a trust on that chain, and nothing else reads it on the way there.
+const CHAIN_FAULT: &str =
+    "UPDATE tenant_checkpoints SET kid = x'00' WHERE tenant = 'gamma' AND seq = 2";
+
+/// Run `sql` on the store of `f` in the next reload, right before it takes the keyring lock.
+fn before_the_keyring_lock(f: &Fixture, state: &AppState, table: &'static str, sql: &'static str) {
+    let (db, once) = (f.db(), std::sync::Once::new());
+    let hook: crate::tenancy::TestHook = std::sync::Arc::new(move |_: &str| {
+        once.call_once(|| with_triggers_off(&db, table, sql));
+    });
+    *state.tenancy().unwrap().before_keyring_lock.lock().unwrap() = Some(hook);
+}
+
+/// The signing key of `gamma` retired and a new one in its place.
+fn rotate_gammas_key(f: &Fixture) {
+    let key = f.root.join("keys/gamma/signing.pem");
+    let retired = f.root.join("keys/gamma/previous");
+    std::fs::create_dir(&retired).unwrap();
+    std::fs::rename(&key, retired.join("old.pem")).unwrap();
+    std::fs::write(&key, &**f.new_key_pem()).unwrap();
+}
+
+/// A store fault as a tenant's keys are put on its chain holds the tenant, at a start, at a
+/// tenants reload that leaves its keys as they are, at one that gives it its first keys, and at
+/// its own keys reload, whose answer shows nothing of the store. The next tenants reload with
+/// the store back serves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_fault_as_a_chain_gets_its_keys_holds_the_tenant() {
+    const CODE: &str = crate::tenancy::keys::TENANT_CHAIN_UNKEYED;
+    for path in ["start", "kept", "first", "keys"] {
+        let (f, mut state, _) = gamma_served().await;
+        let file = f
+            .root
+            .join("tenants/gamma")
+            .join(crate::tenancy::spec::TENANT_FILE);
+        let kid: String = rusqlite::Connection::open(f.db())
+            .unwrap()
+            .query_row(
+                "SELECT kid FROM tenant_checkpoints WHERE tenant = 'gamma' AND seq = 2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        match path {
+            "start" => {
+                drop(state);
+                with_triggers_off(&f.db(), "tenant_checkpoints", CHAIN_FAULT);
+                state = std::sync::Arc::new(tokio::task::block_in_place(|| f.start()).unwrap());
+            }
+            "kept" => {
+                before_the_keyring_lock(&f, &state, "tenant_checkpoints", CHAIN_FAULT);
+                reload_tenants(&state).await;
+            }
+            "first" => {
+                let enabled = std::fs::read_to_string(&file).unwrap();
+                std::fs::write(&file, "enabled = false\n").unwrap();
+                reload_tenants(&state).await;
+                assert!(state.tenants().routable(&gamma()).is_none());
+                std::fs::write(&file, enabled).unwrap();
+                before_the_keyring_lock(&f, &state, "tenant_checkpoints", CHAIN_FAULT);
+                reload_tenants(&state).await;
+            }
+            _ => {
+                rotate_gammas_key(&f);
+                before_the_keyring_lock(&f, &state, "tenant_checkpoints", CHAIN_FAULT);
+                let refused = reload_gammas_keys(&state).await.expect_err(CODE);
+                assert_eq!(refused.status.as_u16(), 503, "{refused:?}");
+                assert_eq!(refused.stable_code(), CODE, "{refused:?}");
+                assert!(refused.detail.contains("is held"), "{refused:?}");
+                assert!(!refused.detail.contains("kid"), "{refused:?}");
+            }
+        }
+        not_served(&state, CODE, path);
+        with_triggers_off(
+            &f.db(),
+            "tenant_checkpoints",
+            &format!(
+                "UPDATE tenant_checkpoints SET kid = '{kid}' WHERE tenant = 'gamma' AND seq = 2"
+            ),
+        );
+        reload_tenants(&state).await;
+        assert_eq!(held(&state), None, "{path}");
+        assert!(state.tenants().routable(&gamma()).is_some(), "{path}");
+        assert!(state.unscoped_audit().chain_signer_kid(&gamma()).is_some());
+    }
+}
+
+/// While a tenants reload puts keys on the chains, a tenant that gets its first keys is not
+/// routable yet, and one that keeps its keys is served with its signer in place. Both are
+/// served after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_tenant_is_routable_before_its_chain_has_its_keys() {
+    let (f, state, _) = gamma_served().await;
+    tenant_with_key(&f, "zeta", &f.new_key_pem());
+    let zeta = TenantId::parse("zeta").unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let look = {
+        let zeta = zeta.clone();
+        move |s: &AppState| {
+            [gamma(), zeta.clone()].map(|t| {
+                let signed = s.unscoped_audit().chain_signer_kid(&t).is_some();
+                (s.tenants().routable(&t).is_some(), signed)
+            })
+        }
+    };
+    let (kept, at) = (std::sync::Arc::clone(&seen), look.clone());
+    let hook: crate::tenancy::TestHook = std::sync::Arc::new(move |_: &str| {
+        let (kept, at) = (std::sync::Arc::clone(&kept), at.clone());
+        crate::tenancy::before_keys_in_force(Box::new(move |s| {
+            kept.lock().unwrap().push(at(s));
+        }));
+    });
+    *state.tenancy().unwrap().before_keyring_lock.lock().unwrap() = Some(hook);
+    reload_tenants(&state).await;
+    assert_eq!(*seen.lock().unwrap(), [[(true, true), (false, false)]]);
+    assert_eq!(look(&state), [(true, true), (true, true)]);
+}
+
+/// A held tenant whose keys reload gives it keys is not routable until its chain has them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_tenant_is_routable_only_once_its_keys_reload_gave_its_chain_its_keys() {
+    let (_f, state, _) = gamma_served().await;
+    {
+        let _keyring = state.tenants().lock_keyring();
+        let why = crate::tenancy::keys::KeyLoadError::Chain(
+            crate::tenancy::keys::TENANT_CHAIN_UNKEYED,
+            "held".into(),
+        );
+        crate::tenancy::hold_one(&state, "gamma", why);
+    }
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let kept = std::sync::Arc::clone(&seen);
+    let hook: crate::tenancy::TestHook = std::sync::Arc::new(move |_: &str| {
+        let kept = std::sync::Arc::clone(&kept);
+        crate::tenancy::before_keys_in_force(Box::new(move |s| {
+            *kept.lock().unwrap() = Some(s.tenants().routable(&gamma()).is_some());
+        }));
+    });
+    *state.tenancy().unwrap().before_keyring_lock.lock().unwrap() = Some(hook);
+    reload_gammas_keys(&state).await.expect("the keys reload");
+    assert_eq!(*seen.lock().unwrap(), Some(false));
+    assert!(state.tenants().routable(&gamma()).is_some());
+    assert!(state.unscoped_audit().chain_signer_kid(&gamma()).is_some());
+}
+
+/// A tenant's keys reload refused for its import under the keyring lock never puts the new keys
+/// in force: the entry it had keeps the old ones, and is replaced by the hold when the import
+/// does not agree. When it cannot be read, the tenant goes on with the old keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keys_reload_decides_the_hold_before_the_new_keys_are_in_force() {
+    for (code, table, sql) in SPOILED {
+        let (f, state, _) = gamma_served().await;
+        let entry = state.tenants().tenant_keys("gamma").unwrap();
+        let old = entry
+            .keys()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .issuer
+            .key_id();
+        rotate_gammas_key(&f);
+        before_the_keyring_lock(&f, &state, table, sql);
+        reload_gammas_keys(&state).await.expect_err(code);
+        if code == "tenant_import_pending" {
+            still_served(&state, "its keys reload");
+            let signer = state.unscoped_audit().chain_signer_kid(&gamma());
+            assert_eq!(signer, Some(old.clone()));
+        } else {
+            not_served(&state, code, "its keys reload");
+        }
+        let now = entry.keys().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(now.issuer.key_id(), old, "{code}: the new keys were served");
+    }
+}
+
+/// A tenants reload that finds an import that does not agree holds the tenant also when the
+/// reload is refused after that: its record cannot be written. Everything else of the reload
+/// is undone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_found_by_a_refused_tenants_reload_stays() {
     for (code, table, sql) in SPOILED {
         let (f, state, _) = gamma_served().await;
         with_triggers_off(&f.db(), table, sql);
-        let why =
-            attenuo_audit::tenant_import::import_progress(&**state.unscoped_audit(), &gamma())
-                .expect_err(code)
-                .to_string();
+        tenant_with_key(&f, "zeta", &f.new_key_pem());
+        let c = rusqlite::Connection::open(f.db()).unwrap();
+        c.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON tenant_audit WHEN NEW.tenant = 'platform' \
+             BEGIN SELECT RAISE(ABORT, 'no room'); END",
+        )
+        .unwrap();
+        let refused = crate::tenancy::admin::reload_tenants(
+            axum::extract::State(std::sync::Arc::clone(&state)),
+            axum::Extension(crate::operators::AdminIdentity::legacy()),
+        )
+        .await
+        .expect_err("no record");
+        assert_eq!(refused.stable_code(), "admin_action_not_audited", "{code}");
+        not_served(&state, code, "a refused tenants reload");
+        assert!(state.tenants().tenant_keys("zeta").is_none(), "{code}");
+        c.execute_batch("DROP TRIGGER full").unwrap();
+        reload_tenants(&state).await;
+        not_served(&state, code, "the next one");
+        let zeta = TenantId::parse("zeta").unwrap();
+        assert!(state.tenants().routable(&zeta).is_some(), "{code}");
+    }
+}
+
+/// A tenant whose import no longer agrees is not retired, though its chain has own records and
+/// the store would take the retire's: nothing is written in its chain, and its name stays
+/// served. So when the import cannot be read, with an answer that says to try again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_writes_nothing_in_a_chain_whose_import_does_not_agree() {
+    for (code, table, sql) in SPOILED {
+        let (f, state, _) = gamma_served().await;
+        std::fs::write(
+            f.root
+                .join("tenants/gamma")
+                .join(crate::tenancy::spec::TENANT_FILE),
+            "enabled = false\n",
+        )
+        .unwrap();
+        reload_tenants(&state).await;
+        with_triggers_off(&f.db(), table, sql);
+        let before = chain_rows(&f, "gamma");
+        let refused = crate::tenancy::names::retire(
+            axum::extract::State(std::sync::Arc::clone(&state)),
+            axum::extract::Path("gamma".to_owned()),
+            axum::Extension(crate::operators::AdminIdentity::legacy()),
+            crate::routes::extract::Body(axum::body::Bytes::from_static(
+                br#"{"reason": "the contract ended"}"#,
+            )),
+        )
+        .await
+        .expect_err(code);
+        assert_eq!(refused.stable_code(), "admin_action_not_audited", "{code}");
+        // A store fault says nothing of the import: the same request may pass later.
+        let status = if code == "tenant_import_pending" {
+            503
+        } else {
+            500
+        };
+        assert_eq!(refused.status.as_u16(), status, "{code}: {refused:?}");
+        assert_eq!(chain_rows(&f, "gamma"), before, "{code}");
+        let names = state.unscoped_audit().tenant_names().unwrap();
+        let row = names.iter().find(|r| r.tenant == gamma()).unwrap();
+        assert_eq!(row.state, attenuo_audit::names::NameState::Served, "{code}");
+    }
+}
+
+/// Own records in the chain of `gamma` with a signed checkpoint over them, then a prune
+/// through it, so past the import record: its anchor stored, signed with the chain's key, and
+/// its rows deleted when `delete`.
+pub(crate) fn prune_gamma(state: &AppState, delete: bool) {
+    let now = time::OffsetDateTime::now_utc();
+    let record = |tool: &str, arguments: &serde_json::Value| {
+        crate::routes::admin_record(
+            &crate::operators::AdminIdentity::legacy(),
+            tool,
+            attenuo_core::Decision::Allow,
+            "admin_action",
+            Vec::new(),
+            arguments.clone(),
+            now,
+        )
+    };
+    let audit = state.unscoped_audit();
+    let own = state.stores_of(gamma()).audit;
+    for _ in 0..3 {
+        attenuo_audit::AuditSink::append(&*own, record("admin.test", &serde_json::json!({})))
+            .unwrap();
+    }
+    let through = audit.chain_checkpoint_signed(&gamma(), now).unwrap().seq;
+    assert!(through > 5, "the prune covers the import record");
+    let limits = attenuo_audit::PruneLimits {
+        min_age: time::Duration::ZERO,
+        sink: None,
+        now,
+    };
+    let chain = audit.chain_retention(&gamma()).unwrap();
+    chain
+        .prune_through_expecting(through, None, &Default::default(), &limits, &|args| {
+            record(attenuo_audit::PRUNE_TOOL, args)
+        })
+        .unwrap();
+    if delete {
+        finish_gammas_prune(state);
+    }
+}
+
+/// The rows of a prune [`prune_gamma`] stored are deleted.
+pub(crate) fn finish_gammas_prune(state: &AppState) {
+    let chain = state.unscoped_audit().chain_retention(&gamma()).unwrap();
+    while !chain.prune_step(100).unwrap().done {}
+}
+
+/// Whether the row of gamma's import record is there.
+fn import_row(f: &Fixture) -> bool {
+    let c = rusqlite::Connection::open(f.db()).unwrap();
+    let sql = "SELECT count(*) FROM tenant_audit WHERE tenant = 'gamma' AND seq = 5";
+    c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap() == 1
+}
+
+/// gamma's keys reload, with every flag that waives a refusal when `flags`.
+async fn reload_gammas_keys_with(
+    state: &std::sync::Arc<AppState>,
+    flags: bool,
+) -> Result<serde_json::Value, crate::error::ApiError> {
+    crate::tenancy::key_reload::reload_tenant_keys(
+        state,
+        "gamma",
+        crate::operators::AdminIdentity::legacy(),
+        crate::tenancy::key_reload::TenantKeysReloadBody {
+            allow_drop_current: flags,
+            allow_drop_audit_key: flags,
+            allow_hold_unjudged: flags,
+        },
+    )
+    .await
+}
+
+/// gamma's keys reload is refused for the key of the anchor over its import record, and gamma
+/// is served as before, with the keys it had.
+async fn anchors_key_refused(state: &std::sync::Arc<AppState>, flags: bool) {
+    let audit = std::sync::Arc::clone(state.unscoped_audit());
+    let signer = audit.chain_signer_kid(&gamma());
+    let kids = |s: &AppState| {
+        crate::tenancy::keys::kids_of(&s.tenants().keyring()["gamma"].keys().unwrap())
+    };
+    let had = kids(state);
+    let refused = reload_gammas_keys_with(state, flags)
+        .await
+        .expect_err("the anchor's key is left out");
+    assert_eq!(
+        refused.stable_code(),
+        "keys_reload_drops_audit_key",
+        "{refused:?}"
+    );
+    assert_eq!(refused.status.as_u16(), 422, "{refused:?}");
+    assert!(refused.detail.contains("unchanged"), "{refused:?}");
+    assert!(refused.detail.contains("prune anchor"), "{refused:?}");
+    assert_eq!(held(state), None);
+    assert!(state.tenants().routable(&gamma()).is_some());
+    assert_eq!(kids(state), had);
+    assert_eq!(audit.chain_signer_kid(&gamma()), signer);
+}
+
+/// The signing key of `gamma` replaced by a new one and kept nowhere; answers the old one.
+fn replace_gammas_key(f: &Fixture) -> String {
+    let key = f.root.join("keys/gamma/signing.pem");
+    let old = std::fs::read_to_string(&key).unwrap();
+    std::fs::write(&key, &**f.new_key_pem()).unwrap();
+    old
+}
+
+/// Run `then` once, in gamma's next keys reload, before the import is read for the `nth` time
+/// under `what` ([`crate::tenancy::imports::ASKS_NEW`] or `ASKS_IN_FORCE`).
+fn before_the_import_is_read(
+    state: &AppState,
+    what: &'static str,
+    nth: usize,
+    then: impl Fn() + Send + Sync + 'static,
+) {
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    let hook: crate::tenancy::TestHook = std::sync::Arc::new(move |asked: &str| {
+        if asked == what && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == nth {
+            then();
+        }
+    });
+    *state.tenancy().unwrap().before_import_read.lock().unwrap() = Some(hook);
+}
+
+/// A prune over the import record that is stored and has deleted nothing yet already needs its
+/// anchor's key: a keys reload that leaves it out is refused, whatever flag is sent, so the
+/// tenant stays served once the prune deletes the record. A later prune signed with a key that
+/// stays frees the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keys_reload_keeps_the_key_of_a_prune_that_deleted_nothing_yet() {
+    let (f, state, _) = gamma_served().await;
+    prune_gamma(&state, false);
+    assert!(import_row(&f), "nothing is deleted yet");
+    let old = replace_gammas_key(&f);
+    for flags in [false, true] {
+        anchors_key_refused(&state, flags).await;
+    }
+    finish_gammas_prune(&state);
+    assert!(!import_row(&f));
+    reload_tenants(&state).await;
+    assert_eq!(held(&state), None, "the anchor's key is in force");
+    anchors_key_refused(&state, true).await;
+
+    // Kept for an overlap, until a prune signed with the new key covers the record too.
+    let retired = f.root.join("keys/gamma/previous");
+    std::fs::create_dir(&retired).unwrap();
+    std::fs::write(retired.join("old.pem"), old).unwrap();
+    reload_gammas_keys(&state).await.expect("the key is kept");
+    prune_gamma(&state, true);
+    std::fs::remove_dir_all(&retired).unwrap();
+    reload_gammas_keys_with(&state, true)
+        .await
+        .expect("a later anchor needs only the new key");
+    assert_eq!(held(&state), None);
+    reload_tenants(&state).await;
+    assert_eq!(held(&state), None);
+    assert!(state.tenants().routable(&gamma()).is_some());
+}
+
+/// An older anchor over the import record that the new keys verify does not stand for a newer
+/// one they do not: the newer prune deletes rows past the older anchor, and then nothing shows
+/// that the rows between were pruned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keys_reload_keeps_the_key_of_the_newest_anchor() {
+    let (f, state, _) = gamma_served().await;
+    prune_gamma(&state, true);
+    let old = replace_gammas_key(&f);
+    let retired = f.root.join("keys/gamma/previous");
+    std::fs::create_dir(&retired).unwrap();
+    std::fs::write(retired.join("old.pem"), &old).unwrap();
+    reload_gammas_keys(&state).await.expect("the key is kept");
+    prune_gamma(&state, false);
+
+    // Back to the old key alone.
+    std::fs::remove_dir_all(&retired).unwrap();
+    std::fs::write(f.root.join("keys/gamma/signing.pem"), &old).unwrap();
+    for flags in [false, true] {
+        anchors_key_refused(&state, flags).await;
+    }
+    finish_gammas_prune(&state);
+    reload_tenants(&state).await;
+    assert_eq!(held(&state), None);
+}
+
+/// A prune over the import record made while a keys reload runs, after its first check: the
+/// reload is refused at its next one, before its record or under the keyring lock, whether the
+/// prune has deleted the record by then or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prune_made_while_a_keys_reload_runs_keeps_its_key() {
+    for before_its_record in [true, false] {
+        for delete in [true, false] {
+            let (f, state, _) = gamma_served().await;
+            replace_gammas_key(&f);
+            let s = std::sync::Arc::downgrade(&state);
+            let once = std::sync::Once::new();
+            let prune = move || once.call_once(|| prune_gamma(&s.upgrade().unwrap(), delete));
+            if before_its_record {
+                let what = crate::tenancy::imports::ASKS_NEW;
+                before_the_import_is_read(&state, what, 2, prune);
+            } else {
+                let hook: crate::tenancy::TestHook = std::sync::Arc::new(move |_: &str| prune());
+                *state.tenancy().unwrap().before_keyring_lock.lock().unwrap() = Some(hook);
+            }
+            anchors_key_refused(&state, true).await;
+            assert_eq!(import_row(&f), !delete, "the prune ran");
+            // The reload's own record is written only right before the last check.
+            let written = keys_reloads_recorded(&state);
+            assert_eq!(written, usize::from(!before_its_record));
+        }
+    }
+}
+
+/// The keys reloads the chain of `gamma` records as made.
+fn keys_reloads_recorded(state: &AppState) -> usize {
+    let audit = state.unscoped_audit();
+    let from = audit.chain_range(&gamma(), 6, 1000).unwrap();
+    from.iter()
+        .filter(|e| {
+            e.record.tool == "admin.keys.reload"
+                && e.record.decision == attenuo_core::Decision::Allow
+        })
+        .count()
+}
+
+/// The import does not agree under the new keys, and the store fails as it is asked under the
+/// keys in force: that says nothing of the import, so the keys reload is refused for now and
+/// the tenant keeps what it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_fault_under_the_keys_in_force_holds_no_tenant() {
+    let (f, state, _) = gamma_served().await;
+    prune_gamma(&state, true);
+    replace_gammas_key(&f);
+    let db = f.db();
+    let what = crate::tenancy::imports::ASKS_IN_FORCE;
+    before_the_import_is_read(&state, what, 1, move || {
+        with_triggers_off(
+            &db,
+            "tenant_audit_anchors",
+            "UPDATE tenant_audit_anchors SET kid = x'00' WHERE tenant = 'gamma'",
+        );
+    });
+    let signer = state.unscoped_audit().chain_signer_kid(&gamma());
+    let refused = reload_gammas_keys_with(&state, true)
+        .await
+        .expect_err("a store fault");
+    assert_eq!(refused.status.as_u16(), 503, "{refused:?}");
+    assert_eq!(
+        refused.stable_code(),
+        "tenant_import_pending",
+        "{refused:?}"
+    );
+    assert!(refused.detail.contains("unchanged"), "{refused:?}");
+    assert_eq!(held(&state), None);
+    assert!(state.tenants().routable(&gamma()).is_some());
+    assert_eq!(state.unscoped_audit().chain_signer_kid(&gamma()), signer);
+}
+
+/// An import that stops agreeing after the first check of a keys reload: the reload is refused
+/// at its second one, before it records anything, with the tenant held; one that cannot be read
+/// then leaves the tenant what it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_that_stops_agreeing_after_the_first_check_is_found_at_the_second() {
+    for (code, table, sql) in SPOILED {
+        let (f, state, _) = gamma_served().await;
+        rotate_gammas_key(&f);
+        let db = f.db();
+        let what = crate::tenancy::imports::ASKS_IN_FORCE;
+        before_the_import_is_read(&state, what, 1, move || with_triggers_off(&db, table, sql));
+        let rows = chain_rows(&f, "gamma");
         let refused = reload_gammas_keys(&state).await.expect_err(code);
         assert_eq!(refused.stable_code(), code, "{refused:?}");
-        assert!(!refused.detail.contains(&why), "{refused:?}");
-        assert!(
-            !refused.detail.contains("could not be checked"),
-            "{refused:?}"
-        );
+        if code == "tenant_import_pending" {
+            assert!(refused.detail.contains("unchanged"), "{refused:?}");
+            assert_eq!(held(&state), None);
+            assert!(state.tenants().routable(&gamma()).is_some());
+            assert_eq!(keys_reloads_recorded(&state), 0, "found before its record");
+        } else {
+            assert!(refused.detail.contains("is held"), "{refused:?}");
+            not_served(&state, code, "its keys reload");
+            assert_eq!(chain_rows(&f, "gamma"), rows, "found before its record");
+        }
     }
+}
+
+/// A tenant with no keys in force has none to compare with: a tenants reload with files that
+/// leave out the key of the anchor over its deleted import record holds it, and serves it once
+/// the key is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenants_reload_holds_a_tenant_whose_first_keys_lack_its_anchors_key() {
+    let (f, state, _) = gamma_served().await;
+    prune_gamma(&state, true);
+    let file = f.root.join("tenants/gamma/tenant.toml");
+    let enabled = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, "enabled = false\n").unwrap();
+    reload_tenants(&state).await;
+    assert!(state.tenants().tenant_keys("gamma").is_none());
+    let old = replace_gammas_key(&f);
+    std::fs::write(&file, enabled).unwrap();
+    reload_tenants(&state).await;
+    not_served(&state, "tenant_import_mismatch", "its first keys");
+    std::fs::write(f.root.join("keys/gamma/signing.pem"), old).unwrap();
+    reload_tenants(&state).await;
+    assert_eq!(held(&state), None);
+    assert!(state.tenants().routable(&gamma()).is_some());
+}
+
+/// The keys a takeover reads again replace those in memory with nobody to refuse them to: a
+/// tenant whose files leave out the key of an anchor over its import record is held, also
+/// while that prune has deleted nothing yet, and keeps the digest of the keys read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keys_read_again_that_lack_the_anchors_key_hold_the_tenant() {
+    use crate::tenancy::imports::{Imports, Unwritten};
+    for delete in [false, true] {
+        let (f, state, _) = gamma_served().await;
+        prune_gamma(&state, delete);
+        let before = state.tenants().keyring();
+        let audit = state.unscoped_audit();
+        let imports = Imports::read(&**audit).unwrap();
+        let read = |issuer: attenuo_token::Issuer| {
+            let keys = crate::issuer_keys::IssuerKeys::new(issuer).unwrap();
+            let read = [("gamma".to_owned(), (String::new(), Ok(keys)))].into();
+            let mut checked = imports.check_reads(&**audit, &before, read, Unwritten::Later);
+            checked.remove("gamma").unwrap().1
+        };
+        let config = || crate::state::issuer_config(&f.config).unwrap();
+        let next = attenuo_token::Issuer::generate(config());
+        let next_pem = next.private_key_pem();
+        let digest = {
+            let same = attenuo_token::Issuer::from_pem(config(), &next_pem).unwrap();
+            crate::cluster_status::keys_digest(&crate::issuer_keys::IssuerKeys::new(same).unwrap())
+        };
+        let why = read(next).expect_err("the anchor's key is left out");
+        assert_eq!(why.code(), "tenant_import_mismatch", "deleted: {delete}");
+        let crate::tenancy::keys::KeyLoadError::Import(_, kept) = &why else {
+            panic!("{why:?}");
+        };
+        assert_eq!(kept.read_digest(), Some(digest.as_str()));
+        let pem = std::fs::read_to_string(f.root.join("keys/gamma/signing.pem")).unwrap();
+        read(attenuo_token::Issuer::from_pem(config(), &pem).unwrap()).expect("the same key");
+    }
+}
+
+/// A tenant held by another path while a tenants reload runs stays held: the reload puts no
+/// keys in force that it did not read, its answer names the hold, and the digest of the
+/// tenant's keys stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_set_while_a_tenants_reload_runs_stays() {
+    use crate::tenancy::keys::{KeyLoadError, Unjudged, TENANT_CHAIN_UNKEYED};
+    let (f, state, _) = gamma_served().await;
+    tenant_with_key(&f, "zeta", &f.new_key_pem());
+    let digest = |s: &AppState| {
+        let source = s.tenancy().unwrap().key_source();
+        let entry = s.tenants().tenant_keys("gamma").unwrap();
+        crate::cluster_status::tenant_keys_digest(source, "gamma", &entry)
+    };
+    let served = digest(&state);
+    let s = std::sync::Arc::downgrade(&state);
+    let once = std::sync::Once::new();
+    let hook: crate::tenancy::TestHook = std::sync::Arc::new(move |_: &str| {
+        once.call_once(|| {
+            let s = s.upgrade().unwrap();
+            let _keyring = s.tenants().lock_keyring();
+            let entry = s.tenants().tenant_keys("gamma").unwrap();
+            let held = Unjudged::holding(entry.keys(), "held meanwhile".into());
+            crate::tenancy::hold_one(&s, "gamma", KeyLoadError::Chain(TENANT_CHAIN_UNKEYED, held));
+        });
+    });
+    *state.tenancy().unwrap().before_keyring_lock.lock().unwrap() = Some(hook);
+    let answer = || {
+        crate::tenancy::admin::reload_tenants(
+            axum::extract::State(std::sync::Arc::clone(&state)),
+            axum::Extension(crate::operators::AdminIdentity::legacy()),
+        )
+    };
+    let body = answer().await.unwrap().0;
+    let want = serde_json::json!([{"name": "gamma", "code": TENANT_CHAIN_UNKEYED}]);
+    assert_eq!(body["held"], want, "{body}");
+    assert_eq!(body["complete"], false, "{body}");
+    not_served(&state, TENANT_CHAIN_UNKEYED, "the reload");
+    assert_eq!(digest(&state), served);
+    let zeta = TenantId::parse("zeta").unwrap();
+    assert!(
+        state.tenants().routable(&zeta).is_some(),
+        "the others go on"
+    );
+    // The next one reads its keys and serves it.
+    let body = answer().await.unwrap().0;
+    assert_eq!(body["held"], serde_json::json!([]), "{body}");
+    assert_eq!(body["complete"], true, "{body}");
+    assert_eq!(held(&state), None);
+    assert_eq!(digest(&state), served);
+}
+
+/// The answer of a tenants reload names each enabled tenant whose keys could not be read, with
+/// its code, apart from the tenants held, and is not `complete` until they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenants_reload_names_the_tenants_without_keys() {
+    let (f, state, _) = gamma_served().await;
+    let answer = || {
+        crate::tenancy::admin::reload_tenants(
+            axum::extract::State(std::sync::Arc::clone(&state)),
+            axum::Extension(crate::operators::AdminIdentity::legacy()),
+        )
+    };
+    tenant_with_key(&f, "zeta", "no key");
+    for _ in 0..2 {
+        let body = answer().await.unwrap().0;
+        let want = serde_json::json!([{"name": "zeta", "code": "key_file_invalid"}]);
+        assert_eq!(body["without_keys"], want, "{body}");
+        assert_eq!(body["held"], serde_json::json!([]), "{body}");
+        assert_eq!(body["changes"]["refused"], serde_json::json!([]), "{body}");
+        assert_eq!(body["complete"], false, "{body}");
+    }
+    // A disabled tenant has no keys to read, which is no fault.
+    let file = f.root.join("tenants/zeta/tenant.toml");
+    std::fs::write(&file, "enabled = false\n").unwrap();
+    let body = answer().await.unwrap().0;
+    assert_eq!(body["without_keys"], serde_json::json!([]), "{body}");
+    assert_eq!(body["complete"], true, "{body}");
+    tenant_with_key(&f, "zeta", &f.new_key_pem());
+    let body = answer().await.unwrap().0;
+    assert_eq!(body["without_keys"], serde_json::json!([]), "{body}");
+    assert_eq!(body["complete"], true, "{body}");
+}
+
+/// An import whose record is gone cannot be judged for a tenant with no keys: a pass over the
+/// imports says so in one warning, with the tenant and the code, once for as long as it stays
+/// so, and calls it no import that does not agree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_that_is_not_judged_is_one_warning() {
+    let (f, state, _) = gamma_served().await;
+    prune_gamma(&state, true);
+    let file = f.root.join("tenants/gamma/tenant.toml");
+    std::fs::write(file, "enabled = false\n").unwrap();
+    reload_tenants(&state).await;
+    let audit = state.unscoped_audit();
+    let imports = crate::tenancy::imports::Imports::read(&**audit).unwrap();
+    let known = std::sync::Mutex::default();
+    let pass = || logged(|| imports.note_others(&**audit, &state.tenants().keyring(), &known)).1;
+    let text = pass();
+    let warned: Vec<&str> = text.lines().filter(|l| l.contains(" WARN ")).collect();
+    assert_eq!(warned.len(), 1, "{text}");
+    assert!(warned[0].contains("gamma"), "{text}");
+    assert!(warned[0].contains("tenant_chain_unjudged"), "{text}");
+    assert!(!text.contains("ERROR"), "{text}");
+    assert_eq!(pass(), "", "said once");
+}
+
+/// An import record that is gone needs the tenant's own keys to be judged. A record of the
+/// server's in that chain is refused for good while they cannot be read, and with an answer
+/// that says to try again when they may be read later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_before_which_the_keys_may_be_read_later_may_be_tried_again() {
+    use crate::tenancy::imports::{finish_before_record, KeysUnread};
+    let (_f, state, _) = gamma_served().await;
+    prune_gamma(&state, true);
+    let now = time::OffsetDateTime::now_utc();
+    for retry in [true, false] {
+        let unread = || {
+            let why = "not read".to_owned();
+            Err(KeysUnread { why, retry })
+        };
+        let no = finish_before_record(&state, &gamma(), &unread, now).expect_err("not judged");
+        assert_eq!((no.code, no.retry), ("tenant_chain_unjudged", retry));
+    }
+    let keys = state.tenants().keyring()["gamma"].keys().unwrap();
+    let own = || Ok(keys.checkpoint_keys.clone());
+    finish_before_record(&state, &gamma(), &own, now).expect("judged under its keys");
+}
+
+/// A confirmed reuse of a retired name whose old chain's import cannot be read now is refused
+/// for that directory only, with a code and a text that say the next tenants reload tries
+/// again; that one, with the import readable, serves the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reuse_whose_import_cannot_be_read_is_done_by_a_later_reload() {
+    let (mut f, state, _) = gamma_served().await;
+    // A checkpoint of its own, which proves its key at the reuse.
+    let now = time::OffsetDateTime::now_utc();
+    let audit = state.unscoped_audit();
+    assert!(audit.chain_checkpoint_signed(&gamma(), now).unwrap().seq > 4);
+    let file = f.root.join("tenants/gamma/tenant.toml");
+    let enabled = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, "enabled = false\n").unwrap();
+    reload_tenants(&state).await;
+    let _answer = crate::tenancy::names::retire(
+        axum::extract::State(std::sync::Arc::clone(&state)),
+        axum::extract::Path("gamma".to_owned()),
+        axum::Extension(crate::operators::AdminIdentity::legacy()),
+        crate::routes::extract::Body(axum::body::Bytes::from_static(
+            br#"{"reason": "the contract ended"}"#,
+        )),
+    )
+    .await
+    .expect("the retire");
+    drop(state);
+    std::fs::write(&file, enabled).unwrap();
+    let last_error = |s: &AppState| s.tenants().others().entries["gamma"].last_error.clone();
+    let state = tokio::task::block_in_place(|| f.start()).unwrap();
+    let why = last_error(&state).expect("a retired name");
+    drop(state);
+    let at = why.find("confirm = \"").expect(&why) + "confirm = \"".len();
+    let reuse = crate::config::ReuseName {
+        name: "gamma".into(),
+        confirm: why[at..at + 64].to_owned(),
+    };
+    f.config.tenancy.as_mut().unwrap().reuse_names = vec![reuse];
+    let state = std::sync::Arc::new(tokio::task::block_in_place(|| f.start()).unwrap());
+    let c = rusqlite::Connection::open(f.db()).unwrap();
+    let sql = "SELECT record_json FROM tenant_audit WHERE tenant = 'gamma' AND seq = 5";
+    let record: String = c.query_row(sql, [], |r| r.get(0)).unwrap();
+    let (code, table, spoil) = SPOILED[2];
+    with_triggers_off(&f.db(), table, spoil);
+    let rows = chain_rows(&f, "gamma");
+    reload_tenants(&state).await;
+    let why = last_error(&state).expect("its import cannot be read");
+    assert!(why.contains(code), "{why}");
+    assert!(why.contains("the next tenants reload tries again"), "{why}");
+    assert_eq!(chain_rows(&f, "gamma"), rows, "nothing is written in it");
+    assert!(state.tenants().routable(&gamma()).is_none());
+    let quoted = record.replace('\'', "''");
+    let back = format!(
+        "UPDATE tenant_audit SET record_json = '{quoted}' WHERE tenant = 'gamma' AND seq = 5"
+    );
+    with_triggers_off(&f.db(), table, &back);
+    reload_tenants(&state).await;
+    assert_eq!(last_error(&state), None);
+    still_served(&state, "the import reads again");
+}
+
+/// A retire that cannot judge the import because the tenant's key file is broken is refused
+/// for good: the same request does no better.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_with_a_broken_key_file_is_not_to_be_tried_again() {
+    let (f, state, _) = gamma_served().await;
+    prune_gamma(&state, true);
+    let file = f.root.join("tenants/gamma/tenant.toml");
+    std::fs::write(file, "enabled = false\n").unwrap();
+    reload_tenants(&state).await;
+    std::fs::write(f.root.join("keys/gamma/signing.pem"), "no key").unwrap();
+    let rows = chain_rows(&f, "gamma");
+    let refused = crate::tenancy::names::retire(
+        axum::extract::State(std::sync::Arc::clone(&state)),
+        axum::extract::Path("gamma".to_owned()),
+        axum::Extension(crate::operators::AdminIdentity::legacy()),
+        crate::routes::extract::Body(axum::body::Bytes::from_static(
+            br#"{"reason": "the contract ended"}"#,
+        )),
+    )
+    .await
+    .expect_err("nothing vouches for the import");
+    assert_eq!(refused.status.as_u16(), 500, "{refused:?}");
+    assert_eq!(chain_rows(&f, "gamma"), rows);
+}
+
+/// An import record that was pruned is vouched for by the prune's anchor, so by the key that
+/// signed it. A keys reload that leaves that key out is refused and changes nothing, also with
+/// the flags that drop a key; the tenant is retired only while its files hold the key; and a
+/// start with files that lack it holds the tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pruned_import_record_needs_the_key_that_signed_its_anchor() {
+    let (f, state, _) = gamma_served().await;
+    let audit = std::sync::Arc::clone(state.unscoped_audit());
+    prune_gamma(&state, true);
+    let old = std::fs::read_to_string(f.root.join("keys/gamma/signing.pem")).unwrap();
+    reload_tenants(&state).await;
+    assert_eq!(held(&state), None, "the anchor covers the record");
+
+    // The old key left out, whatever flag is sent.
+    rotate_gammas_key(&f);
+    let previous = f.root.join("keys/gamma/previous/old.pem");
+    std::fs::remove_file(&previous).unwrap();
+    let signer = audit.chain_signer_kid(&gamma());
+    for flags in [false, true] {
+        anchors_key_refused(&state, flags).await;
+        assert_eq!(audit.chain_signer_kid(&gamma()), signer);
+    }
+    // Kept among the retired keys, it is no hindrance.
+    std::fs::write(&previous, &old).unwrap();
+    reload_gammas_keys(&state).await.expect("the key is kept");
+    assert_eq!(held(&state), None);
+
+    // A start with files that lack it: nothing shows that the record was pruned.
+    std::fs::remove_file(&previous).unwrap();
+    drop((audit, state));
+    let state = std::sync::Arc::new(tokio::task::block_in_place(|| f.start()).unwrap());
+    not_served(&state, "tenant_import_mismatch", "a start");
+
+    // A retire asks the same.
+    let file = f.root.join("tenants/gamma").join("tenant.toml");
+    std::fs::write(file, "enabled = false\n").unwrap();
+    reload_tenants(&state).await;
+    let retire = || {
+        crate::tenancy::names::retire(
+            axum::extract::State(std::sync::Arc::clone(&state)),
+            axum::extract::Path("gamma".to_owned()),
+            axum::Extension(crate::operators::AdminIdentity::legacy()),
+            crate::routes::extract::Body(axum::body::Bytes::from_static(
+                br#"{"reason": "the contract ended"}"#,
+            )),
+        )
+    };
+    let rows = chain_rows(&f, "gamma");
+    let refused = retire().await.expect_err("nothing vouches for the import");
+    assert_eq!(refused.stable_code(), "admin_action_not_audited");
+    assert_eq!(chain_rows(&f, "gamma"), rows);
+    std::fs::write(&previous, &old).unwrap();
+    let retired = retire().await.expect("the key is back").0;
+    assert_eq!(retired["state"], "retired", "{retired}");
 }
 
 /// While a takeover holds its records back, the step that writes an import's records before
@@ -1692,7 +2817,15 @@ fn no_import_record_is_written_while_a_takeover_holds() {
     imported_by_hand(&f, &source, |_| {});
     let state = f.start().unwrap();
     let before = || {
-        crate::tenancy::imports::finish_before_record(&state, &gamma(), state.now());
+        assert_eq!(
+            crate::tenancy::imports::finish_before_record(
+                &state,
+                &gamma(),
+                &|| unreachable!("the keys are not asked for"),
+                state.now()
+            ),
+            Ok(())
+        );
         import_records(&**state.unscoped_audit())
     };
     let takeover = crate::cluster::Scope::Takeover {

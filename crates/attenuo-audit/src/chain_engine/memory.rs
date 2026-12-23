@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::{
     append_batch, append_in, owed_in, prune_commit, prune_prepare, prune_sign, sign_target,
-    store_signed, ChainTx, CheckpointTx, PruneStart, PruneTx,
+    store_signed, Bound, ChainTx, CheckpointTx, Item, PruneStart, PruneTx,
 };
 use crate::checkpoint::{Anchor, Checkpoint};
 use crate::error::AuditError;
@@ -197,12 +197,17 @@ impl MemoryChain {
         }
         let chain = std::cell::RefCell::new(self);
         append_batch(
-            records,
+            records.into_iter().map(Item::from).collect(),
             slack,
             |records, slack| {
                 let mut chain = chain.borrow_mut();
                 let mut tx = chain.clone();
-                let appended = append_in(&mut tx, records, (every > 0).then_some(every), slack)?;
+                let appended = append_in(
+                    &mut tx,
+                    records,
+                    (every > 0).then_some(every),
+                    Bound::of(slack),
+                )?;
                 **chain = tx;
                 if appended.owes {
                     let _ = chain.sign_pass(every, signer, None);
@@ -314,7 +319,7 @@ mod format_gate_tests {
     use time::OffsetDateTime;
 
     use super::*;
-    use crate::chain_engine::append_in;
+    use crate::chain_engine::{append_in, Bound, Item};
 
     fn plain(i: u128) -> DecisionRecord {
         let chain = attenuo_core::DelegationChain {
@@ -373,9 +378,9 @@ mod format_gate_tests {
     #[test]
     fn a_v2_member_is_refused_below_reader_version_2() {
         for v2 in [with_tenancy(10), with_access(10)] {
-            let batch = vec![plain(1), v2.clone(), plain(2)];
+            let batch = [plain(1), v2.clone(), plain(2)].map(Item::from).to_vec();
             let mut chain = MemoryChain::default();
-            let (err, back) = match append_in(&mut chain, batch.clone(), None, false) {
+            let (err, back) = match append_in(&mut chain, batch.clone(), None, Bound::Ordinary) {
                 Err(failure) => failure,
                 Ok(_) => panic!("a format 2 record was appended below reader version 2"),
             };
@@ -393,7 +398,7 @@ mod format_gate_tests {
             assert!(chain.entries.is_empty());
 
             chain.min_reader_version = Some(2);
-            let appended = append_in(&mut chain, batch.clone(), None, false).unwrap();
+            let appended = append_in(&mut chain, batch.clone(), None, Bound::Ordinary).unwrap();
             assert_eq!(appended.entries.len(), 3);
             assert_eq!(appended.entries[1].record, v2);
         }
@@ -425,7 +430,13 @@ mod format_gate_tests {
             }
         }
         let mut tx = NoGate(MemoryChain::default());
-        let appended = append_in(&mut tx, vec![plain(1), plain(2)], Some(10), false).unwrap();
+        let appended = append_in(
+            &mut tx,
+            [plain(1), plain(2)].map(Item::from).to_vec(),
+            Some(10),
+            Bound::Ordinary,
+        )
+        .unwrap();
         assert_eq!(appended.head, 2);
     }
 }

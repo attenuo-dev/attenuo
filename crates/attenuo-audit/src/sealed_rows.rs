@@ -11,17 +11,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use attenuo_core::{LeaseId, TenantId};
 
 use crate::error::{AuditError, SealingFault};
 use crate::lease::{LeaseRow, LeaseSelector, LeaseSubtree, SelectorRevocation};
-use crate::seal::TagField;
+use crate::seal::{Cell, TagField};
 use crate::sqlite::OutboxNotice;
 use crate::value_seal::{
-    LeaseUser, LeaseUserCells, ReadySealer, TenantSealer, ValueReader, ValueSealing, ValueWriter,
-    REASON_KEY_UNAVAILABLE,
+    LeaseUser, LeaseUserCells, ReadySealer, TenantSealer, ValueReader, ValueSealing, ValueTag,
+    ValueWriter, REASON_KEY_UNAVAILABLE,
 };
 
 /// The sealing a store was given, or none: every value is then clear, as without customer
@@ -345,8 +346,9 @@ impl<'a, P: FnMut(bool) -> Result<Ready, AuditError>> Reason<'a, P> {
     }
 
     /// Run `op`, one whole transaction that stores the reason, with no lock held and no
-    /// transaction open. When a key it seals with was dropped it has rolled back and runs
-    /// again, once with keys got ready again, then without the reason.
+    /// transaction open. When a key the reason is sealed with was dropped it has rolled back and
+    /// runs again, once with keys got ready again, then without the reason. Any other fault is
+    /// the caller's, that of a key for the audit record `op` writes among them.
     pub(crate) fn run<R>(
         &mut self,
         mut op: impl FnMut(&StoredReason<'_>) -> Result<R, AuditError>,
@@ -359,7 +361,7 @@ impl<'a, P: FnMut(bool) -> Result<Ready, AuditError>> Reason<'a, P> {
                 break;
             };
             match op(&StoredReason(Some((ready.writer(), self.text)))) {
-                Err(e @ AuditError::Sealing { .. }) => {
+                Err(e @ AuditError::Sealing { .. }) if ready.refused() => {
                     self.ready = if key_unavailable(&e) && !last {
                         or_left_out((self.prepare)(true))
                     } else {
@@ -514,7 +516,34 @@ pub(crate) fn with_user(
 #[derive(Clone)]
 pub(crate) struct Ready {
     tenant: TenantId,
-    sealer: Option<Arc<dyn ReadySealer>>,
+    sealer: Option<Arc<Watched>>,
+}
+
+/// A [`ReadySealer`] that remembers whether it refused a use. The transaction of a write can
+/// seal its audit record as well, with keys of the log's own ([`crate::record_seal`]), and an
+/// error of those must not be taken for one of these.
+struct Watched {
+    sealer: Arc<dyn ReadySealer>,
+    refused: AtomicBool,
+}
+
+impl Watched {
+    fn seen<R>(&self, done: Result<R, AuditError>) -> Result<R, AuditError> {
+        if done.is_err() {
+            self.refused.store(true, Ordering::Relaxed);
+        }
+        done
+    }
+}
+
+impl ReadySealer for Watched {
+    fn seal(&self, cell: &Cell<'_>, plain: &[u8]) -> Result<String, AuditError> {
+        self.seen(self.sealer.seal(cell, plain))
+    }
+
+    fn tag(&self, field: TagField, value: &str) -> Result<ValueTag, AuditError> {
+        self.seen(self.sealer.tag(field, value))
+    }
 }
 
 impl Ready {
@@ -526,12 +555,27 @@ impl Ready {
     ) -> Result<Self, AuditError> {
         Ok(Self {
             tenant: tenant.clone(),
-            sealer: sealer.map(|s| s.prepare()).transpose()?,
+            sealer: sealer
+                .map(|s| {
+                    Ok::<_, AuditError>(Arc::new(Watched {
+                        sealer: s.prepare()?,
+                        refused: AtomicBool::new(false),
+                    }))
+                })
+                .transpose()?,
         })
     }
 
     pub(crate) fn writer(&self) -> ValueWriter<'_> {
-        ValueWriter::new(self.tenant.as_str(), self.sealer.as_deref())
+        let sealer = self.sealer.as_deref().map(|s| s as &dyn ReadySealer);
+        ValueWriter::new(self.tenant.as_str(), sealer)
+    }
+
+    /// Whether a value could not be sealed or tagged since this was last asked.
+    fn refused(&self) -> bool {
+        self.sealer
+            .as_ref()
+            .is_some_and(|s| s.refused.swap(false, Ordering::Relaxed))
     }
 }
 
@@ -548,15 +592,15 @@ pub(crate) fn key_unavailable(e: &AuditError) -> bool {
 
 /// Run `op`, a whole transaction, with the keys `prepare` gets ready. When a key it seals with
 /// was dropped since, or is at its limit of encryptions, `op` has rolled back: the keys are
-/// got ready again and it runs once more, once. `op` must not open or look up anything itself,
-/// so that an outage found there is not taken for a dropped key.
+/// got ready again and it runs once more, once. An error of anything else `op` does is the
+/// caller's.
 pub(crate) fn with_ready<R>(
     mut prepare: impl FnMut() -> Result<Ready, AuditError>,
     mut op: impl FnMut(&ValueWriter<'_>) -> Result<R, AuditError>,
 ) -> Result<R, AuditError> {
     let ready = prepare()?;
     match op(&ready.writer()) {
-        Err(e) if ready.sealer.is_some() && key_unavailable(&e) => op(&prepare()?.writer()),
+        Err(e) if ready.refused() && key_unavailable(&e) => op(&prepare()?.writer()),
         done => done,
     }
 }

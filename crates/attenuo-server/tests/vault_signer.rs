@@ -2027,10 +2027,13 @@ fn startup_refuses_what_it_cannot_serve() {
     drop(probe);
 
     // Nothing listening.
-    let gone = FakeVault::start(MOUNT, KEY);
-    let opts = Opts::of(&gone);
-    let token = gone.token();
-    drop(gone);
+    let vault = FakeVault::start(MOUNT, KEY);
+    let closed = attenuo_proxy::testing::refused_addr();
+    let opts = Opts {
+        address: closed.url(""),
+        ..Opts::of(&vault)
+    };
+    let token = vault.token();
     let dir = tempfile::tempdir().unwrap();
     write_secret(&dir.path().join("vault-token"), &token);
     let path = write_config(dir.path(), &fake_vault::random_token(), &opts);
