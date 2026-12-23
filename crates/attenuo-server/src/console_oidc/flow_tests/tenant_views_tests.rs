@@ -111,12 +111,16 @@ async fn start_with(alpha_token: &str, scim: Option<crate::config::ConsoleScimSe
         egress_allow: vec!["mcp.example.com".into()],
         ..crate::config::TenancySection::default()
     });
-    let platform = if cfg.admin_ui.scim.is_some() {
-        AppState::from_config_accepting_scim_for_tests(&cfg, clock.clone())
-    } else {
-        AppState::from_config_with_clock(&cfg, clock.clone())
-    };
-    let state = Arc::new(platform.unwrap().with_tenancy_for_tests(&with).unwrap());
+    let state = Arc::new(
+        AppState::without_store_rules_for_tests(
+            &cfg,
+            clock.clone(),
+            crate::state::Storage::Sqlite(None),
+        )
+        .unwrap()
+        .with_tenancy_for_tests(&with)
+        .unwrap(),
+    );
     let oidc = state.console_oidc().expect("sign-in is on").clone();
     let console = spawn_router_on(listener, crate::admin_ui::router(state.clone(), &cfg))
         .await

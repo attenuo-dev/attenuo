@@ -134,6 +134,12 @@ const TABLES: &[(&str, &str)] = &[
         "INSERT INTO encryption_forget (tenant, generation) VALUES ('{t}', 1) \
          ON CONFLICT (tenant) DO NOTHING",
     ),
+    (
+        "delegated_keys",
+        "INSERT INTO delegated_keys (tenant, kid, node, certified_by, not_before, not_after, \
+         verify_until, certificate, created_at) VALUES ('{t}', '{k}', 'n', 'a', 0, 1, 1, \
+         '{{}}', '2030-01-01T00:00:00Z')",
+    ),
 ];
 
 /// The tables the runtime role may not delete from (no grant): a delete there is refused
@@ -143,14 +149,20 @@ const NO_DELETE: &[&str] = &[
     "encryption_keys",
     "encryption_state",
     "encryption_forget",
+    "delegated_keys",
 ];
 
 /// The tables keyed by the tenant alone: a tenant's second row is its first one.
 const ONE_ROW_A_TENANT: &[&str] = &["lease_prune_state", "encryption_state", "encryption_forget"];
 
-/// The tables whose `tenant` the runtime role has no grant to change (schema 21): a move to
-/// another tenant is refused for that, before any policy or trigger is asked.
-const TENANT_KEPT_BY_GRANT: &[&str] = &["encryption_keys", "encryption_state", "encryption_forget"];
+/// The tables whose `tenant` the runtime role has no grant to change (those since schema 21): a
+/// move to another tenant is refused for that, before any policy or trigger is asked.
+const TENANT_KEPT_BY_GRANT: &[&str] = &[
+    "encryption_keys",
+    "encryption_state",
+    "encryption_forget",
+    "delegated_keys",
+];
 
 /// The tables whose guard trigger refuses a row moved to another tenant before the policy is
 /// checked (a `BEFORE` trigger runs first): the move is refused, by the trigger.
@@ -294,12 +306,14 @@ fn all_rows(schema: &Schema, table: &str) -> i64 {
 
 /// The statement every table takes to change its rows: `run_spans` has no `UPDATE` grant (a
 /// trigger refuses it too), so a delete stands in for it there; the tables of the customer-held
-/// keys have an `UPDATE` grant on some columns only, so one of those is written there.
+/// keys and of the delegated ones have an `UPDATE` grant on some columns only, so one of those
+/// is written there.
 fn update_all(table: &str, filter: &str) -> String {
     let column = match table {
         "run_spans" => return format!("DELETE FROM {table} WHERE {filter}"),
         "encryption_keys" => "state",
         "encryption_state" => "values_sealed_at",
+        "delegated_keys" => "withdrawn_at",
         // A forget marker moves up by exactly one.
         "encryption_forget" => {
             return format!("UPDATE {table} SET generation = generation + 1 WHERE {filter}")

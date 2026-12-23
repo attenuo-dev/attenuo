@@ -41,6 +41,7 @@ const NAME_TABLES: &[(&str, Option<&str>)] = &[
     ("policy.catalog.*", Some("<tool>")),
     ("tenancy.vault.tenants", Some("<tenant>")),
     ("tenancy.overrides", Some("<tenant>")),
+    ("tenancy.imports", Some("<tenant>")),
     ("policy.catalog.*.*.inputs", None),
     ("policy.user_attributes", None),
     ("telemetry.resource_attributes", None),
@@ -403,6 +404,9 @@ max_live_leases = 2000
 max_pending_approvals = 50
 max_policy_bytes = 65536
 max_sessions = 500
+
+[tenancy.imports.gamma]
+marker = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
 [tenancy.vault]
 key_prefix = "tenant-"

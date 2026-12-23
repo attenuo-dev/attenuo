@@ -21,9 +21,9 @@ use crate::audit::{log, signed, sql};
 use crate::cluster::Bare;
 use crate::common::sealed::{
     a_failed_commit_of_a_sealed_record_is_told_apart,
-    a_record_that_cannot_be_sealed_is_not_written, acme, chains_link_under_load, encrypted,
-    records_are_sealed_after_their_keys, revocation, sealing_of, stamped,
-    the_key_records_of_a_chain_are_read_back, Sealed, PLAIN, SLACK,
+    a_record_that_cannot_be_sealed_is_not_written, acme, an_entry_gives_its_record,
+    chains_link_under_load, encrypted, records_are_sealed_after_their_keys, revocation, sealing_of,
+    stamped, the_key_records_of_a_chain_are_read_back, Sealed, PLAIN, SLACK,
 };
 use crate::common::searching::{
     a_sealed_chain_is_searched_as_a_clear_one, a_search_without_its_keys_fails,
@@ -103,6 +103,16 @@ fn a_search_fails_without_its_keys() {
 }
 
 #[test]
+fn a_sealed_entry_gives_its_record() {
+    // With one connection, which must be free while the entry is opened.
+    let Some(schema) = ready("a_sealed_entry_gives_its_record") else {
+        return;
+    };
+    raise_gate(&schema);
+    an_entry_gives_its_record(&sealed(&schema, one_connection(&schema)));
+}
+
+#[test]
 fn key_records_are_read_back() {
     check("key_records_are_read_back", |_, s| {
         the_key_records_of_a_chain_are_read_back(s)
@@ -133,11 +143,7 @@ fn one_connection_and_a_share_of_one_are_enough() {
         return;
     };
     raise_gate(&schema);
-    let mut config = schema.config.clone();
-    config.pool_size = 1;
-    let log = PostgresAudit::open(&config, &schema.fence)
-        .unwrap()
-        .with_drain_interval(StdDuration::from_secs(3600));
+    let log = one_connection(&schema);
     log.chain_shares().set(&acme(), 1);
     let s = sealed(&schema, log);
     for t in encrypted() {
@@ -146,6 +152,15 @@ fn one_connection_and_a_share_of_one_are_enough() {
         assert_eq!(s.entries(&t).len(), 4, "{t}");
         s.verifies(&t);
     }
+}
+
+/// A log over `schema` with one connection for all it does.
+fn one_connection(schema: &Schema) -> PostgresAudit {
+    let mut config = schema.config.clone();
+    config.pool_size = 1;
+    PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(StdDuration::from_secs(3600))
 }
 
 fn is_unavailable(e: &AuditError) -> bool {

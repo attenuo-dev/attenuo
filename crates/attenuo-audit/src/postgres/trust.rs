@@ -2323,15 +2323,16 @@ mod tests {
         ("postgres/privileges.rs", "tenant_audit_anchors(shipped_at)"),
         ("postgres/mod.rs", "tenant_checkpoints"),
         ("postgres/mod.rs", "tenant_audit_anchors"),
-        // `attenuo store import` refuses a target that holds rows of a tenant's chain: the
-        // names of those tables (`CHAIN_TABLES`), and their emptiness check (`NON_EMPTY`).
-        ("postgres/import.rs", "tenant_checkpoints"),
-        ("postgres/import.rs", "tenant_audit_anchors"),
-        // `attenuo store import`: the table names of its specs, the copy's inserts, the check
-        // that the target is empty, and the one trigger it turns off and on again (and checks
-        // on). It reads the rows back for its verify through `rows_for_verify`.
-        ("postgres/import.rs", "checkpoints"),
-        ("postgres/import.rs", "audit_anchors"),
+        // The tables a copy reads and writes, by name: the specs of `attenuo store import` and
+        // `attenuo tenant import`, and the tables of a tenant's chain (`CHAIN_TABLES`). They
+        // read no row.
+        ("store_copy.rs", "checkpoints"),
+        ("store_copy.rs", "audit_anchors"),
+        ("store_copy.rs", "tenant_checkpoints"),
+        ("store_copy.rs", "tenant_audit_anchors"),
+        // `attenuo store import`: the copy's inserts, the check that the target is empty
+        // (`NON_EMPTY`), and the one trigger it turns off and on again (and checks on). It
+        // reads the rows back for its verify through `rows_for_verify`.
         (
             "postgres/import.rs",
             "INSERT INTO checkpoints (seq, head_hash, at, kid, signature) SELECT * FROM \
@@ -2436,12 +2437,15 @@ mod tests {
             "postgres/enable.rs",
             "SELECT max(through_seq) FROM tenant_audit_anchors WHERE tenant = 'platform'",
         ),
-        // The enable command's hash walk of the default chain starts at the newest anchor's
-        // seq and hash, as `attenuo audit verify` does without keys; the signed verify is the
-        // server's.
+        // The enable command's hash walk of the default chain starts at the anchor
+        // `trusted_anchor` gives without keys. When the first rows after it are missing, this
+        // tells a prune that did not finish from a broken chain: either way the command
+        // refuses, so an anchor taken here at its word lets nothing pass.
         (
             "postgres/enable.rs",
-            "SELECT through_seq, through_hash FROM audit_anchors ORDER BY through_seq DESC LIMIT 1",
+            "SELECT (SELECT min(a.through_seq) FROM audit_anchors a WHERE a.state = 'deleting' \
+             AND x.low > $1 AND a.through_seq >= x.low - 1) \
+             FROM (SELECT min(seq) AS low FROM audit WHERE seq >= $1) x",
         ),
         // The import of a tenant's chain (schema 19), as the owner: whether the tenant holds
         // a chain already, the imported anchors written as they were stored (`done`, in

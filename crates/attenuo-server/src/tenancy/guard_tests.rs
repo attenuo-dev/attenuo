@@ -1554,10 +1554,10 @@ async fn a_tenant_policy_file_that_grows_during_its_reload_is_too_large() {
 }
 
 /// A start with tenancy on goes through `TenancyAtStart::prepare`, which loads the guard and
-/// checks each tenant with it, and `AppState::install_tenancy`, which builds the default
-/// tenant's engine with the tenancy bounds and puts the guard in force: the one start path
-/// calls both, guarded by the tenancy switch alone, and neither is test-only. So no start has
-/// tenancy on without the guard, the reservation of its ids and the size bound.
+/// checks each tenant with it and builds the default tenant's engine with the tenancy bounds,
+/// and `AppState::install_tenancy`, which puts both in force: the one start path calls both,
+/// guarded by the tenancy switch alone, and neither is test-only. So no start has tenancy on
+/// without the guard, the reservation of its ids and the size bound.
 /// `a_real_start_with_a_guard_file_has_the_guard_in_force` runs that path.
 #[test]
 fn a_start_with_tenancy_installs_the_platform_policy() {
@@ -1580,7 +1580,7 @@ fn a_start_with_tenancy_installs_the_platform_policy() {
         "let at_start = match crate::tenancy::Tenancy::from_config(config)? {\n            \
          Some(tenancy) => Some(TenancyAtStart::prepare(",
         "match at_start {\n            \
-         Some(at_start) => state.install_tenancy(config, at_start),\n            \
+         Some(at_start) => state.install_tenancy(at_start),\n            \
          None => Ok(state),\n        }",
     ] {
         assert!(start.contains(step), "start: {step}");
@@ -1592,15 +1592,15 @@ fn a_start_with_tenancy_installs_the_platform_policy() {
     for step in [
         "crate::tenancy::guard::load_at_start(&tenancy, now)?",
         ".scan(now, guard.guard.clone())",
+        "max_bytes: Some(tenancy.caps().max_policy_bytes)",
+        "guard: guard.guard.clone()",
+        "reserve_platform_ids: true",
+        "build_engine_for(config, crate::tenant::DEFAULT_TENANT, &bounds)",
     ] {
         assert!(prepare.contains(step), "prepare: {step}");
     }
     let install = body_of(code, "    pub(crate) fn install_tenancy(");
     for step in [
-        "max_bytes: Some(tenancy.caps().max_policy_bytes)",
-        "guard: guard.guard.clone()",
-        "reserve_platform_ids: true",
-        "build_engine_for(config, crate::tenant::DEFAULT_TENANT, &bounds)",
         ".swap(Arc::new(engine), &changing)",
         ".replace_guard(&changing, Arc::new(guard))",
     ] {
@@ -1609,12 +1609,61 @@ fn a_start_with_tenancy_installs_the_platform_policy() {
     // The test constructor goes through the same functions.
     let tests = body_of(code, "    pub(crate) fn with_tenancy_for_tests(");
     assert!(tests.contains("TenancyAtStart::prepare("));
-    assert!(tests.contains("self.install_tenancy(config, at_start)"));
+    assert!(tests.contains("self.install_tenancy(at_start)"));
     // And the guard's load at start is not test-only either.
     let guard = include_str!("guard.rs");
     let at = guard.find("pub(crate) fn load_at_start(").unwrap();
     let attrs = &guard[guard[..at].rfind("\n\n").unwrap()..at];
     assert!(!attrs.contains("cfg"), "{attrs}");
+}
+
+/// Only the tests' own constructors build a state without the store's tenancy rules, or accept
+/// `[tenancy] enabled = true`: every other start is the shipped one.
+#[test]
+fn only_the_tests_constructors_start_without_the_store_rules() {
+    let src = include_str!("../state.rs");
+    let code = &src[..src.find("\n#[cfg(test)]\nmod ").unwrap()];
+    let mut starts = std::collections::BTreeMap::<&str, std::collections::BTreeSet<&str>>::new();
+    let mut within = "";
+    for line in code.lines() {
+        let line = line.trim();
+        if line.starts_with("//") {
+            continue;
+        }
+        if let Some((_, rest)) = line.split_once("fn ") {
+            within = rest.split(['(', '<']).next().unwrap();
+        }
+        for (i, _) in line.match_indices("TenancyStart::") {
+            let kind = line[i + "TenancyStart::".len()..]
+                .split(|c: char| !c.is_alphanumeric())
+                .next()
+                .unwrap();
+            starts.entry(kind).or_default().insert(within);
+        }
+    }
+    let expected = [
+        ("Accepted", vec!["from_config_accepting_tenancy_for_tests"]),
+        (
+            "Shipped",
+            vec![
+                "from_config_accepting_scim_for_tests",
+                "from_config_on_postgres_accepting_scim_for_tests",
+                "from_config_on_postgres_with_chain_keys",
+                "from_config_with",
+                "from_config_with_clock",
+            ],
+        ),
+        (
+            "WithoutStoreRules",
+            vec![
+                "from_config_on_postgres_with_chain_keys",
+                "from_config_without_store_rules_for_tests",
+                "without_store_rules_for_tests",
+            ],
+        ),
+    ]
+    .map(|(kind, fns)| (kind, fns.into_iter().collect()));
+    assert_eq!(starts, expected.into_iter().collect());
 }
 
 /// A real start with `[tenancy] guard_policies` has the guard in force and denies what it

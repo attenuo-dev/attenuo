@@ -48,10 +48,10 @@ use crate::chain::ChainRef;
 use crate::chains::ChainImport;
 use crate::checkpoint::{CheckpointKeys, SignedVerifyReport};
 use crate::error::AuditError;
-use crate::postgres::digest::{Digester, TableDigest, Value};
-use crate::postgres::import::{ImportError, TableSpec, AUDIT, TABLES};
 use crate::postgres::PostgresConfig;
 use crate::sqlite::import_source::Source;
+use crate::store_copy::digest::{Digester, TableDigest, Value};
+use crate::store_copy::{ImportError, TableSpec, AUDIT, TABLES};
 
 /// The rows a table of the source may give by default.
 pub const DEFAULT_MAX_ROWS: u64 = 50_000_000;
@@ -175,6 +175,29 @@ pub enum TenantImportReport {
     /// The same source was imported as this tenant already (its marker and digest): nothing
     /// was written.
     Already(Box<TenantImportMarker>),
+}
+
+/// The line a dry run prints in place of the config lines.
+pub const DRY_RUN_PIN_NOTE: &str =
+    "the [tenancy.imports.<TENANT>] lines are known only after the import: its marker holds the \
+     time of the import and the ids of the records to come";
+
+/// The line before the config lines of an import.
+pub const PIN_NOTE: &str =
+    "add these lines to the platform's config on every node before it starts: without them the \
+     tenant is not served";
+
+impl TenantImportReport {
+    /// What the output ends with, for the import into `tenant`: [`PIN_NOTE`] and the exact
+    /// config lines that pin the marker, or [`DRY_RUN_PIN_NOTE`] after a dry run.
+    pub fn pin_lines(&self, tenant: &TenantId) -> Vec<String> {
+        match self {
+            Self::Imported(marker) | Self::Already(marker) => std::iter::once(PIN_NOTE.to_owned())
+                .chain(marker.config_lines(tenant))
+                .collect(),
+            Self::DryRun(_) => vec![DRY_RUN_PIN_NOTE.to_owned()],
+        }
+    }
 }
 
 /// Why the import did not happen.
@@ -668,8 +691,8 @@ fn read_chain(source: &Source, now: OffsetDateTime) -> Result<ChainImport, Tenan
     // What the Postgres store refuses of a row, and records of a later format.
     let head_seq = source.head()?.map_or(source.floor, |(s, _)| s);
     source.rows(&AUDIT, |values| {
-        crate::postgres::import::row_check(&AUDIT, &values, head_seq)?;
-        crate::postgres::import::format_check(&values, source.min_reader_version)
+        crate::store_copy::row_check(&AUDIT, &values, head_seq)?;
+        crate::store_copy::format_check(&values, source.min_reader_version)
     })?;
     let mut entries = Vec::new();
     let mut ids = BTreeSet::new();
@@ -885,7 +908,7 @@ fn digest_copied(
             .collect();
         let cursors = c.spec.name == "audit_export_cursors";
         source.rows_where(c.spec, c.filter, &[], |values| {
-            crate::postgres::import::row_check(c.spec, &values, head_seq)?;
+            crate::store_copy::row_check(c.spec, &values, head_seq)?;
             if cursors {
                 cursor_check(&values, head_seq)?;
             }
@@ -1045,20 +1068,25 @@ impl Prepared {
     }
 
     /// What to answer when the target holds the marker `text` for this tenant: the same
-    /// source imported already, or `tenant_exists`.
+    /// source imported already, under the same keys, or `tenant_exists`. The keys count, since
+    /// the answer ends with the lines that pin the marker found: one that names other keys is
+    /// not this source's.
     pub(crate) fn already(&self, text: &str) -> Result<TenantImportReport, TenantImportError> {
         match TenantImportMarker::parse(text) {
             Ok(m)
                 if m.source_digest == self.marker.source_digest
                     && m.source_head_seq == self.marker.source_head_seq
-                    && m.source_head_hash == self.marker.source_head_hash =>
+                    && m.source_head_hash == self.marker.source_head_hash
+                    && m.source_kids == self.marker.source_kids
+                    && m.source_jwks == self.marker.source_jwks =>
             {
                 Ok(TenantImportReport::Already(Box::new(m)))
             }
             _ => Err(TenantImportError::refused(
                 codes::TENANT_EXISTS,
                 format!(
-                    "the target holds an import marker of another source for tenant {}",
+                    "the target holds an import marker of another source, or one that names \
+                     other keys, for tenant {}",
                     self.tenant
                 ),
             )),

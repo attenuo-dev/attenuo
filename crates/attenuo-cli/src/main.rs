@@ -25,6 +25,7 @@ mod client_key;
 mod compact_cmd;
 mod connect;
 mod dpop_key;
+mod enable_cmd;
 mod health;
 mod init_cmd;
 mod jwt;

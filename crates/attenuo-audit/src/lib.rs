@@ -37,6 +37,7 @@ pub mod chains;
 pub mod checkpoint;
 pub mod console;
 pub mod console_accounts;
+pub mod delegated_keys;
 pub mod enable;
 pub mod error;
 pub mod export;
@@ -65,6 +66,8 @@ pub mod shipped;
 pub mod spans;
 pub mod sqlite;
 pub mod store;
+#[cfg(feature = "postgres")]
+mod store_copy;
 mod strict_json;
 pub mod tenant_import;
 pub mod value_seal;
@@ -106,6 +109,7 @@ pub use console_accounts::{
     ConsoleGroupWithMembers, GroupChange, GroupChanged, GroupCreate, GroupDeleted, GroupProblem,
     JoinSettings, MemberOp, NewAccount, NewGroup, Page, UnknownAccounts, MAX_ACCOUNT_TEXT_BYTES,
 };
+pub use delegated_keys::{DelegatedKeyRow, DelegatedKeysIn};
 pub use enable::{
     complete_enable, AuditTenancy, EnableCommand, EnableCommandError, EnableOutcome, EnablePoint,
     EnableReport, ImportRows, InForceMark, TenancyFacts, TenancyMarker, TenancyProgress,
@@ -156,7 +160,7 @@ pub use postgres::{
     KeyCeiling, LeaderConfig, LeaderLease, LeaderRole, LeaseView, NodeRow, PasswordSource,
     PostgresAudit, PostgresConfig, PostgresLeaseStore, ReplicationMode, ReplicationReport,
     RollbackReference, RollbackVerdict, StandbyState, TlsSetting, DEFAULT_MAX_CLOCK_SKEW,
-    IN_FORCE_CONTEXT, KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
+    IN_FORCE_CONTEXT, IN_FORCE_DIGESTS_MAX, KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
 };
 pub use prune::{
     AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,

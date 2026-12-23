@@ -1163,7 +1163,9 @@ mod tests {
         // its own handles (`stores_of`), for a tenant that has no `TenantState` yet.
         "tenancy/key_reload.rs",
         // The store's tenancy rules at a start and at a takeover: platform code that reads the
-        // store's tenancy state and writes the platform chain, never for a request.
+        // store's tenancy state and writes the platform chain, never for a request. One
+        // function only reads that state for a node's cluster report (`marked_in_force`), also
+        // behind `GET /admin/cluster`, a platform route.
         "tenancy/platform.rs",
         // The platform chain's keys reload (`POST /admin/platform/keys/reload`), a platform
         // route: it reads the keys the platform chain holds and installs new ones in the store.

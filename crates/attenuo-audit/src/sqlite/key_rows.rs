@@ -16,7 +16,7 @@ use crate::key_rows::{sort_rows, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn};
 const COLUMNS: &str = "dek_id, purpose, kek_backend, kek_ref, kek_version, wrapped, commitment, \
     state, claimed_by, claimed_epoch, created_at, retired_at";
 
-fn utc_text(at: OffsetDateTime) -> Result<String, AuditError> {
+pub(super) fn utc_text(at: OffsetDateTime) -> Result<String, AuditError> {
     Ok(at.to_offset(time::UtcOffset::UTC).format(&Rfc3339)?)
 }
 
@@ -56,7 +56,7 @@ fn read_row(r: &Row<'_>) -> Result<KeyRow, AuditError> {
 impl SqliteLeaseStore {
     /// Run `f` in one `IMMEDIATE` transaction under the write gate, committed with
     /// `synchronous=FULL`.
-    fn key_write<R>(
+    pub(super) fn key_write<R>(
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {

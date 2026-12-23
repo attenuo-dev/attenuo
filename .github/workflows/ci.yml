@@ -155,7 +155,7 @@ jobs:
       # `--all-targets` above leaves out: the library and that one example only.
       - run: cargo clippy -p attenuo-server --features testing --lib --example console_tenants --locked -- -D warnings
 
-  # The test, test-postgres, demo, getting-started, policy-tests and console-browser jobs build the same debug dependencies with
+  # The test, test-postgres, test-postgres-conformance, demo, getting-started, policy-tests and console-browser jobs build the same debug dependencies with
   # the same flags, so they share one cache (`shared-key: debug`), written by this job on main.
   test:
     name: test (ubuntu-latest, stable)
@@ -180,17 +180,18 @@ jobs:
       - run: cargo test --workspace --locked --no-run
       - run: cargo test --workspace --locked
 
-  # The store conformance suite (crates/attenuo-audit/tests/conformance) with the Postgres cases
-  # required: ATTENUO_REQUIRE_POSTGRES=1 turns a database the suite cannot reach, or a build
-  # without the `postgres` feature, into a failure, not a skip, so this job cannot pass with the
-  # Postgres cases quietly not run. With the feature the crate's own Postgres tests run too.
+  # The Postgres tests of the three crates but the store conformance suite, which has the job
+  # after this one: the store's own Postgres tests (behind PgBouncer too), a real standby and
+  # promotion, the server on Postgres, and the CLI's store commands. ATTENUO_REQUIRE_POSTGRES=1
+  # turns a database the tests cannot reach into a failure, not a skip.
   test-postgres:
     name: test-postgres
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    # The job took 20 to 27 minutes on main in December 2026 and more on a slow runner; at 30
-    # a run in which every test passed was cut off.
+    # With the conformance suite in this job it took 31 to 43 minutes in December 2026, and at
+    # 50 a run on a slow runner in which every test had passed so far was cut off. Without it
+    # the job takes 17 to 28 minutes.
     timeout-minutes: 50
     services:
       postgres:
@@ -228,7 +229,6 @@ jobs:
           shared-key: debug
           save-if: false
       - run: cargo test -p attenuo-audit --features postgres --locked --no-run
-      - run: cargo test -p attenuo-audit --features postgres --test conformance --locked -- --nocapture
       # PgBouncer in front of the service, one database in transaction mode and one in session
       # mode, for the pooler checks (plan PR 11): a transaction pooler is refused at open, by the
       # backend id check and at the server's start; a session pooler is kept. Run as the
@@ -266,6 +266,13 @@ jobs:
           done
           echo "ATTENUO_TEST_PGBOUNCER_URL=postgres://attenuo@127.0.0.1:6433/attenuo_tx" >> "$GITHUB_ENV"
           echo "ATTENUO_TEST_PGBOUNCER_SESSION_URL=postgres://attenuo@127.0.0.1:6433/attenuo_session" >> "$GITHUB_ENV"
+      # The roles of the cluster, made before the tests of the next step start: those run at
+      # once on a cluster that has just been made, and many of them need the roles. As one
+      # transaction, the way the tests run the script.
+      - name: Create the store's roles
+        run: >-
+          psql -v ON_ERROR_STOP=1 --single-transaction -h localhost -U attenuo -d attenuo_test
+          -f crates/attenuo-audit/src/postgres/roles.sql
       - run: cargo test -p attenuo-audit --features postgres --test postgres --locked
       # Sizes of the messages a Postgres store signs; needs no database.
       - run: cargo test -p attenuo-audit --features postgres --test signed_message_sizes --locked
@@ -296,6 +303,50 @@ jobs:
       # (plan PR 9), and the CLI's unit tests with the feature.
       - run: cargo test -p attenuo-cli --features postgres --test store --locked
       - run: cargo test -p attenuo-cli --features postgres --bin attenuo --locked
+
+  # The store conformance suite (crates/attenuo-audit/tests/conformance) with the Postgres cases
+  # required: ATTENUO_REQUIRE_POSTGRES=1 turns a database the suite cannot reach, or a build
+  # without the `postgres` feature, into a failure, not a skip, so this job cannot pass with the
+  # Postgres cases quietly not run. A job of its own beside `test-postgres`: it is the longest
+  # single step (14 to 23 minutes in December 2026, by the runner), and the two jobs together
+  # end when the longer one does. It needs the database only, no PgBouncer.
+  test-postgres-conformance:
+    name: test-postgres (conformance)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73 # 17-alpine
+        env:
+          # A throwaway database that lives only as long as this job.
+          POSTGRES_USER: attenuo
+          POSTGRES_PASSWORD: attenuo-ci
+          POSTGRES_DB: attenuo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U attenuo -d attenuo_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      ATTENUO_REQUIRE_POSTGRES: "1"
+      # As in `test-postgres`: no password in the URL, it comes from the environment.
+      ATTENUO_TEST_POSTGRES_URL: postgres://attenuo@localhost:5432/attenuo_test
+      PGPASSWORD: attenuo-ci
+      # The service is made for this job only, so the suite's stores may run as the runtime role.
+      ATTENUO_TEST_POSTGRES_THROWAWAY: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: debug
+          save-if: false
+      - run: cargo test -p attenuo-audit --features postgres --test conformance --locked --no-run
+      - run: cargo test -p attenuo-audit --features postgres --test conformance --locked -- --nocapture
 
   # The same tests on macOS (SDK and CLI users run it), weekly and on manual dispatch only. It
   # needs no other job and no job needs it, so a queued-out or red macOS run never hides or
@@ -743,7 +794,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [changes, fmt, clippy, test, test-postgres, msrv, deny, audit, demo, getting-started, compose, docker-quickstart, install-script, helm-chart, console-browser, policy-tests, fuzz-check, fuzz-build, lean, seal-vectors, docs]
+    needs: [changes, fmt, clippy, test, test-postgres, test-postgres-conformance, msrv, deny, audit, demo, getting-started, compose, docker-quickstart, install-script, helm-chart, console-browser, policy-tests, fuzz-check, fuzz-build, lean, seal-vectors, docs]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

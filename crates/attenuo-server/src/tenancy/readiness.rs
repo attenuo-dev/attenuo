@@ -6,7 +6,8 @@
 //! default tenant's: a public probe per tenant would let one tenant watch another's receivers
 //! fail. So a tenant's readiness is behind its admin gate, and the answer names no other
 //! tenant. One tenant that is not ready never makes the node unready: `/readyz` does not read
-//! any of this.
+//! any of this. The platform chain is no tenant's: with tenancy on, `/readyz` shows it as
+//! `checks.platform_chain` ([`platform_chain`]).
 //!
 //! **The checks.** Each is `ok`, `degraded`, `held`, `nokey` or `off` (and `chain` may be
 //! `not_read`):
@@ -52,6 +53,7 @@ use serde_json::{json, Value};
 
 use crate::state::AppState;
 use crate::tenancy::keys::KeyLoadError;
+use crate::tenancy::platform::ChainTrouble;
 use crate::tenant::TenantCtx;
 
 /// What one check of a tenant's readiness found.
@@ -273,7 +275,8 @@ pub(crate) async fn read_head(
             tenant = %name,
             error = %error,
             left_out,
-            "a tenant's readiness: its audit chain's head cannot be read"
+            "readiness: the head of the tenant's audit chain (`platform`: the platform chain) \
+             cannot be read"
         );
     }
     outcome
@@ -320,6 +323,66 @@ fn start_read(
             })
             .await;
     }));
+}
+
+/// What `/readyz` says of the platform chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlatformCheck {
+    /// The node holds the chain's key; a leader also read its head within
+    /// [`HEAD_READ_TIMEOUT`].
+    Ok,
+    /// A node that does not lead started while the store was pending and has read no platform
+    /// key yet, or a leader's takeover is not done: nothing failed.
+    Pending,
+    /// The leader's read of the chain's head failed, or did not answer in time.
+    Error,
+    /// The node could not take the chain at its last try.
+    Trouble(ChainTrouble),
+}
+
+impl PlatformCheck {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Pending => "pending",
+            Self::Error => "error",
+            Self::Trouble(t) => t.as_str(),
+        }
+    }
+
+    /// Whether the node is ready for all this check says. `pending` is: a standby waits like
+    /// that until the first leader has written the enable records, so a rolling restart must
+    /// not stop on it.
+    pub(crate) fn ready(self) -> bool {
+        matches!(self, Self::Ok | Self::Pending)
+    }
+}
+
+/// `/readyz`'s `checks.platform_chain`; `None` without tenancy, where the check is absent. A
+/// node that `leads` also reads the chain's head, bounded as a tenant's is ([`read_head`]); a
+/// standby reads nothing of the store.
+pub(crate) async fn platform_chain(state: &Arc<AppState>, leads: bool) -> Option<PlatformCheck> {
+    if !state.platform_records_required() {
+        return None;
+    }
+    let chain = state.platform_chain();
+    if let Some(trouble) = chain.trouble() {
+        return Some(PlatformCheck::Trouble(trouble));
+    }
+    if !chain.holds_key() {
+        return Some(PlatformCheck::Pending);
+    }
+    if !leads {
+        return Some(PlatformCheck::Ok);
+    }
+    let Some(audit) = crate::routes::platform_chain::to_read(state) else {
+        return Some(PlatformCheck::Pending);
+    };
+    let head = read_head(state, attenuo_core::tenant::PLATFORM, audit).await;
+    Some(match head {
+        HeadRead::Answered => PlatformCheck::Ok,
+        _ => PlatformCheck::Error,
+    })
 }
 
 /// The readiness of the tenant `name` (not the default) from what the server holds in memory,
