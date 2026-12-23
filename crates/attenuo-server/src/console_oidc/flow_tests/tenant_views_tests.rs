@@ -99,10 +99,14 @@ async fn start(alpha_token: &str) -> H {
         ..crate::config::TenancySection::default()
     });
     let state = Arc::new(
-        AppState::from_config_with_clock(&cfg, clock.clone())
-            .unwrap()
-            .with_tenancy_for_tests(&with)
-            .unwrap(),
+        AppState::without_store_rules_for_tests(
+            &cfg,
+            clock.clone(),
+            crate::state::Storage::Sqlite(None),
+        )
+        .unwrap()
+        .with_tenancy_for_tests(&with)
+        .unwrap(),
     );
     let oidc = state.console_oidc().expect("sign-in is on").clone();
     let console = spawn_router_on(listener, crate::admin_ui::router(state.clone(), &cfg))

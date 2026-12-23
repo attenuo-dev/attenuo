@@ -406,6 +406,19 @@ pub trait AuditChainsIn: Send + Sync {
         limit: usize,
     ) -> Result<Vec<AuditEntry>, AuditError>;
 
+    /// The record of `entry`, an entry of the chain of `tenant`, opened when it is sealed, as
+    /// [`AuditLog::open_entry`](crate::AuditLog::open_entry).
+    ///
+    /// # Errors
+    ///
+    /// As [`AuditLog::open_entry`](crate::AuditLog::open_entry);
+    /// [`AuditError::ChainNotServed`] for the default tenant.
+    fn chain_open_entry(
+        &self,
+        tenant: &TenantId,
+        entry: &AuditEntry,
+    ) -> Result<DecisionRecord, AuditError>;
+
     /// The entry of the chain of `tenant` whose record has id `id`, above the chain's newest
     /// anchor, as [`AuditLog::entry_by_record_id`](crate::AuditLog::entry_by_record_id). The
     /// same id in another chain is not found here.

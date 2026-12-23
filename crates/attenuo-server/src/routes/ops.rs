@@ -88,8 +88,11 @@ pub async fn readyz(
     tenant: TenantCtx,
 ) -> (StatusCode, Json<Value>) {
     let leadership = &state.leadership;
-    if leadership.has_lease() && !leadership.is_serving() {
-        return standby_readyz(&state);
+    let leads = !leadership.has_lease() || leadership.is_serving();
+    // With tenancy on only: without it the body has no such member.
+    let platform_chain = crate::tenancy::readiness::platform_chain(&state, leads).await;
+    if !leads {
+        return standby_readyz(&state, platform_chain);
     }
     let (audit, leases) = tenant
         .blocking(&state, move |_, tenant| {
@@ -283,6 +286,13 @@ pub async fn readyz(
             body["ready"] = json!(false);
         }
     }
+    if let Some(chain) = platform_chain {
+        body["checks"]["platform_chain"] = json!(chain.as_str());
+        if !chain.ready() {
+            ready = false;
+            body["ready"] = json!(false);
+        }
+    }
     let code = if ready {
         StatusCode::OK
     } else {
@@ -293,8 +303,12 @@ pub async fn readyz(
 
 /// `/readyz` on a node with a leader lease that does not serve (see [`readyz`]): healthy when
 /// the database answered its lease lately. Nothing else is checked: a standby appends nothing,
-/// signs nothing and holds no queue.
-fn standby_readyz(state: &AppState) -> (StatusCode, Json<Value>) {
+/// signs nothing and holds no queue. With tenancy on, a node that could not take the platform
+/// chain at its last try is not ready: it cannot lead, and `platform_chain` says why.
+fn standby_readyz(
+    state: &AppState,
+    platform_chain: Option<crate::tenancy::readiness::PlatformCheck>,
+) -> (StatusCode, Json<Value>) {
     let database = state.leadership.database_answers();
     if !database {
         tracing::warn!(
@@ -311,7 +325,7 @@ fn standby_readyz(state: &AppState) -> (StatusCode, Json<Value>) {
     };
     #[cfg(not(feature = "postgres"))]
     let (rollback, refused) = (false, false);
-    let ready = database && !rollback;
+    let ready = database && !rollback && platform_chain.is_none_or(|c| c.ready());
     let mut body = json!({
         "ready": ready,
         "checks": {
@@ -326,6 +340,9 @@ fn standby_readyz(state: &AppState) -> (StatusCode, Json<Value>) {
     }
     if refused {
         body["checks"]["replication"] = json!("refused");
+    }
+    if let Some(chain) = platform_chain {
+        body["checks"]["platform_chain"] = json!(chain.as_str());
     }
     let code = if ready {
         StatusCode::OK

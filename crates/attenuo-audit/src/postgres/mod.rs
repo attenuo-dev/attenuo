@@ -206,7 +206,7 @@ pub use deliveries::{Delivery, DeliveryKind, DELIVERY_CONTEXT, DELIVERY_SCAN_MAX
 pub use digest::TableDigest;
 pub use enable::enable_tenancy;
 #[cfg(any(test, feature = "testing"))]
-pub use enable::migrate_lock_id_for_tests;
+pub use enable::{enable_tenancy_between_for_tests, migrate_lock_id_for_tests};
 pub use import::{
     import_sqlite, ChainKeys, ChainReport, ImportError, ImportOptions, ImportReport, ImportStep,
     LeaseLapse, DEFAULT_BATCH_ROWS, IMPORT_MARKER_KEY,
@@ -219,7 +219,7 @@ pub use migrations::undo_key_ceilings_per_chain_sql;
 pub use migrations::{FormatActivation, SchemaVersion, POSTGRES_SCHEMA_VERSION};
 pub use nodes::{
     CeilingWrite, ClusterStore, InForceRecord, KeyCeiling, LeaseView, NodeRow, IN_FORCE_CONTEXT,
-    KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
+    IN_FORCE_DIGESTS_MAX, KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
 };
 pub use plain::{MIN_SCRAM_ITERATIONS, NOT_SCRAM, WEAK_SCRAM};
 #[cfg(any(test, feature = "testing"))]
@@ -239,6 +239,20 @@ pub use replication::{
 /// first migration; passwords are set afterwards, outside the script. [`roles_sql`] gives it
 /// for another schema.
 pub const ROLES_SQL: &str = include_str!("roles.sql");
+
+/// Tests: run `sql` (simple protocol, no parameters) on a connection of its own to the database
+/// of `config`, whose schema need not exist: for the role script, which runs before the first
+/// migration.
+///
+/// # Errors
+///
+/// [`AuditError::Storage`] for a config this crate refuses; the database's error.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn run_sql_for_tests(config: &PostgresConfig, sql: &str) -> Result<(), AuditError> {
+    let mut conn = Connector::new(config)?.connect()?;
+    conn.batch(sql, Deadline::after(config.io_timeout))
+}
 
 /// The line of [`ROLES_SQL`] that names the schema.
 const ROLES_SCHEMA_LINE: &str = "schema_name text := 'attenuo';";
@@ -1633,8 +1647,9 @@ impl PostgresLeaseStore {
     /// # Errors
     ///
     /// [`AuditError::Storage`] for a `version` of 0 or above [`READER_VERSION`], one below the
-    /// stored version, a schema this build does not run on or whose format gates refuse it;
-    /// [`AuditError::Database`] for a statement that fails, as for a login that does not own
+    /// stored version, 2 on a schema without the tenancy marker (`attenuo store
+    /// enable-tenancy` activates that format), a schema this build does not run on or whose
+    /// format gates refuse it; [`AuditError::Database`] for a statement that fails, as for a login that does not own
     /// the schema.
     pub fn activate_format(
         config: &PostgresConfig,

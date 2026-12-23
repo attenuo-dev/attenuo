@@ -86,7 +86,12 @@ impl Fixture {
     fn state_with(&self, before: impl FnOnce(&AppState)) -> Arc<AppState> {
         let mut base = self.config.clone();
         base.tenancy = None;
-        let state = AppState::from_config(&base).unwrap();
+        let state = AppState::without_store_rules_for_tests(
+            &base,
+            attenuo_core::clock::system_clock(),
+            crate::state::Storage::Sqlite(None),
+        )
+        .unwrap();
         before(&state);
         Arc::new(state.with_tenancy_for_tests(&self.config).unwrap())
     }
@@ -990,6 +995,8 @@ async fn a_tenants_reload_keeps_the_keys_of_every_tenant_that_has_them() {
         audit.chain_signer_kid(&td),
         Some(keys_of(&state, "delta").issuer.key_id())
     );
+    // SQLite has no digests in force to hold a tenant to, so it notes no last keys.
+    assert!(crate::cluster_status::tenants_with_last_keys(&state).is_empty());
 }
 
 /// Two tenants whose keys reloads read the same key at once cannot both put it in force: the
@@ -1604,7 +1611,12 @@ async fn a_tenant_whose_chain_trust_is_refused_signs_with_nothing_meanwhile() {
     let next = entry.with_keys(crate::issuer_keys::IssuerKeys::new(issuer).unwrap());
     let keys = next.keys().unwrap_or_else(|e| panic!("{e}"));
     assert!(matches!(
-        crate::state::give_chain_key_or_close(&**state.unscoped_audit(), "beta", &keys),
+        crate::state::give_chain_key_or_close(
+            &**state.unscoped_audit(),
+            crate::state::import_pins_of(&state),
+            "beta",
+            &keys
+        ),
         Err(crate::state::ChainRefusal::AnotherChains(_))
     ));
     assert_eq!(state.unscoped_audit().chain_signer_kid(&tb), None);
@@ -2728,7 +2740,7 @@ fn the_platform_key_directory_is_made_private_and_synced() {
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let dir = root.join("a/b/platform");
     let _ = synced::take();
-    make_platform_dir(&dir).unwrap();
+    make_key_dir(&dir).unwrap();
     assert_eq!(
         synced::take(),
         [root.clone(), root.join("a"), root.join("a/b")],
@@ -2738,7 +2750,7 @@ fn the_platform_key_directory_is_made_private_and_synced() {
         let mode = std::fs::metadata(&d).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "{}", d.display());
     }
-    make_platform_dir(&dir).unwrap();
+    make_key_dir(&dir).unwrap();
     assert!(synced::take().is_empty(), "nothing made, nothing synced");
 }
 
@@ -2806,18 +2818,18 @@ fn a_platform_key_directory_others_may_change_is_refused() {
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let private = root.join("private");
-    make_platform_dir(&private).unwrap();
-    check_platform_dir(&private).unwrap();
+    make_key_dir(&private).unwrap();
+    check_key_dir(&private).unwrap();
     let link = root.join("link");
     std::os::unix::fs::symlink(&private, &link).unwrap();
-    let found = check_platform_dir(&link).unwrap().id();
+    let found = check_key_dir(&link).unwrap().id();
     assert_eq!(
         found,
-        check_platform_dir(&private).unwrap().id(),
+        check_key_dir(&private).unwrap().id(),
         "the link names the same"
     );
-    make_platform_dir(&link).unwrap();
-    let refused = |d: &std::path::Path| check_platform_dir(d).unwrap_err().to_string();
+    make_key_dir(&link).unwrap();
+    let refused = |d: &std::path::Path| check_key_dir(d).unwrap_err().to_string();
     let file = root.join("file");
     std::fs::write(&file, "").unwrap();
     assert_eq!(refused(&file), "is not a directory");
@@ -2826,7 +2838,7 @@ fn a_platform_key_directory_others_may_change_is_refused() {
     std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o770)).unwrap();
     assert!(refused(&open).contains("group or others"));
     std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
-    check_platform_dir(&open).unwrap();
+    check_key_dir(&open).unwrap();
     // A link in a directory anyone may change, without the sticky bit.
     let shared = root.join("shared");
     std::fs::create_dir(&shared).unwrap();
@@ -2834,21 +2846,21 @@ fn a_platform_key_directory_others_may_change_is_refused() {
     std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
     assert!(refused(&shared.join("platform")).contains("symbolic link in a directory"));
     std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
-    check_platform_dir(&shared.join("platform")).unwrap();
+    check_key_dir(&shared.join("platform")).unwrap();
     // The path that came to name another directory after the check.
     let moved = root.join("moved");
-    make_platform_dir(&moved).unwrap();
-    let before = check_platform_dir(&link).unwrap().id();
+    make_key_dir(&moved).unwrap();
+    let before = check_key_dir(&link).unwrap().id();
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(&moved, &link).unwrap();
-    assert!(same_platform_dir(&link, before)
+    assert!(same_key_dir(&link, before)
         .unwrap_err()
         .to_string()
         .contains("changed while"));
     // Another owner, where this process may give a directory away.
     if me == 0 {
         let theirs = root.join("theirs");
-        make_platform_dir(&theirs).unwrap();
+        make_key_dir(&theirs).unwrap();
         std::os::unix::fs::chown(&theirs, Some(1), None).unwrap();
         assert_eq!(
             refused(&theirs),
@@ -2860,14 +2872,15 @@ fn a_platform_key_directory_others_may_change_is_refused() {
 /// The platform key files read through the checked directory, or why they are refused.
 #[cfg(unix)]
 fn platform_read(dir: &std::path::Path) -> Result<(String, Vec<String>), String> {
-    let opened = check_platform_dir(dir).map_err(|e| e.to_string())?;
-    let files = read_platform_files(&opened, dir)
+    let opened = check_key_dir(dir).map_err(|e| e.to_string())?;
+    let (_, signing) = read_signing(&opened, dir)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "no signing key file".to_owned())?;
+    let previous = read_previous(&opened, dir).map_err(|e| e.to_string())?;
     let name = |p: &std::path::Path| p.file_name().unwrap().to_string_lossy().into_owned();
     Ok((
-        files.signing.1.to_string(),
-        files.previous.iter().map(|(p, _)| name(p)).collect(),
+        signing.to_string(),
+        previous.iter().map(|(p, _)| name(p)).collect(),
     ))
 }
 
@@ -2880,7 +2893,7 @@ fn platform_tree() -> (tempfile::TempDir, PathBuf) {
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let dir = root.join("platform");
-    make_platform_dir(&dir).unwrap();
+    make_key_dir(&dir).unwrap();
     std::fs::write(dir.join(SIGNING_FILE), "signing").unwrap();
     std::fs::create_dir(dir.join(PREVIOUS_DIR)).unwrap();
     std::fs::write(dir.join(PREVIOUS_DIR).join("old.pem"), "old").unwrap();
@@ -3055,19 +3068,23 @@ fn a_platform_key_directory_in_a_directory_others_may_change_is_refused() {
 #[test]
 fn a_platform_key_directory_swapped_after_the_check_gives_none_of_its_files() {
     let (_tmp, dir) = platform_tree();
-    let opened = check_platform_dir(&dir).unwrap();
+    let opened = check_key_dir(&dir).unwrap();
     let swapped = dir.with_file_name("swapped");
-    make_platform_dir(&swapped).unwrap();
+    make_key_dir(&swapped).unwrap();
     std::fs::write(swapped.join(SIGNING_FILE), "planted").unwrap();
     std::fs::rename(&dir, dir.with_file_name("was")).unwrap();
     std::fs::rename(&swapped, &dir).unwrap();
-    let files = read_platform_files(&opened, &dir).unwrap().unwrap();
+    std::fs::create_dir(dir.join(PREVIOUS_DIR)).unwrap();
+    std::fs::write(dir.join(PREVIOUS_DIR).join("planted.pem"), "planted").unwrap();
+    let previous = read_previous(&opened, &dir).unwrap();
+    assert_eq!(previous.len(), 1);
+    assert_eq!(previous[0].1.as_str(), "old");
     assert_eq!(
-        files.signing.1.as_str(),
+        read_signing(&opened, &dir).unwrap().unwrap().1.as_str(),
         "signing",
         "the file of the directory checked"
     );
-    assert!(same_platform_dir(&dir, opened.id())
+    assert!(same_key_dir(&dir, opened.id())
         .unwrap_err()
         .to_string()
         .contains("changed while"));
@@ -3087,7 +3104,7 @@ fn a_platform_key_directory_of_linked_files_is_read() {
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     set(&root, 0o700);
     let dir = root.join("platform");
-    make_platform_dir(&dir).unwrap();
+    make_key_dir(&dir).unwrap();
     let data = dir.join("..2026_12_10_00_00_00.000000001");
     std::fs::create_dir_all(data.join(PREVIOUS_DIR)).unwrap();
     std::fs::write(data.join(SIGNING_FILE), "signing").unwrap();
@@ -3147,7 +3164,7 @@ fn a_platform_key_directory_of_linked_files_is_read() {
 fn a_key_file_made_meanwhile_is_kept() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("platform");
-    make_platform_dir(&dir).unwrap();
+    make_key_dir(&dir).unwrap();
     let path = dir.join(SIGNING_FILE);
     let first = Issuer::generate(platform_issuer_config()).private_key_pem();
     write_key_file(&path, &first).unwrap();
@@ -3191,4 +3208,411 @@ fn a_hold_keeps_the_keys_the_entry_had() {
         Unjudged::holding(Err(&shared), "third".into()).read_digest(),
         None
     );
+}
+
+/// A way to spoil a tenant's key directory: its name, the change, and what the refusal says.
+#[cfg(unix)]
+type Spoil = (&'static str, fn(&std::path::Path), &'static str);
+
+/// Every way the rule of a key directory is broken in a tenant's own directory, whose signing
+/// key and one retired key are there and readable. The parent directory's rule has its own test
+/// ([`a_tenants_key_directory_in_one_others_may_change_is_refused`]), since it is the same
+/// directory for every tenant.
+#[cfg(unix)]
+fn spoiled_key_dirs() -> Vec<Spoil> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fn set(p: impl AsRef<std::path::Path>, mode: u32) {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    fn give_away(p: impl AsRef<std::path::Path>) {
+        std::os::unix::fs::lchown(p, Some(4242), None).unwrap();
+    }
+    const WRITABLE: &str = "group or others";
+    const OWNER: &str = "owned by neither the server's user nor root";
+    let mut all: Vec<Spoil> = vec![
+        ("directory, group", |d| set(d, 0o770), WRITABLE),
+        ("directory, others", |d| set(d, 0o707), WRITABLE),
+        ("directory, sticky", |d| set(d, 0o1777), WRITABLE),
+        (
+            "key file, group",
+            |d| set(d.join(SIGNING_FILE), 0o620),
+            WRITABLE,
+        ),
+        (
+            "key file, others",
+            |d| set(d.join(SIGNING_FILE), 0o602),
+            WRITABLE,
+        ),
+        (
+            "retired keys, group",
+            |d| set(d.join(PREVIOUS_DIR), 0o770),
+            WRITABLE,
+        ),
+        (
+            "retired key file, others",
+            |d| set(d.join(PREVIOUS_DIR).join("old.pem"), 0o606),
+            WRITABLE,
+        ),
+        (
+            "a FIFO as the key file",
+            |d| {
+                std::fs::remove_file(d.join(SIGNING_FILE)).unwrap();
+                crate::test_mkfifo(&d.join(SIGNING_FILE));
+            },
+            "is not a regular file",
+        ),
+        (
+            "a FIFO as a retired key file",
+            |d| crate::test_mkfifo(&d.join(PREVIOUS_DIR).join("pipe.pem")),
+            "is not a regular file",
+        ),
+        (
+            "a linked key file its group may write",
+            |d| {
+                let to = d.with_file_name(".elsewhere.pem");
+                std::fs::rename(d.join(SIGNING_FILE), &to).unwrap();
+                set(&to, 0o660);
+                std::os::unix::fs::symlink(&to, d.join(SIGNING_FILE)).unwrap();
+            },
+            WRITABLE,
+        ),
+        (
+            "a link to a directory its group may write",
+            |d| {
+                let to = d.with_file_name(".elsewhere");
+                std::fs::rename(d, &to).unwrap();
+                set(&to, 0o770);
+                std::os::unix::fs::symlink(&to, d).unwrap();
+            },
+            WRITABLE,
+        ),
+        (
+            "a file in the directory's place",
+            |d| {
+                std::fs::remove_dir_all(d).unwrap();
+                std::fs::write(d, "x").unwrap();
+            },
+            "is not a directory",
+        ),
+    ];
+    // Another owner, where this process may give a file away.
+    if rustix::process::geteuid().is_root() {
+        all.extend::<[Spoil; 5]>([
+            ("directory, owner", |d| give_away(d), OWNER),
+            (
+                "key file, owner",
+                |d| give_away(d.join(SIGNING_FILE)),
+                OWNER,
+            ),
+            (
+                "retired keys, owner",
+                |d| give_away(d.join(PREVIOUS_DIR)),
+                OWNER,
+            ),
+            (
+                "retired key file, owner",
+                |d| give_away(d.join(PREVIOUS_DIR).join("old.pem")),
+                OWNER,
+            ),
+            (
+                "another's link in a sticky directory",
+                |d| {
+                    let to = d.with_file_name(".elsewhere");
+                    std::fs::rename(d, &to).unwrap();
+                    std::os::unix::fs::symlink(&to, d).unwrap();
+                    give_away(d);
+                    set(d.parent().unwrap(), 0o1777);
+                },
+                "is a symbolic link in a directory its group or others may change",
+            ),
+        ]);
+    }
+    all
+}
+
+/// Write `tenant` a signing key and one retired key, as an operator would, and answer them.
+#[cfg(unix)]
+fn write_two_keys(f: &Fixture, tenant: &str) -> (Issuer, Issuer) {
+    let key = || Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+    let (signs, old) = (key(), key());
+    let dir = f.key_dir(tenant);
+    std::fs::create_dir_all(dir.join(PREVIOUS_DIR)).unwrap();
+    std::fs::write(dir.join(SIGNING_FILE), signs.private_key_pem()).unwrap();
+    std::fs::write(
+        dir.join(PREVIOUS_DIR).join("old.pem"),
+        old.private_key_pem(),
+    )
+    .unwrap();
+    (signs, old)
+}
+
+/// Run `f` on a thread of its own and fail when it is not done in 30 seconds: a read that
+/// waits on a FIFO would never be.
+#[cfg(unix)]
+fn in_time<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let at_work = std::thread::spawn(move || tx.send(f()));
+    match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(out) => {
+            at_work.join().unwrap().unwrap();
+            out
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{what}: still reading"),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("{what}: panicked"),
+    }
+}
+
+/// A tenant's key directory is held to the platform key directory's rules on every path that
+/// reads it: the read of a start or a reload, one that may make the key, a claim, and the
+/// cluster report. Each refusal is a key file error that names the file under `<keys>`.
+#[cfg(unix)]
+#[test]
+fn a_tenants_key_directory_others_may_change_is_refused_by_every_read() {
+    type Read = fn(&KeySource, &TenantId, IssuerConfig, &Arc<Metrics>) -> Option<KeyLoadError>;
+    let reads: [(&str, Read); 4] = [
+        ("load", |s, t, c, m| s.load(t, c, m, false).err()),
+        ("load or make", |s, t, c, m| s.load(t, c, m, true).err()),
+        ("claim", |s, t, c, m| s.load_for_claim(t, c, m).err()),
+        ("report", |s, t, c, _| {
+            s.read_files_for_report(t, c).unwrap().err()
+        }),
+    ];
+    let alpha = TenantId::parse("alpha").unwrap();
+    let metrics = Arc::new(Metrics::default());
+    for (what, spoil, says) in spoiled_key_dirs() {
+        let f = Fixture::new(&["alpha"]);
+        write_two_keys(&f, "alpha");
+        let config = platform_issuer_config();
+        for (by, read) in reads {
+            let source = KeySource::Directory(f.keys.clone());
+            assert!(
+                read(&source, &alpha, config.clone(), &metrics).is_none(),
+                "{what}, {by}: readable before"
+            );
+        }
+        spoil(&f.key_dir("alpha"));
+        for (by, read) in reads {
+            let (source, alpha) = (KeySource::Directory(f.keys.clone()), alpha.clone());
+            let (config, metrics) = (config.clone(), Arc::clone(&metrics));
+            let refused = in_time(&format!("{what}, {by}"), move || {
+                read(&source, &alpha, config, &metrics)
+            });
+            let refused = refused.unwrap_or_else(|| panic!("{what}, {by}: read"));
+            assert!(
+                matches!(refused, KeyLoadError::File(..)),
+                "{what}, {by}: {refused:?}"
+            );
+            let shown = refused.to_string();
+            assert!(shown.contains(says), "{what}, {by}: {shown}");
+            assert!(shown.contains("<keys>/alpha"), "{what}, {by}: {shown}");
+            assert!(
+                !shown.contains(&f.keys.display().to_string()),
+                "{what}, {by}: {shown}"
+            );
+        }
+    }
+}
+
+/// Every read of a tenant's key files is refused when the path came to name another directory
+/// while they were read.
+#[cfg(unix)]
+#[test]
+fn a_tenants_key_directory_swapped_during_a_read_is_refused() {
+    type Read = fn(&KeySource, &TenantId, IssuerConfig, &Arc<Metrics>) -> Option<KeyLoadError>;
+    let reads: [(&str, Read); 3] = [
+        ("load", |s, t, c, m| s.load(t, c, m, false).err()),
+        ("claim", |s, t, c, m| s.load_for_claim(t, c, m).err()),
+        ("report", |s, t, c, _| {
+            s.read_files_for_report(t, c).unwrap().err()
+        }),
+    ];
+    let alpha = TenantId::parse("alpha").unwrap();
+    let metrics = Arc::new(Metrics::default());
+    for (by, read) in reads {
+        let f = Fixture::new(&["alpha"]);
+        write_two_keys(&f, "alpha");
+        let source = KeySource::Directory(f.keys.clone());
+        let config = platform_issuer_config();
+        let (dir, was) = (f.key_dir("alpha"), f.keys.join("was"));
+        meanwhile::set(move || {
+            std::fs::rename(&dir, &was).unwrap();
+            make_key_dir(&dir).unwrap();
+        });
+        let e = read(&source, &alpha, config, &metrics)
+            .unwrap_or_else(|| panic!("{by}: read"))
+            .to_string();
+        assert!(e.contains("changed while"), "{by}: {e}");
+    }
+}
+
+/// A symbolic link in a directory others may change is not followed, also when the directory
+/// became so after it was checked.
+#[cfg(unix)]
+#[test]
+fn a_link_in_a_key_directory_others_may_change_is_not_followed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_tmp, dir) = platform_tree();
+    let (path, target) = (dir.join(SIGNING_FILE), dir.join("target.pem"));
+    std::fs::rename(&path, &target).unwrap();
+    std::os::unix::fs::symlink("target.pem", &path).unwrap();
+    let opened = check_key_dir(&dir).unwrap();
+    assert!(read_signing(&opened, &dir).unwrap().is_some());
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+    let e = read_signing(&opened, &dir).err().unwrap().to_string();
+    assert!(e.contains("is a symbolic link in a directory"), "{e}");
+}
+
+/// The directory that holds the tenants' key directories is held to the platform's rule too:
+/// whoever may rename its entries may put another directory in a tenant's place.
+#[cfg(unix)]
+#[test]
+fn a_tenants_key_directory_in_one_others_may_change_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new(&["alpha"]);
+    let (signs, _) = write_two_keys(&f, "alpha");
+    let alpha = TenantId::parse("alpha").unwrap();
+    let metrics = Arc::new(Metrics::default());
+    let source = KeySource::Directory(f.keys.clone());
+    let load = |generate| source.load(&alpha, platform_issuer_config(), &metrics, generate);
+    let set = |mode: u32| {
+        std::fs::set_permissions(&f.keys, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    for open in [0o770, 0o777] {
+        set(open);
+        for generate in [false, true] {
+            let e = load(generate).unwrap_err();
+            assert_eq!(e.code(), "key_file_unreadable");
+            assert!(
+                e.to_string()
+                    .contains("is in a directory its group or others may change"),
+                "{e}"
+            );
+        }
+    }
+    // With the sticky bit only the directory's owner may rename it, and it is the server's.
+    set(0o1777);
+    assert_eq!(load(false).unwrap().key_id(), signs.key_id());
+    // No key is made in such a directory for a tenant that has none.
+    set(0o770);
+    let beta = TenantId::parse("beta").unwrap();
+    let e = source
+        .load(&beta, platform_issuer_config(), &metrics, true)
+        .unwrap_err();
+    assert_eq!(e.code(), "key_file_unreadable");
+    assert!(!f.key_dir("beta").join(SIGNING_FILE).exists());
+}
+
+/// A tenant's keys mounted as a system secret is, at `keys_directory`: the tenant's directory
+/// a link into the `..data` directory of a volume root with the sticky bit, its files read only
+/// by the server's group. Such a mount is read, retired keys included.
+#[cfg(unix)]
+#[test]
+fn a_tenants_keys_mounted_as_a_secret_are_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new(&["alpha"]);
+    let (signs, old) = write_two_keys(&f, "alpha");
+    let set = |p: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let version = f.keys.join("..2026_12_10_00_00_00.000000001");
+    std::fs::create_dir(&version).unwrap();
+    let data = version.join("alpha");
+    std::fs::rename(f.key_dir("alpha"), &data).unwrap();
+    set(&data.join(SIGNING_FILE), 0o440);
+    set(&data.join(PREVIOUS_DIR).join("old.pem"), 0o440);
+    for d in [&data.join(PREVIOUS_DIR), &data, &version] {
+        set(d, 0o2755);
+    }
+    std::os::unix::fs::symlink(version.file_name().unwrap(), f.keys.join("..data")).unwrap();
+    std::os::unix::fs::symlink("..data/alpha", f.key_dir("alpha")).unwrap();
+    set(&f.keys, 0o3777);
+    let state = f.state();
+    let keys = keys_of(&state, "alpha");
+    assert_eq!(keys.issuer.key_id(), signs.key_id());
+    let trusted = keys.issuer.trusted_public_keys();
+    assert_eq!(trusted.len(), 2);
+    assert!(trusted.iter().any(|(kid, _)| *kid == old.key_id()));
+}
+
+/// A tenant's key directory that breaks the rule holds that tenant alone, at a start and at a
+/// tenants reload; a tenant with keys in force keeps them when its own keys reload is refused
+/// for it. Once the directory is put right, a reload serves the tenant.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenants_spoiled_key_directory_leaves_the_others_served() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new(&["alpha", "beta", "gamma"]);
+    let kids: Vec<String> = ["alpha", "beta", "gamma"]
+        .iter()
+        .map(|t| write_two_keys(&f, t).0.key_id())
+        .collect();
+    let set = |t: &str, mode: u32| {
+        std::fs::set_permissions(f.key_dir(t), std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    set("alpha", 0o770);
+    let held = Err("key_file_unreadable".to_owned());
+    let names = ["alpha", "beta", "gamma"];
+    // At a start.
+    let state = f.state();
+    let now = keys_state(&state, &names);
+    assert_eq!(now[0].1, held, "{now:?}");
+    assert_eq!(now[1].1, Ok(kids[1].clone()), "{now:?}");
+    assert_eq!(now[2].1, Ok(kids[2].clone()), "{now:?}");
+    // At a tenants reload that reads alpha again, and its own keys reload.
+    reload_tenants(&state).await;
+    assert_eq!(keys_state(&state, &names), now);
+    let refused = |t: &'static str| {
+        let state = Arc::clone(&state);
+        async move {
+            reload_tenant_keys(&state, t, AdminIdentity::legacy(), Default::default())
+                .await
+                .unwrap_err()
+        }
+    };
+    let e = refused("alpha").await;
+    assert_eq!(e.code, "key_file_unreadable");
+    // A tenant with keys in force keeps them, and so do the others.
+    set("beta", 0o707);
+    let e = refused("beta").await;
+    assert_eq!(e.code, "key_file_unreadable");
+    assert!(e.detail.contains("group or others"), "{}", e.detail);
+    assert_eq!(keys_state(&state, &names), now);
+    // Put right.
+    set("alpha", 0o700);
+    set("beta", 0o700);
+    reload_tenants(&state).await;
+    let end = keys_state(&state, &names);
+    for (i, kid) in kids.iter().enumerate() {
+        assert_eq!(end[i].1, Ok(kid.clone()), "{end:?}");
+    }
+}
+
+/// A tenant's key directory is made as the platform's is: private, each new directory synced
+/// into its parent, and the key file written in one step.
+#[cfg(unix)]
+#[test]
+fn a_tenants_key_directory_is_made_private_and_synced() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new(&[]);
+    let alpha = TenantId::parse("alpha").unwrap();
+    let metrics = Arc::new(Metrics::default());
+    let source = KeySource::Directory(f.keys.clone());
+    let _ = synced::take();
+    let made = source
+        .load(&alpha, platform_issuer_config(), &metrics, true)
+        .unwrap();
+    assert_eq!(synced::take(), vec![f.keys.clone()]);
+    let mode = |p: PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(f.key_dir("alpha")), 0o700);
+    assert_eq!(mode(f.key_dir("alpha").join(SIGNING_FILE)), 0o600);
+    assert_eq!(
+        std::fs::read_dir(f.key_dir("alpha")).unwrap().count(),
+        1,
+        "no temporary file"
+    );
+    // Read again, not made again.
+    let again = source
+        .load(&alpha, platform_issuer_config(), &metrics, true)
+        .unwrap();
+    assert_eq!(again.key_id(), made.key_id());
 }

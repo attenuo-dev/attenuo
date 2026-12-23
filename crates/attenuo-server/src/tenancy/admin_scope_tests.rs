@@ -184,10 +184,12 @@ impl Fixture {
     fn led_server(&self) -> (axum::Router, Arc<AppState>) {
         let mut base = self.config.clone();
         base.tenancy = None;
-        let state = AppState::from_config_with_leadership(
+        let state = AppState::without_store_rules_for_tests(
             &base,
             attenuo_core::clock::system_clock(),
-            crate::cluster::Leadership::manual(Some(1)),
+            crate::state::Storage::Sqlite(Some(Box::new(crate::cluster::Leadership::manual(
+                Some(1),
+            )))),
         )
         .unwrap()
         .with_tenancy_for_tests(&self.config)
@@ -229,10 +231,12 @@ impl Fixture {
         let base = Config::load(&path).unwrap();
         let mut with = base.clone();
         with.tenancy = self.config.tenancy.clone();
-        let mut state = AppState::from_config_with_leadership(
+        let mut state = AppState::without_store_rules_for_tests(
             &base,
             attenuo_core::clock::system_clock(),
-            crate::cluster::Leadership::manual(Some(1)),
+            crate::state::Storage::Sqlite(Some(Box::new(crate::cluster::Leadership::manual(
+                Some(1),
+            )))),
         )
         .unwrap()
         .with_tenancy_for_tests(&with)
@@ -258,10 +262,14 @@ impl Fixture {
     fn server_on(&self, clock: Arc<dyn attenuo_core::Clock>) -> (axum::Router, Arc<AppState>) {
         let mut base = self.config.clone();
         base.tenancy = None;
-        let state = AppState::from_config_with_clock(&base, clock)
-            .unwrap()
-            .with_tenancy_for_tests(&self.config)
-            .unwrap();
+        let state = AppState::without_store_rules_for_tests(
+            &base,
+            clock,
+            crate::state::Storage::Sqlite(None),
+        )
+        .unwrap()
+        .with_tenancy_for_tests(&self.config)
+        .unwrap();
         let state = Arc::new(state);
         (self.router(&state), state)
     }
@@ -4643,4 +4651,62 @@ async fn a_takeover_is_not_limited_by_a_tenants_reloads() {
     let again = state.tenants().tenant_keys("alpha").unwrap();
     assert!(again.keys().is_ok());
     assert!(!Arc::ptr_eq(&entry, &again), "its keys were not read again");
+}
+
+/// `[dev] allow_root_mint` with tenancy on: the route mints for the default tenant alone. The
+/// token names no other tenant, its lease and its record are the default tenant's, and it
+/// opens nothing of a tenant. No tenant's path has the route, whoever asks, and a tenant's
+/// operator is an unknown credential on the platform's path.
+#[tokio::test]
+async fn root_mint_is_the_default_tenants_only() {
+    const MINT: &str = "/admin/root-token";
+    let mut f = Fixture::new();
+    f.config.dev.allow_root_mint = true;
+    let (app, state) = f.server();
+    let body = json!({
+        "subject": "user-1",
+        "issuer": "https://idp.example",
+        "agent": "coder",
+        "capabilities": ["github:list_issues"],
+    });
+    for (who, token) in [
+        ("[admin] token", legacy()),
+        ("a platform admin", platform_op("admin")),
+        ("a tenant's admin", tenant_op("alpha", "admin")),
+    ] {
+        for name in ["alpha", "beta", "default"] {
+            let path = format!("/t/{name}{MINT}");
+            let (status, out) = post(&app, &path, &token, body.clone()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{who} {path}: {out}");
+            assert!(out.get("access_token").is_none(), "{who} {path}: {out}");
+        }
+    }
+    for name in ["alpha", "beta"] {
+        for role in ROLES {
+            let (status, out) = post(&app, MINT, &tenant_op(name, role), body.clone()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{name} {role}: {out}");
+        }
+    }
+    let mints =
+        |t: &TenantState| ["token.root", "admin.root_token"].map(|tool| records_of(t, tool).len());
+    let head = |t: &TenantState| t.stores.audit.head().unwrap().map(|h| h.seq);
+    let default = tenant(&state, "default").await;
+    let others = [tenant(&state, "alpha").await, tenant(&state, "beta").await];
+    assert_eq!(mints(&default), [0, 0]);
+    let heads = others.each_ref().map(|t| head(t));
+
+    let (status, out) = post(&app, MINT, &legacy(), body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let token = out["access_token"].as_str().expect("a token");
+    default
+        .keys()
+        .verifier
+        .verify(token, state.now())
+        .expect("the default tenant's own keys signed it");
+    for t in &others {
+        assert!(t.keys().verifier.verify(token, state.now()).is_err());
+    }
+    // Its records are in the default tenant's chain; no other tenant's chain moved.
+    assert_eq!(mints(&default), [1, 1]);
+    assert_eq!(others.each_ref().map(|t| head(t)), heads);
 }

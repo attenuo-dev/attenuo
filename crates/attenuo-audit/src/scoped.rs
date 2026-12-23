@@ -879,6 +879,13 @@ impl<S: AuditLog + AuditChainsIn + ?Sized> AuditLog for TenantScoped<S> {
         }
     }
 
+    fn open_entry(&self, entry: &AuditEntry) -> Result<DecisionRecord, AuditError> {
+        match self.other_chain() {
+            None => self.inner.open_entry(entry),
+            Some(t) => self.inner.chain_open_entry(t, entry),
+        }
+    }
+
     fn range_filtered(
         &self,
         from_seq: u64,
