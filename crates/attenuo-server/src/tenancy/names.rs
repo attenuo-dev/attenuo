@@ -91,7 +91,7 @@ pub(crate) enum Writes {
 pub(crate) enum PlatformRecords {
     /// The platform chain: the store is enabled for tenancy.
     Platform,
-    /// The default chain: a node that runs no store rules (the tests' older states).
+    /// The default chain: a server without tenancy.
     Default,
     /// Not ready: a store pending for tenancy. No reuse is written.
     NotReady,

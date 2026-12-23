@@ -21,17 +21,17 @@ pub(crate) const REQUIRE_PGBOUNCER_ENV: &str = "ATTENUO_REQUIRE_PGBOUNCER";
 
 /// A login role made for one test, with a password in a private file; dropped with the
 /// test.
-struct TestLogin<'a> {
+pub(crate) struct TestLogin<'a> {
     schema: &'a Schema,
     name: String,
-    config: PostgresConfig,
+    pub(crate) config: PostgresConfig,
     _dir: tempfile::TempDir,
 }
 
 impl<'a> TestLogin<'a> {
     /// `CREATE ROLE <fresh> LOGIN ... <extra>`, then each statement of `grants` with `{r}`
     /// for the role's name and `{s}` for the schema's.
-    fn new(schema: &'a Schema, extra: &str, grants: &[&str]) -> Self {
+    pub(crate) fn new(schema: &'a Schema, extra: &str, grants: &[&str]) -> Self {
         let name = fresh("privtest");
         let password = fresh("pw");
         schema
@@ -63,7 +63,7 @@ impl<'a> TestLogin<'a> {
         }
     }
 
-    fn sql(&self, stmt: &str) {
+    pub(crate) fn sql(&self, stmt: &str) {
         let stmt = stmt
             .replace("{r}", &self.name)
             .replace("{s}", &self.schema.config.schema);
@@ -71,7 +71,7 @@ impl<'a> TestLogin<'a> {
         self.schema.admin.execute_batch(&stmt).unwrap();
     }
 
-    fn check(&self, login: Login) -> Result<Vec<String>, String> {
+    pub(crate) fn check(&self, login: Login) -> Result<Vec<String>, String> {
         check_login(&self.config, login)
             .map(|r| r.warnings)
             .map_err(|e| e.to_string())

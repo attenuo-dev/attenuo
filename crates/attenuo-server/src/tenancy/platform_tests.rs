@@ -142,6 +142,16 @@ impl Fixture {
         AppState::from_config_accepting_tenancy_for_tests(&config)
     }
 
+    /// The configs of a server without tenancy on this store: no `[tenancy]`, and
+    /// `[tenancy] enabled = false`.
+    fn tenancy_off(&self) -> [Config; 2] {
+        let mut none = self.config.clone();
+        none.tenancy = None;
+        let mut disabled = self.config.clone();
+        disabled.tenancy.as_mut().unwrap().enabled = false;
+        [none, disabled]
+    }
+
     fn key_file(&self) -> PathBuf {
         self.root.join("keys/platform/signing.pem")
     }
@@ -224,20 +234,38 @@ fn a_start_with_tenancy_on_refuses_a_store_not_enabled() {
 }
 
 #[test]
+fn a_start_with_tenancy_off_refuses_a_pending_store() {
+    let (f, _) = Fixture::new().pending();
+    let before = std::fs::read(f.db()).unwrap();
+    // No `[tenancy]`, and `[tenancy] enabled = false`: the same server.
+    for off in f.tenancy_off() {
+        let e = refused_with(AppState::from_config(&off), TENANCY_REQUIRED_BY_STORE);
+        // The cause and the way out, as this version has it.
+        for part in [
+            "attenuo store enable-tenancy",
+            "cannot be undone",
+            "This version does not accept that setting yet",
+            "restore the backup made before it was enabled",
+        ] {
+            assert!(e.contains(part), "{part}: {e}");
+        }
+    }
+    assert_eq!(std::fs::read(f.db()).unwrap(), before, "nothing written");
+    assert_eq!(f.written(), ("pending", None, 0, 0));
+    assert!(!f.key_file().exists(), "no platform key is made");
+}
+
+/// The same over a store whose first start with tenancy on finished the step.
+#[test]
 fn a_start_with_tenancy_off_refuses_a_store_enabled_for_it() {
     let (f, _) = Fixture::new().pending();
-    let mut off = f.config.clone();
-    off.tenancy = None;
-    refused_with(
-        AppState::from_config_accepting_tenancy_for_tests(&off),
-        TENANCY_REQUIRED_BY_STORE,
-    );
-    assert_eq!(f.written(), ("pending", None, 0, 0));
     drop(f.start().unwrap());
-    refused_with(
-        AppState::from_config_accepting_tenancy_for_tests(&off),
-        TENANCY_REQUIRED_BY_STORE,
-    );
+    let before = f.written();
+    assert_eq!(before.0, "enabled");
+    for off in f.tenancy_off() {
+        refused_with(AppState::from_config(&off), TENANCY_REQUIRED_BY_STORE);
+    }
+    assert_eq!(f.written(), before, "nothing written");
 }
 
 /// After the command, the first start makes the platform key (a file of mode 0600 in a
@@ -402,7 +430,7 @@ fn tenant_rows_without_a_marker_refuse_the_start() {
     let mut off = f.config.clone();
     off.tenancy = None;
     refused_with(
-        AppState::from_config_accepting_tenancy_for_tests(&off),
+        AppState::from_config(&off),
         attenuo_audit::enable::TENANT_ROWS_WITHOUT_TENANCY,
     );
 }
@@ -3479,4 +3507,345 @@ async fn a_tenants_reload_holds_a_served_tenant_whose_key_an_import_brings() {
     assert_eq!(why.code(), "tenant_key_shared", "{why}");
     assert!(state.tenants().routable(&zeta).is_none());
     assert_eq!(state.unscoped_audit().chain_signer_kid(&zeta), None);
+}
+
+/// What a store holds after a start, without what differs from one server to the next (ids,
+/// times, hashes and signatures): how many rows each table has, and the seq, tool, decision
+/// and reason of each record of the default chain.
+fn store_holds(db: &std::path::Path) -> (std::collections::BTreeMap<String, i64>, Vec<String>) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut names = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap();
+    let rows = names
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|name| {
+            let name = name.unwrap();
+            let n = conn
+                .query_row(&format!("SELECT count(*) FROM \"{name}\""), [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            (name, n)
+        })
+        .collect();
+    let records = SqliteAudit::open(db)
+        .unwrap()
+        .range(1, 1000)
+        .unwrap()
+        .iter()
+        .map(|e| {
+            format!(
+                "{} {} {:?} {}",
+                e.seq, e.record.tool, e.record.decision, e.record.reason
+            )
+        })
+        .collect();
+    (rows, records)
+}
+
+/// The names of the series `state` writes, in order.
+fn series(state: &AppState) -> Vec<String> {
+    state
+        .metrics
+        .render()
+        .lines()
+        .filter_map(|l| l.strip_prefix("# TYPE "))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// The answer to `GET path` without a credential.
+async fn probe(app: axum::Router, path: &str) -> (u16, serde_json::Value) {
+    use tower::ServiceExt as _;
+    let req = axum::http::Request::builder()
+        .uri(path)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    let status = res.status().as_u16();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// A server without tenancy on a store never enabled for it is the server it was before the
+/// rules ran on every start: held against a start with no rules at all, at the first start on
+/// a new file and at the next one, it writes the same rows and records, has the same metric
+/// series and answers `/readyz` the same.
+#[tokio::test]
+async fn a_server_without_tenancy_on_a_store_never_enabled_is_as_before() {
+    let f = Fixture::new();
+    let [mut now, _] = f.tenancy_off();
+    let token = format!("as-before-admin-{}", "pass".repeat(6));
+    now.admin.token = Some(token.clone());
+    let policies = f.root.join("default.cedar");
+    std::fs::write(&policies, "permit (principal, action, resource);\n").unwrap();
+    now.policy.policies_path = Some(policies);
+    let mut before = now.clone();
+    now.audit.sqlite_path = f.root.join("store/now.db").to_string_lossy().into_owned();
+    before.audit.sqlite_path = f
+        .root
+        .join("store/before.db")
+        .to_string_lossy()
+        .into_owned();
+    for start in ["the first start", "the next start"] {
+        let with_rules = AppState::from_config(&now).unwrap();
+        let without = AppState::from_config_without_store_rules_for_tests(&before).unwrap();
+        assert!(with_rules.store_rules().is_some_and(|r| !r.tenancy_on));
+        assert!(without.store_rules().is_none());
+        assert!(with_rules.platform_records().is_none());
+        let mut seen = Vec::new();
+        for (state, config) in [(with_rules, &now), (without, &before)] {
+            let state = std::sync::Arc::new(state);
+            crate::takeover::install(&state);
+            let app = crate::router(
+                std::sync::Arc::clone(&state),
+                config.upstreams.clone(),
+                config,
+            );
+            let ready = probe(app.clone(), "/readyz").await;
+            // An admin action, which records.
+            let reload = axum::http::Request::builder()
+                .method("POST")
+                .uri("/admin/policies/reload")
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let done = tower::ServiceExt::oneshot(app, reload).await.unwrap();
+            assert_eq!(done.status(), 200, "{start}");
+            seen.push((
+                store_holds(std::path::Path::new(&config.audit.sqlite_path)),
+                series(&state),
+                ready,
+            ));
+        }
+        let (rules, none) = (&seen[0], &seen[1]);
+        assert_eq!(rules.0, none.0, "{start}: the store");
+        assert!(!rules.0 .1.is_empty(), "{start}: the action is recorded");
+        assert_eq!(rules.1, none.1, "{start}: the metrics");
+        assert_eq!(rules.2, none.2, "{start}: /readyz");
+        // Fenced, and not ready yet, right after the restart: both of them.
+        let fenced = rules.2 .1["checks"].get("dpop_restart_fence").is_some();
+        assert_eq!(rules.2 .0, if fenced { 503 } else { 200 }, "{start}");
+        assert!(rules.2 .1["checks"].get("platform_chain").is_none());
+        assert!(!rules.1.iter().any(|s| s.contains("tenancy_store_state")));
+    }
+    assert!(!f.key_file().exists(), "no platform key is read or made");
+}
+
+/// The rules fail closed: a store whose schema has the tables of the tenants' chains, and
+/// which does not answer their read, is not taken for one never enabled for tenancy. Nothing
+/// is written.
+#[test]
+fn a_store_whose_tenancy_cannot_be_read_refuses_the_start() {
+    for table in ["chain_meta", "tenant_audit", "tenant_audit_anchors"] {
+        let f = Fixture::new();
+        let [off, _] = f.tenancy_off();
+        drop(AppState::from_config(&off).unwrap());
+        rusqlite::Connection::open(f.db())
+            .unwrap()
+            .execute_batch(&format!("ALTER TABLE {table} RENAME TO {table}_gone"))
+            .unwrap();
+        let e = refused_with(AppState::from_config(&off), table);
+        assert!(!e.contains(TENANCY_REQUIRED_BY_STORE), "{e}");
+    }
+}
+
+/// What the config alone can get wrong with tenancy on is refused before the store opens: the
+/// marked store stays byte for byte as the command left it, with no file beside it, and no
+/// key of a tenant or of the platform is made. The same config without the fault starts.
+#[test]
+fn a_config_fault_leaves_a_pending_store_as_it_was() {
+    type Fault = fn(&mut Config, &std::path::Path);
+    let faults: [(&str, &str, Fault); 6] = [
+        (
+            "an upstream credential of the user's own",
+            "[[idps]] user_key_claim is not available yet with tenants",
+            |c, _| {
+                c.idps.push(
+                    serde_json::from_value(serde_json::json!({
+                        "issuer": "https://idp.test", "user_key_claim": "sub"
+                    }))
+                    .unwrap(),
+                );
+            },
+        ),
+        (
+            "an operator with no scope",
+            "[[admin.operators]] with tenancy on",
+            |c, _| {
+                c.admin.operators.push(crate::config::AdminOperator {
+                    name: "ops".into(),
+                    token_sha256: crate::operators::token_sha256_hex("ops-op-pass"),
+                    role: crate::operators::AdminRole::Admin,
+                    expires_at: None,
+                    scope: None,
+                    tenant: None,
+                });
+            },
+        ),
+        ("a guard that is not there", "guard_policies", |c, root| {
+            c.tenancy.as_mut().unwrap().guard_policies = Some(root.join("no-guard.cedar"));
+        }),
+        (
+            "a default set over the policy bound",
+            "the default tenant's policies with tenancy on",
+            |c, root| {
+                let file = root.join("default.cedar");
+                std::fs::write(
+                    &file,
+                    "@id(\"own\")\npermit (principal, action, resource);\n",
+                )
+                .unwrap();
+                c.policy.policies_path = Some(file);
+                c.tenancy.as_mut().unwrap().max_policy_bytes = 8;
+            },
+        ),
+        (
+            "a default set with an id kept for the guard",
+            "the default tenant's policies with tenancy on",
+            |c, root| {
+                let own = root.join("default.cedar");
+                std::fs::write(
+                    &own,
+                    "@id(\"platform:one\")\npermit (principal, action, resource);\n",
+                )
+                .unwrap();
+                c.policy.policies_path = Some(own);
+            },
+        ),
+        (
+            "a tenants directory that is not there",
+            "no-tenants",
+            |c, root| {
+                c.tenancy.as_mut().unwrap().directory = Some(root.join("no-tenants"));
+            },
+        ),
+    ];
+    let (f, _) = Fixture::new().pending();
+    // A tenant whose key the start would make.
+    let acme = f.root.join("tenants/acme");
+    std::fs::create_dir(&acme).unwrap();
+    std::fs::write(acme.join(crate::tenancy::spec::TENANT_FILE), "").unwrap();
+    let files = |dir: &str| -> Vec<(std::ffi::OsString, Vec<u8>)> {
+        let mut all: Vec<_> = std::fs::read_dir(f.root.join(dir))
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                let bytes = std::fs::read(e.path()).unwrap_or_default();
+                (e.file_name(), bytes)
+            })
+            .collect();
+        all.sort();
+        all
+    };
+    let before = files("store");
+    for (what, says, fault) in faults {
+        let mut config = f.config.clone();
+        fault(&mut config, &f.root);
+        let e = AppState::from_config_accepting_tenancy_for_tests(&config)
+            .err()
+            .unwrap_or_else(|| panic!("{what}: started"));
+        let e = format!("{e:#}");
+        assert!(e.contains(says), "{what}: {e}");
+        assert!(files("store") == before, "{what}: the store changed");
+        assert!(files("keys").is_empty(), "{what}: a key was made");
+    }
+    drop(f.start().unwrap());
+    assert_eq!(f.written().0, "enabled");
+    assert!(f.key_file().exists());
+}
+
+/// A store put back from a backup made before the command, with no sink to say what was lost,
+/// is a store never enabled for tenancy: a server without tenancy starts on it, and one with
+/// tenancy refuses it until the command ran again. Nothing of the platform chain survives, and
+/// the platform key made for the lost chain is not touched. (With a sink the start finds the
+/// lost records on Postgres: `tenancy::cluster_tests`. A SQLite store asks no reference.)
+#[test]
+fn restoring_a_pre_enable_backup_without_a_sink_is_a_store_not_enabled() {
+    let mut f = Fixture::new();
+    let [off, _] = f.tenancy_off();
+    drop(AppState::from_config(&off).unwrap());
+    let backup = f.root.join("backup.db");
+    std::fs::copy(f.db(), &backup).unwrap();
+    pending_sqlite_for_tests(&mut f.config, &f.root.join("store"));
+    drop(f.start().unwrap());
+    assert_eq!(f.written().0, "enabled");
+    let key = std::fs::read(f.key_file()).unwrap();
+    refused_with(AppState::from_config(&off), TENANCY_REQUIRED_BY_STORE);
+
+    for beside in ["audit.db-wal", "audit.db-shm"] {
+        let _ = std::fs::remove_file(f.root.join("store").join(beside));
+    }
+    std::fs::copy(&backup, f.db()).unwrap();
+    refused_with(f.start(), TENANCY_STORE_NOT_ENABLED);
+    assert_eq!(f.written(), ("not_enabled", None, 0, 0));
+    let state = AppState::from_config(&off).expect("a server without tenancy starts");
+    assert!(state.platform_records().is_none());
+    drop(state);
+    assert_eq!(f.written(), ("not_enabled", None, 0, 0));
+    assert_eq!(std::fs::read(f.key_file()).unwrap(), key);
+}
+
+/// With tenancy on, `/readyz` shows the platform chain and the metrics the store's state:
+/// `ok` and `2` once the start finished the step; `error` and `503` while the chain's head
+/// cannot be read, or its read does not answer in time, and `ok` again after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readyz_and_the_metrics_show_the_platform_chain() {
+    let (f, _) = Fixture::new().pending();
+    let state = std::sync::Arc::new(f.start().unwrap());
+    let app = crate::router(std::sync::Arc::clone(&state), Vec::new(), &f.config);
+    let gauge = || {
+        state
+            .metrics
+            .render()
+            .lines()
+            .find(|l| l.starts_with("attenuo_tenancy_store_state "))
+            .map(ToOwned::to_owned)
+    };
+    assert_eq!(gauge().as_deref(), Some("attenuo_tenancy_store_state 2"));
+    let (status, body) = probe(app.clone(), "/readyz").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["checks"]["platform_chain"], "ok", "{body}");
+
+    let tenancy = state.tenancy().unwrap();
+    *tenancy.before_head_read.lock().unwrap() = Some(std::sync::Arc::new(|chain: &str| {
+        assert_eq!(chain, "platform");
+        Err("the store is closed".into())
+    }));
+    let (status, body) = probe(app.clone(), "/readyz").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["ready"], false, "{body}");
+    assert_eq!(body["checks"]["platform_chain"], "error", "{body}");
+    // The store's own error stays in the log.
+    assert!(!body.to_string().contains("closed"), "{body}");
+
+    // A read that stalls: bounded, and not started again while it lasts.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    *tenancy.head_read_timeout.lock().unwrap() = Some(std::time::Duration::from_millis(100));
+    *tenancy.before_head_read.lock().unwrap() = Some(std::sync::Arc::new(move |_: &str| {
+        let _ = released.lock().unwrap().recv();
+        Ok(())
+    }));
+    for _ in 0..2 {
+        let (status, body) = probe(app.clone(), "/readyz").await;
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["checks"]["platform_chain"], "error", "{body}");
+    }
+    assert_eq!(tenancy.head_reads.lock().unwrap().len(), 1);
+    *tenancy.before_head_read.lock().unwrap() = None;
+    *tenancy.head_read_timeout.lock().unwrap() = None;
+    release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !tenancy.head_reads.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the read did not end");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let (status, body) = probe(app, "/readyz").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["checks"]["platform_chain"], "ok", "{body}");
 }

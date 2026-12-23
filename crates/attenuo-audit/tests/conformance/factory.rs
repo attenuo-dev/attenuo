@@ -17,11 +17,11 @@ use std::sync::Arc;
 use attenuo_audit::value_seal::testing::TestSealing;
 use attenuo_audit::{
     AuditChainsIn, AuditError, AuditLog, AuditSink, AuditStore, AuditTenancy, ConsoleAccountStore,
-    ConsoleSessionStore, KeyRowsIn, LeasePrune, LeaseStore, LeaseTree, LeaseTreeIn, MemoryAudit,
-    MemoryLeaseStore, NodeMarker, NoticeOutbox, NoticeOutboxIn, PendingRecords, RecordedChanges,
-    RecordedChangesIn, ReplayOutcome, ReplayStore, RunStatePrune, SessionPrune, SetValuesSealed,
-    SqliteAudit, SqliteLeaseStore, StoreRetention, TenantAuditStore, TenantLeaseStore,
-    TenantScoped, TwoStep, WindowPrune,
+    ConsoleSessionStore, DelegatedKeysIn, KeyRowsIn, LeasePrune, LeaseStore, LeaseTree,
+    LeaseTreeIn, MemoryAudit, MemoryLeaseStore, NodeMarker, NoticeOutbox, NoticeOutboxIn,
+    PendingRecords, RecordedChanges, RecordedChangesIn, ReplayOutcome, ReplayStore, RunStatePrune,
+    SessionPrune, SetValuesSealed, SqliteAudit, SqliteLeaseStore, StoreRetention, TenantAuditStore,
+    TenantLeaseStore, TenantScoped, TwoStep, WindowPrune,
 };
 use attenuo_core::TenantId;
 use attenuo_token::DetachedSigner;
@@ -53,7 +53,8 @@ pub enum Cap {
     /// and append the records after it.
     AtomicRecords,
     /// [`Factory::plant_bad_key_row`]: leave a key row in a form the store's own checks
-    /// refuse, as someone with write access to the database could.
+    /// refuse, as someone with write access to the database could; and
+    /// [`Factory::plant_bad_delegated_key`], the same for a delegated token key.
     RawKeyRows,
 }
 
@@ -99,6 +100,7 @@ pub trait RawLeases:
     + ConsoleSessionStore
     + ConsoleAccountStore
     + KeyRowsIn
+    + DelegatedKeysIn
     + SetValuesSealed
     + Debug
 {
@@ -111,6 +113,7 @@ impl<
             + ConsoleSessionStore
             + ConsoleAccountStore
             + KeyRowsIn
+            + DelegatedKeysIn
             + SetValuesSealed
             + Debug
             + ?Sized,
@@ -518,6 +521,15 @@ pub trait Factory: Sync {
         )
     }
 
+    /// Insert a row of `delegated_keys` for `db`'s tenant that is the row `from` under the name
+    /// `kid`, so that its certificate names another key ([`Cap::RawKeyRows`] only).
+    fn plant_bad_delegated_key(&self, _db: &Db, _from: &str, _kid: &str) {
+        panic!(
+            "{} cannot write delegated keys behind the store (no Cap::RawKeyRows)",
+            self.name()
+        )
+    }
+
     /// A handle on the database of `db` with no sealing, as a process that was given none has
     /// ([`Cap::RawKeyRows`] only, as the four after it).
     fn open_unsealed(&self, _db: &Db) -> Db {
@@ -581,6 +593,10 @@ impl<F: Factory + ?Sized> Factory for &F {
         (**self).plant_bad_key_row(db, id);
     }
 
+    fn plant_bad_delegated_key(&self, db: &Db, from: &str, kid: &str) {
+        (**self).plant_bad_delegated_key(db, from, kid);
+    }
+
     fn tenant_run(&self) -> bool {
         (**self).tenant_run()
     }
@@ -617,6 +633,10 @@ impl<F: Factory> Factory for OtherTenant<F> {
 
     fn plant_bad_key_row(&self, db: &Db, id: &str) {
         self.0.plant_bad_key_row(db, id);
+    }
+
+    fn plant_bad_delegated_key(&self, db: &Db, from: &str, kid: &str) {
+        self.0.plant_bad_delegated_key(db, from, kid);
     }
 
     fn tenant_run(&self) -> bool {
@@ -677,6 +697,10 @@ impl<F: Factory> Factory for Sealed<F> {
 
     fn plant_bad_key_row(&self, db: &Db, id: &str) {
         self.0.plant_bad_key_row(db, id);
+    }
+
+    fn plant_bad_delegated_key(&self, db: &Db, from: &str, kid: &str) {
+        self.0.plant_bad_delegated_key(db, from, kid);
     }
 
     fn tenant_run(&self) -> bool {
@@ -1021,6 +1045,22 @@ impl Factory for Sqlite {
                 Ok(())
             })
             .expect("change the key row");
+    }
+
+    fn plant_bad_delegated_key(&self, db: &Db, from: &str, kid: &str) {
+        let tenant = db.tenant.as_str().to_string();
+        db.raw_audit()
+            .with_connection(|c| {
+                let n = c.execute(
+                    "INSERT INTO delegated_keys SELECT tenant, ?3, node, epoch, certified_by, \
+                     not_before, not_after, verify_until, certificate, created_at, withdrawn_at \
+                     FROM delegated_keys WHERE tenant = ?1 AND kid = ?2",
+                    rusqlite::params![tenant, from, kid],
+                )?;
+                assert_eq!(n, 1, "the delegated key {from} of {tenant}");
+                Ok(())
+            })
+            .expect("write the delegated key");
     }
 }
 
@@ -1446,6 +1486,24 @@ mod pg {
                     ))
                 })
                 .expect("change the key row");
+        }
+
+        fn plant_bad_delegated_key(&self, db: &Db, from: &str, kid: &str) {
+            let schema = db.pg.clone().expect("a Postgres handle has its schema");
+            let tenant = lit(db.tenant.as_str());
+            let sql = format!(
+                "SET LOCAL attenuo.tenant = {tenant}; DO $edit$ BEGIN INSERT INTO \
+                 delegated_keys SELECT tenant, {}, node, epoch, certified_by, not_before, \
+                 not_after, verify_until, certificate, created_at, withdrawn_at FROM \
+                 delegated_keys WHERE tenant = {tenant} AND kid = {}; IF NOT FOUND THEN RAISE \
+                 EXCEPTION 'the edit changed nothing'; END IF; END $edit$",
+                lit(kid),
+                lit(from)
+            );
+            schema
+                .admin
+                .with_write_tx(|_, tx| tx.batch(&sql))
+                .expect("write the delegated key");
         }
     }
 }

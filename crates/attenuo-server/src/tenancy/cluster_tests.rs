@@ -8,8 +8,11 @@
 //! without it the test says why and passes, unless `ATTENUO_REQUIRE_POSTGRES=1`. Tenancy is
 //! turned on through the test-only constructors, so this test lives in the library (an
 //! integration test cannot turn it on until plan PR 13 accepts it). The tests of a real start
-//! run `AppState::from_config_on_postgres_accepting_tenancy_for_tests`, the start with only
-//! the refusal of `[tenancy] enabled = true` skipped.
+//! run `AppState::from_config_accepting_tenancy_for_tests` on a config with `[store] backend =
+//! "postgres"`: the start with only the refusal of `[tenancy] enabled = true` skipped, so the
+//! checks of the runtime login, of the prune login, of a pooler and of the clock run in each.
+//! Each schema is therefore made as `roles.sql` makes it, with two logins of its own, and the
+//! tests run only on a cluster made for them (`ATTENUO_TEST_POSTGRES_THROWAWAY=1`).
 #![cfg(feature = "postgres")]
 
 use std::sync::Arc;
@@ -27,9 +30,57 @@ use crate::AppState;
 
 const URL_ENV: &str = "ATTENUO_TEST_POSTGRES_URL";
 const REQUIRE_ENV: &str = "ATTENUO_REQUIRE_POSTGRES";
+const THROWAWAY_ENV: &str = "ATTENUO_TEST_POSTGRES_THROWAWAY";
+
+/// `sql`, which changes the cluster's roles, under a lock of the database: every test run
+/// shares the roles, and two changes at once can meet in the role catalog ("tuple
+/// concurrently updated"). The statements of one batch are one transaction, which holds it.
+fn on_roles(sql: &str) -> String {
+    format!("SELECT pg_advisory_xact_lock(424210); {sql}")
+}
+
+/// A login role made for one test, with its password in a private file.
+struct Login {
+    role: String,
+    url: String,
+    password_file: std::path::PathBuf,
+}
+
+impl Login {
+    /// A login in `group` alone, as `roles.sql` says to make the server's.
+    fn create(superuser: &PostgresConfig, group: &str, dir: &std::path::Path) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        let role = format!("tenancytest_{}", uuid::Uuid::new_v4().simple());
+        let password = uuid::Uuid::new_v4().simple().to_string();
+        attenuo_audit::postgres::run_sql_for_tests(
+            superuser,
+            &on_roles(&format!(
+                "CREATE ROLE {role} LOGIN PASSWORD '{password}' IN ROLE {group}"
+            )),
+        )
+        .expect("a login role");
+        let password_file = dir.join(&role);
+        std::fs::write(&password_file, password).unwrap();
+        std::fs::set_permissions(&password_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let rest = superuser
+            .url
+            .strip_prefix("postgres://")
+            .expect("a postgres:// URL");
+        let host = rest.split_once('@').map_or(rest, |(_, h)| h);
+        Self {
+            url: format!("postgres://{role}@{host}"),
+            role,
+            password_file,
+        }
+    }
+}
 
 struct Db {
+    /// The schema as the test cluster's superuser, for what its owner does.
     config: PostgresConfig,
+    /// The server's logins of a start from the config.
+    runtime: Login,
+    prune: Login,
     admin: PostgresLeaseStore,
     reader: Arc<attenuo_audit::ClusterStore>,
     dir: tempfile::TempDir,
@@ -52,6 +103,15 @@ impl Db {
             eprintln!("{test}: skipped, {URL_ENV} is not set");
             return None;
         };
+        if std::env::var(THROWAWAY_ENV).as_deref() != Ok("1") {
+            let required = std::env::var(REQUIRE_ENV).is_ok_and(|v| v == "1");
+            assert!(!required, "{REQUIRE_ENV}=1 but {THROWAWAY_ENV} is not 1");
+            eprintln!(
+                "{test}: skipped, it makes login roles; set {THROWAWAY_ENV}=1 on a cluster made \
+                 for the tests"
+            );
+            return None;
+        }
         let mut config = PostgresConfig::new(url);
         if std::env::var_os("PGPASSWORD").is_some() {
             config.password = PasswordSource::Env("PGPASSWORD".into());
@@ -59,20 +119,35 @@ impl Db {
         config.schema = format!("pgtenancy_{}", uuid::Uuid::new_v4().simple());
         config.replication = Some(attenuo_audit::ReplicationMode::Storage);
         config.rollback_reference = attenuo_audit::RollbackReference::NoneAttested;
-        let (admin, reader) = tokio::task::spawn_blocking({
+        let dir = tempfile::tempdir().unwrap();
+        let (admin, reader, runtime, prune) = tokio::task::spawn_blocking({
             let config = config.clone();
+            let secrets = dir.path().to_owned();
             move || {
+                // The roles before the migration, which grants them the tables.
+                let (runtime, prune) = {
+                    attenuo_audit::postgres::run_sql_for_tests(
+                        &config,
+                        &on_roles(&attenuo_audit::postgres::roles_sql(&config.schema).unwrap()),
+                    )
+                    .expect("the role script");
+                    (
+                        Login::create(&config, "attenuo_runtime", &secrets),
+                        Login::create(&config, "attenuo_prune", &secrets),
+                    )
+                };
                 PostgresLeaseStore::migrate(&config).expect("migrate a fresh schema");
                 (
                     PostgresLeaseStore::open(&config, &Fence::new()).expect("open it"),
                     attenuo_audit::ClusterStore::open(&config, &Fence::new(), "test-reader")
                         .expect("open the cluster tables"),
+                    runtime,
+                    prune,
                 )
             }
         })
         .await
         .unwrap();
-        let dir = tempfile::tempdir().unwrap();
         let key = attenuo_token::Issuer::generate(attenuo_token::IssuerConfig {
             issuer: "https://attenuo.example".into(),
             audience: "attenuo-test".into(),
@@ -84,17 +159,17 @@ impl Db {
         let text = format!(
             "[issuer]\nissuer = \"https://attenuo.example\"\naudience = \"attenuo-test\"\n\
              private_key_pem_path = {key:?}\n\n\
-             [audit]\nsqlite_path = {sqlite:?}\n\n\
              [token]\ndpop = \"off\"\n\n\
              [admin]\ntoken = \"{admin}\"\n",
             key = dir.path().join("k1.pem").display().to_string(),
-            sqlite = dir.path().join("unused.sqlite").display().to_string(),
             admin = admin_token,
         );
         std::fs::write(dir.path().join("attenuo.toml"), text).unwrap();
         std::fs::create_dir(dir.path().join("tenants")).unwrap();
         Some(Self {
             config,
+            runtime,
+            prune,
             admin,
             reader: Arc::new(reader),
             dir,
@@ -176,11 +251,15 @@ impl Db {
         leader.margin = Duration::from_millis(500);
         let pg = self.config.clone();
         let state = tokio::task::spawn_blocking(move || {
-            AppState::from_config_on_postgres(
+            AppState::without_store_rules_for_tests(
                 &cfg,
                 attenuo_core::clock::system_clock(),
-                &pg,
-                leader,
+                crate::state::Storage::Postgres {
+                    config: Box::new(pg),
+                    leader,
+                    checks: None,
+                    chain_keys: Vec::new(),
+                },
             )
             .and_then(|s| s.with_tenancy_for_tests(&with))
             .map(Arc::new)
@@ -221,6 +300,14 @@ impl Drop for Db {
         if let Err(e) = self.admin.execute_batch(&sql) {
             eprintln!("could not drop the test schema {}: {e}", self.config.schema);
         }
+        for role in [&self.runtime.role, &self.prune.role] {
+            if let Err(e) = self
+                .admin
+                .execute_batch(&on_roles(&format!("DROP ROLE {role}")))
+            {
+                eprintln!("could not drop the test role {role}: {e}");
+            }
+        }
     }
 }
 
@@ -248,6 +335,30 @@ impl Node {
     async fn ready(&self) -> Option<u64> {
         self.state().leadership.ensure_ready().await;
         self.state().leadership.serving_epoch()
+    }
+
+    /// The lease's connection is opened again at the next tick, which runs the full rollback
+    /// check.
+    async fn reopen_lease(&self) {
+        let state = Arc::clone(self.state());
+        tokio::task::spawn_blocking(move || {
+            state
+                .leadership
+                .with_lease_for_tests(|l| l.reconnect_from_timeline_for_tests(None))
+        })
+        .await
+        .unwrap()
+        .expect("the lease runs");
+    }
+
+    /// The takeover just tried failed, and only for a reason that names `why`.
+    #[track_caller]
+    fn refused_to_lead_for(&self, why: &str) {
+        let failed = self.state().leadership.takeover_failures();
+        assert!(
+            !failed.is_empty() && failed.iter().all(|e| e.contains(why)),
+            "{why}: {failed:?}"
+        );
     }
 
     async fn eventually_serving(&self) -> Option<u64> {
@@ -1158,6 +1269,8 @@ struct Reference {
     got: std::sync::Mutex<Vec<axum::body::Bytes>>,
     refuse: std::sync::atomic::AtomicBool,
     down: std::sync::atomic::AtomicBool,
+    /// Each chain a reference was asked for: `None` is the default one.
+    asked: std::sync::Mutex<std::collections::BTreeSet<Option<String>>>,
 }
 
 impl Reference {
@@ -1173,6 +1286,7 @@ impl Reference {
                 return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             let tenant = q.get("tenant").cloned();
+            r.asked.lock().unwrap().insert(tenant.clone());
             if let Some(body) = tenant
                 .as_ref()
                 .and_then(|t| r.planted.lock().unwrap().get(t).cloned())
@@ -1301,15 +1415,36 @@ impl Db {
         self.start_as(name, sink, required, true).await
     }
 
-    /// [`start_with`](Self::start_with), with tenancy on or off. With tenancy on, the schema
-    /// is enabled for it first, once.
-    async fn start_as(
-        &self,
-        name: &str,
-        sink: &str,
-        required: bool,
-        tenancy_on: bool,
-    ) -> anyhow::Result<Node> {
+    /// `[store]` of the node `name`: the schema through the runtime login and the prune login.
+    fn store_section(&self, name: &str, required: bool) -> crate::config::StoreSection {
+        use crate::config::{
+            StoreBackend, StoreReplication, StoreRollbackReference, StoreSection, StoreTls,
+        };
+        StoreSection {
+            backend: StoreBackend::Postgres,
+            url: Some(self.runtime.url.clone()),
+            password_file: Some(self.runtime.password_file.clone()),
+            prune_url: Some(self.prune.url.clone()),
+            prune_password_file: Some(self.prune.password_file.clone()),
+            schema: self.config.schema.clone(),
+            tls: StoreTls::Disable,
+            checkout_timeout_ms: u64::try_from(self.config.checkout_timeout.as_millis()).unwrap(),
+            replication: Some(StoreReplication::Storage),
+            rollback_reference: if required {
+                StoreRollbackReference::Required
+            } else {
+                StoreRollbackReference::NoneAttested
+            },
+            node_name: Some(name.to_owned()),
+            leader_ttl_seconds: 2,
+            leader_renew_ms: 200,
+            leader_margin_ms: 500,
+            ..StoreSection::default()
+        }
+    }
+
+    /// The config of the node `name` on this schema, tenancy on, read from a file of its own.
+    fn config_of(&self, name: &str, sink: &str, required: bool) -> Config {
         let text = std::fs::read_to_string(self.dir.path().join("attenuo.toml")).unwrap();
         let path = self.dir.path().join(format!("attenuo-{name}.toml"));
         let sink = if sink.is_empty() {
@@ -1336,12 +1471,34 @@ impl Db {
         {
             crate::tenancy::platform::platform_tests::pin_as_stored(&mut cfg, self.markers());
         }
-        let mut pg = self.config.clone();
-        pg.rollback_reference = if required {
-            attenuo_audit::RollbackReference::Required
-        } else {
-            attenuo_audit::RollbackReference::NoneAttested
-        };
+        cfg.store = self.store_section(name, required);
+        cfg
+    }
+
+    /// A server without tenancy, started with none of the store's rules, on a required
+    /// reference.
+    async fn start_without_rules(&self, name: &str, sink: &str) -> anyhow::Result<Node> {
+        let mut cfg = self.config_of(name, sink, true);
+        cfg.tenancy = None;
+        let state = tokio::task::spawn_blocking(move || {
+            AppState::from_config_without_store_rules_for_tests(&cfg).map(Arc::new)
+        })
+        .await
+        .unwrap()?;
+        crate::takeover::install(&state);
+        Ok(Node { state: Some(state) })
+    }
+
+    /// [`start_with`](Self::start_with), with tenancy on or off (off: [`AppState::from_config`],
+    /// the start of a server). With tenancy on, the schema is enabled for it first, once.
+    async fn start_as(
+        &self,
+        name: &str,
+        sink: &str,
+        required: bool,
+        tenancy_on: bool,
+    ) -> anyhow::Result<Node> {
+        let mut cfg = self.config_of(name, sink, required);
         if !tenancy_on {
             cfg.tenancy = None;
         } else if !self.enabled.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -1360,17 +1517,12 @@ impl Db {
             .await
             .unwrap();
         }
-        let mut leader = LeaderConfig::new(name);
-        leader.ttl = Duration::from_millis(2_000);
-        leader.renew_every = Duration::from_millis(200);
-        leader.margin = Duration::from_millis(500);
         let state = tokio::task::spawn_blocking(move || {
-            AppState::from_config_on_postgres_accepting_tenancy_for_tests(
-                &cfg,
-                attenuo_core::clock::system_clock(),
-                &pg,
-                leader,
-            )
+            if tenancy_on {
+                AppState::from_config_accepting_tenancy_for_tests(&cfg)
+            } else {
+                AppState::from_config(&cfg)
+            }
             .map(Arc::new)
         })
         .await
@@ -2384,10 +2536,11 @@ async fn a_takeover_finishes_turning_tenancy_on_before_its_promotion() {
 
 /// The rules run again at a takeover (a standby may have waited while the store changed): a
 /// standby with tenancy off, started on a store not enabled, refuses to lead once the command
-/// enabled the store, and writes nothing.
+/// enabled the store, and writes nothing. Both nodes are real starts
+/// ([`AppState::from_config`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_standby_with_tenancy_off_refuses_a_store_enabled_meanwhile() {
-    let Some(db) = Db::new("a_standby_with_tenancy_off_refuses_a_store_enabled_meanwhile").await
+async fn a_tenancy_off_standby_refuses_to_take_over_a_pending_store() {
+    let Some(db) = Db::new("a_tenancy_off_standby_refuses_to_take_over_a_pending_store").await
     else {
         return;
     };
@@ -2409,6 +2562,7 @@ async fn a_standby_with_tenancy_off_refuses_a_store_enabled_meanwhile() {
         None,
         "a node with tenancy off served an enabled store"
     );
+    b.refused_to_lead_for(super::platform::TENANCY_REQUIRED_BY_STORE);
     let facts = b.state().unscoped_audit().tenancy_facts().unwrap();
     assert!(facts.marker.is_some());
     assert!(
@@ -3796,6 +3950,83 @@ async fn a_report_with_late_key_files_after_a_rotation_does_not_show_every_set_a
     let report = db.report_of(&b).await;
     assert_eq!(report["in_force_verified"], json!(false), "{report}");
     assert!(report["drift"].as_array().unwrap().len() >= 5, "{report}");
+}
+
+/// The leader's keys in memory are the keys in force, so while its key files are late a record
+/// that none of them signed does not verify there: every set is drift, not null as on a
+/// standby. A keys reload that has written its record and not yet swapped its keys is no such
+/// case: the report waits for its swap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leader_with_late_key_files_says_that_a_record_does_not_verify() {
+    let Some(db) = Db::new("a_leader_with_late_key_files_says_that_a_record_does_not_verify").await
+    else {
+        return;
+    };
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    let reads = &a.state().reload_reads;
+    reads.set_limit("cluster report: keys", Duration::from_millis(100));
+    let held = hold(a.state(), "cluster report: keys");
+    let plant = |row: &attenuo_audit::InForceRecord| {
+        db.admin
+            .execute_batch(&format!(
+                "INSERT INTO cluster_in_force (epoch, seq, node_id, digests, kid, signature, \
+                 recorded_at) VALUES (1, {}, '{}', '{}', '{}', 'AAAA', now())",
+                row.seq + 1,
+                row.node_id,
+                row.digests,
+                row.kid
+            ))
+            .unwrap();
+    };
+
+    // A keys reload between its record and its swap, under the lock it holds for both.
+    let (state, key) = (Arc::clone(a.state()), new_key());
+    let (term, epoch) = state.leadership.serving().expect("a serves");
+    let (recorded, record) = tokio::sync::oneshot::channel();
+    let reload = tokio::task::spawn_blocking(move || {
+        crate::cluster::Scope::run(Some(crate::cluster::Scope::Term { term, epoch }), || {
+            let _lock = state.leadership.in_force_lock.lock().unwrap();
+            let store = state.leadership.cluster_store().unwrap();
+            let digests = store.newest_in_force().unwrap().unwrap().digests;
+            let signer = key.detached_signer();
+            store.record_in_force(epoch, &digests, &signer).unwrap();
+            recorded.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            let new = crate::issuer_keys::IssuerKeys::new(key).unwrap();
+            let tenant = Arc::clone(state.tenants().default_tenant());
+            let swapped = state.leadership.change_memory(|c| tenant.keys.swap(new, c));
+            swapped.unwrap();
+        });
+    });
+    record.await.unwrap();
+    let report = ends(db.report_of(&a)).await;
+    assert_eq!(report["files"]["digests"]["keys"], "unchecked", "{report}");
+    assert_eq!(report["in_force_verified"], true, "{report}");
+    reload.await.unwrap();
+
+    let b = db.node_with_key_files("b").await;
+    assert_eq!(b.tick().await, Role::Standby);
+    b.state()
+        .reload_reads
+        .set_limit("cluster report: keys", Duration::from_millis(100));
+    let held_b = hold(b.state(), "cluster report: keys");
+    plant(&newest_in_force(&db).await);
+    for (node, verified) in [(&a, json!(false)), (&b, Value::Null)] {
+        let report = ends(db.report_of(node)).await;
+        assert_eq!(report["files"]["digests"]["keys"], "unchecked", "{report}");
+        assert_eq!(report["in_force_verified"], verified, "{report}");
+        let body = ends(route_of(node)).await;
+        assert_eq!(body["in_force"]["verified"], verified, "{body}");
+        assert_eq!(body["drift"], report["drift"], "{body}");
+        let drift = report["drift"].as_array().unwrap();
+        let named = |set: &str| drift.iter().any(|d| d == set);
+        for set in crate::cluster_status::SETS {
+            assert_eq!(named(set), verified == json!(false), "{set}: {report}");
+        }
+    }
+    drop((held, held_b));
 }
 
 /// What a report could not read is never taken as equal by a takeover: a standby whose tenant
@@ -5350,9 +5581,11 @@ async fn the_record_made_before_the_enable_is_checked_under_the_issuer_key_once(
             "{set}: {body}"
         );
     }
-    // The node's report verifies the record on the enabled store.
+    // The node's report verifies the record on the pending store.
     let report = db.report_of(&b).await;
     assert_eq!(report["in_force_verified"], true, "{report}");
+    // So does a node whose `[issuer]` keys Vault holds, with those in memory.
+    verified_with_vault(&db, &b, true).await;
     let drift = report["drift"].as_array().unwrap().clone();
     for set in crate::cluster_status::DEFAULT_SETS {
         assert!(!drift.iter().any(|d| d == set), "{set} drifts: {report}");
@@ -5408,6 +5641,9 @@ async fn the_record_made_before_the_enable_is_checked_under_the_issuer_key_once(
     let body = route_of(&b).await;
     assert_eq!(body["in_force"]["verified"], true, "{body}");
     assert_eq!(body["drift"], json!([]), "{body}");
+    // A record of the platform key, with the `[issuer]` keys in Vault.
+    let body = verified_with_vault(&db, &b, true).await;
+    assert_eq!(body["drift"], json!([]), "{body}");
 
     // An `[issuer]`-signed record at another place on this marked store does not count, in
     // the route either.
@@ -5439,8 +5675,9 @@ async fn the_record_made_before_the_enable_is_checked_under_the_issuer_key_once(
     let body = route_of(&b).await;
     assert_eq!(body["in_force"]["verified"], false, "{body}");
     assert_eq!(db.report_of(&b).await["in_force_verified"], false);
-    // Nor is it called not known while the `[issuer]` key files do not answer: the record is
-    // the platform key's to sign, and that one was read.
+    // Nor is it called not known with the `[issuer]` keys in Vault, or while their files do not
+    // answer: the record is the platform key's to sign, and that one was read.
+    verified_with_vault(&db, &b, false).await;
     let _held = hold(b.state(), "cluster report: keys");
     let reads = &b.state().reload_reads;
     reads.set_limit("cluster report: keys", Duration::from_millis(100));
@@ -5449,6 +5686,26 @@ async fn the_record_made_before_the_enable_is_checked_under_the_issuer_key_once(
     assert_eq!(body["in_force"]["verified"], false, "{body}");
     let report = ends(db.report_of(&b)).await;
     assert_eq!(report["in_force_verified"], false, "{report}");
+}
+
+/// With an `[issuer.vault]` in `node`'s config file in place of the signing key's file, its
+/// report and the route do not read `keys`, and say `verified` of the digests in force. The
+/// route's body.
+async fn verified_with_vault(db: &Db, node: &Node, verified: bool) -> Value {
+    let config = node.state().config_path.clone().unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    let signing = text.lines().find(|l| l.starts_with("private_key_pem_path"));
+    let vault = "\n[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\n\
+                 token_path = \"/nowhere\"\nkey_version = 1\nexpected_kids = []\n";
+    std::fs::write(&config, text.replace(signing.unwrap(), vault)).unwrap();
+    let report = ends(db.report_of(node)).await;
+    assert_eq!(report["files"]["digests"]["keys"], "unchecked", "{report}");
+    assert_eq!(report["in_force_verified"], verified, "{report}");
+    let body = ends(route_of(node)).await;
+    assert_eq!(body["files"]["digests"]["keys"], "unchecked", "{body}");
+    assert_eq!(body["in_force"]["verified"], verified, "{body}");
+    std::fs::write(&config, text).unwrap();
+    body
 }
 
 /// `GET /admin/cluster` on `node`, its body.
@@ -7851,4 +8108,577 @@ async fn a_reload_whose_digests_do_not_fit_the_record_is_refused_whole() {
     std::fs::remove_dir_all(db.tenants().join(name(1))).unwrap();
     reload_tenants_on(&a).await.unwrap();
     assert!(served(fit));
+}
+
+/// `node`, with tenancy on, takes the lead at `epoch` over a store a server without tenancy
+/// led before, and finishes the enable. Its files hold sets the last leader did not enforce
+/// (the tenants, the guard, the platform's keys), so its takeover is refused until the
+/// operator accepts them, as for any set.
+async fn first_lead_with_tenancy(node: &Node, epoch: u64) {
+    assert_eq!(node.tick().await, Role::Leader { epoch });
+    assert_eq!(
+        node.ready().await,
+        None,
+        "the new sets are not accepted yet"
+    );
+    let leadership = &node.state().leadership;
+    let refused = leadership
+        .refused_override()
+        .expect("the takeover is refused for its digests");
+    leadership.accept_cluster_digests(&refused.value()).unwrap();
+    assert!(node.eventually_serving().await.is_some());
+    assert_eq!(tenancy_of(node), "enabled");
+}
+
+/// A start with tenancy on makes every check of the logins that a server's start makes: a
+/// runtime login that may do more than the server needs, or a prune login that is the runtime
+/// one, is refused, and the store stays pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_with_tenancy_on_checks_its_logins() {
+    let Some(db) = Db::new("a_start_with_tenancy_on_checks_its_logins").await else {
+        return;
+    };
+    db.enable_now().await;
+    let good = db.config_of("a", "", false);
+    let mut over = good.clone();
+    over.store.url = Some(db.config.url.clone());
+    over.store.password_file = None;
+    over.store.password_env = Some("PGPASSWORD".into());
+    let mut same = good.clone();
+    same.store.prune_url = good.store.url.clone();
+    same.store.prune_password_file = good.store.password_file.clone();
+    for (what, says, cfg) in [
+        ("a superuser", "superuser", over),
+        ("one login for both", "attenuo_prune", same),
+    ] {
+        let e = tokio::task::spawn_blocking(move || {
+            AppState::from_config_accepting_tenancy_for_tests(&cfg).err()
+        })
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("{what}: started"));
+        let e = format!("{e:#}");
+        assert!(e.contains(says), "{what}: {e}");
+    }
+    assert_eq!(db.count("SELECT count(*) FROM tenant_audit"), 0);
+    let a = db.start_with("a", "", false).await.expect("a starts");
+    assert_eq!(tenancy_of(&a), "pending");
+}
+
+/// The same with the store's enable finished: another node led with tenancy on while the
+/// standby waited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenancy_off_standby_refuses_to_take_over_an_enabled_store() {
+    let Some(db) = Db::new("a_tenancy_off_standby_refuses_to_take_over_an_enabled_store").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let a = db.start_as("a", &url, true, false).await.expect("a starts");
+    let b = db.start_as("b", &url, true, false).await.expect("b starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    assert_eq!(b.tick().await, Role::Standby);
+    b.state().leadership.pause_ticks(true);
+    drop(a);
+    db.run_out();
+    db.enable_now().await;
+    let c = db.start("c", &url).await.expect("c starts");
+    first_lead_with_tenancy(&c, 2).await;
+    drop(c);
+    db.run_out();
+    let rows = |db: &Db| {
+        (
+            db.count("SELECT count(*) FROM audit"),
+            db.count("SELECT count(*) FROM tenant_audit"),
+        )
+    };
+    let before = rows(&db);
+    assert!(matches!(b.tick().await, Role::Leader { .. }));
+    assert_eq!(
+        b.ready().await,
+        None,
+        "a node with tenancy off served an enabled store"
+    );
+    b.refused_to_lead_for(super::platform::TENANCY_REQUIRED_BY_STORE);
+    assert_eq!(rows(&db), before, "nothing written");
+}
+
+/// A server without tenancy does not start on a store pending or enabled for it, whoever
+/// leads: a real start, through the runtime login.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_with_tenancy_off_refuses_a_pending_and_an_enabled_store() {
+    let Some(db) = Db::new("a_start_with_tenancy_off_refuses_a_pending_and_an_enabled_store").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let refused = |r: anyhow::Result<Node>| {
+        let e = format!("{:#}", r.err().expect("refused"));
+        assert!(
+            e.contains(super::platform::TENANCY_REQUIRED_BY_STORE),
+            "{e}"
+        );
+        assert!(e.contains("attenuo store enable-tenancy"), "{e}");
+    };
+    db.enable_now().await;
+    refused(db.start_as("off", &url, true, false).await);
+    assert_eq!(db.count("SELECT count(*) FROM tenant_audit"), 0);
+    assert!(!db.platform_key().exists());
+    let a = db.start("a", &url).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    assert_eq!(tenancy_of(&a), "enabled");
+    refused(db.start_as("off", &url, true, false).await);
+}
+
+impl Db {
+    /// The (seq, tool, decision, reason) of each record of the default chain, in order.
+    fn default_records(&self) -> String {
+        self.admin
+            .with_raw_tx(|tx| {
+                tx.value_text(
+                    "SELECT coalesce(string_agg(concat_ws(' ', seq, tool, \
+                     record_json::jsonb ->> 'decision', record_json::jsonb ->> 'reason'), E'\n' \
+                     ORDER BY seq), '') FROM audit",
+                )
+            })
+            .unwrap()
+    }
+
+    /// Each table of the schema with its number of rows.
+    fn table_rows(&self) -> String {
+        self.admin
+            .with_raw_tx(|tx| {
+                tx.value_text(
+                    "SELECT string_agg(t.tablename || ' ' || (xpath('/row/n/text()', \
+                     query_to_xml(format('SELECT count(*) AS n FROM %I.%I', t.schemaname, \
+                     t.tablename), false, true, '')))[1]::text, E'\n' ORDER BY t.tablename) \
+                     FROM pg_tables t WHERE t.schemaname = current_schema()",
+                )
+            })
+            .unwrap()
+    }
+}
+
+/// The node's `/readyz`, without a credential, in process.
+async fn readyz_of(node: &Node, cfg: &Config) -> (u16, Value) {
+    use tower::ServiceExt as _;
+    let app = crate::router(Arc::clone(node.state()), Vec::new(), cfg);
+    let req = axum::http::Request::builder()
+        .uri("/readyz")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    let status = res.status().as_u16();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// A server without tenancy on a Postgres store never enabled for it starts, waits and takes
+/// over as before the rules ran on every start: held against nodes with no rules at all, the
+/// leader and the standby answer the same `/readyz`, have the same metric series, and the
+/// store holds the same rows and records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_without_tenancy_on_a_store_never_enabled_is_as_before() {
+    let mut seen = Vec::new();
+    for rules in [true, false] {
+        let Some(db) =
+            Db::new("a_node_without_tenancy_on_a_store_never_enabled_is_as_before").await
+        else {
+            return;
+        };
+        let (reference, _sink, url) = Reference::start().await;
+        let mut shown = Vec::new();
+        let start = |name: &'static str| {
+            let (db, url) = (&db, &url);
+            async move {
+                if rules {
+                    db.start_as(name, url, true, false).await
+                } else {
+                    db.start_without_rules(name, url).await
+                }
+                .expect("starts")
+            }
+        };
+        let a = start("a").await;
+        let b = start("b").await;
+        for n in [&a, &b] {
+            assert_eq!(n.state().store_rules().is_some(), rules);
+            let check = n.state().leadership.full_check().expect("a full check");
+            assert!(!check.loads_a_platform_key(), "there is no platform key");
+        }
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert_eq!(a.ready().await, Some(1));
+        assert_eq!(b.tick().await, Role::Standby);
+        let cfg = Config::load(&db.dir.path().join("attenuo-a.toml")).unwrap();
+        let show = |n: &Node| {
+            n.state()
+                .metrics
+                .render()
+                .lines()
+                .filter(|l| l.starts_with("# TYPE "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        shown.push((show(&b), readyz_of(&b, &cfg).await));
+        b.state().leadership.pause_ticks(true);
+        drop(a);
+        db.run_out();
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+        assert!(b.eventually_serving().await.is_some());
+        shown.push((show(&b), readyz_of(&b, &cfg).await));
+        let held = (db.default_records(), db.table_rows());
+        assert!(held.0.contains(attenuo_audit::PROMOTE_TOOL), "{}", held.0);
+        assert!(!db.platform_key().exists());
+        // The sink is asked for the default chain's reference only.
+        assert_eq!(*reference.asked.lock().unwrap(), [None].into());
+        seen.push((shown, held));
+    }
+    let (with, without) = (&seen[0], &seen[1]);
+    for (i, node) in ["the standby", "the new leader"].iter().enumerate() {
+        assert_eq!(with.0[i].0, without.0[i].0, "{node}: the metrics");
+        assert_eq!(with.0[i].1, without.0[i].1, "{node}: /readyz");
+        assert!(with.0[i].1 .1["checks"].get("platform_chain").is_none());
+    }
+    assert_eq!(with.1 .0, without.1 .0, "the records");
+    assert_eq!(with.1 .1, without.1 .1, "the rows of each table");
+}
+
+/// The rules fail closed on Postgres too: a store that does not answer the read of its
+/// tenancy is not taken for one never enabled. A start is refused, and a standby that
+/// started before steps down at its takeover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_whose_tenancy_cannot_be_read_is_not_served() {
+    let Some(db) = Db::new("a_store_whose_tenancy_cannot_be_read_is_not_served").await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let b = db.start_as("b", &url, true, false).await.expect("b starts");
+    b.state().leadership.pause_ticks(true);
+    db.admin
+        .execute_batch("REVOKE SELECT ON tenant_audit_anchors FROM attenuo_runtime")
+        .unwrap();
+    let e = format!(
+        "{:#}",
+        db.start_as("c", &url, true, false)
+            .await
+            .err()
+            .expect("refused")
+    );
+    assert!(e.contains("tenant_audit_anchors"), "{e}");
+    assert_eq!(b.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.ready().await, None, "served a store it could not read");
+    b.refused_to_lead_for("tenant_audit_anchors");
+    assert_eq!(db.count("SELECT count(*) FROM audit"), 0);
+    // The read answers again: the next takeover serves.
+    db.admin
+        .execute_batch("GRANT SELECT ON tenant_audit_anchors TO attenuo_runtime")
+        .unwrap();
+    b.state().leadership.pause_ticks(false);
+    assert!(b.eventually_serving().await.is_some());
+}
+
+impl Db {
+    /// Every table of the schema as it is now, into the schema `<schema>_bak`.
+    fn back_up(&self) {
+        self.admin
+            .execute_batch(&format!(
+                "CREATE SCHEMA {s}_bak; DO $$ DECLARE t text; BEGIN \
+                 FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = '{s}' LOOP \
+                 EXECUTE format('CREATE TABLE {s}_bak.%I AS TABLE {s}.%I', t, t); \
+                 END LOOP; END $$",
+                s = self.config.schema
+            ))
+            .unwrap();
+    }
+
+    /// Every table as [`back_up`](Self::back_up) left it, as a restore of a backup writes it:
+    /// with no trigger and no foreign key run.
+    fn restore(&self) {
+        self.admin
+            .execute_batch(&format!(
+                "DO $$ DECLARE t text; cols text; BEGIN \
+                 PERFORM set_config('session_replication_role', 'replica', true); \
+                 SELECT string_agg(format('{s}.%I', tablename), ', ') INTO t \
+                 FROM pg_tables WHERE schemaname = '{s}'; \
+                 EXECUTE 'TRUNCATE ' || t; \
+                 FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = '{s}' LOOP \
+                 SELECT string_agg(quote_ident(column_name), ', ') INTO cols \
+                 FROM information_schema.columns WHERE table_schema = '{s}' \
+                 AND table_name = t AND is_generated = 'NEVER'; \
+                 EXECUTE format('INSERT INTO {s}.%I (%s) OVERRIDING SYSTEM VALUE \
+                 SELECT %s FROM {s}_bak.%I', t, cols, cols, t); \
+                 END LOOP; END $$; DROP SCHEMA {s}_bak CASCADE",
+                s = self.config.schema
+            ))
+            .unwrap();
+    }
+}
+
+/// A backup made before the command, put back after the store was enabled and served. With a
+/// reference in the sink the start finds what was lost: the newest checkpoint of the default
+/// chain there is past its head. A server without tenancy is refused like one with it, so an
+/// old backup does not bring back a store "never enabled" unseen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_a_pre_enable_backup_with_a_sink_reference_refuses_the_start() {
+    let Some(db) =
+        Db::new("restoring_a_pre_enable_backup_with_a_sink_reference_refuses_the_start").await
+    else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    let a = db.start_as("a", &url, true, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    drop(a);
+    db.run_out();
+    db.back_up();
+    db.enable_now().await;
+    let a = db.start("a", &url).await.expect("a starts with tenancy");
+    first_lead_with_tenancy(&a, 2).await;
+    // The sink's newest checkpoint of the default chain: over the head the enable gave it.
+    let seq = db.count("SELECT max(seq) FROM audit");
+    let hash = db
+        .admin
+        .with_raw_tx(|tx| {
+            tx.value_text("SELECT entry_hash::text FROM audit ORDER BY seq DESC LIMIT 1")
+        })
+        .unwrap();
+    let issuer = attenuo_token::Issuer::from_pem(
+        crate::state::issuer_config(a.state().tenancy().unwrap().platform()).unwrap(),
+        &std::fs::read_to_string(db.dir.path().join("k1.pem")).unwrap(),
+    )
+    .unwrap();
+    let newest = attenuo_audit::Checkpoint::sign_in(
+        &issuer.detached_signer(),
+        &attenuo_audit::ChainRef::default_chain(),
+        u64::try_from(seq).unwrap(),
+        &hash,
+        time::OffsetDateTime::now_utc(),
+    )
+    .unwrap();
+    let line = attenuo_audit::ShippedCheckpoint::new(&newest, None).to_canonical_json();
+    reference.got.lock().unwrap().push(line.into());
+    drop(a);
+    db.run_out();
+    // The store as it is passes the check.
+    drop(db.start("b", &url).await.expect("nothing lost yet"));
+
+    db.run_out();
+    db.restore();
+    assert!(db.count("SELECT max(seq) FROM audit") < seq);
+    for tenancy_on in [false, true] {
+        let e = db.start_as("c", &url, true, tenancy_on).await;
+        let e = format!("{:#}", e.err().expect("refused"));
+        assert!(
+            e.contains(crate::rollback::ROLLBACK_DETECTED)
+                || (tenancy_on && e.contains(super::platform::TENANCY_STORE_NOT_ENABLED)),
+            "tenancy {tenancy_on}: {e}"
+        );
+    }
+}
+
+/// The same with no reference: the store is one never enabled for tenancy. A server without
+/// tenancy starts and leads on it; one with tenancy refuses it until the command ran again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_a_pre_enable_backup_without_a_sink_is_a_store_not_enabled() {
+    let Some(db) =
+        Db::new("restoring_a_pre_enable_backup_without_a_sink_is_a_store_not_enabled").await
+    else {
+        return;
+    };
+    let a = db.start_as("a", "", false, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    drop(a);
+    db.run_out();
+    db.back_up();
+    db.enable_now().await;
+    let a = db.start_with("a", "", false).await.expect("a starts");
+    first_lead_with_tenancy(&a, 2).await;
+    drop(a);
+    db.run_out();
+    db.restore();
+    let e = db.start_with("b", "", false).await.err().expect("refused");
+    let e = format!("{e:#}");
+    assert!(
+        e.contains(super::platform::TENANCY_STORE_NOT_ENABLED),
+        "{e}"
+    );
+    let b = db.start_as("b", "", false, false).await.expect("b starts");
+    assert_eq!(db.count("SELECT count(*) FROM tenant_audit"), 0);
+    assert!(matches!(b.tick().await, Role::Leader { .. }));
+    assert!(b.eventually_serving().await.is_some());
+}
+
+/// What `node` shows of the platform chain: the gauge and `/readyz` with its status.
+async fn chain_shown(node: &Node, base: Option<&str>) -> (Option<u8>, u16, Value) {
+    let gauge = node.state().metrics.render().lines().find_map(|l| {
+        l.strip_prefix("attenuo_tenancy_store_state ")
+            .map(|n| n.parse().unwrap())
+    });
+    let (status, body) = match base {
+        // The leader's read of the head needs the term of a request of its real server.
+        Some(base) => get_from(base, "/readyz", "none").await,
+        None => {
+            let cfg = Config::from_toml("").unwrap();
+            readyz_of(node, &cfg).await
+        }
+    };
+    (gauge, status, body["checks"]["platform_chain"].clone())
+}
+
+/// A node that could not make the platform key a pending store needs stays not ready
+/// (`nokey`) while it waits: a rollback check that finds the store still waiting for the key
+/// does not clear it. Once the key can be made, its next takeover makes it and serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_that_could_not_be_made_shows_until_a_takeover_makes_it() {
+    let Some(db) = Db::new("a_key_that_could_not_be_made_shows_until_a_takeover_makes_it").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    b.state().leadership.pause_ticks(true);
+    // The volume of the keys directory is not there: its link names nothing.
+    let keys = db.platform_key().ancestors().nth(2).unwrap().to_owned();
+    let volume = db.dir.path().join("volume");
+    std::fs::rename(&keys, &volume).unwrap();
+    std::os::unix::fs::symlink(db.dir.path().join("not-mounted"), &keys).unwrap();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.ready().await, None);
+    b.refused_to_lead_for(super::platform::PLATFORM_KEY_UNAVAILABLE);
+    let nokey = (Some(1), 503, json!("nokey"));
+    assert_eq!(chain_shown(&b, None).await, nokey);
+    b.reopen_lease().await;
+    let checked = b.try_tick().await;
+    assert!(checked.is_ok(), "{checked:?}");
+    assert_eq!(chain_shown(&b, None).await, nokey);
+
+    std::fs::remove_file(&keys).unwrap();
+    std::fs::rename(&volume, &keys).unwrap();
+    b.state().leadership.pause_ticks(false);
+    assert!(b.eventually_serving().await.is_some());
+    assert!(b.state().platform_chain().trouble().is_none());
+    assert_eq!(chain_shown(&b, None).await.0, Some(2));
+}
+
+/// On Postgres, with tenancy on, the gauge and `/readyz` follow the platform chain: a standby
+/// of a pending store is `1`, `pending` and ready; the leader that finished the step is `2`
+/// and `ok`, read under the term of the request; a standby whose platform key is gone at its
+/// takeover is not ready with `nokey`, and with a newest checkpoint its keys cannot verify
+/// with `unjudged`; and `ok` again once a takeover went through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readyz_and_the_metrics_follow_the_platform_chain_on_postgres() {
+    let Some(db) = Db::new("readyz_and_the_metrics_follow_the_platform_chain_on_postgres").await
+    else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    b.state().leadership.pause_ticks(true);
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(b.tick().await, Role::Standby);
+    assert_eq!(
+        chain_shown(&b, None).await,
+        (Some(1), 200, json!("pending"))
+    );
+
+    // b, which holds no key yet, finds one it cannot read when it opens its lease's connection
+    // again; once the file is gone the store needs none, and b is ready as before.
+    std::fs::create_dir_all(db.platform_key().parent().unwrap()).unwrap();
+    std::fs::write(db.platform_key(), "no key").unwrap();
+    b.reopen_lease().await;
+    assert!(b.try_tick().await.is_err());
+    assert_eq!(chain_shown(&b, None).await, (Some(1), 503, json!("nokey")));
+    std::fs::remove_file(db.platform_key()).unwrap();
+    b.reopen_lease().await;
+    assert_eq!(b.try_tick().await.unwrap(), Role::Standby);
+    assert_eq!(
+        chain_shown(&b, None).await,
+        (Some(1), 200, json!("pending"))
+    );
+
+    // A checkpoint in the sink of a chain the store does not hold: it is the chain that b
+    // cannot judge, and no key of b is missing.
+    reference.plant(attenuo_core::tenant::PLATFORM, &new_key(), 13);
+    b.reopen_lease().await;
+    assert!(b.try_tick().await.is_err());
+    assert_eq!(
+        chain_shown(&b, None).await,
+        (Some(1), 503, json!("unjudged"))
+    );
+    reference.planted.lock().unwrap().clear();
+    b.reopen_lease().await;
+    assert_eq!(b.try_tick().await.unwrap(), Role::Standby);
+    assert_eq!(
+        chain_shown(&b, None).await,
+        (Some(1), 200, json!("pending"))
+    );
+    assert_eq!(a.ready().await, Some(1));
+
+    let app = crate::router(
+        Arc::clone(a.state()),
+        Vec::new(),
+        &Config::load(&db.dir.path().join("attenuo-a.toml")).unwrap(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(crate::listen::serve(
+        listener,
+        app,
+        crate::listen::Transport::Plain,
+        Duration::from_secs(10),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    assert_eq!(
+        chain_shown(&a, Some(&base)).await,
+        (Some(2), 200, json!("ok"))
+    );
+    stop.send(()).unwrap();
+    server.await.unwrap();
+
+    // The key goes; b tries to lead, and says why it cannot.
+    let pem = std::fs::read_to_string(db.platform_key()).unwrap();
+    std::fs::remove_file(db.platform_key()).unwrap();
+    a.state().leadership.pause_ticks(true);
+    drop(a);
+    db.run_out();
+    assert!(matches!(b.tick().await, Role::Leader { .. }));
+    assert_eq!(b.ready().await, None);
+    let shown = chain_shown(&b, None).await;
+    assert_eq!((shown.1, shown.2), (503, json!("nokey")));
+
+    // The key is back, and the sink's newest checkpoint is signed with a key b does not hold.
+    std::fs::write(db.platform_key(), &pem).unwrap();
+    let other = new_key();
+    reference.plant(attenuo_core::tenant::PLATFORM, &other, 13);
+    db.run_out();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let _ = b.try_tick().await;
+        let _ = b.ready().await;
+        let shown = chain_shown(&b, None).await;
+        if shown.2 == json!("unjudged") {
+            assert_eq!(shown.1, 503);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{shown:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Nothing is in the way any more: b leads, and is ready.
+    reference.planted.lock().unwrap().clear();
+    b.state().leadership.pause_ticks(false);
+    assert!(b.eventually_serving().await.is_some());
+    let shown = chain_shown(&b, None).await;
+    assert_eq!(shown.0, Some(2));
+    assert!(b.state().platform_chain().trouble().is_none());
 }

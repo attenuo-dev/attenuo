@@ -133,10 +133,14 @@ impl Fixture {
     fn server_on(&self, clock: Arc<dyn attenuo_core::Clock>) -> (axum::Router, Arc<AppState>) {
         let mut base = self.config.clone();
         base.tenancy = None;
-        let state = AppState::from_config_with_clock(&base, clock)
-            .unwrap()
-            .with_tenancy_for_tests(&self.config)
-            .unwrap();
+        let state = AppState::without_store_rules_for_tests(
+            &base,
+            clock,
+            crate::state::Storage::Sqlite(None),
+        )
+        .unwrap()
+        .with_tenancy_for_tests(&self.config)
+        .unwrap();
         let state = Arc::new(state);
         (self.router(&state), state)
     }
