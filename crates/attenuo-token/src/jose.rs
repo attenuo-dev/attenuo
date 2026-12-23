@@ -1,6 +1,10 @@
 //! Checks on the protected header of a JWS that every verifier in attenuo makes, whoever
 //! signed the JWS: the server's own tokens, DPoP proofs, client assertions, actor tokens, ID
 //! tokens, ID-JAGs and Workload Authorization Grants.
+//!
+//! Also the list of the header `typ` values this project signs ([`SIGNED_TYPES`]), so that a
+//! verifier that expects one kind of JWT can refuse the others, and the one comparison of a
+//! `typ` ([`typ_is`]).
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -9,6 +13,32 @@ use serde_json::{Map, Value};
 /// The header parameter that lists extensions a verifier must understand (RFC 7515 section
 /// 4.1.11).
 pub const CRIT: &str = "crit";
+
+/// Every header `typ` of a JWT that attenuo, its CLI or its SDKs sign: a delegation token, an
+/// approval token, a DPoP proof and a client assertion.
+///
+/// A verifier of a JWT that another issuer signs refuses each of these that it does not expect
+/// (RFC 8725 section 3.11). A new kind of signed JWT belongs here; a test fails while a `typ`
+/// this crate signs is missing.
+pub const SIGNED_TYPES: &[&str] = &[
+    crate::claims::TOKEN_TYPE,
+    crate::approval::APPROVAL_TOKEN_TYPE,
+    crate::dpop::DPOP_PROOF_TYPE,
+    crate::client_assertion::CLIENT_ASSERTION_TYP,
+];
+
+/// Does the JWT header `typ` value `typ` name the media type `expected` (given without its
+/// `application/` prefix)? RFC 7515 section 4.1.9: media types compare case-insensitively, and
+/// a value with no `/` is read as if `application/` were prepended, so `attenuo+jwt` and
+/// `application/attenuo+jwt` are the same type.
+pub fn typ_is(typ: &str, expected: &str) -> bool {
+    const PREFIX: &str = "application/";
+    let bare = match typ.get(..PREFIX.len()) {
+        Some(p) if p.eq_ignore_ascii_case(PREFIX) => &typ[PREFIX.len()..],
+        _ => typ,
+    };
+    bare.eq_ignore_ascii_case(expected)
+}
 
 /// Refuse a JWS header that carries `crit`.
 ///
@@ -49,6 +79,112 @@ mod tests {
 
     fn header(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn typ_media_type_comparison_rfc7515() {
+        for t in [
+            "attenuo+jwt",
+            "ATTENUO+JWT",
+            "application/attenuo+jwt",
+            "Application/Attenuo+Jwt",
+        ] {
+            assert!(typ_is(t, crate::TOKEN_TYPE), "{t}");
+        }
+        for t in [
+            "",
+            "JWT",
+            "at+jwt",
+            "attenuo-approval+jwt",
+            "application/",
+            "text/attenuo+jwt",
+            "application/application/attenuo+jwt",
+            "attenuo+jwt ",
+            "applicatio\u{20ac}x",
+        ] {
+            assert!(!typ_is(t, crate::TOKEN_TYPE), "{t}");
+        }
+    }
+
+    /// The code of this crate's source files, each without its comment lines and its trailing
+    /// `mod tests`, and with every run of white space as one space.
+    fn sources() -> Vec<(String, String)> {
+        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut out = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let code = text.split("#[cfg(test)]\nmod ").next().unwrap();
+                    let words: Vec<&str> = code
+                        .lines()
+                        .filter(|l| !l.trim_start().starts_with("//"))
+                        .flat_map(str::split_whitespace)
+                        .collect();
+                    out.push((path.display().to_string(), words.join(" ")));
+                }
+            }
+        }
+        out
+    }
+
+    /// Reads the crate's sources, so that a `typ` added later is noticed: a string constant
+    /// that is a `+jwt` media type, and whatever a header's `typ` is set to, must be in
+    /// [`SIGNED_TYPES`].
+    #[test]
+    fn every_typ_this_crate_signs_is_listed() {
+        let sources = sources();
+        // Every `const NAME: &str = "value";`.
+        let mut consts = std::collections::BTreeMap::new();
+        for (file, code) in &sources {
+            for item in code.split("const ").skip(1) {
+                let Some((name, rest)) = item.split_once(": &str = \"") else {
+                    continue;
+                };
+                if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    let value = rest.split('"').next().unwrap();
+                    consts.insert(name, value);
+                    assert!(
+                        !value.to_ascii_lowercase().ends_with("+jwt")
+                            || SIGNED_TYPES.contains(&value),
+                        "{file}: {name} is not in SIGNED_TYPES"
+                    );
+                }
+            }
+        }
+        // Every `typ` put in a header: a constant, by its name, or a literal.
+        let mut set = std::collections::BTreeSet::new();
+        for (file, code) in &sources {
+            for start in ["typ = Some(", "typ: Some(", "\"typ\": ", "\"typ\".into(), "] {
+                for rest in code.split(start).skip(1) {
+                    let value = match rest.strip_prefix('"') {
+                        Some(literal) => literal.split('"').next().unwrap(),
+                        None => {
+                            let path = rest
+                                .split(|c: char| {
+                                    !(c.is_ascii_alphanumeric() || c == '_' || c == ':')
+                                })
+                                .next()
+                                .unwrap();
+                            let name = path.rsplit("::").next().unwrap();
+                            consts.get(name).copied().unwrap_or_else(|| {
+                                panic!("{file}: a header `typ` is set to `{name}`, not a constant")
+                            })
+                        }
+                    };
+                    assert!(
+                        SIGNED_TYPES.contains(&value),
+                        "{file}: `{value}` is signed and is not in SIGNED_TYPES"
+                    );
+                    set.insert(value);
+                }
+            }
+        }
+        // The search found the place that signs each listed type, so it is not blind.
+        assert_eq!(set, SIGNED_TYPES.iter().copied().collect());
     }
 
     #[test]
@@ -134,6 +270,78 @@ mod tests {
                 ),
                 Err(crate::TokenError::Malformed(_))
             ));
+        }
+    }
+
+    /// Each verifier of attenuo's own tokens refuses the other types: the tokens are good in
+    /// every way but the header's `typ`.
+    #[test]
+    fn each_verifier_refuses_every_other_signed_type() {
+        use attenuo_core::{AgentId, Capability, CapabilitySet, OriginatingUser};
+        let i = issuer();
+        let v = i.verifier();
+        let user = OriginatingUser {
+            subject: "user:alice".into(),
+            issuer: "https://idp.test".into(),
+            authenticated_at: t0(),
+            attributes: Default::default(),
+        };
+        let caps = CapabilitySet::from_iter([Capability::new("github", "read_file")]);
+        let delegation = i
+            .issue_root(user, AgentId::new("agent:planner"), caps, None, t0())
+            .unwrap()
+            .token;
+        let grant = crate::ApprovalGrant {
+            approval_id: "a1",
+            approver: "user:alice",
+            by: "user",
+            chain_id: "L0",
+            lease: "L1",
+            call_hash: "ch1",
+            granted_at: t0(),
+            expires_at: t0() + time::Duration::seconds(120),
+            jkt: None,
+            x5t_s256: None,
+        };
+        let approval = i.issue_approval(&grant).unwrap();
+        let proof_key = crate::DpopKey::generate().unwrap();
+        for typ in SIGNED_TYPES {
+            let retyped = |token: &str| {
+                i.resign_with_header(token, |h| {
+                    h.insert("typ".into(), json!(typ));
+                })
+            };
+            let got = v.verify(&retyped(&delegation), t0()).map(|_| ());
+            if *typ == crate::TOKEN_TYPE {
+                assert!(got.is_ok(), "{typ}: {got:?}");
+            } else {
+                assert!(matches!(got, Err(crate::TokenError::WrongType)), "{typ}");
+            }
+            let got = v.verify_approval(&retyped(&approval), t0()).map(|_| ());
+            if *typ == crate::APPROVAL_TOKEN_TYPE {
+                assert!(got.is_ok(), "{typ}: {got:?}");
+            } else {
+                assert!(matches!(got, Err(crate::TokenError::WrongType)), "{typ}");
+            }
+            let proof = proof_key.sign_jws(
+                &json!({"typ": typ, "alg": proof_key.alg(), "jwk": proof_key.public_jwk()}),
+                &json!({"jti": "1", "htm": "POST", "htu": "https://attenuo.test/token",
+                        "iat": t0().unix_timestamp()}),
+            );
+            let check = crate::dpop::ProofCheck {
+                method: "POST",
+                url: "https://attenuo.test/token",
+                access_token: None,
+                now: t0(),
+                max_age: time::Duration::seconds(60),
+                future_skew: time::Duration::ZERO,
+            };
+            let got = crate::dpop::verify_proof(&proof, &check).map(|_| ());
+            if *typ == crate::dpop::DPOP_PROOF_TYPE {
+                assert_eq!(got, Ok(()), "{typ}");
+            } else {
+                assert_eq!(got, Err(crate::DpopError::WrongType), "{typ}");
+            }
         }
     }
 
