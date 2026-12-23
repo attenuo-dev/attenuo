@@ -614,6 +614,14 @@ async fn what_an_outage_stops(fault: WrapErrorKind, refused: (StatusCode, &str))
     let (_, v) = s.admin(&format!("/admin/leases/{lease}"), None).await;
     assert_eq!(v["active"], true, "{v}");
     assert_eq!(s.stored(records), before, "a refused change has a record");
+    // The tree is shown without what is sealed in it, also when no reason is.
+    let asked = d.kek.calls();
+    let (status, v) = s.admin(&format!("/admin/leases/{lease}/tree"), None).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["keys_unavailable"], true, "{v}");
+    assert_eq!(v["nodes"][0]["active"], true, "{v}");
+    assert_eq!(v["nodes"][0]["subject"], Value::Null, "{v}");
+    assert_eq!(d.kek.calls() - asked, 1);
     let path = format!("/admin/leases/{lease}/revoke");
     let (status, v) = s.admin(&path, Some(json!({"reason": "left"}))).await;
     assert_eq!(status, StatusCode::OK, "{v}");
