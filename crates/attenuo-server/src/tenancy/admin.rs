@@ -251,6 +251,8 @@ pub(crate) async fn reload_tenants(
 ) -> Result<Json<Value>, ApiError> {
     let tenancy = Arc::clone(tenancy(&state)?);
     let reloading = Arc::clone(&tenancy.reload).lock_owned().await;
+    // Before anything is read: a takeover may wait behind this reload.
+    crate::tenancy::key_reload::may_still_change(&state)?;
     let now = state.now();
     // Each tenant's policies are checked with the guard in force: a tenant the guard does not
     // validate against is refused and keeps what it had (ADR-0039 section 5, rule 5). The

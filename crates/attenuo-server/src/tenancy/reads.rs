@@ -37,6 +37,15 @@
 //! | a tenant's keys | its key files or its Vault key, under the tenant's lock, which a takeover waits for | `422 key_file_unreadable` (`keys_signer_failed` for a Vault key): the keys in force stay |
 //! | platform keys | the platform chain's, under the lock of that reload | the same |
 //!
+//! A reload that waited for one of these locks, or for the tenants reload's, asks for its term
+//! once it has it and before it reads. So a takeover, which waits for the same locks, waits for
+//! the one reload that reads and not for those in line.
+//!
+//! A takeover also reads the platform chain's key, or makes it, and the full rollback check
+//! reads the one the node lacks on the thread that keeps the lease
+//! ([`super::platform`]): `key_reload::KEY_READ_DEADLINE` for each, and a late one fails the
+//! takeover or the check with `platform_key_unavailable`.
+//!
 //! Two more read the keys of many tenants, `key_reload::KEY_READS_AT_ONCE` at a time, with
 //! `key_reload::KEY_READ_DEADLINE` for each and `key_reload::KEY_READS_TOTAL` for all: a tenant's
 //! keys reload, the claims of the tenants with no keys (a late one refuses the reload for now),
@@ -44,11 +53,13 @@
 //!
 //! The reads that no reload waits for any more go on, two of one tenant and 64 of all at most,
 //! counted apart for the files and for each use of the keys ([`crate::reload_reads`]). Nothing
-//! else counts with a takeover's reads of keys.
+//! else counts with a takeover's reads of keys. The reads for a tenant's routes are two for each
+//! tenants reload that checked the files, and four of one tenant over all of them.
 //!
 //! Not under any of these locks, and with [`TENANT_READ_LIMIT`] too: the files of a tenant whose state is
 //! built for a request ([`super::runtime`]). Late ones fail the build, and the tenant answers
-//! `404 tenant_unknown`.
+//! `404 tenant_unknown`. A SPIFFE state file the build found unused is set aside with the same
+//! limit, and a late one is left for the next build.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, PoisonError};

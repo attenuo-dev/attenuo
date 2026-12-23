@@ -190,6 +190,9 @@ pub(crate) async fn reload_tenant_policies(
     // From the first read to the swap: no tenants reload, guard reload or other policy reload
     // crosses it.
     let reloading = Arc::clone(&tenancy.reload).lock_owned().await;
+    // A takeover takes this lock for its own reloads, behind those that wait for it already:
+    // the ones of the term before leave here, and do not each read files first.
+    crate::tenancy::key_reload::may_still_change(state)?;
     let now = state.now();
     let entry: TenantEntry = state
         .tenants()

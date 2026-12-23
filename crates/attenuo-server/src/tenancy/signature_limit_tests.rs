@@ -523,10 +523,11 @@ async fn a_failed_takeover_puts_back_who_shares_the_limit() {
     let mut base = f.config.clone();
     base.tenancy = None;
     let s = f.serve(with_manual_time(|| {
-        AppState::from_config_with_leadership(
+        // The rules of the store are of its real start: the fixture enabled it for tenancy.
+        AppState::without_store_rules_for_tests(
             &base,
             attenuo_core::clock::system_clock(),
-            crate::cluster::Leadership::manual(None),
+            crate::state::Storage::Sqlite(Some(Box::new(crate::cluster::Leadership::manual(None)))),
         )
         .and_then(|state| state.with_tenancy_for_tests(&f.config))
         .unwrap()

@@ -2343,6 +2343,108 @@ async fn the_tenants_left_out_come_first_the_next_time() {
     assert!(tries > 1, "the first reading had time for all");
 }
 
+/// A tenant whose reading or whose check panics is in the answer as refused, with a reason of
+/// its own, and keeps what it had: it is not left out as if it had loaded. The others load.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_whose_read_or_check_panics_is_refused() {
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    let gamma = f.root.join("tenants/gamma");
+    std::fs::create_dir(&gamma).unwrap();
+    std::fs::write(gamma.join("policies.cedar"), policy("gamma")).unwrap();
+    std::fs::write(
+        gamma.join(crate::tenancy::spec::TENANT_FILE),
+        sections("gamma", "policies.cedar", false),
+    )
+    .unwrap();
+    assert!(refused(&reload_tenants(&state).await).is_empty());
+    for tenant in ["alpha", "beta", "gamma"] {
+        rename(&f, tenant, &format!("{tenant} 2"));
+    }
+    let of_alpha: crate::tenancy::TestHook = Arc::new(|name: &str| {
+        assert!(!name.contains("tenant `alpha`"), "the read of alpha fails");
+    });
+    *state.tenancy().unwrap().before_files_read.lock().unwrap() = Some(of_alpha);
+    before_checks(&state, |name| {
+        assert!(!name.contains("tenant `beta`"), "the check of beta fails");
+    });
+    let answer = in_time(reload_tenants(&state)).await;
+    assert_eq!(refused(&answer), ["alpha", "beta"], "{answer}");
+    for of in answer["changes"]["refused"].as_array().unwrap() {
+        let why = of["reason"].as_str().unwrap();
+        assert!(why.contains("the server stopped it"), "{why}");
+    }
+    let named = ["alpha", "beta", "gamma"].map(|t| display_name(&state, t));
+    assert_eq!(named, [None, None, Some("gamma 2".to_owned())]);
+}
+
+/// A tenant whose read was cut off by the time of all, before its own limit was up, is the
+/// first of the next reading, also when no other tenant was left waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_that_was_cut_off_comes_first_the_next_time() {
+    use crate::tenancy::reads::{each, Total, READS_AT_ONCE};
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    let short = std::time::Duration::from_millis(500);
+    state
+        .reload_reads
+        .set_limit("the files of every tenant", short);
+    let names = many(READS_AT_ONCE + 1);
+    // Every read of a name in `hangs` waits until the end; the ones that begin are noted.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Arc::new(std::sync::Mutex::new(held));
+    let reading = async |hangs: Vec<String>| {
+        let began = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let (noted, held) = (Arc::clone(&began), Arc::clone(&held));
+        let read = move |name: &str| {
+            noted.lock().unwrap().insert(name.to_owned());
+            if hangs.iter().any(|n| n == name) {
+                let _ = held.lock().unwrap().recv();
+            }
+        };
+        let total = Total::start(&state);
+        let answers = in_time(each(&state, total, names.clone(), read, |_, ()| ())).await;
+        let late = answers.into_iter().filter(|(_, a)| a.is_err());
+        let late: Vec<String> = late.map(|(name, _)| name).collect();
+        let began = began.lock().unwrap().clone();
+        (began, late)
+    };
+    let cut = names[3].clone();
+    let (began, late) = reading(vec![cut.clone()]).await;
+    assert_eq!((began.len(), late), (names.len(), vec![cut]));
+    // One name more than are read at once: the one before the first goes without.
+    let (began, _) = reading(names.clone()).await;
+    let without: Vec<&String> = names.iter().filter(|n| !began.contains(*n)).collect();
+    assert_eq!(without, [&names[2]]);
+    drop(release);
+}
+
+/// The reads that hang of one tenant's routes do not add up over the tenants reloads: after any
+/// number of them there is room to build the state of another tenant, and the first one is
+/// built once its files answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_whose_files_hang_takes_no_route_from_another_over_many_reloads() {
+    let f = Fixture::new(None);
+    let (_, state) = f.server();
+    let release = hold_reads(&state, "routes of `alpha`", "routes of `alpha`");
+    let short = std::time::Duration::from_millis(10);
+    state.reload_reads.set_limit("routes of `alpha`", short);
+    // More than all the reads for routes that may hang, one for each reload.
+    for i in 0..=crate::reload_reads::MAX_UNENDED_TENANTS {
+        rename(&f, "beta", &format!("beta {i}"));
+        let answer = in_time(reload_tenants(&state)).await;
+        assert!(refused(&answer).is_empty(), "{answer}");
+        assert!(in_time(built(&state, "alpha")).await.is_none());
+        let beta = in_time(built(&state, "beta")).await;
+        assert!(beta.is_some(), "no route of beta after {i} reloads");
+    }
+    drop(release);
+    in_time(state.reload_reads.all_ended()).await;
+    state.reload_reads.set_limits(&[]);
+    in_time(reload_tenants(&state)).await;
+    assert!(in_time(built(&state, "alpha")).await.is_some());
+}
+
 /// A request to a tenant whose files hang is answered `404 tenant_unknown` within the limit of
 /// a tenant's read, on every route, and so are the next ones; the other tenants are served
 /// meanwhile, and the tenant again once its files answer.

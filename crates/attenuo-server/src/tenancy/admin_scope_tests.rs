@@ -3679,6 +3679,9 @@ async fn a_platform_keys_reload_ends_by_its_limit_when_its_read_hangs() {
     let after = in_force();
     assert_eq!(after.0.iter().collect::<Vec<_>>(), [&first]);
     assert_eq!(after.1.as_ref(), Some(&first));
+    // The metric is of tenants' keys, and an alert on it names a tenant's.
+    let metrics = state.metrics.render();
+    assert!(metrics.contains("attenuo_tenant_key_reads_late_total 0\n"));
 
     // The read ends, with the new key in its hands.
     drop(release);
@@ -3747,6 +3750,92 @@ async fn a_takeover_is_not_held_by_a_keys_reload_whose_read_hangs() {
     drop(release);
     state.reload_reads.all_ended().await;
     assert_eq!(kid(), own);
+}
+
+/// A takeover that finds a whole line of slow reloads of the term before it waits for the one
+/// that reads, and for no other: each of those behind it asks for its term as soon as it has the
+/// lock, answers `not_leader`, and reads nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_waits_for_one_reload_of_a_line_of_them() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const LINE: usize = 8;
+    let slow = std::time::Duration::from_millis(400);
+    let in_time = std::time::Duration::from_secs(60);
+    let alpha = tenant_op("alpha", "admin");
+    // Each reload, what its own first read is named, and how many of its reads one reload and
+    // the takeover's own of it make at most.
+    let reloads = [
+        ("/t/alpha/admin/keys/reload", &alpha, "alpha", 2),
+        (
+            "/t/alpha/admin/policies/reload",
+            &alpha,
+            "the files of tenant `alpha`",
+            7,
+        ),
+        (
+            "/admin/tenants/reload",
+            &legacy(),
+            crate::tenancy::reads::DIRECTORY,
+            2,
+        ),
+        ("/admin/guard/reload", &legacy(), "guard.cedar", 2),
+    ];
+    for (path, token, read, most) in reloads {
+        let mut f = Fixture::new();
+        let guard = f._tmp.path().join("guard.cedar");
+        let rule = "forbid (principal, action, resource) when { false };";
+        std::fs::write(&guard, rule).unwrap();
+        f.config.tenancy.as_mut().unwrap().guard_policies = Some(guard);
+        let dir = tempfile::tempdir().unwrap();
+        let (app, state, _) = f.takeover_server(dir.path(), &fixture_operators());
+        state.leadership.ensure_ready().await;
+        let tenancy = state.tenancy().unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let hook: crate::tenancy::TestHook = {
+            let reads = Arc::clone(&reads);
+            Arc::new(move |name: &str| {
+                if name.contains(read) {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(slow);
+                }
+            })
+        };
+        let of_keys = path.ends_with("keys/reload");
+        let (hooks, lock) = if of_keys {
+            let entry = state.tenants().tenant_keys("alpha").unwrap();
+            (&tenancy.before_key_read, Arc::clone(&entry.reload))
+        } else {
+            (&tenancy.before_files_read, Arc::clone(&tenancy.reload))
+        };
+        *hooks.lock().unwrap() = Some(hook);
+        // Each of the line holds the lock's `Arc` while it waits for it.
+        let held = Arc::strong_count(&lock);
+        let line: Vec<_> = (1..=LINE)
+            .map(|_| {
+                let (app, path, token) = (app.clone(), path.to_owned(), token.clone());
+                tokio::spawn(async move { post(&app, &path, &token, json!({})).await })
+            })
+            .collect();
+        tokio::time::timeout(in_time, async {
+            while Arc::strong_count(&lock) < held + LINE || reads.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the reloads stand in line");
+        let took = tokio::time::timeout(in_time, take_over(&state)).await;
+        assert!(
+            took.expect("a takeover waits for a line of reloads"),
+            "{path}"
+        );
+        for sent in line {
+            let (status, body) = sent.await.unwrap();
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+            assert_eq!(body["code"], "not_leader", "{path}: {body}");
+        }
+        let reads = reads.load(Ordering::SeqCst);
+        assert!(reads <= most, "{path}: {reads} slow reads");
+    }
 }
 
 /// A takeover that finds one tenant's files on a mount that does not answer ends, and the node
@@ -4625,6 +4714,27 @@ async fn a_tenants_own_reloads_have_a_limit_that_only_its_admins_use_up() {
         // A tenants reload gives the tenant no new count.
         let (status, _) = post(&app, path, &admin, json!({})).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+}
+
+/// A reload is counted before its body is parsed: one whose body is refused uses the count up
+/// too, and past the limit the answer is `429` whatever the body holds.
+#[tokio::test]
+async fn a_reload_with_a_body_that_is_refused_is_counted() {
+    let mut f = Fixture::new();
+    f.config.limits.tenant_reloads_per_minute = 2;
+    let (app, _state) = f.server();
+    let admin = tenant_op("alpha", "admin");
+    let path = "/t/alpha/admin/keys/reload";
+    let unknown = json!({"allow_everything": true});
+    for _ in 0..2 {
+        let (status, body) = post(&app, path, &admin, unknown.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    for sent in [unknown, json!({})] {
+        let (status, body) = post(&app, path, &admin, sent).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_eq!(body["code"], "rate_limited", "{body}");
     }
 }
 

@@ -7,7 +7,9 @@
 //! fixed time, then answers with an error and frees its lock; what the read gives later is
 //! dropped. The next reload starts a read of its own, up to [`MAX_UNENDED`] of one file, up to
 //! [`MAX_UNENDED_OF_TENANT`] of one tenant's files, and up to [`MAX_UNENDED_TENANTS`] of all the
-//! tenants' files. The keys of tenants are counted apart from their files, with the same two
+//! tenants' files. A tenant's files are read for its routes anew after each tenants reload, so
+//! these reads have one bound more, [`MAX_UNENDED_FOR_ROUTES`] of one tenant over all the
+//! reloads. The keys of tenants are counted apart from their files, with the same two
 //! bounds, and by who asks for them: the tenants' own keys reloads ([`keys_of_tenant`],
 //! [`claimed_keys_of`]), a tenants reload ([`first_keys_of`], [`named_keys_of`]) or a takeover
 //! ([`takeover_keys_of`]).
@@ -31,7 +33,8 @@
 //! [`crate::tenancy::reads`].
 
 use std::future::Future;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::task::AbortHandle;
@@ -67,6 +70,12 @@ const _: () = {
 /// that a few tenants whose files hang leave room for the reads of the others.
 pub(crate) const MAX_UNENDED_OF_TENANT: usize = 2;
 
+/// How many reads of one tenant's files for its routes may be under way at once, whichever
+/// tenants reload checked the files ([`for_routes`]): those of two reloads. Without it a tenant
+/// whose files hang would take two more of the [`MAX_UNENDED_TENANTS`] with each reload, and in
+/// the end every other tenant's.
+pub(crate) const MAX_UNENDED_FOR_ROUTES: usize = 2 * MAX_UNENDED_OF_TENANT;
+
 /// How the name of a read of a tenant's files starts, for a reload and for its routes, and the
 /// one of a read of its keys: for its own keys reload, for the keys reload of another tenant,
 /// for a tenants reload that has none for it, for a takeover, and for its name.
@@ -97,6 +106,11 @@ const GROUPS: [(&str, &str); 7] = [
 /// The name of a read of the platform chain's key for its reload. It has the bound of one file
 /// ([`MAX_UNENDED`]): only an operator of the platform starts these.
 pub(crate) const PLATFORM_KEYS: &str = "the reloaded keys of the platform chain";
+
+/// The name of a read of the platform chain's key, or of the making of one, for a takeover or
+/// for the full rollback check ([`crate::tenancy::platform`]). Nothing that an admin starts
+/// counts with it; the bound is that of one file.
+pub(crate) const PLATFORM_KEYS_AT_TAKEOVER: &str = "the platform chain's key at a takeover";
 
 /// The name of a read of the files of the tenant `name`.
 pub(crate) fn of_tenant(name: &str) -> String {
@@ -141,10 +155,25 @@ pub(crate) fn named_keys_of(name: &str) -> String {
 
 /// The name of a read of the files of the tenant `name` for its routes, as the tenants reload
 /// of `reading` checked them: another one gives another name, so the reads that hang since
-/// before do not keep the tenant from being built once its files answer.
+/// before do not keep the tenant from being built once its files answer, up to
+/// [`MAX_UNENDED_FOR_ROUTES`] of them.
 pub(crate) fn for_routes(name: &str, reading: Option<time::OffsetDateTime>) -> String {
     let reading = reading.map_or(0, time::OffsetDateTime::unix_timestamp_nanos);
-    format!("{ROUTE_FILES}{name}`, checked at {reading}")
+    format!("{}{reading}", routes_of(name))
+}
+
+/// How the names of all the reads of [`for_routes`] of the tenant `name` start.
+fn routes_of(name: &str) -> String {
+    format!("{ROUTE_FILES}{name}`, checked at ")
+}
+
+/// The bound that the read `what` has beside those of its name and of its kind: how the names
+/// start that count together, and how many of them there may be.
+fn wider_bound(what: &str) -> Option<(&str, usize)> {
+    let rest = what.strip_prefix(ROUTE_FILES)?;
+    // No tenant's name holds a "`".
+    let end = ROUTE_FILES.len() + rest.find('`')? + 1;
+    Some((&what[..end], MAX_UNENDED_FOR_ROUTES))
 }
 
 /// The name of a read of the files that `section` of the config file `text` names. Another
@@ -159,15 +188,27 @@ pub(crate) fn of_file(section: &str, text: &str) -> String {
 #[derive(Debug)]
 enum Running {
     Task(AbortHandle),
-    Thread(std::thread::JoinHandle<()>),
+    /// Whether it ended ([`Ended`]).
+    Thread(Arc<AtomicBool>),
 }
 
 impl Running {
     fn is_finished(&self) -> bool {
         match self {
             Self::Task(task) => task.is_finished(),
-            Self::Thread(thread) => thread.is_finished(),
+            Self::Thread(ended) => ended.load(Ordering::Acquire),
         }
+    }
+}
+
+/// Marks the read of a thread as ended when it is dropped, also by a read that panics. The
+/// thread itself ends some time after it sent the result, on a busy machine after the next
+/// read of the same name was asked for, and a read that gave its result counts no more.
+struct Ended(Arc<AtomicBool>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -267,13 +308,20 @@ impl ReloadReads {
         let mut failed = None;
         self.start(what, || {
             let span = tracing::Span::current();
+            let ended = Arc::new(AtomicBool::new(false));
+            let running = Running::Thread(Arc::clone(&ended));
             let thread = std::thread::Builder::new()
                 .name("reload-read".into())
                 .spawn(move || {
-                    let _ = done.send(span.in_scope(read));
+                    // Gone before the caller hears of the read, by the result or by `done`,
+                    // which a panic drops after this.
+                    let ended = Ended(ended);
+                    let result = span.in_scope(read);
+                    drop(ended);
+                    let _ = done.send(result);
                 })
                 .map_err(|e| failed = Some(format!("the read was not started: {e}")));
-            (thread.ok().map(Running::Thread), ())
+            (thread.ok().map(|_| running), ())
         })?;
         if let Some(why) = failed {
             return Err(why);
@@ -300,6 +348,13 @@ impl ReloadReads {
         let unended = under_way.iter().filter(|(w, _)| w == what).count();
         if unended >= group.map_or(MAX_UNENDED, |_| MAX_UNENDED_OF_TENANT) {
             return Err(format!("{unended} earlier reads have not ended"));
+        }
+        if let Some((start, bound)) = wider_bound(what) {
+            let together = under_way.iter().filter(|(w, _)| w.starts_with(start));
+            let unended = together.count();
+            if unended >= bound {
+                return Err(format!("{unended} earlier reads have not ended"));
+            }
         }
         if let Some((start, name)) = group {
             let of_group = under_way.iter().filter(|(w, _)| w.starts_with(start));
@@ -468,6 +523,85 @@ mod tests {
         for other in [for_routes("a", at(2)), for_routes("b", at(1))] {
             assert_eq!(reads.within(&other, READ_LIMIT, async { 1 }).await, Ok(1));
         }
+        // The reads that hang of one tenant after another reload, and no more after a third.
+        for _ in 0..MAX_UNENDED_FOR_ROUTES - MAX_UNENDED_OF_TENANT {
+            let what = for_routes("a", at(2));
+            let read = reads.within(&what, READ_LIMIT, std::future::pending::<()>());
+            assert_eq!(read.await.unwrap_err(), "not done within 10 s");
+        }
+        for reading in [None, at(2), at(3)] {
+            let what = for_routes("a", reading);
+            let more = reads.within(&what, READ_LIMIT, async {}).await.unwrap_err();
+            assert!(more.ends_with(" earlier reads have not ended"), "{more}");
+        }
+        // Another tenant's do not count, also one whose name begins the same.
+        for other in ["ab", "b"] {
+            let what = for_routes(other, at(3));
+            assert_eq!(reads.within(&what, READ_LIMIT, async { 1 }).await, Ok(1));
+        }
+    }
+
+    /// The reads for the routes have a bound together, that no other kind counts in.
+    #[tokio::test(start_paused = true)]
+    async fn unended_reads_for_the_routes_of_all_the_tenants_are_bounded() {
+        let reads = ReloadReads::default();
+        for i in 0..MAX_UNENDED_TENANTS {
+            let what = for_routes(&format!("t{i}"), None);
+            let late = reads.within(&what, READ_LIMIT, std::future::pending::<()>());
+            assert_eq!(late.await.unwrap_err(), "not done within 10 s");
+        }
+        let new = for_routes("new", None);
+        let refused = reads.within(&new, READ_LIMIT, async {}).await;
+        assert_eq!(
+            refused.unwrap_err(),
+            "64 earlier reads of tenants' files for their routes have not ended"
+        );
+        for other in [of_tenant("new"), of_tenant("t0"), takeover_keys_of("t0")] {
+            assert_eq!(reads.within(&other, READ_LIMIT, async { 1 }).await, Ok(1));
+        }
+    }
+
+    /// A read on a thread of its own that gave its result, or that panicked, counts no more
+    /// from then on, however long its thread takes to go: reads made one after another are
+    /// never refused for each other.
+    #[test]
+    fn reads_that_ended_refuse_none_after_them() {
+        let reads = ReloadReads::default();
+        let what = named_keys_of("a");
+        let day = Duration::from_secs(86_400);
+        let stop = Arc::new(AtomicBool::new(false));
+        let busy = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let load: Vec<_> = (0..busy)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+        let began = std::time::Instant::now();
+        let mut refused = Vec::new();
+        for i in 0..20_000_u32 {
+            // One in a hundred fails: each writes its panic to the output of the test.
+            let read = if i % 100 == 0 {
+                let fails = || -> u32 { panic!("a read that fails") };
+                let stopped = reads.within_blocking(&what, day, fails);
+                (stopped == Err("the read was stopped".into())).then_some(())
+            } else {
+                (reads.within_blocking(&what, day, move || i) == Ok(i)).then_some(())
+            };
+            if read.is_none() || reads.unended(&what) > 0 {
+                refused.push(i);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for thread in load {
+            thread.join().unwrap();
+        }
+        assert!(refused.is_empty(), "{} counted on", refused.len());
+        assert!(began.elapsed() < Duration::from_secs(120), "{began:?}");
     }
 
     /// A read made on a thread that blocks has the same limit and the same bound.

@@ -1761,31 +1761,29 @@ async fn a_tenant_keys_reload_ends_by_its_limit_when_its_read_hangs() {
     assert_eq!(keys_of(&state, "alpha").issuer.key_id(), next.key_id());
 }
 
-/// Ends the reads that hang on a FIFO at one of these paths when dropped, also in a test that
-/// fails, whose threads would never end: a writer that comes and goes is the end of the file.
+/// Ends a read that hangs on a FIFO at this path when dropped, for a test that fails, whose
+/// thread would never end: a writer that comes and goes is the end of the file.
 #[cfg(unix)]
-struct EndsReads([PathBuf; 2]);
+struct EndsReads(PathBuf);
 
 #[cfg(unix)]
 impl Drop for EndsReads {
     fn drop(&mut self) {
         use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
-        for path in &self.0 {
-            if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_fifo()) {
-                let flags = rustix::fs::OFlags::NONBLOCK.bits().cast_signed();
-                let mut writer = std::fs::OpenOptions::new();
-                let _ = writer.write(true).custom_flags(flags).open(path);
-            }
+        if std::fs::symlink_metadata(&self.0).is_ok_and(|m| m.file_type().is_fifo()) {
+            let flags = rustix::fs::OFlags::NONBLOCK.bits().cast_signed();
+            let mut writer = std::fs::OpenOptions::new();
+            let _ = writer.write(true).custom_flags(flags).open(&self.0);
         }
     }
 }
 
-/// The same with a file that hangs, not a hook: a FIFO that nothing writes to in the place of
-/// the tenant's `signing.pem`. The next keys reload has the lock and reads the key that is there
-/// by then.
+/// A FIFO that nothing writes to in the place of the tenant's `signing.pem` holds no keys reload
+/// up: it is refused at once as no key file, no read of it is left behind, and the next keys
+/// reload reads the key that is there by then.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fifo_in_the_place_of_a_tenants_key_ends_its_keys_reload_in_time() {
+async fn a_fifo_in_the_place_of_a_tenants_key_is_refused_at_once() {
     let f = Fixture::new(&["alpha", "beta"]);
     let state = f.state();
     let old = keys_of(&state, "alpha").issuer.key_id();
@@ -1794,24 +1792,22 @@ async fn a_fifo_in_the_place_of_a_tenants_key_ends_its_keys_reload_in_time() {
     let signing = f.key_dir("alpha").join(SIGNING_FILE);
     std::fs::remove_file(&signing).unwrap();
     crate::test_mkfifo(&signing);
-    let what = crate::reload_reads::keys_of_tenant("alpha");
-    state.reload_reads.set_limit(&what, SHORT);
-    let hung = f.key_dir("beta").with_extension("fifo");
-    let release = EndsReads([signing.clone(), hung.clone()]);
+    let _release = EndsReads(signing.clone());
     let refused = reload_in_time(&state, "alpha").await.unwrap_err();
-    assert_eq!(refused.stable_code(), "key_file_unreadable");
-    assert_eq!(state.reload_reads.unended(&what), 1);
+    assert_eq!(refused.stable_code(), "key_file_invalid");
+    assert!(
+        refused.detail.contains("is not a regular file"),
+        "{}",
+        refused.detail
+    );
+    let what = crate::reload_reads::keys_of_tenant("alpha");
+    assert_eq!(state.reload_reads.unended(&what), 0);
     assert_eq!(keys_of(&state, "alpha").issuer.key_id(), old);
 
-    std::fs::rename(&signing, &hung).unwrap();
+    std::fs::remove_file(&signing).unwrap();
     std::fs::write(&signing, next.private_key_pem()).unwrap();
-    state.reload_reads.set_limits(&[]);
     let answer = reload_in_time(&state, "alpha").await.unwrap();
     assert_eq!(answer["signing_kid"], json!(next.key_id()), "{answer}");
-
-    drop(release);
-    state.reload_reads.all_ended().await;
-    assert_eq!(keys_of(&state, "alpha").issuer.key_id(), next.key_id());
 }
 
 /// Two reads of a tenant's keys that hang are all it gets: the next keys reload is refused at

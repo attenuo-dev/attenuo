@@ -1000,11 +1000,9 @@ async fn a_reused_names_key_that_hangs_holds_no_reload() {
     assert!(s.serves("acme"));
 }
 
-/// The keys of all the names one reload serves again share one limit: when the files of the
-/// first ones hang, the rest are refused with why, and the reload ends.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_keys_of_all_the_reused_names_have_a_limit_together() {
-    let names = ["n1", "n2", "n3"];
+/// A server that may serve the names `names` again, retired by the one before it, at the next
+/// tenants reload.
+async fn names_to_serve_again(names: [&str; 3]) -> (Fixture, Server) {
     let mut f = Fixture::new();
     for name in names {
         f.tenant(name, true);
@@ -1039,6 +1037,15 @@ async fn the_keys_of_all_the_reused_names_have_a_limit_together() {
         assert!(!s.serves(name));
         std::fs::write(f.key_file(name), key).unwrap();
     }
+    (f, s)
+}
+
+/// The keys of all the names one reload serves again share one limit: when the files of the
+/// first ones hang, the rest are refused with why, and the reload ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_keys_of_all_the_reused_names_have_a_limit_together() {
+    let names = ["n1", "n2", "n3"];
+    let (_f, s) = names_to_serve_again(names).await;
     let release = hold_own_keys(&s.state, "n1");
     let ms = std::time::Duration::from_millis(300);
     s.state.reload_reads.set_limits(&[("the keys of", ms)]);
@@ -1060,6 +1067,29 @@ async fn the_keys_of_all_the_reused_names_have_a_limit_together() {
     for name in names {
         assert!(s.serves(name), "{name}");
     }
+}
+
+/// The keys of one name that hang take no more than the limit of one read of the time there is
+/// for all of them: the other names are served by the same reload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_names_keys_that_hang_leave_time_for_the_other_names() {
+    let (_f, s) = names_to_serve_again(["n1", "n2", "n3"]).await;
+    let release = hold_own_keys(&s.state, "n1");
+    // The limits of the server: the time of all is longer than the one of a read.
+    s.state.reload_reads.set_limits(&[]);
+    let reload = tokio::time::timeout(std::time::Duration::from_secs(20), s.reload());
+    let body = reload.await.expect("the reload waits for a held read");
+    let refused = body["changes"]["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 1, "{body}");
+    let why = refused[0]["reason"].as_str().unwrap();
+    assert!(
+        why.contains("reading its keys: not done within 5 s"),
+        "{why}"
+    );
+    assert!(s.serves("n2") && s.serves("n3") && !s.serves("n1"));
+    drop(release);
+    s.reload().await;
+    assert!(s.serves("n1"));
 }
 
 /// A chain with no signed checkpoint and no anchor proves no key: the reuse is refused.
