@@ -265,10 +265,12 @@ impl ReadReference for Sink {
             .entry(name.clone())
             .or_default()
             .push(hint);
-        if self.refuses.as_ref() == Some(&name) && !self.healed.load(Ordering::Relaxed) {
+        let healed = self.healed.load(Ordering::Relaxed);
+        let found = self.on_read.as_ref().and_then(|f| f(&name));
+        if self.refuses.as_ref() == Some(&name) && !healed {
             return Err("the sink said no".into());
         }
-        if let Some(cp) = self.on_read.as_ref().and_then(|f| f(&name)) {
+        if let Some(cp) = found {
             return Ok(Some(cp));
         }
         Ok(self.holds.get(&name).cloned())
@@ -1122,6 +1124,49 @@ fn a_second_read_with_no_answer_does_not_pass_the_tenant() {
         let held: Vec<_> = check.take_held().into_keys().collect();
         assert_eq!(held, [t("acme")], "{what}");
         assert_eq!(calls.lock().unwrap().len(), 2, "{what}: read again once");
+    }
+
+    // What the second read of the database finds still counts: a delivery above the head is a
+    // rollback. And a tenant whose keys were taken away meanwhile has none to be held with.
+    for removed in [false, true] {
+        let (audit, config, foreign) =
+            (Arc::clone(&bed.audit), bed.config.clone(), foreign.clone());
+        let above = bed.lost("acme", 9, "beta");
+        let answers = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let first = Arc::clone(&answers);
+        let on_read = move |asked: &str| {
+            (asked == "acme").then(|| {
+                if first.swap(false, Ordering::Relaxed) {
+                    let new = (!removed).then(|| issuer().detached_signer());
+                    audit.chain_set_signer(&t("acme"), new).unwrap();
+                } else if !removed {
+                    deliver_unchecked(&audit, &config, "acme", &above);
+                }
+                foreign.clone()
+            })
+        };
+        let sink = Sink {
+            on_read: Some(Box::new(on_read)),
+            healed: answers,
+            refuses: Some("acme".into()),
+            ..Sink::default()
+        };
+        let check = bed.check(sink, false, &[]).holding(true);
+        let out = check.run(When::Takeover);
+        if removed {
+            assert_eq!(out, Ok(None));
+        } else {
+            assert!(rollback(&out).contains("tenant `acme`"), "{out:?}");
+            bed.admin
+                .execute_batch(&format!(
+                    "ALTER TABLE {0}.checkpoint_deliveries DISABLE TRIGGER USER; \
+                     DELETE FROM {0}.checkpoint_deliveries; \
+                     ALTER TABLE {0}.checkpoint_deliveries ENABLE TRIGGER USER",
+                    bed.config.schema
+                ))
+                .unwrap();
+        }
+        assert!(check.take_held().is_empty(), "removed {removed}");
     }
 }
 
