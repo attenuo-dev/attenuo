@@ -160,7 +160,7 @@ pub const UNREADABLE: &str = "unreadable";
 
 /// The digest of a set this node did not read (the keys of `[issuer.vault]` and of
 /// `[tenancy.vault]`, between takeovers: reading them connects to Vault; and any set a report
-/// did not read in time, [`REPORT_READ_LIMIT`]).
+/// did not read within 5 s).
 pub const UNCHECKED: &str = "unchecked";
 
 /// The digests of the file sets, by set.

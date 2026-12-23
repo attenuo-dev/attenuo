@@ -49,7 +49,7 @@ const CONSOLE: &str = "admin_ui";
 /// Nothing changes on any error: every certificate in force keeps serving. 409
 /// `reload_unavailable` with neither section; 422 `tls_file_unreadable` (a file cannot be
 /// read, is not a regular file, is too large, or the key file's owner or mode is refused; or
-/// the files of all sections were not read within [`READ_LIMIT`]), 422
+/// the files of all sections were not read within 10 s), 422
 /// `tls_file_invalid` (empty, no certificate or key, not PEM, a key in the certificate file,
 /// more than one key, a key or certificate that cannot be used, undated, a CA first
 /// certificate, more than 10 certificates or more than 64 KiB of DER), 422
