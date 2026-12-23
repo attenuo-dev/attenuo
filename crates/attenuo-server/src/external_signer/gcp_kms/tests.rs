@@ -1,6 +1,8 @@
 //! The checks of the section and of single answers. The signer against a fake Google is in
 //! `tests/gcp_kms_signer.rs`.
 
+use std::io::{Read as _, Write as _};
+
 use reqwest::header::HeaderMap;
 use serde_json::{json, Value};
 
@@ -8,6 +10,7 @@ use super::*;
 use crate::config::GcpCredentials;
 
 const NAME: &str = "projects/p-1/locations/global/keyRings/r/cryptoKeys/k/cryptoKeyVersions/3";
+const RFC8032_PUBLIC: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 /// Text of an answer that no message may show.
 const MARKER: &str = "text-of-the-answer";
 
@@ -254,4 +257,102 @@ fn debug_shows_the_section() {
     ] {
         assert!(shown.contains(field), "{shown}");
     }
+}
+
+/// A server on loopback that hands out `token` as the metadata server does, and leaves every
+/// other request without an answer.
+fn silent_google(token: &'static str) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut open = Vec::new();
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = [0; 4096];
+            let n = stream.read(&mut head).unwrap();
+            if head[..n].starts_with(b"GET /computeMetadata/") {
+                let body = json!({
+                    "access_token": token, "expires_in": 3600, "token_type": "Bearer",
+                });
+                let body = body.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            } else {
+                open.push(stream);
+            }
+        }
+    });
+    origin
+}
+
+/// The public key of RFC 8032's first test vector.
+fn strong_key() -> [u8; 32] {
+    let bytes: Vec<u8> = (0..32)
+        .map(|i| u8::from_str_radix(&RFC8032_PUBLIC[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    bytes.try_into().unwrap()
+}
+
+fn kms(origin: &str) -> GcpKms {
+    let settings = TokenSettings {
+        section: SECTION,
+        timeout: TOKEN_TIMEOUT,
+    };
+    GcpKms {
+        client: Client::new(endpoint(origin).unwrap(), Duration::from_secs(20), None).unwrap(),
+        tokens: TokenProvider::connect_at_for_tests(&settings, origin).unwrap(),
+        key: section().key,
+        protection_level: None,
+        refused: Mutex::new(None),
+        longest: AtomicUsize::new(0),
+    }
+}
+
+/// An attempt ends by itself before the core stops waiting, whatever the client's own timeout
+/// is, so the message says what was waited for.
+#[test]
+fn an_attempt_ends_before_the_time_it_was_given() {
+    let kms = kms(&silent_google("a-token"));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let by = Instant::now() + Duration::from_millis(400);
+    let failed = runtime
+        .block_on(kms.ask(Method::GET, "/v1/x", None, by))
+        .map(|answer| answer.status)
+        .unwrap_err();
+    assert!(Instant::now() < by, "it ended after its time");
+    assert_eq!(failed.kind, SignerErrorKind::Timeout);
+    assert!(failed.to_string().contains("no answer in time"), "{failed}");
+}
+
+/// `Debug` of the signer names the key and nothing it signs in with.
+#[test]
+fn debug_of_the_signer_holds_no_access_token() {
+    let token = "the-access-token";
+    let link = Link::start(kms(&silent_google(token)), 1000, 2, None).unwrap();
+    let mut c = section();
+    c.verify_versions.clear();
+    let version = KeyVersion {
+        version: c.key_version,
+        public_key: strong_key(),
+    };
+    c.expected_kids = vec![pins::kid(&version)];
+    let keys = pinned_versions(
+        &c,
+        &Versions {
+            versions: vec![version],
+            latest: None,
+        },
+    )
+    .unwrap();
+    let shown = format!("{:?}", GcpSigner::new(link, keys, c.key.clone(), None));
+    assert!(shown.contains("cryptoKeys/k"), "{shown}");
+    assert!(!shown.contains(token), "{shown}");
 }

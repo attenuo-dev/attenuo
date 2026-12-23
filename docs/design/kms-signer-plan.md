@@ -385,6 +385,63 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 - **Tests.** The backend suite, with wrong `name`, wrong CRC (one retry), `verifiedDataCrc32c` false, a protection level that does not match its pin, an endpoint outside the allowed hosts.
 - **Mutations.** Standard 1 to 8; skip the `name` check; ignore `verifiedDataCrc32c`.
 - **Must not break.** The Vault and AWS suites.
+- **As built (direct mode).** `[issuer.gcp_kms]` with `token_signing = "direct"`: `external_signer/gcp_kms.rs` (the section's checks, `getPublicKey`, `asymmetricSign`, the errors), `external_signer/crc32c.rs` (by hand, with the vectors of RFC 3720), `config/gcp_kms.rs`; `external_signer/mod.rs` picks the one external signer of a config. Start, keys reload, `/readyz` (`checks.signer_credentials` too), the metrics and the cluster report take it as they take Vault. Tests: `tests/gcp_kms_signer.rs`, a whole server against `tests/fake_gcp_kms/` (metadata server and Cloud KMS over HTTP on loopback, run-time keys), and the unit tests of the files above.
+
+  **Left.** `token_signing = "delegated"` (PR 3c) and `audit_key` (PR 4), both refused; tenants' keys (PR 9b; the section is refused with tenancy on, so `check_egress` has nothing to check yet); ES256, the only way to an HSM at Google (ADR-0047 step 13d); federation from outside Google Cloud; a secret from a file for a version that does not sign deterministically (the core has it, no config key names it, so such a version refuses the start); the live run. `scripts/live-gcp-kms-smoke.sh` is written for it and nobody has run it. PR 0's probe has not been run either.
+
+  Where the ADR left a detail open (the [amendment](../decisions/0041-cloud-kms-and-hsm-signers.md#amendment-the-google-cloud-kms-backend-as-built) has the decisions):
+  1. The core has two changes. An error of the kind `MessageTooLarge` that the backend reports is handled as the core's own: it opens no window and counts in no metric. Until now only `max_message` could give it. And a version needs `Debug`.
+  2. A checksum that does not fit is `Unavailable`, so the one retry for it is the core's own, within the bound and the limiter.
+  3. An attempt ends 25 ms before the core stops waiting, so the message says what was waited for, the metadata server or Google.
+  4. A refused access token is kept until the core asks for a new one. When the metadata server gives the same token again, Google is not asked again.
+  5. The config holds no address for the metadata server, and a test cannot give one there. The tests name their fake through `cloud::gcp::testing`, in their own process, for a loopback `endpoint`. No setting leads there.
+  6. `endpoint` takes a host under `googleapis.com` and no path. There is no `ca_pem_path`: the public roots are used.
+
+  **Facts, read in Google's documentation on 2026-12-23** and never tried: the paths and members of [`getPublicKey` and `asymmetricSign`](https://cloudkms.googleapis.com/$discovery/rest?version=v1) (discovery document, revision 20261210), with the advice to retry a limited number of times when a checksum does not fit; `EC_SIGN_ED25519` is Ed25519 over the message itself, has software protection only, and is marked "Not recommended" because of quantum computers, as P-256 is ([algorithms](https://docs.cloud.google.com/kms/docs/algorithms)); no size limit is named for it; the public key can be read of an enabled version only ([key states](https://docs.cloud.google.com/kms/docs/key-states)); 6,000,000 tokens a minute for software keys and 100 for each operation, `RESOURCE_EXHAUSTED` with HTTP 429 beyond, also for bursts ([quotas](https://docs.cloud.google.com/kms/quotas)); the two permissions, and the predefined roles that have them ([roles](https://docs.cloud.google.com/kms/docs/reference/permissions-and-roles)); `AsymmetricSign` and `GetPublicKey` are Data Access entries of the type `DATA_READ`, which are off by default. **Not found there:** that two signatures of one message are equal, what a message that is too long is answered with, what is answered for a disabled version, whether a `429` has `Retry-After`. The price page was not read.
+
+  Mutations, each applied, seen to fail the test named, and reverted:
+
+  | Mutation | Test that fails |
+  |---|---|
+  | Take a signature that does not verify (standard 1) | `a_refusal_and_a_bad_signature_are_not_asked_again` and `an_answer_that_is_not_what_was_asked_for_is_never_used` |
+  | Sign with a version whose `kid` is not in `expected_kids` (standard 2) | `only_expected_kids_are_pinned` and 2 more |
+  | Publish a verify-only version whose `kid` is not in `expected_kids` (standard 2) | `a_start_refuses_a_key_it_cannot_trust` |
+  | Take a key of another algorithm (standard 3) | `a_start_refuses_a_key_it_cannot_trust` |
+  | Take the last 32 bytes of any public key (standard 3) | `a_public_key_is_the_spki_of_an_ed25519_key` and `a_start_refuses_a_key_it_cannot_trust` |
+  | Retry a `bad_response` (standard 4) | `a_refusal_and_a_bad_signature_are_not_asked_again` and `an_answer_that_is_not_what_was_asked_for_is_never_used` |
+  | Retry a `429` (standard 4) | `a_refusal_and_a_bad_signature_are_not_asked_again` and 2 more |
+  | One fail-fast window for both classes (standard 5) | `a_failing_class_leaves_the_other_one_signing` and 5 more |
+  | Wait past the bound (standard 6) | `the_limiters_wait_is_part_of_the_bound` |
+  | A token waits for the limiter (standard 6) | `a_retry_takes_a_slot` and 11 more |
+  | An attempt does not end by its own time (standard 6) | `an_attempt_ends_before_the_time_it_was_given` |
+  | Follow a redirect (standard 7) | `a_start_says_who_did_not_answer` and `an_answer_that_is_not_what_was_asked_for_is_never_used` |
+  | Send the access token in plain HTTP to any host (standard 7) | `the_endpoint_is_googles_or_on_this_host` and `a_section_that_cannot_work_is_refused_before_anything_is_sent` |
+  | Send the access token to any `https://` host (standard 7) | `the_endpoint_is_googles_or_on_this_host` and `a_section_that_cannot_work_is_refused_before_anything_is_sent` |
+  | Log the access token (standard 8) | `no_access_token_and_no_answer_reaches_an_output` |
+  | Show Google's answer in an error (standard 8) | `a_message_google_refuses_for_its_size_is_the_callers_to_change` and 7 more |
+  | Show the access token in `Debug` (standard 8) | `debug_of_the_signer_holds_no_access_token` |
+  | Skip the `name` check | `a_signature_is_taken_from_a_right_answer_only` and 2 more |
+  | Ignore `verifiedDataCrc32c` | `a_signature_is_taken_from_a_right_answer_only` and `an_answer_that_is_not_what_was_asked_for_is_never_used` |
+  | Ignore `signatureCrc32c` | `a_signature_is_taken_from_a_right_answer_only` and `an_answer_that_is_not_what_was_asked_for_is_never_used` |
+  | Ignore `pemCrc32c` | `a_start_refuses_a_key_it_cannot_trust` |
+  | Take an answer without its checksum | `a_signature_is_taken_from_a_right_answer_only` and 2 more |
+  | Send a wrong `dataCrc32c` | `a_missing_permission_asks_for_no_new_access_token` and 17 more |
+  | Keep a refused access token | `a_refused_access_token_is_replaced_once` and 2 more |
+  | Get a new access token on a `403` | `an_answer_that_is_not_what_was_asked_for_is_never_used` |
+  | Take a later refusal as one of the access token | `a_missing_permission_asks_for_no_new_access_token` |
+  | Ask again with the token that was refused | `a_refused_access_token_is_replaced_once` |
+  | Take a refusal for size as any other | `a_message_google_refuses_for_its_size_is_the_callers_to_change` |
+  | Open the window on a refusal for size | `a_message_the_service_refuses_for_its_size_opens_no_window` and `a_message_google_refuses_for_its_size_is_the_callers_to_change` |
+  | Take every `INVALID_ARGUMENT` as a refusal for size | `a_message_google_refuses_for_its_size_is_the_callers_to_change` and `an_answer_that_is_not_what_was_asked_for_is_never_used` |
+  | Ignore the `protection_level` pin | `a_start_refuses_a_key_it_cannot_trust` |
+  | Take the section with tenancy on | `not_with_tenancy` |
+  | Take a weak public key | `a_start_refuses_a_key_it_cannot_trust` |
+  | Take `token_signing = "delegated"` | `a_section_that_cannot_work_is_refused_before_anything_is_sent` |
+  | Take `[issuer.vault]` beside the section | `a_section_that_cannot_work_is_refused_before_anything_is_sent` |
+  | Take `private_key_pem_path` beside the section | `a_section_that_cannot_work_is_refused_before_anything_is_sent` |
+  | Do not show the access token's state on `/readyz` | `an_access_token_that_expires_is_not_sent` and 5 more |
+  | Take a `429` as `unavailable` | `every_refusal_has_its_kind_and_quotes_nothing` and `a_used_up_quota_is_not_asked_again` |
+  | Start when a checkpoint's key is missing | `a_rotation_goes_in_force_by_keys_reloads` |
 
 ### PR 9a. Tenant keys on AWS. Security review.
 

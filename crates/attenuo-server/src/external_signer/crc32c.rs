@@ -8,8 +8,9 @@ const POLYNOMIAL: u32 = 0x82f6_3b78;
 const TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0;
-    while i < 256 {
-        let mut crc = i as u32;
+    let mut byte = 0u32;
+    while i < table.len() {
+        let mut crc = byte;
         let mut bit = 0;
         while bit < 8 {
             crc = if crc & 1 == 1 {
@@ -21,6 +22,7 @@ const TABLE: [u32; 256] = {
         }
         table[i] = crc;
         i += 1;
+        byte += 1;
     }
     table
 };
