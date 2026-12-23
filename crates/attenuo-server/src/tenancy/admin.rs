@@ -241,7 +241,8 @@ fn not_in_force(
 ///
 /// # Errors
 ///
-/// `500 tenants_directory_unreadable` when the directory cannot be read at all,
+/// `500 tenants_directory_unreadable` when the directory cannot be read at all, or not in time
+/// ([`crate::tenancy::reads`]; a tenant whose own files are late is refused, and named),
 /// `admin_action_not_audited` when the record cannot be written, and
 /// `503 cluster_in_force_unrecorded` when the digests in force cannot: nothing changes.
 pub(crate) async fn reload_tenants(
@@ -251,13 +252,12 @@ pub(crate) async fn reload_tenants(
     let tenancy = Arc::clone(tenancy(&state)?);
     let reloading = Arc::clone(&tenancy.reload).lock_owned().await;
     let now = state.now();
-    let scanning = Arc::clone(&tenancy);
     // Each tenant's policies are checked with the guard in force: a tenant the guard does not
     // validate against is refused and keeps what it had (ADR-0039 section 5, rule 5). The
     // guard reload and this one hold the tenants reload's lock, so the guard does not change
     // between this check and the swap.
     let guard = state.tenants().guard();
-    let scan = state.blocking(move |_| scanning.scan(now, guard)).await;
+    let scan = tenancy.scan_within(&state, now, guard).await;
     let scan = scan.map_err(|why| {
         tracing::error!(why = %why, "tenants reload: the tenants directory cannot be read");
         ApiError::new(

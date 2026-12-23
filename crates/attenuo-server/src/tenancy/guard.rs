@@ -347,9 +347,12 @@ pub(crate) async fn reload_guard(
     let now = state.now();
     let max = tenancy.caps().max_policy_bytes;
     let (reading, within) = (path.clone(), Arc::clone(&tenancy));
-    let read = state
-        .blocking(move |_| read_guard_file(&reading, within.directory(), max))
-        .await;
+    let what = format!("[tenancy] guard_policies {}", path.display());
+    let read = crate::tenancy::reads::one(&state, &what, move |_| {
+        read_guard_file(&reading, within.directory(), max)
+    })
+    .await
+    .unwrap_or_else(|late| Err(GuardFileError::Unreadable(late)));
     let (text, sha256) = match read {
         Ok(read) => read,
         Err(e) => {
@@ -434,23 +437,32 @@ pub(crate) async fn reload_guard(
     };
     // Every enabled tenant, checked from the bytes its tenants reload checked: those the guard
     // does not validate against are named, and stop once it is in force.
+    // Those whose files are not read in time are named too: a tenant's state is built again
+    // with the new guard from those files, so it does not serve until they can be read.
     let checking = Arc::clone(&tenancy);
     let checked_guard = Arc::clone(&guard);
-    let stopped: Vec<(String, String)> = state
-        .blocking(move |s| {
-            let others = s.tenants().others();
-            others
-                .entries
-                .iter()
-                .filter_map(|(name, e)| e.spec.as_ref().filter(|s| s.enabled).map(|s| (name, s)))
-                .filter_map(|(name, spec)| {
-                    check_tenant(&checking, spec, &checked_guard)
-                        .err()
-                        .map(|why| (name.clone(), why))
-                })
-                .collect()
+    // No tenant changes meanwhile: this holds the tenants reload's lock.
+    let others = state.tenants().others();
+    let enabled = others
+        .entries
+        .iter()
+        .filter(|(_, e)| e.enabled())
+        .map(|(name, _)| name.clone())
+        .collect();
+    let until = crate::tenancy::reads::until(&state);
+    let checked = crate::tenancy::reads::each(&state, until, enabled, move |name| {
+        let spec = others.entries.get(name).and_then(|e| e.spec.as_ref());
+        spec.map_or(Ok(()), |s| check_tenant(&checking, s, &checked_guard))
+    })
+    .await;
+    let stopped: Vec<(String, String)> = checked
+        .into_iter()
+        .filter_map(|(name, checked)| {
+            let late = |e| Err(format!("tenant `{name}`: reading its files: {e}"));
+            let why = checked.unwrap_or_else(late).err()?;
+            Some((name, why))
         })
-        .await;
+        .collect();
     for (tenant, why) in &stopped {
         tracing::warn!(
             tenant = %tenant,

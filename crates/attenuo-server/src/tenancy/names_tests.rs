@@ -905,6 +905,72 @@ async fn reuse_names_needs_a_key_that_verifies_the_old_chain() {
     assert_eq!(s.row("acme"), Some(NameState::Served));
 }
 
+/// Hold the read of `tenant`'s own keys until the answer is dropped, with a limit of 300 ms for
+/// it (a held read blocks its thread, so the clock cannot be paused).
+fn hold_own_keys(s: &AppState, tenant: &'static str) -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let hook: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+        if name == tenant {
+            let _ = held.lock().unwrap().recv();
+        }
+    });
+    *s.tenancy().unwrap().before_key_read.lock().unwrap() = Some(hook);
+    s.reload_reads.set_limit(
+        &format!("the keys of tenant `{tenant}`"),
+        std::time::Duration::from_millis(300),
+    );
+    release
+}
+
+/// A reused name whose key file does not answer is refused, with why; the other tenants load,
+/// and the name is served by the next reload once the file answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reused_names_key_that_hangs_holds_no_reload() {
+    let mut f = Fixture::new();
+    f.tenant("acme", true);
+    let s = f.start();
+    s.activity("acme", 4);
+    s.signed("acme");
+    f.tenant("acme", false);
+    s.reload().await;
+    assert_eq!(s.retire("acme").await.0, StatusCode::OK);
+    drop(s);
+    f.tenant("acme", true);
+    let confirm = confirm_in(&f.start().last_error("acme").unwrap());
+    f.reuse(&[("acme", &confirm)]);
+    // Another key while the server starts, so the name waits for a reload.
+    let old_key = std::fs::read(f.key_file("acme")).unwrap();
+    std::fs::write(f.key_file("acme"), "no key").unwrap();
+    let s = f.start();
+    assert!(!s.serves("acme"));
+    std::fs::write(f.key_file("acme"), old_key).unwrap();
+    f.tenant("beta", true);
+    let release = hold_own_keys(&s.state, "acme");
+    let reload = tokio::time::timeout(std::time::Duration::from_secs(20), s.reload());
+    let body = reload.await.expect("the reload waits for a held read");
+    let why = body["changes"]["refused"][0]["reason"].as_str().unwrap();
+    assert!(
+        why.contains("reading its keys: not done within 0.3 s"),
+        "{why}"
+    );
+    assert!(!s.serves("acme"));
+    assert_eq!(s.row("acme"), Some(NameState::Retired));
+    assert!(s.serves("beta"));
+    // Such a read is worth another try: a retire that needs it answers 503.
+    let spec = s.state.tenants().others().entries["beta"].spec.clone();
+    let held_beta = hold_own_keys(&s.state, "beta");
+    let tenancy = Arc::clone(s.state.tenancy().unwrap());
+    let unread = tokio::task::block_in_place(|| {
+        crate::tenancy::names::own_keys_of(&s.state, &tenancy, &spec.unwrap()).unwrap_err()
+    });
+    assert!(unread.retry, "{}", unread.why);
+    drop(held_beta);
+    drop(release);
+    s.reload().await;
+    assert!(s.serves("acme"));
+}
+
 /// A chain with no signed checkpoint and no anchor proves no key: the reuse is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reuse_of_a_chain_nothing_signed_is_refused() {

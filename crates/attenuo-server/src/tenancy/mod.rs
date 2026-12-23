@@ -44,6 +44,7 @@ pub(crate) mod platform_keys;
 pub(crate) mod policy_reload;
 pub(crate) mod proxy;
 pub(crate) mod readiness;
+pub(crate) mod reads;
 pub(crate) mod routes;
 pub(crate) mod runtime;
 pub mod spec;
@@ -173,6 +174,10 @@ pub struct Tenancy {
     /// [`readiness::LIST_READS_DEADLINE`].
     #[cfg(test)]
     pub(crate) list_reads_deadline: std::sync::Mutex<Option<std::time::Duration>>,
+    /// Tests: run with the name of each read of [`reads`], on its blocking thread before it
+    /// reads, so a test can hold one.
+    #[cfg(test)]
+    pub(crate) before_files_read: std::sync::Mutex<Option<TestHook>>,
 }
 
 /// Each tenant directory found, by name: the digest of its files and whether its
@@ -266,6 +271,8 @@ impl Tenancy {
             head_reads_at_once: std::sync::Mutex::new(None),
             #[cfg(test)]
             list_reads_deadline: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_files_read: std::sync::Mutex::new(None),
         }))
     }
 
@@ -309,6 +316,11 @@ impl Tenancy {
     /// The platform config the tenants are loaded against.
     pub fn platform(&self) -> &Config {
         &self.platform
+    }
+
+    /// [`platform`](Self::platform), for a read that may outlive its caller.
+    pub(crate) fn shared_platform(&self) -> Arc<Config> {
+        Arc::clone(&self.platform)
     }
 
     /// The caps every tenant gets from `[tenancy]` (a `tenant.toml` may lower them).
@@ -387,6 +399,48 @@ impl Tenancy {
             out.tenants.insert(id.as_str().to_owned(), loaded);
         }
         Ok(out)
+    }
+
+    /// [`scan`](Self::scan) for a reload of a server that serves: the list of the directory
+    /// and each tenant's files within their limits ([`reads`]). A tenant whose files are late
+    /// is refused, as one whose files do not load.
+    ///
+    /// # Errors
+    ///
+    /// When the directory itself cannot be read, or not in time: nothing is loaded.
+    pub(crate) async fn scan_within(
+        self: &Arc<Self>,
+        state: &Arc<crate::state::AppState>,
+        now: OffsetDateTime,
+        guard: Option<Arc<attenuo_policy::Guard>>,
+    ) -> Result<Scan, String> {
+        let until = reads::until(state);
+        let listing = Arc::clone(self);
+        let (ids, refused) = reads::one(state, reads::DIRECTORY, move |_| listing.entries())
+            .await
+            .map_err(|e| format!("the tenants directory cannot be read: {e}"))??;
+        let names = ids.iter().map(|id| id.as_str().to_owned()).collect();
+        let loading = Arc::clone(self);
+        let loaded = reads::each(state, until, names, move |name| {
+            let id = TenantId::parse(name).map_err(|e| e.to_string())?;
+            spec::load(
+                &loading.directory,
+                &id,
+                &loading.load_context(now, guard.clone()),
+            )
+        })
+        .await;
+        Ok(Scan {
+            tenants: loaded
+                .into_iter()
+                .map(|(name, loaded)| {
+                    let late = |e| Err(format!("tenant `{name}`: reading its files: {e}"));
+                    let loaded = loaded.unwrap_or_else(late);
+                    (name, loaded)
+                })
+                .collect(),
+            refused,
+        })
     }
 
     /// Load the tenant `id` for one of its own routes ([`spec::load_for_tenant_route`]): from

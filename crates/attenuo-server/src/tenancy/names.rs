@@ -724,25 +724,47 @@ pub(crate) fn at_reload(
 }
 
 /// The keys the files of `spec` give its tenant now, as a chain trusts them: read, never made
-/// and never put in force.
+/// and never put in force. The caller holds the tenants reload's lock, so the read has a limit
+/// ([`crate::tenancy::reads`]).
 ///
 /// # Errors
 ///
-/// The code of why they cannot be read, and whether that may pass.
+/// The code of why they cannot be read, and whether that may pass; or that they were not read
+/// in time, which may.
 pub(super) fn own_keys_of(
     s: &AppState,
     tenancy: &crate::tenancy::Tenancy,
     spec: &TenantSpec,
 ) -> Result<attenuo_audit::CheckpointKeys, crate::tenancy::imports::KeysUnread> {
     let source = tenancy.key_source();
-    crate::tenancy::keys::read_key(
-        source,
-        tenancy.platform(),
-        spec,
-        &s.metrics,
-        crate::tenancy::keys::Missing::Fail,
-    )
-    .1
+    #[cfg(test)]
+    let hook = tenancy
+        .before_key_read
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let (from, platform, metrics) = (
+        source.clone(),
+        tenancy.shared_platform(),
+        Arc::clone(&s.metrics),
+    );
+    let reading = spec.clone();
+    let read = s.reload_reads.within_blocking(
+        &format!("the keys of tenant `{}`", spec.id),
+        crate::tenancy::reads::TENANT_READ_LIMIT,
+        move || {
+            #[cfg(test)]
+            if let Some(h) = hook {
+                h(reading.id.as_str());
+            }
+            let missing = crate::tenancy::keys::Missing::Fail;
+            crate::tenancy::keys::read_key(&from, &platform, &reading, &metrics, missing).1
+        },
+    );
+    read.map_err(|late| crate::tenancy::imports::KeysUnread {
+        why: format!("reading its keys: {late}"),
+        retry: true,
+    })?
     .map(|k| k.checkpoint_keys.clone())
     .map_err(|e| crate::tenancy::imports::KeysUnread {
         why: e.code().to_owned(),

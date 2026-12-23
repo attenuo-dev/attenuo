@@ -155,8 +155,10 @@ pub(crate) fn relative_name(tenancy: &Tenancy, id: &TenantId, canonical: &Path) 
 /// larger than its `max_policy_bytes`; `422 policy_invalid` when the tenant does not load with
 /// it (it does not parse or validate, holds a `platform:` id, the guard in force does not
 /// validate against its schema, or another check of its files refuses it); the refusals of
-/// every reload (`503 not_leader`, `admin_action_not_audited`). Each changes nothing; the
-/// `409 tenant_files_changed` and the 422s are recorded as a `deny` in the tenant's chain.
+/// every reload (`503 not_leader`, `admin_action_not_audited`); `500 server_error` when the
+/// tenant's files are not read in time ([`crate::tenancy::reads`]). Each changes nothing; the
+/// `409 tenant_files_changed`, the 422s and the files read too late are recorded as a `deny` in
+/// the tenant's chain.
 pub(crate) async fn reload_tenant_policies(
     state: &Arc<AppState>,
     tenant: &str,
@@ -219,9 +221,11 @@ pub(crate) async fn reload_tenant_policies(
     };
     // The bound first, before any file is read whole (`size_of`).
     let (t, i, r) = (Arc::clone(&tenancy), id.clone(), rel.clone());
-    let sized = state
-        .blocking(move |_| size_of(t.directory(), &i, &r, max))
-        .await;
+    let sized = read_in_time(state, &id, move || size_of(t.directory(), &i, &r, max)).await;
+    let sized = match sized {
+        Ok(sized) => sized,
+        Err(late) => return Err(refused(state, &id, who, json!({ "path": rel }), late, now).await),
+    };
     let swapped = "the policy file changed while it was opened";
     match sized {
         Sized::Within => {}
@@ -238,12 +242,14 @@ pub(crate) async fn reload_tenant_policies(
     // Every file as it is now, by the path rule: all but the policy file must be the ones the
     // spec in force recorded.
     let (t, i) = (Arc::clone(&tenancy), id.clone());
-    let on_disk = state
-        .blocking(move |_| crate::tenancy::spec::file_digests(t.directory(), &i))
-        .await;
+    let on_disk = read_in_time(state, &id, move || {
+        crate::tenancy::spec::file_digests(t.directory(), &i)
+    })
+    .await;
     let on_disk = match on_disk {
-        Ok(files) => files,
-        Err(why) => {
+        Err(late) => return Err(refused(state, &id, who, json!({ "path": rel }), late, now).await),
+        Ok(Ok(files)) => files,
+        Ok(Err(why)) => {
             let refusal = files_changed(&tenancy, tenant, &why);
             return Err(refused(state, &id, who, json!({ "path": rel }), refusal, now).await);
         }
@@ -277,39 +283,42 @@ pub(crate) async fn reload_tenant_policies(
         .unwrap_or_default();
     let guard = state.tenants().guard();
     let (t, i) = (Arc::clone(&tenancy), id.clone());
-    let loaded = state
-        .blocking(move |_| {
-            #[cfg(test)]
-            {
-                let hook = t
-                    .before_policy_load
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                if let Some(h) = hook {
-                    h(i.as_str());
-                }
+    let loaded = read_in_time(state, &id, move || {
+        #[cfg(test)]
+        {
+            let hook = t
+                .before_policy_load
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(h) = hook {
+                h(i.as_str());
             }
-            let spec = t
-                .load_for_tenant_route(&i, now, guard.clone(), &tenant_file_sha256)
-                .map_err(|e| match e {
-                    RouteLoadError::FilesChanged => None,
-                    RouteLoadError::Refused(why) => Some(why),
-                })?;
-            let files = crate::tenancy::spec::read_checked(t.directory(), &spec).map_err(Some)?;
-            let engine = crate::tenancy::files::with_checked(Arc::new(files), || {
-                let c = crate::tenancy::runtime::tenant_config(t.platform(), &spec)?;
-                let bounds = PolicyBounds {
-                    max_bytes: Some(spec.caps.max_policy_bytes),
-                    guard,
-                    reserve_platform_ids: true,
-                };
-                crate::state::build_engine_for(&c, i.as_str(), &bounds).map(|(e, _)| e)
-            })
-            .map_err(|e| Some(format!("tenant `{i}`: {e:#}")))?;
-            Ok::<_, Option<String>>((spec, engine))
+        }
+        let spec = t
+            .load_for_tenant_route(&i, now, guard.clone(), &tenant_file_sha256)
+            .map_err(|e| match e {
+                RouteLoadError::FilesChanged => None,
+                RouteLoadError::Refused(why) => Some(why),
+            })?;
+        let files = crate::tenancy::spec::read_checked(t.directory(), &spec).map_err(Some)?;
+        let engine = crate::tenancy::files::with_checked(Arc::new(files), || {
+            let c = crate::tenancy::runtime::tenant_config(t.platform(), &spec)?;
+            let bounds = PolicyBounds {
+                max_bytes: Some(spec.caps.max_policy_bytes),
+                guard,
+                reserve_platform_ids: true,
+            };
+            crate::state::build_engine_for(&c, i.as_str(), &bounds).map(|(e, _)| e)
         })
-        .await;
+        .map_err(|e| Some(format!("tenant `{i}`: {e:#}")))?;
+        Ok::<_, Option<String>>((spec, engine))
+    })
+    .await;
+    let loaded = match loaded {
+        Ok(loaded) => loaded,
+        Err(late) => return Err(refused(state, &id, who, json!({ "path": rel }), late, now).await),
+    };
     let (spec, engine) = match loaded {
         Ok(ok) => ok,
         // `tenant.toml` is not the one compared above: say only that.
@@ -326,9 +335,16 @@ pub(crate) async fn reload_tenant_policies(
             // read from files swapped in meanwhile is the answer to a question the reload did
             // not ask.
             let (t, i) = (Arc::clone(&tenancy), id.clone());
-            let now_on_disk = state
-                .blocking(move |_| crate::tenancy::spec::file_digests(t.directory(), &i))
-                .await;
+            let now_on_disk = read_in_time(state, &id, move || {
+                crate::tenancy::spec::file_digests(t.directory(), &i)
+            })
+            .await;
+            let now_on_disk = match now_on_disk {
+                Ok(read) => read,
+                Err(late) => {
+                    return Err(refused(state, &id, who, json!({ "path": rel }), late, now).await)
+                }
+            };
             if now_on_disk.map_or(true, |files| others_of(&files) != others_of(&old.files)) {
                 let refusal = files_changed(
                     &tenancy,
@@ -340,13 +356,12 @@ pub(crate) async fn reload_tenant_policies(
             // A file that grew past the bound since the check above is refused for its size,
             // not as invalid: the same bounded read says which.
             let (t, i, r) = (Arc::clone(&tenancy), id.clone(), rel.clone());
-            let sized = state
-                .blocking(move |_| size_of(t.directory(), &i, &r, max))
-                .await;
+            let sized = read_in_time(state, &id, move || size_of(t.directory(), &i, &r, max)).await;
             let refusal = match sized {
-                Sized::Above(len) => too_large(len),
-                Sized::Changed => files_changed(&tenancy, tenant, swapped),
-                Sized::Within => ApiError::new(
+                Err(late) => late,
+                Ok(Sized::Above(len)) => too_large(len),
+                Ok(Sized::Changed) => files_changed(&tenancy, tenant, swapped),
+                Ok(Sized::Within) => ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "policy_invalid",
                     format!(
@@ -446,6 +461,24 @@ pub(crate) async fn reload_tenant_policies(
         "changed": changed,
         "audit_id": audit_id,
     }))
+}
+
+/// Run `read`, a read of the files of the tenant `id`, on the blocking pool within its limit
+/// ([`crate::tenancy::reads`]): the reload holds the tenants reload's lock, which every other
+/// reload of tenants waits for.
+///
+/// # Errors
+///
+/// `500 server_error` when it is late, as the default tenant's policy reload answers one.
+async fn read_in_time<T: Send + 'static>(
+    state: &Arc<AppState>,
+    id: &TenantId,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
+    let what = crate::reload_reads::of_tenant(id.as_str());
+    crate::tenancy::reads::one(state, &what, move |_| read())
+        .await
+        .map_err(|late| ApiError::internal(format!("reading {what}: {late}; {UNCHANGED}")))
 }
 
 /// `404 tenant_unknown` for a tenant that has no keys now (held, disabled or removed), the
