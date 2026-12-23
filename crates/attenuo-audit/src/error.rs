@@ -351,8 +351,9 @@ pub enum AuditError {
         detail: String,
     },
     /// A value sealed under a customer-held key (ADR-0040) could not be written, read or
-    /// looked up. The operation changed nothing. No server reaches this yet: `[encryption]`
-    /// is refused at start.
+    /// looked up. The call changed nothing, but for a change unit that says it was applied
+    /// ([`ChangeFailed::applied`](crate::ChangeFailed::applied)). No server reaches this yet:
+    /// `[encryption]` is refused at start.
     #[error("sealed value: {kind}: {detail}")]
     Sealing {
         /// Why.
@@ -361,6 +362,13 @@ pub enum AuditError {
         /// envelope or key material: the text goes into logs and diagnostics.
         detail: String,
     },
+    /// A revocation by user revoked leases, or may have, and then failed with the error it
+    /// holds: what it revoked stays revoked, and other leases of the user may be active. The
+    /// same revocation is to be made again. Only the user of an encrypted tenant's leases is
+    /// looked up by keys that can go away between the two (ADR-0040 section 6), so no server
+    /// reaches this yet.
+    #[error("a revocation by user did not finish, and what it revoked stays revoked: {0}")]
+    RevokedInPart(#[source] Box<AuditError>),
 }
 
 impl AuditError {
@@ -370,6 +378,29 @@ impl AuditError {
     /// that is confirmed absent, which every other append error means (ADR-0037 section 10).
     pub fn may_be_in_log(&self) -> bool {
         matches!(self, AuditError::OutcomeUnknown { .. })
+    }
+
+    /// Whether a key of a sealed value cannot be used now ([`SealingFault::Unavailable`]) or was
+    /// withdrawn ([`SealingFault::Withdrawn`]), whatever the value is. A value that is itself
+    /// refused is not that.
+    pub fn is_key_unusable(&self) -> bool {
+        matches!(
+            self,
+            AuditError::Sealing {
+                kind: SealingFault::Unavailable | SealingFault::Withdrawn,
+                ..
+            }
+        )
+    }
+
+    /// This error, of a revocation that had revoked leases or may have
+    /// ([`AuditError::RevokedInPart`]).
+    #[must_use]
+    pub fn after_a_revocation(self) -> Self {
+        match self {
+            e @ AuditError::RevokedInPart(_) => e,
+            e => AuditError::RevokedInPart(Box::new(e)),
+        }
     }
 
     /// Whether the store refused the record for its content before writing anything

@@ -293,6 +293,12 @@ pub const SEALED_COLUMNS: [SealedColumn; 16] = [
     SESSION_SUBJECT,
 ];
 
+/// What the views of a revoked lease show in place of its reason while the key the reason is
+/// sealed under cannot be used: the lease is shown as revoked all the same
+/// ([`LeaseTree`](crate::LeaseTree)). It is for people. An operator can give this very text as a
+/// reason, so nothing may decide on it.
+pub const REASON_KEY_UNAVAILABLE: &str = "the reason is sealed and its key cannot be used now";
+
 /// [`AuditError::Sealing`] of kind `Refused` for `column`: `why` says what is wrong and never
 /// holds content.
 fn refused(column: &SealedColumn, why: impl fmt::Display) -> AuditError {
@@ -1065,6 +1071,22 @@ impl<'a> ValueReader<'a> {
     pub fn revoke_reason(&self, lease: &str, stored: &str) -> Result<String, AuditError> {
         self.open(&REVOKE_REASON, lease, stored.as_bytes())?
             .text(&REVOKE_REASON)
+    }
+
+    /// The reason `stored` when it is clear, or `None` for an envelope. No key is used.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Sealing`] when the text may not be read, whatever the keys are.
+    pub(crate) fn clear_revoke_reason(&self, stored: &str) -> Result<Option<String>, AuditError> {
+        let sealer = self.sealer.is_some();
+        let form = stored_form(
+            &REVOKE_REASON,
+            stored.as_bytes(),
+            sealer,
+            self.values_sealed,
+        )?;
+        Ok((form == StoredForm::Clear).then(|| stored.to_owned()))
     }
 
     /// The content of the console session whose id has the digest `id_sha256`.

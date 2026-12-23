@@ -8,6 +8,7 @@
 //! - `keys.rs`: lookups across index keys, and revocations by user while a key is made;
 //! - `outage.rs`: what a store does when the key service does not answer, and that it holds
 //!   no lock while it asks;
+//! - `views.rs`: a revoked lease shown while the key of its reason cannot be used;
 //! - `takes.rs`: approvals that change after a store opened them, and the keys of a change
 //!   unit whose transaction is open.
 
@@ -51,6 +52,7 @@ mod cells;
 mod keys;
 mod outage;
 mod takes;
+mod views;
 
 /// The user, issuer, call hash and texts of a [`Mark`] all hold its name, so that each value
 /// can be told from every other one in the rows.
@@ -284,6 +286,15 @@ fn is_refused<T>(r: &Result<T, AuditError>) -> bool {
             ..
         })
     )
+}
+
+/// The error of a revocation by user that had revoked leases and then failed: `None` for any
+/// other answer.
+fn in_part<T>(r: Result<T, AuditError>) -> Option<AuditError> {
+    match r {
+        Err(AuditError::RevokedInPart(e)) => Some(*e),
+        _ => None,
+    }
 }
 
 /// Whether `r` failed because the key service did not answer.

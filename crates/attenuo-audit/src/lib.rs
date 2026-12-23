@@ -116,8 +116,8 @@ pub use key_rows::{valid_node_id, KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn}
 pub use lease::IssuedRecords;
 pub use lease::{
     approval_last_touched, lease_end, run_state_prunable, session_prunable, tree_prunable,
-    IssuedLease, LeaseNode, LeasePrune, LeaseSelector, LeaseStatus, LeaseSubtree, MemoryLeaseStore,
-    RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
+    IssuedLease, LeaseNode, LeasePrune, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree,
+    MemoryLeaseStore, RunLabel, RunStatePrune, SelectorRevocation, SessionBinding, SessionPrune,
 };
 pub use log::{
     canonical_record_json, check_format_gate, compute_entry_hash, entry_hash_from_json,

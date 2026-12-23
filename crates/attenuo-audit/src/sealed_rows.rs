@@ -21,6 +21,7 @@ use crate::seal::TagField;
 use crate::sqlite::OutboxNotice;
 use crate::value_seal::{
     LeaseUser, LeaseUserCells, ReadySealer, TenantSealer, ValueReader, ValueSealing, ValueWriter,
+    REASON_KEY_UNAVAILABLE,
 };
 
 /// The sealing a store was given, or none: every value is then clear, as without customer
@@ -196,7 +197,7 @@ const LOGGED_LEASES: usize = 100;
 /// # Errors
 ///
 /// Of the first read, with nothing changed; of anything after it, though earlier passes stand:
-/// what they revoked is then logged.
+/// what they revoked is then logged, and the error is [`AuditError::RevokedInPart`].
 pub(crate) fn revoke_until_stable(
     selector: &LeaseSelector,
     values: impl FnOnce() -> Result<TenantValues, AuditError>,
@@ -230,19 +231,22 @@ pub(crate) fn revoke_until_stable(
         }
         Err(keys_kept_changing())
     };
-    let ended = passes();
-    if let (Err(e), false) = (&ended, out.revoked.is_empty()) {
-        // The caller gets the error only, so no answer or record of its own names them.
-        let named: Vec<&str> = out.revoked.iter().map(|l| l.0.as_str()).collect();
-        tracing::error!(
-            error = %e,
-            revoked = named.len(),
-            leases = ?&named[..named.len().min(LOGGED_LEASES)],
-            "a revocation by user did not finish: these leases are revoked, others of the user \
-             may be active, and the audit log may have no record of it; revoke again"
-        );
+    let Err(e) = passes() else {
+        return Ok(out);
+    };
+    if out.revoked.is_empty() {
+        return Err(e);
     }
-    ended.map(|()| out)
+    // The caller gets the error only, so no answer or record of its own names them.
+    let named: Vec<&str> = out.revoked.iter().map(|l| l.0.as_str()).collect();
+    tracing::error!(
+        error = %e,
+        revoked = named.len(),
+        leases = ?&named[..named.len().min(LOGGED_LEASES)],
+        "a revocation by user did not finish: these leases are revoked, others of the user \
+         may be active, and the audit log may have no record of it; revoke again"
+    );
+    Err(e.after_a_revocation())
 }
 
 /// A revocation by user a change unit made and did not commit yet: the keys are read again
@@ -310,35 +314,50 @@ fn keys_kept_changing() -> AuditError {
 
 /// The text of one revocation. A revocation is never refused for it: a text that cannot be
 /// stored as the tenant's rows hold one is left out (`NULL`) and a warning logged. The audit
-/// record of the revocation has it.
+/// record holds only a digest that covers the text (`arguments_digest`), so the text is then in
+/// the answer to the caller, in the `lease.revoked` notice and in the server's log line of the
+/// revocation, and nowhere else.
 pub(crate) struct Reason<'a, P> {
     text: &'a str,
     prepare: P,
-    /// The keys to seal it with, or `None` once it is left out.
-    ready: Option<Ready>,
+    ready: Keys,
+}
+
+/// The keys a reason is sealed with.
+enum Keys {
+    /// Not asked for yet.
+    NotAsked,
+    Ready(Ready),
+    /// The reason is left out.
+    LeftOut,
 }
 
 impl<'a, P: FnMut(bool) -> Result<Ready, AuditError>> Reason<'a, P> {
     /// `prepare` gets the tenant's keys ready ([`Ready::prepare`]), again when it is given
-    /// `true`. It is called here, so with no lock held and no transaction open.
-    pub(crate) fn new(text: &'a str, mut prepare: P) -> Self {
-        let ready = or_left_out(prepare(false));
+    /// `true`. The first [`run`](Self::run) calls it, not this: a revocation by user that fails
+    /// at its lookup asks for no key to seal with.
+    pub(crate) fn new(text: &'a str, prepare: P) -> Self {
         Self {
             text,
             prepare,
-            ready,
+            ready: Keys::NotAsked,
         }
     }
 
-    /// Run `op`, one whole transaction that stores the reason. When a key it seals with was
-    /// dropped it has rolled back and runs again, once with keys got ready again, then without
-    /// the reason.
+    /// Run `op`, one whole transaction that stores the reason, with no lock held and no
+    /// transaction open. When a key it seals with was dropped it has rolled back and runs
+    /// again, once with keys got ready again, then without the reason.
     pub(crate) fn run<R>(
         &mut self,
         mut op: impl FnMut(&StoredReason<'_>) -> Result<R, AuditError>,
     ) -> Result<R, AuditError> {
+        if matches!(self.ready, Keys::NotAsked) {
+            self.ready = or_left_out((self.prepare)(false));
+        }
         for last in [false, true] {
-            let Some(ready) = &self.ready else { break };
+            let Keys::Ready(ready) = &self.ready else {
+                break;
+            };
             match op(&StoredReason(Some((ready.writer(), self.text)))) {
                 Err(e @ AuditError::Sealing { .. }) => {
                     self.ready = if key_unavailable(&e) && !last {
@@ -354,16 +373,18 @@ impl<'a, P: FnMut(bool) -> Result<Ready, AuditError>> Reason<'a, P> {
     }
 }
 
-fn or_left_out(ready: Result<Ready, AuditError>) -> Option<Ready> {
-    ready
-        .inspect_err(|e| {
+fn or_left_out(ready: Result<Ready, AuditError>) -> Keys {
+    match ready {
+        Ok(ready) => Keys::Ready(ready),
+        Err(e) => {
             tracing::warn!(
                 error = %e,
                 "the reason of a revocation cannot be stored beside the leases: they are revoked \
                  without it"
             );
-        })
-        .ok()
+            Keys::LeftOut
+        }
+    }
 }
 
 /// What `leases.revoke_reason` is set to by one transaction.
@@ -556,29 +577,50 @@ pub(crate) fn open_notices(
     Ok(rows)
 }
 
+/// Opens the reasons of the revoked leases of one view. A lease is shown as revoked also while
+/// the key of its reason cannot be had: [`REASON_KEY_UNAVAILABLE`] then stands in its place. The
+/// key service is not asked again for the rest of the view, whatever key they need, so a view of
+/// many leases waits for it once.
+struct Reasons<'a> {
+    reader: ValueReader<'a>,
+    keys_unavailable: bool,
+}
+
+impl<'a> Reasons<'a> {
+    fn new(reader: ValueReader<'a>) -> Self {
+        Self {
+            reader,
+            keys_unavailable: false,
+        }
+    }
+
+    /// The reason of `lease`, stored as `stored`. One that is refused for what is stored is an
+    /// error.
+    fn open(&mut self, lease: &LeaseId, stored: &str) -> Result<String, AuditError> {
+        if !self.keys_unavailable {
+            match self.reader.revoke_reason(&lease.0, stored) {
+                Err(e) if e.is_key_unusable() => {
+                    tracing::warn!(error = %e, "the reasons of revoked leases are shown sealed");
+                    self.keys_unavailable = true;
+                }
+                done => return done,
+            }
+        }
+        Ok(self
+            .reader
+            .clear_revoke_reason(stored)?
+            .unwrap_or_else(|| REASON_KEY_UNAVAILABLE.to_owned()))
+    }
+}
+
 /// A row of `leases` as stored. `row` never holds the reason of a revocation: every check on a
 /// lease is made on clear columns, and a reason that was left unopened cannot be taken for one
-/// that was. Only the views of a lease open it ([`open`](Self::open)).
+/// that was. Only the views of a lease open it ([`StoredReasons`]).
 pub(crate) struct StoredLease {
     /// The row, with no `revoke_reason`.
     pub(crate) row: LeaseRow,
     /// `leases.revoke_reason` as stored.
     pub(crate) reason: Option<String>,
-}
-
-impl StoredLease {
-    /// The row with its reason opened.
-    pub(crate) fn open(
-        self,
-        lease: &LeaseId,
-        values: impl FnOnce() -> Result<TenantValues, AuditError>,
-    ) -> Result<LeaseRow, AuditError> {
-        let mut row = self.row;
-        if let Some(stored) = &self.reason {
-            row.revoke_reason = Some(values()?.reader()?.revoke_reason(&lease.0, stored)?);
-        }
-        Ok(row)
-    }
 }
 
 /// The reasons, as stored, of the leases a view read inside its transaction.
@@ -594,22 +636,51 @@ impl StoredReasons {
         stored.row
     }
 
+    /// Open the reasons of `rows`, with no lock of the store held and no transaction open.
+    /// Whether a key was missing.
+    fn open_into<'r>(
+        &self,
+        rows: impl IntoIterator<Item = (&'r LeaseId, &'r mut LeaseRow)>,
+        values: impl FnOnce() -> Result<TenantValues, AuditError>,
+    ) -> Result<bool, AuditError> {
+        if self.0.is_empty() {
+            return Ok(false);
+        }
+        let values = values()?;
+        let mut reasons = Reasons::new(values.reader()?);
+        for (lease, row) in rows {
+            if let Some(stored) = self.0.get(lease) {
+                row.revoke_reason = Some(reasons.open(lease, stored)?);
+            }
+        }
+        Ok(reasons.keys_unavailable)
+    }
+
     /// Open the reasons of the leases `tree` shows.
-    pub(crate) fn open_into(
-        self,
+    pub(crate) fn open_tree(
+        &self,
         tree: &mut LeaseSubtree,
         values: impl FnOnce() -> Result<TenantValues, AuditError>,
     ) -> Result<(), AuditError> {
-        if self.0.is_empty() {
-            return Ok(());
-        }
-        let values = values()?;
-        let reader = values.reader()?;
-        for node in tree.nodes.iter_mut().chain(&mut tree.ancestors) {
-            if let Some(stored) = self.0.get(&node.id) {
-                node.row.revoke_reason = Some(reader.revoke_reason(&node.id.0, stored)?);
-            }
-        }
+        let nodes = tree.nodes.iter_mut().chain(&mut tree.ancestors);
+        tree.keys_unavailable = self.open_into(nodes.map(|n| (&n.id, &mut n.row)), values)?;
         Ok(())
     }
+}
+
+/// The rows of a view of the leases `stored`, their reasons opened.
+pub(crate) fn open_rows(
+    stored: Vec<(LeaseId, StoredLease)>,
+    values: impl FnOnce() -> Result<TenantValues, AuditError>,
+) -> Result<BTreeMap<LeaseId, LeaseRow>, AuditError> {
+    let mut reasons = StoredReasons::default();
+    let mut rows: BTreeMap<LeaseId, LeaseRow> = stored
+        .into_iter()
+        .map(|(id, stored)| {
+            let row = reasons.keep(&id, stored);
+            (id, row)
+        })
+        .collect();
+    reasons.open_into(&mut rows, values)?;
+    Ok(rows)
 }
