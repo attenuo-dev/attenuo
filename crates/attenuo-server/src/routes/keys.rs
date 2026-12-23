@@ -89,8 +89,8 @@ pub(crate) fn drop_flags_need_record(who: &AdminIdentity, drop_flag: bool) -> bo
 /// `[issuer] private_key_pem_path` and no `[issuer.vault]` (a reload never generates a key),
 /// or sets both; 422 `keys_signer_failed` when `[issuer.vault]` cannot be used; 422
 /// `config_file_mismatch` without `allow_mismatch`; 422 `key_file_unreadable`,
-/// `key_file_invalid` or `key_duplicate` for a key file that cannot be read (each read has a
-/// time limit, [`READ_LIMIT`]), holds no Ed25519
+/// `key_file_invalid` or `key_duplicate` for a key file that cannot be read (the reads have a
+/// time limit of 10 s), holds no Ed25519
 /// key of the kind wanted, or holds the same key as another; 422 `tenant_key_shared` for a key
 /// that is a tenant's or the platform chain's (with tenancy on; checked under the keyring
 /// lock); 404 `tenant_unknown`
