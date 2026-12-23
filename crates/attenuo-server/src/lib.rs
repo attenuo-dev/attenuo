@@ -1305,14 +1305,16 @@ pub const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10
 
 /// How long [`serve`] waits, once [`run`] has returned, for the state to be dropped and the
 /// single-writer fence released. After a clean drain nothing is left to wait for; only
-/// requests abandoned at [`DRAIN_TIMEOUT`] can still hold the state, until they end.
+/// requests abandoned at [`DRAIN_TIMEOUT`], and what the console finishes for a client that
+/// went away, can still hold the state, until they end.
 pub const RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Bind `[server] listen` and serve until SIGINT or SIGTERM, then drain for [`DRAIN_TIMEOUT`]
 /// and stop as [`run`] does. Returns once the state has been dropped, so the database's
 /// single-writer fence is released before this returns (a supervisor or an embedder can start
-/// the next server on the same file at once); a request still running after the drain is the
-/// one thing that can keep it, and that is logged after [`RELEASE_GRACE`].
+/// the next server on the same file at once); only a request still running after the
+/// drain, or what the console finishes for a client that went away, can keep it, and that is
+/// logged after [`RELEASE_GRACE`].
 ///
 /// # Errors
 ///
