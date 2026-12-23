@@ -541,6 +541,18 @@ pub fn each_method_keeps_to_its_tenant(f: &dyn Factory) {
     if let (Some(ta), Some(tb)) = (ta, tb) {
         same("get", b_root, ta.get(&id(b_root)), ta.get(&id(NOBODY)));
         same(
+            "rows",
+            b_root,
+            ta.rows(&[&id(b_root)]),
+            ta.rows(&[&id(NOBODY)]),
+        );
+        same(
+            "expires_at",
+            b_root,
+            ta.expires_at(&id(b_root)),
+            ta.expires_at(&id(NOBODY)),
+        );
+        same(
             "parents",
             b_child,
             ta.parents(&[&id(b_child)]),
@@ -553,6 +565,8 @@ pub fn each_method_keeps_to_its_tenant(f: &dyn Factory) {
             ta.subtree(&id(NOBODY), 10),
         );
         assert!(tb.get(&id(b_root)).unwrap().is_some());
+        assert_eq!(tb.rows(&[&id(b_root)]).unwrap().len(), 1);
+        assert!(tb.expires_at(&id(b_root)).unwrap().is_some());
     }
 
     // A child under the other tenant's lease: the same answer as under a parent nobody holds,
