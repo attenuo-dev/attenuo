@@ -412,6 +412,7 @@ Mutations (each made, a test seen to fail, then put back):
 | The walk of the default chain starts at the newest anchor, finished or not | `an_unfinished_prune_neither_hides_a_row_nor_reads_as_a_broken_chain` |
 | An unfinished prune is not told from a broken chain, or the reverse (two mutations) | `an_unfinished_prune_neither_hides_a_row_nor_reads_as_a_broken_chain` |
 | The walk does not compare its end with the head | `an_unfinished_prune_neither_hides_a_row_nor_reads_as_a_broken_chain` |
+| The commit does not wait for the standby, or its warning is not asked for, when the login's defaults say so; the limit on a whole transaction stays (three mutations, the last on Postgres 17 and later) | `the_logins_own_settings_do_not_reach_the_commit` |
 | The server keeps the statement limit of a running store | `a_statement_may_outlast_the_stores_own_limit` |
 | A file on a network filesystem is taken | `a_file_on_a_network_filesystem_is_refused` |
 | A commit that fails is an ordinary error (two mutations, one for each store) | `a_commit_that_fails_is_not_confirmed` (on each store) |

@@ -562,6 +562,9 @@ fn enable_on_one_session(
         };
         // The search path is set again for this transaction, so on another server session the
         // lock names the same table and the check of the session below is what refuses.
+        // As every transaction of the store: the commit waits for the standby, and the warning
+        // that it did not comes through, whatever the login's own defaults are.
+        //
         // The server's limits for a call of a running store are too short for a page of the walk
         // and for the commit: a statement has the budget the client gives it, and the
         // transaction as long as the walk takes.
@@ -572,7 +575,8 @@ fn enable_on_one_session(
             ""
         };
         let begin = format!(
-            "{mode} SET LOCAL search_path TO {}; SET LOCAL statement_timeout = {millis}; \
+            "{mode} SET LOCAL search_path TO {}; SET LOCAL client_min_messages = warning; \
+             SET LOCAL synchronous_commit = on; SET LOCAL statement_timeout = {millis}; \
              SET LOCAL idle_in_transaction_session_timeout = {millis};{whole}{}{lock}",
             config.schema,
             Scope::Platform.settings_sql()?

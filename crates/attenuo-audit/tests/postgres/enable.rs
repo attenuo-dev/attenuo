@@ -512,6 +512,36 @@ fn the_format_tenancy_needs_is_activated_by_the_command_alone() {
     assert_eq!((same.before, same.after), (2, 2));
 }
 
+/// The command's transaction sets what its commit needs, whatever the login's defaults are: it
+/// waits for the standby, the warning that it did not comes through, and no limit on a whole
+/// transaction (Postgres 17 and later) ends a long walk.
+#[test]
+fn the_logins_own_settings_do_not_reach_the_commit() {
+    let Some(base) = base("the_logins_own_settings_do_not_reach_the_commit") else {
+        return;
+    };
+    let db = Stopped::new(&base, 1);
+    db.dropper
+        .execute_batch(&format!(
+            "CREATE FUNCTION {0}.settings() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN IF current_setting('synchronous_commit') <> 'on' \
+             OR current_setting('client_min_messages') <> 'warning' \
+             OR COALESCE(current_setting('transaction_timeout', true), '0') <> '0' \
+             THEN RAISE EXCEPTION 'the login''s settings'; END IF; RETURN NULL; END $$; \
+             CREATE TRIGGER settings AFTER INSERT ON {0}.audit_meta \
+             FOR EACH ROW EXECUTE FUNCTION {0}.settings()",
+            db.config.schema
+        ))
+        .unwrap();
+    let defaults = "SET synchronous_commit = off; SET client_min_messages = error; \
+                    DO $$ BEGIN IF current_setting('server_version_num')::int >= 170000 \
+                    THEN SET transaction_timeout = '30s'; END IF; END $$";
+    assert!(matches!(
+        enable_tenancy_between_for_tests(&db.config, &ask(false), defaults).unwrap(),
+        EnableReport::Marked(_)
+    ));
+}
+
 /// A statement of the command may take longer than a call of a running store may: the walk of a
 /// long log and its commit do.
 #[test]
@@ -623,6 +653,11 @@ fn an_unfinished_prune_neither_hides_a_row_nor_reads_as_a_broken_chain() {
         sql(&format!("DELETE FROM {{s}}.audit WHERE seq <= {gone}"));
         both(Some("prune_unfinished"));
     }
+    // The prune that began is the oldest one that did not finish, whatever row was added after.
+    anchor(5, "deleting");
+    let e = enable_tenancy(&db.config, &ask(true)).unwrap_err();
+    assert!(e.to_string().contains("through seq 4 "), "{e}");
+    sql("DELETE FROM {s}.audit_anchors WHERE through_seq = 5");
     // One row more than it covers: no prune did that.
     sql("DELETE FROM {s}.audit WHERE seq = 5");
     both(Some("chain_broken"));
