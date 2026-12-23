@@ -343,6 +343,106 @@ fn led_server(f: &Fixture) -> (axum::Router, Arc<AppState>) {
     (f.router(&state), state)
 }
 
+/// Write `key` as the signing key of the tenant `name`, and `retired` as its retired keys.
+fn write_keys(
+    f: &Fixture,
+    name: &str,
+    key: &attenuo_token::Issuer,
+    retired: &[&attenuo_token::Issuer],
+) {
+    let root = f.config.tenancy.as_ref().unwrap().keys_directory.clone();
+    let dir = root.unwrap().join(name);
+    let previous = dir.join(crate::tenancy::keys::PREVIOUS_DIR);
+    std::fs::create_dir_all(&previous).unwrap();
+    let signing = dir.join(crate::tenancy::keys::SIGNING_FILE);
+    std::fs::write(signing, key.private_key_pem()).unwrap();
+    for (n, key) in retired.iter().enumerate() {
+        std::fs::write(previous.join(format!("{n}.pem")), key.private_key_pem()).unwrap();
+    }
+}
+
+/// The term of the work of this test ends while the next keys of a tenant with none are being
+/// given, in the next reload of the tenants or of a tenant's keys.
+fn end_the_term_as_keys_are_given(state: &AppState) {
+    let hook: crate::tenancy::TestHook = Arc::new(move |_: &str| {
+        crate::tenancy::before_keys_in_force(Box::new(|s| s.leadership.set_serving(None)));
+    });
+    *state.tenancy().unwrap().before_keyring_lock.lock().unwrap() = Some(hook);
+}
+
+/// The term ends at the last step of a reload that gives a tenant its keys, a keys reload of
+/// its own or a tenants reload: the reload is refused, no chain keeps a key nothing serves, and
+/// the workers of a tenant that lost its keys, or its place, to that reload stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_term_that_ends_as_keys_are_given_leaves_no_worker_and_no_signer() {
+    let hook = Hook::new().await;
+    for by_keys_reload in [true, false] {
+        let f = fixture();
+        let new =
+            || attenuo_token::Issuer::generate(crate::state::issuer_config(&f.config).unwrap());
+        let (shared, own) = (new(), new());
+        write_keys(&f, "alpha", &new(), &[]);
+        write_keys(&f, "beta", &own, &[&shared]);
+        tenant_export(&f, "alpha", &hook.url);
+        tenant_export(&f, "beta", &hook.url);
+        let (_app, state) = led_server(&f);
+        let [alpha, beta] = ["alpha", "beta"].map(|t| TenantId::parse(t).unwrap());
+        state.leadership.ensure_ready().await;
+        let (term, epoch) = state.leadership.serving().expect("it leads");
+        let scope = crate::cluster::Scope::Term { term, epoch };
+        // Alpha has no keys, so no worker; beta, which lists alpha's next key, has both.
+        {
+            let _keyring = state.tenants().lock_keyring();
+            crate::tenancy::hold_one(
+                &state,
+                "alpha",
+                crate::tenancy::keys::KeyLoadError::Unjudged("held".into()),
+            );
+        }
+        crate::tenancy::forget_unserved(&state);
+        assert!(crate::tenancy::workers::of(&state, &alpha).is_none());
+        assert!(crate::tenancy::workers::of(&state, &beta).is_some());
+        end_the_term_as_keys_are_given(&state);
+        let who = crate::operators::AdminIdentity::legacy();
+        let refused = if by_keys_reload {
+            write_keys(&f, "alpha", &shared, &[]);
+            let reload = crate::tenancy::key_reload::reload_tenant_keys(
+                &state,
+                "alpha",
+                who,
+                Default::default(),
+            );
+            crate::cluster::scoped(Some(scope), reload).await.map(drop)
+        } else {
+            f.edit_tenant("beta", |t| format!("enabled = false\n{t}"));
+            let reload = crate::tenancy::admin::reload_tenants(
+                axum::extract::State(Arc::clone(&state)),
+                axum::Extension(who),
+            );
+            crate::cluster::scoped(Some(scope), reload).await.map(drop)
+        }
+        .expect_err("the term ended");
+        assert_eq!(refused.stable_code(), "not_leader", "{refused:?}");
+        let audit = state.unscoped_audit();
+        for t in [&alpha, &beta] {
+            assert_eq!(audit.chain_signer_kid(t), None, "{t}: {by_keys_reload}");
+            assert_eq!(
+                audit.chain_trust(t).kids().count(),
+                0,
+                "{t}: {by_keys_reload}"
+            );
+            assert!(
+                state.tenants().routable(t).is_none(),
+                "{t}: {by_keys_reload}"
+            );
+            assert!(
+                crate::tenancy::workers::of(&state, t).is_none(),
+                "{t}: {by_keys_reload}"
+            );
+        }
+    }
+}
+
 /// Each tenant's approval and revocation notices reach its own receivers only, signed with
 /// its own secret, under event ids of its own; the platform's reach the platform's only. A
 /// notice of `alpha` is never at `beta`'s or the platform's receivers, and the reverse.

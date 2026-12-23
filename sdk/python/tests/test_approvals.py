@@ -19,6 +19,7 @@ from attenuo import (
     ApprovalNotGranted,
     ApprovalRequired,
     AsyncClient,
+    AttenuoError,
     Client,
     Denied,
     DpopKey,
@@ -27,6 +28,7 @@ from attenuo import (
     VerificationError,
     call_hash,
     verify_approval_token,
+    verify_token,
 )
 
 from .helpers import Signer, answering, b64
@@ -373,6 +375,19 @@ def test_verify_approval_token_checks_signature_type_expiry_and_binding() -> Non
         verify_approval_token(f"{head}.{other}.{sig}", signer.jwks)
     with pytest.raises(VerificationError):
         verify_approval_token("not-a-token", signer.jwks)
+
+
+def test_each_verifier_refuses_the_other_token() -> None:
+    """An approval token is no delegation token and the reverse, signed by the same key."""
+    signer = Signer()
+    delegation = signer.mint(header={"typ": "attenuo+jwt"})
+    assert verify_token(delegation, signer.jwks).verified
+    with pytest.raises(VerificationError, match="typ"):
+        verify_approval_token(delegation, signer.jwks)
+    approval = approval_token(signer)
+    assert verify_approval_token(approval, signer.jwks).approver == "alice"
+    with pytest.raises(AttenuoError):
+        verify_token(approval, signer.jwks)
 
 
 async def test_approval_carries_its_token(make: Any) -> None:

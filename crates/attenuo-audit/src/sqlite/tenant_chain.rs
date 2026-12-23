@@ -1396,7 +1396,9 @@ impl AuditChainsIn for SqliteAudit {
         let _changing = self.inner.chain_keys.changing();
         if let Some(s) = &signer {
             self.chain_check_kids(tenant, &[s.kid()])?;
-            let imported = super::tenant_retention::imported_kids_in(&*self.read_conn()?, tenant)?;
+            let imported = crate::chain_share::key_step(|| {
+                super::tenant_retention::imported_kids_in(&*self.read_conn()?, tenant)
+            })?;
             let trust = self
                 .inner
                 .chain_keys
@@ -1432,13 +1434,20 @@ impl AuditChainsIn for SqliteAudit {
         let _changing = self.inner.chain_keys.changing();
         let kids: Vec<String> = plan.kids().map(str::to_owned).collect();
         self.chain_check_kids(tenant, &kids)?;
-        let imported = super::tenant_retention::imported_kids_in(&*self.read_conn()?, tenant)?;
-        crate::chains::refuse_source_key_promoted(
-            tenant,
-            &imported,
-            &plan.clone().without_ceilings(),
-            self.chain_signer_kid(tenant).as_deref(),
-        )?;
+        let signer = self.chain_signer_kid(tenant);
+        // A chain whose keys are taken away holds none a source store could have signed with:
+        // nothing is read, so a store fault never leaves it trusting the keys it had.
+        if signer.is_some() || !kids.is_empty() {
+            let imported = crate::chain_share::key_step(|| {
+                super::tenant_retention::imported_kids_in(&*self.read_conn()?, tenant)
+            })?;
+            crate::chains::refuse_source_key_promoted(
+                tenant,
+                &imported,
+                &plan.clone().without_ceilings(),
+                signer.as_deref(),
+            )?;
+        }
         self.inner.chain_keys.put_trust(tenant, plan);
         Ok(())
     }

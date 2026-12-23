@@ -35,6 +35,13 @@
 //! no log shows a grant that was never made. The follow-ups are best effort: one that cannot
 //! be written is logged.
 //!
+//! **A tenant that lost its keys.** The chain of a tenant that is held, or that was disabled or
+//! removed, takes no record of the server's
+//! ([`crate::tenancy::key_reload::chain_takes_no_record`]). The access asks right before the
+//! tenant's record: with no keys by then the tenant is one that is not served, and nothing is
+//! written in either chain. It asks again before each follow-up `deny` in the tenant's chain:
+//! with no keys by then the `deny` goes in the platform's chain only.
+//!
 //! **Where the grant lives.** In the memory of the node that answered, which is the leader
 //! (the route is leader-only), held by the credential that asked
 //! ([`crate::operators::AccessGrants`]).
@@ -289,8 +296,9 @@ enum Granted {
 /// # Errors
 ///
 /// `404 tenant_unknown` for a segment that is not a tenant served here, or a tenant that a
-/// tenants reload changed, disabled or removed before the grant (its records are followed by a
-/// `deny` in each chain that holds one); when an operators reload removed or changed the credential, or it
+/// tenants reload changed, disabled or removed, or that lost its keys, before the grant (its
+/// records are followed by a `deny` in each chain that holds one, but nothing more is written in
+/// the chain of a tenant with no keys); when an operators reload removed or changed the credential, or it
 /// expired, before the grant, the answer a request with it would get now (the same
 /// follow-ups); `400 invalid_request`
 /// for a body that is not `{"reason"}` with a reason [`reason_problem`] accepts; `503
@@ -411,6 +419,28 @@ async fn access_of(
                     );
                 }
             };
+            // The chain of a tenant that has no keys by now takes no record. The default
+            // tenant is never held, and is not in the keyring.
+            let closed = || {
+                !t.is_default() && crate::tenancy::key_reload::chain_takes_no_record(s, t.as_str())
+            };
+            // The follow-up in the tenant's chain, which asks again.
+            let tenant_follow_up = || {
+                if closed() {
+                    tracing::warn!(
+                        tenant = %t,
+                        "the tenant lost its keys while an access to it was recorded: its chain \
+                         gets no follow-up deny, and no access was granted"
+                    );
+                } else {
+                    follow_up(&tenant_chain);
+                }
+            };
+            #[cfg(test)]
+            hooks::before_tenant_append(s, t.as_str());
+            if closed() {
+                return Err(crate::tenancy::routes::tenant_unknown());
+            }
             // The tenant's own chain first: the tenant sees the access in its log.
             let first = record(
                 Decision::Allow,
@@ -421,7 +451,7 @@ async fn access_of(
             // follow-up `deny` there too, as an allowed record of each chain does.
             if let Err(e) = append(&tenant_chain, first) {
                 if follow_ups(Some(&e), None).0 {
-                    follow_up(&tenant_chain);
+                    tenant_follow_up();
                 }
                 return Err(refused(e));
             }
@@ -437,7 +467,7 @@ async fn access_of(
                 if let Err(e) = append(&platform, second) {
                     let (tenant_too, platform_too) = follow_ups(None, Some(&e));
                     if tenant_too {
-                        follow_up(&tenant_chain);
+                        tenant_follow_up();
                     }
                     if platform_too {
                         follow_up(&platform);
@@ -447,9 +477,9 @@ async fn access_of(
             }
             // The grant changes what this node enforces: only in the term that wrote the
             // records, and only for the tenant as it was checked, until the end the records
-            // carry. Refused, both chains get their `deny`.
+            // carry. Refused, both chains get their `deny`, the tenant's only while it has keys.
             if let Err(e) = grant(s, &who, &t, mark, until, now) {
-                follow_up(&tenant_chain);
+                tenant_follow_up();
                 if two {
                     follow_up(&platform);
                 }
@@ -472,19 +502,48 @@ async fn access_of(
     })))
 }
 
-/// Tests: a hook run just before the platform chain's append of an access to a tenant.
+/// Tests: hooks run just before each chain's append of an access to a tenant.
 #[cfg(test)]
 pub(crate) mod hooks {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
     type Hook = Box<dyn FnOnce() + Send>;
-
     /// By the state's address and the tenant's name: tests run side by side.
-    static BEFORE_PLATFORM: Mutex<BTreeMap<(usize, String), Hook>> = Mutex::new(BTreeMap::new());
+    type Hooks = Mutex<BTreeMap<(usize, String), Hook>>;
+
+    static BEFORE_TENANT: Hooks = Mutex::new(BTreeMap::new());
+    static BEFORE_PLATFORM: Hooks = Mutex::new(BTreeMap::new());
 
     fn key(state: &crate::AppState, tenant: &str) -> (usize, String) {
         (std::ptr::from_ref(state) as usize, tenant.to_owned())
+    }
+
+    fn set(hooks: &Hooks, key: (usize, String), f: Hook) {
+        hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, f);
+    }
+
+    fn run(hooks: &Hooks, key: &(usize, String)) {
+        let hook = hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key);
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
+    /// Run `f` once, in the next access to `tenant` on `state`, just before it asks whether the
+    /// tenant's chain takes its first record.
+    pub(crate) fn on_tenant_append(
+        state: &crate::AppState,
+        tenant: &str,
+        f: impl FnOnce() + Send + 'static,
+    ) {
+        set(&BEFORE_TENANT, key(state, tenant), Box::new(f));
     }
 
     /// Run `f` once, just before `state`'s platform chain append of the next access to
@@ -494,20 +553,15 @@ pub(crate) mod hooks {
         tenant: &str,
         f: impl FnOnce() + Send + 'static,
     ) {
-        BEFORE_PLATFORM
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key(state, tenant), Box::new(f));
+        set(&BEFORE_PLATFORM, key(state, tenant), Box::new(f));
+    }
+
+    pub(super) fn before_tenant_append(state: &crate::AppState, tenant: &str) {
+        run(&BEFORE_TENANT, &key(state, tenant));
     }
 
     pub(super) fn before_platform_append(state: &crate::AppState, tenant: &str) {
-        let hook = BEFORE_PLATFORM
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&key(state, tenant));
-        if let Some(f) = hook {
-            f();
-        }
+        run(&BEFORE_PLATFORM, &key(state, tenant));
     }
 }
 

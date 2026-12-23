@@ -1691,6 +1691,50 @@ pub(super) fn tenant_signed_anchor(
     Ok(tenant_trusted_anchor(tx, trust, chain)?.filter(|a| trust.tenant_anchor(chain, &a.anchor)))
 }
 
+/// The newest anchor of the tenant chain `chain` that verifies under `trust`, in either state.
+/// Other than [`tenant_signed_anchor`], an anchor marked done that does not verify hides no
+/// older one: this answers what a set of keys vouches for, not where a read may start. Only
+/// anchors that name a key of `trust` are read.
+///
+/// # Errors
+///
+/// As [`trusted_anchor`].
+pub(super) fn tenant_newest_signed(
+    tx: &mut Tx<'_>,
+    trust: &Trust,
+    chain: &ChainRef,
+) -> Result<Option<StoredAnchor>, AuditError> {
+    let t = tenant_of(chain)?;
+    let kids = trust.kids();
+    let mut below = i64::MAX;
+    let mut passed = 0usize;
+    loop {
+        let rows = tx.query(
+            concat!(
+                "SELECT ",
+                anchor_columns!(),
+                " FROM tenant_audit_anchors WHERE tenant = $3 AND through_seq < $1 \
+                 AND kid = ANY($4) ORDER BY through_seq DESC LIMIT $2"
+            ),
+            &[&below, &PAGE, &t, &kids],
+        )?;
+        for r in &rows {
+            let a = tenant_anchor_of(chain, r)?;
+            if trust.tenant_anchor(chain, &a.anchor) {
+                return Ok(Some(a));
+            }
+            below = bound(a.anchor.through_seq);
+            passed += 1;
+            if passed > ANCHOR_SCAN_MAX {
+                return Err(too_many_unsigned(a.anchor.through_seq));
+            }
+        }
+        if i64::try_from(rows.len()).unwrap_or(i64::MAX) < PAGE {
+            return Ok(None);
+        }
+    }
+}
+
 /// [`prune_blocker`] for the tenant chain `chain`.
 ///
 /// # Errors

@@ -28,7 +28,7 @@ use super::wal::{
 use super::{fmt_time, seq_to_i64, usize_to_i64};
 use crate::audit_store::{AuditLog, StorageFlush};
 use crate::chain::ChainRef;
-use crate::chain_engine::{self, ChainTx, CheckpointTx, Item};
+use crate::chain_engine::{self, Bound, ChainTx, CheckpointTx, Item};
 use crate::checkpoint::{
     verify_with_checkpoints, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
 };
@@ -1348,12 +1348,13 @@ impl Inner {
         let mut groups = groups.into_iter();
         let mut failed = None;
         for g in groups.by_ref() {
-            // What goes before an acknowledgement is not held to the bound, as the
-            // acknowledgement is not (`acknowledge_in`): the rows it accepts may be more than
-            // the bound, and nothing is signed before it is written.
-            let every = every.filter(|_| !self.single.ack_pending(g.chain.tenant()));
-            match chain_engine::append_in(&mut AnyTx::new(&tx, &g.chain), g.records, every, g.slack)
-            {
+            // What goes before an acknowledgement is held to no bound, and neither is it.
+            let bound = if self.single.ack_pending(g.chain.tenant()) {
+                Bound::Unbounded
+            } else {
+                Bound::of(g.slack)
+            };
+            match chain_engine::append_in(&mut AnyTx::new(&tx, &g.chain), g.records, every, bound) {
                 Ok(appended) => done.push((g.chain, appended)),
                 Err((e, back)) => {
                     failed = Some((e, back));
@@ -1504,26 +1505,35 @@ impl Inner {
     ) -> Result<(), AuditError> {
         let mut default_checked = false;
         for (chain, appended) in done.iter().filter(|(_, a)| !a.entries.is_empty()) {
-            match chain.tenant() {
-                None => {
-                    self.check_commit(tx, appended)?;
-                    self.check_single_writer(appended)?;
-                    default_checked = true;
-                }
-                Some(t) => {
-                    self.check_commit_chain(tx, chain, appended)?;
-                    if let Some(first) = appended.entries.first() {
-                        self.single
-                            .check_chain(t, (first.seq - 1, &first.prev_hash))?;
-                    }
-                }
-            }
+            self.check_group(tx, chain, appended)?;
+            default_checked |= chain.tenant().is_none();
         }
         if !default_checked && self.single.watching() {
             let (seq, hash) = head_link(tx)?;
             self.single.check((seq, &hash))?;
         }
         Ok(())
+    }
+
+    /// The checks of [`check_groups`](Self::check_groups) on the batch `appended` of `chain`:
+    /// the entry it chains onto, and the boundary it replaces in what the signer checks.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_groups`](Self::check_groups).
+    pub(super) fn check_group(
+        &self,
+        tx: &Connection,
+        chain: &ChainRef,
+        appended: &chain_engine::Appended,
+    ) -> Result<(), AuditError> {
+        let (Some(first), Some(tenant)) = (appended.entries.first(), chain.tenant()) else {
+            self.check_commit(tx, appended)?;
+            return self.check_single_writer(appended);
+        };
+        self.check_commit_chain(tx, chain, appended)?;
+        self.single
+            .check_chain(tenant, (first.seq - 1, &first.prev_hash))
     }
 
     /// What follows every commit that wrote entries on `chain`, with the gate released: the

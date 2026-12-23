@@ -26,7 +26,10 @@
 //! revocation, a keys reload, a reload that only removes or narrows entries, a budget refund),
 //! sent by an admin of the platform or of that tenant; nothing an agent or an unauthenticated
 //! caller can cause uses them, but for the record of an encrypted tenant's key taken into use,
-//! which any record of the tenant may need first ([`crate::record_seal`]). Only the writer's own bounds and the in-flight caps of the admin
+//! which any record of the tenant may need first ([`crate::record_seal`]). The `tenant.import`
+//! record of an imported chain, which the server writes once before it gives the tenant its
+//! keys, goes the same way: other tenants at their total do not keep a tenant from its keys.
+//! Only the writer's own bounds and the in-flight caps of the admin
 //! routes that send them hold them back.
 //!
 //!On Postgres an append, and a change unit of a tenant (an issuance, a renewal, an
@@ -49,6 +52,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use attenuo_core::TenantId;
 
@@ -148,6 +152,106 @@ impl BackgroundJob {
     /// The kind this thread runs as ([`BackgroundJob::run`]), if any.
     pub fn current() -> Option<Self> {
         JOB.with(std::cell::Cell::get)
+    }
+}
+
+thread_local! {
+    static PLATFORM_WORK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` on this thread as the platform's own work: its store calls for a tenant take a
+/// connection as the default tenant's calls do, outside the tenants' bound
+/// ([`CONNECTIONS_FULL`]), and none of the tenants' places. For the steps that decide whether
+/// a tenant has keys (its chain is judged, its import read, its signer and trust put on its
+/// chain): neither the tenant's own calls nor other tenants' may hold those off. The rows a
+/// call may read stay those of its tenant. What ran before comes back after, also when `f`
+/// unwinds.
+pub fn platform_work<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            PLATFORM_WORK.with(|p| p.set(self.0));
+        }
+    }
+    let _back = Back(PLATFORM_WORK.with(|p| p.replace(true)));
+    f()
+}
+
+/// Whether this thread runs [`platform_work`].
+#[cfg(feature = "postgres")]
+pub(crate) fn is_platform_work() -> bool {
+    PLATFORM_WORK.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// Whether this thread is in a [`key_step`].
+    static IN_KEY_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How often [`key_step`] makes a call the store was too busy for.
+pub const KEY_STEP_TRIES: u32 = 3;
+
+/// How long [`key_step`] waits before its second try; twice that before the third.
+const KEY_STEP_PAUSE: Duration = Duration::from_millis(50);
+
+/// [`platform_work`] for one store call of the step that gives a tenant's chain its keys, made
+/// again when the store was only too busy to answer ([`is_load`]), [`KEY_STEP_TRIES`] times at
+/// most. A busy store says nothing of the tenant, and a fault at this step takes its keys away.
+/// `f` must be a call that wrote nothing when it answers such an error. A step made inside
+/// another is made once: only the outermost one is tried again, so the tries never multiply.
+///
+/// # Errors
+///
+/// What `f` answered last: at once for any other error.
+pub fn key_step<R>(mut f: impl FnMut() -> Result<R, AuditError>) -> Result<R, AuditError> {
+    struct Out;
+    impl Drop for Out {
+        fn drop(&mut self) {
+            IN_KEY_STEP.with(|i| i.set(false));
+        }
+    }
+    if IN_KEY_STEP.with(|i| i.replace(true)) {
+        return platform_work(f);
+    }
+    let _out = Out;
+    let mut tried = 1;
+    loop {
+        match platform_work(&mut f) {
+            Err(e) if is_load(&e) && tried < KEY_STEP_TRIES => {
+                tracing::warn!(error = %e, tried, "the store was too busy for a step of a tenant's keys: trying again");
+                std::thread::sleep(KEY_STEP_PAUSE * tried);
+                tried += 1;
+            }
+            out => return out,
+        }
+    }
+}
+
+/// Whether `e` says only that the store was too busy to make the call: an
+/// [`AuditError::Overloaded`], a Postgres pool with no connection free within its checkout
+/// timeout, or an SQLite file another connection kept locked past the busy timeout. The call
+/// wrote nothing.
+pub fn is_load(e: &AuditError) -> bool {
+    match e {
+        AuditError::Overloaded(_) => true,
+        AuditError::Database(db) => {
+            #[cfg(feature = "postgres")]
+            if db
+                .downcast_ref::<crate::postgres::PoolExhausted>()
+                .is_some()
+            {
+                return true;
+            }
+            db.downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code)
+                .is_some_and(|c| {
+                    matches!(
+                        c,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    )
+                })
+        }
+        _ => false,
     }
 }
 
@@ -609,6 +713,61 @@ mod tests {
 
     fn t(name: &str) -> TenantId {
         TenantId::parse(name).unwrap()
+    }
+
+    /// A step inside a step is made once, so a store that stays too busy is asked
+    /// [`KEY_STEP_TRIES`] times in all, whatever the depth. The step after one that ended, or
+    /// panicked, is an outermost one again.
+    #[test]
+    fn only_the_outermost_key_step_is_tried_again() {
+        let made = std::cell::Cell::new(0);
+        let busy = || {
+            made.set(made.get() + 1);
+            Err::<(), _>(AuditError::Overloaded(CONNECTIONS_FULL))
+        };
+        let nested = || key_step(|| key_step(|| key_step(busy)));
+        for _ in 0..2 {
+            made.set(0);
+            assert!(matches!(nested(), Err(AuditError::Overloaded(_))));
+            assert_eq!(made.get(), KEY_STEP_TRIES);
+        }
+        let quiet = std::panic::catch_unwind(|| {
+            key_step(|| -> Result<(), AuditError> { std::panic::resume_unwind(Box::new(())) })
+        });
+        assert!(quiet.is_err());
+        made.set(0);
+        assert!(key_step(busy).is_err());
+        assert_eq!(made.get(), KEY_STEP_TRIES);
+        // Any other error is answered at once.
+        made.set(0);
+        let broken = key_step(|| {
+            made.set(made.get() + 1);
+            Err::<(), _>(AuditError::Storage("broken".into()))
+        });
+        assert!(broken.is_err());
+        assert_eq!(made.get(), 1);
+    }
+
+    /// An SQLite file another connection keeps locked past the busy timeout is a busy store;
+    /// one with a table missing is not.
+    #[test]
+    fn a_locked_sqlite_file_is_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let c = rusqlite::Connection::open(dir.path().join("busy.db")).unwrap();
+            c.busy_timeout(Duration::from_millis(1)).unwrap();
+            c
+        };
+        let (writer, other) = (open(), open());
+        writer
+            .execute_batch("CREATE TABLE t (n); BEGIN IMMEDIATE")
+            .unwrap();
+        let write = |sql: &str| AuditError::from(other.execute_batch(sql).unwrap_err());
+        let locked = write("INSERT INTO t VALUES (1)");
+        assert!(is_load(&locked), "{locked:?}");
+        writer.execute_batch("ROLLBACK").unwrap();
+        let missing = write("INSERT INTO nothing VALUES (1)");
+        assert!(!is_load(&missing), "{missing:?}");
     }
 
     /// A share is taken under the lock `retain` drops shares under: a `retain` that would

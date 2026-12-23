@@ -329,7 +329,7 @@ pub(crate) fn of(state: &AppState, name: &str, head: HeadRead) -> Readiness {
     let keys = match tenants.tenant_keys(name) {
         Some(k) => match k.keys() {
             Ok(_) => Check::Ok,
-            Err(KeyLoadError::Unjudged(_)) => Check::Held,
+            Err(KeyLoadError::Unjudged(_) | KeyLoadError::Chain(..)) => Check::Held,
             // An imported tenant waiting for its import records, or whose records do not
             // agree with its marker, is held; one whose keys hold a source's key has none.
             Err(KeyLoadError::Import(code, _))

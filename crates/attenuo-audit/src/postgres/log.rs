@@ -226,6 +226,25 @@ pub(super) struct TestHooks {
     /// How many of the next `chain_apply_trust` calls fail with a store fault, after the
     /// plan's checks (where a fault puts the chain's signer alone in force).
     pub(super) trust_faults: std::sync::atomic::AtomicUsize,
+    /// How many of the next `chain_set_signer` calls that set one fail with a store fault.
+    pub(super) signer_faults: std::sync::atomic::AtomicUsize,
+    /// How many of the next reads of a chain's imported section, each a step that gives the
+    /// chain its keys, answer that the store is overloaded.
+    pub(super) key_step_overloads: std::sync::atomic::AtomicUsize,
+}
+
+/// Tests: whether a fault counted in `left` is still armed; it is then used up.
+#[cfg(any(test, feature = "testing"))]
+pub(super) fn armed(left: &std::sync::atomic::AtomicUsize) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut n = left.load(SeqCst);
+    while n > 0 {
+        match left.compare_exchange(n, n - 1, SeqCst, SeqCst) {
+            Ok(_) => return true,
+            Err(now) => n = now,
+        }
+    }
+    false
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -1001,6 +1020,36 @@ impl PostgresAudit {
             .store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Tests: the next `n` calls of `chain_set_signer` that set a signer fail with a store
+    /// fault: the chain is then left with no signer and no key.
+    #[doc(hidden)]
+    pub fn fail_next_chain_signers(&self, n: usize) {
+        self.inner
+            .hooks
+            .signer_faults
+            .store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Tests: the next `n` reads of a chain's imported section, which each step that gives a
+    /// chain its signer or its trust makes, answer that the store is overloaded.
+    #[doc(hidden)]
+    pub fn overload_next_key_steps(&self, n: usize) {
+        self.inner
+            .hooks
+            .key_step_overloads
+            .store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Tests: [`PostgresLeaseStore::hold_tenant_connections`](super::PostgresLeaseStore::hold_tenant_connections)
+    /// of the audit log's own store.
+    #[doc(hidden)]
+    pub fn hold_tenant_connections(
+        &self,
+        tenant: &attenuo_core::TenantId,
+    ) -> Vec<super::TenantConnectionHold<'_>> {
+        self.inner.store.hold_tenant_connections(tenant)
+    }
+
     /// Tests: run `f` once in the next append's transaction (a drain of pending records
     /// too), after its rows are written and before its admission check and its `COMMIT`: it
     /// holds the fence's share lock and the audit head then.
@@ -1459,9 +1508,13 @@ impl Inner {
             let sealed = self.sealing.sealer(&default_chain).is_some();
             let drained = super::pending::drain_in(&mut ctx, every, sealed)
                 .map_err(|e| not(e, &mut records))?;
-            let appended =
-                chain_engine::append_in(&mut ctx, records.take().unwrap_or_default(), every, slack)
-                    .map_err(CommitFailure::from)?;
+            let appended = chain_engine::append_in(
+                &mut ctx,
+                records.take().unwrap_or_default(),
+                every,
+                chain_engine::Bound::of(slack),
+            )
+            .map_err(CommitFailure::from)?;
             if let Err(e) = ctx.flush() {
                 return Err(CommitFailure::NotCommitted(e, appended.into_items()));
             }

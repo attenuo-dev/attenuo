@@ -224,6 +224,22 @@ fn mark_in(tx: &Connection, marker: &mut TenancyMarker) -> Result<(), AuditError
     Ok(())
 }
 
+/// The boundary of the newest anchor of the chain of `tenant` that verifies under `trust`, read
+/// on `conn`.
+fn pruned_through_in(
+    conn: &rusqlite::Connection,
+    tenant: &attenuo_core::TenantId,
+    trust: &crate::CheckpointTrust,
+) -> Result<Option<u64>, AuditError> {
+    let chain = super::tenant_chain::stored_chain(conn, tenant)?;
+    let keys = trust.uncapped_keys();
+    Ok(super::tenant_retention::tenant_anchors(conn, tenant)?
+        .iter()
+        .rev()
+        .find(|a| keys.verify_anchor_in(&chain, &a.anchor).is_ok())
+        .map(|a| a.anchor.through_seq))
+}
+
 impl AuditTenancy for SqliteAudit {
     fn tenancy_facts(&self) -> Result<TenancyFacts, AuditError> {
         let mut conn = self.read_conn()?;
@@ -235,13 +251,15 @@ impl AuditTenancy for SqliteAudit {
         tenant: &attenuo_core::TenantId,
         first_own: u64,
         twin: uuid::Uuid,
+        trust: Option<&crate::CheckpointTrust>,
     ) -> Result<crate::ImportRows, AuditError> {
         crate::chains::tenant_chain(tenant)?;
+        let section = first_own;
         let from = i64::try_from(first_own).unwrap_or(i64::MAX);
         let mut conn = self.read_conn()?;
-        // One read transaction: both rows as of one moment.
+        // One read transaction: the rows and the anchors as of one moment.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        Ok(crate::ImportRows {
+        let mut rows = crate::ImportRows {
             first_own: query_entries(
                 &tx,
                 &format!(
@@ -258,7 +276,24 @@ impl AuditTenancy for SqliteAudit {
                  = ?1 ORDER BY seq",
                 &twin.to_string(),
             )?,
-        })
+            pruned_through: None,
+        };
+        let gone = rows.first_own.as_ref().is_some_and(|e| e.seq > section);
+        if let (true, Some(trust)) = (gone, trust) {
+            rows.pruned_through = pruned_through_in(&tx, tenant, trust)?;
+        }
+        Ok(rows)
+    }
+
+    fn pruned_through_under(
+        &self,
+        tenant: &attenuo_core::TenantId,
+        trust: &crate::CheckpointTrust,
+    ) -> Result<Option<u64>, AuditError> {
+        crate::chains::tenant_chain(tenant)?;
+        let mut conn = self.read_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        pruned_through_in(&tx, tenant, trust)
     }
 
     fn enable_mark(&self, marker: &TenancyMarker) -> Result<TenancyMarker, AuditError> {

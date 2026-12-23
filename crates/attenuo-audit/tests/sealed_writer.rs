@@ -373,3 +373,39 @@ fn an_acknowledgement_is_sealed_with_the_next_append() {
         s.verifies(t);
     }
 }
+
+/// What goes before an acknowledgement is handed to the signer too, and is still checked when
+/// the acknowledgement's record is the next boundary.
+#[test]
+fn a_changed_key_record_before_an_acknowledgement_latches_the_signer() {
+    let issuer =
+        attenuo_token::Issuer::with_external_signer(issuer_config(), Arc::new(Down)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.sqlite");
+    {
+        let clear = SqliteAudit::open(&path).unwrap();
+        clear.append(record(0)).unwrap();
+        clear.chain_append(&acme(), record(0), PLAIN).unwrap();
+    }
+    for t in encrypted() {
+        plant_latch(&path, &t);
+        single_writer_latch(&path, SingleWriterAck::Head(1)).unwrap();
+    }
+    let s = sealed_as(&path, |log| {
+        log.with_checkpointing(issuer.detached_signer(), 2)
+            .with_single_writer()
+            .unwrap()
+    });
+    // The records of acme's keys go in, at 2 and 3; its acknowledgement waits with the default
+    // chain's, whose keys cannot be had.
+    s.sealing.sealer(&dt()).fail_prepare(unavailable());
+    s.append(&acme(), record(1), PLAIN).unwrap_err();
+    assert_eq!(s.entries(&acme()).len(), 3);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("DROP TRIGGER tenant_audit_no_update")
+        .unwrap();
+    let changed = "UPDATE tenant_audit SET entry_hash = ?1 WHERE tenant = 'acme' AND seq = 2";
+    assert_eq!(conn.execute(changed, ["ab".repeat(32)]).unwrap(), 1);
+    let e = s.append(&acme(), record(2), PLAIN).unwrap_err();
+    assert!(matches!(e, AuditError::SignerLatched { seq: 2 }), "{e}");
+}

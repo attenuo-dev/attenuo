@@ -1538,6 +1538,12 @@ fn a_key_that_falls_out_of_a_chains_trust_is_logged() {
     assert_eq!(log.chain_trust(&a).ceiling(&old.key_id()), Some(6));
     log.chain_set_signer(&a, Some(k3.detached_signer()))
         .unwrap();
+    // Asked under those keys first: nothing changes, so nothing is said of the key.
+    let next = CheckpointTrust::of_keys(&keys(&k3));
+    let (asked, text) =
+        crate::logs::logged(|| attenuo_audit::AuditTenancy::pruned_through_under(&log, &a, &next));
+    assert_eq!(asked.unwrap(), None);
+    assert!(!text.contains(&old.key_id()), "{text}");
     let ((), text) = crate::logs::logged(|| give(&log, &a, &keys(&k3)));
     assert!(!log.chain_trust(&a).kids().any(|kid| kid == old.key_id()));
     assert!(
@@ -1641,6 +1647,28 @@ fn a_store_fault_while_a_chains_keys_are_given_leaves_it_its_signer_alone() {
     .unwrap();
     give(&log, &a, &keys_of(&[&k2, &k3]));
     assert_eq!(log.chain_trust(&a).ceiling(&old.key_id()), Some(6));
+}
+
+/// A chain's keys are taken away without a read of its imported section, so a store too busy
+/// for any read does not keep them on it. A chain that gets keys needs that read.
+#[test]
+fn a_chain_is_closed_while_the_store_is_too_busy_to_be_asked() {
+    let Some(schema) = ready("a_chain_is_closed_while_the_store_is_too_busy_to_be_asked") else {
+        return;
+    };
+    let log = signed(&schema, &issuer(), 3);
+    let a = t("chain-a");
+    let (old, k2) = (issuer(), issuer());
+    chain_moved_on(&log, &a, &old, &k2);
+    log.overload_next_key_steps(1000);
+    log.chain_apply_trust(&a, CheckpointTrust::of_keys(&keys(&k2)))
+        .expect_err("a chain that gets keys asks the store");
+    log.chain_set_signer(&a, None).unwrap();
+    log.chain_apply_trust(&a, CheckpointTrust::default())
+        .expect("nothing is asked");
+    assert_eq!(log.chain_signer_kid(&a), None);
+    assert_eq!(log.chain_trust(&a).kids().count(), 0);
+    log.overload_next_key_steps(0);
 }
 
 /// A chain pruned past every row its retired key signed: the key is kept while it signed the

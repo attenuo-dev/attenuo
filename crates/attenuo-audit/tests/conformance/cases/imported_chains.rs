@@ -291,12 +291,27 @@ pub fn an_imported_chain_goes_on_as_the_tenants(f: &dyn Factory) {
         "{name}"
     );
     assert_eq!(out.anchor.anchor.previous_through_seq, Some(4), "{name}");
+    // The boundary the newest anchor gives under the keys asked about, whatever the chain
+    // trusts now: the same before the rows are deleted and after.
+    let boundaries = || {
+        let under = |trust: CheckpointTrust| log.pruned_through_under(&a, &trust).unwrap();
+        let stranger = switched_issuer().1;
+        [
+            under(scoped(&issuer, &source)),
+            under(scoped(&stranger, &source)),
+            under(CheckpointTrust::of_keys(&keys(&stranger))),
+        ]
+    };
+    assert_eq!(boundaries(), [Some(12), Some(4), None], "{name}");
+    let r = log.pruned_through_under(&TenantId::default_tenant(), &scoped(&issuer, &source));
+    assert!(not_served(&r), "{name}: {r:?}");
     while !ra.prune_step(100).unwrap().done {}
     assert_eq!(log.chain_range(&a, 1, 100).unwrap()[0].seq, 13, "{name}");
     assert_eq!(log.chain_meta(&a).unwrap(), Some(meta), "{name}");
     let report = log.chain_verify_signed(&a, &both).unwrap();
     assert!(report.ok, "{name}: {report:?}");
     assert_eq!(report.pruned_through, Some(12), "{name}");
+    assert_eq!(boundaries(), [Some(12), Some(4), None], "{name}");
 }
 
 /// A source never pruned is imported from its genesis: `base_seq` 0, its first row links to
@@ -882,7 +897,7 @@ pub fn the_first_own_record_of_an_import_is_its_import_record(f: &dyn Factory) {
     assert_eq!(written.prev_hash, head.entry_hash, "{name}");
     // A plain read finds it, and no twin until the platform chain holds one.
     let rows = log
-        .import_rows(&m, head.seq + 1, marker.platform_record_id)
+        .import_rows(&m, head.seq + 1, marker.platform_record_id, None)
         .unwrap();
     assert_eq!(rows.first_own.as_ref(), Some(&written), "{name}");
     assert_eq!(rows.twin, None, "{name}");
@@ -894,12 +909,17 @@ pub fn the_first_own_record_of_an_import_is_its_import_record(f: &dyn Factory) {
         )
         .unwrap();
     let rows = log
-        .import_rows(&m, head.seq + 1, marker.platform_record_id)
+        .import_rows(&m, head.seq + 1, marker.platform_record_id, None)
         .unwrap();
     assert_eq!(rows.twin, Some(twin), "{name}");
-    let r = log.import_rows(&k, head.seq + 1, marker.platform_record_id);
+    let r = log.import_rows(&k, head.seq + 1, marker.platform_record_id, None);
     assert_eq!(r.unwrap().first_own, None, "{name}: nothing of its own");
-    let r = log.import_rows(&TenantId::default_tenant(), 1, marker.platform_record_id);
+    let r = log.import_rows(
+        &TenantId::default_tenant(),
+        1,
+        marker.platform_record_id,
+        None,
+    );
     assert!(not_served(&r), "{name}: {r:?}");
     // Once: a second run that raced the first is refused.
     match log.chain_append(&m, first, PLAIN) {
