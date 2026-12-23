@@ -602,6 +602,8 @@ mod tests {
         let signer = setup.connect().unwrap();
         assert_eq!(signer.public_key(), setup.hsm.public());
         assert_eq!(signer.signing_version().version, "01");
+        // So the self-test asks for two signatures and wants them equal.
+        assert!(signer.is_deterministic());
         assert_eq!(
             format!("{signer:?}"),
             "Pkcs11Signer { key: \"attenuo/issuer\", id: \"01\", .. }"

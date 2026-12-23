@@ -715,14 +715,24 @@ mod tests {
         // Nothing listens there, and the token file is missing: neither is read.
         let vault = "[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\n\
                      key_version = 1\nexpected_kids = []\ntoken_path = \"missing\"\n";
-        for (limit, want) in [
+        let limited = format!("{vault}max_signatures_per_second = 50\n");
+        // An HSM holds the key of a server with one tenant only (ADR-0041).
+        let hsm = "[issuer.pkcs11]\nmodule_path = \"/none.so\"\nmodule_sha256 = \"00\"\n\
+                   slot_label = \"a\"\npin_path = \"pin\"\nexpected_kids = []\n";
+        for (section, want, in_config) in [
             (
-                "max_signatures_per_second = 50\n",
+                &*limited,
                 "max_signatures_per_second is not accepted with [tenancy.vault]",
+                true,
             ),
-            ("", "token_path"),
+            (vault, "token_path", false),
+            (
+                hsm,
+                "[issuer.pkcs11] is not supported with [tenancy] enabled",
+                true,
+            ),
         ] {
-            std::fs::write(&path, format!("{base}{vault}{limit}")).unwrap();
+            std::fs::write(&path, format!("{base}{section}")).unwrap();
             let request = axum::http::Request::post("/admin/keys/reload")
                 .header("authorization", format!("Bearer {admin}"))
                 .header("content-type", "application/json")
@@ -735,7 +745,7 @@ mod tests {
                 .unwrap();
             let body = String::from_utf8(body.to_vec()).unwrap();
             assert!(body.contains(want), "{body}");
-            assert_eq!(body.contains("keys_config_invalid"), !limit.is_empty());
+            assert_eq!(body.contains("keys_config_invalid"), in_config);
         }
     }
 

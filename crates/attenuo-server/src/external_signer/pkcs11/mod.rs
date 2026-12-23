@@ -175,6 +175,15 @@ mod tests {
         let e = check_tenancy(&hsm, true).unwrap_err().to_string();
         assert!(e.contains("not supported with [tenancy] enabled"), "{e}");
         check_tenancy(&IssuerSection::default(), true).unwrap();
+        // A start asks before it looks at anything the section names.
+        let mut config = Config::from_toml(SECTION_TOML).unwrap();
+        config.tenancy = Some(crate::config::TenancySection {
+            enabled: true,
+            ..Default::default()
+        });
+        let e = crate::state::AppState::from_config_accepting_tenancy_for_tests(&config);
+        let e = format!("{:#}", e.err().unwrap());
+        assert!(e.contains("[issuer.pkcs11] is not supported with"), "{e}");
     }
 
     /// Each external signer's messages name its own section.
