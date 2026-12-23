@@ -467,6 +467,24 @@ fn an_entry_that_does_not_hold_what_its_header_says() {
     assert_eq!(r.not_opened[0].class, NotOpened::DoesNotOpen);
 }
 
+/// One cause in two files, the later one given first: the lowest seq and its key are named, not
+/// the first ones met.
+#[test]
+fn the_lowest_seq_of_a_class_is_named() {
+    let mut fx = Fx::new();
+    for id in ["dek-1", "dek-2"] {
+        fx.kek.refuse.insert(id.into(), KeyRefusal::NotUnwrapped);
+    }
+    fx.files.reverse();
+    let want = NotOpenedEntries {
+        class: NotOpened::KekRefused,
+        entries: 4,
+        first_seq: 3,
+        first_key: "dek-1".into(),
+    };
+    assert_eq!(fx.open().not_opened, [want]);
+}
+
 /// Several causes at once stay apart, each with the lowest seq of its own, whatever the order
 /// of the files.
 #[test]
