@@ -373,6 +373,25 @@ pub enum AuditError {
     /// revocation whose every try failed when one of them may have committed.
     #[error("a revocation did not finish, and what it revoked stays revoked: {0}")]
     RevokedInPart(#[source] Box<AuditError>),
+    /// The end of an account's console sessions
+    /// ([`console_revoke_subject`](crate::ConsoleSessionStore::console_revoke_subject)) ended
+    /// `ended`, and perhaps more, and then failed with `error`: what it ended stays ended, and
+    /// other sessions of the account may be live. The same call is to be made again. Only an encrypted platform
+    /// answers this (ADR-0040 section 6).
+    #[error(
+        "ending the console sessions of an account did not finish ({} ended and {} sign-ins \
+         cancelled, which stays so): {error}",
+        ended.sessions,
+        ended.sign_ins
+    )]
+    SessionsEndedInPart {
+        /// What is known to have been ended before the failure. A step whose commit was not
+        /// confirmed (Postgres) is not counted, and may have ended more.
+        ended: crate::ConsoleRevoke,
+        /// The failure.
+        #[source]
+        error: Box<AuditError>,
+    },
 }
 
 impl AuditError {

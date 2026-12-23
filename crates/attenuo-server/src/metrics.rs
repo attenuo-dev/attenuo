@@ -534,14 +534,22 @@ pub const UNDO_KINDS: [&str; 4] = [
 
 /// The tools of `admin_actions_unaudited_total`: the operator actions that stand without
 /// their audit record when it cannot be written ([`attenuo_audit::SLACK_TOOLS`] and a budget
-/// refund).
-pub const UNAUDITED_TOOLS: [&str; 5] = [
+/// refund), and [`UNAUDITED_FOR_A_KEY`].
+pub const UNAUDITED_TOOLS: [&str; 7] = [
     attenuo_audit::SLACK_TOOLS[0],
     attenuo_audit::SLACK_TOOLS[1],
     attenuo_audit::SLACK_TOOLS[2],
     attenuo_audit::SLACK_TOOLS[3],
     "admin.budget.refund",
+    UNAUDITED_FOR_A_KEY[0],
+    UNAUDITED_FOR_A_KEY[1],
 ];
+
+/// Those of [`UNAUDITED_TOOLS`] that are counted only when the keys of a sealed audit log cannot
+/// be used (ADR-0040): the console's. The series of each is written once it was counted, so a
+/// server with no customer-held keys writes the series it always wrote.
+pub const UNAUDITED_FOR_A_KEY: [&str; 2] =
+    ["admin.console.logout", "admin.console.sessions.revoke"];
 
 /// The reasons of `proxy_list_entries_hidden_total`, the list screen's hide reasons.
 pub const LIST_HIDE_REASONS: [&str; 3] = [
@@ -2534,10 +2542,13 @@ impl Metrics {
             "counter",
         );
         for (tool, c) in UNAUDITED_TOOLS.iter().zip(&self.admin_actions_unaudited) {
+            let n = c.load(Ordering::Relaxed);
+            if n == 0 && UNAUDITED_FOR_A_KEY.contains(tool) {
+                continue;
+            }
             let _ = writeln!(
                 out,
-                "{PREFIX}_admin_actions_unaudited_total{{tool=\"{tool}\"}} {}",
-                c.load(Ordering::Relaxed)
+                "{PREFIX}_admin_actions_unaudited_total{{tool=\"{tool}\"}} {n}"
             );
         }
         header_lines(
@@ -3580,6 +3591,13 @@ mod tests {
         assert!(text
             .contains("attenuo_admin_actions_unaudited_total{tool=\"admin.agents.reload\"} 0\n"));
         assert!(!text.contains("admin.policies.reload"));
+        // The console's are written once there is one.
+        for tool in UNAUDITED_FOR_A_KEY {
+            assert!(!m.render().contains(tool));
+            m.admin_action_unaudited(tool);
+            let line = format!("attenuo_admin_actions_unaudited_total{{tool=\"{tool}\"}} 1\n");
+            assert!(m.render().contains(&line), "{tool}");
+        }
     }
 
     /// Responses the proxy dropped are counted by stream, every stream shown.

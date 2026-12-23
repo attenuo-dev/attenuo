@@ -350,6 +350,7 @@ impl IntoResponse for ApiError {
 /// | `Sealing` of kind `Unavailable` (the keys of sealed values cannot be had now) | 503 | `temporarily_unavailable`, code `encryption_key_unavailable`, a fixed detail, `Retry-After: 5` |
 /// | `Sealing` of another kind | 500 | `server_error`, no detail |
 /// | `RevokedInPart` (a revocation failed after it revoked leases, or may have) | as the error it holds | as that error; for a `Sealing` one the detail is [`REVOKED_IN_PART_DETAIL`] |
+/// | `SessionsEndedInPart` (the end of an account's console sessions failed after it began) | as the error it holds | as that error; its one route has a detail of its own (`crate::console_oidc`) |
 ///
 /// A route whose answer depends on more than the variant keeps its own arm before falling back
 /// to this: `POST /token/renew` refuses a revoked or unknown own lease as `invalid_grant` with
@@ -503,6 +504,7 @@ impl From<attenuo_audit::AuditError> for ApiError {
                 }
                 answer
             }
+            E::SessionsEndedInPart { error, .. } => ApiError::from(*error),
             // Listed one by one so that a new variant needs a decision here.
             e @ (E::Database(_)
             | E::Serde(_)
@@ -1257,6 +1259,13 @@ mod tests {
                 kind: attenuo_audit::SealingFault::Refused,
                 detail: "index key `ix-7`".into(),
             })),
+            E::SessionsEndedInPart {
+                ended: attenuo_audit::ConsoleRevoke::default(),
+                error: Box::new(E::Sealing {
+                    kind: attenuo_audit::SealingFault::Refused,
+                    detail: "index key `ix-7`".into(),
+                }),
+            },
         ]
     }
 
@@ -1437,6 +1446,8 @@ mod tests {
                 // As the error it holds, with a fixed detail for a key (below, and
                 // `a_revocation_by_user_that_fails_for_a_key_says_what_was_revoked`).
                 E::RevokedInPart(_) => (40, true),
+                // As the error it holds.
+                E::SessionsEndedInPart { .. } => (41, true),
             }
         }
         let all = one_of_each_audit_error();
