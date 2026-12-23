@@ -1311,12 +1311,24 @@ fn a_second_answer_stands_only_at_or_above_the_first() {
         Older,
         Same,
         AboveTheHead,
+        DamagedRow,
         NoDatabase,
     }
     let away = |from: &str, to: &str| {
         format!(
             "ALTER TABLE {0}.checkpoint_deliveries{from} RENAME TO checkpoint_deliveries{to}",
             bed.config.schema
+        )
+    };
+    // The chain's newest row, whose decision then does not decode.
+    let schema = bed.config.schema.clone();
+    let damage = move |from: &str, to: &str| {
+        format!(
+            "ALTER TABLE {schema}.tenant_audit DISABLE TRIGGER USER; \
+             UPDATE {schema}.tenant_audit SET decision = '{to}' \
+                 WHERE tenant = 'acme' AND decision = '{from}' \
+                 AND seq = (SELECT max(seq) FROM {schema}.tenant_audit WHERE tenant = 'acme'); \
+             ALTER TABLE {schema}.tenant_audit ENABLE TRIGGER USER"
         )
     };
     let (hide, show) = (away("", "_away"), away("_away", ""));
@@ -1329,6 +1341,7 @@ fn a_second_answer_stands_only_at_or_above_the_first() {
         Second::Older,
         Second::Same,
         Second::AboveTheHead,
+        Second::DamagedRow,
         Second::NoDatabase,
     ] {
         for required in [true, false] {
@@ -1339,6 +1352,7 @@ fn a_second_answer_stands_only_at_or_above_the_first() {
                 _ => head + 1,
             };
             let foreign = bed.lost("acme", first, "beta");
+            let damage_now = damage.clone();
             let (audit, config, hide) = (Arc::clone(&bed.audit), bed.config.clone(), hide.clone());
             let asked = std::sync::atomic::AtomicUsize::new(0);
             let own = Mutex::new(None);
@@ -1354,7 +1368,7 @@ fn a_second_answer_stands_only_at_or_above_the_first() {
                     let cp = write(&audit, "acme", 1);
                     *own.lock().unwrap() = match second {
                         Second::Nothing | Second::NoDatabase => None,
-                        Second::Older | Second::Same => Some(cp),
+                        Second::Older | Second::Same | Second::DamagedRow => Some(cp),
                         Second::AboveTheHead => {
                             let cp = Checkpoint::sign_in(
                                 &new.detached_signer(),
@@ -1366,10 +1380,15 @@ fn a_second_answer_stands_only_at_or_above_the_first() {
                             Some(ShippedCheckpoint::new(&cp.unwrap(), None))
                         }
                     };
-                    if second == Second::NoDatabase {
+                    let sql = match second {
+                        Second::NoDatabase => Some(hide.clone()),
+                        Second::DamagedRow => Some(damage_now("allow", "gone")),
+                        _ => None,
+                    };
+                    if let Some(sql) = sql {
                         PostgresLeaseStore::open(&config, &Fence::new())
                             .unwrap()
-                            .execute_batch(&hide)
+                            .execute_batch(&sql)
                             .unwrap();
                     }
                     return Some(foreign.clone());
@@ -1383,8 +1402,12 @@ fn a_second_answer_stands_only_at_or_above_the_first() {
             let check = bed.check(sink, required, &[]).holding(true);
             let what = format!("{second:?}, required {required}");
             let out = check.run(When::Takeover);
-            if second == Second::NoDatabase {
-                bed.admin.execute_batch(&show).unwrap();
+            match second {
+                Second::NoDatabase => bed.admin.execute_batch(&show).unwrap(),
+                Second::DamagedRow => {
+                    bed.admin.execute_batch(&damage("gone", "allow")).unwrap();
+                }
+                _ => {}
             }
             let held: Vec<_> = check.take_held().into_keys().collect();
             match second {
@@ -1399,7 +1422,7 @@ fn a_second_answer_stands_only_at_or_above_the_first() {
                 Second::AboveTheHead => {
                     assert!(rollback(&out).contains("tenant `acme`"), "{what}: {out:?}");
                 }
-                Second::NoDatabase => {
+                Second::DamagedRow | Second::NoDatabase => {
                     assert!(
                         unavailable(&out).contains("could not be read"),
                         "{what}: {out:?}"
