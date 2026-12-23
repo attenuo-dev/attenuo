@@ -1402,6 +1402,7 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     ("/admin/audit/prune/plan", "reads the audit log"),
     ("/admin/audit/prune", "prunes the audit log"),
     ("/admin/audit/anchors", "reads the audit log"),
+    ("/admin/encryption/keys", "reads the key rows"),
     (
         "/admin/policies",
         "the policy set the leader enforces; a standby has not loaded its files into force",
@@ -1631,6 +1632,10 @@ pub const LEADER_ONLY_ROUTES: &[(&str, &str)] = &[
     (
         "/t/{tenant}/admin/audit/export/sinks",
         "as /admin/audit/export/sinks, for the tenant (and a platform admin's access lives on the leader)",
+    ),
+    (
+        "/t/{tenant}/admin/encryption/keys",
+        "as /admin/encryption/keys, for the tenant (and a platform admin's access lives on the leader)",
     ),
     (
         "/t/{tenant}/admin/policies",

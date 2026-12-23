@@ -7705,6 +7705,29 @@ async fn a_sealed_logs_export_and_archive_name_its_format() {
         assert!(header.get("chain").is_none(), "{header}");
     }
 
+    // The key bundle of the same store: the default tenant's rows, and not another's.
+    let acme = attenuo_core::TenantId::parse("acme").unwrap();
+    let (rows, own) = (
+        state.unscoped_leases(),
+        attenuo_core::TenantId::default_tenant(),
+    );
+    let stored = serving.run(|| {
+        let mut theirs = rows.key_rows(&own).unwrap()[0].clone();
+        theirs.id = "of-acme".into();
+        assert!(rows.insert_key_row(&acme, &theirs).unwrap());
+        rows.key_rows(&own).unwrap()
+    });
+    let request = node.client.get(node.main.url("/admin/encryption/keys"));
+    let answer = request.bearer_auth(ADMIN).send().await.unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    let bundle = attenuo_audit::KeyBundle::parse(&answer.text().await.unwrap()).unwrap();
+    assert_eq!(
+        (bundle.tenant(), bundle.keys().len()),
+        (&own, 2),
+        "{bundle:?}"
+    );
+    assert_eq!(bundle.keys(), stored);
+
     let last = serving.run(|| log.head().unwrap().unwrap().seq) / 10 * 10;
     assert!(eventually(|| delivered_in_db(&db) >= last).await);
     // As the timer runs one: in the term the node serves.

@@ -4,6 +4,7 @@ pub mod admin;
 pub mod approvals;
 pub mod authzen;
 pub mod dev_root;
+pub mod encryption_keys;
 pub mod extract;
 pub mod keys;
 pub mod ops;

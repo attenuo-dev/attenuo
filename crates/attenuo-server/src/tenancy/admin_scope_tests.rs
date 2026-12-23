@@ -427,6 +427,7 @@ const TENANT_ROUTES: &[(&str, &str)] = &[
     ("GET", "/admin/audit/checkpoint"),
     ("GET", "/admin/audit/export"),
     ("GET", "/admin/audit/export/sinks"),
+    ("GET", "/admin/encryption/keys"),
     ("GET", "/admin/policies"),
     ("POST", "/admin/policies/evaluate"),
     ("POST", "/admin/policies/reload"),
@@ -3555,6 +3556,67 @@ async fn a_tenants_export_names_its_chain_and_the_defaults_does_not() {
         "{first_line}"
     );
     assert!(!first_line.contains("\"chain\""), "{first_line}");
+}
+
+/// The key bundle of a tenant is its own rows under its own name, on its own path only: a
+/// tenant with none is told so, and no operator of one tenant gets another's.
+#[tokio::test]
+async fn a_key_bundle_is_its_own_tenants() {
+    use attenuo_audit::{KeyRow, KeyRowPurpose, KeyRowState};
+
+    let f = Fixture::new();
+    let (app, state) = enabled_server(&f, &f.config, None);
+    tenant(&state, "alpha").await;
+    tenant(&state, "beta").await;
+    let row = |id: &str| KeyRow {
+        id: id.into(),
+        purpose: KeyRowPurpose::Dek,
+        kek_backend: "file".into(),
+        kek_ref: "/etc/attenuo/kek".into(),
+        kek_version: 1,
+        wrapped: vec![7; 60],
+        commitment: "ab".repeat(32),
+        state: KeyRowState::Active,
+        claimed_by: None,
+        claimed_epoch: None,
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+        retired_at: None,
+    };
+    let alpha = attenuo_core::TenantId::parse("alpha").unwrap();
+    let platform = attenuo_core::TenantId::platform();
+    let default = attenuo_core::TenantId::default_tenant();
+    for (tenant, id) in [(&alpha, "of-alpha"), (&platform, "of-platform")] {
+        let rows = state.unscoped_leases();
+        assert!(rows.insert_key_row(tenant, &row(id)).unwrap());
+    }
+
+    let of_alpha = "/t/alpha/admin/encryption/keys";
+    let of_beta = "/t/beta/admin/encryption/keys";
+    let (status, body) = get(&app, of_alpha, &tenant_op("alpha", "viewer")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["tenant"], "alpha");
+    assert_eq!(body["keys"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["keys"][0]["key_id"], "of-alpha");
+
+    for (path, token) in [
+        (of_beta, tenant_op("beta", "viewer")),
+        ("/admin/encryption/keys", legacy()),
+    ] {
+        let (status, body) = get(&app, path, &token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(body["code"], "no_encryption_keys", "{path}: {body}");
+    }
+    let (status, body) = get(&app, of_alpha, &tenant_op("beta", "admin")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "tenant_unknown", "{body}");
+
+    // The default tenant's own, once it has one.
+    let rows = state.unscoped_leases();
+    assert!(rows.insert_key_row(&default, &row("of-default")).unwrap());
+    let (_, body) = get(&app, "/admin/encryption/keys", &legacy()).await;
+    assert_eq!(body["tenant"], "default");
+    assert_eq!(body["keys"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["keys"][0]["key_id"], "of-default");
 }
 
 /// The export of a chain is in format v4 when its range holds an entry stored sealed: the
