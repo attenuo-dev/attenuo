@@ -965,7 +965,7 @@ fn one_imports_acknowledgement_stops_no_other_chain() {
         let batch = [None, Some(&a), Some(&b)].map(|t| {
             let chain = t.map_or_else(crate::ChainRef::default_chain, crate::ChainRef::of);
             let stamped = chain.stamp(record(7)).unwrap();
-            (chain, vec![stamped], vec![false])
+            (chain, vec![stamped.into()], vec![false])
         });
         let conn = ours.inner.conn.lock().unwrap();
         let out = ours.inner.append_chains(conn, batch.into(), false);

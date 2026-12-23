@@ -51,6 +51,7 @@ use attenuo_core::TenantId;
 
 use super::latch_marker::{self, MarkerState, MarkerThread, SingleWriterMarker};
 use crate::error::AuditError;
+use crate::record_seal::{is_key_record, Ready};
 
 /// Where the log's head was found, against where this store remembered it, when the
 /// single-writer latch closed ([`AuditError::SingleWriterLatched`]).
@@ -115,6 +116,9 @@ pub(super) struct SingleWriter {
     /// The chains an acknowledgement found at open is not yet written into: none of them is
     /// signed, pruned or appended to until it is (`latch_marker.rs`, "Acknowledged").
     acks: Mutex<Acks>,
+    /// The keys the next acknowledgements' records are sealed with
+    /// ([`Inner::ready_acknowledgements`](super::log::Inner::ready_acknowledgements)).
+    ack_keys: Mutex<BTreeMap<crate::ChainRef, Result<Ready, AuditError>>>,
 }
 
 /// Which chains wait for an acknowledgement's record.
@@ -555,15 +559,7 @@ impl super::log::Inner {
         // then each tenant's (ADR-0039 section 6), all in this transaction.
         let mut groups: Vec<(crate::ChainRef, Vec<attenuo_core::SingleWriterInfo>)> = Vec::new();
         for info in acks {
-            let chain = match &info.chain {
-                None => crate::ChainRef::default_chain(),
-                Some(t) => crate::ChainRef::of(&attenuo_core::TenantId::parse(t).map_err(|e| {
-                    AuditError::Storage(format!(
-                        "an acknowledgement names the chain `{t}`, which is not a tenant's \
-                         name ({e}); the file was changed outside attenuo"
-                    ))
-                })?),
-            };
+            let chain = chain_of(&info)?;
             match groups.iter_mut().find(|(c, _)| *c == chain) {
                 Some((_, infos)) => infos.push(info),
                 None => groups.push((chain, vec![info])),
@@ -649,7 +645,78 @@ impl super::log::Inner {
     }
 }
 
+/// The chain an acknowledgement names.
+fn chain_of(info: &attenuo_core::SingleWriterInfo) -> Result<crate::ChainRef, AuditError> {
+    Ok(match &info.chain {
+        None => crate::ChainRef::default_chain(),
+        Some(t) => crate::ChainRef::of(&TenantId::parse(t).map_err(|e| {
+            AuditError::Storage(format!(
+                "an acknowledgement names the chain `{t}`, which is not a tenant's name ({e}); \
+                 the file was changed outside attenuo"
+            ))
+        })?),
+    })
+}
+
 impl super::log::Inner {
+    /// Get the keys ready that the records of the acknowledgements found at open are sealed
+    /// with, for the append of `record` to `chain` that writes them first. Nothing to do when
+    /// none waits, or for the record of a key, which goes before them. No lock is held when the
+    /// keys are asked for.
+    ///
+    /// A chain whose keys cannot be had keeps its acknowledgement and takes no record
+    /// ([`Self::acknowledge_in`]); the others go on.
+    ///
+    /// # Errors
+    ///
+    /// A store fault reading the acknowledgements.
+    pub(super) fn ready_acknowledgements(
+        &self,
+        chain: &crate::ChainRef,
+        record: &attenuo_core::DecisionRecord,
+    ) -> Result<(), AuditError> {
+        if !self.sealing.is_set()
+            || !self.single.ack_pending(chain.tenant())
+            || is_key_record(record)
+        {
+            return Ok(());
+        }
+        let acks = latch_marker::read_acknowledgements(&*self.conn.lock()?)?;
+        let mut keys = BTreeMap::new();
+        for info in &acks {
+            let chain = chain_of(info)?;
+            if self.sealing.sealer(&chain).is_some() && !keys.contains_key(&chain) {
+                let ready = self.sealing.ready(&chain);
+                keys.insert(chain, ready);
+            }
+        }
+        *self
+            .single
+            .ack_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = keys;
+        Ok(())
+    }
+
+    /// The keys [`Self::ready_acknowledgements`] got for `chain`.
+    fn ack_keys(&self, chain: &crate::ChainRef) -> Result<Ready, AuditError> {
+        let keys = self
+            .single
+            .ack_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match keys.get(chain) {
+            Some(Ok(ready)) => Ok(ready.clone()),
+            Some(Err(e)) => Err(crate::chain_engine::copy_error(e)),
+            None if self.sealing.sealer(chain).is_none() => Ok(Ready::default()),
+            None => Err(AuditError::Storage(
+                "the keys of the chain's acknowledgement are not ready; the next append asks \
+                 for them"
+                    .into(),
+            )),
+        }
+    }
+
     /// Append the records of the acknowledgements `infos` to `chain` in `conn`, an open
     /// transaction, and check the head they chained onto.
     ///
@@ -663,6 +730,7 @@ impl super::log::Inner {
         infos: &[attenuo_core::SingleWriterInfo],
     ) -> Result<crate::chain_engine::Appended, AuditError> {
         use crate::chain_engine;
+        let keys = self.ack_keys(chain)?;
         let mut chain_tx = super::tenant_chain::AnyTx::new(conn, chain);
         let mut records = Vec::with_capacity(infos.len() + 1);
         // An imported chain's own section starts with its `tenant.import` record: put it
@@ -670,14 +738,13 @@ impl super::log::Inner {
         if chain_engine::awaits_import_record(&mut chain_tx)? {
             let by = chain_engine::ChainTx::imported_by(&mut chain_tx)?;
             let now = time::OffsetDateTime::now_utc();
-            records.push(crate::tenant_import::first_own_record(by.as_ref(), now)?);
+            records.push(keys.item(crate::tenant_import::first_own_record(by.as_ref(), now)?)?);
         }
         for info in infos {
-            records.push(
-                chain
-                    .stamp(latch_marker::acknowledgement_record(info))
-                    .map_err(AuditError::Storage)?,
-            );
+            let record = chain
+                .stamp(latch_marker::acknowledgement_record(info))
+                .map_err(AuditError::Storage)?;
+            records.push(keys.item(record)?);
         }
         let appended =
             chain_engine::append_in(&mut chain_tx, records, None, false).map_err(|(e, _)| e)?;

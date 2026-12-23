@@ -28,7 +28,7 @@ use super::wal::{
 use super::{fmt_time, seq_to_i64, usize_to_i64};
 use crate::audit_store::{AuditLog, StorageFlush};
 use crate::chain::ChainRef;
-use crate::chain_engine::{self, ChainTx, CheckpointTx};
+use crate::chain_engine::{self, ChainTx, CheckpointTx, Item};
 use crate::checkpoint::{
     verify_with_checkpoints, Checkpoint, CheckpointKeys, SignedVerifyReport, Start,
 };
@@ -494,6 +494,8 @@ pub(super) struct Inner {
     pub(super) shares: crate::chain_share::ChainShares,
     /// The single-writer latch ([`SqliteAudit::with_single_writer`], `single_writer.rs`).
     pub(super) single: super::single_writer::SingleWriter,
+    /// What the records are sealed with ([`SqliteAudit::set_record_sealing`]).
+    pub(super) sealing: crate::record_seal::SealingSlot,
     /// Tests: every commit and the `synchronous` level it ran at, in one log with the hook.
     #[cfg(test)]
     probe: Option<Arc<Mutex<Vec<String>>>>,
@@ -606,7 +608,7 @@ impl std::fmt::Debug for SqliteAudit {
 struct Job {
     /// The chain the record goes to.
     chain: ChainRef,
-    record: DecisionRecord,
+    record: Item,
     /// [`AuditSink::append_synced`]: the batch that carries this record commits at `FULL`.
     sync: bool,
     /// [`SqliteAudit::append_with_slack`].
@@ -675,7 +677,7 @@ impl Writer {
         &self,
         inner: &Inner,
         chain: ChainRef,
-        record: DecisionRecord,
+        record: Item,
         sync: bool,
         slack: bool,
     ) -> Result<AuditEntry, AuditError> {
@@ -870,7 +872,7 @@ fn writer_loop(inner: &Inner, jobs: &mpsc::Receiver<Job>) {
                 (chain, jobs)
             })
             .collect();
-        let parts: Vec<(ChainRef, Vec<DecisionRecord>, Vec<bool>, Vec<_>)> = parts
+        let parts: Vec<(ChainRef, Vec<Item>, Vec<bool>, Vec<_>)> = parts
             .into_iter()
             .map(|(chain, jobs)| {
                 let slack = jobs.iter().map(|j| j.slack).collect();
@@ -946,7 +948,7 @@ impl Inner {
         let deadline = std::cell::Cell::new(None);
         self.observe_head(&conn.borrow());
         chain_engine::append_batch(
-            records,
+            records.into_iter().map(Item::from).collect(),
             slack,
             |records, slack| {
                 self.commit(
@@ -989,6 +991,7 @@ impl Inner {
         sync: bool,
         slack: &[bool],
     ) -> Vec<Result<AuditEntry, AuditError>> {
+        let records = records.into_iter().map(Item::from).collect();
         self.append_guarded_in(conn, &ChainRef::default_chain(), records, sync, slack)
     }
 
@@ -998,7 +1001,7 @@ impl Inner {
         &self,
         conn: std::sync::MutexGuard<'_, Connection>,
         chain: &ChainRef,
-        records: Vec<DecisionRecord>,
+        records: Vec<Item>,
         sync: bool,
         slack: &[bool],
     ) -> Vec<Result<AuditEntry, AuditError>> {
@@ -1103,7 +1106,7 @@ impl Inner {
     pub(super) fn append_chains(
         &self,
         conn: std::sync::MutexGuard<'_, Connection>,
-        groups: Vec<(ChainRef, Vec<DecisionRecord>, Vec<bool>)>,
+        groups: Vec<(ChainRef, Vec<Item>, Vec<bool>)>,
         sync: bool,
     ) -> Vec<Vec<Result<AuditEntry, AuditError>>> {
         if groups.len() == 1 {
@@ -1230,7 +1233,7 @@ impl Inner {
         &self,
         conn: &mut Connection,
         chain: &ChainRef,
-        records: Vec<DecisionRecord>,
+        records: Vec<Item>,
         sync: bool,
         slack: bool,
     ) -> chain_engine::Committed {
@@ -1317,10 +1320,11 @@ impl Inner {
         // An operator's acknowledgement found at open goes into the log first (ADR-0038). A
         // tenant's chain that cannot take its own refuses its records; a batch that holds
         // other chains too is tried again chain by chain, and those go on.
-        if groups
-            .iter()
-            .any(|g| self.single.ack_pending(g.chain.tenant()))
-        {
+        // The records of a tenant's keys go before it: the acknowledgement of a chain whose
+        // records are sealed needs those keys itself.
+        if groups.iter().any(|g| {
+            self.single.ack_pending(g.chain.tenant()) && !g.records.iter().all(Item::is_key_record)
+        }) {
             let ready = self.record_acknowledgements(conn).and_then(|()| {
                 groups
                     .iter()
@@ -1352,8 +1356,7 @@ impl Inner {
         }
         let ended = if let Some((e, back)) = failed {
             drop(tx);
-            let mut all: Vec<Vec<DecisionRecord>> =
-                done.into_iter().map(|(_, a)| records_of(a)).collect();
+            let mut all: Vec<Vec<Item>> = done.into_iter().map(|(_, a)| a.into_items()).collect();
             all.push(back);
             all.extend(groups.map(|g| g.records));
             Ended::Failed(GroupsFailure::NotCommitted(e, all))
@@ -1367,7 +1370,7 @@ impl Inner {
                 // latched, and this batch is not written (it rolls back).
                 Err(e) => {
                     drop(tx);
-                    let all = done.into_iter().map(|(_, a)| records_of(a)).collect();
+                    let all = done.into_iter().map(|(_, a)| a.into_items()).collect();
                     Ended::Failed(GroupsFailure::NotCommitted(e, all))
                 }
                 Ok(()) => {
@@ -1782,31 +1785,23 @@ pub(super) fn batch_links(
     ))
 }
 
-/// Every record of `appended` back, in order: its entries' records, then the rest.
-fn records_of(appended: chain_engine::Appended) -> Vec<DecisionRecord> {
-    let mut back: Vec<DecisionRecord> = appended.entries.into_iter().map(|e| e.record).collect();
-    back.extend(appended.rest);
-    back
-}
-
 /// One chain's records in one transaction ([`Inner::commit_groups`]).
 pub(super) struct Group {
     pub(super) chain: ChainRef,
-    pub(super) records: Vec<DecisionRecord>,
+    pub(super) records: Vec<Item>,
     /// The group may use the checkpoint slack (every record of it was appended with it).
     pub(super) slack: bool,
 }
 
 /// What one transaction of several chains committed: for each group, in order, the entries it
 /// wrote and the records refused at its chain's bound.
-pub(super) type GroupsCommitted =
-    Result<Vec<(Vec<AuditEntry>, Vec<DecisionRecord>)>, GroupsFailure>;
+pub(super) type GroupsCommitted = Result<Vec<(Vec<AuditEntry>, Vec<Item>)>, GroupsFailure>;
 
 /// Why a transaction of several chains wrote nothing it can vouch for (as
 /// [`chain_engine::CommitFailure`], for every group at once).
 pub(super) enum GroupsFailure {
     /// Nothing of it is in the store: the error, and each group's records back, in order.
-    NotCommitted(AuditError, Vec<Vec<DecisionRecord>>),
+    NotCommitted(AuditError, Vec<Vec<Item>>),
     /// Its commit was sent and failed: its outcome, the same for every chain of it.
     Uncertain(GroupsUncertain),
 }
@@ -1821,7 +1816,7 @@ pub(super) struct GroupsUncertain {
     pub(super) rest: Vec<usize>,
 }
 
-fn records_back(groups: Vec<Group>) -> Vec<Vec<DecisionRecord>> {
+fn records_back(groups: Vec<Group>) -> Vec<Vec<Item>> {
     groups.into_iter().map(|g| g.records).collect()
 }
 
@@ -2105,6 +2100,7 @@ impl SqliteAudit {
                 shed: ShedCounters::default(),
                 shares: crate::chain_share::ChainShares::default(),
                 single: super::single_writer::SingleWriter::default(),
+                sealing: crate::record_seal::SealingSlot::default(),
                 #[cfg(test)]
                 probe: None,
                 #[cfg(test)]
@@ -2861,9 +2857,20 @@ impl SqliteAudit {
             // An operator acknowledged a latch: its record goes into the log now, before any
             // signer pass or prune; if that fails, the next append tries again, and nothing is
             // signed or pruned until it is in.
+            //
+            // In a store of sealed records it waits for the first append, which has the keys it
+            // may have to be sealed with: they are not here yet.
             if !super::latch_marker::read_acknowledgements(&conn)?.is_empty() {
                 self.inner.single.acks_found();
-                if let Err(e) = self.inner.record_acknowledgements(&mut conn) {
+                let sealed = super::migrations::min_reader_version(&conn)?
+                    >= attenuo_core::RECORD_FORMAT_SEALED;
+                if sealed {
+                    tracing::warn!(
+                        "attenuo-audit: the acknowledgement of a single-writer latch is written \
+                         into the audit log with the next append; no checkpoint is signed and \
+                         no prune runs until it is in"
+                    );
+                } else if let Err(e) = self.inner.record_acknowledgements(&mut conn) {
                     tracing::error!(
                         error = %e,
                         "attenuo-audit: the acknowledgement of a single-writer latch could not \
@@ -2874,6 +2881,20 @@ impl SqliteAudit {
             }
         }
         Ok(self)
+    }
+
+    /// Seal the records of the tenants `sealing` has a sealer for, from now on
+    /// ([`crate::record_seal`]). Given once, after the log is open: the tenants' key rings read
+    /// this log.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] when it was given before.
+    pub fn set_record_sealing(
+        &self,
+        sealing: Arc<dyn crate::record_seal::RecordSealing>,
+    ) -> Result<(), AuditError> {
+        self.inner.sealing.set(sealing)
     }
 
     /// Sign checkpoints with `signer`: one every `every` appended entries (0 turns the
@@ -3172,6 +3193,14 @@ impl SqliteAudit {
         slack: bool,
     ) -> Result<AuditEntry, AuditError> {
         self.ensure_signer();
+        // A tenant's chain at its share of the writer is refused here, before its keys are
+        // asked for, and before the record queues or takes the connection
+        // (`crate::chain_share`); the place is given back on return.
+        let _share = self.inner.shares.hold(chain, slack)?;
+        // Sealed here, on the caller's thread and with no lock held: getting the keys ready may
+        // call the key service, read the key rows and append the keys' own records.
+        self.inner.ready_acknowledgements(chain, &record)?;
+        let record = self.inner.sealing.item(chain, record)?;
         // A record that may use the slack (an operator's revocation or reload) never queues
         // behind the writer: a batch at the bound may be waiting there for the signer, with
         // the connection let go. It takes the connection itself and commits at once (ADR-0037
@@ -3185,9 +3214,6 @@ impl SqliteAudit {
                 .pop()
                 .unwrap_or_else(|| Err(chain_engine::no_entry_for_record()));
         }
-        // A tenant's chain at its share of the writer is refused here, before it queues or
-        // takes the connection (`crate::chain_share`); the place is given back on return.
-        let _share = self.inner.shares.hold(chain, slack)?;
         let activity = &self.inner.activity;
         // Nothing queued for the writer and the connection free: commit on this thread and
         // skip the hand-off. Anything else (a batch in progress, appends waiting, a reader
@@ -3485,7 +3511,7 @@ mod waiting_tests {
         let (reply, _) = mpsc::sync_channel(1);
         Job {
             chain: chain.clone(),
-            record: super::super::tests::record(n),
+            record: super::super::tests::record(n).into(),
             sync: false,
             slack: false,
             reply,
@@ -3497,8 +3523,8 @@ mod waiting_tests {
         batch
             .iter()
             .map(|j| match j.chain.tenant() {
-                Some(t) => format!("{t}{}", j.record.at.second()),
-                None => format!("d{}", j.record.at.second()),
+                Some(t) => format!("{t}{}", j.record.record.at.second()),
+                None => format!("d{}", j.record.record.at.second()),
             })
             .collect()
     }

@@ -436,6 +436,15 @@ The first part of plan PR 6 (`crates/attenuo-audit/src/value_seal.rs`, `crates/a
 4. **What a tagged column holds** (section 1). Only the tag. The value and the id of the index key the tag was made under are in the envelope of a sibling cell of the row: `call_hash` in `approvals.arguments`, `subject` in `lease_subjects.issuer`, `subject` in `console_sessions.display`. A read makes the tag again from them and refuses the row when it differs, so a tag cannot be changed on its own.
 5. **A lookup covers every index key the tenant's audit chain vouches for**, also the lookup of an identical approval. The chain, not the key rows, says which keys those are: a vouched key that cannot be used fails the lookup, and a key row the chain does not know is ignored.
 
+### Amendment (2026-12-23): sealed records as they are written
+
+The writer (plan PR 5, `crates/attenuo-audit/src/record_seal.rs`) fixed these details of sections 2 and 3.
+
+1. **A key's record says when the key went into use** (`encryption.made_at`), apart from the time the record was written. The limit on a data key's age counts from it, and a record written a second time says the same as the first.
+2. **A key's record is appended by itself**, and is durable before anything is sealed under the key, not in one batch with the first sealed record. A column value sealed under the key waits for the same record. The chain can hold the record of one key more than once; the copies must agree, or the key is refused.
+3. **A pending record on Postgres is sealed when it is written**, not when it reaches the chain.
+4. **`tenant.import` stays in the clear**: it starts an imported chain's own section, before any key of the tenant is in that chain.
+
 ### 10. Out of scope
 
 - Encrypting configuration, policy or key files (the issuer key has ADR-0035).

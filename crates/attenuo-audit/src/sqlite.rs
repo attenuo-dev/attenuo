@@ -41,6 +41,7 @@ mod golden_tests;
 pub(crate) mod import_source;
 #[cfg(test)]
 mod imported_chain_tests;
+mod key_records;
 mod key_rows;
 mod latch_marker;
 mod leases;
