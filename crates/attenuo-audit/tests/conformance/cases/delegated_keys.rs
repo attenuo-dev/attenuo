@@ -216,8 +216,9 @@ pub fn the_rows_in_force_by_time_and_in_order(f: &dyn Factory) {
 }
 
 /// A withdrawal marks every row in force, and one that ended less than an hour before, and
-/// names them in the order of the rows in force; it leaves the rows longer past their time and the ones withdrawn before as they are; a row inserted
-/// later is in force.
+/// names them in the order of the rows in force; it leaves the rows longer past their time and
+/// the ones withdrawn before as they are; a row inserted later is in force. The rows in force
+/// an hour before are the ones it marks.
 pub fn a_withdrawal_takes_every_row_in_force_once(f: &dyn Factory) {
     let name = f.name();
     let db = f.open();
@@ -240,6 +241,12 @@ pub fn a_withdrawal_takes_every_row_in_force_once(f: &dyn Factory) {
     assert_eq!(
         keys.delegated_keys_in_force(&t, at).unwrap(),
         [now.clone(), next.clone()],
+        "{name}"
+    );
+    assert_eq!(
+        keys.delegated_keys_in_force(&t, at - Duration::hours(1))
+            .unwrap(),
+        [ended.clone(), now.clone(), next.clone()],
         "{name}"
     );
     let withdrawn = keys.withdraw_delegated_keys(&t, at).unwrap();

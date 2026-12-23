@@ -138,7 +138,7 @@ impl DelegatedKeyRow {
     }
 
     /// The certificate, read strictly: a member it does not know, or one given twice, is
-    /// refused. Its signature is not checked (module docs).
+    /// refused, and so is an array of the members. Its signature is not checked (module docs).
     ///
     /// # Errors
     ///
@@ -291,8 +291,9 @@ pub trait DelegatedKeysIn: Send + Sync {
     /// # Errors
     ///
     /// A store fault. Nothing is withdrawn then, unless the fault was the answer to the commit,
-    /// which may have happened: the rows in force tell. A second call returns only the `kid`s
-    /// it marks itself, so a caller that has to name every key reads them before the first.
+    /// which may have happened. A second call returns only the `kid`s it marks itself, so a
+    /// caller that has to name every key first reads the rows in force one hour before `at`,
+    /// and withdraws whether or not that read succeeds.
     fn withdraw_delegated_keys(
         &self,
         tenant: &TenantId,
@@ -542,6 +543,8 @@ mod tests {
         r.withdrawn_at = Some(r.created_at);
         let text = r.certificate.clone();
         r.certificate = format!("{text}{}", " ".repeat(4096 - text.len()));
+        r.check(&default).unwrap();
+        r.certificate = format!(" \t\n\r{text}");
         r.check(&default).unwrap();
         let node = format!("{}/{}", "n".repeat(64), "f".repeat(32));
         for node in [node.as_str(), "n"] {
