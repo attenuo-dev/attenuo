@@ -995,6 +995,7 @@ Mutations (each made, a test seen to fail, then put back):
 | the digests in force are recorded again from memory when the outcome is not known | `a_retire_whose_row_cannot_be_read_is_not_settled`, `a_retire_that_may_not_be_replicated_is_not_answered_as_made` |
 | they are recorded again when the tenant's own chain refuses its record | `a_retire_its_tenants_chain_refuses_records_no_digests` |
 | the kept keys digest goes with a retire that did not happen | `a_retire_that_did_not_commit_keeps_the_kept_keys_digest_of_the_name` |
+| the kept keys digest goes with a retire whose outcome is not known | `an_open_retire_keeps_the_last_keys_until_the_row_is_read_as_retired` |
 | a tenants reload reads a name whose retire is not known with a plain read | `a_reload_waits_for_an_open_retire_that_then_commits`, `a_reload_waits_for_an_open_retire_that_is_then_rolled_back`, `a_reload_that_cannot_settle_an_open_retire_changes_nothing`, `a_reload_whose_request_is_gone_still_owns_the_lock_while_it_waits`, `a_takeover_settles_the_open_retires_of_the_nodes_earlier_term_first` |
 | such a name is never kept | the first three of the row above, `a_retire_whose_outcome_cannot_be_read_waits_for_a_reload`, `a_row_with_another_retires_record_does_not_settle_this_one` |
 | such a name is still kept after a reload judged it | the same five |

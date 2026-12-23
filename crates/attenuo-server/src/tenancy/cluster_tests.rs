@@ -6445,6 +6445,44 @@ async fn a_second_retire_before_the_reload_answers_as_open_whatever_the_row_says
     assert_eq!(db.count(&records), before.0);
 }
 
+/// A retire whose outcome is not known drops no last keys digest: it stays in the leader's
+/// memory, also after a tenants reload that could not read the name's row. The reload that finds
+/// the row retired drops it, and the digests in force name nothing of the tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_retire_keeps_the_last_keys_until_the_row_is_read_as_retired() {
+    let test = "an_open_retire_keeps_the_last_keys_until_the_row_is_read_as_retired";
+    let Some(mut db) = Db::new(test).await else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.config.lock_timeout = Duration::from_millis(500);
+    db.write_tenant("acme", "");
+    db.write_key("acme", &new_key());
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert!(a.eventually_serving().await.is_some());
+    let last = keys_digest_on(&a, "acme");
+    db.write_tenant("acme", "enabled = false\n");
+    reload_tenants_on(&a).await.expect("turned off");
+    let kept = || kept_on(&a).get("acme").cloned();
+    assert_eq!(kept(), Some(last.clone()));
+
+    let fault = attenuo_audit::postgres::CommitFault::NotReplicated;
+    unit_log(&a).fail_next_commit(fault, true);
+    retire_on(&a, "acme").await.expect_err("not known");
+    assert_eq!(open_names_on(&a), ["acme"]);
+    assert_eq!(kept(), Some(last.clone()), "after the retire");
+    let release = hold_the_name(&db, "acme");
+    let e = reload_tenants_on(&a).await.expect_err("the row is locked");
+    assert_eq!(e.stable_code(), "tenant_names_unavailable", "{e:?}");
+    assert_eq!(kept(), Some(last), "after a reload that read no row");
+    drop(release);
+    reload_tenants_on(&a).await.expect("the tenants reload");
+    assert_eq!(kept(), None);
+    let in_force = in_force_on(&db).await.to_string();
+    assert!(!in_force.contains("acme"), "{in_force}");
+}
+
 /// Two names with an open retire, and the row of the first one cannot be read: the reload fails,
 /// nothing in force changes, and both names stay open, also the one that could be read. The next
 /// reload settles both.
