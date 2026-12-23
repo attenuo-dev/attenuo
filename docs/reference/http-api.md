@@ -1594,7 +1594,7 @@ After a prune, `GET /admin/audit/verify` checks the newest anchor's signature, t
 
 ### The key bundle
 
-`GET /admin/encryption/keys`, and `GET /t/{tenant}/admin/encryption/keys` for a tenant (role `viewer`, as for the export of the audit log). It answers one JSON object in format `attenuo-key-bundle-v1`: the tenant's customer-held encryption keys ([ADR-0040](../decisions/0040-customer-held-encryption-keys.md)) as the store holds them. An auditor keeps it beside the exports and opens their sealed entries offline with `attenuo audit verify --open`.
+`GET /admin/encryption/keys`, and `GET /t/{tenant}/admin/encryption/keys` for a tenant (role `viewer`, as for the export of the audit log). It answers one JSON object in format `attenuo-key-bundle-v1`: the tenant's customer-held encryption keys ([ADR-0040](../decisions/0040-customer-held-encryption-keys.md)) as the store holds them. An auditor keeps it beside the exports and opens their sealed entries offline with `attenuo audit verify --open` ([the steps](../concepts/audit-log.md#opening-a-sealed-log-offline)).
 
 | Member | |
 | --- | --- |

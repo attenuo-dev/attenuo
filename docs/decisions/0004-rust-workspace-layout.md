@@ -1,5 +1,5 @@
 ---
-status: accepted (amended 2026-11-05, 2026-11-06, 2026-12-09, 2026-12-13 and 2026-12-22, see [More Information](#more-information))
+status: accepted (amended 2026-11-05, 2026-11-06, 2026-12-09, 2026-12-13, 2026-12-22 and 2026-12-23, see [More Information](#more-information))
 date: 2026-10-22
 decision-makers: [7Mudit]
 consulted: []
@@ -167,3 +167,18 @@ top      attenuo-server  ──► core, token, policy, audit, proxy, kms
 The decision still stands. With plan PR 9 of ADR-0040, the HTTP client for Vault's Transit engine moved from `attenuo-server/src/external_signer/vault.rs` into `attenuo-kms`, beside the `vault` key wrapper that also uses it. The external signer (ADR-0035) stays in the server and uses the client. Two small helpers it needs, whether a URL's host is loopback and the text of an error with its causes, moved with it (`attenuo_kms::net`); the server re-exports them, so there is one copy of each. No edge between the crates changes.
 
 `attenuo-kms` now also depends on `reqwest`, `tokio`, `bytes`, `serde` and `serde_json`, at the versions and with the features the workspace already uses, so no new external crate enters the workspace. A program that wants only the key file and the cache builds the HTTP client too; a feature to leave it out can come when such a program exists.
+
+### Amendment 2026-12-23: the CLI depends on `attenuo-kms` and `attenuo-server`
+
+The decision still stands. With plan PR 8 of ADR-0040, `attenuo audit verify --open` opens sealed entries offline. For that the CLI needs the key wrapper of `attenuo-kms`, as the amendments above expected, and two things of `attenuo-server`: the `[encryption]` section with its checks, and the code that makes a key wrapper from it. They live in the server because the server's config does. Until now the server was a dependency of the CLI's tests only.
+
+- **Why not a copy, or a move.** A second reader of the section could take what the server refuses, or build another key wrapper from the same words. Moving the section to `attenuo-kms` would give that crate a config format; that can still be done, and would remove the edge again.
+- **What it does not change.** The CLI starts no server and opens no store through it. It decides nothing online, and holds a key only while `--open` runs. `attenuo-server` is taken without its default features, so the command does not bring in the OpenTelemetry client. No external crate is new to the workspace.
+- **The cost.** The CLI's build now compiles the server crate, and its binary is larger by what it uses of it.
+
+```text
+top      attenuo-cli     ──► core, token, policy, audit, kms, server
+         attenuo-server  ──► core, token, policy, audit, proxy, kms
+```
+
+The CLI is above the server in this list, so every edge still points downward.

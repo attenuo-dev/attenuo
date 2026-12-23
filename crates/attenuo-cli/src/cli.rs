@@ -1634,6 +1634,26 @@ pub(crate) enum AuditCmd {
         /// were off: no warning.
         #[arg(long, value_name = "N")]
         expect_checkpoint_every: Option<u64>,
+        /// With `--file`: also open every sealed entry of the files, offline, with the keys of
+        /// `--keys` unwrapped by the KEK that `--kms` names, and check each opened record
+        /// against its clear header, keyed tags included. Every other check runs first and as
+        /// strictly as without it; when one fails, no key is asked for. A key must be the one
+        /// its own record in the files names, so give the archive that holds that record too.
+        /// Prints how many entries opened, and why the others did not; never what was in them.
+        /// Exits 1 when a sealed entry did not open in files that verify otherwise.
+        #[arg(long, requires_all = ["keys", "kms"])]
+        open: bool,
+        /// With `--open`: the key bundle of the tenant whose log the files are, from
+        /// `attenuo encryption export-keys`. One of another tenant or of another store is
+        /// refused before any key is asked for.
+        #[arg(long, value_name = "PATH", requires = "open")]
+        keys: Option<std::path::PathBuf>,
+        /// With `--open`: a TOML file with one `[encryption]` section as the server's config
+        /// has it, and nothing else: the key encryption key, reached as you, not as the
+        /// server. On Unix the file must be yours and open to nobody else (mode 0600), or
+        /// root's and at most readable by its group.
+        #[arg(long, value_name = "PATH", requires = "open")]
+        kms: Option<std::path::PathBuf>,
     },
     /// Prune the start of the audit log through a checkpoint, after archiving it. Needs
     /// `[audit.retention] prune = "manual"` on the server.

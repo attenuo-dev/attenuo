@@ -242,6 +242,38 @@ const report = await verifyExport({ path: "audit.jsonl" }, { checkpointPublicKey
 
 Both follow the Rust check rule for rule: a file as the server wrote it gets the same verdict, and an edited one the same `first_bad_seq`, but for the differences named at the end of this paragraph. The verifiers read the default chain unless you name another one with `tenant` or `platform`; the server still refuses `[tenancy] enabled = true`, so for now every log is the default chain. A file that is not an export at all (no header, wrong format, filtered, not JSON) raises `ExportError`. The cross-language tests in `sdk/python/tests/test_integration.py` export from a real server, flip one byte and check that the Rust CLI, Python and TypeScript all name the same `seq`; a second one runs a server with a file sink and the issuer key in the test's hands, rewrites and re-signs the export, deletes a checkpoint, and tampers with the shipped file, and checks that all three report the same mismatches (`seq`, line and reason). All three refuse an export with duplicate object members. Rust refuses the whole file, too, for a member of the wrong type, a whole number written with a fraction or an exponent (`2.0`), and a member name its JSON library keeps for itself; there an SDK reports a break at that seq, or accepts the file when the record still has the same canonical JSON. They also differ on a record in the clear that was hashed and signed with a member of another name, a missing one or one of the wrong type, which no server writes: Rust reports a break or refuses the file, and the SDKs, which hash the record as it appears in the file, do not check its members. TypeScript also refuses integers beyond 2^53 (Python and Rust keep a `u64` seq exact).
 
+### Opening a sealed log offline
+
+A log that is encrypted under a key the customer holds ([ADR-0040](../decisions/0040-customer-held-encryption-keys.md)) can be checked by anyone without that key: the hashes, the links, the checkpoints and the clear headers. That does not show what is sealed in the entries, nor that anything can be opened at all. An auditor who may use the key can check that too, on a machine that has neither the server nor its config. No released server seals entries yet, so there is nothing to open until `[encryption]` can be turned on.
+
+The auditor needs four things:
+
+1. **The files.** The exports and the prune archives (`attenuo audit export`, `attenuo audit prune`). Each data key and each index key is recorded in the log itself when it is taken into use, in the clear (`encryption.dek_created`, `encryption.index_key_created`), so give the archives that hold these records as well. An index key can be older than the oldest entry of an export.
+2. **The issuer's public keys**, from a source the auditor trusts, for `--jwks`.
+3. **The key bundle**, from `attenuo encryption export-keys --out keys.json`: every data key and index key of the tenant, each wrapped under the key encryption key (KEK). Take it after the export, so that it has every key the export names. An operator who may export the log (role `viewer`) may take it.
+4. **The use of the KEK**, in a file of the auditor's own for `--kms`. It holds one `[encryption]` section as the server's config does, with the auditor's own way to the key, and must be readable by nobody else:
+
+```toml
+[encryption]
+backend = "file"
+key_path = "/home/auditor/kek"
+```
+
+Then one command says whether the log is whole and opens:
+
+```sh
+attenuo audit verify --file archive.jsonl --file retained.jsonl --jwks jwks.json \
+    --open --keys keys.json --kms kms.toml
+```
+
+It exits 0 only when the files verify as one log and every sealed entry in them opened. Then each record is the one its clear header describes, keyed tags included. It prints no record: the answer is counts, seqs and key ids.
+
+**The bundle is not evidence.** Nobody signs it. It only brings the wrapped keys. Which key an entry must open under is said by the key's own record in the files, whose commitment the signed checkpoints cover. A bundle with other keys, and commitments made to fit them, opens nothing: the report says `does_not_match`. When the files do not hold the record of a key, its entries count as not opened (`no_key_record`), whatever the bundle says of it.
+
+A key service that does not answer is not a refusal: those entries are `key_service_away`, nothing is known of them, and the command can be run again. The [CLI reference](../reference/cli.md#opening-the-sealed-entries) lists every class and exit code.
+
+**What stays with the auditor.** The bundle and the use of the KEK together open the tenant's whole log, not only the files given. Give the auditor's identity the right to unwrap and nothing else where the key service can say so, and take it back afterwards. A copy of a key file cannot be taken back: with `backend = "file"`, run the command on a host of yours instead of handing the file out.
+
 ## Pruning the oldest entries
 
 By default the log is never pruned. With `[audit.retention] prune = "manual"` ([config](../reference/config.md#auditretention)) the admin can remove the entries `1..=B`, where B is a signed checkpoint old enough (`min_age_seconds`, 90 days by default) that no live run still points into it and that `[audit.sink]` has already delivered ([ADR-0015](../decisions/0015-audit-retention.md), [HTTP API](../reference/http-api.md#audit-retention)):

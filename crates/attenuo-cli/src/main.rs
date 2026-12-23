@@ -30,6 +30,7 @@ mod encryption_cmd;
 mod health;
 mod init_cmd;
 mod jwt;
+mod open_cmd;
 mod operator_cmd;
 mod policy_cmd;
 mod prune_cmd;
@@ -671,8 +672,16 @@ async fn run(cli: Cli) -> Result<Outcome> {
             source_jwks,
             imported_through,
             expect_checkpoint_every,
+            open: _,
+            keys: bundle,
+            kms,
         }) if !file.is_empty() => {
             let chain = AuditChain::of(tenant.as_deref(), platform)?;
+            // clap gives neither without `--open`, and `--open` not without both.
+            let opening = bundle
+                .zip(kms)
+                .map(|(bundle, kms)| open_cmd::Opening::read(&bundle, &kms))
+                .transpose()?;
             let keys = VerifyKeys {
                 jwks: jwks.as_deref(),
                 source: source_jwks.as_deref().zip(imported_through),
@@ -685,6 +694,7 @@ async fn run(cli: Cli) -> Result<Outcome> {
                 FileChecks {
                     allow_unsigned_tail,
                     expect_checkpoint_every,
+                    opening: opening.as_ref(),
                 },
                 &chain,
                 json,
@@ -760,8 +770,16 @@ async fn run(cli: Cli) -> Result<Outcome> {
             tenant,
             platform,
             expect_checkpoint_every,
+            open,
             ..
         }) => {
+            if open {
+                anyhow::bail!(
+                    "--open opens the sealed entries of exported files, with keys you hold the \
+                     KEK of: give the files with --file. Without --file the server verifies its \
+                     own log, and it opens each entry itself before it signs a checkpoint over it"
+                );
+            }
             let chain = AuditChain::of(tenant.as_deref(), platform)?;
             let mut resp = client?
                 .admin_get(&format!("{}/verify", chain.admin_base()))
@@ -2212,23 +2230,29 @@ fn read_export(file: &std::path::Path) -> Result<attenuo_audit::Export> {
 }
 
 /// The options of `audit verify --file` that shape each file's report.
-#[derive(Debug, Clone, Copy)]
-struct FileChecks {
+#[derive(Clone, Copy)]
+struct FileChecks<'a> {
     /// `--allow-unsigned-tail`: for the last file only.
     allow_unsigned_tail: bool,
     /// `--expect-checkpoint-every`.
     expect_checkpoint_every: Option<u64>,
+    /// `--open`, with what `--keys` and `--kms` hold.
+    opening: Option<&'a open_cmd::Opening>,
 }
 
 /// `audit verify --file ...`: check one export, or several as one log, with nothing but the
 /// issuer's JWKS. With one file the report is the file's; with several it is `{ok, files,
 /// links}`, where `links` lists each pair of files that does not link.
+///
+/// With `--open` the sealed entries are opened too, once every check without a key has passed,
+/// and `ok` covers it. Files that fail a check exit 2, as without it; files that pass, with a
+/// sealed entry that did not open, exit 1.
 async fn audit_verify_files(
     client: Result<Client>,
     files: &[std::path::PathBuf],
     given: VerifyKeys<'_>,
     shipped: Option<&std::path::Path>,
-    checks: FileChecks,
+    checks: FileChecks<'_>,
     chain: &AuditChain,
     json: bool,
 ) -> Result<Outcome> {
@@ -2253,6 +2277,11 @@ async fn audit_verify_files(
                 .with_context(|| format!("{}", f.display()))
         })
         .collect::<Result<Vec<_>>>()?;
+    let refs: Vec<&attenuo_audit::Export> = exports.iter().collect();
+    let owner = expected.unwrap_or_else(attenuo_core::TenantId::default_tenant);
+    if let Some(opening) = checks.opening {
+        opening.check(&owner, &refs)?;
+    }
     // With the source's keys, each file's form must end the import where the operator says:
     // the header is not signed, and the source's keys vouch for every seq it puts below its
     // `v2_from_seq`.
@@ -2346,10 +2375,32 @@ async fn audit_verify_files(
         ok &= file_ok;
         reports.push(v);
     }
-    let refs: Vec<&attenuo_audit::Export> = exports.iter().collect();
     let links = attenuo_audit::link_exports(&refs);
     ok &= links.is_empty();
-    if let [v] = reports.as_slice() {
+    // Only files that verify say which keys to trust, so no key is asked for before.
+    let verified = ok;
+    let opened = match checks.opening {
+        Some(opening) if verified => Some(opening.run(&owner, &refs)?),
+        _ => None,
+    };
+    let open_lines = checks
+        .opening
+        .map_or_else(Vec::new, |_| open_cmd::report_lines(opened.as_ref()));
+    let open_json = checks
+        .opening
+        .map(|_| open_cmd::report_json(opened.as_ref()))
+        .transpose()?;
+    ok &= opened.as_ref().is_none_or(|o| o.ok);
+    let outcome = match (verified, ok) {
+        (false, _) => Outcome::No,
+        (true, true) => Outcome::Ok,
+        (true, false) => Outcome::Exit(1),
+    };
+    if let [v] = reports.as_mut_slice() {
+        if let Some(open) = open_json {
+            v["ok"] = json!(v["ok"] == true && ok);
+            v["open"] = open;
+        }
         if json {
             print_json(v)?;
         } else {
@@ -2361,8 +2412,11 @@ async fn audit_verify_files(
             for l in &links {
                 outln!("why: {}", render::escape_controls(&l.reason))?;
             }
+            for line in &open_lines {
+                outln!("{line}")?;
+            }
         }
-        return Ok(if ok { Outcome::Ok } else { Outcome::No });
+        return Ok(outcome);
     }
     let name = |i: usize| files[i].display().to_string();
     // Where the set starts: at genesis, right after a prune whose earlier files are not given,
@@ -2395,7 +2449,7 @@ async fn audit_verify_files(
                 })
             })
             .collect();
-        print_json(&json!({
+        let mut whole = json!({
             "ok": ok,
             "chain": head["chain"],
             "from_genesis": start == "genesis",
@@ -2404,7 +2458,11 @@ async fn audit_verify_files(
             "last_seq": reports.last().map_or(Value::Null, |v| v["last_seq"].clone()),
             "files": files_json,
             "links": links_json,
-        }))?;
+        });
+        if let Some(open) = open_json {
+            whole["open"] = open;
+        }
+        print_json(&whole)?;
     } else {
         let names: Vec<String> = (0..files.len()).map(name).collect();
         for line in files_report_lines(&reports, &names, &links) {
@@ -2412,7 +2470,7 @@ async fn audit_verify_files(
         }
         let first = head["first_seq"].as_u64();
         let last = reports.last().and_then(|v| v["last_seq"].as_u64());
-        if let (true, Some(f), Some(l)) = (ok, first, last) {
+        if let (true, Some(f), Some(l)) = (verified, first, last) {
             let from = match start {
                 "genesis" => "from genesis".to_string(),
                 "anchor" => format!(
@@ -2429,6 +2487,9 @@ async fn audit_verify_files(
                 reports.len()
             )?;
         }
+        for line in &open_lines {
+            outln!("{line}")?;
+        }
         outln!(
             "{}",
             if ok {
@@ -2438,7 +2499,7 @@ async fn audit_verify_files(
             }
         )?;
     }
-    Ok(if ok { Outcome::Ok } else { Outcome::No })
+    Ok(outcome)
 }
 
 /// The text of each file's verification under its name, then what does not link, for a set

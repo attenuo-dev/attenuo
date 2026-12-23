@@ -26,6 +26,10 @@ attenuo-core = { workspace = true }
 attenuo-token = { workspace = true }
 attenuo-audit = { workspace = true }
 attenuo-policy = { workspace = true }
+# `audit verify --open`: the `[encryption]` section and the KEK it names, as the server reads
+# and builds them (ADR-0040, ADR-0004). No server code runs in the CLI.
+attenuo-kms = { workspace = true }
+attenuo-server = { workspace = true }
 anyhow = { workspace = true }
 # The HTTP side of `stdio-bridge`; already in the workspace through the server and the proxy.
 axum = { workspace = true }
@@ -34,10 +38,12 @@ clap = { workspace = true, features = ["env"] }
 hex = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
+toml = { workspace = true }
 # `--tls-ca-cert`, `--tls-client-cert`, `--tls-client-key`: reading the PEM sections (to check
 # each file before any request, without showing a parser message) and zeroing the CLI's own
 # buffers for the key.
@@ -56,7 +62,7 @@ attenuo-audit = { workspace = true, features = ["testing"] }
 # `audit compact` tests change a file's schema version directly.
 rusqlite = { workspace = true }
 attenuo-core = { workspace = true }
-attenuo-server = { path = "../attenuo-server" }
+attenuo-server = { workspace = true, features = ["otel"] }
 attenuo-proxy = { workspace = true, features = ["testing"] }
 # The TLS tests (`tests/tls_options.rs`, the unit tests of `tls.rs`) make a CA, server and
 # client certificates and serve TLS, with the server tests' helpers (`tests/common/tls.rs` of

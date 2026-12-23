@@ -29,7 +29,7 @@ The MCP upstream a subcommand talks to (`call`, `tools`, `authzen eval`, `policy
 | Status | Meaning |
 | --- | --- |
 | 0 | Success; for a command that asks a question (`call`, `tools`, `token inspect --verify`, `policy evaluate`, `authzen eval`, `policy test`, `policy lint`, `policy check`, `audit verify`, `approval verify`), the answer was yes; for `audit prune`, the prune committed (or was already committed with that archive), or the dry run printed its plan; for `audit compact`, the file was compacted, or the dry run passed its checks; for `store import`, the copy committed, or the dry run passed. |
-| 1 | An error: the server could not be reached or answered with an error, a file could not be read, a test file could not be run, or the command line could not be parsed (unknown flag, missing argument). The message goes to stderr as `error: ...`; for a command line, it is clap's usage message. `--help` and `--version` exit 0. `health` exits 1, not 2, when the server answers but is not healthy or ready. |
+| 1 | An error: the server could not be reached or answered with an error, a file could not be read, a test file could not be run, or the command line could not be parsed (unknown flag, missing argument). The message goes to stderr as `error: ...`; for a command line, it is clap's usage message. `--help` and `--version` exit 0. `health` exits 1, not 2, when the server answers but is not healthy or ready. `audit verify --file --open` exits 1, not 2, when the files verify and a sealed entry in them did not open. |
 | 2 | The answer was no: a denial or `APPROVAL REQUIRED`, a JSON-RPC error from `tools`, a token that fails `--verify`, a failed test case, policy errors, a broken audit chain or invalid checkpoint, audit files that do not link, an invalid approval token; for `budget refund`, nothing to refund; for `audit prune`, a refusal, nothing to prune, an archive that does not verify or does not fit the log, or a committed prune whose anchor does not match the archive; for `audit compact`, a refusal (the file was not changed); for `store import`, a refusal (nothing was written to the schema). |
 | 3, 4 | `budget refund`: already refunded (3), charge pruned (4) (see [`budget refund`](#budget-refund-id---reason-text)). `audit compact`: 3 when `VACUUM` rewrote the file and the check after it failed or could not run; restore the backup (see [`audit compact`](#audit-compact---db-path)). `store import`: 3 when the copy failed after the schema was marked; run it again; 4 when the copy's commit was not confirmed (see [`store import`](#store-import)). |
 
@@ -596,6 +596,42 @@ For a tenant's or the platform chain the report names the chain and its form: a 
 
 The tenant and platform chains exist only with `[tenancy]` on, which a server of this release refuses at start; the flags are here so that the exports a later release writes can be checked by this one.
 
+#### Opening the sealed entries
+
+With `--file`, `--open --keys <bundle> --kms <file>` also opens every sealed entry of the files and checks what is in it. Nothing of what was opened is printed or written. No server is asked: the KEK is the one the `--kms` file names, used as you. [Opening a sealed log offline](../concepts/audit-log.md#opening-a-sealed-log-offline) has the steps from the bundle to the verdict. No released server seals entries yet.
+
+```sh
+attenuo audit verify --file archive.jsonl --file retained.jsonl --jwks jwks.json \
+    --open --keys keys.json --kms kms.toml
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--open` | Open the sealed entries of the files. Needs `--file`, `--keys` and `--kms`. Without `--file` it is refused: the server opens each of its own entries before it signs a checkpoint over it. |
+| `--keys <PATH>` | The key bundle of the tenant whose log the files are, from [`encryption export-keys`](#encryption-export-keys). A bundle of another tenant, and one that has none of the data keys the files name, is an error (exit 1) before any key is asked for. Only with `--open`. |
+| `--kms <PATH>` | A TOML file with one `[encryption]` section, as [the server's config](config.md#encryption) has it, and nothing else. On Unix it must be owned by you and open to nobody else (mode `0600` or `0400`), or owned by root and at most readable by its group: it says where the keys are unwrapped. This version unwraps with `backend = "file"` only. Only with `--open`. |
+
+Every check without a key runs first and is as strict as without `--open`. When one fails, the command exits 2 and asks for no key. Then, for each sealed entry, the key it names must be the one its own record **in the files** names, and the record in the envelope must be the one the clear header describes, keyed tags included. Each key is asked for once, one call takes 10 seconds at most and all of them together 30 minutes. The text ends with `opened: N of M sealed entries open under their keys and match their clear headers`, and one line `NOT opened: ...` for each cause:
+
+| Class (`--json`) | Meaning | What to do |
+| --- | --- | --- |
+| `not_in_bundle` | The bundle has no row of the key. | Export the keys again: a bundle holds the keys of the time it was made. |
+| `no_key_record` | No file given holds the audit record of the key (`encryption.dek_created`, `encryption.index_key_created`), so nothing signed says which key it must be. | Give the archive that holds it too. |
+| `kek_refused` | The KEK of `--kms` does not unwrap the key. | Use the KEK the tenant's keys are wrapped with. |
+| `key_service_away` | The key service did not answer or refused your credential, or the time was used up. Nothing is known of these entries, and no further key was asked for. | Run the command again. |
+| `does_not_match` | The key, its commitment or its purpose in the bundle is not what the audit log recorded. | Do not trust the bundle: take a new one from the server. If it stays, the store's key row was changed. |
+| `does_not_open` | The key is the recorded one, and the entry does not open under it, or does not hold the record its header describes. | The server signed an entry that it could not have opened. Treat it as damage. |
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | The files verify, and every sealed entry opened (or none is sealed). |
+| 1 | The files verify, and a sealed entry did not open; `ok` is `false`. Also any error, such as the wrong bundle or a `--kms` file that cannot be used: the message on stderr says which, and there is no report. |
+| 2 | The files do not verify, as without `--open`. |
+
+With `--json` the report, of one file or of several, gains a member `open`: `{ok, sealed_entries, opened, not_opened, keys_asked}`, where each item of `not_opened` is `{class, entries, first_seq, first_key}`. The top-level `ok` covers it. When the files do not verify it is `{"ok": false, "skipped": "..."}`.
+
+#### An export that passes without `--allow-unsigned-tail`
+
 To get an export that passes without the flag, sign the head first (`GET /admin/audit/checkpoint`) and export up to it, or export up to an existing checkpoint with `audit export --to`.
 
 ### `audit export`
@@ -912,7 +948,7 @@ A refusal is `{"ok": false, "refused": {"code": "...", "detail": "..."}}`. A com
 
 ### `encryption export-keys`
 
-Write a tenant's encryption keys, each wrapped under its key encryption key (KEK), to a new file: the [key bundle](http-api.md#the-key-bundle) an auditor keeps beside the exports. Needs the admin token (role `viewer`).
+Write a tenant's encryption keys, each wrapped under its key encryption key (KEK), to a new file: the [key bundle](http-api.md#the-key-bundle) an auditor gives to [`audit verify --open`](#opening-the-sealed-entries). Needs the admin token (role `viewer`).
 
 ```sh
 attenuo encryption export-keys --out keys.json
@@ -924,7 +960,7 @@ attenuo encryption export-keys --out acme-keys.json --tenant acme
 | `--out <PATH>` | Required. The file to write, with mode `0600` on Unix. It must not exist: a bundle belongs to the exports made with it, so an earlier one is never replaced. |
 | `--tenant <NAME>` | The keys of this tenant (`GET /t/<tenant>/admin/encryption/keys`, with a token of the tenant's operators), not the default tenant's. |
 
-No key is in the file in the clear, and without the use of the KEK it opens nothing. Keep it as you keep the exports: with the KEK it opens the tenant's whole log. The command reads the answer strictly, and writes nothing when it is not a bundle of the tenant asked for. It prints how many keys the file holds; `--json` prints `{path, tenant, exported_at, keys}`.
+No key is in the file in the clear, and without the use of the KEK it opens nothing. Keep it as you keep the exports: with the KEK it opens the tenant's whole log. The command reads the answer as strictly as `audit verify --open` does, and writes nothing when it is not a bundle of the tenant asked for. It prints how many keys the file holds; `--json` prints `{path, tenant, exported_at, keys}`.
 
 A tenant without encryption keys has no bundle: the command prints the server's 404 `no_encryption_keys` and exits 1. That is every tenant of a released server, since `[encryption]` is refused at start. There is no form for the platform chain yet.
 
