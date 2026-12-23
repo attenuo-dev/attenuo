@@ -60,9 +60,12 @@
 //! - A tag column is clear only when its carrier is. A tag is checked against the value the
 //!   carrier opens to, made again under the index key the carrier names.
 //!
-//! With no sealer, `approvals.arguments` is told apart by its row's `call_hash`: the server
-//! computes that column, so a hash beside it means the arguments are clear, whatever they look
-//! like. They are the one cell whose whole text a caller chooses.
+//! `approvals.arguments` is the one cell whose whole text a caller chooses, so its form says
+//! nothing. With no sealer, and with one while the tenant's values are not all sealed yet, it is
+//! told apart by its row's `call_hash`: a value there that does not have the form of a tag means the
+//! arguments are clear, whatever they look like, also a whole envelope. The server computes that
+//! column, and clear rows are read in that time anyway, so whoever writes the table gains
+//! nothing by it. Once every value is sealed the rules above hold for this cell too.
 //!
 //! [`ValueWriter`] refuses to store any other clear value that these rules would refuse to
 //! read, so a value that looks like an envelope fails its own write and not a later read.
@@ -935,9 +938,10 @@ impl<'a> ValueReader<'a> {
     /// a store or chain fault.
     pub fn approval(&self, id: &str, cells: &ApprovalCells) -> Result<ApprovalContent, AuditError> {
         let stored = cells.arguments.as_bytes();
-        let opened = if self.sealer.is_none() {
-            // The row's hash says what the arguments are; a tag there means they are sealed.
-            clear_beside_clear(&CALL_HASH, &cells.call_hash)?;
+        // The row's hash says what the arguments are, while clear rows are read: a tag there
+        // means that they are sealed, and a hash that they are clear, whatever they look like.
+        let by_hash = self.sealer.is_none() || (!self.values_sealed && !is_tag(&cells.call_hash));
+        let opened = if by_hash {
             Opened::Clear(stored)
         } else {
             self.open(&ARGUMENTS, id, stored)?
