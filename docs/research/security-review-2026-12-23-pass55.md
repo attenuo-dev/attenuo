@@ -25,7 +25,7 @@ Two independent readings of the code; the readers ran nothing. The first found S
 |---|---|---|---|---|
 | SR-661 | Medium | agents reload | The limit did not cover the CA and CRL files that the lists name | Fixed: 20 seconds |
 | SR-662 | Low | tests | The test with tenancy on did not test the limit | Fixed |
-| SR-663 | Low | keys reload | The count of reads under way did not tell one `[issuer.vault]` file from another | Fixed: it goes by the names in the file |
+| SR-663 | Low | keys reload | The count of reads under way did not tell one `[issuer.vault]` file from another | Fixed: it goes by the text of the config file |
 | SR-664 | Low | tests | The tests' short limit also covered reloads that must succeed | Fixed |
 | SR-665 | Info | docs | The API reference did not name the limit | Fixed |
 | SR-666 | Info | logs | A connection to Vault that comes after the reload was refused still logs that Vault holds the key | Accepted: the keys in force do not change |
