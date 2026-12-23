@@ -32,10 +32,21 @@ const MODULE: &str = "/usr/lib/softhsm/libsofthsm2.so";
 const TOKEN: &str = "attenuo-test";
 const KEY: &str = "issuer";
 
-/// Write the Ed25519 key of the PKCS#8 file `$1` to `$2` without its public half.
+/// The deploying guide's commands that make a key's DER, its `kid` and its public file from the
+/// hex of its `EC_POINT` in `$HEX`.
+const KID: &str = r#"
+printf '302a300506032b6570032100%s' "$HEX" | tr a-f A-F | basenc -d --base16 > issuer-2026.der
+openssl dgst -sha256 -binary issuer-2026.der | head -c 16 | base64 | tr '+/' '-_' | tr -d '='
+openssl pkey -pubin -inform DER -in issuer-2026.der -out issuer-2026.pub
+"#;
+
+/// The guide's commands that write a key file the server made, `issuer.pem`, without its
+/// public half, for the tools that do not read it otherwise.
 const CONVERT: &str = r#"
-(printf '\060\056\002\001\000\060\005\006\003\053\145\160'
- sed '/^-/d' "$1" | base64 -d | tail -c +13 | head -c 36) | openssl pkey -inform DER -out "$2"
+umask 077
+{ printf '302E020100300506032B6570' | basenc -d --base16
+  sed '/^-/d' issuer.pem | base64 -d | tail -c +13 | head -c 36
+} | openssl pkey -inform DER -out issuer-v1.pem
 "#;
 
 fn random() -> String {
@@ -148,6 +159,28 @@ impl Hsm {
             .args(["--label", label, "--id", id, "--key-type"])
             .args(kind);
         succeeded(make.output().unwrap());
+    }
+
+    /// The hex of the public key `id`, as an operator reads it from the token.
+    fn point(&self, id: &str) -> String {
+        let mut list = self.tool("pkcs11-tool");
+        list.args(["--module", MODULE, "--token-label", TOKEN, "--list-objects"])
+            .args(["--type", "pubkey", "--id", id]);
+        let text = succeeded(list.output().unwrap());
+        let point = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("EC_POINT:"));
+        let point = point
+            .unwrap_or_else(|| panic!("no EC_POINT: {text}"))
+            .trim();
+        point.strip_prefix("0420").unwrap_or(point).to_owned()
+    }
+
+    /// Run commands of the guide here, with `$HEX`; what they print.
+    fn shell(&self, commands: &str, hex: &str) -> String {
+        let mut sh = Command::new("sh");
+        sh.arg("-ec").arg(commands).env("HEX", hex);
+        succeeded(sh.current_dir(self.dir.path()).output().unwrap())
     }
 
     /// The module as installed.
@@ -388,6 +421,32 @@ impl Server {
     }
 }
 
+/// The commands above are the deploying guide's, and its known answer is right.
+#[test]
+fn the_guides_commands_are_the_ones_tested() {
+    let guide = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/guides/deploying.md"
+    );
+    let guide = std::fs::read_to_string(guide).unwrap();
+    let lines = |text: &str| -> Vec<String> {
+        text.lines()
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty())
+            .collect()
+    };
+    let of_guide = lines(&guide).join("\n");
+    for commands in [KID, CONVERT] {
+        let commands = lines(commands).join("\n");
+        assert!(of_guide.contains(&commands), "not in the guide: {commands}");
+    }
+    // The public key of the first test vector of RFC 8032.
+    let key = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    let raw: [u8; 32] = hex::decode(key).unwrap().try_into().unwrap();
+    let kid = attenuo_token::Issuer::public_key_id(raw);
+    assert!(guide.contains(&format!("`HEX=\"{key}\"`")) && guide.contains(&format!("`{kid}`")));
+}
+
 /// Tokens and checkpoints from the HSM's key, forty requests at once on four sessions, and an
 /// end of the process with the module loaded. Nothing printed holds the PIN.
 #[tokio::test]
@@ -453,17 +512,23 @@ async fn a_reload_rotates_the_key_and_refuses_another_module() {
     assert!(text.contains("restart the server"), "{text}");
     assert_eq!(server.verify(&server.token().await).await, first);
 
-    let raw = server.keys().await.remove(0).1;
-    let spki = [&hex::decode("302a300506032b6570032100").unwrap()[..], &raw].concat();
-    let body = base64::engine::general_purpose::STANDARD.encode(spki);
-    let pem = format!("-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----\n");
-    std::fs::write(hsm.path("first.pub"), pem).unwrap();
+    // As the guide says: the new key is published while the old one signs.
+    let public_file = |id: &str, kid: &str, name: &str| {
+        assert_eq!(hsm.shell(KID, &hsm.point(id)).trim(), kid);
+        std::fs::rename(hsm.path("issuer-2026.pub"), hsm.path(name)).unwrap();
+        format!("previous_key_paths = [\"{}\"]", hsm.path(name).display())
+    };
+    hsm.configure(&Opts {
+        issuer: public_file("02", &next, "next.pub"),
+        ..hsm.opts(vec![first.clone()])
+    });
+    let (status, v) = reload().await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(server.verify(&server.token().await).await, first);
+    assert_eq!(server.keys().await.len(), 2);
     let rotated = Opts {
         key: "next",
-        issuer: format!(
-            "previous_key_paths = [\"{}\"]",
-            hsm.path("first.pub").display()
-        ),
+        issuer: public_file("01", &first, "first.pub"),
         ..hsm.opts(vec![next.clone()])
     };
     hsm.configure(&rotated);
@@ -508,21 +573,13 @@ async fn a_key_moved_from_a_file_keeps_its_kid() {
     let kid = server.verify(&old).await;
     server.stop();
 
-    // As the deploying guide does it: the server writes a form of PKCS#8 that holds the public
-    // key too, which OpenSSL 3.0, and so `softhsm2-util`, does not read.
-    let plain = hsm.path("issuer-v1.pem");
-    let mut convert = Command::new("sh");
-    convert
-        .arg("-c")
-        .arg(CONVERT)
-        .arg("sh")
-        .arg(&file)
-        .arg(&plain);
-    succeeded(convert.output().unwrap());
+    // As the guide does it: the server writes a form of PKCS#8 that holds the public key too,
+    // which OpenSSL 3.0, and so `softhsm2-util`, does not read.
+    hsm.shell(CONVERT, "");
     let mut import = hsm.tool("softhsm2-util");
     import
         .arg("--import")
-        .arg(&plain)
+        .arg(hsm.path("issuer-v1.pem"))
         .args(["--token", TOKEN, "--label", KEY, "--id", "07"])
         .args(["--pin", &hsm.pin]);
     succeeded(import.output().unwrap());
