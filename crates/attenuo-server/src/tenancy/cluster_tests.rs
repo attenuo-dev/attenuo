@@ -5308,7 +5308,24 @@ async fn a_standby_checks_the_digests_in_force_with_the_platform_key_of_its_file
     assert_eq!(report["drift"], json!([]), "{report}");
 
     // The platform key's files do not answer: whether the record verifies is not known.
-    let tenancy = Arc::clone(b.state().tenancy().unwrap());
+    // Once they answer, the route verifies the record as the report does, and the `[issuer]`
+    // key files do not matter for it.
+    late_platform_key_files(&db, &b).await;
+    let _held = hold(b.state(), "cluster report: keys");
+    let reads = &b.state().reload_reads;
+    reads.set_limit("cluster report: keys", Duration::from_millis(100));
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["in_force"]["verified"], true, "{body}");
+    assert_eq!(body["drift"], json!([]), "{body}");
+    let report = ends(db.report_of(&b)).await;
+    assert_eq!(report["in_force_verified"], true, "{report}");
+}
+
+/// While the platform key's files of the standby `node` do not answer, its report and its
+/// route do not know whether the record of the digests in force verifies, and name no drift.
+/// Then they answer again.
+async fn late_platform_key_files(db: &Db, node: &Node) {
+    let tenancy = Arc::clone(node.state().tenancy().unwrap());
     *tenancy.report_key_reads_deadline.lock().unwrap() = Some(Duration::from_millis(200));
     let (release, released) = std::sync::mpsc::channel::<()>();
     let released = std::sync::Mutex::new(released);
@@ -5318,16 +5335,14 @@ async fn a_standby_checks_the_digests_in_force_with_the_platform_key_of_its_file
         }
     });
     *tenancy.before_report_key_read.lock().unwrap() = Some(hook);
-    let report = ends(db.report_of(&b)).await;
+    let report = ends(db.report_of(node)).await;
     assert_eq!(report["in_force_verified"], Value::Null, "{report}");
     assert_eq!(report["drift"], json!([]), "{report}");
     let unread = &report["files"]["unread"];
     assert!(unread["platform-keys"].is_object(), "{report}");
-    let body = ends(route_of(&b)).await;
+    let body = ends(route_of(node)).await;
     assert_eq!(body["in_force"]["verified"], Value::Null, "{body}");
     assert_eq!(body["drift"], json!([]), "{body}");
-    // Once they answer, the route verifies the record as the report does, and the `[issuer]`
-    // key files do not matter for it.
     drop(release);
     let deadline = Instant::now() + Duration::from_secs(30);
     while !tenancy.report_key_reads.lock().unwrap().is_empty() {
@@ -5335,14 +5350,6 @@ async fn a_standby_checks_the_digests_in_force_with_the_platform_key_of_its_file
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     *tenancy.report_key_reads_deadline.lock().unwrap() = None;
-    let _held = hold(b.state(), "cluster report: keys");
-    let reads = &b.state().reload_reads;
-    reads.set_limit("cluster report: keys", Duration::from_millis(100));
-    let body = ends(route_of(&b)).await;
-    assert_eq!(body["in_force"]["verified"], true, "{body}");
-    assert_eq!(body["drift"], json!([]), "{body}");
-    let report = ends(db.report_of(&b)).await;
-    assert_eq!(report["in_force_verified"], true, "{report}");
 }
 
 /// The platform key's files with a rotation made on `node`'s shared keys directory: the
@@ -6982,6 +6989,16 @@ async fn reports(db: &Db, node: &Node, what: &str, verified: Value, drift: &[&st
     assert_eq!(body["drift"], json!(drift), "{what}: {body}");
 }
 
+/// The sets of a node with tenancy on and the tenant `acme` that differ from what a leader
+/// without tenancy recorded with the same files.
+const NEW_WITH_TENANCY: [&str; 5] = [
+    "operators",
+    "guard",
+    "platform-keys",
+    "tenant:acme",
+    "tenant-keys:acme",
+];
+
 /// A cluster that served without tenancy, its store marked by the command: the leader `a`,
 /// which finished turning tenancy on, and the standby `b`, which started before that and
 /// reported before it too.
@@ -6999,14 +7016,7 @@ async fn enabled_under_a_standby(db: &Db) -> (Node, Node) {
     // marker names: it verifies, and only the sets a server without tenancy has not differ.
     assert_eq!(tenancy_of(&b), "pending");
     // (its operators have no scope).
-    let new = [
-        "operators",
-        "guard",
-        "platform-keys",
-        "tenant:acme",
-        "tenant-keys:acme",
-    ];
-    reports(db, &b, "pending", json!(true), &new).await;
+    reports(db, &b, "pending", json!(true), &NEW_WITH_TENANCY).await;
     // `a` gives the lease up until its files are accepted: `b` does not take it meanwhile.
     b.state().leadership.pause_ticks(true);
     first_lead_with_tenancy(&a, 2).await;
@@ -7039,6 +7049,15 @@ async fn a_standby_started_before_the_enable_finished_shows_no_false_drift() {
     reports(&db, &b, "another file", json!(true), &["tenant:acme"]).await;
     assert_eq!(drift_gauges(&b), ["tenants"]);
     db.write_tenant("acme", "display_name = \"Acme\"\n");
+    // The leader rotates the platform key: the standby's files have the new one too.
+    let kid = rotate_platform_key(&db, &a, 1);
+    let body = reload_platform_keys_on(&a).await.expect("reloaded");
+    assert_eq!(body["changed"], true, "{body}");
+    reload_tenants_on(&a).await.expect("reloaded");
+    assert_eq!(newest_in_force(&db).await.kid, kid);
+    reports(&db, &b, "after a rotation", json!(true), &[]).await;
+    late_platform_key_files(&db, &b).await;
+    reports(&db, &b, "the files answer again", json!(true), &[]).await;
     // What the reports read is in force nowhere.
     let chain = b.state().platform_chain();
     assert!(!chain.is_enabled());
@@ -7103,6 +7122,48 @@ async fn a_standby_with_another_platform_key_still_shows_every_set_as_drift() {
     assert_eq!(b.tick().await, Role::Leader { epoch: 3 });
     assert_eq!(b.ready().await, None);
     b.refused_to_lead_for("platform_key_mismatch");
+}
+
+/// A store that waits for its first leader with tenancy: the `[issuer]` keys vouch for the one
+/// record the marker names, in a node's report as in its takeover. An older record that they
+/// signed is refused by both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_a_pending_store_a_report_counts_only_the_record_the_marker_names() {
+    let test = "on_a_pending_store_a_report_counts_only_the_record_the_marker_names";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    db.write_tenant("acme", "display_name = \"Acme\"\n");
+    let older = db.start_as("older", "", false, false).await.unwrap();
+    assert_eq!(older.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(older.ready().await, Some(1));
+    let first = newest_in_force(&db).await;
+    record_with_the_issuer_key(&db, &older).await;
+    let marked = newest_in_force(&db).await;
+    assert!(marked.seq > first.seq);
+    drop(older);
+    db.run_out();
+    db.enable_now().await;
+    let b = db.start_with("b", "", false).await.expect("b starts");
+    reports(&db, &b, "its record", json!(true), &NEW_WITH_TENANCY).await;
+    db.admin
+        .execute_batch(&format!(
+            "SET session_replication_role = replica; \
+             DELETE FROM cluster_in_force WHERE epoch = {} AND seq = {}; \
+             SET session_replication_role = origin",
+            marked.epoch, marked.seq
+        ))
+        .unwrap();
+    assert_eq!(newest_in_force(&db).await.seq, first.seq);
+    let report = db.report_of(&b).await;
+    assert_eq!(report["in_force_verified"], json!(false), "{report}");
+    let every: Vec<String> = serde_json::from_value(report["drift"].clone()).unwrap();
+    assert!(every.iter().any(|s| s == "agents"), "{report}");
+    let every: Vec<&str> = every.iter().map(String::as_str).collect();
+    reports(&db, &b, "an older record", json!(false), &every).await;
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.ready().await, None);
+    b.refused_to_lead_for("cluster_digest");
 }
 
 /// The same standby when the store's tenancy state cannot be told. Not read in time, or the
