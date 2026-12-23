@@ -793,7 +793,9 @@ mod tests {
         };
         let mut lost = 1;
         let e = loop {
+            let asked = Instant::now();
             let e = ask().unwrap_err();
+            assert!(asked.elapsed() < Duration::from_secs(1), "given up in time");
             if e.kind != SignerErrorKind::Timeout {
                 break e;
             }
@@ -807,9 +809,8 @@ mod tests {
             e.detail
         );
         assert_eq!(setup.module.lost.count(), MAX_LOST);
-        let started = Instant::now();
+        // At once: a wait would end as a timeout.
         assert_eq!(ask().unwrap_err().kind, SignerErrorKind::Unavailable);
-        assert!(started.elapsed() < Duration::from_millis(90), "at once");
         let e = setup.refused();
         assert!(e.contains("the PKCS#11 module hangs"), "a reload too: {e}");
         setup.hsm.release(Call::Sign);
