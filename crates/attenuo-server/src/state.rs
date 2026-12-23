@@ -462,6 +462,9 @@ impl AppState {
         storage: Storage,
         accept_tenancy: bool,
     ) -> anyhow::Result<Self> {
+        // The tenants' keys go on their chains here, one tenant after another: one pass.
+        let pass = attenuo_audit::KeyPass::default();
+        let _pass = pass.enter();
         // `[tenancy] enabled = true` is refused until a later release turns tenancy on
         // (ADR-0039, plan PR 13): nothing half built is reachable from a config.
         if let Some(t) = &config.tenancy {
@@ -1106,6 +1109,7 @@ impl AppState {
                 let mut keyring = tenancy.keyring_for(
                     &crate::tenancy::key_reload::platform_kids(&self),
                     &self.metrics,
+                    &none,
                     &none,
                     &tenants,
                     read,
@@ -2004,6 +2008,7 @@ impl TenancyAtStart {
         let mut keyring = self.tenancy.keyring_for(
             &platform,
             &self.metrics,
+            &none,
             &none,
             &self
                 .tenants
@@ -3422,6 +3427,13 @@ fn open_postgres(
         .with_checkpointing(signer, cfg.checkpoint_every)
         .with_checkpoint_hook(count)
         .with_anchor_hook(ship_anchor);
+    // With tenancy on, the steps that decide whether a tenant has keys have a connection of
+    // their own, which no tenant's load takes, the default tenant's neither.
+    if at_start.is_some() {
+        audit = audit
+            .with_platform_connection()
+            .context("[store] pool_size")?;
+    }
     // The prune login deletes pruned rows and marks anchors shipped: only the prune role may
     // (plan PR 6, note 14).
     if let Some(prune) = checks.as_ref().and_then(|c| c.prune.as_ref()) {

@@ -253,6 +253,7 @@ macro_rules! with_cases {
             chain_keys_no_key_serves_two_chains => cases::chain_keys::no_key_serves_two_chains, [SignedLog];
             chain_keys_a_tenant_chain_refuses_a_key_of_another_tenant_chain => cases::chain_keys::a_tenant_chain_refuses_a_key_of_another_tenant_chain, [];
             chain_keys_the_store_refuses_a_key_shared_with_its_own_chain => cases::chain_keys::the_store_refuses_a_key_shared_with_its_own_chain, [SignedLog];
+            chain_keys_a_prune_deletes_nothing_under_an_anchor_no_key_verifies => cases::chain_keys::a_prune_deletes_nothing_under_an_anchor_no_key_verifies, [SignedLog];
             chains_a_tenants_reads_never_yield_another_chains_row => cases::chains::a_tenants_reads_never_yield_another_chains_row, [];
             chains_a_tenants_reads_never_yield_a_platform_row => cases::chains::a_tenants_reads_never_yield_a_platform_row, [];
             chains_a_tenants_reads_start_at_its_anchor => cases::chains::a_tenants_reads_start_at_its_anchor, [SignedLog];

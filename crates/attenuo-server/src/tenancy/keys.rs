@@ -223,6 +223,11 @@ impl Unjudged {
         }
     }
 
+    /// The text shown.
+    pub(crate) fn shown(&self) -> &str {
+        &self.shown
+    }
+
     /// The cluster digest of the keys held, when keys were read.
     pub(crate) fn read_digest(&self) -> Option<&str> {
         self.read.as_deref()
@@ -1400,8 +1405,10 @@ pub(crate) fn first_loads(
 /// ([`reload_tenant_keys`](crate::tenancy::key_reload::reload_tenant_keys)) changes the keys of
 /// a tenant that has them. An enabled tenant with no entry (added, or enabled again), or whose
 /// entry holds no keys, gets the keys `read` holds for it, read with no lock held before
-/// ([`first_loads`]). One `read` does not hold keeps its entry as it is, with no keys and why
-/// (it was held since the reads began), or, with no entry, fails closed. A tenant that is disabled, never
+/// ([`first_loads`]), and only while its entry in `old` is the one in `seen`, the keyring those
+/// reads began from: an entry put in force since (the tenant was held for another cause) stays,
+/// with no keys and why. So does the entry of one `read` does not hold; one with no entry that
+/// `read` does not hold fails closed. A tenant that is disabled, never
 /// loaded, or gone from `tenants` has no entry. The new keys are checked against the platform's
 /// keys (`platform_kids`), then every `kid` two tenants claim is settled by [`settle`], the
 /// kept entries among the claimants: the same rule as at a start, which has no entry to keep.
@@ -1409,6 +1416,7 @@ pub(crate) fn first_loads(
 pub(crate) fn next_keyring(
     platform_kids: &BTreeSet<String>,
     metrics: &Metrics,
+    seen: &Keyring,
     old: &Keyring,
     tenants: &crate::tenancy::Tenants,
     mut read: BTreeMap<String, KeyRead>,
@@ -1420,9 +1428,12 @@ pub(crate) fn next_keyring(
             continue;
         }
         let kept = old.get(name);
-        // Also one with no keys whose key this pass did not read: it was held while the keys
-        // of the others were read, and what holds it stands.
-        if let Some(kept) = kept.filter(|k| k.keys().is_ok() || !read.contains_key(name)) {
+        // Also one with no keys whose key this pass did not read, or whose entry is not the one
+        // the reads began from: it was held since, and what holds it stands.
+        let read_from = |k: &Arc<TenantKeys>| {
+            read.contains_key(name) && seen.get(name).is_some_and(|s| Arc::ptr_eq(s, k))
+        };
+        if let Some(kept) = kept.filter(|k| k.keys().is_ok() || !read_from(k)) {
             next.insert(name.clone(), Arc::clone(kept));
             continue;
         }

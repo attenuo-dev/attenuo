@@ -884,6 +884,14 @@ impl TenancySection {
                  with /t/<tenant> after it"
             );
         }
+        let least = attenuo_audit::chain_share::smallest_pool(true);
+        if platform.store.is_postgres() && platform.store.pool_size < least {
+            anyhow::bail!(
+                "[store] pool_size must be at least {least} when tenancy is on, not {}: one \
+                 connection is kept for the platform's own work on the tenants' chains",
+                platform.store.pool_size
+            );
+        }
         if self.egress_allow.is_empty() {
             anyhow::bail!(
                 "[tenancy] egress_allow is required when tenancy is on: list the hosts and CIDR \
@@ -1141,6 +1149,25 @@ mod tests {
         // The tenants' issuer URLs need the public URL.
         let e = s.check_enabled(&Config::default()).unwrap_err().to_string();
         assert!(e.contains("needs [server] public_url"), "{e}");
+        // On Postgres one connection is kept for the platform's own work; on SQLite the
+        // setting has no say.
+        for (kind, size, refused) in [
+            (crate::config::StoreBackend::Postgres, 1, true),
+            (crate::config::StoreBackend::Postgres, 2, false),
+            (crate::config::StoreBackend::Sqlite, 1, false),
+        ] {
+            let mut platform = platform.clone();
+            platform.store.backend = kind;
+            platform.store.pool_size = size;
+            match s.check_enabled(&platform) {
+                Ok(_) => assert!(!refused, "{kind:?} {size}"),
+                Err(e) => {
+                    assert!(refused, "{kind:?} {size}: {e}");
+                    let said = "[store] pool_size must be at least 2 when tenancy is on, not 1";
+                    assert!(e.to_string().contains(said), "{e}");
+                }
+            }
+        }
         // egress_allow is required.
         s.egress_allow.clear();
         let e = s.check_enabled(&platform).unwrap_err().to_string();

@@ -46,14 +46,19 @@
 //!
 //! **A record that is gone.** An import record missing below later rows counts as pruned only
 //! under a prune anchor that verifies with the keys the tenant is about to get, so every check
-//! is given them. Without keys such an import is not judged (`tenant_chain_unjudged`). A keys
-//! reload that would drop the key of that anchor is refused, from the moment the anchor is
-//! stored; where nobody can be refused (a takeover) the tenant is held.
+//! is given them. Without keys such an import is not judged (`tenant_chain_unjudged`). The
+//! newest anchor over the record must verify from the moment it is stored, also while its
+//! prune has deleted nothing: a tenant whose keys do not verify it is held until the key that
+//! signed it is back among its retired keys. A keys reload that would drop that key is refused
+//! before that, and changes nothing.
 //!
 //! **Load.** Each store call here is made as the platform's own work and again when the store
-//! was only too busy ([`attenuo_audit::key_step`]): the load of the tenants does not get a
-//! tenant held. The default tenant's load can still keep the whole pool of a Postgres store
-//! taken past the last try.
+//! was only too busy ([`attenuo_audit::key_step`]). On a Postgres store that work has a
+//! connection of its own, which no request of a tenant or of the default tenant can use, but
+//! for the tenants' own keys reloads: their steps take it too, one after another with all
+//! others. So the tenants' other load and the default tenant's cannot take that connection;
+//! many keys reloads at once on a slow store can keep it busy, and a tenant is then held (the
+//! Known limits of the design's section 4.2).
 //!
 //! **Imports no tenant with keys stands for.** A start, a takeover and a tenants reload also
 //! look at every other imported chain and import marker of the store (a tenant that is
@@ -64,9 +69,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use attenuo_audit::tenant_import::{
-    complete_import, drops_anchor_key, import_progress, imports_named, progress_in, ImportProgress,
-    TenantImportMarker, IMPORT_MARKER_PREFIX, TENANT_IMPORT_MISMATCH, TENANT_IMPORT_PENDING,
-    TENANT_IMPORT_UNJUDGED, TENANT_IMPORT_UNRECORDED, TENANT_KEY_IMPORTED,
+    complete_import, drops_anchor_key, import_in_facts, import_progress, imports_named,
+    progress_in, ImportProgress, TenantImportMarker, IMPORT_MARKER_PREFIX, TENANT_IMPORT_MISMATCH,
+    TENANT_IMPORT_PENDING, TENANT_IMPORT_UNJUDGED, TENANT_IMPORT_UNRECORDED, TENANT_KEY_IMPORTED,
 };
 use attenuo_audit::{
     key_step, AuditError, AuditStore, AuditTenancy, CheckpointKeys, CheckpointTrust, TenancyFacts,
@@ -154,8 +159,9 @@ pub(crate) const ASKS_IN_FORCE: &str = "the keys in force";
 pub(crate) enum NotTaken {
     /// The new keys leave out the key that signed the prune anchor over the tenant's import
     /// record, and the import agrees under the keys the tenant has: the new keys are at fault,
-    /// not the import.
-    DropsAnchorKey,
+    /// not the import. With what the import says of that anchor under the new keys, which names
+    /// its key (`None` when it could not be asked): for the log and a hold, not for an answer.
+    DropsAnchorKey(Option<String>),
     /// Any other cause ([`Imports::check`]). When the code says that the import does not agree
     /// ([`disagrees`]), it does not agree under the keys the tenant has either.
     Refused(KeyLoadError),
@@ -309,14 +315,20 @@ impl Imports {
                 let drops = key_step(|| drops_anchor_key(audit, &self.facts, &tenant, &now, &next))
                     .map_err(refused)?;
                 if drops {
-                    Err(NotTaken::DropsAnchorKey)
+                    // The anchor was stored after the check above: ask what it says now. The
+                    // records are not written here, whatever `unwritten` says.
+                    let said = self.progress(audit, &tenant, Some(&next), Unwritten::Later);
+                    Err(NotTaken::DropsAnchorKey(match said {
+                        Err(AuditError::Tenancy { detail, .. }) => Some(detail),
+                        _ => None,
+                    }))
                 } else {
                     Ok(())
                 }
             }
             Err(KeyLoadError::Import(code, why)) if disagrees(code) => {
                 match self.progress(audit, &tenant, Some(&now), unwritten) {
-                    Ok(_) => Err(NotTaken::DropsAnchorKey),
+                    Ok(_) => Err(NotTaken::DropsAnchorKey(Some(why.shown().to_owned()))),
                     Err(e) if import_disagrees(&e) => {
                         Err(NotTaken::Refused(KeyLoadError::Import(code, why)))
                     }
@@ -366,9 +378,7 @@ impl Imports {
     /// the keys it has in `before`: a tenant refused gets the refusal in place of its keys.
     /// Nothing can be refused to an operator here (a takeover reads the files it finds), so a
     /// tenant whose files leave out the key of the anchor over its import record is held
-    /// (`tenant_import_mismatch`). The hold ends when the key is back, or at the next tenants
-    /// reload while the import record's row is still there: a held tenant has no keys to
-    /// compare with.
+    /// (`tenant_import_mismatch`) until the key is back.
     pub(crate) fn check_reads(
         &self,
         audit: &dyn AuditStore,
@@ -383,7 +393,7 @@ impl Imports {
                     self.check_new(audit, &name, had.as_deref(), &k, unwritten)
                         .map_err(|e| match e {
                             NotTaken::Refused(why) => why,
-                            NotTaken::DropsAnchorKey => drops_anchor(&k),
+                            NotTaken::DropsAnchorKey(said) => drops_anchor(&k, said),
                         })
                         .inspect_err(|why| log_held(&name, why))
                         .map(|()| k)
@@ -493,15 +503,17 @@ pub(crate) struct Fault {
 }
 
 /// The hold of a tenant whose `keys`, read where nobody can be refused, leave out the key that
-/// signed the prune anchor over its import record.
-fn drops_anchor(keys: &IssuerKeys) -> KeyLoadError {
+/// signed the prune anchor over its import record. `said` is what the import says of that
+/// anchor under `keys` ([`NotTaken::DropsAnchorKey`]): it names the key.
+fn drops_anchor(keys: &IssuerKeys, said: Option<String>) -> KeyLoadError {
+    let said = said.unwrap_or_else(|| "put that key back among its retired keys".into());
     KeyLoadError::Import(
         TENANT_IMPORT_MISMATCH,
         Unjudged::of(
-            "its key files leave out the key that signed the prune anchor over its \
-             `tenant.import` record, which the keys it had hold: put that key back among its \
-             retired keys"
-                .into(),
+            format!(
+                "its key files leave out the key that signed the prune anchor over its \
+                 `tenant.import` record, which the keys it had hold: {said}"
+            ),
             Some(keys),
         ),
     )
@@ -597,6 +609,9 @@ pub(crate) fn finish_takeover(s: &AppState) -> Result<(), String> {
     let Some(tenancy) = s.tenancy() else {
         return Ok(());
     };
+    // One pass over the tenants (`KeyPass`): a store found too busy is asked once from then on.
+    let pass = attenuo_audit::KeyPass::default();
+    let _pass = pass.enter();
     let audit = &**s.unscoped_audit();
     let imports =
         Imports::read(audit).map_err(|e| format!("the tenants' imports could not be read: {e}"))?;
@@ -625,9 +640,12 @@ pub(crate) fn finish_takeover(s: &AppState) -> Result<(), String> {
 /// for them, which the store takes first. Nothing for any other tenant. While a takeover holds
 /// its records back it writes nothing: that takeover may still be refused.
 ///
-/// `own_keys` reads the tenant's own keys. It is asked only for an import whose record is gone
-/// below the oldest own row kept, which a prune anchor must cover that verifies under them.
-/// When it says that the keys may be read later ([`KeysUnread::retry`]), so does the answer.
+/// `own_keys` reads the tenant's own keys. They are asked for first, for an imported tenant
+/// only, and the import is judged under them: the newest prune anchor over its record must
+/// verify, whether the record's row is still there or not. When they cannot be read, the import
+/// is judged without them, and one with a prune anchor stored over its record, in either state,
+/// is refused: nothing here can tell whether that anchor verifies. When the keys may be read
+/// later ([`KeysUnread::retry`]), that refusal says so.
 ///
 /// # Errors
 ///
@@ -650,23 +668,33 @@ pub(crate) fn finish_before_record(
     let write = Unwritten::Write(now, &tenancy.import_writes);
     let mut later = false;
     let finished = Imports::read(audit).and_then(|imports| {
-        match imports.progress(audit, tenant, None, write) {
-            Err(e) if is_unjudged(&e) => match own_keys() {
-                Ok(keys) => {
-                    let own = CheckpointTrust::of_keys(&keys);
-                    imports.progress(audit, tenant, Some(&own), write)
+        let Some(marker) = import_in_facts(&imports.facts, tenant)? else {
+            return Ok(ImportProgress::NotImported);
+        };
+        match own_keys() {
+            Ok(keys) => {
+                let own = CheckpointTrust::of_keys(&keys);
+                imports.progress(audit, tenant, Some(&own), write)
+            }
+            Err(unread) => {
+                later = unread.retry;
+                tracing::warn!(
+                    tenant = %tenant,
+                    reason = %unread.why,
+                    "the tenant's own keys could not be read to judge its import"
+                );
+                if let Some(through) = anchored_through(audit, tenant, &marker)? {
+                    return Err(AuditError::Tenancy {
+                        code: TENANT_IMPORT_UNJUDGED,
+                        detail: format!(
+                            "a prune anchor through seq {through} is stored over the \
+                             `tenant.import` record of tenant `{tenant}`, and there are no keys \
+                             at hand to tell whether it verifies"
+                        ),
+                    });
                 }
-                Err(unread) => {
-                    later = unread.retry;
-                    tracing::error!(
-                        tenant = %tenant,
-                        reason = %unread.why,
-                        "the tenant's own keys could not be read to judge its import"
-                    );
-                    Err(e)
-                }
-            },
-            other => other,
+                imports.progress(audit, tenant, None, write)
+            }
         }
     });
     let Err(e) = finished else {
@@ -680,13 +708,41 @@ pub(crate) fn finish_before_record(
     );
     Err(match e {
         AuditError::Tenancy { code, .. } if disagrees(code) || code == TENANT_IMPORT_UNJUDGED => {
-            NoRecord { code, retry: later }
+            NoRecord {
+                code,
+                retry: later && code == TENANT_IMPORT_UNJUDGED,
+            }
         }
         _ => NoRecord {
             code: TENANT_IMPORT_PENDING,
             retry: true,
         },
     })
+}
+
+/// How far the newest prune anchor stored for the chain of `tenant` reaches, in either state and
+/// whoever signed it, when it covers the import record of the import `marker` describes. Asked
+/// under no keys, so the answer names the anchor and says nothing of its signature: the listing
+/// of a chain's anchors leaves out, on Postgres, an unfinished one that does not verify under
+/// the keys in force, and here there are none.
+///
+/// # Errors
+///
+/// A store fault.
+fn anchored_through(
+    audit: &dyn AuditStore,
+    tenant: &TenantId,
+    marker: &TenantImportMarker,
+) -> Result<Option<u64>, AuditError> {
+    let first_own = marker.source_head_seq.saturating_add(1);
+    let nobody = CheckpointTrust::of_keys(&CheckpointKeys::default());
+    let rows = key_step(|| {
+        audit.import_rows(tenant, first_own, marker.platform_record_id, Some(&nobody))
+    })?;
+    Ok(rows
+        .unverified_anchor
+        .map(|a| a.through_seq)
+        .filter(|through| *through >= first_own))
 }
 
 /// Why a tenant's own keys could not be read to judge its import ([`finish_before_record`]).

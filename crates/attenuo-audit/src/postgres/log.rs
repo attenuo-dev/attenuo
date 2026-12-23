@@ -487,6 +487,24 @@ impl PostgresAudit {
         self
     }
 
+    /// Keep one connection of this log's pool
+    /// ([`PLATFORM_CONNECTIONS`](crate::chain_share::PLATFORM_CONNECTIONS)) for the platform's
+    /// own work ([`platform_work`](crate::platform_work) and [`key_step`](crate::key_step)):
+    /// the steps that decide whether a tenant has keys, those of every tenant's keys reload
+    /// among them, take that connection only, one after another. No other call takes it: not
+    /// the default tenant's, another tenant's or a background job's. What the tenants and the
+    /// jobs may hold is then counted from the connections left. For a server with tenancy on;
+    /// without this call nothing is kept. Call before the first append.
+    ///
+    /// # Errors
+    ///
+    /// [`AuditError::Storage`] for a pool below
+    /// [`smallest_pool`](crate::chain_share::smallest_pool).
+    pub fn with_platform_connection(mut self) -> Result<Self, AuditError> {
+        self.inner_mut().store.keep_platform_connection()?;
+        Ok(self)
+    }
+
     /// Trust the checkpoints and anchors signed by `keys` too (the server's JWKS, with the
     /// keys a rotation retired), besides those this handle signs with. A checkpoint or an
     /// anchor whose key the handle does not trust counts as unsigned (`trust.rs`).
@@ -1051,6 +1069,24 @@ impl PostgresAudit {
             .hooks
             .key_step_overloads
             .store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Tests: take every connection a call of the default tenant can get now
+    /// ([`super::PostgresLeaseStore::hold_shared_connections`]).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn hold_shared_connections(&self) -> Vec<super::SharedConnectionHold<'_>> {
+        self.inner.store.hold_shared_connections()
+    }
+
+    /// Tests: how many of the reads of [`overload_next_key_steps`](Self::overload_next_key_steps)
+    /// were not made yet.
+    #[doc(hidden)]
+    pub fn key_step_overloads_left(&self) -> usize {
+        self.inner
+            .hooks
+            .key_step_overloads
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Tests: [`PostgresLeaseStore::hold_tenant_connections`](super::PostgresLeaseStore::hold_tenant_connections)
