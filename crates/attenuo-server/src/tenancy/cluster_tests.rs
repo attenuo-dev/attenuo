@@ -1266,6 +1266,8 @@ async fn a_takeover_on_postgres_delivers_each_tenants_open_notices_to_its_own_re
 #[derive(Default)]
 struct Reference {
     planted: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+    /// The one answer given for a tenant's chain before those of `planted`.
+    first: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
     got: std::sync::Mutex<Vec<axum::body::Bytes>>,
     refuse: std::sync::atomic::AtomicBool,
     down: std::sync::atomic::AtomicBool,
@@ -1287,6 +1289,12 @@ impl Reference {
             }
             let tenant = q.get("tenant").cloned();
             r.asked.lock().unwrap().insert(tenant.clone());
+            if let Some(body) = tenant
+                .as_ref()
+                .and_then(|t| r.first.lock().unwrap().remove(t))
+            {
+                return body.into_response();
+            }
             if let Some(body) = tenant
                 .as_ref()
                 .and_then(|t| r.planted.lock().unwrap().get(t).cloned())
@@ -1357,6 +1365,16 @@ impl Reference {
             seq,
             head_hash,
         );
+    }
+
+    /// The sink holds a checkpoint of `tenant`'s chain that no key of it verifies, answers with
+    /// it once, and from then on with nothing that can be read.
+    fn plant_then_no_answer(&self, tenant: &str) {
+        self.plant(tenant, &new_key(), 1);
+        let mut planted = self.planted.lock().unwrap();
+        let foreign = planted.insert(tenant.to_owned(), b"not a checkpoint".to_vec());
+        let mut first = self.first.lock().unwrap();
+        first.insert(tenant.to_owned(), foreign.expect("just planted"));
     }
 
     /// The sink holds, at `tenant`'s place, a checkpoint of `chain` at `seq` over `head_hash`,
@@ -1945,6 +1963,50 @@ async fn a_takeover_holds_a_chain_it_cannot_judge_under_the_keys_it_reads_again(
                 "required {required}, dropped {dropped}"
             );
         }
+    }
+}
+
+/// A tenant that is held for what the sink showed of its chain is not given its keys by a
+/// sink that gives no answer afterwards, also where no reference is required: not at the same
+/// takeover's re-read of the keys, not at the first takeover after a start that held it, and
+/// not at a tenants reload. A reload in which the sink answers gives them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_sink_gives_no_held_tenant_its_keys() {
+    for at_start in [false, true] {
+        let Some(db) = Db::new("a_silent_sink_gives_no_held_tenant_its_keys").await else {
+            return;
+        };
+        let (reference, _sink, url) = Reference::start().await;
+        db.write_tenant("acme", "");
+        db.write_key("acme", &new_key());
+        let a = db.start_with("a", &url, false).await.expect("a starts");
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        assert_eq!(a.ready().await, Some(1));
+        if at_start {
+            reference.plant_then_no_answer("acme");
+        }
+        let b = db.start_with("b", &url, false).await.expect("b starts");
+        assert_eq!(b.tick().await, Role::Standby);
+        if !at_start {
+            reference.plant_then_no_answer("acme");
+        }
+        drop(a);
+        db.run_out();
+        assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+        assert!(b.eventually_serving().await.is_some(), "{at_start}");
+        let held = |b: &Node| {
+            let entry = b.state().tenants().tenant_keys("acme").unwrap();
+            let held = matches!(entry.keys(), Err(super::keys::KeyLoadError::Unjudged(_)));
+            assert!(held || entry.keys().is_ok(), "{at_start}");
+            held
+        };
+        assert!(reference.first.lock().unwrap().is_empty(), "{at_start}");
+        assert!(held(&b), "{at_start}: after the takeover");
+        reload_tenants_on(&b).await.unwrap();
+        assert!(held(&b), "{at_start}: after a reload");
+        reference.planted.lock().unwrap().clear();
+        reload_tenants_on(&b).await.unwrap();
+        assert!(!held(&b), "{at_start}: the sink answered");
     }
 }
 

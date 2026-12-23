@@ -1310,6 +1310,7 @@ fn a_second_answer_stands_only_at_or_above_the_first() {
         Nothing,
         Older,
         Same,
+        Newer,
         AboveTheHead,
         DamagedRow,
         NoDatabase,
@@ -1340,6 +1341,7 @@ fn a_second_answer_stands_only_at_or_above_the_first() {
         Second::Nothing,
         Second::Older,
         Second::Same,
+        Second::Newer,
         Second::AboveTheHead,
         Second::DamagedRow,
         Second::NoDatabase,
@@ -1349,6 +1351,7 @@ fn a_second_answer_stands_only_at_or_above_the_first() {
             // The next checkpoint of the chain is at `head + 1`.
             let first = match second {
                 Second::Older => head + 2,
+                Second::Newer => head,
                 _ => head + 1,
             };
             let foreign = bed.lost("acme", first, "beta");
@@ -1368,7 +1371,9 @@ fn a_second_answer_stands_only_at_or_above_the_first() {
                     let cp = write(&audit, "acme", 1);
                     *own.lock().unwrap() = match second {
                         Second::Nothing | Second::NoDatabase => None,
-                        Second::Older | Second::Same | Second::DamagedRow => Some(cp),
+                        Second::Older | Second::Same | Second::Newer | Second::DamagedRow => {
+                            Some(cp)
+                        }
                         Second::AboveTheHead => {
                             let cp = Checkpoint::sign_in(
                                 &new.detached_signer(),
@@ -1416,7 +1421,7 @@ fn a_second_answer_stands_only_at_or_above_the_first() {
                     assert_eq!(out, Ok(None), "{what}");
                     assert_eq!(held, [t("acme")], "{what}");
                 }
-                Second::Same => {
+                Second::Same | Second::Newer => {
                     assert_eq!(out, Ok(None), "{what}");
                     assert!(held.is_empty(), "{what}");
                 }
@@ -1435,7 +1440,9 @@ fn a_second_answer_stands_only_at_or_above_the_first() {
 }
 
 /// At a reconnect the run fails either way, so a tenant whose keys changed during the check is
-/// not held for a second read with no answer: the next run judges it under its new keys.
+/// not held for a second read that does not give its newest checkpoint again. The check stays
+/// owed: a run in which the sink still gives no answer fails too, required reference or not,
+/// and one in which it answers judges the chain under its new keys.
 #[test]
 fn a_reconnect_does_not_hold_a_tenant_for_a_second_read_with_no_answer() {
     let test = "a_reconnect_does_not_hold_a_tenant_for_a_second_read_with_no_answer";
@@ -1446,48 +1453,61 @@ fn a_reconnect_does_not_hold_a_tenant_for_a_second_read_with_no_answer() {
         bed.key(name);
         bed.write(name, 2);
     }
-    let foreign = bed.lost("acme", 2, "beta");
-    let healed = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let own = Arc::new(Mutex::new(None));
-    let (audit, answers, now) = (
-        Arc::clone(&bed.audit),
-        Arc::clone(&healed),
-        Arc::clone(&own),
-    );
-    let on_read = move |asked: &str| {
-        (asked == "acme").then(|| {
-            let mut own = now.lock().unwrap();
-            if let Some(cp) = own.as_ref() {
-                return ShippedCheckpoint::clone(cp);
+    for (late, nothing) in [(true, false), (false, false), (false, true)] {
+        for required in [true, false] {
+            let what = format!("late {late}, nothing {nothing}, required {required}");
+            let head = newest(&bed.audit, "acme").checkpoint.seq;
+            let foreign = bed.lost("acme", head, "beta");
+            let healed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let own = Arc::new(Mutex::new(None));
+            let (audit, answers) = (Arc::clone(&bed.audit), Arc::clone(&healed));
+            let now = Arc::clone(&own);
+            let on_read = move |asked: &str| {
+                let mut own = (asked == "acme").then(|| now.lock().unwrap())?;
+                if own.is_some() {
+                    let silent = nothing && !answers.load(Ordering::Relaxed);
+                    return own.clone().filter(|_| !silent);
+                }
+                audit
+                    .chain_set_signer(&t("acme"), Some(issuer().detached_signer()))
+                    .unwrap();
+                *own = Some(write(&audit, "acme", 1));
+                answers.store(false, Ordering::Relaxed);
+                Some(foreign.clone())
+            };
+            let acme = Some("acme".to_owned());
+            let sink = Sink {
+                on_read: Some(Box::new(on_read)),
+                healed: Arc::clone(&healed),
+                hangs: acme.clone().filter(|_| late),
+                refuses: acme.filter(|_| !late && !nothing),
+                ..Sink::default()
+            };
+            let check = bed.check(sink, required, &[]).holding(true);
+            let to_hold = Arc::new(Mutex::new(Vec::new()));
+            let hold = Arc::clone(&to_hold);
+            check.hold_at_reconnect(Box::new(move |held| {
+                hold.lock().unwrap().extend(held.into_keys());
+            }));
+            // The first ask of a sink that then refuses still answers.
+            let out = check.run(When::Reconnect);
+            let why = unavailable(&out);
+            assert!(
+                why.contains("tenant `acme`: its keys changed"),
+                "{what}: {why}"
+            );
+            if !nothing {
+                let out = check.run(When::Reconnect);
+                assert!(
+                    unavailable(&out).contains("tenant `acme`"),
+                    "{what}: {out:?}"
+                );
             }
-            audit
-                .chain_set_signer(&t("acme"), Some(issuer().detached_signer()))
-                .unwrap();
-            *own = Some(write(&audit, "acme", 1));
-            answers.store(false, Ordering::Relaxed);
-            foreign.clone()
-        })
-    };
-    let sink = Sink {
-        on_read: Some(Box::new(on_read)),
-        healed: Arc::clone(&healed),
-        hangs: Some("acme".into()),
-        ..Sink::default()
-    };
-    let check = bed.check(sink, true, &[]).holding(true);
-    let to_hold = Arc::new(Mutex::new(Vec::new()));
-    let hold = Arc::clone(&to_hold);
-    check.hold_at_reconnect(Box::new(move |held| {
-        hold.lock().unwrap().extend(held.into_keys());
-    }));
-    let out = check.run(When::Reconnect);
-    assert!(
-        unavailable(&out).contains("tenant `acme`: its keys changed"),
-        "{out:?}"
-    );
-    healed.store(true, Ordering::Relaxed);
-    assert_eq!(check.run(When::Reconnect), Ok(None));
-    assert!(to_hold.lock().unwrap().is_empty());
+            healed.store(true, Ordering::Relaxed);
+            assert_eq!(check.run(When::Reconnect), Ok(None), "{what}");
+            assert!(to_hold.lock().unwrap().is_empty(), "{what}");
+        }
+    }
 }
 
 /// A chain that the database does not hold, though it records a delivery of its checkpoint: the
@@ -1518,6 +1538,10 @@ fn a_delivery_of_a_chain_that_is_not_there_is_a_rollback() {
                 why.contains("tenant `cobra`") && why.contains("records a delivery"),
                 "{why}"
             );
+            if key {
+                let out = check.judge_tenant(&t("cobra"), &uncapped(&bed.keys["cobra"]));
+                assert!(rollback(&out.map(|()| None)).contains("records a delivery"));
+            }
             bed.key("cobra");
         }
         let sent = bed.lost("cobra", 4, "cobra");
@@ -1756,4 +1780,65 @@ fn a_default_chain_that_does_not_verify_in_the_sink_is_logged() {
     assert_eq!(run(None, false), (Ok(None), false));
     let (out, _) = run(Some(foreign), true);
     assert!(unavailable(&out).contains("does not verify"), "{out:?}");
+}
+
+/// The same for the platform chain, on a node with its key and on one with none.
+#[test]
+fn a_delivery_of_a_platform_chain_that_is_not_there_is_a_rollback() {
+    let test = "a_delivery_of_a_platform_chain_that_is_not_there_is_a_rollback";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    let platform = TenantId::platform();
+    bed.key(platform.as_str());
+    let sent = bed.lost(platform.as_str(), 3, platform.as_str());
+    deliver_unchecked(&bed.audit, &bed.config, platform.as_str(), &sent);
+    for key in [true, false] {
+        if !key {
+            crate::state::close_chain_on(&*bed.audit, platform.as_str());
+        }
+        for required in [true, false] {
+            let check = bed.check(Sink::default(), required, &[]);
+            let out = check.judging_platform(true).run(When::Takeover);
+            assert!(
+                rollback(&out).contains("records a delivery"),
+                "key {key}: {out:?}"
+            );
+        }
+    }
+}
+
+/// A database that could not be read beside a sink that showed a checkpoint that does not
+/// verify: what the sink showed is kept, and silence after it passes nothing.
+#[test]
+fn what_the_sink_showed_is_kept_when_the_database_is_not_read() {
+    let test = "what_the_sink_showed_is_kept_when_the_database_is_not_read";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    for name in ["acme", "beta"] {
+        bed.key(name);
+        bed.write(name, 2);
+    }
+    let away = |from: &str, to: &str| {
+        format!(
+            "ALTER TABLE {0}.tenant_audit_anchors{from} RENAME TO tenant_audit_anchors{to}",
+            bed.config.schema
+        )
+    };
+    let healed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let sink = Sink {
+        holds: BTreeMap::from([("acme".to_owned(), bed.lost("acme", 2, "beta"))]),
+        healed: Arc::clone(&healed),
+        refuses: Some("acme".into()),
+        ..Sink::default()
+    };
+    let check = bed.check(sink, false, &[]).holding(true);
+    bed.admin.execute_batch(&away("", "_away")).unwrap();
+    let out = check.run(When::Takeover);
+    bed.admin.execute_batch(&away("_away", "")).unwrap();
+    assert!(unavailable(&out).contains("could not be read"), "{out:?}");
+    healed.store(false, Ordering::Relaxed);
+    assert_eq!(check.run(When::Takeover), Ok(None));
+    assert!(check.take_held().contains_key(&t("acme")));
 }
