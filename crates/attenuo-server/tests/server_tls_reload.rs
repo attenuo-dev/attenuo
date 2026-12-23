@@ -897,7 +897,8 @@ async fn a_reload_finishes_when_the_client_goes_away() {
         s.ca.reqwest_client(None)
             .post(s.running.https_url("/admin/tls/reload"))
             .bearer_auth(ADMIN)
-            .timeout(Duration::from_millis(500))
+            // Time for the reload to read its files: a client that leaves before ends it.
+            .timeout(Duration::from_secs(2))
             .send()
             .await;
     assert!(gone.is_err(), "{gone:?}");
@@ -951,8 +952,8 @@ async fn reloads_whose_clients_gave_up_while_waiting_never_run() {
             .timeout(Duration::from_millis(ms))
             .send()
     };
-    // The first one starts and waits on the audit log, holding the reload lock.
-    assert!(give_up(500).await.is_err());
+    // The first one reads its files and waits on the audit log, holding the reload lock.
+    assert!(give_up(2_000).await.is_err());
     // These wait on the lock, and their clients give up.
     let waiting: Vec<_> = (0..8).map(|_| give_up(300)).collect();
     for r in futures_util::future::join_all(waiting).await {

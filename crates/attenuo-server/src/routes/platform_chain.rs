@@ -80,11 +80,19 @@ pub(crate) fn holds_platform_chain(state: &AppState) -> bool {
     state.platform_records().is_some() && state.platform_chain().holds_key()
 }
 
-/// The platform chain's view, once this node holds it ([`holds_platform_chain`]).
-fn view(state: &AppState) -> Result<ChainView, ApiError> {
+/// The platform chain to read, once this node holds it ([`holds_platform_chain`]): what the
+/// routes here and `/readyz` read (`crate::tenancy::readiness::platform_chain`).
+pub(crate) fn to_read(
+    state: &AppState,
+) -> Option<std::sync::Arc<attenuo_audit::TenantScoped<dyn attenuo_audit::AuditStore>>> {
     state
         .platform_records()
         .filter(|_| state.platform_chain().holds_key())
+}
+
+/// The platform chain's view, once this node holds it ([`holds_platform_chain`]).
+fn view(state: &AppState) -> Result<ChainView, ApiError> {
+    to_read(state)
         .map(ChainView::of_platform)
         .ok_or_else(not_ready)
 }

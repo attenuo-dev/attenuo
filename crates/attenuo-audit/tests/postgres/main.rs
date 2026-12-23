@@ -42,6 +42,7 @@ mod cluster_tables;
 mod connection;
 mod console_accounts;
 mod customer_keys;
+mod delegated_keys;
 mod enable;
 mod fault_matrix;
 mod import;
@@ -563,28 +564,36 @@ fn the_migration_gate() {
     assert!(err.to_string().contains("not migrated"), "{err}");
 
     let a = &schema.admin;
-    a.execute_batch(
+    let v = attenuo_audit::postgres::POSTGRES_SCHEMA_VERSION;
+    a.execute_batch(&format!(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
-         VALUES (23, 22, 'a later step this build can run on')",
-    )
+         VALUES ({}, {v}, 'a later step this build can run on')",
+        v + 1
+    ))
     .unwrap();
     PostgresLeaseStore::open(&schema.config, &schema.fence).expect("compatible");
-    a.execute_batch(
+    a.execute_batch(&format!(
         "INSERT INTO schema_migrations (version, compatible_from, description) \
-         VALUES (24, 24, 'a later step this build cannot run on')",
-    )
+         VALUES ({n}, {n}, 'a later step this build cannot run on')",
+        n = v + 2
+    ))
     .unwrap();
     let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
     assert!(
-        matches!(err, AuditError::SchemaTooNew { found: 24, .. }),
+        matches!(err, AuditError::SchemaTooNew { found, .. } if found == v + 2),
         "{err:?}"
     );
     let err = PostgresLeaseStore::migrate(&schema.config).unwrap_err();
     assert!(matches!(err, AuditError::SchemaTooNew { .. }), "{err:?}");
-    a.execute_batch("DELETE FROM schema_migrations WHERE version >= 22")
-        .unwrap();
+    a.execute_batch(&format!(
+        "DELETE FROM schema_migrations WHERE version >= {v}"
+    ))
+    .unwrap();
     let err = PostgresLeaseStore::open(&schema.config, &schema.fence).unwrap_err();
-    assert!(err.to_string().contains("version 21"), "{err}");
+    assert!(
+        err.to_string().contains(&format!("version {}", v - 1)),
+        "{err}"
+    );
 }
 
 /// A wrong password is refused without the password in the error, its `Debug` output, or the

@@ -104,9 +104,12 @@ fn a_search_fails_without_its_keys() {
 
 #[test]
 fn a_sealed_entry_gives_its_record() {
-    check("a_sealed_entry_gives_its_record", |_, s| {
-        an_entry_gives_its_record(s)
-    });
+    // With one connection, which must be free while the entry is opened.
+    let Some(schema) = ready("a_sealed_entry_gives_its_record") else {
+        return;
+    };
+    raise_gate(&schema);
+    an_entry_gives_its_record(&sealed(&schema, one_connection(&schema)));
 }
 
 #[test]
@@ -140,11 +143,7 @@ fn one_connection_and_a_share_of_one_are_enough() {
         return;
     };
     raise_gate(&schema);
-    let mut config = schema.config.clone();
-    config.pool_size = 1;
-    let log = PostgresAudit::open(&config, &schema.fence)
-        .unwrap()
-        .with_drain_interval(StdDuration::from_secs(3600));
+    let log = one_connection(&schema);
     log.chain_shares().set(&acme(), 1);
     let s = sealed(&schema, log);
     for t in encrypted() {
@@ -153,6 +152,15 @@ fn one_connection_and_a_share_of_one_are_enough() {
         assert_eq!(s.entries(&t).len(), 4, "{t}");
         s.verifies(&t);
     }
+}
+
+/// A log over `schema` with one connection for all it does.
+fn one_connection(schema: &Schema) -> PostgresAudit {
+    let mut config = schema.config.clone();
+    config.pool_size = 1;
+    PostgresAudit::open(&config, &schema.fence)
+        .unwrap()
+        .with_drain_interval(StdDuration::from_secs(3600))
 }
 
 fn is_unavailable(e: &AuditError) -> bool {

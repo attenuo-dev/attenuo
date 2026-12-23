@@ -1,8 +1,8 @@
 //! `attenuo store`: set up a Postgres store offline (ADR-0037; plan PR 9): `migrate`, `import`
 //! (a stopped server's SQLite file, `attenuo_audit::postgres::import_sqlite`) and
 //! `activate-format`. Built only with the `postgres` feature; without it each command says so
-//! and exits 1. `enable-tenancy` is in every build and is not available yet: it answers the
-//! refusal `not_available` and exits 2, having checked and written nothing.
+//! and exits 1. `enable-tenancy` ([`crate::enable_cmd`]) is in every build and is not available
+//! yet: it answers the refusal `not_available` and exits 2, having checked and written nothing.
 //!
 //! Exit status: 0 when done (or a dry run passed), 2 when an import check refused and nothing
 //! was written, 3 when an import failed after it marked the schema (no server opens it until
@@ -11,7 +11,7 @@
 //! other error. Nothing printed holds a password:
 //! the URL is refused when it carries one, and errors keep only Postgres's code and message.
 
-use crate::cli::StoreCmd;
+use crate::cli::{EnableTenancyArgs, StoreCmd};
 use crate::Outcome;
 
 /// The exit status of an import that failed after it marked the schema `pending`.
@@ -22,12 +22,24 @@ pub(crate) const UNFINISHED: u8 = 3;
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 pub(crate) const NOT_CONFIRMED: u8 = 4;
 
+/// Whether `store enable-tenancy` runs. `false` until a server takes `[tenancy] enabled =
+/// true`: a store marked before that would be opened by no server.
+const ENABLE_TENANCY_AVAILABLE: bool = false;
+
 /// The refusal `store enable-tenancy` answers in this release.
 pub(crate) const NOT_AVAILABLE: &str = "not_available";
 
+/// `store enable-tenancy` ([`crate::enable_cmd`]), once it is available.
+fn enable_tenancy(args: &EnableTenancyArgs, json: bool) -> anyhow::Result<Outcome> {
+    if !ENABLE_TENANCY_AVAILABLE {
+        return enable_tenancy_not_available(json);
+    }
+    crate::enable_cmd::run(args, json)
+}
+
 /// `store enable-tenancy`: not available in this release, in every build. It checks nothing
 /// and writes nothing.
-fn enable_tenancy(json: bool) -> anyhow::Result<Outcome> {
+fn enable_tenancy_not_available(json: bool) -> anyhow::Result<Outcome> {
     let detail = "turning tenancy on is not available in this release: nothing was checked or \
                   written";
     if json {
@@ -59,8 +71,11 @@ pub(crate) fn tenant_import(json: bool) -> anyhow::Result<Outcome> {
 
 /// Run `cmd` on a blocking thread: the Postgres store runs its own runtime per connection.
 pub(crate) async fn run(cmd: StoreCmd, json: bool) -> anyhow::Result<Outcome> {
-    if let StoreCmd::EnableTenancy { .. } = cmd {
-        return enable_tenancy(json);
+    // In every build: it works on a SQLite file too.
+    if let StoreCmd::EnableTenancy(args) = cmd {
+        return tokio::task::spawn_blocking(move || enable_tenancy(&args, json))
+            .await
+            .map_err(|e| anyhow::anyhow!("the store command stopped: {e}"))?;
     }
     #[cfg(feature = "postgres")]
     {
@@ -78,6 +93,10 @@ pub(crate) async fn run(cmd: StoreCmd, json: bool) -> anyhow::Result<Outcome> {
         ))
     }
 }
+
+/// The store's config from the connection flags.
+#[cfg(feature = "postgres")]
+pub(crate) use imp::config as postgres_config;
 
 #[cfg(feature = "postgres")]
 mod imp {
@@ -130,12 +149,12 @@ mod imp {
             StoreCmd::ActivateFormat { pg, reader_version } => {
                 activate(&config(&pg), reader_version, json)
             }
-            StoreCmd::EnableTenancy { .. } => super::enable_tenancy(json),
+            StoreCmd::EnableTenancy(args) => super::enable_tenancy(&args, json),
         }
     }
 
     /// The store's config from the flags.
-    pub(super) fn config(a: &PostgresArgs) -> PostgresConfig {
+    pub(crate) fn config(a: &PostgresArgs) -> PostgresConfig {
         let mut c = PostgresConfig::new(a.url.clone());
         c.schema = a.schema.clone();
         c.password = match (&a.password_file, &a.password_env) {
@@ -392,6 +411,11 @@ mod imp {
         for n in &r.not_copied {
             out.push(format!("  - {n}"));
         }
+        out.extend(
+            r.pin_lines()
+                .iter()
+                .map(|line| render::escape_controls(line)),
+        );
         out
     }
 
@@ -486,6 +510,7 @@ mod imp {
                 chains: Vec::new(),
                 tenancy: None,
                 markers: Vec::new(),
+                import_markers: Default::default(),
             };
             let warned = |tail| {
                 report_lines(&report(tail))
@@ -523,6 +548,19 @@ mod imp {
                 "{lines:?}"
             );
             assert!(!with_chain(0).iter().any(|l| l.starts_with("warning:")));
+            // It ends with the config lines that pin the import markers copied, each as the
+            // config takes it.
+            assert!(!report_lines(&report(0))
+                .join("\n")
+                .contains("tenancy.imports"));
+            let mut r = report(0);
+            r.import_markers = [("acme".to_owned(), "ab".repeat(32))].into();
+            let lines = report_lines(&r);
+            let pin = format!("marker = \"sha256:{}\"", "ab".repeat(32));
+            assert_eq!(
+                lines[lines.len() - 2..],
+                ["[tenancy.imports.acme]".to_owned(), pin]
+            );
         }
 
         /// What the report quotes from outside the CLI is escaped: the source's path, a
@@ -553,6 +591,7 @@ mod imp {
                 chains: Vec::new(),
                 tenancy: Some("enabled".into()),
                 markers: vec![format!("tenant_import:{hostile}")],
+                import_markers: [(hostile.to_owned(), "ab".repeat(32))].into(),
             };
             r.chains.push(attenuo_audit::postgres::ChainReport {
                 tenant: hostile.into(),

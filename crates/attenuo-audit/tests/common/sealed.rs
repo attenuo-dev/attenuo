@@ -412,10 +412,12 @@ where
     assert!(!clear.is_sealed());
     assert_eq!(of(&acme()).open_entry(&clear).unwrap(), clear.record);
     assert_eq!((sealer.opened(), sealer.prepared()), (opened, prepared));
-    // No lock of the log is held meanwhile: the log takes a record while an entry is opened.
+    // No lock or connection of the log is held meanwhile: the log takes a record and reads the
+    // chain's keys while an entry is opened.
     let (log, before) = (s.log.clone(), s.entries(&acme()).len());
     sealer.after_open(move || {
         log.chain_append(&acme(), record(3), PLAIN).unwrap();
+        assert_eq!(log.key_records(&acme(), DEK_CREATED_TOOL).unwrap().len(), 1);
     });
     of(&acme()).open_entry(acmes).unwrap();
     assert_eq!(s.entries(&acme()).len(), before + 1);

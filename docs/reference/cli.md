@@ -839,26 +839,76 @@ Exit status:
 |---|---|
 | `--reader-version <N>` | Required. The record format version every node must read. |
 
-Raises the schema's `min_reader_version` to `N` (ADR-0037 section 9). A node whose build reads a lower version refuses the schema from then on, at start and at a takeover. Run it only after every node runs a build that reads `N`. The version never goes down: a lower `N` is refused. `N` above what this build reads, or 0, is refused; the same `N` changes nothing. It refuses a schema this build does not run on and one whose import did not finish. It prints the version before and after; with `--json`, `{ok, schema, min_reader_version_before, min_reader_version, this_build_reads}`. Exit 0 when the version is set (or already was), 1 on an error.
+Raises the schema's `min_reader_version` to `N` (ADR-0037 section 9). A node whose build reads a lower version refuses the schema from then on, at start and at a takeover. Run it only after every node runs a build that reads `N`. The version never goes down: a lower `N` is refused. `N` = 2 is the format tenancy needs, and [`store enable-tenancy`](#store-enable-tenancy) is what activates it, together with the marker it writes: a schema without that marker is refused here. `N` above what this build reads, or 0, is refused; the same `N` changes nothing. It refuses a schema this build does not run on and one whose import did not finish. It prints the version before and after; with `--json`, `{ok, schema, min_reader_version_before, min_reader_version, this_build_reads}`. Exit 0 when the version is set (or already was), 1 on an error.
 
 ### `store enable-tenancy`
 
-Not available yet. In this release the command checks nothing and writes nothing, in every build (with or without Postgres support): it prints the refusal `not_available` and exits 2. With `--json` it prints `{"ok": false, "refused": {"code": "not_available", "detail": "..."}}`.
+Not available yet. In this release the command checks nothing and writes nothing, in every build (with or without Postgres support): it prints the refusal `not_available` and exits 2. With `--json` it prints `{"ok": false, "refused": {"code": "not_available", "detail": "..."}}`. The rest of this section says what it will do.
 
 ```sh
 attenuo store enable-tenancy --db /var/lib/attenuo/audit.sqlite --operator ops --dry-run
-attenuo store enable-tenancy --url postgres://attenuo_migrate@db.internal/attenuo --schema attenuo --operator ops
+attenuo store enable-tenancy --db /var/lib/attenuo/audit.sqlite --operator ops --acknowledge-no-way-back
+attenuo store enable-tenancy --url postgres://attenuo_migrate@db.internal/attenuo --schema attenuo \
+  --password-file /etc/attenuo/pg-migrate.pw --ca-file /etc/attenuo/pg-ca.pem \
+  --operator ops --acknowledge-no-way-back
 ```
 
 | Flag | Meaning |
 |---|---|
 | `--db <PATH>` | The stopped server's SQLite file (`[audit] sqlite_path`). Not with `--url`. |
-| `--url <URL>` | The Postgres database URL, without a password, as for `store migrate`. |
+| `--url <URL>` | The Postgres database URL, without a password, as for `store migrate`. Log in as the schema's owner (`attenuo_migrate`). Needs a build with Postgres support; `--db` does not. |
 | `--schema <NAME>` | The Postgres schema that holds the store. Default `attenuo`; only with `--url`. |
-| `--operator <NAME>` | Required. Who turns tenancy on: 1 to 64 characters of `a-z`, `0-9`, `.`, `_` and `-`. |
-| `--dry-run` | Make every check and write nothing. |
+| `--password-file <PATH>`, `--password-env <NAME>`, `--ca-file <PATH>`, `--client-cert <PATH>`, `--client-key <PATH>` | The Postgres connection, as for [`store migrate`](#store-migrate--import--activate-format). Only with `--url`. |
+| `--operator <NAME>` | Required. Who turns tenancy on: 1 to 64 characters of `a-z`, `0-9`, `.`, `_` and `-`. Recorded in the marker and in the two records the first server writes. |
+| `--acknowledge-no-way-back` | Says that you know tenancy cannot be turned off again for this store. A run without `--dry-run` is refused (`not_acknowledged`) without it, before the store is opened. Not with `--dry-run`. |
+| `--dry-run` | Make every check and write nothing to the store. On SQLite the lock file beside the database (`<file>.lock`) gets this process's id, as for every command that takes it, and empty `-wal` and `-shm` files can stay. |
 
-When it is available, it will run with every server stopped. It will check that no server runs on the store, that the store's schema is this build's, that the store holds no tenant chain and no unacknowledged single-writer marker, and that its audit log verifies by hash. Then it will write the tenancy marker and raise the store's `min_reader_version` to 2, in one transaction. The first server that starts with `[tenancy] enabled = true` (on Postgres, the first node that takes the lead) then makes the platform chain's key and writes the two records that finish turning tenancy on. An older build refuses the store from then on. On Postgres it will take the migration's advisory lock on its own session, so it needs a session of its own: a direct connection to the server, or a pooler in session mode, not a pooler in transaction mode. When it finds that its transaction runs on another server session than the lock (as a pooler in transaction mode can do), it refuses with `session_moved` before it writes anything. Exit codes will be 0 when done (or when the store was already enabled), 2 when a check refused and nothing was written, 4 when a Postgres commit was not confirmed (run it again: it reads the marker), and 1 on any other error.
+Run it with every server stopped, on a store you have just backed up: a backup made before is the only way back. It never migrates the store. On Postgres it sees a node that leads, but not a standby: stop those yourself.
+
+**What it checks.** Each check that fails is a refusal with its code; nothing is written.
+
+| Code | Refused when |
+|---|---|
+| `not_acknowledged` | The run is not a dry run and `--acknowledge-no-way-back` is missing. |
+| `operator_invalid` | `--operator` is not a name it takes. |
+| `not_owner` | Postgres: the login does not have the rights of the role that owns the schema's tables: it is no member of that role, it is one that does not inherit its rights, or it may not use the schema. The detail names the login. |
+| `network_filesystem` | SQLite: the file is on a network filesystem, where its lock cannot show that no server has it open. Also with `[audit] allow_network_filesystem = true` in the server's config. When the filesystem type cannot be read, the command goes on. |
+| `in_use` | A server runs on the file, or a node holds the leader lease, or another session holds the migration's lock (`store migrate` or another offline store command, or a pooler that kept the lock of an earlier run). |
+| `session_moved` | Postgres: the command's statements ran on more than one server session. It needs one of its own: a direct connection, or a pooler in session mode, not one in transaction mode. It is answered when the transaction's session does not hold the lock the command took, when a session does not have the search path the command set, and when the server answers `26000` (a prepared statement is not there) or `42P05` (it is there already) before the commit; no other error is reported as this one. Such a pooler can keep the command's lock after the run, and the next run then answers `in_use`: make the pooler close its server connections (PgBouncer: `RECONNECT`). |
+| `schema_not_current` | The store is not at this build's schema version, or needs a build that reads a later record format. For SQLite, start this build's server once and stop it; for Postgres, run `store migrate`. |
+| `import_pending` | Postgres: a `store import` into the schema did not finish. |
+| `latched` | SQLite: the single-writer latch closed on the file ([`audit single-writer`](#audit-single-writer---db-path)). |
+| `tenant_rows` | The store holds a tenant chain but no tenancy marker. |
+| `prune_unfinished` | Postgres: a prune of the audit log began to delete rows and did not finish. Start the server, without tenancy, until it has finished the prune (the anchor's `state` is `done`), and stop it. |
+| `chain_broken` | The audit log does not verify by hash, from its first entry or its last prune on (on Postgres, its last finished prune), to its newest entry. |
+| `tenant_rows_without_tenancy`, `tenancy_marker_mismatch`, `tenancy_records_mismatch` | What the store holds of tenancy does not agree with itself: it was changed outside attenuo. |
+
+**What it writes.** In one transaction, the tenancy marker (who ran the command, when, the head of the audit log, and the ids of the two records to come) and the store's `min_reader_version`, raised to 2: an older build refuses the store from then on. The state is then `pending`. The first server that starts with `[tenancy] enabled = true` (on Postgres, the first node that takes the lead) makes the platform chain's key when it is kept in files, and writes the two records: the first one of the platform chain, which names the platform key's `kid`, and one in the default chain. The state is then `enabled`. Run on a store that is `pending` or `enabled` already, with every server stopped, the command reports what it finds, writes nothing and exits 0.
+
+**How long it takes.** A dry run and a real run each read the whole audit log since its last prune. On Postgres each page of 1,000 entries may take 60 s (or the connection's own limit, if that is longer), and there is no limit on the whole. Meanwhile the command holds the migration's lock, and a real run also holds the row of the leader lease and keeps new digests from being recorded: no node can take the lead and no `store migrate` can run until it ends. A dry run first shows how long that is.
+
+**The report.** The text says what was checked, what was written and what to do next. With `--json`:
+
+| Field | Meaning |
+|---|---|
+| `ok` | `true`. |
+| `store` | `{"kind": "sqlite", "path": "..."}` or `{"kind": "postgres", "schema": "..."}`. |
+| `dry_run` | Whether `--dry-run` was given. |
+| `written` | Whether this run wrote the marker. |
+| `state` | `not_enabled` (a dry run that passed), `pending` or `enabled`, as the store is after the run. |
+| `checks_passed` | The codes above whose checks the store passed. A store that already has a marker is held to fewer of them. |
+| `marker` | `null` without a marker, else `sha256` (the digest of the marker as stored, which both records carry), `operator`, `at`, `min_reader_version_before`, `min_reader_version`, `default_head_seq` (the audit log's head when the store was marked) and `digests_in_force` (Postgres: the `epoch` and `seq` of the newest record of the cluster's digests at that time, else `null`). |
+| `records` | `null` without a marker, else `platform` with `id`, `written` and `kid` (the platform key's id, `null` while the record is not there), and `default` with `id` and `written`. |
+| `next_steps` | What to do next, in order, as sentences for a person. Their wording may change. |
+
+A refusal is `{"ok": false, "refused": {"code": "...", "detail": "..."}}`. A commit that failed, or whose answer was lost, is `{"ok": false, "not_confirmed": "..."}`: start no server, and run the command again; it reads the marker. A text that comes from the store is escaped and cut.
+
+| Exit | Meaning |
+|---|---|
+| 0 | The store was marked, was `pending` or `enabled` already, or passed a dry run. |
+| 1 | Any other error: the store cannot be read, the database does not answer, or `--url` in a build without Postgres support. A usage error too, and a report that could not be printed: the store may be marked then, and running the command again says so. |
+| 2 | A check refused; nothing was written. |
+| 4 | The commit was not confirmed: the store may or may not be marked. |
 
 ### `tenant import`
 
