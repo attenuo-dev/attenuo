@@ -1176,7 +1176,7 @@ Mutations, each made by hand in the code, a test seen to fail, and put back:
 
 The two rules on `base_seq` were removed in Rust too, each one, the limit of the second to the imported section, and the call in each reader (five mutations). `a_file_that_speaks_against_its_base_seq_is_refused_by_both_readers` fails for all but the limit, for which `only_the_honest_files_verify` fails.
 
-### 4.13 The digests in force of thousands of tenants (schema 24)
+### 4.13 The digests in force of thousands of tenants (schema step of its own)
 
 **Status: proposed, not built.** Today the record of the digests in force has room for about 18 tenants on a Postgres cluster. This section says what limits it, and the form that carries thousands. Measured on commit `3d6204df`, with Postgres 16 on the same machine.
 
@@ -1259,8 +1259,8 @@ With the proposed form `cluster_in_force` still grows, by about 1 KB for each ch
 
 - **A store written before.** Records without tenancy are read as they are. No release has written a record with tenants in its text: tenancy is refused at start. Such a record, from a build between releases, is refused with a text that says so, and every set differs. Both forms are never accepted side by side.
 - **One old node and one new.** The new build refuses the schema before its own (`not migrated`) until `attenuo store migrate` runs. After it, an older build that starts or takes over is refused (`SchemaTooNew`). An older leader that is still running goes on. Without tenancy it writes the same bytes as the new build, so the takeover from it to the new build compares as today.
-- **`compatible_from`** of the new step is its own number, 24, as for every step so far. The start-up check of an older build refuses a table, grant or trigger it does not know, so a lower number would promise what that build does not do. The `compatible_from` of earlier steps, `READER_VERSION` and `min_reader_version` do not change.
-- **SQLite** has no such table. Its step 24 only moves the version.
+- **`compatible_from`** of the new step is its own number, as for every step so far. The start-up check of an older build refuses a table, grant or trigger it does not know, so a lower number would promise what that build does not do. The `compatible_from` of earlier steps, `READER_VERSION` and `min_reader_version` do not change.
+- **SQLite** has no such table. Its step only moves the version.
 - The Postgres store stays experimental, and tenancy stays refused at start.
 
 #### Bounds that remain

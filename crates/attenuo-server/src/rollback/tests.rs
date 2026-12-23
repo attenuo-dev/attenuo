@@ -235,7 +235,7 @@ struct Sink {
     on_read: Option<OnRead>,
     /// The chain whose answer never comes.
     hangs: Option<String>,
-    /// Once set, every answer comes.
+    /// While set, every answer comes, also of the chains in `hangs` and `refuses`.
     healed: Arc<std::sync::atomic::AtomicBool>,
     /// The chain the sink answers with an error for.
     refuses: Option<String>,
@@ -265,7 +265,7 @@ impl ReadReference for Sink {
             .entry(name.clone())
             .or_default()
             .push(hint);
-        if self.refuses.as_ref() == Some(&name) {
+        if self.refuses.as_ref() == Some(&name) && !self.healed.load(Ordering::Relaxed) {
             return Err("the sink said no".into());
         }
         if let Some(cp) = self.on_read.as_ref().and_then(|f| f(&name)) {
@@ -811,6 +811,16 @@ fn a_late_chain_leaves_the_others_their_answers() {
         assert_eq!(out[..2], [Ok(()), Ok(())]);
         assert!(unread(&out[2]), "{out:?}");
     }
+
+    // A delivery of the late chain on record: it has no keys, required reference or not.
+    let sent = newest(&bed.audit, "beta");
+    bed.delivered("beta", &sent);
+    let out = bed.check(late(&[]), false, &[]).judge_tenants(due().into());
+    assert_eq!((&out[0], &out[2]), (&Ok(()), &Ok(())));
+    assert!(
+        matches!(&out[1], Err(RollbackVerdict::Unavailable(w)) if w.contains(LATE)),
+        "{out:?}"
+    );
 }
 
 /// The chains of a run share one time to wait for the sink, whichever page they are on; only
@@ -1067,6 +1077,78 @@ fn a_chain_whose_keys_change_during_the_check_is_judged_under_the_new_ones() {
         let held = check.take_held();
         assert_eq!(held.contains_key(&t("acme")), planted, "{held:?}");
         assert_eq!(asked.lock().unwrap()["acme"].len(), 2, "read again once");
+    }
+}
+
+/// The sink's first answer does not verify, the keys changed since, and the chain is read
+/// again: with no answer the second time, late or refused, the first one stands and the tenant
+/// is held. It is not passed by what the database holds, also where no reference is required.
+#[test]
+fn a_second_read_with_no_answer_does_not_pass_the_tenant() {
+    let test = "a_second_read_with_no_answer_does_not_pass_the_tenant";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    for name in ["acme", "beta"] {
+        bed.key(name);
+        bed.write(name, 2);
+    }
+    let foreign = bed.lost("acme", 2, "beta");
+    for (late, required) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (audit, foreign) = (Arc::clone(&bed.audit), foreign.clone());
+        let answers = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let first = Arc::clone(&answers);
+        let on_read = move |asked: &str| {
+            (asked == "acme").then(|| {
+                first.store(false, Ordering::Relaxed);
+                audit
+                    .chain_set_signer(&t("acme"), Some(issuer().detached_signer()))
+                    .unwrap();
+                foreign.clone()
+            })
+        };
+        let acme = Some("acme".to_owned());
+        let sink = Sink {
+            on_read: Some(Box::new(on_read)),
+            healed: answers,
+            hangs: acme.clone().filter(|_| late),
+            refuses: acme.filter(|_| !late),
+            ..Sink::default()
+        };
+        let calls = Arc::clone(&sink.calls);
+        let check = bed.check(sink, required, &[]).holding(true);
+        let what = format!("late {late}, required {required}");
+        assert_eq!(check.run(When::Takeover), Ok(None), "{what}");
+        let held: Vec<_> = check.take_held().into_keys().collect();
+        assert_eq!(held, [t("acme")], "{what}");
+        assert_eq!(calls.lock().unwrap().len(), 2, "{what}: read again once");
+    }
+}
+
+/// The platform chain that the database does not hold, on a node with its key, beside a sink
+/// that gives no answer for it: as a registered tenant's, the run fails where a reference is
+/// required and else goes on.
+#[test]
+fn a_platform_chain_not_in_the_database_ends_by_the_same_rule() {
+    let test = "a_platform_chain_not_in_the_database_ends_by_the_same_rule";
+    let Some(mut bed) = Bed::new(test) else {
+        return;
+    };
+    bed.key("platform");
+    for (late, required) in [(true, true), (true, false), (false, true), (false, false)] {
+        let platform = Some("platform".to_owned());
+        let sink = Sink {
+            hangs: platform.clone().filter(|_| late),
+            refuses: platform.filter(|_| !late),
+            ..Sink::default()
+        };
+        let check = bed.check(sink, required, &[]).judging_platform(true);
+        let out = check.run(When::Start);
+        if required {
+            assert!(unavailable(&out).contains("tenant `platform`"), "{out:?}");
+        } else {
+            assert_eq!(out, Ok(None), "late {late}");
+        }
     }
 }
 

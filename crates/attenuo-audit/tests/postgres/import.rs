@@ -1390,13 +1390,12 @@ fn a_source_this_build_cannot_read_is_refused() {
         Some("PRAGMA user_version = 99"),
         "schema_version",
     );
-    // A file of the version before this one is refused until it is migrated.
+    // A file of an older version is refused until it is migrated.
     try_copy(
         "version-before.db",
         Some(&format!(
-            "{}; PRAGMA user_version = {}",
-            attenuo_audit::sqlite::undo_delegated_keys_sql(),
-            POSTGRES_SCHEMA_VERSION - 1
+            "{}; PRAGMA user_version = 22",
+            attenuo_audit::sqlite::undo_delegated_keys_sql()
         )),
         "schema_version",
     );

@@ -779,7 +779,16 @@ impl FullCheck {
                 if !keys.kids().eq(due.keys.kids()) {
                     let again = [Due::new(t.clone(), keys, seen.view.is_some())];
                     if let Some(seen) = self.read(&again, time)?.first() {
-                        judged = judge_one(&again[0], seen, self.required);
+                        let now = judge_one(&again[0], seen, self.required);
+                        // A sink that does not answer the second time says nothing about its
+                        // first answer, which stands: the tenant is not passed for it.
+                        let answered = !matches!(seen.newest, Newest::NotRead(_));
+                        if answered
+                            || again[0].keys.is_empty()
+                            || matches!(now, Err(RollbackVerdict::Rollback(_)))
+                        {
+                            judged = now;
+                        }
                     }
                 }
             }

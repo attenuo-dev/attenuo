@@ -71,20 +71,20 @@ Each delivery of the sink is also kept in the database (`checkpoint_deliveries`)
 
 A failure at start refuses the start. A failure at takeover refuses the takeover. A rollback found by either check is kept until the process ends: the node never leads again, `503 audit_rollback_detected` answers every leader-only route, and `/readyz` is 503. A check that could not be made (the sink is down) refuses only that start, takeover or renewal; it is tried again.
 
-#### When the sink is late for some chains
-
-The log says `the sink did not answer in time for some chains of the full rollback check`, with their number in `chains`, and `cluster_rollback_late_total` rises by it. The sink is too slow for the number of chains, or it did not answer for a while. A chain never has more than its third of the time that is left, also when `timeout_seconds` in `[audit.sink]` is longer: at a takeover that is 10 seconds for the first chains and less for later ones.
-
-- **With a rollback reference required**, or with a delivery of a late chain on record, the check fails. A node that was taking the lead does not lead, and tries again later. A node that was starting stops: start it again. A failed check keeps nothing of what it read, and the next one has the whole time.
-- **With `none_attested` and no delivery on record**, the node goes on. The late chains were then checked by the database alone.
-
-If it happens again, measure how long one read of the sink takes, and look for a limit on the number of requests. The check makes one read for each tenant, 16 at a time. So the number of tenants divided by 16, times the seconds of one read, must stay well below 30.
-
 **A rollback the cheap check found is kept in memory only.** A node that restarts forgets it. At start the full check runs, and it finds the rollback again only when it reaches below what the sink holds. A rollback inside the unsigned tail, which only the cheap check saw, is then not found. Do not restart a node that reports a rollback: follow [When a rollback is detected](#when-a-rollback-is-detected).
 
 **The window after a database failover.** When the database fails over to a standby that is behind (with `storage` or `async_accepted`, or a `synchronous` setup that was not), a node that leads finds it at its next tick of the leader lease, at most `leader_ttl_seconds` less `leader_margin_ms` later (a new connection, or a changed timeline, runs the full check before the lease uses it). Requests served in that window run on the database that lost commits.
 
 **What is not caught.** A rollback inside the tail that never reached the sink, on a node that had not seen it yet. Only synchronous replication prevents that.
+
+### When the sink is late for some chains
+
+The log says `the sink did not answer in time for some chains of the full rollback check`, with their number in `chains`. At a takeover, a reconnect and a tenants reload `cluster_rollback_late_total` rises by it; a start only logs it. The sink is too slow for the number of chains, or it did not answer for a while. A chain never has more than its third of the time that is left, also when `timeout_seconds` in `[audit.sink]` is longer: at a takeover that is 10 seconds for the first chains and less for later ones.
+
+- **With a rollback reference required**, or with a delivery of a late chain on record, the check fails. A node that was taking the lead does not lead, and tries again later. A node that was starting stops: start it again. A failed check keeps nothing of what it read, and the next one has the whole time.
+- **With `none_attested` and no delivery on record**, the node goes on. The late chains were then checked by the database alone.
+
+If it happens again, measure how long one read of the sink takes, and look for a limit on the number of requests. The check makes one read for each tenant, 16 at a time. So the number of tenants divided by 16, times the seconds of one read, must stay well below 30.
 
 ## When a rollback is detected
 

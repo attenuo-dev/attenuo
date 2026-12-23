@@ -3379,17 +3379,17 @@ mod tests {
         }
     }
 
-    /// A build of version 21 does not run on version 22, where it would let a person sign in
-    /// whose account is blocked: it refuses the schema (`SchemaTooNew`), at open and at a
-    /// takeover. This build runs on it.
+    /// A build of the version before does not run on version 22, where it would let a person
+    /// sign in whose account is blocked, nor on 23 or 24, which hold a table or an index it does
+    /// not know: it refuses the schema (`SchemaTooNew`), at open and at a takeover. This build
+    /// runs on each.
     #[test]
-    fn a_build_of_the_version_before_does_not_run_on_version_22_or_24() {
-        let step = MIGRATIONS.iter().find(|m| m.version == 22).unwrap();
-        assert!(!runs_on(21, step.version, step.compatible_from));
-        assert!(runs_on(22, step.version, step.compatible_from));
-        let step = MIGRATIONS.iter().find(|m| m.version == 24).unwrap();
-        assert!(!runs_on(23, step.version, step.compatible_from));
-        assert!(runs_on(24, step.version, step.compatible_from));
+    fn a_build_of_the_version_before_does_not_run_on_versions_22_to_24() {
+        for version in [22, 23, 24] {
+            let step = MIGRATIONS.iter().find(|m| m.version == version).unwrap();
+            assert!(!runs_on(version - 1, step.version, step.compatible_from));
+            assert!(runs_on(version, step.version, step.compatible_from));
+        }
     }
 
     /// Version 11 adds the column to the tables SQLite's migration 11 adds it to, and to
