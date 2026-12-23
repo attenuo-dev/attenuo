@@ -153,10 +153,12 @@ fuzz_target!(|input: Input| {
     };
 
     let token = format!("{message}.{signature}");
+    // The JSON parser stops at 128 arrays and objects inside each other.
+    let readable = serde_json::from_str::<Value>(&header).is_ok();
     let accepted = verifier.verify(&token, f.now).is_ok();
     assert_eq!(
         accepted,
-        unchanged && header_is_good(input.p256, &input.header),
+        unchanged && readable && header_is_good(input.p256, &input.header),
         "{header}"
     );
 });

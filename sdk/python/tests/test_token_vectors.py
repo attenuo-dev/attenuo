@@ -69,7 +69,7 @@ def test_a_shared_token_gets_its_verdict(case: dict[str, Any]) -> None:
     assert refusal(str(error.value)) == case["refused"], str(error.value)
 
 
-ACCEPTED = [c for c in VECTORS["cases"] if c["refused"] is None]
+ACCEPTED: list[dict[str, Any]] = [c for c in VECTORS["cases"] if c["refused"] is None]
 
 
 def algorithm(case: dict[str, Any]) -> str:
