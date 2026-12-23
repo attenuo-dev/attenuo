@@ -38,7 +38,8 @@
 //! sign in under [`UnknownAccounts::Allow`]). A new row starts with `unknown_change` as its
 //! `last_change`, so that a row made meanwhile does not let such a sign-in through. A create
 //! that says a person may not sign in, and that finds no place for the row, does the same for
-//! that one person: the sessions with the `external_id` go, and `unknown_change` goes up.
+//! that one person: the sessions with the `external_id` go, and `unknown_change` goes up. A
+//! deleted account has its row still, so its `last_change` goes up in place of `unknown_change`.
 //!
 //! Every write that leaves an account not usable ([`ConsoleAccount::usable`]) signs it out, and
 //! so does an update that says `active: false` anywhere, also when a later `true` counts.
