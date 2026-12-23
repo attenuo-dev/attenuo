@@ -58,11 +58,16 @@ use crate::lease::{
     IssuedLease, LeasePrune, LeasePruneState, LeaseRow, LeaseSelector, LeaseStatus, LeaseSubtree,
     PruneOps, RunLabel, RunSweep, SelectorRevocation, SessionBinding, SessionPrune,
 };
+use crate::sealed_rows::{
+    open_rows, open_subjects, revoke_until_stable, wanted, with_user, Ready, Reason, StoredLease,
+    StoredReason, StoredReasons, UserWrite, Wanted,
+};
 use crate::spans::{
     distinct_hashes, evictions, message_room, SpanHit, MAX_SEQS_PER_PROBE, MAX_SPANS_PER_RUN,
 };
 use crate::sqlite::SpanCountMismatch;
 use crate::store::{LeaseRegistryIn, LeaseTreeIn, RunStateIn};
+use crate::value_seal::{LeaseUser, LeaseUserCells, ValueWriter};
 
 /// `lease` and its ancestors of tenant `$2`, nearest first, up to a root or a parent the
 /// tenant does not hold; a cycle stops at its first repeat.
@@ -84,34 +89,53 @@ const SUBTREE: &str = "WITH RECURSIVE sub (id) AS ( \
          SELECT l.id FROM leases l JOIN sub ON l.parent = sub.id AND l.tenant = $2 \
      ) SELECT id FROM sub";
 
-/// A lease row: `id, parent, expires_at, revoked_at, revoke_reason` from column `at`.
+/// A lease row: `id, parent, expires_at, revoked_at, revoke_reason` from column `at`, with no
+/// reason of its revocation ([`StoredLease`]).
 fn lease_row(r: &Row, at: usize) -> Result<(LeaseId, LeaseRow), AuditError> {
+    stored_lease(r, at).map(|(id, s)| (id, s.row))
+}
+
+/// A lease row as stored, of the columns [`lease_row`] reads.
+fn stored_lease(r: &Row, at: usize) -> Result<(LeaseId, StoredLease), AuditError> {
     let id: String = get(r, at)?;
     let parent: Option<String> = get(r, at + 1)?;
     let expires_at: String = get(r, at + 2)?;
     let revoked_at: Option<String> = get(r, at + 3)?;
     Ok((
         LeaseId(id),
-        LeaseRow {
-            parent: parent.map(LeaseId),
-            expires_at: parse_time(&expires_at)?,
-            revoked_at: revoked_at.as_deref().map(parse_time).transpose()?,
-            revoke_reason: get(r, at + 4)?,
+        StoredLease {
+            row: LeaseRow {
+                parent: parent.map(LeaseId),
+                expires_at: parse_time(&expires_at)?,
+                revoked_at: revoked_at.as_deref().map(parse_time).transpose()?,
+                revoke_reason: None,
+            },
+            reason: get(r, at + 4)?,
         },
     ))
 }
 
+/// The row of `lease` for a check of it: with no reason of its revocation.
 pub(super) fn get_row(
     tx: &mut Tx<'_>,
     t: &str,
     lease: &LeaseId,
 ) -> Result<Option<LeaseRow>, AuditError> {
+    Ok(stored_row(tx, t, lease)?.map(|s| s.row))
+}
+
+/// The row of `lease` as stored.
+fn stored_row(
+    tx: &mut Tx<'_>,
+    t: &str,
+    lease: &LeaseId,
+) -> Result<Option<StoredLease>, AuditError> {
     tx.query_opt(
         "SELECT id, parent, expires_at, revoked_at, revoke_reason FROM leases \
          WHERE id = $1 AND tenant = $2",
         &[&lease.0, &t],
     )?
-    .map(|r| lease_row(&r, 0).map(|(_, row)| row))
+    .map(|r| stored_lease(&r, 0).map(|(_, stored)| stored))
     .transpose()
 }
 
@@ -317,14 +341,22 @@ fn cnf_of(tx: &mut Tx<'_>, t: &str, lease: &LeaseId) -> Result<LeaseCnf, AuditEr
     Ok(LeaseCnf::Recorded(cnf))
 }
 
-type User = (Option<String>, String);
-
-fn user_of(tx: &mut Tx<'_>, t: &str, lease: &LeaseId) -> Result<Option<User>, AuditError> {
+/// The recorded user of `lease`, as stored.
+fn user_of(
+    tx: &mut Tx<'_>,
+    t: &str,
+    lease: &LeaseId,
+) -> Result<Option<LeaseUserCells>, AuditError> {
     tx.query_opt(
         "SELECT issuer, subject FROM lease_subjects WHERE id = $1 AND tenant = $2",
         &[&lease.0, &t],
     )?
-    .map(|r| Ok((get(&r, 0)?, get(&r, 1)?)))
+    .map(|r| {
+        Ok(LeaseUserCells {
+            issuer: get(&r, 0)?,
+            subject: get(&r, 1)?,
+        })
+    })
     .transpose()
 }
 
@@ -403,29 +435,28 @@ fn cnf_in(
     }
 }
 
-/// The write-once write of `record_subject` (`issuer` `None`: a recorded issuer is kept and
-/// not compared) or `record_originating_user`.
+/// The write-once write of `user`, whose `cells` are what is stored for it
+/// (`record_subject` or `record_originating_user`), for a lease known to exist. A row given
+/// back is a sealed one the caller must open to compare, with its transaction rolled back
+/// ([`with_user`]).
 fn user_in(
     tx: &mut Tx<'_>,
     t: &str,
     lease: &LeaseId,
-    issuer: Option<&str>,
-    subject: &str,
-) -> Result<(), AuditError> {
-    tx.execute(
+    user: &UserWrite<'_>,
+    cells: &LeaseUserCells,
+    w: &ValueWriter<'_>,
+    accepted: Option<&LeaseUserCells>,
+) -> Result<Option<LeaseUserCells>, AuditError> {
+    let inserted = tx.execute(
         "INSERT INTO lease_subjects (tenant, id, subject, issuer) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (id) DO NOTHING",
-        &[&t, &lease.0, &subject, &issuer],
+        &[&t, &lease.0, &cells.subject, &cells.issuer],
     )?;
     match user_of(tx, t, lease)? {
-        // A row without an issuer (from before issuers were kept) accepts the same subject
-        // and stays as it is.
-        Some((i, s))
-            if s == subject && (issuer.is_none() || i.is_none() || i.as_deref() == issuer) =>
-        {
-            Ok(())
-        }
-        _ => Err(AuditError::BindingConflict(lease.0.clone())),
+        Some(have) if inserted == 1 && have == *cells => Ok(None),
+        Some(have) => user.write_once().compare(w, lease, have, accepted),
+        None => Err(AuditError::BindingConflict(lease.0.clone())),
     }
 }
 
@@ -474,19 +505,23 @@ fn sessions_of(tx: &mut Tx<'_>, t: &str, session: &str) -> Result<Vec<SessionBin
     .collect()
 }
 
-/// The unrevoked leases `selector` names.
-fn matches(tx: &mut Tx<'_>, t: &str, selector: &LeaseSelector) -> Result<Vec<LeaseId>, AuditError> {
-    match selector {
-        LeaseSelector::Subject(subject) => tx
-            .query(
-                "SELECT l.id FROM lease_subjects s JOIN leases l \
-                 ON l.id = s.id AND l.tenant = s.tenant \
-                 WHERE s.subject = $1 AND s.tenant = $2 AND l.revoked_at IS NULL ORDER BY l.id",
-                &[subject, &t],
-            )?
-            .iter()
-            .map(|r| get::<String>(r, 0).map(LeaseId))
-            .collect(),
+/// The unrevoked leases `wanted` names.
+fn matches(tx: &mut Tx<'_>, t: &str, wanted: &Wanted<'_>) -> Result<Vec<LeaseId>, AuditError> {
+    match wanted.selector {
+        LeaseSelector::Subject(_) => {
+            let mut out = Vec::new();
+            for subject in wanted.subject_values() {
+                for r in tx.query(
+                    "SELECT l.id FROM lease_subjects s JOIN leases l \
+                     ON l.id = s.id AND l.tenant = s.tenant \
+                     WHERE s.subject = $1 AND s.tenant = $2 AND l.revoked_at IS NULL ORDER BY l.id",
+                    &[subject, &t],
+                )? {
+                    out.push(LeaseId(get(&r, 0)?));
+                }
+            }
+            Ok(out)
+        }
         LeaseSelector::Chain(root) => chain_matches(tx, t, root),
         LeaseSelector::Session(session) => {
             let mut out = Vec::new();
@@ -498,13 +533,13 @@ fn matches(tx: &mut Tx<'_>, t: &str, selector: &LeaseSelector) -> Result<Vec<Lea
     }
 }
 
-/// What `selector` matches and every lease a revocation would change.
-fn selected(
+/// What `wanted` matches and every lease a revocation would change.
+pub(super) fn selected(
     tx: &mut Tx<'_>,
     t: &str,
-    selector: &LeaseSelector,
+    wanted: &Wanted<'_>,
 ) -> Result<SelectorRevocation, AuditError> {
-    let matched = matches(tx, t, selector)?;
+    let matched = matches(tx, t, wanted)?;
     let mut cascade = Vec::new();
     for m in &matched {
         cascade.extend(unrevoked_subtree(tx, t, m)?);
@@ -519,7 +554,7 @@ fn revoke_subtree(
     tx: &mut Tx<'_>,
     t: &str,
     lease: &LeaseId,
-    reason: &str,
+    reason: &StoredReason<'_>,
     now: OffsetDateTime,
 ) -> Result<u64, AuditError> {
     let sub: Vec<String> = tx
@@ -528,13 +563,29 @@ fn revoke_subtree(
         .map(|r| get(r, 0))
         .collect::<Result<_, _>>()?;
     let now = fmt_time(now)?;
-    let changed = tx
-        .query(
+    let changed = if reason.per_lease() {
+        // The leases left to revoke cannot change under the root's lock.
+        let live = unrevoked_subtree(tx, t, lease)?;
+        let reasons = live
+            .iter()
+            .map(|id| reason.of(id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let live: Vec<&str> = live.iter().map(|id| id.0.as_str()).collect();
+        tx.query(
+            "UPDATE leases SET revoked_at = $2, revoke_reason = r.reason \
+             FROM unnest($1::text[], $3::text[]) AS r (id, reason) \
+             WHERE leases.id = r.id AND leases.tenant = $4 AND leases.revoked_at IS NULL \
+             RETURNING leases.id",
+            &[&live, &now, &reasons, &t],
+        )?
+    } else {
+        tx.query(
             "UPDATE leases SET revoked_at = $2, revoke_reason = $3 \
              WHERE id = ANY($1) AND tenant = $4 AND revoked_at IS NULL RETURNING id",
-            &[&sub, &now, &reason, &t],
+            &[&sub, &now, &reason.of(lease)?, &t],
         )?
-        .len() as u64;
+    }
+    .len() as u64;
     // A revoked run's span index ends with it, and its count (chain ids are root leases).
     tx.execute(
         "DELETE FROM run_spans WHERE chain_id = ANY($1) AND tenant = $2",
@@ -585,7 +636,10 @@ fn register_locks(
 
 /// The subject lock of `subject` in tenant `t` (see the module docs): the default tenant's
 /// key is the subject alone, as before tenants; another tenant's names the tenant too, so a
-/// revocation by user in one tenant never waits for an issue in another.
+/// revocation by user in one tenant never waits for an issue in another. For an encrypted
+/// tenant `subject` is the subject's keyed tag, never the subject: `pg_locks` shows a digest of
+/// what is locked. An issue locks the tag it stores and a revocation by user every tag it looks
+/// up, so the two meet on it.
 pub(crate) fn subject_lock<'a>(t: &'a str, subject: &'a str) -> (&'static str, Vec<&'a str>) {
     if t == attenuo_core::tenant::DEFAULT_TENANT {
         ("subject", vec![subject])
@@ -663,10 +717,28 @@ pub(super) fn count_after(row: &Row, now: OffsetDateTime) -> Result<u64, AuditEr
     Ok(n)
 }
 
+/// How one transaction of an issue ended.
+enum Issue {
+    /// The lease is issued, now or before.
+    Done,
+    /// Rolled back: the subject lock was not taken and the parent's tree is gone under the
+    /// locks. The caller runs it again with the lock.
+    LockSubject,
+    /// Rolled back: the lease is known, and its sealed user must be opened to compare it.
+    Unopened(LeaseUserCells),
+}
+
+/// The user of an issue: its cells as this issue stores them, and the row the caller compared
+/// already, if any ([`with_user`]).
+struct IssuedUser<'a> {
+    user: &'a UserWrite<'a>,
+    cells: LeaseUserCells,
+    writer: &'a ValueWriter<'a>,
+    accepted: Option<&'a LeaseUserCells>,
+}
+
 /// The issue of `issued`, in the method's transaction. With `subject_lock`, the subject lock
-/// is taken whatever the parent; without, only when no ancestor is known. `None` (and a
-/// rollback) when it was not taken and the parent's tree is gone under the locks: the caller
-/// runs it again with the lock.
+/// is taken whatever the parent; without, only when no ancestor is known.
 fn issue_in(
     tx: &mut Tx<'_>,
     t: &str,
@@ -674,7 +746,8 @@ fn issue_in(
     expires: &str,
     subject_lock: bool,
     cap: Option<u64>,
-) -> Result<End<Option<()>>, AuditError> {
+    user: &IssuedUser<'_>,
+) -> Result<End<Issue>, AuditError> {
     let lease = &issued.lease;
     let parent = issued.parent.as_ref();
     let parent_id = parent.map(|p| p.0.as_str());
@@ -691,11 +764,11 @@ fn issue_in(
         _ => false,
     };
     if !has_ancestor {
-        tx.lock_keys([self::subject_lock(t, &issued.subject)])?;
+        tx.lock_keys([self::subject_lock(t, &user.cells.subject)])?;
     }
     let path = register_locks(tx, t, lease, parent)?;
     if has_ancestor && path.is_empty() {
-        return Ok(End::Rollback(None));
+        return Ok(End::Rollback(Issue::LockSubject));
     }
     refuse_revoked_ancestor(parent, &path)?;
     // A lease id is issued once: the same issue again is a no-op, anything else on a known
@@ -715,18 +788,20 @@ fn issue_in(
                     && binding_of(tx, t, lease)?.as_deref() == Some(issued.binding.as_str())
                     && resources_of(tx, t, lease)? == issued.resources
                     && cnf_of(tx, t, lease)? == LeaseCnf::Recorded(issued.cnf.clone())
-                    && user_of(tx, t, lease)?
-                        == Some((Some(issued.issuer.clone()), issued.subject.clone()))
             }
             // The insert met a row under this id that this tenant does not hold: a lease id
             // is unique in the whole store, so another tenant holds it. Its row is not read
             // (row-level security hides it from this transaction).
             None => return Err(AuditError::HeldByOtherTenant(lease.0.clone())),
         };
-        return if same {
-            Ok(End::Commit(Some(())))
-        } else {
-            Err(AuditError::BindingConflict(lease.0.clone()))
+        return match user_of(tx, t, lease)? {
+            Some(have) if same => Ok(
+                match user.user.compare(user.writer, lease, have, user.accepted)? {
+                    None => End::Commit(Issue::Done),
+                    Some(unopened) => End::Rollback(Issue::Unopened(unopened)),
+                },
+            ),
+            _ => Err(AuditError::BindingConflict(lease.0.clone())),
         };
     }
     // Counted with the new lease, under the quota's lock: an error rolls the issue back.
@@ -741,9 +816,65 @@ fn issue_in(
     }
     resources_in(tx, t, lease, &issued.resources)?;
     cnf_in(tx, t, lease, issued.cnf.as_ref())?;
-    user_in(tx, t, lease, Some(&issued.issuer), &issued.subject)?;
+    let unopened = user_in(
+        tx,
+        t,
+        lease,
+        user.user,
+        &user.cells,
+        user.writer,
+        user.accepted,
+    )?;
+    if let Some(unopened) = unopened {
+        return Ok(End::Rollback(Issue::Unopened(unopened)));
+    }
     bind_in(tx, t, lease, &issued.binding)?;
-    Ok(End::Commit(Some(())))
+    Ok(End::Commit(Issue::Done))
+}
+
+impl PostgresLeaseStore {
+    /// The recorded user of `lease`.
+    fn user(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<LeaseUser>, AuditError> {
+        let t = tenant.as_str();
+        self.tenant_snapshot(tenant, |tx| user_of(tx, t, lease))?
+            .map(|cells| self.values(tenant)?.reader()?.lease_user(&lease.0, &cells))
+            .transpose()
+    }
+
+    /// `record_subject` (`issuer` `None`: a recorded issuer is kept and not compared) or
+    /// `record_originating_user`.
+    fn record_user(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+        issuer: Option<&str>,
+        subject: &str,
+    ) -> Result<(), AuditError> {
+        let t = tenant.as_str();
+        let user = UserWrite {
+            issuer,
+            subject,
+            exact: false,
+        };
+        with_user(
+            &user,
+            lease,
+            || self.values(tenant),
+            |accepted| {
+                self.sealing_write(tenant, |w| {
+                    let cells = w.lease_user(&lease.0, issuer, subject)?;
+                    self.tenant_write_with(tenant, |tx| {
+                        known(tx, t, lease)?;
+                        let unopened = user_in(tx, t, lease, &user, &cells, w, accepted)?;
+                        Ok(match unopened {
+                            None => End::Commit(None),
+                            unopened => End::Rollback(unopened),
+                        })
+                    })
+                })
+            },
+        )
+    }
 }
 
 impl LeaseRegistryIn for PostgresLeaseStore {
@@ -894,11 +1025,7 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         lease: &LeaseId,
         subject: &str,
     ) -> Result<(), AuditError> {
-        let t = tenant.as_str();
-        self.tenant_write(tenant, |tx| {
-            known(tx, t, lease)?;
-            user_in(tx, t, lease, None, subject)
-        })
+        self.record_user(tenant, lease, None, subject)
     }
 
     fn record_originating_user(
@@ -908,11 +1035,7 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         issuer: &str,
         subject: &str,
     ) -> Result<(), AuditError> {
-        let t = tenant.as_str();
-        self.tenant_write(tenant, |tx| {
-            known(tx, t, lease)?;
-            user_in(tx, t, lease, Some(issuer), subject)
-        })
+        self.record_user(tenant, lease, Some(issuer), subject)
     }
 
     fn originating_user(
@@ -920,16 +1043,12 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         tenant: &TenantId,
         lease: &LeaseId,
     ) -> Result<Option<(String, String)>, AuditError> {
-        let t = tenant.as_str();
-        let user = self.tenant_snapshot(tenant, |tx| user_of(tx, t, lease))?;
-        Ok(user.and_then(|(issuer, subject)| Some((issuer?, subject))))
+        let user = self.user(tenant, lease)?;
+        Ok(user.and_then(|u| Some((u.issuer?, u.subject))))
     }
 
     fn subject(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<String>, AuditError> {
-        let t = tenant.as_str();
-        Ok(self
-            .tenant_snapshot(tenant, |tx| user_of(tx, t, lease))?
-            .map(|(_, s)| s))
+        Ok(self.user(tenant, lease)?.map(|u| u.subject))
     }
 
     fn subjects(
@@ -939,15 +1058,22 @@ impl LeaseRegistryIn for PostgresLeaseStore {
     ) -> Result<BTreeMap<LeaseId, String>, AuditError> {
         let t = tenant.as_str();
         let wanted: Vec<&str> = leases.iter().map(|l| l.0.as_str()).collect();
-        self.tenant_snapshot(tenant, |tx| {
+        let stored = self.tenant_snapshot(tenant, |tx| {
             tx.query(
-                "SELECT id, subject FROM lease_subjects WHERE id = ANY($1) AND tenant = $2",
+                "SELECT id, subject, issuer FROM lease_subjects WHERE id = ANY($1) AND tenant = $2",
                 &[&wanted, &t],
             )?
             .iter()
-            .map(|r| Ok((LeaseId(get(r, 0)?), get(r, 1)?)))
-            .collect()
-        })
+            .map(|r| {
+                let cells = LeaseUserCells {
+                    subject: get(r, 1)?,
+                    issuer: get(r, 2)?,
+                };
+                Ok((LeaseId(get(r, 0)?), cells))
+            })
+            .collect::<Result<_, AuditError>>()
+        })?;
+        open_subjects(stored, || self.values(tenant))
     }
 
     fn preview_selected(
@@ -956,7 +1082,8 @@ impl LeaseRegistryIn for PostgresLeaseStore {
         selector: &LeaseSelector,
     ) -> Result<SelectorRevocation, AuditError> {
         let t = tenant.as_str();
-        self.tenant_fenced_snapshot(tenant, |tx| selected(tx, t, selector))
+        let wanted = wanted(selector, || self.values(tenant))?;
+        self.tenant_fenced_snapshot(tenant, |tx| selected(tx, t, &wanted))
     }
 
     fn revoke_selected(
@@ -1250,17 +1377,48 @@ pub(super) fn register_issued_on(
     let cap = w.quotas().cap(tenant, crate::QuotaKind::LiveLeases);
     // Run again with the subject lock when the parent's tree went away (a prune) between
     // the first read and the locks: the lease is then a run's root after all.
-    for subject_lock in [false, true] {
-        if let Some(()) = w.run_with(tenant, |tx| {
-            issue_in(tx, t, issued, &expires, subject_lock, cap)
-        })? {
-            return Ok(());
-        }
-    }
-    Err(AuditError::Storage(format!(
-        "the tree of lease `{}` kept changing while it was issued",
-        issued.lease.0
-    )))
+    let user = UserWrite {
+        issuer: Some(&issued.issuer),
+        subject: &issued.subject,
+        exact: true,
+    };
+    with_user(
+        &user,
+        &issued.lease,
+        || w.values(tenant),
+        |accepted| {
+            w.sealing_write(tenant, |values| {
+                let user = IssuedUser {
+                    user: &user,
+                    cells: values.lease_user(&issued.lease.0, user.issuer, user.subject)?,
+                    writer: values,
+                    accepted,
+                };
+                for subject_lock in [false, true] {
+                    match w.run_with(tenant, |tx| {
+                        issue_in(tx, t, issued, &expires, subject_lock, cap, &user)
+                    })? {
+                        Issue::Done => return Ok(None),
+                        Issue::Unopened(cells) => return Ok(Some(cells)),
+                        Issue::LockSubject => {}
+                    }
+                }
+                Err(AuditError::Storage(format!(
+                    "the tree of lease `{}` kept changing while it was issued",
+                    issued.lease.0
+                )))
+            })
+        },
+    )
+}
+
+/// The text of a revocation through `w` ([`Reason`]).
+pub(super) fn reason_on<'a>(
+    w: &'a impl Writer,
+    tenant: &'a TenantId,
+    text: &'a str,
+) -> Reason<'a, impl FnMut(bool) -> Result<Ready, AuditError> + 'a> {
+    Reason::new(text, move |again| w.ready(tenant, again))
 }
 
 /// [`LeaseRegistry::revoke`] through `w`.
@@ -1272,10 +1430,12 @@ pub(super) fn revoke_on(
     now: OffsetDateTime,
 ) -> Result<u64, AuditError> {
     let t = tenant.as_str();
-    w.run(tenant, |tx| revoke_in(tx, t, lease, reason, now))
+    reason_on(w, tenant, reason)
+        .run(|reason| w.run(tenant, |tx| revoke_in(tx, t, lease, reason, now)))
 }
 
-/// [`LeaseRegistry::revoke_selected`] through `w`.
+/// [`LeaseRegistry::revoke_selected`] through `w`. A unit reads the tenant's index keys once,
+/// before its transaction, and again after its commit ([`Writer::reread_at_commit`]).
 pub(super) fn revoke_selected_on(
     w: &impl Writer,
     tenant: &TenantId,
@@ -1284,9 +1444,17 @@ pub(super) fn revoke_selected_on(
     now: OffsetDateTime,
 ) -> Result<SelectorRevocation, AuditError> {
     let t = tenant.as_str();
-    w.run(tenant, |tx| {
-        revoke_selected_in(tx, t, selector, reason, now)
-    })
+    let mut reason = reason_on(w, tenant, reason);
+    let mut pass = |wanted: &Wanted<'_>| {
+        reason.run(|reason| w.run(tenant, |tx| revoke_selected_in(tx, t, wanted, reason, now)))
+    };
+    if w.commits() {
+        return revoke_until_stable(selector, || w.values(tenant), pass);
+    }
+    let wanted = wanted(selector, || w.values(tenant))?;
+    let out = pass(&wanted)?;
+    w.reread_at_commit(&wanted);
+    Ok(out)
 }
 
 /// [`LeaseRegistry::renew`] through `w`.
@@ -1348,7 +1516,7 @@ pub(super) fn revoke_in(
     tx: &mut Tx<'_>,
     t: &str,
     lease: &LeaseId,
-    reason: &str,
+    reason: &StoredReason<'_>,
     now: OffsetDateTime,
 ) -> Result<u64, AuditError> {
     let path = lock_roots(tx, t, &[lease])?.swap_remove(0);
@@ -1363,19 +1531,20 @@ pub(super) fn revoke_in(
 pub(super) fn revoke_selected_in(
     tx: &mut Tx<'_>,
     t: &str,
-    selector: &LeaseSelector,
-    reason: &str,
+    wanted: &Wanted<'_>,
+    reason: &StoredReason<'_>,
     now: OffsetDateTime,
 ) -> Result<SelectorRevocation, AuditError> {
-    if let LeaseSelector::Subject(subject) = selector {
-        tx.lock_keys([subject_lock(t, subject)])?;
+    let locks = &wanted.subjects.locks;
+    if !locks.is_empty() {
+        tx.lock_keys(locks.iter().map(|s| subject_lock(t, s)))?;
     }
     // Lock the roots of what the selector names now, then read it again under the locks: a
     // register in one of these trees has committed or waits.
-    let first = matches(tx, t, selector)?;
+    let first = matches(tx, t, wanted)?;
     let starts: Vec<&LeaseId> = first.iter().collect();
     let paths = lock_roots(tx, t, &starts)?;
-    let out = selected(tx, t, selector)?;
+    let out = selected(tx, t, wanted)?;
     let mut guard: Vec<String> = paths.iter().flat_map(|p| ids(p)).collect();
     guard.extend(out.revoked.iter().map(|l| l.0.clone()));
     guard.sort();
@@ -1389,8 +1558,37 @@ pub(super) fn revoke_selected_in(
 
 impl LeaseTreeIn for PostgresLeaseStore {
     fn get(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
+        Ok(self.rows(tenant, &[lease])?.remove(lease))
+    }
+
+    fn rows(
+        &self,
+        tenant: &TenantId,
+        leases: &[&LeaseId],
+    ) -> Result<BTreeMap<LeaseId, LeaseRow>, AuditError> {
         let t = tenant.as_str();
-        self.tenant_fenced_snapshot(tenant, |tx| get_row(tx, t, lease))
+        let wanted: Vec<&str> = leases.iter().map(|l| l.0.as_str()).collect();
+        let stored = self.tenant_fenced_snapshot(tenant, |tx| {
+            tx.query(
+                "SELECT id, parent, expires_at, revoked_at, revoke_reason FROM leases \
+                 WHERE id = ANY($1) AND tenant = $2",
+                &[&wanted, &t],
+            )?
+            .iter()
+            .map(|r| stored_lease(r, 0))
+            .collect::<Result<Vec<_>, AuditError>>()
+        })?;
+        open_rows(stored, || self.values(tenant))
+    }
+
+    fn expires_at(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+    ) -> Result<Option<OffsetDateTime>, AuditError> {
+        let t = tenant.as_str();
+        let row = self.tenant_fenced_snapshot(tenant, |tx| get_row(tx, t, lease))?;
+        Ok(row.map(|r| r.expires_at))
     }
 
     fn parents(
@@ -1424,7 +1622,9 @@ impl LeaseTreeIn for PostgresLeaseStore {
         max_nodes: usize,
     ) -> Result<Option<LeaseSubtree>, AuditError> {
         let t = tenant.as_str();
-        self.tenant_fenced_snapshot(tenant, |tx| {
+        let read = self.tenant_fenced_snapshot(tenant, |tx| {
+            // The reasons of the revoked leases, as stored: opened after the snapshot.
+            let mut reasons = StoredReasons::default();
             let Some(row) = get_row(tx, t, lease)? else {
                 return Ok(None);
             };
@@ -1444,19 +1644,32 @@ impl LeaseTreeIn for PostgresLeaseStore {
                     &[&lease.0, &fetch, &t],
                 )?
                 .iter()
-                .map(|r| lease_row(r, 0))
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|r| {
+                    let (id, stored) = stored_lease(r, 0)?;
+                    let row = reasons.keep(&id, stored);
+                    Ok((id, row))
+                })
+                .collect::<Result<Vec<_>, AuditError>>()?;
             let truncated = found.len() > max_nodes;
             let mut nodes = breadth_first(lease, found);
             nodes.truncate(max_nodes);
-            let ancestors = ancestors_of(lease, &row, |id| get_row(tx, t, id))?;
-            Ok(Some(LeaseSubtree {
+            let ancestors = ancestors_of(lease, &row, |id| {
+                Ok(stored_row(tx, t, id)?.map(|s| reasons.keep(id, s)))
+            })?;
+            let tree = LeaseSubtree {
                 nodes,
                 ancestors,
                 would_revoke,
                 truncated,
-            }))
-        })
+                keys_unavailable: false,
+            };
+            Ok(Some((tree, reasons)))
+        })?;
+        let Some((mut tree, reasons)) = read else {
+            return Ok(None);
+        };
+        reasons.open_tree(&mut tree, || self.values(tenant))?;
+        Ok(Some(tree))
     }
 }
 

@@ -118,24 +118,33 @@ fn required() -> bool {
     required_from(value.as_deref()).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// Every case on Postgres, when the backend exists and its database can be reached. Each
-/// case runs whatever the others do, and every failure is named at the end.
+/// Every case on Postgres, when the backend exists and its database can be reached.
 #[test]
 fn postgres_backend() {
-    let f = match decide(availability(), required()) {
-        Plan::Run(f) => f,
-        Plan::Skip(why) => {
-            eprintln!("{why}");
-            return;
-        }
-        Plan::Fail(e) => panic!("{e}"),
+    let Some(f) = factory_or_skip("conformance") else {
+        return;
     };
+    run_every_case(&*f);
+}
+
+/// Every case on Postgres again, with every value sealed under customer-held keys
+/// ([`Sealed`](crate::factory::Sealed)).
+#[test]
+fn postgres_backend_sealed() {
+    let Some(f) = factory_or_skip("conformance, sealed") else {
+        return;
+    };
+    run_every_case(&crate::factory::Sealed(&*f));
+}
+
+/// Run every case on `f`, whatever the others do; every failure is named at the end. Every
+/// case runs twice, as on the other backends (`main.rs`): for the default tenant, then for
+/// another tenant while the default tenant of the same schema holds rows of its own
+/// (`factory::OtherTenant`).
+fn run_every_case(f: &dyn Factory) {
     let mut failed = Vec::new();
-    // Every case twice, as on the other backends (`main.rs`): for the default tenant, then for
-    // another tenant while the default tenant of the same schema holds rows of its own
-    // (`factory::OtherTenant`).
-    let other = crate::factory::OtherTenant(&*f);
-    let runs: [(&str, &dyn Factory); 2] = [("default", &*f), ("other tenant", &other)];
+    let other = crate::factory::OtherTenant(f);
+    let runs: [(&str, &dyn Factory); 2] = [("default", f), ("other tenant", &other)];
     for (tenant, factory) in runs {
         for case in CASES {
             let outcome =

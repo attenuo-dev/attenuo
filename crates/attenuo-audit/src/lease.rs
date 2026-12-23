@@ -12,7 +12,9 @@ use attenuo_core::limits::MAX_LIMIT;
 use attenuo_core::{Charge, LeaseId, LimitKind, TenantId, WindowCharge};
 use time::OffsetDateTime;
 
-use crate::approval::{rules, Approval, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf};
+use crate::approval::{
+    rules, Approval, ApprovalFacts, ApprovalState, ApprovalTake, Approver, Holder, LeaseCnf,
+};
 use crate::budget::{
     plan, summarize, ChargeOutcome, CounterKey, CounterSummary, HopLimit, ValueKey,
     DISTINCT_VALUE_KIND, USAGE_KINDS,
@@ -542,6 +544,17 @@ impl SelectorRevocation {
         let revoked = matched.iter().cloned().chain(rest).collect();
         Self { matched, revoked }
     }
+
+    /// This revocation and `next`, a later one of the same selector, as one.
+    #[must_use]
+    pub fn joined(mut self, next: Self) -> Self {
+        if next.revoked.is_empty() {
+            return self;
+        }
+        self.matched.extend(next.matched);
+        self.revoked.extend(next.revoked);
+        Self::from_parts(self.matched, self.revoked)
+    }
 }
 
 /// A lease as the issuer registers it, with everything recorded with it: what
@@ -748,7 +761,9 @@ pub struct LeaseRow {
     pub expires_at: OffsetDateTime,
     /// When it was revoked, directly or as a descendant of a revoked lease.
     pub revoked_at: Option<OffsetDateTime>,
-    /// The reason given with the revocation.
+    /// The reason given with the revocation. `None` when none could be stored, and
+    /// [`REASON_KEY_UNAVAILABLE`](crate::value_seal::REASON_KEY_UNAVAILABLE) while the key it is
+    /// sealed under cannot be used. For people: nothing may decide on it.
     pub revoke_reason: Option<String>,
 }
 
@@ -785,6 +800,10 @@ pub struct LeaseSubtree {
     pub would_revoke: u64,
     /// `nodes` stops short of the whole subtree because it reached `max_nodes`.
     pub truncated: bool,
+    /// A key that a reason of a revoked lease here is sealed under cannot be used now, so
+    /// reasons were left unopened ([`LeaseRow::revoke_reason`]). A caller that shows other
+    /// sealed values with the tree need not ask for their keys.
+    pub keys_unavailable: bool,
 }
 
 impl LeaseSubtree {
@@ -1359,6 +1378,7 @@ impl MemoryTenant {
             ancestors,
             would_revoke,
             truncated,
+            keys_unavailable: false,
         }))
     }
 }
@@ -1963,23 +1983,29 @@ impl ApprovalStore for MemoryTenant {
         let now = approval.created_at;
         let lease_expiry = rules::live_lease(&approval.lease, rows.get(&approval.lease), now)?;
         let mut approvals = self.approvals.lock()?;
+        let calls = [approval.call_hash.clone()];
         if let Some((_, existing)) = approvals
             .values()
-            .find(|(_, a)| rules::reusable(a, approval, now))
+            .find(|(_, a)| rules::reusable(&ApprovalFacts::of(a), approval, &calls, now))
         {
             return Ok((existing.clone(), false));
         }
         let pending = approvals
             .values()
             .filter(|(_, a)| {
-                rules::counts_as_pending(a, rows.get(&a.lease), &approval.chain_id, now)
+                rules::counts_as_pending(
+                    &ApprovalFacts::of(a),
+                    rows.get(&a.lease),
+                    &approval.chain_id,
+                    now,
+                )
             })
             .count();
         rules::below_pending_cap(&approval.chain_id, pending)?;
         // The tenant's quota, counted under the same locks as the write.
         let held = approvals
             .values()
-            .filter(|(_, a)| rules::holds_a_place(a, rows.get(&a.lease), now))
+            .filter(|(_, a)| rules::holds_a_place(&ApprovalFacts::of(a), rows.get(&a.lease), now))
             .count();
         self.one_more(crate::QuotaKind::PendingApprovals, held)?;
         let mut stored = approval.clone();
@@ -2036,7 +2062,7 @@ impl ApprovalStore for MemoryTenant {
         let (_, a) = approvals
             .get_mut(id)
             .ok_or_else(|| AuditError::UnknownApproval(id.to_owned()))?;
-        rules::decidable(a, now)?;
+        rules::decidable(&ApprovalFacts::of(a), now)?;
         rules::live_lease(&a.lease, rows.get(&a.lease), now)?;
         a.state = if grant {
             ApprovalState::Granted
@@ -2062,17 +2088,18 @@ impl ApprovalStore for MemoryTenant {
             return Ok(ApprovalTake::Nothing);
         }
         let mut approvals = self.approvals.lock()?;
+        let calls = [call_hash.to_owned()];
         let usable: Vec<String> = approvals
             .values()
             .map(|(_, a)| a)
-            .filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
+            .filter(|a| rules::usable(&ApprovalFacts::of(a), chain_id, lease, &calls, now))
             .map(|a| a.id.clone())
             .collect();
         let picked = rules::pick(
             usable
                 .iter()
                 .enumerate()
-                .filter_map(|(i, id)| approvals.get(id).map(|(_, a)| (i, a))),
+                .filter_map(|(i, id)| approvals.get(id).map(|(_, a)| (i, ApprovalFacts::of(a)))),
             holder,
         );
         let id = match picked {
@@ -2103,10 +2130,11 @@ impl ApprovalStore for MemoryTenant {
             return Ok(ApprovalTake::Nothing);
         }
         let mut approvals = self.approvals.lock()?;
+        let calls = [call_hash.to_owned()];
         let Some(a) = approvals
             .get_mut(id)
             .map(|(_, a)| a)
-            .filter(|a| rules::usable(a, chain_id, lease, call_hash, now))
+            .filter(|a| rules::usable(&ApprovalFacts::of(a), chain_id, lease, &calls, now))
         else {
             return Ok(ApprovalTake::Nothing);
         };
@@ -2553,7 +2581,9 @@ impl LeaseRegistryIn for MemoryLeaseStore {
                 .approvals
                 .lock()?
                 .values()
-                .filter(|(_, a)| rules::holds_a_place(a, rows.get(&a.lease), now))
+                .filter(|(_, a)| {
+                    rules::holds_a_place(&ApprovalFacts::of(a), rows.get(&a.lease), now)
+                })
                 .count(),
         };
         part.one_more(kind, held)
@@ -2881,6 +2911,27 @@ impl StoreRetention for MemoryLeaseStore {
 impl LeaseTreeIn for MemoryLeaseStore {
     fn get(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
         self.part(tenant)?.get(lease)
+    }
+
+    fn rows(
+        &self,
+        tenant: &TenantId,
+        leases: &[&LeaseId],
+    ) -> Result<BTreeMap<LeaseId, LeaseRow>, AuditError> {
+        let part = self.part(tenant)?;
+        let rows = part.rows.lock()?;
+        Ok(leases
+            .iter()
+            .filter_map(|l| rows.get(*l).map(|r| ((*l).clone(), r.clone())))
+            .collect())
+    }
+
+    fn expires_at(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+    ) -> Result<Option<OffsetDateTime>, AuditError> {
+        Ok(self.part(tenant)?.get(lease)?.map(|r| r.expires_at))
     }
 
     fn parents(

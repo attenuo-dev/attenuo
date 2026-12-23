@@ -503,6 +503,14 @@ const PLATFORM_SCOPE: &[(&str, &str, usize, &str)] = &[
          that tenant's setting, which platform scope does not replace",
     ),
     (
+        "attenuo-audit/src/postgres/key_rows.rs",
+        "platform_fenced_snapshot",
+        1,
+        "the time since when every value of the platform is sealed (`encryption_state`), for \
+         the console's sessions, which are platform rows: the statement names the platform's \
+         row alone, and no tenant's row is read or written",
+    ),
+    (
         "attenuo-audit/src/postgres/mod.rs",
         "Scope::Platform",
         4,

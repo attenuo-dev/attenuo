@@ -1005,14 +1005,34 @@ pub trait StoreRetention: Send + Sync {
 ///
 /// Store faults are listed on [`LeaseStore`].
 pub trait LeaseTree: Send + Sync {
-    /// One lease's row, if known.
+    /// One lease's row, if known. The row of a revoked lease is answered also while the key its
+    /// reason is sealed under cannot be used: see [`LeaseRow::revoke_reason`]. So it is by
+    /// [`rows`](Self::rows) and [`subtree`](Self::subtree).
     ///
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or a query or
-    /// timestamp fault ([`AuditError::Database`], [`AuditError::TimeParse`]) reading the row. An
+    /// timestamp fault ([`AuditError::Database`], [`AuditError::TimeParse`]) reading the row;
+    /// [`AuditError::Sealing`] of kind `Refused` for a stored reason that may not be read. An
     /// unknown lease is `Ok(None)`.
     fn get(&self, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError>;
+
+    /// The rows of the known leases among `leases`, for one view: unknown ids are absent. Once
+    /// a key of a reason cannot be used no key is asked for again, so the view waits for the
+    /// key service once, however many leases it shows.
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get).
+    fn rows(&self, leases: &[&LeaseId]) -> Result<BTreeMap<LeaseId, LeaseRow>, AuditError>;
+
+    /// When one lease stops being active, if it is known and whether or not it is revoked. The
+    /// reason of a revocation is not read, so no key is used and none can fail it.
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get), but for the reason. An unknown lease is `Ok(None)`.
+    fn expires_at(&self, lease: &LeaseId) -> Result<Option<OffsetDateTime>, AuditError>;
 
     /// The parent of each known lease in `leases` (`None` for a root). Unknown ids are absent
     /// from the result. A long list must not hold writers back. The SQLite store reads with
@@ -1038,7 +1058,8 @@ pub trait LeaseTree: Send + Sync {
     /// # Errors
     ///
     /// [`AuditError::Poisoned`] when a writer panicked holding the store's lock, or a query or
-    /// timestamp fault ([`AuditError::Database`], [`AuditError::TimeParse`]) reading the subtree. An
+    /// timestamp fault ([`AuditError::Database`], [`AuditError::TimeParse`]) reading the subtree;
+    /// [`AuditError::Sealing`] of kind `Refused` for a stored reason that may not be read. An
     /// unknown lease is `Ok(None)`.
     fn subtree(
         &self,
@@ -1686,6 +1707,28 @@ pub trait LeaseTreeIn: Send + Sync {
     ///
     /// As [`LeaseTree::get`].
     fn get(&self, tenant: &TenantId, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError>;
+
+    /// [`LeaseTree::rows`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseTree::rows`].
+    fn rows(
+        &self,
+        tenant: &TenantId,
+        leases: &[&LeaseId],
+    ) -> Result<BTreeMap<LeaseId, LeaseRow>, AuditError>;
+
+    /// [`LeaseTree::expires_at`] within `tenant`.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeaseTree::expires_at`].
+    fn expires_at(
+        &self,
+        tenant: &TenantId,
+        lease: &LeaseId,
+    ) -> Result<Option<OffsetDateTime>, AuditError>;
 
     /// [`LeaseTree::parents`] within `tenant`.
     ///
@@ -2442,6 +2485,14 @@ mod default_tenant {
     impl<S: LeaseTreeIn + ?Sized> LeaseTree for S {
         fn get(&self, lease: &LeaseId) -> Result<Option<LeaseRow>, AuditError> {
             <S as LeaseTreeIn>::get(self, &default(), lease)
+        }
+
+        fn rows(&self, leases: &[&LeaseId]) -> Result<BTreeMap<LeaseId, LeaseRow>, AuditError> {
+            <S as LeaseTreeIn>::rows(self, &default(), leases)
+        }
+
+        fn expires_at(&self, lease: &LeaseId) -> Result<Option<OffsetDateTime>, AuditError> {
+            <S as LeaseTreeIn>::expires_at(self, &default(), lease)
         }
 
         fn parents(

@@ -266,7 +266,9 @@ fn renew_verified(
         return Err(own_lease_refused(REASON_LEASE_REVOKED));
     }
 
-    let Some(previous) = tenant.stores.leases.get(&hop.lease)? else {
+    // The expiries only: the reason of a revoked lease is not read, so a renewal of one is
+    // refused as revoked below also when that reason cannot be opened.
+    let Some(previous) = tenant.stores.leases.expires_at(&hop.lease)? else {
         return Err(own_lease_refused(REASON_LEASE_UNKNOWN));
     };
     #[cfg(test)]
@@ -274,16 +276,16 @@ fn renew_verified(
     let mut new_expiry = tenant.initial_lease_expiry(now, hop.expires_at);
     if chain.hops.len() >= 2 {
         let parent_lease = &chain.hops[chain.hops.len() - 2].lease;
-        if let Some(parent) = tenant.stores.leases.get(parent_lease)? {
-            new_expiry = new_expiry.min(parent.expires_at);
+        if let Some(parent) = tenant.stores.leases.expires_at(parent_lease)? {
+            new_expiry = new_expiry.min(parent);
         }
     }
     // Renewal extends; it never shortens a lease.
-    let new_expiry = new_expiry.max(previous.expires_at);
+    let new_expiry = new_expiry.max(previous);
 
     // The time this renewal adds is not usable until its record is in: held from the old
     // expiry until the record is appended (or the renewal undone).
-    let prior = quarantine.hold_renewal(&hop.lease, previous.expires_at, new_expiry, now);
+    let prior = quarantine.hold_renewal(&hop.lease, previous, new_expiry, now);
     // The renewal and its record commit together (one transaction on Postgres).
     let unit = tenant.stores.recorded.begin_change();
     if let Err(e) = unit.renew(&hop.lease, new_expiry, now) {
@@ -302,7 +304,7 @@ fn renew_verified(
 
     let mut args = json!({
         "lease": hop.lease,
-        "previous_expires_at": previous.expires_at.format(&Rfc3339).unwrap_or_default(),
+        "previous_expires_at": previous.format(&Rfc3339).unwrap_or_default(),
         "expires_at": new_expiry.format(&Rfc3339).unwrap_or_default(),
     });
     binding.add_to(&mut args);
@@ -322,18 +324,14 @@ fn renew_verified(
         // wrote nothing (Postgres); a lease revoked or gone meanwhile has no time left to
         // take back either.
         let undone = if failed.applied {
-            retry_undo(|| {
-                match tenant
-                    .stores
-                    .leases
-                    .renew(&hop.lease, previous.expires_at, now)
-                {
+            retry_undo(
+                || match tenant.stores.leases.renew(&hop.lease, previous, now) {
                     Ok(()) | Err(AuditError::LeaseRevoked(_) | AuditError::UnknownLease(_)) => {
                         Ok(())
                     }
                     Err(e) => Err(e),
-                }
-            })
+                },
+            )
         } else {
             Ok(())
         };
@@ -341,13 +339,13 @@ fn renew_verified(
             Ok(()) => quarantine.restore(&hop.lease, prior, now),
             Err((undo_error, tries)) => {
                 // The store keeps the new expiry: the hold stays, from the old one.
-                quarantine.renewal_undo_failed(&hop.lease, previous.expires_at, new_expiry, now);
+                quarantine.renewal_undo_failed(&hop.lease, previous, new_expiry, now);
                 state.metrics.undo_failed(UndoKind::LeaseRenew);
                 tracing::error!(
                     lease = %hop.lease.0,
                     error = %undo_error,
                     tries,
-                    previous_expires_at = %previous.expires_at,
+                    previous_expires_at = %previous,
                     expires_at = %new_expiry,
                     "could not undo a renewal that was not recorded; the lease is refused in \
                      memory from its previous expiry until it is renewed again, reaches the \

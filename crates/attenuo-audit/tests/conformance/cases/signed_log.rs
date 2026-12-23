@@ -32,6 +32,7 @@ pub(crate) fn signed(f: &dyn Factory, every: u64) -> (Arc<Switch>, Issuer, Db) {
     let (switch, issuer) = switched_issuer();
     let db = f.open_with(Options {
         checkpoints: Some((issuer.detached_signer(), every)),
+        ..Options::default()
     });
     (switch, issuer, db)
 }

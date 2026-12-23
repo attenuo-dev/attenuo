@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use attenuo_audit::{
     AuditError, ConsoleLimits, ConsoleLogin, ConsolePrune, ConsoleRevoke, ConsoleSession,
-    ConsoleSessionStore, LoginPut, SessionPut, StepUp, StepUpRequest, StepUpUndo,
+    ConsoleSessionStore, LoginPut, SealingFault, SessionPut, StepUp, StepUpRequest, StepUpUndo,
 };
 use serde_json::{Map, Value};
 
@@ -42,6 +42,15 @@ pub enum SessionStoreError {
     /// [`ConsoleLimits::max_sessions`] ([`tenant_share`]).
     #[error("too many console sessions of tenant roles are live")]
     TenantShareFull,
+    /// The keys of the stored sessions cannot be used for now, on an encrypted platform. A
+    /// sign-in, a step-up or a use of a session changed nothing. The end of an account's
+    /// sessions can have ended some of them, and has to be tried again.
+    #[error("the keys of the console sessions cannot be used: {0}")]
+    KeysUnavailable(String),
+    /// The stored session does not open, or a value cannot be sealed, and waiting does not help:
+    /// a key was withdrawn, or what is stored is refused. Answered as [`Self::Store`].
+    #[error("a console session cannot be opened or sealed: {0}")]
+    Unreadable(String),
     /// The store failed, or this node does not lead (Postgres).
     #[error("the session store failed: {0}")]
     Store(String),
@@ -49,7 +58,14 @@ pub enum SessionStoreError {
 
 impl From<AuditError> for SessionStoreError {
     fn from(e: AuditError) -> Self {
-        SessionStoreError::Store(e.to_string())
+        match &e {
+            AuditError::Sealing {
+                kind: SealingFault::Unavailable,
+                ..
+            } => SessionStoreError::KeysUnavailable(e.to_string()),
+            AuditError::Sealing { .. } => SessionStoreError::Unreadable(e.to_string()),
+            _ => SessionStoreError::Store(e.to_string()),
+        }
     }
 }
 

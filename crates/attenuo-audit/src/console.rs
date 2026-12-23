@@ -15,6 +15,14 @@
 //! What it does hold in clear: who signed in (issuer, subject, the name shown, the claims the
 //! role mappings read, `acr`), when, and the address key of each sign-in in progress.
 //!
+//! **On an encrypted platform** (ADR-0040 section 6) the name shown and the claims of a session
+//! are sealed with the platform's keys and its subject is a keyed tag; the issuer, `acr`, the
+//! role and the times stay clear. A session is opened outside the transaction of its call, and
+//! the transaction uses it only when its row did not change since. So every use of a session
+//! needs its key, and fails as [`AuditError::Sealing`] when the key cannot be had or a stored
+//! value does not open: that session is refused, and not deleted. A session is deleted by its
+//! id, and one that ended is found, with no key.
+//!
 //! **Bounds, in the statement that writes.** Each call is one transaction, and every bound is
 //! checked in it, with the server's clock passed in ([`ConsoleLimits`]):
 //!
@@ -60,7 +68,10 @@
 //!   each request (there is no cache), so a revoked session is refused everywhere from the next
 //!   request on, and a callback that took its sign-in before the revocation finds it gone when
 //!   it comes to make its session: of a revocation and a callback, either the callback made its
-//!   session first and the revocation deletes it, or the callback makes none.
+//!   session first and the revocation deletes it, or the callback makes none. On an encrypted
+//!   platform the account's rows can be under several index keys: the platform's keys are read
+//!   again after the transaction, and another transaction follows when a new one is there, so
+//!   a session stored under it does not stay.
 //! - [`console_revoke_all`](ConsoleSessionStore::console_revoke_all) does the same for every
 //!   account, and marks every group [`incomplete`](crate::ConsoleGroup::incomplete).
 //! - [`console_apply_join_settings`](ConsoleSessionStore::console_apply_join_settings) does what
@@ -191,9 +202,20 @@ pub struct ConsoleLimits {
 impl ConsoleLimits {
     /// Whether `s` has ended at `now` (see the [module docs](self)).
     pub fn session_ended(&self, s: &ConsoleSession, now: i64) -> bool {
-        now >= s.expires_at
-            || now.saturating_sub(s.last_seen) >= self.idle_seconds
-            || s.last_seen > now.saturating_add(self.clock_step_seconds)
+        self.ended(s.last_seen, s.expires_at, now)
+    }
+
+    /// [`session_ended`](Self::session_ended) for a session last seen at `last_seen` whose
+    /// absolute end is `expires_at`.
+    pub(crate) fn ended(&self, last_seen: i64, expires_at: i64, now: i64) -> bool {
+        now >= expires_at
+            || now.saturating_sub(last_seen) >= self.idle_seconds
+            || last_seen > now.saturating_add(self.clock_step_seconds)
+    }
+
+    /// Whether a session last seen at `last_seen` is to be marked as seen at `now`.
+    pub(crate) fn touch_due(&self, last_seen: i64, now: i64) -> bool {
+        now.saturating_sub(last_seen) >= self.touch_every_seconds
     }
 
     /// Whether `l` can still be completed at `now`.
@@ -348,8 +370,12 @@ pub struct ConsolePrune {
 /// Every method fails on a store fault: [`AuditError::Poisoned`] when a writer panicked
 /// holding the store's lock, [`AuditError::Database`] when a query or the commit fails,
 /// [`AuditError::Serde`] when the stored claims cannot be read back, and on Postgres
-/// [`AuditError::LeaderFenced`] or [`AuditError::NotLeader`] on a node that does not lead. A
-/// fault changes nothing, and the caller must treat it as a refusal.
+/// [`AuditError::LeaderFenced`] or [`AuditError::NotLeader`] on a node that does not lead. On an
+/// encrypted platform also [`AuditError::Sealing`], when a key cannot be had or a stored value
+/// does not open, and [`AuditError::Storage`] when a session kept changing while it was opened.
+/// A fault changes nothing, except as
+/// [`console_revoke_subject`](Self::console_revoke_subject) says, and the caller must treat it
+/// as a refusal.
 pub trait ConsoleSessionStore: Send + Sync {
     /// Keep `login` until it is taken or ends, making room from the sign-ins not yet taken as
     /// the [module docs](self) say ([`LoginPut::Kept`]); when only taken sign-ins are left at
@@ -498,7 +524,8 @@ pub trait ConsoleSessionStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// A store fault (see [`ConsoleSessionStore`]).
+    /// A store fault (see [`ConsoleSessionStore`]). The session may then still hold what the
+    /// step-up wrote, so the caller must end it.
     fn console_undo_step_up(
         &self,
         id_sha256: &[u8; 32],
@@ -508,11 +535,15 @@ pub trait ConsoleSessionStore: Send + Sync {
 
     /// Delete every sign-in in progress, pending or taken, then every session of the account
     /// `issuer` and `subject`, ended or not, in one transaction; how many sign-ins and how
-    /// many of the account's live sessions (at `now`) were deleted.
+    /// many of the account's live sessions (at `now`) were deleted. On an encrypted platform a
+    /// further such transaction follows for each index key made meanwhile, and the counts are of
+    /// them all.
     ///
     /// # Errors
     ///
-    /// A store fault (see [`ConsoleSessionStore`]).
+    /// A store fault (see [`ConsoleSessionStore`]). On an encrypted platform a fault after the
+    /// first transaction leaves what it deleted deleted; it is logged with how many, and other
+    /// sessions of the account may be live, so the caller has to try again.
     fn console_revoke_subject(
         &self,
         issuer: &str,
