@@ -812,9 +812,12 @@ fn checks(tx: &mut Tx<'_>, lock: bool) -> Result<(), EnableCommandError> {
         Ok(row) => row,
         Err(e) if super::retryable(&e) => return Err(in_use()),
         Err(e) if lock || super::lock_not_granted(&e) => return Err(still_held(e)),
-        // A dry run's plain read waits for no row, only for a lock on the whole table, which
-        // ends as the lock's own timeout above. The statement's timeout may be either: it stays
-        // the statement's error.
+        // A dry run's plain read waits for no row, only for a lock on the whole table. The
+        // lock's own timeout above ends that wait: `lock_timeout` is the config's (5 s by
+        // default), while a statement here has the command's budget (60 s, or `io_timeout` when
+        // that is longer). With a `lock_timeout` as long as the budget the client's own deadline,
+        // begun earlier, ends it. That, and a statement that is cancelled, do not say what the
+        // statement waited for: they stay errors.
         Err(e) => return Err(e.into()),
     };
     let held: bool = get(&row, 0)?;

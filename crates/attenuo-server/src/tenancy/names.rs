@@ -1057,8 +1057,9 @@ struct RetireBody {
 /// since, whatever its row says; `409 tenant_name_retired` for a name retired already, by its
 /// row or, on SQLite, by its last act in the chains (its row is then put right);
 /// `409 tenant_not_disabled` for a tenant whose directory the last tenants reload found
-/// enabled or could not load. `400 invalid_request` for a body that is not `{"reason"}` with a reason of 1 to 500 characters with no control or invisible
-/// formatting character; `503 not_leader`; `admin_action_not_audited` when a record cannot be written (nothing is
+/// enabled or could not load. `400 invalid_request` for a body that is not `{"reason"}` with a
+/// reason of 1 to 500 characters with no control or invisible formatting character;
+/// `503 not_leader`; `admin_action_not_audited` when a record cannot be written (nothing is
 /// retired; when the store gave no clear answer this is read back first, and only when it
 /// cannot be told may the name be retired: the answer says so, the tenant is dropped, and a
 /// tenants reload reads the name again), or when the tenant's import does not agree or cannot

@@ -812,6 +812,9 @@ Mutations (each made, a test seen to fail, then put back). They were compiled in
 | a slow read of the lease by a dry run of `store enable-tenancy` counts as a wait for its lock | `a_slow_read_of_a_dry_run_is_not_a_held_lease`, `a_dry_run_that_waits_for_the_whole_lease_table_is_in_use` |
 | a dry run of `store enable-tenancy` that waits for a lock on the whole lease table is a plain error | `a_dry_run_that_waits_for_the_whole_lease_table_is_in_use` |
 | only the lock's own timeout counts as a wait that timed out, not the statement's | `a_lock_wait_that_times_out_is_in_use` (of `store enable-tenancy`), `an_import_that_cannot_lock_the_lease_is_in_use` |
+| `store enable-tenancy` locks `cluster_in_force` in the batch that opens its transaction, so a wait there is a plain error | `a_lock_wait_that_times_out_is_in_use` |
+| the command's statements keep the `statement_timeout` of the config | `a_dry_run_that_waits_for_the_whole_lease_table_is_in_use`, `a_statement_may_outlast_the_stores_own_limit` |
+| a pooler's sign on a statement that waits for one lock is read as a lock still held | `a_poolers_sign_on_the_read_of_the_lease_is_a_session_that_moved`, `an_error_of_a_wait_for_a_lock_keeps_its_cause` |
 | the store's text in a refusal's detail is cut and not escaped, or shown as it is (three mutations, the two commands among them) | `a_refusal_detail_is_escaped_and_bounded`, `a_store_errors_text_is_shown_escaped`, `another_error_of_the_command_is_not_in_use` |
 | a tenant's chain that cannot take its acknowledgement stops every chain | `one_imports_acknowledgement_stops_no_other_chain` |
 | the acknowledgement of a chain that waits is removed with the others | `one_imports_acknowledgement_stops_no_other_chain` |
