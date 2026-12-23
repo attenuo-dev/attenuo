@@ -53,17 +53,23 @@ pub(crate) fn facts_of(conn: &Connection) -> Result<TenancyFacts, AuditError> {
         [PLATFORM],
         |r| r.get::<_, Option<i64>>(0),
     )?);
-    let default_anchor = seq_of(conn.query_row(
-        "SELECT MAX(through_seq) FROM audit_anchors",
-        [],
-        |r| r.get::<_, Option<i64>>(0),
-    )?);
-    let platform_first = query_entries(
-        conn,
-        &format!("SELECT {ENTRY_COLUMNS} FROM tenant_audit WHERE tenant = ?1 AND seq = 1"),
-        &[&PLATFORM],
-    )?
-    .pop();
+    // Only a marked store's checks ask for these two (`TenancyFacts`).
+    let (default_anchor, platform_first) = if marker.is_some() {
+        let anchor = seq_of(conn.query_row(
+            "SELECT MAX(through_seq) FROM audit_anchors",
+            [],
+            |r| r.get::<_, Option<i64>>(0),
+        )?);
+        let first = query_entries(
+            conn,
+            &format!("SELECT {ENTRY_COLUMNS} FROM tenant_audit WHERE tenant = ?1 AND seq = 1"),
+            &[&PLATFORM],
+        )?
+        .pop();
+        (anchor, first)
+    } else {
+        (None, None)
+    };
     let ids = marker
         .as_deref()
         .and_then(|m| TenancyMarker::parse(m).ok())

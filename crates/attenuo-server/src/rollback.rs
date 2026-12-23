@@ -471,6 +471,9 @@ pub struct FullCheck {
     /// What installs the platform chain's key when the node holds none
     /// ([`FullCheck::load_platform_key_with`]).
     platform_key: std::sync::OnceLock<PlatformKeyLoad>,
+    /// What keeps whether a run could judge the platform chain
+    /// ([`FullCheck::tell_platform_judged`]).
+    platform_judged: std::sync::OnceLock<PlatformJudged>,
     /// Tests: called right after a run read whether the database holds the platform chain.
     #[cfg(test)]
     pub(crate) after_platform_read: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -487,6 +490,12 @@ pub type ReconnectHold = Box<dyn Fn(std::collections::BTreeMap<TenantId, String>
 /// installed before the platform chain is judged (`crate::tenancy::platform::load_missing_key`).
 /// The error is why it could not be, and the run fails with it.
 pub type PlatformKeyLoad = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+/// What is told whether a run could judge the platform chain, for `/readyz`
+/// (`crate::tenancy::platform::PlatformChain::judged_by_the_check`). A rollback found is not
+/// told: the facts keep it.
+pub(crate) type PlatformJudged =
+    Box<dyn Fn(Result<(), crate::tenancy::platform::ChainTrouble>) + Send + Sync>;
 
 /// What names the tenants registered now (`crate::tenant::TenantRegistry::registered_check`).
 pub type RegisteredNow = Arc<dyn Fn() -> Vec<TenantId> + Send + Sync>;
@@ -533,6 +542,7 @@ impl FullCheck {
             holds: false,
             platform: false,
             platform_key: std::sync::OnceLock::new(),
+            platform_judged: std::sync::OnceLock::new(),
             #[cfg(test)]
             after_platform_read: std::sync::OnceLock::new(),
         }
@@ -557,6 +567,18 @@ impl FullCheck {
     /// database holds and the node has no key for fails the run, as before.
     pub fn load_platform_key_with(&self, load: PlatformKeyLoad) {
         let _ = self.platform_key.set(load);
+    }
+
+    /// Tests: whether [`FullCheck::load_platform_key_with`] was set.
+    #[cfg(test)]
+    pub(crate) fn loads_a_platform_key(&self) -> bool {
+        self.platform_key.get().is_some()
+    }
+
+    /// From now on, tell `told` whether each run that comes to the platform chain could judge
+    /// it. Set once, by a server with tenancy on; a second call changes nothing.
+    pub(crate) fn tell_platform_judged(&self, told: PlatformJudged) {
+        let _ = self.platform_judged.set(told);
     }
 
     /// The same check, holding a tenant whose chain it cannot judge under its keys when `on`,
@@ -688,8 +710,21 @@ impl FullCheck {
                         keys = self.keys_for(&t);
                     }
                 }
-                self.judge_platform(keys, in_database, &mut time)
-                    .map_err(|v| named(&t, v))?;
+                let no_key = keys.is_empty();
+                let judged = self.judge_platform(keys, in_database, &mut time);
+                if let Some(told) = self.platform_judged.get() {
+                    use crate::tenancy::platform::ChainTrouble;
+                    match &judged {
+                        Ok(()) => told(Ok(())),
+                        // A store with no platform chain yet needs no key of it.
+                        Err(RollbackVerdict::Unavailable(_)) if no_key && in_database => {
+                            told(Err(ChainTrouble::NoKey));
+                        }
+                        Err(RollbackVerdict::Unavailable(_)) => told(Err(ChainTrouble::Unjudged)),
+                        Err(RollbackVerdict::Rollback(_)) => {}
+                    }
+                }
+                judged.map_err(|v| named(&t, v))?;
                 continue;
             }
             page.push(Due::new(t, keys, in_database));

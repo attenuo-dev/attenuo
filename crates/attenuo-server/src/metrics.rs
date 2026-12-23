@@ -478,6 +478,9 @@ pub struct Metrics {
     cluster: std::sync::OnceLock<Arc<crate::cluster::ClusterCounters>>,
     /// The tenants' egress counters, once [`Metrics::watch_egress`] set them (tenancy on).
     egress: std::sync::OnceLock<Arc<crate::tenancy::egress::EgressCounters>>,
+    /// The store's tenancy state as this node last read it, once
+    /// [`Metrics::watch_tenancy_store_state`] set it (tenancy on).
+    tenancy_store_state: std::sync::OnceLock<Arc<crate::tenancy::platform::StoreStateSeen>>,
     /// Tenancy is on: the drift and mismatch series of the cluster's digests also name the
     /// sets of `[tenancy]` ([`Metrics::show_tenancy_digest_sets`]); without it they name the
     /// five they always named.
@@ -630,6 +633,7 @@ impl Default for Metrics {
             cluster: std::sync::OnceLock::new(),
             tenancy_digest_sets: std::sync::atomic::AtomicBool::new(false),
             egress: std::sync::OnceLock::new(),
+            tenancy_store_state: std::sync::OnceLock::new(),
             client_certificate_crl_unchecked: Default::default(),
             spiffe_bundle_fetches: Default::default(),
             spiffe_bundle_sources: crate::client_spiffe::StatusList::default(),
@@ -1231,6 +1235,15 @@ impl Metrics {
     /// when tenancy is on; without it the series is not written.
     pub fn watch_egress(&self, counters: Arc<crate::tenancy::egress::EgressCounters>) {
         let _ = self.egress.set(counters);
+    }
+
+    /// Show the store's tenancy state (`tenancy_store_state`): set once, when tenancy is on;
+    /// without it the series is not written.
+    pub(crate) fn watch_tenancy_store_state(
+        &self,
+        seen: Arc<crate::tenancy::platform::StoreStateSeen>,
+    ) {
+        let _ = self.tenancy_store_state.set(seen);
     }
 
     /// Count one TLS certificate reload that read the files: `ok` when it put them in force.
@@ -2736,6 +2749,17 @@ impl Metrics {
                     "{PREFIX}_egress_own_listener_refused_total{{stage=\"{stage}\"}} {n}"
                 );
             }
+        }
+        if let Some(n) = self.tenancy_store_state.get().and_then(|s| s.number()) {
+            header_lines(
+                out,
+                "tenancy_store_state",
+                "How far the store is on the way to tenancy, as this node last read it (at its \
+                 start and at each takeover): 0 not enabled, 1 pending (marked by the command, \
+                 the enable records not written yet), 2 enabled.",
+                "gauge",
+            );
+            let _ = writeln!(out, "{PREFIX}_tenancy_store_state {n}");
         }
         simple_counter(
             out,

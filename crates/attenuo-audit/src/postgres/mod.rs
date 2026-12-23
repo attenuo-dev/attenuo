@@ -245,6 +245,20 @@ pub use replication::{
 /// for another schema.
 pub const ROLES_SQL: &str = include_str!("roles.sql");
 
+/// Tests: run `sql` (simple protocol, no parameters) on a connection of its own to the database
+/// of `config`, whose schema need not exist: for the role script, which runs before the first
+/// migration.
+///
+/// # Errors
+///
+/// [`AuditError::Storage`] for a config this crate refuses; the database's error.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn run_sql_for_tests(config: &PostgresConfig, sql: &str) -> Result<(), AuditError> {
+    let mut conn = Connector::new(config)?.connect()?;
+    conn.batch(sql, Deadline::after(config.io_timeout))
+}
+
 /// The line of [`ROLES_SQL`] that names the schema.
 const ROLES_SCHEMA_LINE: &str = "schema_name text := 'attenuo';";
 

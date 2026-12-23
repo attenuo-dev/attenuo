@@ -82,18 +82,25 @@ pub(super) fn facts_in(
         )?,
         0,
     )?);
-    let default_anchor = super::trust::trusted_anchor(tx, trust)?.map(|a| a.anchor.through_seq);
-    let platform_first = tx
-        .query_opt(
-            concat!(
-                "SELECT ",
-                columns!(),
-                " FROM tenant_audit WHERE tenant = 'platform' AND seq = 1"
-            ),
-            &[],
-        )?
-        .map(|r| entry_of(&r))
-        .transpose()?;
+    // Only a marked store's checks ask for these two (`TenancyFacts`): the anchors' read fails
+    // when too many do not verify, and a store never enabled for tenancy must still open.
+    let (default_anchor, platform_first) = if marker.is_some() {
+        let anchor = super::trust::trusted_anchor(tx, trust)?.map(|a| a.anchor.through_seq);
+        let first = tx
+            .query_opt(
+                concat!(
+                    "SELECT ",
+                    columns!(),
+                    " FROM tenant_audit WHERE tenant = 'platform' AND seq = 1"
+                ),
+                &[],
+            )?
+            .map(|r| entry_of(&r))
+            .transpose()?;
+        (anchor, first)
+    } else {
+        (None, None)
+    };
     let ids = marker
         .as_deref()
         .and_then(|m| TenancyMarker::parse(m).ok())

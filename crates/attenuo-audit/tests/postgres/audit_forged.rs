@@ -347,6 +347,12 @@ fn more_planted_anchors_than_a_read_passes_over_fail_the_reads() {
     // fails, no unbounded scan.
     let e = a.plan_checkpoint_trust(&keys_of(&[&issuer])).unwrap_err();
     assert!(too_many(&e), "{e:?}");
+    // Whether the store was ever enabled for tenancy, which every start reads, asks no anchor
+    // of a store without the marker: the anchors do not keep a server from starting.
+    assert_eq!(
+        attenuo_audit::AuditTenancy::tenancy_state(&a).unwrap(),
+        attenuo_audit::TenancyState::NotEnabled
+    );
     // One fewer: the trusted anchor is found.
     let Some(schema) = with_roles("more_planted_anchors_than_a_read_passes_over_fail_the_reads")
     else {
