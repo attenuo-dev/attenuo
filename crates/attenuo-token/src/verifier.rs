@@ -15,6 +15,28 @@ pub struct VerifiedToken {
     pub chain: DelegationChain,
     /// All claims as they appeared in the token.
     pub claims: Claims,
+    /// The time from which one of the keys that verified the token is trusted no more: the
+    /// earlier `verify_until` of the key that signed it and of the key `ou_kid` names. `None`
+    /// when neither has such a time, as every key but a delegated one
+    /// ([`crate::delegation`]). Whoever keeps a verified token to use it again must stop here,
+    /// whatever its `exp` says, since no later check of the signature is made for it.
+    pub trusted_until: Option<OffsetDateTime>,
+}
+
+/// The earlier of two times, where `None` is no time at all.
+fn earlier(a: Option<OffsetDateTime>, b: Option<OffsetDateTime>) -> Option<OffsetDateTime> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// What [`Verifier::decode_signed`] read once the signature verified.
+pub(crate) struct Signed<T> {
+    pub(crate) header: jsonwebtoken::Header,
+    pub(crate) claims: T,
+    /// The time from which the key that signed is refused, for a delegated key.
+    until: Option<OffsetDateTime>,
 }
 
 /// Public-key-only verifier for delegation tokens.
@@ -158,7 +180,7 @@ impl Verifier {
         &self,
         token: &str,
         now: OffsetDateTime,
-    ) -> Result<(jsonwebtoken::Header, T), TokenError> {
+    ) -> Result<Signed<T>, TokenError> {
         // Let jsonwebtoken check only the signature and algorithm; every other check is the
         // caller's, with the caller's clock, mapped to a precise TokenError variant.
         let mut validation = Validation::new(Algorithm::EdDSA);
@@ -185,14 +207,18 @@ impl Verifier {
         for key in candidates {
             match jsonwebtoken::decode::<T>(token, &key.decoding_key, &validation) {
                 Ok(d) => {
-                    result = Ok(d);
+                    result = Ok((d, key.until));
                     break;
                 }
                 Err(e) => result = Err(e.into()),
             }
         }
-        let data = result?;
-        Ok((data.header, data.claims))
+        let (data, until) = result?;
+        Ok(Signed {
+            header: data.header,
+            claims: data.claims,
+            until,
+        })
     }
 
     /// Verify `token` as of `now`, for a caller that does not know which MCP endpoint it is at:
@@ -265,7 +291,11 @@ impl Verifier {
         token: &str,
         now: OffsetDateTime,
     ) -> Result<VerifiedToken, TokenError> {
-        let (header, claims) = self.decode_signed::<Claims>(token, now)?;
+        let Signed {
+            header,
+            claims,
+            until,
+        } = self.decode_signed::<Claims>(token, now)?;
 
         if header.typ.as_deref() != Some(TOKEN_TYPE) || claims.typ != TOKEN_TYPE {
             return Err(TokenError::WrongType);
@@ -334,6 +364,7 @@ impl Verifier {
         claims.chain.validate_at(now, self.max_depth)?;
 
         Ok(VerifiedToken {
+            trusted_until: earlier(until, ou_key.until),
             chain: claims.chain.clone(),
             claims,
         })

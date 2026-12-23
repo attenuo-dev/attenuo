@@ -411,6 +411,37 @@ impl Issuer {
         self
     }
 
+    /// Another issuer with the same issuer key, retired keys, configuration and way to sign
+    /// tokens, that trusts no delegated key and signs with none.
+    ///
+    /// An issuer keeps every delegated key it was given, so whoever replaces them makes a new
+    /// one with this and gives it the keys that are still good. The keys withdrawn from this
+    /// issuer stay refused by the new one too. Nothing is asked of an external signer.
+    #[must_use]
+    pub fn without_delegated_keys(&self) -> Self {
+        Self {
+            key: Arc::clone(&self.key),
+            previous: self.previous.clone(),
+            delegation: Delegation {
+                signer: if self.delegation.authority_signs() {
+                    Signer::Authority
+                } else {
+                    Signer::NoKey
+                },
+                listed: Vec::new(),
+                withdrawn: self.delegation.withdrawn.clone(),
+            },
+            encoding_key: self.encoding_key.clone(),
+            config: self.config.clone(),
+        }
+    }
+
+    /// Whether this issuer signs its tokens with delegated keys only
+    /// ([`Issuer::with_delegated_tokens`]), whether or not it has one.
+    pub fn signs_with_delegated_keys(&self) -> bool {
+        !self.delegation.authority_signs()
+    }
+
     /// Certify `key`: the issuer key (never a delegated one) signs that `key` may sign this
     /// issuer's tokens for `tenant`, on `node`, from `not_before` until `not_after`, and that
     /// what it signed verifies until `verify_until`. The certificate has whole seconds; a
@@ -1579,6 +1610,87 @@ mod tests {
             v.verify(&mixed, LISTED),
             Err(TokenError::InvalidSignature)
         ));
+    }
+
+    /// A verified token says when the first of its two keys is trusted no more, so that
+    /// whoever keeps it can stop then.
+    #[test]
+    fn a_verified_token_says_until_when_its_keys_are_trusted() {
+        let (mut issuer, _, key1) = delegated();
+        let retired = SigningKey::generate().unwrap();
+        let old = Issuer::from_pem(config(), &retired.private_pem()).unwrap();
+        issuer
+            .trust_previous_public_key(retired.public_key().to_raw())
+            .unwrap();
+        let until = |i: &Issuer, token: &str, now| {
+            i.verifier()
+                .verify_ignoring_resources(token, now)
+                .unwrap()
+                .trusted_until
+        };
+        let first = root(&issuer, TO - TICK, None).unwrap();
+        assert_eq!(until(&issuer, &first.token, TO), Some(LISTED));
+        // A key with no time of its own.
+        let plain = root(&old, TO, None).unwrap();
+        assert_eq!(until(&issuer, &plain.token, TO), None);
+
+        let (key2, certificate) = next_key(&issuer);
+        issuer
+            .use_delegated_key(key2, &certificate, TENANT, TO)
+            .unwrap();
+        let later = TO + Duration::minutes(70);
+        let second = root(&issuer, TO, None).unwrap();
+        assert_eq!(until(&issuer, &second.token, TO), Some(later));
+        // A child has the `ou_sig` of its root: the earlier of the two times counts, whichever
+        // key it is.
+        for (parent, want) in [(&first, LISTED), (&plain, later)] {
+            let token = child(&issuer, &parent.token, TO).unwrap();
+            assert_eq!(until(&issuer, &token.token, TO), Some(want));
+        }
+        let mixed = resigned(&second.token, &key1, Some(key1.kid()));
+        assert_eq!(until(&issuer, &mixed, TO), Some(LISTED));
+    }
+
+    /// The issuer that takes over from another one has its issuer key, its retired keys and its
+    /// way to sign, and none of its delegated keys.
+    #[test]
+    fn a_fresh_issuer_keeps_the_authority_and_no_delegated_key() {
+        let (mut issuer, signer, key) = delegated();
+        let retired = SigningKey::generate().unwrap().public_key();
+        issuer.trust_previous_public_key(retired.to_raw()).unwrap();
+        assert_eq!(issuer.previous_public_keys(), [retired.to_raw()]);
+        let certificate = issuer.certify(&key, TENANT, NODE, FROM, TO, LISTED);
+        let certificate = certificate.unwrap();
+        signer.take_classes();
+
+        let mut fresh = issuer.without_delegated_keys();
+        assert!(signer.take_classes().is_empty(), "the signer was asked");
+        assert!(fresh.signs_with_delegated_keys());
+        assert_eq!(fresh.trusted_public_keys(), issuer.trusted_public_keys());
+        assert_eq!(kids(&fresh.token_public_keys(FROM)), [retired.kid()]);
+        assert_eq!(fresh.token_key_id(), None);
+        assert!(root(&fresh, FROM, None).is_err());
+        // What it is given, it takes.
+        fresh
+            .use_delegated_key(key.clone(), &certificate, TENANT, FROM)
+            .unwrap();
+        assert_eq!(fresh.token_key_id(), Some(key.kid()));
+
+        // A withdrawn key stays refused.
+        issuer.withdraw_delegated_key(&key.kid()).unwrap();
+        assert_refused(
+            issuer
+                .without_delegated_keys()
+                .use_delegated_key(key, &certificate, TENANT, FROM),
+            "was withdrawn",
+        );
+
+        // An issuer that signs with its own key goes on doing so.
+        let plain = Issuer::generate(config()).without_delegated_keys();
+        assert!(!plain.signs_with_delegated_keys());
+        assert_eq!(plain.token_key_id(), Some(plain.key_id()));
+        let token = root(&plain, FROM, None).unwrap().token;
+        plain.verifier().verify(&token, FROM).unwrap();
     }
 
     /// The certificate of a second key, an hour after the first.

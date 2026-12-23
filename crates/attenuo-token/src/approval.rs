@@ -33,7 +33,7 @@ use time::OffsetDateTime;
 use crate::dpop::Confirmation;
 use crate::error::TokenError;
 use crate::issuer::{Issuer, TokenKey};
-use crate::verifier::Verifier;
+use crate::verifier::{Signed, Verifier};
 
 /// Header `typ` of an approval token.
 pub const APPROVAL_TOKEN_TYPE: &str = "attenuo-approval+jwt";
@@ -268,7 +268,7 @@ impl Verifier {
         token: &str,
         now: OffsetDateTime,
     ) -> Result<ApprovalClaims, TokenError> {
-        let (header, claims) = self.decode_signed::<ApprovalClaims>(token, now)?;
+        let Signed { header, claims, .. } = self.decode_signed::<ApprovalClaims>(token, now)?;
         if header.typ.as_deref() != Some(APPROVAL_TOKEN_TYPE) {
             return Err(TokenError::WrongType);
         }

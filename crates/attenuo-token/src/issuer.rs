@@ -121,8 +121,8 @@ pub struct Issuer {
     pub(crate) delegation: Delegation,
     /// The `jsonwebtoken` key of a file key; `None` for an external signer, whose tokens are
     /// put together here ([`Issuer::sign_jws`]).
-    encoding_key: Option<EncodingKey>,
-    config: IssuerConfig,
+    pub(crate) encoding_key: Option<EncodingKey>,
+    pub(crate) config: IssuerConfig,
 }
 
 impl std::fmt::Debug for Issuer {
@@ -309,6 +309,13 @@ impl Issuer {
     /// delegated key this issuer trusts or withdrew.
     pub fn trust_previous_key(&mut self, pem: &str) -> Result<(), TokenError> {
         self.add_previous(previous_public_key(pem)?)
+    }
+
+    /// The raw 32-byte Ed25519 public keys of the retired keys, in the order they were added.
+    /// The issuer key is not among them. They are what may have certified a delegated key that
+    /// is still listed ([`Issuer::trust_delegated_key`]).
+    pub fn previous_public_keys(&self) -> Vec<[u8; 32]> {
+        self.previous.iter().map(PublicKey::to_raw).collect()
     }
 
     /// The `kid` a key given to [`Issuer::trust_previous_key`] (a `PUBLIC KEY` or `PRIVATE
