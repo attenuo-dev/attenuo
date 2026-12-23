@@ -48,10 +48,11 @@
 //! - a take: one sign-in; a touch, a logout, the undo of a step-up: one session.
 //!
 //! A statement that deletes several sessions of a revocation, an account, a second look or
-//! everyone comes after
-//! a `SELECT ... ORDER BY id_sha256 FOR UPDATE` of the same rows, because a `DELETE` takes its
-//! rows in an order of its own choice. The cleanup of ended rows skips a locked row
-//! (`SKIP LOCKED`), so it waits for nobody.
+//! everyone comes after a `SELECT ... ORDER BY id_sha256 FOR UPDATE` of the same rows, because a
+//! `DELETE` takes its rows in an order of its own choice. A create deletes the account's oldest
+//! sessions without one: it holds the lock `console_sessions`, and a callback meets a revocation
+//! on the taken sign-in, before either has the row of a session. The cleanup of ended rows skips
+//! a locked row (`SKIP LOCKED`), so it waits for nobody.
 //!
 //! [`crate::sealed_console`] seals, opens and looks up the sessions of an encrypted platform,
 //! around these transactions and never inside one. The account rule, and every write of an

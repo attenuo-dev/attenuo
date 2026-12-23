@@ -10,8 +10,8 @@ use attenuo_audit::value_seal::testing::{unavailable, Call};
 use attenuo_audit::value_seal::ValueSealing;
 use attenuo_audit::{
     AccountBounds, AccountCreate, AccountRule, AccountUpdate, AuditError, ConsoleAccountStore,
-    ConsoleRevoke, ConsoleSession, ConsoleSessionStore, GroupChange, GroupCreate, MemberOp,
-    NewAccount, NewGroup, SessionPut, StepUp, StepUpRequest, StepUpUndo, UnknownAccounts,
+    ConsoleRevoke, ConsoleSession, ConsoleSessionStore, GroupChange, GroupCreate, JoinSettings,
+    MemberOp, NewAccount, NewGroup, SessionPut, StepUp, StepUpRequest, StepUpUndo, UnknownAccounts,
 };
 use attenuo_core::tenant::{DEFAULT_TENANT, PLATFORM};
 use attenuo_core::TenantId;
@@ -882,8 +882,8 @@ fn the_console_uses_the_platforms_keys_only(f: &dyn Factory) {
     assert!(is_refused(&default.open(&cell(DEFAULT_TENANT), &text)));
 }
 
-/// The provider's account of a person is in clear columns, so a block, a removal from a group
-/// and the end of every session work while no key can be had.
+/// The provider's account of a person is in clear columns, so a block, a removal from a group, a
+/// delete, other join settings and the end of every session work while no key can be had.
 fn a_block_and_a_removal_need_no_key(f: &dyn Factory) {
     let bed = Bed::new(f);
     let s = sessions(&bed.db);
@@ -945,7 +945,9 @@ fn a_block_and_a_removal_need_no_key(f: &dyn Factory) {
         .unwrap();
     assert_eq!(bed.count("console_sessions"), "1");
     let out = GroupChange {
-        ops: vec![MemberOp::Remove { ids: vec![b] }],
+        ops: vec![MemberOp::Remove {
+            ids: vec![b.clone()],
+        }],
         ..GroupChange::default()
     };
     accounts
@@ -953,11 +955,35 @@ fn a_block_and_a_removal_need_no_key(f: &dyn Factory) {
         .unwrap();
     assert_eq!(bed.count("console_sessions"), "0");
     assert_eq!(bed.keys.calls(), calls, "a key was asked for");
-    bed.keys.no_hook();
-    person(B, 3, "ext-b");
-    go_down(&bed);
-    let calls = bed.keys.calls();
-    assert_eq!(s.console_revoke_all(&LIMITS, NOW).unwrap().sessions, 1);
-    assert_eq!(bed.count("console_sessions"), "0");
-    assert_eq!(bed.keys.calls(), calls, "a key was asked for");
+
+    let settings = JoinSettings {
+        issuer: issuer.clone(),
+        client_id: "console".into(),
+        join_claim: "oid".into(),
+        unknown_accounts: UnknownAccounts::Refuse,
+    };
+    let ends: [(&str, &dyn Fn()); 3] = [
+        ("the end of every session", &|| {
+            assert_eq!(s.console_revoke_all(&LIMITS, NOW).unwrap().sessions, 1);
+        }),
+        ("other join settings", &|| {
+            let done = s.console_apply_join_settings(Some(&settings), &LIMITS, NOW);
+            assert_eq!(done.unwrap().expect("they changed").sessions, 1);
+        }),
+        ("the delete of the account", &|| {
+            accounts
+                .console_delete_account(&issuer, &b, &bounds, NOW)
+                .unwrap();
+        }),
+    ];
+    for (n, (what, end)) in (3..).zip(ends) {
+        bed.keys.no_hook();
+        person(B, n, "ext-b");
+        assert_eq!(bed.count("console_sessions"), "1", "{what}");
+        go_down(&bed);
+        let calls = bed.keys.calls();
+        end();
+        assert_eq!(bed.count("console_sessions"), "0", "{what}");
+        assert_eq!(bed.keys.calls(), calls, "{what} asked for a key");
+    }
 }
