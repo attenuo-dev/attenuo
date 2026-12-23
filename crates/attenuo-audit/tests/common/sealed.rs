@@ -8,6 +8,7 @@ use attenuo_audit::record_seal::ChainKeyRecords;
 use attenuo_audit::sealed_log::{header_only_denial, DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL};
 use attenuo_audit::{
     AuditChainsIn, AuditEntry, AuditError, AuditLog, ChainOptions, KeyRowsIn, SealingFault,
+    TenantScoped,
 };
 use attenuo_core::{Decision, DecisionRecord, RecordKind, TenantId};
 use time::Duration;
@@ -362,4 +363,62 @@ pub fn a_failed_commit_of_a_sealed_record_is_told_apart<L>(
         assert_eq!(s.opened(&t, 3)[1..], [stamped(&t, r)], "{t}");
         s.verifies(&t);
     }
+}
+
+/// An entry read from a chain gives its record: a sealed one opened, by the keys of its own
+/// chain only, a clear one as it is and with no key asked for.
+pub fn an_entry_gives_its_record<L>(s: &Sealed<L>)
+where
+    L: AuditLog + AuditChainsIn + ChainKeyRecords + 'static,
+{
+    let of = |t: &TenantId| TenantScoped::new(t.clone(), s.log.clone());
+    let refused = |r: Result<DecisionRecord, AuditError>, kind: SealingFault| match r {
+        Err(AuditError::Sealing { kind: k, .. }) => assert_eq!(k, kind),
+        r => panic!("{r:?}"),
+    };
+    let mut sealed = Vec::new();
+    for t in [dt(), acme(), globex()] {
+        let records = [1, 2].map(record);
+        for r in &records {
+            s.append(&t, r.clone(), PLAIN).unwrap();
+        }
+        let entries = s.entries(&t);
+        let read: Vec<DecisionRecord> = entries
+            .iter()
+            .filter(|e| e.record.kind == RecordKind::Decision)
+            .map(|e| of(&t).open_entry(e).unwrap())
+            .collect();
+        assert_eq!(read, records.map(|r| stamped(&t, r)), "{t}");
+        sealed.extend(entries.into_iter().find(|e| e.is_sealed()));
+    }
+    let [default, acmes] = &sealed[..] else {
+        panic!("two encrypted chains: {sealed:?}");
+    };
+    // Not by another chain's keys, and not where the log has none.
+    for (t, other) in [(dt(), acmes), (acme(), default), (globex(), acmes)] {
+        refused(of(&t).open_entry(other), SealingFault::Refused);
+    }
+    // The key service's answer comes through, and a clear entry does not ask it.
+    let sealer = s.sealing.sealer(&acme());
+    for kind in [SealingFault::Unavailable, SealingFault::Withdrawn] {
+        sealer.fail_open(AuditError::Sealing {
+            kind,
+            detail: "a test".into(),
+        });
+        refused(of(&acme()).open_entry(acmes), kind);
+    }
+    let (opened, prepared) = (sealer.opened(), sealer.prepared());
+    let clear = s.entries(&acme()).remove(0);
+    assert!(!clear.is_sealed());
+    assert_eq!(of(&acme()).open_entry(&clear).unwrap(), clear.record);
+    assert_eq!((sealer.opened(), sealer.prepared()), (opened, prepared));
+    // No lock or connection of the log is held meanwhile: the log takes a record and reads the
+    // chain's keys while an entry is opened.
+    let (log, before) = (s.log.clone(), s.entries(&acme()).len());
+    sealer.after_open(move || {
+        log.chain_append(&acme(), record(3), PLAIN).unwrap();
+        assert_eq!(log.key_records(&acme(), DEK_CREATED_TOOL).unwrap().len(), 1);
+    });
+    of(&acme()).open_entry(acmes).unwrap();
+    assert_eq!(s.entries(&acme()).len(), before + 1);
 }

@@ -15,23 +15,23 @@ use attenuo_audit::{PasswordSource, PostgresConfig, PostgresLeaseStore};
 use crate::audit::roles_ready;
 use crate::{base, fresh, replace_user, write_secret, Schema};
 
-const PGBOUNCER_ENV: &str = "ATTENUO_TEST_PGBOUNCER_URL";
+pub(crate) const PGBOUNCER_ENV: &str = "ATTENUO_TEST_PGBOUNCER_URL";
 const PGBOUNCER_SESSION_ENV: &str = "ATTENUO_TEST_PGBOUNCER_SESSION_URL";
-const REQUIRE_PGBOUNCER_ENV: &str = "ATTENUO_REQUIRE_PGBOUNCER";
+pub(crate) const REQUIRE_PGBOUNCER_ENV: &str = "ATTENUO_REQUIRE_PGBOUNCER";
 
 /// A login role made for one test, with a password in a private file; dropped with the
 /// test.
-struct TestLogin<'a> {
+pub(crate) struct TestLogin<'a> {
     schema: &'a Schema,
     name: String,
-    config: PostgresConfig,
+    pub(crate) config: PostgresConfig,
     _dir: tempfile::TempDir,
 }
 
 impl<'a> TestLogin<'a> {
     /// `CREATE ROLE <fresh> LOGIN ... <extra>`, then each statement of `grants` with `{r}`
     /// for the role's name and `{s}` for the schema's.
-    fn new(schema: &'a Schema, extra: &str, grants: &[&str]) -> Self {
+    pub(crate) fn new(schema: &'a Schema, extra: &str, grants: &[&str]) -> Self {
         let name = fresh("privtest");
         let password = fresh("pw");
         schema
@@ -63,7 +63,7 @@ impl<'a> TestLogin<'a> {
         }
     }
 
-    fn sql(&self, stmt: &str) {
+    pub(crate) fn sql(&self, stmt: &str) {
         let stmt = stmt
             .replace("{r}", &self.name)
             .replace("{s}", &self.schema.config.schema);
@@ -71,7 +71,7 @@ impl<'a> TestLogin<'a> {
         self.schema.admin.execute_batch(&stmt).unwrap();
     }
 
-    fn check(&self, login: Login) -> Result<Vec<String>, String> {
+    pub(crate) fn check(&self, login: Login) -> Result<Vec<String>, String> {
         check_login(&self.config, login)
             .map(|r| r.warnings)
             .map_err(|e| e.to_string())
@@ -217,6 +217,14 @@ fn the_prune_login_needs_the_prune_role() {
     assert!(w[0].contains("role split protects nothing"), "{w:?}");
 }
 
+/// The tests that use the pooler, one at a time: another test's clients change which of its
+/// sessions a statement reaches.
+pub(crate) fn the_pooler() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A pooler in transaction mode is refused by the store's open (the marker check) and by the
 /// backend id check; the same pooler in session mode passes both.
 #[test]
@@ -240,6 +248,7 @@ fn a_transaction_pooler_is_refused_and_a_session_pooler_passes() {
         return;
     };
     let schema = Schema::new(base);
+    let _pooler = the_pooler();
     let through = |url: &str| {
         let mut c = schema.config.clone();
         c.url = url.to_owned();

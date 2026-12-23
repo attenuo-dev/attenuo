@@ -72,6 +72,9 @@ pub struct Tenancy {
     /// What all tenants may hold together of each shared pool.
     totals: crate::config::TenantTotals,
     platform: Arc<Config>,
+    /// The import markers `[tenancy.imports]` pins, read once: every path that judges an
+    /// import takes them.
+    pins: attenuo_audit::tenant_import::ImportPins,
     /// Held by `POST /admin/tenants/reload` from reading the directory to the swap, so two
     /// reloads cannot cross. Taken owned, as the other reloads' locks.
     pub(crate) reload: Arc<tokio::sync::Mutex<()>>,
@@ -236,6 +239,7 @@ impl Tenancy {
             overrides: section.override_caps(config)?,
             totals: crate::config::TenantTotals::of(config),
             platform: Arc::new(config.clone()),
+            pins: section.import_pins()?,
             reload: Arc::new(tokio::sync::Mutex::new(())),
             import_writes: std::sync::Mutex::default(),
             import_faults: std::sync::Mutex::default(),
@@ -332,6 +336,11 @@ impl Tenancy {
     /// [`platform`](Self::platform), for a read that may outlive its caller.
     pub(crate) fn shared_platform(&self) -> Arc<Config> {
         Arc::clone(&self.platform)
+    }
+
+    /// The import markers the platform's config pins.
+    pub(crate) fn import_pins(&self) -> &attenuo_audit::tenant_import::ImportPins {
+        &self.pins
     }
 
     /// The caps every tenant gets from `[tenancy]` (a `tenant.toml` may lower them).

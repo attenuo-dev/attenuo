@@ -91,7 +91,7 @@ pub(crate) enum Writes {
 pub(crate) enum PlatformRecords {
     /// The platform chain: the store is enabled for tenancy.
     Platform,
-    /// The default chain: a node that runs no store rules (the tests' older states).
+    /// The default chain: a server without tenancy.
     Default,
     /// Not ready: a store pending for tenancy. No reuse is written.
     NotReady,
@@ -185,6 +185,9 @@ pub(crate) struct Verdict {
     pub(crate) refused: BTreeMap<String, String>,
     /// The names served again in this pass.
     pub(crate) reused: Vec<String>,
+    /// Every name whose row is retired, with a directory or not, but for those served again
+    /// in this pass.
+    pub(crate) retired: BTreeSet<String>,
 }
 
 /// A name's last act ([module docs](self)).
@@ -236,7 +239,10 @@ impl Guard<'_> {
             .map(|r| (r.tenant.as_str().to_owned(), r))
             .collect();
         self.warn_stale_entries(&rows);
-        let mut verdict = Verdict::default();
+        let mut verdict = Verdict {
+            retired: retired_of(rows.values()),
+            ..Verdict::default()
+        };
         let mut new = Vec::new();
         for dir in dirs {
             let Ok(id) = TenantId::parse(dir.name) else {
@@ -276,6 +282,7 @@ impl Guard<'_> {
                             .map_err(|e| {
                                 format!("the name `{}` cannot be served: {e}", dir.name)
                             })?;
+                        verdict.retired.remove(dir.name);
                         tracing::warn!(
                             tenant = %id,
                             record = %record,
@@ -300,7 +307,10 @@ impl Guard<'_> {
                         Some(reason) => {
                             verdict.refused.insert(dir.name.to_owned(), reason);
                         }
-                        None => verdict.reused.push(dir.name.to_owned()),
+                        None => {
+                            verdict.retired.remove(dir.name);
+                            verdict.reused.push(dir.name.to_owned());
+                        }
                     }
                 }
             }
@@ -489,9 +499,9 @@ impl Guard<'_> {
             Err(NotRecorded::Import(crate::tenancy::imports::NoRecord { code, .. })) => {
                 return Ok(Some(format!(
                     "tenant `{}`: {code}: the confirmation is current but the import of the \
-                     name's old chain does not agree with its import marker (what differs is in \
-                     the server log), so nothing is written in that chain and the name is not \
-                     served",
+                     name's old chain does not agree with its import marker, or the platform's \
+                     config does not pin that marker (the cause is in the server log), so \
+                     nothing is written in that chain and the name is not served",
                     dir.name
                 )));
             }
@@ -587,6 +597,25 @@ fn binding<'a>(dir: &Dir<'a>, retired_by: &'a str) -> attenuo_audit::ConfirmBind
 /// The counts as text, for a refusal.
 pub(crate) fn counts_text(c: &NameCounts) -> String {
     serde_json::to_string(c).unwrap_or_default()
+}
+
+/// The names of `rows` that are retired.
+fn retired_of<'a>(rows: impl Iterator<Item = &'a attenuo_audit::TenantName>) -> BTreeSet<String> {
+    rows.filter(|r| r.state == NameState::Retired)
+        .map(|r| r.tenant.as_str().to_owned())
+        .collect()
+}
+
+/// Every retired name of the store, read as the guard reads them.
+///
+/// # Errors
+///
+/// The store's.
+#[cfg(feature = "postgres")]
+pub(crate) fn retired_names(s: &AppState) -> Result<BTreeSet<String>, AuditError> {
+    let audit = &**s.unscoped_audit();
+    let rows = attenuo_audit::platform_work(|| attenuo_audit::key_step(|| audit.tenant_names()))?;
+    Ok(retired_of(rows.iter()))
 }
 
 /// The directories of `scan`: every name found, loaded or refused, with its spec when it

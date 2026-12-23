@@ -486,10 +486,14 @@ async fn a_tenant_upstream_outside_egress_allow_is_never_contacted() {
         });
         let mut base = f.config.clone();
         base.tenancy = None;
-        let state = AppState::from_config(&base)
-            .unwrap()
-            .with_tenancy_resolving_for_tests(&f.config, resolver.clone())
-            .unwrap();
+        let state = AppState::without_store_rules_for_tests(
+            &base,
+            attenuo_core::clock::system_clock(),
+            crate::state::Storage::Sqlite(None),
+        )
+        .unwrap()
+        .with_tenancy_resolving_for_tests(&f.config, resolver.clone())
+        .unwrap();
         let state = Arc::new(state);
         (f.router(&state), state, f)
     };
@@ -1564,10 +1568,10 @@ async fn a_tenants_mcp_route_has_no_handler_deadline() {
 fn led_server(f: &Fixture) -> (axum::Router, Arc<AppState>) {
     let mut base = f.config.clone();
     base.tenancy = None;
-    let state = AppState::from_config_with_leadership(
+    let state = AppState::without_store_rules_for_tests(
         &base,
         attenuo_core::clock::system_clock(),
-        crate::cluster::Leadership::manual(Some(1)),
+        crate::state::Storage::Sqlite(Some(Box::new(crate::cluster::Leadership::manual(Some(1))))),
     )
     .unwrap()
     .with_tenancy_for_tests(&f.config)
@@ -2054,10 +2058,14 @@ async fn a_tenant_upstream_that_resolves_to_an_own_listener_is_never_sent_a_requ
     f.config.upstreams[0].url = format!("http://127.0.0.1:{port}/mcp");
     let mut base = f.config.clone();
     base.tenancy = None;
-    let state = AppState::from_config(&base)
-        .unwrap()
-        .with_tenancy_resolving_for_tests(&f.config, resolver)
-        .unwrap();
+    let state = AppState::without_store_rules_for_tests(
+        &base,
+        attenuo_core::clock::system_clock(),
+        crate::state::Storage::Sqlite(None),
+    )
+    .unwrap()
+    .with_tenancy_resolving_for_tests(&f.config, resolver)
+    .unwrap();
     let state = Arc::new(state);
     let app = f.router(&state);
     let alpha = tenant(&state, "alpha").await;

@@ -311,3 +311,65 @@ fn a_refusal_detail_is_escaped_and_bounded() {
     });
     assert!(!e.to_string().chars().any(char::is_control));
 }
+
+/// The digest a config pins covers every member of the marker: a change of any of them is
+/// another digest.
+#[test]
+fn a_markers_digest_covers_every_member() {
+    let m = marker();
+    let digest = m.digest();
+    assert_eq!(
+        digest,
+        attenuo_core::digest::sha256_bytes(m.to_text().as_bytes())
+    );
+    let members: Vec<String> = serde_json::to_value(&m)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    let other = serde_json::to_value(marker()).unwrap();
+    for member in &members {
+        let mut v = serde_json::to_value(&m).unwrap();
+        v[member] = match member.as_str() {
+            "state" => "undone".into(),
+            "source_head_seq" => 11.into(),
+            "source_head_hash" | "source_digest" => "ef".repeat(32).into(),
+            "operator" => "someone-else".into(),
+            "at" => "2020-01-01T00:00:00Z".into(),
+            // Keys and ids: those of another marker.
+            _ => other[member].clone(),
+        };
+        let changed: TenantImportMarker = serde_json::from_value(v).unwrap();
+        assert_ne!(changed.digest(), digest, "{member}");
+    }
+    assert_eq!(members.len(), 10, "{members:?}");
+}
+
+/// A pin is `sha256:` and 64 lower-case hex digits, nothing else, and stands for one marker.
+#[test]
+fn a_pin_is_a_digest_of_the_marker_as_stored() {
+    let acme = TenantId::parse("acme").unwrap();
+    let text = marker().to_text();
+    let hex = attenuo_core::digest::sha256_bytes(text.as_bytes());
+    for bad in [
+        "".to_owned(),
+        hex.clone(),
+        format!("sha256:{}", &hex[1..]),
+        format!("sha256:{hex}0"),
+        format!("sha256:{}", "AB".repeat(32)),
+        format!("sha512:{hex}"),
+        format!(" sha256:{hex}"),
+    ] {
+        let mut pins = ImportPins::none();
+        assert!(pins.pin(acme.clone(), &bad).is_err(), "{bad:?}");
+        assert_eq!(pins, ImportPins::none(), "{bad:?}");
+    }
+    let mut pins = ImportPins::none();
+    pins.pin(acme.clone(), &format!("sha256:{hex}")).unwrap();
+    assert_eq!(pins.matches(&acme, &text), Some(true));
+    assert_eq!(pins.matches(&acme, &marker().to_text()), Some(false));
+    let beta = TenantId::parse("beta").unwrap();
+    assert_eq!(pins.matches(&beta, &text), None);
+}

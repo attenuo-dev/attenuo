@@ -988,6 +988,8 @@ pub struct MemoryLeaseStore {
     quotas: crate::TenantQuotas,
     /// The key rows of customer-held encryption keys ([`crate::key_rows`]), every tenant's.
     key_rows: crate::key_rows::MemoryKeyRows,
+    /// The delegated token keys ([`crate::delegated_keys`]), every tenant's.
+    delegated_keys: crate::delegated_keys::MemoryDelegatedKeys,
 }
 
 impl MemoryLeaseStore {
@@ -2993,6 +2995,40 @@ impl crate::replay::ReplayStore for MemoryLeaseStore {
         now: i64,
     ) -> Result<Vec<(i64, usize)>, AuditError> {
         self.used_credentials.live_of(tenant, now)
+    }
+}
+
+impl crate::delegated_keys::DelegatedKeysIn for MemoryLeaseStore {
+    fn insert_delegated_key(
+        &self,
+        tenant: &TenantId,
+        row: &crate::delegated_keys::DelegatedKeyRow,
+    ) -> Result<bool, AuditError> {
+        self.delegated_keys.insert_delegated_key(tenant, row)
+    }
+
+    fn delegated_key(
+        &self,
+        tenant: &TenantId,
+        kid: &str,
+    ) -> Result<Option<crate::delegated_keys::DelegatedKeyRow>, AuditError> {
+        self.delegated_keys.delegated_key(tenant, kid)
+    }
+
+    fn delegated_keys_in_force(
+        &self,
+        tenant: &TenantId,
+        now: OffsetDateTime,
+    ) -> Result<Vec<crate::delegated_keys::DelegatedKeyRow>, AuditError> {
+        self.delegated_keys.delegated_keys_in_force(tenant, now)
+    }
+
+    fn withdraw_delegated_keys(
+        &self,
+        tenant: &TenantId,
+        at: OffsetDateTime,
+    ) -> Result<Vec<String>, AuditError> {
+        self.delegated_keys.withdraw_delegated_keys(tenant, at)
     }
 }
 

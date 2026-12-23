@@ -2222,6 +2222,10 @@ impl AuditLog for PostgresAudit {
         )
     }
 
+    fn open_entry(&self, entry: &AuditEntry) -> Result<DecisionRecord, AuditError> {
+        self.inner.sealing.open(&ChainRef::default_chain(), entry)
+    }
+
     fn range_filtered(
         &self,
         from_seq: u64,

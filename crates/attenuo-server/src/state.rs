@@ -34,13 +34,13 @@ pub struct AppState {
     /// real start until a later release accepts `enabled = true`. The tenant routes are
     /// mounted only when it is set.
     tenancy: Option<Arc<crate::tenancy::Tenancy>>,
-    /// The store's tenancy rules a takeover runs again (`crate::tenancy::platform`): set only
-    /// by the test seams that start with `[tenancy] enabled = true` accepted, until a release
-    /// accepts it.
+    /// The store's tenancy rules a takeover runs again (`crate::tenancy::platform`): set at
+    /// every start, with tenancy on or off (`StoreRules::tenancy_on` says which). `None` only
+    /// in the tests' older seam ([`TenancyStart::WithoutStoreRules`]).
     store_rules: Option<crate::tenancy::platform::StoreRules>,
     /// The platform chain as this node holds it: its key once installed and whether the store
     /// is enabled for tenancy (`crate::tenancy::platform::PlatformChain`). Empty, and never
-    /// set, without the store's rules.
+    /// set, without tenancy.
     platform: Arc<crate::tenancy::platform::PlatformChain>,
     /// The `kid` of the key the server started with: the DPoP nonces and the subject digests
     /// stay keyed by it until a restart ([`crate::issuer_keys`]).
@@ -240,6 +240,45 @@ pub(crate) fn same_tenancy_predicate(
     }
 }
 
+/// How a start takes `[tenancy]` and the store's tenancy rules. Every path a config reaches is
+/// [`TenancyStart::Shipped`]; the others exist in the tests only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TenancyStart {
+    /// A server's start: `[tenancy] enabled = true` is refused until a release accepts it, and
+    /// the store's rules run with tenancy off.
+    Shipped,
+    /// Tests: `[tenancy] enabled = true` is accepted, as that release will. Nothing else
+    /// differs from [`TenancyStart::Shipped`].
+    #[cfg(test)]
+    Accepted,
+    /// Tests: a state built without the store's rules, over which the older seam turns tenancy
+    /// on ([`AppState::with_tenancy_for_tests`]), or that is given the keys of tenants' chains
+    /// (`AppState::from_config_on_postgres_with_chain_keys`). Its stores hold tenant rows and
+    /// no marker, which the rules refuse.
+    #[cfg(any(test, feature = "testing", feature = "postgres"))]
+    WithoutStoreRules,
+}
+
+impl TenancyStart {
+    /// `[tenancy] enabled = true` is accepted.
+    fn accepts_tenancy(self) -> bool {
+        #[cfg(test)]
+        if self == Self::Accepted {
+            return true;
+        }
+        false
+    }
+
+    /// The store's tenancy rules run.
+    fn runs_store_rules(self) -> bool {
+        #[cfg(any(test, feature = "testing", feature = "postgres"))]
+        if self == Self::WithoutStoreRules {
+            return false;
+        }
+        true
+    }
+}
+
 impl AppState {
     /// Load keys, policies and storage as the config says.
     ///
@@ -260,11 +299,20 @@ impl AppState {
         config: &Config,
         clock: Arc<dyn attenuo_core::Clock>,
     ) -> anyhow::Result<Self> {
+        Self::from_config_on_configured_store(config, clock, TenancyStart::Shipped)
+    }
+
+    /// The start on the store `[store]` names, with every check a real start makes.
+    fn from_config_on_configured_store(
+        config: &Config,
+        clock: Arc<dyn attenuo_core::Clock>,
+        tenancy: TenancyStart,
+    ) -> anyhow::Result<Self> {
         config.store.check(&config.audit)?;
         if config.store.is_postgres() {
-            return Self::from_config_on_configured_postgres(config, clock);
+            return Self::from_config_on_configured_postgres(config, clock, tenancy);
         }
-        Self::from_config_with(config, clock, Storage::Sqlite(None))
+        Self::start(config, clock, Storage::Sqlite(None), tenancy)
     }
 
     /// `[store] backend = "postgres"`: the store and the leader lease from `[store]`, with
@@ -274,6 +322,7 @@ impl AppState {
     fn from_config_on_configured_postgres(
         config: &Config,
         clock: Arc<dyn attenuo_core::Clock>,
+        tenancy: TenancyStart,
     ) -> anyhow::Result<Self> {
         let store = &config.store;
         tracing::warn!(
@@ -295,7 +344,7 @@ impl AppState {
             // itself runs beside the listeners (`crate::run`).
             crate::pod_label::Target::from_env(|v| std::env::var(v).ok())?;
         }
-        Self::from_config_with(
+        Self::start(
             config,
             clock,
             Storage::Postgres {
@@ -304,6 +353,7 @@ impl AppState {
                 checks: Some(Box::new(wiring)),
                 chain_keys: Vec::new(),
             },
+            tenancy,
         )
     }
 
@@ -312,6 +362,7 @@ impl AppState {
     fn from_config_on_configured_postgres(
         _config: &Config,
         _clock: Arc<dyn attenuo_core::Clock>,
+        _tenancy: TenancyStart,
     ) -> anyhow::Result<Self> {
         anyhow::bail!(
             "[store] backend = \"postgres\" needs a server built with the `postgres` feature \
@@ -378,7 +429,9 @@ impl AppState {
     /// Tests: [`AppState::from_config_on_postgres`] with the keys of tenants' chains given to
     /// the audit log before the full rollback check at start, as a start with tenancy on gives
     /// the registered tenants' keys (plan PR 13). Each chain named is signed
-    /// by its key and trusts it; every other tenant's chain has no key (plan PR 7).
+    /// by its key and trusts it; every other tenant's chain has no key (plan PR 7). With such
+    /// keys the store's tenancy rules do not run: they refuse a server without tenancy on a
+    /// store that holds tenants' rows.
     ///
     /// # Errors
     ///
@@ -393,16 +446,18 @@ impl AppState {
         chain_keys: Vec<(attenuo_core::TenantId, attenuo_token::DetachedSigner)>,
     ) -> anyhow::Result<Self> {
         check_postgres_seam(config, postgres)?;
-        Self::from_config_with(
-            config,
-            clock,
-            Storage::Postgres {
-                config: Box::new(postgres.clone()),
-                leader,
-                checks: None,
-                chain_keys,
-            },
-        )
+        let tenancy = if chain_keys.is_empty() {
+            TenancyStart::Shipped
+        } else {
+            TenancyStart::WithoutStoreRules
+        };
+        let storage = Storage::Postgres {
+            config: Box::new(postgres.clone()),
+            leader,
+            checks: None,
+            chain_keys,
+        };
+        Self::start(config, clock, storage, tenancy)
     }
 
     fn from_config_with(
@@ -410,64 +465,66 @@ impl AppState {
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
     ) -> anyhow::Result<Self> {
-        Self::start(config, clock, storage, false)
+        Self::start(config, clock, storage, TenancyStart::Shipped)
     }
 
     /// Tests: [`AppState::from_config`] with `config`'s `[tenancy] enabled = true` accepted,
     /// as a release that turns tenancy on will accept it: the one difference from a real start
     /// is that the refusal of the section is skipped. Everything else is the real start's
-    /// path: the tenants are read, their chains given their keys before anything is signed,
-    /// and the state is built with them.
+    /// path, on the store `[store]` names: on Postgres the checks of the logins, of a pooler
+    /// and of the clock run too, the tenants are read, their chains given their keys before
+    /// anything is signed (and before the full rollback check, which judges every registered
+    /// tenant), and the state is built with them.
     ///
     /// # Errors
     ///
     /// As [`AppState::from_config`].
     #[cfg(test)]
     pub(crate) fn from_config_accepting_tenancy_for_tests(config: &Config) -> anyhow::Result<Self> {
-        config.store.check(&config.audit)?;
-        Self::start(
+        Self::from_config_on_configured_store(
             config,
             attenuo_core::clock::system_clock(),
-            Storage::Sqlite(None),
-            true,
+            TenancyStart::Accepted,
         )
     }
 
-    /// Tests: [`AppState::from_config_on_postgres`] with `[tenancy] enabled = true` accepted
-    /// ([`AppState::from_config_accepting_tenancy_for_tests`]): the tenants' chains get their
-    /// keys before the full rollback check, which judges every registered tenant.
+    /// Tests: a state on `storage` built without the store's tenancy rules, for
+    /// [`AppState::with_tenancy_for_tests`] to turn tenancy on over
+    /// ([`TenancyStart::WithoutStoreRules`]).
     ///
     /// # Errors
     ///
-    /// As [`AppState::from_config_on_postgres`].
-    #[cfg(all(test, feature = "postgres"))]
-    pub(crate) fn from_config_on_postgres_accepting_tenancy_for_tests(
+    /// As [`AppState::from_config`].
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn without_store_rules_for_tests(
         config: &Config,
         clock: Arc<dyn attenuo_core::Clock>,
-        postgres: &attenuo_audit::PostgresConfig,
-        leader: attenuo_audit::LeaderConfig,
+        storage: Storage,
     ) -> anyhow::Result<Self> {
-        check_postgres_seam(config, postgres)?;
-        Self::start(
+        config.store.check(&config.audit)?;
+        Self::start(config, clock, storage, TenancyStart::WithoutStoreRules)
+    }
+
+    /// Tests: [`AppState::from_config`] with every check of a real start on the store `[store]`
+    /// names, and none of the store's tenancy rules: what a server without tenancy is held
+    /// against.
+    #[cfg(test)]
+    pub(crate) fn from_config_without_store_rules_for_tests(
+        config: &Config,
+    ) -> anyhow::Result<Self> {
+        Self::from_config_on_configured_store(
             config,
-            clock,
-            Storage::Postgres {
-                config: Box::new(postgres.clone()),
-                leader,
-                checks: None,
-                chain_keys: Vec::new(),
-            },
-            true,
+            attenuo_core::clock::system_clock(),
+            TenancyStart::WithoutStoreRules,
         )
     }
 
-    /// The start. `accept_tenancy` is `false` on every path a config reaches: only the tests'
-    /// seams above set it.
+    /// The start. Every path a config reaches passes [`TenancyStart::Shipped`].
     fn start(
         config: &Config,
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
-        accept_tenancy: bool,
+        tenancy: TenancyStart,
     ) -> anyhow::Result<Self> {
         // The tenants' keys go on their chains here, one tenant after another: one pass.
         let pass = attenuo_audit::KeyPass::default();
@@ -475,7 +532,7 @@ impl AppState {
         // `[tenancy] enabled = true` is refused until a later release turns tenancy on
         // (ADR-0039, plan PR 13): nothing half built is reachable from a config.
         if let Some(t) = &config.tenancy {
-            if !accept_tenancy {
+            if !tenancy.accepts_tenancy() {
                 t.refuse_at_start()?;
             }
         }
@@ -639,13 +696,15 @@ impl AppState {
             )?),
             None => None,
         };
-        // The store's tenancy rules (`crate::tenancy::platform`): only on a start of the test
-        // seams, until a release accepts `[tenancy] enabled = true`. A real start opens no
-        // store pending or enabled for tenancy: its reader version refuses it.
-        let store_rules = accept_tenancy.then(|| crate::tenancy::platform::StoreRules {
-            tenancy_on: at_start.is_some(),
-            place: storage.place(&config.audit.sqlite_path),
-        });
+        // The store's tenancy rules (`crate::tenancy::platform`), on every start: without
+        // tenancy too, so that such a server never runs on a store pending or enabled for it.
+        let store_rules =
+            tenancy
+                .runs_store_rules()
+                .then(|| crate::tenancy::platform::StoreRules {
+                    tenancy_on: at_start.is_some(),
+                    place: storage.place(&config.audit.sqlite_path),
+                });
         let (audit, leases, recorded, release, leadership) = open_storage(
             &config.audit,
             signer,
@@ -963,14 +1022,15 @@ impl AppState {
         // size bound. Unreachable from a config until `enabled = true` is accepted: it is
         // refused above.
         match at_start {
-            Some(at_start) => state.install_tenancy(config, at_start),
+            Some(at_start) => state.install_tenancy(at_start),
             None => Ok(state),
         }
     }
 
-    /// Tests: [`AppState::from_config`] with `config`'s `[tenancy]` (which must have
-    /// `enabled = true`) turned on, as the server will at start once tenancy is accepted: the
-    /// state is built from the config without the section, then the tenants directory is read
+    /// Tests: [`AppState::from_config`] on SQLite with `config`'s `[tenancy]` (which must have
+    /// `enabled = true`) turned on over a store with no tenancy marker: the state is built
+    /// from the config without the section and without the store's rules
+    /// ([`AppState::without_store_rules_for_tests`]), then the tenants directory is read
     /// and every tenant that loads is put in the registry. A tenant that is refused is
     /// recorded with its reason, and the others load.
     ///
@@ -982,17 +1042,23 @@ impl AppState {
     pub(crate) fn from_config_with_tenancy_for_tests(config: &Config) -> anyhow::Result<Self> {
         let mut base = config.clone();
         base.tenancy = None;
-        Self::from_config(&base)?.with_tenancy_for_tests(config)
+        Self::without_store_rules_for_tests(
+            &base,
+            attenuo_core::clock::system_clock(),
+            Storage::Sqlite(None),
+        )?
+        .with_tenancy_for_tests(config)
     }
 
-    /// Tests: `self`, built from a config without `[tenancy]`, with `config`'s `[tenancy]`
-    /// turned on (see [`AppState::from_config_with_tenancy_for_tests`]); for a node on
-    /// Postgres too. The same install as a real start with tenancy on
+    /// Tests: `self`, built from a config without `[tenancy]` by
+    /// [`AppState::without_store_rules_for_tests`], with `config`'s `[tenancy]` turned on (see
+    /// [`AppState::from_config_with_tenancy_for_tests`]); for a node on Postgres too. The same install as a real start with tenancy on
     /// ([`AppState::install_tenancy`]).
     ///
     /// # Errors
     ///
-    /// A `[tenancy]` section its checks refuse; a tenants directory that cannot be read.
+    /// A `[tenancy]` section its checks refuse; a tenants directory that cannot be read; a
+    /// state built with the store's rules, which ran with tenancy off.
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn with_tenancy_for_tests(self, config: &Config) -> anyhow::Result<Self> {
         let tenancy = crate::tenancy::Tenancy::from_config(config)?
@@ -1005,7 +1071,7 @@ impl AppState {
             &self.tenants.default_tenant().keys(),
             self.now(),
         )?;
-        self.install_tenancy(config, at_start)
+        self.install_tenancy(at_start)
     }
 
     /// Tests: [`AppState::with_tenancy_for_tests`], with the tenants' egress rule resolving
@@ -1027,7 +1093,7 @@ impl AppState {
             &self.tenants.default_tenant().keys(),
             self.now(),
         )?;
-        self.install_tenancy(config, at_start)
+        self.install_tenancy(at_start)
     }
 
     /// Turn tenancy on for a state that does not serve yet (plan PR 9): the one place a state
@@ -1037,10 +1103,8 @@ impl AppState {
     /// chain keys were put on the store then ([`TenancyAtStart::install_on`]). In order:
     ///
     /// 1. the admin credentials with tenancy on;
-    /// 2. the default tenant's engine built again with the tenancy bounds
-    ///    ([`PolicyBounds`]: `max_policy_bytes`, the guard, the reservation of the guard's ids
-    ///    and the id rule), and put in force with its digest: a guard that does not validate
-    ///    against the default's schema, or a default set that breaks a bound, refuses the start;
+    /// 2. the default tenant's engine with the tenancy bounds, which
+    ///    [`TenancyAtStart::prepare`] built, put in force with its digest;
     /// 3. the guard put in force in the registry;
     /// 4. the tenants and their keys (made now, with the chain keys, when the store did not get
     ///    them at its open: a state built without tenancy first, in the tests).
@@ -1049,16 +1113,14 @@ impl AppState {
     /// request, reload or takeover can run meanwhile: the proof its changes take is
     /// [`crate::in_force::Changing::unshared`].
     ///
+    /// What the config alone can get wrong was refused by [`TenancyAtStart::prepare`], before
+    /// the stores opened: what can fail here needs the store.
+    ///
     /// # Errors
     ///
-    /// As above.
-    pub(crate) fn install_tenancy(
-        mut self,
-        config: &Config,
-        at_start: TenancyAtStart,
-    ) -> anyhow::Result<Self> {
+    /// A state whose store rules ran with tenancy off; the replay markers cannot be read.
+    pub(crate) fn install_tenancy(mut self, at_start: TenancyAtStart) -> anyhow::Result<Self> {
         same_tenancy_predicate(self.store_rules.as_ref())?;
-        config.refuse_user_credentials_with_tenancy()?;
         let installed = at_start
             .keyring
             .lock()
@@ -1081,9 +1143,12 @@ impl AppState {
             tenancy,
             admin,
             guard,
+            engine,
+            policies_sha256,
             tenants,
             read,
             keyring,
+            platform,
             ..
         } = at_start;
         let tenants = tenants
@@ -1093,19 +1158,12 @@ impl AppState {
         self.admin_credentials.swap(Arc::new(admin), &changing);
         let now = self.now();
         // The default tenant's engine with the guard and every tenant's bounds.
-        let bounds = PolicyBounds {
-            max_bytes: Some(tenancy.caps().max_policy_bytes),
-            guard: guard.guard.clone(),
-            reserve_platform_ids: true,
-        };
-        let (engine, sha256) = build_engine_for(config, crate::tenant::DEFAULT_TENANT, &bounds)
-            .context("the default tenant's policies with tenancy on")?;
         let default = Arc::clone(self.tenants.default_tenant());
         default.pipeline.policy().swap(Arc::new(engine), &changing);
         default.loaded_policies.replace(
             &changing,
             Arc::new(LoadedPolicies {
-                sha256,
+                sha256: policies_sha256,
                 loaded_at: now,
             }),
         );
@@ -1128,7 +1186,12 @@ impl AppState {
                     &tenants,
                     read,
                 );
-                let refused = install_chain_keys(&self, &keyring, &none);
+                let refused = install_chain_keys_on(
+                    &**self.unscoped_audit(),
+                    tenancy.import_pins(),
+                    &keyring,
+                    &none,
+                );
                 crate::tenancy::imports::hold_in(&mut keyring, refused);
                 Arc::new(keyring)
             }
@@ -1138,6 +1201,11 @@ impl AppState {
             .replace_keyring(&changing, Arc::clone(&keyring));
         self.metrics.watch_egress(tenancy.egress().counters());
         self.metrics.show_tenancy_digest_sets();
+        // Only where the store's rules ran: the tests' older seam read no state.
+        if self.platform_records_required() {
+            self.metrics
+                .watch_tenancy_store_state(platform.store_state());
+        }
         self.tenancy = Some(Arc::new(tenancy));
         // The full rollback check judges the tenants registered at each run from now on (a
         // takeover's, a reconnect's), not only those of the start.
@@ -1161,7 +1229,8 @@ impl AppState {
         self.tenancy.as_ref()
     }
 
-    /// The store's tenancy rules a takeover runs again; `None` on every real start.
+    /// The store's tenancy rules a takeover runs again: there on every start, with tenancy on
+    /// or off, so what needs tenancy asks [`AppState::platform_records_required`].
     pub(crate) fn store_rules(&self) -> Option<&crate::tenancy::platform::StoreRules> {
         self.store_rules.as_ref()
     }
@@ -1169,6 +1238,12 @@ impl AppState {
     /// The platform chain as this node holds it (its key, and whether the store is enabled).
     pub(crate) fn platform_chain(&self) -> &crate::tenancy::platform::PlatformChain {
         &self.platform
+    }
+
+    /// [`AppState::platform_chain`], for what outlives a borrow of the state.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn platform_chain_shared(&self) -> Arc<crate::tenancy::platform::PlatformChain> {
+        Arc::clone(&self.platform)
     }
 
     /// The platform chain's handle on the audit log once the store is enabled for tenancy;
@@ -1863,6 +1938,9 @@ pub(crate) struct TenancyAtStart {
     admin: crate::operators::AdminCredentials,
     /// The platform guard (`[tenancy] guard_policies`).
     guard: crate::tenant::GuardInForce,
+    /// The default tenant's engine with the tenancy bounds, and the digest of its policies.
+    engine: PolicyEngine,
+    policies_sha256: Option<String>,
     /// The tenants, each checked with the guard, then with the name guard once the store is
     /// open ([`TenancyAtStart::guard_names`]).
     tenants: std::sync::Mutex<crate::tenancy::Tenants>,
@@ -1889,11 +1967,18 @@ impl TenancyAtStart {
     /// cannot be read, is too large, does not parse, holds no policy without
     /// `guard_allow_empty`, or sits under the tenants directory refuses the start), the
     /// tenants directory (each tenant checked with that guard; a tenant whose operator holds a
-    /// platform credential's token is refused), and the key of each enabled tenant. Blocking.
+    /// platform credential's token is refused), the default tenant's engine built again with
+    /// the tenancy bounds ([`PolicyBounds`]: `max_policy_bytes`, the guard, the reservation of
+    /// the guard's ids and the id rule), and last, once nothing in the config is wrong, the
+    /// key of each enabled tenant (made when missing). Blocking.
     ///
     /// # Errors
     ///
-    /// As above; a tenants directory that cannot be read.
+    /// As above; an upstream called with the user's own token
+    /// (`Config::refuse_user_credentials_with_tenancy`); a tenants directory that cannot be
+    /// read; a guard that does not validate against the default tenant's schema, or a default
+    /// set that breaks a bound. No store is open yet, so a config refused here leaves the
+    /// store as it was.
     pub(crate) fn prepare(
         config: &Config,
         tenancy: crate::tenancy::Tenancy,
@@ -1902,6 +1987,7 @@ impl TenancyAtStart {
         default_keys: &IssuerKeys,
         now: OffsetDateTime,
     ) -> anyhow::Result<Self> {
+        config.refuse_user_credentials_with_tenancy()?;
         // The tenants' keys are signed with over the default tenant's connection, so under its
         // limit.
         let tenancy = tenancy.with_signature_limiter(limiter);
@@ -1934,6 +2020,15 @@ impl TenancyAtStart {
                     "{why}; give a tenant a smaller override, or remove a tenant directory"
                 )
             })?;
+        let bounds = PolicyBounds {
+            max_bytes: Some(tenancy.caps().max_policy_bytes),
+            guard: guard.guard.clone(),
+            reserve_platform_ids: true,
+        };
+        let (engine, policies_sha256) =
+            build_engine_for(config, crate::tenant::DEFAULT_TENANT, &bounds)
+                .context("the default tenant's policies with tenancy on")?;
+        // Last: it makes the key of a tenant that has none.
         let none = crate::tenancy::keys::Keyring::new();
         let read = tenancy.read_first_loads(metrics, &none, &tenants);
         // The platform chain's key, read with the tenants' (never made here).
@@ -1943,6 +2038,8 @@ impl TenancyAtStart {
             tenancy,
             admin,
             guard,
+            engine,
+            policies_sha256,
             tenants: std::sync::Mutex::new(tenants),
             read: std::sync::Mutex::new(read),
             keyring: std::sync::Mutex::new(None),
@@ -2008,15 +2105,21 @@ impl TenancyAtStart {
     /// keys of the directory that holds its name now. `writes` is what this start may write:
     /// nothing on Postgres, whose leader writes at its takeover's tenants reload.
     ///
+    /// Before it, the pins of `[tenancy.imports]`: one for a name the store holds no import
+    /// for refuses the start, before the start writes anything. Every node reads that, the
+    /// leader or not.
+    ///
     /// # Errors
     ///
-    /// The guard's: a store that cannot be read or written refuses the start.
+    /// The guard's: a store that cannot be read or written refuses the start. A pin with no
+    /// import, which names the tenant.
     fn guard_names(
         &self,
         audit: &dyn AuditStore,
         writes: crate::tenancy::names::Writes,
         records: crate::tenancy::names::PlatformRecords,
     ) -> anyhow::Result<()> {
+        crate::tenancy::imports::check_pins(audit, self.tenancy.import_pins())?;
         let reuse = self
             .tenancy
             .platform()
@@ -2091,7 +2194,7 @@ impl TenancyAtStart {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             read,
         );
-        let refused = install_chain_keys_on(audit, &keyring, &none);
+        let refused = install_chain_keys_on(audit, self.tenancy.import_pins(), &keyring, &none);
         crate::tenancy::imports::hold_in(&mut keyring, refused);
         *self
             .keyring
@@ -2157,7 +2260,7 @@ impl TenancyAtStart {
         now: OffsetDateTime,
     ) -> Result<(), attenuo_audit::AuditError> {
         use crate::tenancy::imports::{Imports, Unwritten};
-        let imports = Imports::read(audit)?;
+        let imports = Imports::read(audit, self.tenancy.import_pins())?;
         let unwritten = if writes {
             Unwritten::Write(now, &self.tenancy.import_writes)
         } else {
@@ -2181,6 +2284,14 @@ impl TenancyAtStart {
     }
 }
 
+/// The import markers the config of `state` pins; none without tenancy, so nothing an import
+/// left in the store is taken as one.
+pub(crate) fn import_pins_of(state: &AppState) -> &attenuo_audit::tenant_import::ImportPins {
+    static NONE: attenuo_audit::tenant_import::ImportPins =
+        attenuo_audit::tenant_import::ImportPins::none();
+    state.tenancy().map_or(&NONE, |t| t.import_pins())
+}
+
 /// [`install_chain_keys_on`] the state's own audit log.
 #[must_use = "a tenant refused its keys must be held"]
 pub(crate) fn install_chain_keys(
@@ -2188,7 +2299,12 @@ pub(crate) fn install_chain_keys(
     next: &crate::tenancy::keys::Keyring,
     previous: &crate::tenancy::keys::Keyring,
 ) -> std::collections::BTreeMap<String, crate::tenancy::imports::Refused> {
-    install_chain_keys_on(&**state.unscoped_audit(), next, previous)
+    install_chain_keys_on(
+        &**state.unscoped_audit(),
+        import_pins_of(state),
+        next,
+        previous,
+    )
 }
 
 /// [`close_chain_on`] the state's own audit log.
@@ -2242,6 +2358,7 @@ pub(crate) fn install_chain_keys_on<
     A: attenuo_audit::AuditChainsIn + attenuo_audit::AuditTenancy + ?Sized,
 >(
     audit: &A,
+    pins: &attenuo_audit::tenant_import::ImportPins,
     next: &crate::tenancy::keys::Keyring,
     previous: &crate::tenancy::keys::Keyring,
 ) -> std::collections::BTreeMap<String, crate::tenancy::imports::Refused> {
@@ -2262,9 +2379,9 @@ pub(crate) fn install_chain_keys_on<
         pending.retain(|(name, entry, keys)| {
             let kept = previous.get(*name).is_some_and(|p| Arc::ptr_eq(p, entry));
             let given = if kept {
-                give_chain_key(audit, name, keys, true)
+                give_chain_key(audit, pins, name, keys, true)
             } else {
-                give_chain_key_or_close(audit, name, keys)
+                give_chain_key_or_close(audit, pins, name, keys)
             };
             let Err(refusal) = given else {
                 return false;
@@ -2304,9 +2421,9 @@ pub(crate) fn close_chain_on<A: attenuo_audit::AuditChainsIn + ?Sized>(audit: &A
 }
 
 /// The trust of the chain of `tenant` under `keys`: its own keys and, for a tenant brought in
-/// by `attenuo tenant import`, the keys of its source again, from its import marker, marked as
-/// a source's: they vouch for its imported section only ([`crate::tenancy::imports`]). Reads
-/// the store and changes nothing.
+/// by `attenuo tenant import`, the keys of its source again, from its import marker, which must
+/// be the one `pins` names, marked as a source's: they vouch for its imported section only
+/// ([`crate::tenancy::imports`]). Reads the store and changes nothing.
 ///
 /// # Errors
 ///
@@ -2314,11 +2431,12 @@ pub(crate) fn close_chain_on<A: attenuo_audit::AuditChainsIn + ?Sized>(audit: &A
 /// or cannot be read, or the keys hold one of its source's keys.
 pub(crate) fn chain_trust_of<A: attenuo_audit::AuditTenancy + ?Sized>(
     audit: &A,
+    pins: &attenuo_audit::tenant_import::ImportPins,
     tenant: &TenantId,
     keys: &crate::issuer_keys::IssuerKeys,
 ) -> Result<attenuo_audit::CheckpointTrust, crate::tenancy::keys::KeyLoadError> {
     use crate::tenancy::imports::{held_for, own_source_key, source_keys};
-    let source = source_keys(audit, tenant, &keys.checkpoint_keys).map_err(|e| {
+    let source = source_keys(audit, pins, tenant, &keys.checkpoint_keys).map_err(|e| {
         tracing::error!(
             tenant = %tenant,
             error = %e,
@@ -2363,6 +2481,7 @@ pub(crate) fn give_chain_key<
     A: attenuo_audit::AuditChainsIn + attenuo_audit::AuditTenancy + ?Sized,
 >(
     audit: &A,
+    pins: &attenuo_audit::tenant_import::ImportPins,
     name: &str,
     keys: &Arc<crate::issuer_keys::IssuerKeys>,
     kept: bool,
@@ -2377,8 +2496,8 @@ pub(crate) fn give_chain_key<
         keys: Arc::clone(keys),
         why,
     };
-    let trust =
-        chain_trust_of(audit, &tenant, keys).map_err(|w| ChainRefusal::Refused(refused(w)))?;
+    let trust = chain_trust_of(audit, pins, &tenant, keys)
+        .map_err(|w| ChainRefusal::Refused(refused(w)))?;
     // The signer first: a chain first given keys trusts its signer from the start, so it
     // never has an entry with no signer (which would read as a chain with no key).
     let signed = kept && audit.chain_signer_kid(&tenant).as_deref() == Some(&keys.issuer.key_id());
@@ -2408,10 +2527,11 @@ pub(crate) fn give_chain_key_or_close<
     A: attenuo_audit::AuditChainsIn + attenuo_audit::AuditTenancy + ?Sized,
 >(
     audit: &A,
+    pins: &attenuo_audit::tenant_import::ImportPins,
     name: &str,
     keys: &Arc<crate::issuer_keys::IssuerKeys>,
 ) -> Result<(), ChainRefusal> {
-    give_chain_key(audit, name, keys, false).inspect_err(|_| close_chain_on(audit, name))
+    give_chain_key(audit, pins, name, keys, false).inspect_err(|_| close_chain_on(audit, name))
 }
 
 pub(crate) fn write_private_key(path: &Path, pem: &str) -> anyhow::Result<()> {
@@ -3124,8 +3244,9 @@ fn check_postgres_seam(config: &Config, pg: &attenuo_audit::PostgresConfig) -> a
     Ok(())
 }
 
-/// The store's tenancy rules before its signer starts (`crate::tenancy::platform`), when
-/// `rules` says to run them: the state and what is left to do with the platform key. The
+/// The store's tenancy rules before its signer starts (`crate::tenancy::platform`), on every
+/// start: the state and what is left to do with the platform key. Without tenancy (`at_start`
+/// is `None`) the store's state is read and checked, and nothing else is done. The
 /// platform key read at start is taken from `at_start`, and the kids of the key to put on
 /// the platform chain are kept there, so no tenant may claim them. The key is installed once
 /// each tenant's chain has its keys ([`install_platform_at_start`]).
@@ -3163,7 +3284,7 @@ fn rules_before_signer(
 }
 
 /// Where the platform's records are at a start, for the name guard: the default chain with
-/// no store rules with tenancy on, the platform chain once the store is enabled, none while
+/// tenancy off, the platform chain once the store is enabled, none while
 /// it is pending.
 fn records_at_start(
     rules: Option<&crate::tenancy::platform::StoreRules>,

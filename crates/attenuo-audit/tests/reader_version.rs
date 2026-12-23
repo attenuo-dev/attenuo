@@ -152,7 +152,8 @@ fn the_shipped_reader_version_is_one_until_the_config_is_accepted() {
 /// `routes/mod.rs`, the handle in `state.rs`, the promotion in `cluster_status.rs`, the access
 /// in `tenancy/access.rs`) and the tenants' shares the platform chain takes no part of
 /// (`chain_share.rs`, `postgres/mod.rs`); the names tenants were served under, where the
-/// platform has no name row (`names.rs`), a name is retired only in a change unit of the
+/// platform has no name row (`names.rs`); the delegated token keys, of which the platform has
+/// none, since it signs no tokens (`delegated_keys.rs`); a name is retired only in a change unit of the
 /// platform chain (`postgres/recorded.rs`), and the server's name guard and retire read and
 /// write the platform's records (`tenancy/names.rs`); the platform chain's keys reload
 /// (`tenancy/platform_keys.rs`), the export header that names the platform chain
@@ -167,6 +168,7 @@ fn the_platform_tenant_is_named_only_where_it_is_defined() {
         "attenuo-core/src/tenant.rs",
         "attenuo-audit/src/chain_share.rs",
         "attenuo-audit/src/chains.rs",
+        "attenuo-audit/src/delegated_keys.rs",
         "attenuo-audit/src/enable.rs",
         "attenuo-audit/src/export.rs",
         "attenuo-audit/src/names.rs",
