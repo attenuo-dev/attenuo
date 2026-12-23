@@ -262,6 +262,20 @@ impl SealingSlot {
         self.sealing.get()?.tenant(&tenant_of(chain))
     }
 
+    /// The record of `entry`, an entry of `chain` ([`open_entry`]). It may block, as
+    /// [`Self::ready`].
+    ///
+    /// # Errors
+    ///
+    /// As [`open_entry`].
+    pub(crate) fn open(
+        &self,
+        chain: &ChainRef,
+        entry: &AuditEntry,
+    ) -> Result<DecisionRecord, AuditError> {
+        open_entry(self.sealer(chain).as_deref(), chain, entry)
+    }
+
     /// What the entries of `chain` whose record says `value` for `field` have stored there:
     /// `value`, and its tags when the chain is sealed. It may block, as [`Self::ready`].
     ///
@@ -403,6 +417,32 @@ impl SealingSlot {
             Ok(None) => Ok(record.into()),
             Ok(Some(envelope)) => Item::sealed(record, envelope),
         }
+    }
+}
+
+/// The record of `entry`, an entry of `chain`: its own when it is in the clear, what `sealer`
+/// opens when it is sealed. A clear entry needs no sealer and asks it nothing.
+///
+/// # Errors
+///
+/// As [`RecordSealer::open`]; [`AuditError::Sealing`] of kind [`SealingFault::Refused`] for a
+/// sealed entry with no sealer.
+pub(crate) fn open_entry(
+    sealer: Option<&dyn RecordSealer>,
+    chain: &ChainRef,
+    entry: &AuditEntry,
+) -> Result<DecisionRecord, AuditError> {
+    match (entry.envelope(), sealer) {
+        (None, _) => Ok(entry.record.clone()),
+        (Some(envelope), Some(sealer)) => sealer.open(envelope),
+        (Some(_), None) => Err(AuditError::Sealing {
+            kind: SealingFault::Refused,
+            detail: format!(
+                "the entry at seq {} is sealed, and this log has no keys for {}",
+                entry.seq,
+                chain.describe()
+            ),
+        }),
     }
 }
 
