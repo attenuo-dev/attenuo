@@ -7013,9 +7013,8 @@ async fn enabled_under_a_standby(db: &Db) -> (Node, Node) {
     let a = db.start_with("a", "", false).await.expect("a starts");
     let b = db.start_with("b", "", false).await.expect("b starts");
     // The store waits for its first leader. The record of the digests in force is the one the
-    // marker names: it verifies, and only the sets a server without tenancy has not differ.
+    // marker names: it verifies, and only the sets that tenancy adds or changes differ.
     assert_eq!(tenancy_of(&b), "pending");
-    // (its operators have no scope).
     reports(db, &b, "pending", json!(true), &NEW_WITH_TENANCY).await;
     // `a` gives the lease up until its files are accepted: `b` does not take it meanwhile.
     b.state().leadership.pause_ticks(true);
@@ -7074,9 +7073,9 @@ async fn a_standby_started_before_the_enable_finished_shows_no_false_drift() {
     reports(&db, &b, "after its takeover", json!(true), &[]).await;
 }
 
-/// The same standby with other platform key files than the leader's, or with none: the record
-/// does not verify with what its files hold, its takeover would be refused, and every set is
-/// drift.
+/// The same standby, which never held a platform key, with other platform key files than the
+/// leader's, or with none: the record does not verify with what its files hold, its takeover
+/// would be refused, and every set is drift.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_standby_with_another_platform_key_still_shows_every_set_as_drift() {
     let Some(db) =
@@ -7168,8 +7167,9 @@ async fn on_a_pending_store_a_report_counts_only_the_record_the_marker_names() {
 
 /// The same standby when the store's tenancy state cannot be told. Not read in time, or the
 /// store refuses its own marker: whether the record verifies is not known, and only the sets
-/// that differ are drift. The store cannot be read: nothing is said, and the gauges keep their
-/// value. A leader asks for that state in no report.
+/// that differ are drift. The store cannot be read: the node's row says nothing, the gauges
+/// keep their value, and the route still answers with the rest. A leader asks for that state in
+/// no report.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_standby_that_cannot_read_the_tenancy_state_claims_nothing_of_the_record() {
     let test = "a_standby_that_cannot_read_the_tenancy_state_claims_nothing_of_the_record";
@@ -7234,6 +7234,10 @@ async fn a_standby_that_cannot_read_the_tenancy_state_claims_nothing_of_the_reco
     assert_eq!(report["drift"], Value::Null, "{report}");
     assert_eq!(report["in_force_verified"], Value::Null, "{report}");
     assert_eq!(drift_gauges(&b), ["tenants"]);
+    let body = ends(route_of(&b)).await;
+    assert_eq!(body["in_force"]["verified"], Value::Null, "{body}");
+    assert_eq!(body["drift"], json!([]), "{body}");
+    assert_eq!(body["lease"]["epoch"], json!(2), "{body}");
     rename("chain_meta_away", "chain_meta");
     reports(&db, &b, "again", json!(true), &[]).await;
     assert_eq!(drift_gauges(&b), Vec::<String>::new());

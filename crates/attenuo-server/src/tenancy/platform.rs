@@ -155,6 +155,22 @@ impl StoreStateSeen {
     }
 }
 
+/// For a node's cluster report only: `None` when the store is not marked for tenancy, else the
+/// record of the digests in force its marker names, if it names one. Reads the store and keeps
+/// nothing: what this node knows of the store changes at a start and a takeover alone.
+///
+/// # Errors
+///
+/// The store cannot be read, or its marker does not agree with its chains
+/// ([`AuditError::Tenancy`]).
+#[cfg(feature = "postgres")]
+pub(crate) fn marked_in_force(
+    state: &crate::AppState,
+) -> Result<Option<Option<attenuo_audit::InForceMark>>, AuditError> {
+    let found = state.unscoped_audit().tenancy_state()?;
+    Ok(found.progress().map(|p| p.marker.pre_enable_in_force))
+}
+
 /// Why a node cannot take the platform chain, as `/readyz` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChainTrouble {

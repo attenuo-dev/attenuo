@@ -3332,14 +3332,11 @@ async fn judged_by(state: &Arc<AppState>) -> Result<JudgedBy, attenuo_audit::Aud
     let reader = Arc::clone(state);
     let read = read_for_report(state, STORE_STATE, async move {
         reader
-            .blocking(|s| s.unscoped_audit().tenancy_state())
+            .blocking(crate::tenancy::platform::marked_in_force)
             .await
     });
     let why = match read.await {
-        Ok(Ok(found)) => {
-            let marker = found.progress().map(|p| p.marker.pre_enable_in_force);
-            return Ok(marker.map_or(JudgedBy::Memory, JudgedBy::Marker));
-        }
+        Ok(Ok(marked)) => return Ok(marked.map_or(JudgedBy::Memory, JudgedBy::Marker)),
         // The store answered, and its marker does not agree with its chains.
         Ok(Err(e @ attenuo_audit::AuditError::Tenancy { .. })) => e.to_string(),
         Ok(Err(e)) => return Err(e),
@@ -3532,8 +3529,8 @@ async fn own_report(state: &Arc<AppState>) -> (Value, Option<Vec<String>>) {
     if let Err(e) = judged {
         tracing::warn!(
             error = %e,
-            "the digests in force could not be read: whether this node's files differ from them \
-             is not known"
+            "the digests in force, or the store's tenancy state they are checked by, could not \
+             be read: whether this node's files differ from them is not known"
         );
         drift = None;
     }
@@ -3814,8 +3811,18 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Result<Json<V
         // The same check as the takeover's and the node's report (D16 of the tenancy design):
         // on an enabled store the platform key, or the `[issuer]` keys for the one record the
         // store's marker names. Files in error verify nothing, as they would not take over.
+        // A store fault in the read of the tenancy state alone does not take the rest of the
+        // answer away.
+        let by = by.unwrap_or_else(|e| {
+            tracing::warn!(
+                error = %e,
+                "the store's tenancy state could not be read: whether the digests in force \
+                 verify is not known"
+            );
+            JudgedBy::Unknown
+        });
         let judged = match &mut files {
-            Ok(f) => judge(&state, f, &by?, in_force, ceilings).await?,
+            Ok(f) => judge(&state, f, &by, in_force, ceilings).await?,
             Err(_) => Judged {
                 in_force,
                 ceilings,
