@@ -62,6 +62,8 @@
 //! route) deletes every sign-in in progress (none names its account before its callback, so
 //! every one must start again) and every session of one account from the store, where every
 //! node reads them, in one transaction, and writes an `admin.console.sessions.revoke` record.
+//! On an encrypted platform it can fail after it ended some of them; it then writes the record
+//! with the reason `admin_action_unfinished`, and answers an error.
 //! A callback that took its sign-in before the revocation finds it gone when it comes to make
 //! its session, so no session of the account is left behind. For a console session it is a
 //! step-up route itself.
@@ -161,6 +163,10 @@ pub const LOGIN_PATH: &str = "/admin/ui/login";
 pub const CALLBACK_ROUTE: &str = crate::config::CALLBACK_PATH;
 /// See [`LOGIN_PATH`].
 pub const LOGOUT_PATH: &str = "/admin/ui/logout";
+/// The tool of the audit record of a logout.
+const LOGOUT_TOOL: &str = crate::metrics::UNAUDITED_FOR_A_KEY[0];
+/// The tool of the audit record of a revocation of console sessions.
+const REVOKE_TOOL: &str = crate::metrics::UNAUDITED_FOR_A_KEY[1];
 /// See [`LOGIN_PATH`]: where the page starts a step-up.
 pub const STEP_UP_PATH: &str = "/admin/ui/step-up";
 /// The admin route that ends every session of an account.
@@ -638,11 +644,23 @@ enum Refusal {
 }
 
 /// The `detail` of the `503` sent while the keys of the stored sessions cannot be used: fixed.
-/// It does not say that nothing was changed: the end of an account's sessions can have ended
-/// some of them, and a callback has used up its sign-in.
+/// It does not say that nothing was changed: a callback has used up its sign-in.
 const KEYS_UNAVAILABLE_DETAIL: &str = "the keys of the stored console sessions cannot be used \
      right now, so the request was not completed; a sign-in has to be started again, and a \
      session it ended stays ended; retry later";
+
+/// The `detail` of a revocation of console sessions that failed after it ended some, or may
+/// have, whatever the failure but a withdrawn key: fixed.
+const ENDED_IN_PART_DETAIL: &str = "the revocation did not finish: some of the account's console \
+     sessions, and every sign-in in progress, may have been ended, and other sessions of the \
+     account may still be live; what was ended stays ended; send the same call again";
+
+/// [`ENDED_IN_PART_DETAIL`] when a key was withdrawn, where the same call fails until it is given
+/// back: fixed.
+const ENDED_WITHOUT_KEY_DETAIL: &str = "the revocation did not finish: a key of the stored \
+     console sessions was withdrawn, so it cannot be told whose they are; some of the account's \
+     sessions, and every sign-in in progress, may have been ended; those that are left cannot be \
+     used while the key is withdrawn; once it can be used, send the same call again";
 
 impl Refusal {
     fn code(self) -> &'static str {
@@ -779,10 +797,13 @@ impl From<SessionStoreError> for Refusal {
                 tracing::error!(detail = ?m, "the keys of the console sessions cannot be used");
                 Refusal::KeysUnavailable
             }
-            SessionStoreError::Unreadable(m) | SessionStoreError::Store(m) => {
+            SessionStoreError::KeysWithdrawn(m)
+            | SessionStoreError::Unreadable(m)
+            | SessionStoreError::Store(m) => {
                 tracing::error!(detail = ?m, "console session store failed");
                 Refusal::Store
             }
+            SessionStoreError::EndedInPart { error, .. } => Refusal::from(*error),
         }
     }
 }
@@ -1084,6 +1105,88 @@ async fn audit_record(
             "the audit append did not finish: {e}"
         )))
     })
+}
+
+/// [`audit_event`] for an operator's action that stands, whose record is also of use when it
+/// cannot be written. An `unfinished` action did a part of its work and then failed: its record
+/// says so with its reason. When a key of the audit log fails the record (ADR-0040), and at any
+/// failure for an `unfinished` action, the record it would have had goes to the log whole and the
+/// action is counted ([`crate::routes::log_unaudited`]). Every other failure is logged as
+/// [`audit_event`] does.
+async fn audit_standing(
+    state: &Arc<AppState>,
+    actor: AdminIdentity,
+    tool: &'static str,
+    arguments: Value,
+    unfinished: bool,
+) -> Option<uuid::Uuid> {
+    let state = state.clone();
+    let now = state.now();
+    let carry = crate::telemetry::Carry::capture();
+    tokio::task::spawn_blocking(move || {
+        crate::state::on_blocking_thread(|| {
+            carry.run(|| append_standing(&state, &actor, tool, arguments, unfinished, now))
+        })
+    })
+    .await
+    .unwrap_or_else(|e| {
+        let detail = format!("the audit append did not finish: {e}");
+        tracing::error!(tool, error = ?detail, "console sign-in event was not audited");
+        None
+    })
+}
+
+/// The append of [`audit_standing`], in the platform's chain.
+fn append_standing(
+    state: &AppState,
+    actor: &AdminIdentity,
+    tool: &'static str,
+    arguments: Value,
+    unfinished: bool,
+    now: time::OffsetDateTime,
+) -> Option<uuid::Uuid> {
+    use attenuo_audit::AuditError;
+    let record = crate::routes::admin_record(
+        actor,
+        tool,
+        attenuo_core::Decision::Allow,
+        if unfinished {
+            crate::routes::REASON_ADMIN_ACTION_UNFINISHED
+        } else {
+            crate::routes::REASON_ADMIN_ACTION
+        },
+        Vec::new(),
+        arguments.clone(),
+        now,
+    );
+    let id = record.id;
+    let logged = serde_json::to_string(&record).unwrap_or_default();
+    let chain = crate::routes::platform_audit(state).and_then(|audit| {
+        crate::routes::refuse_platform_tool_elsewhere(state, &audit, tool)?;
+        Ok(audit)
+    });
+    let appended = match chain {
+        // A request's record, so no takeover holds it back (`crate::cluster_status::hold`).
+        Ok(audit) => state
+            .metrics
+            .time_audit_append(|| attenuo_audit::AuditSink::append(audit.as_ref(), record)),
+        Err(e) if unfinished => Err(AuditError::Storage(e.detail)),
+        Err(e) => {
+            tracing::error!(tool, error = ?e.detail, "console sign-in event was not audited");
+            return None;
+        }
+    };
+    match appended {
+        Ok(_) => return Some(id),
+        Err(e) if unfinished || matches!(e, AuditError::Sealing { .. }) => {
+            crate::routes::log_unaudited(state, actor, tool, &arguments, &logged, &e);
+        }
+        Err(e) => {
+            let e = ApiError::from(e);
+            tracing::error!(tool, error = ?e.detail, "console sign-in event was not audited");
+        }
+    }
+    None
 }
 
 /// Run `work`, what a route writes to the session store and then records, to its end: it is a
@@ -1440,7 +1543,11 @@ async fn finish_verified(
         .await
     {
         Ok(ended) => ended,
-        Err(SessionStoreError::Store(detail) | SessionStoreError::Unreadable(detail)) => {
+        Err(
+            SessionStoreError::Store(detail)
+            | SessionStoreError::Unreadable(detail)
+            | SessionStoreError::KeysWithdrawn(detail),
+        ) => {
             // The commit may have happened all the same (an error at the commit, on Postgres):
             // look, and record what is true. Unknown and not removable: no record at all.
             tracing::error!(detail = ?detail, "console sign-in: the session store failed");
@@ -1667,7 +1774,11 @@ async fn finish_step_up(
             return Err(refuse(Refusal::StepUpNoRole).await);
         }
         Ok(StepUp::SignInGone) => return Err(refuse(Refusal::StateInvalid).await),
-        Err(SessionStoreError::Store(detail) | SessionStoreError::Unreadable(detail)) => {
+        Err(
+            SessionStoreError::Store(detail)
+            | SessionStoreError::Unreadable(detail)
+            | SessionStoreError::KeysWithdrawn(detail),
+        ) => {
             // The commit may have happened all the same (an error at the commit, on Postgres):
             // never a deny for a raise that may stand. Look at the session: one that holds
             // this raise is recorded, and any other ends, whatever it holds. Another step-up
@@ -1796,15 +1907,8 @@ pub async fn logout(State(ctx): State<Ctx>, req: Request) -> Response {
     let writing = ctx.clone();
     let ended = to_the_end(async move {
         writing.oidc.sessions.delete(sha256(&id)).await?;
-        audit_event(
-            &writing.state,
-            who,
-            "admin.console.logout",
-            attenuo_core::Decision::Allow,
-            crate::routes::REASON_ADMIN_ACTION,
-            account,
-        )
-        .await;
+        // The logout stands, with its record or without.
+        audit_standing(&writing.state, who, LOGOUT_TOOL, account, false).await;
         Ok::<_, SessionStoreError>(())
     })
     .await;
@@ -1899,7 +2003,9 @@ async fn session_of(
             Err(e) => {
                 let sealed = matches!(
                     e,
-                    SessionStoreError::KeysUnavailable(_) | SessionStoreError::Unreadable(_)
+                    SessionStoreError::KeysUnavailable(_)
+                        | SessionStoreError::KeysWithdrawn(_)
+                        | SessionStoreError::Unreadable(_)
                 );
                 return Err(Box::new(Refused {
                     answer: Refusal::from(e).into_api().into_response(),
@@ -2287,7 +2393,10 @@ pub struct RevokeBody {
 /// the sessions from the next request on and a callback held back from before the revocation
 /// makes no session. Writes an `admin.console.sessions.revoke` record on the default tenant's
 /// chain. The revocation stands even when the record cannot be written (undoing it would be the
-/// unsafe direction): the answer's `audit_id` is then `null`. Answers `{"issuer", "sub",
+/// unsafe direction): the answer's `audit_id` is then `null`. One that fails after it ended some
+/// of the sessions, which only an encrypted platform does, gets its record too, with the
+/// reason `admin_action_unfinished`; when that one cannot be written it is in the server's log
+/// whole, and is counted. Answers `{"issuer", "sub",
 /// "revoked": <live sessions ended>, "sign_ins_cancelled": <sign-ins in progress deleted>,
 /// "audit_id"}`. Without console sign-in: 404 `not_found`. For a console session this is a
 /// step-up route ([`STEP_UP_ROUTES`]). One caller (its subject, a bearer or a console session
@@ -2299,8 +2408,10 @@ pub struct RevokeBody {
 /// 404 `not_found` without console sign-in; 400 `invalid_request` for a body that is not
 /// `{"sub", "issuer"?}` with values of 1 to [`MAX_REVOKE_FIELD`] bytes and no control
 /// character; 429 `rate_limited` (with `Retry-After`) past [`REVOCATIONS_PER_MINUTE`]; 503
-/// `encryption_key_unavailable` (with `Retry-After`) while the keys the sessions are looked up
-/// under cannot be had; 500 on a store fault.
+/// `encryption_key_unavailable` (with `Retry-After`) while it cannot be told, for a key that
+/// cannot be had, that all the sessions are ended; 500 on a store fault, or for a key that was
+/// withdrawn. The detail says when some of the sessions may have been ended, and that the call
+/// has to be sent again.
 pub async fn revoke_sessions(
     State(state): State<Arc<AppState>>,
     axum::Extension(who): axum::Extension<AdminIdentity>,
@@ -2339,33 +2450,47 @@ pub async fn revoke_sessions(
     }
     to_the_end(async move {
         let now = state.now().unix_timestamp();
-        let done = oidc
+        let (done, failed) = match oidc
             .sessions
             .revoke_subject(issuer.clone(), body.sub.clone(), now)
             .await
-            .map_err(|e| Refusal::from(e).into_api())?;
+        {
+            Ok(done) => (done, None),
+            Err(SessionStoreError::EndedInPart { ended, error }) => (ended, Some(*error)),
+            Err(e) => return Err(Refusal::from(e).into_api()),
+        };
         tracing::warn!(
             operator = %who.name,
             issuer = %issuer,
             sub = ?body.sub,
             revoked = done.sessions,
             sign_ins_cancelled = done.sign_ins,
-            "console sessions revoked"
+            "{}",
+            if failed.is_none() {
+                "console sessions revoked"
+            } else {
+                "console sessions revoked in part: the revocation did not finish"
+            }
         );
-        let audit_id = audit_event(
-            &state,
-            who,
-            "admin.console.sessions.revoke",
-            attenuo_core::Decision::Allow,
-            crate::routes::REASON_ADMIN_ACTION,
-            json!({
-                "issuer": issuer,
-                "sub": body.sub,
-                "revoked": done.sessions,
-                "sign_ins_cancelled": done.sign_ins,
-            }),
-        )
-        .await;
+        let mut arguments = json!({
+            "issuer": issuer,
+            "sub": body.sub,
+            "revoked": done.sessions,
+            "sign_ins_cancelled": done.sign_ins,
+        });
+        if failed.is_some() {
+            arguments["finished"] = false.into();
+        }
+        let audit_id = audit_standing(&state, who, REVOKE_TOOL, arguments, failed.is_some()).await;
+        if let Some(e) = failed {
+            let detail = match e {
+                SessionStoreError::KeysWithdrawn(_) => ENDED_WITHOUT_KEY_DETAIL,
+                _ => ENDED_IN_PART_DETAIL,
+            };
+            let mut answer = Refusal::from(e).into_api();
+            answer.detail = detail.into();
+            return Err(answer);
+        }
         Ok(Json(json!({
             "issuer": issuer,
             "sub": body.sub,

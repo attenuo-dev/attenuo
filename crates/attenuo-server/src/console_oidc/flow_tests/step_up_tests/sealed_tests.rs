@@ -3,13 +3,18 @@
 //! account's sessions, a restart, and what an outage of the key service does to each. No config
 //! reaches this: `[encryption]` is refused at start.
 
+use std::sync::Weak;
+
+use attenuo_audit::record_seal::testing::{unavailable, TestRecordSealer, TestRecordSealing};
+use attenuo_audit::record_seal::ChainKeyRecords;
 use attenuo_audit::seal::{SEALED_VALUE_V1, TAG_PREFIX};
+use attenuo_audit::{SqliteAudit, SqliteLeaseStore};
 use attenuo_kms::WrapErrorKind;
 
 use super::*;
 use crate::encryption::store_tests::Deployment;
 use crate::error::ENCRYPTION_KEY_UNAVAILABLE;
-use crate::operators::SsoOperator;
+use crate::operators::{AdminIdentity, SsoOperator};
 
 /// A server whose console sessions are sealed by the keys of `d`.
 async fn sealed(d: &Deployment) -> H {
@@ -165,8 +170,9 @@ fn assert_no_keys(st: StatusCode, v: &Value, what: &str) {
 
 /// With the key service gone and the keys out of the cache, a sign-in and a step-up are
 /// refused and store nothing, a session is refused and not ended, and the end of an account's
-/// sessions is an error that ends nothing. The admin token works all the while. Once the keys
-/// are back so are the sessions, and they can be ended.
+/// sessions cancels the sign-ins in progress, ends no session and is an error, with a record that
+/// says that it did not finish. The admin token works all the while. Once the keys are back so
+/// are the sessions, and they can be ended.
 #[tokio::test]
 async fn an_outage_of_the_key_service_refuses_the_console_sessions() {
     let d = Deployment::default();
@@ -204,20 +210,20 @@ async fn an_outage_of_the_key_service_refuses_the_console_sessions() {
         assert_eq!(last.decision, attenuo_core::Decision::Deny, "{tool}");
         assert_eq!(last.reason, ENCRYPTION_KEY_UNAVAILABLE, "{tool}");
     }
-    let revoke = || async {
-        let r = client()
-            .post(h.admin.url(super::super::super::REVOKE_PATH))
-            .bearer_auth(ADMIN)
-            .json(&json!({"sub": "alice-0001"}))
-            .send()
-            .await
-            .unwrap();
-        (r.status(), r.json::<Value>().await.unwrap())
-    };
+    let revoke = || revoke_sub(&h, "alice-0001");
     let (st, v) = revoke().await;
-    assert_no_keys(st, &v, "the end of the sessions");
+    assert_ended_in_part(st, &v, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(h.live().await, 1);
-    assert!(h.records_of("admin.console.sessions.revoke").is_empty());
+    let mut arguments = json!({
+        "issuer": h.idp.issuer,
+        "sub": "alice-0001",
+        "revoked": 0,
+        // The two refused ones above, whose callbacks took nothing.
+        "sign_ins_cancelled": 2,
+        "finished": false,
+    });
+    assert_eq!(revocations(&h), [digest(REVOKE_TOOL, &arguments)]);
+    assert_eq!(reasons(&h), ["admin_action_unfinished"]);
 
     d.find_the_keys();
     assert_eq!(h.auth_time(&session).await, before);
@@ -225,6 +231,312 @@ async fn an_outage_of_the_key_service_refuses_the_console_sessions() {
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["revoked"], 1, "{v}");
     assert_gone(&h, &session).await;
+    arguments["revoked"] = 1.into();
+    arguments["sign_ins_cancelled"] = 0.into();
+    arguments.as_object_mut().unwrap().remove("finished");
+    assert_eq!(revocations(&h).pop(), Some(digest(REVOKE_TOOL, &arguments)));
+    assert_eq!(reasons(&h), ["admin_action_unfinished", "admin_action"]);
+    let metrics = h.state.metrics.render();
+    assert!(!metrics.contains(REVOKE_TOOL), "it has its records");
+}
+
+const REVOKE_TOOL: &str = "admin.console.sessions.revoke";
+const LOGOUT_TOOL: &str = "admin.console.logout";
+
+/// What the record of a call of `tool` with `arguments` keeps of them.
+fn digest(tool: &str, arguments: &Value) -> String {
+    attenuo_core::ToolCall::new("attenuo", tool, arguments.clone()).arguments_digest()
+}
+
+/// The arguments' digest of each record of a revocation of console sessions.
+fn revocations(h: &H) -> Vec<String> {
+    let records = h.records_of(REVOKE_TOOL).into_iter();
+    records.map(|r| r.arguments_digest).collect()
+}
+
+/// The reason of each record of a revocation of console sessions, the oldest first.
+fn reasons(h: &H) -> Vec<String> {
+    let records = h.records_of(REVOKE_TOOL).into_iter();
+    records.map(|r| r.reason).collect()
+}
+
+/// `POST /admin/console/sessions/revoke` for `sub` with the admin token.
+async fn revoke_sub(h: &H, sub: &str) -> (StatusCode, Value) {
+    let r = client()
+        .post(h.admin.url(super::super::super::REVOKE_PATH))
+        .bearer_auth(ADMIN)
+        .json(&json!({"sub": sub}))
+        .send()
+        .await
+        .unwrap();
+    (r.status(), r.json().await.unwrap())
+}
+
+/// The answer to a revocation that did not finish: it says that sessions may have been ended
+/// and what to do, and not why.
+fn assert_ended_in_part(st: StatusCode, v: &Value, want: StatusCode) {
+    assert_eq!(st, want, "{v}");
+    let unavailable = want == StatusCode::SERVICE_UNAVAILABLE;
+    let code = if unavailable {
+        ENCRYPTION_KEY_UNAVAILABLE
+    } else {
+        "server_error"
+    };
+    assert_eq!(v["code"], code, "{v}");
+    let detail = v["detail"].as_str().unwrap();
+    assert!(detail.contains("may have been ended"), "{v}");
+    assert!(detail.contains("send the same call again"), "{v}");
+    for named in ["alice", "ix-", "dek"] {
+        assert!(!v.to_string().contains(named), "it says {named}: {v}");
+    }
+}
+
+/// Run `sql` on the server's database, as another process would.
+fn exec(h: &H, sql: &str) {
+    let db = rusqlite::Connection::open(h.dir.path().join("audit.sqlite")).unwrap();
+    db.execute_batch(sql).unwrap();
+}
+
+/// The row of the platform's index key was damaged, and a new process reads it: the sessions of
+/// an account are ended all the same, and only those. The answer and the record are as ever.
+#[tokio::test]
+async fn a_damaged_index_key_does_not_stop_the_end_of_an_accounts_sessions() {
+    let d = Deployment::default();
+    let h = sealed(&d).await;
+    h.sign_in().await;
+    h.sign_in().await;
+    sign_in_as(&h, "bob-0002");
+    h.sign_in().await;
+    let none = "0".repeat(64);
+    exec(
+        &h,
+        &format!(
+            "UPDATE encryption_keys SET commitment = '{none}' \
+             WHERE tenant = 'platform' AND purpose = 'index'"
+        ),
+    );
+    d.seal_the_next_store();
+    let h = h.restart().await;
+    let (st, v) = revoke_sub(&h, "alice-0001").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["revoked"], 2, "{v}");
+    assert_eq!(h.live().await, 1);
+    let arguments = json!({
+        "issuer": h.idp.issuer,
+        "sub": "alice-0001",
+        "revoked": 2,
+        "sign_ins_cancelled": 0,
+    });
+    assert_eq!(revocations(&h), [digest(REVOKE_TOOL, &arguments)]);
+    let (st, v) = revoke_sub(&h, "bob-0002").await;
+    assert_eq!((st, &v["revoked"]), (StatusCode::OK, &json!(1)), "{v}");
+}
+
+/// A revocation that finds the keys withdrawn is a 500, with its record.
+#[tokio::test]
+async fn a_revocation_with_the_keys_withdrawn_did_not_finish() {
+    let d = Deployment::default();
+    let h = sealed(&d).await;
+    h.sign_in().await;
+    d.lose_the_keys(WrapErrorKind::KeyDisabled);
+    let (st, v) = revoke_sub(&h, "alice-0001").await;
+    assert_ended_in_part(st, &v, StatusCode::INTERNAL_SERVER_ERROR);
+    let detail = v["detail"].as_str().unwrap();
+    assert!(detail.contains("once it can be used"), "{v}");
+    assert_eq!(h.live().await, 1);
+    assert_eq!(reasons(&h), ["admin_action_unfinished"]);
+}
+
+/// The rows of the platform's index key and data key were damaged, so no session can be opened by
+/// anyone nor told from the account's: the end of one account's sessions ends all of the issuer
+/// under that data key, counts them, and is a success.
+#[tokio::test]
+async fn the_sessions_under_a_damaged_data_key_end_with_an_account() {
+    let d = Deployment::default();
+    let h = sealed(&d).await;
+    h.sign_in().await;
+    sign_in_as(&h, "bob-0002");
+    h.sign_in().await;
+    let none = "0".repeat(64);
+    exec(
+        &h,
+        &format!("UPDATE encryption_keys SET commitment = '{none}' WHERE tenant = 'platform'"),
+    );
+    d.seal_the_next_store();
+    let h = h.restart().await;
+    let (st, v) = revoke_sub(&h, "alice-0001").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["revoked"], 2, "{v}");
+    assert_eq!(h.live().await, 0);
+    assert_eq!(reasons(&h), ["admin_action"]);
+}
+
+/// The log that `f` writes on this thread, and its result.
+fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone, Default)]
+    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let w = buf.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_writer(move || w.clone())
+        .with_ansi(false)
+        .finish();
+    // Keeps the events of this one on when another test drops its own dispatcher.
+    static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+    let out = tracing::subscriber::with_default(sub, f);
+    let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
+
+/// [`sealed`], with an audit log whose records are sealed from the start on; and the keys of
+/// that log, which are others than those of the sessions.
+async fn sealed_with_its_records(d: &Deployment) -> (H, Arc<TestRecordSealer>) {
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Weak::new()));
+    let of = seen.clone();
+    let h = H::start_config(|cfg, _| {
+        let path = cfg.audit.sqlite_path.clone();
+        drop(SqliteAudit::open(&path).unwrap());
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'")
+            .unwrap();
+        attenuo_audit::read_as_sealed_build_for_tests(&path);
+        d.seal_the_next_store();
+        let see: crate::state::SeeAudit =
+            Box::new(move |audit| *of.borrow_mut() = Arc::downgrade(audit));
+        crate::state::AUDIT_FOR_TESTS.set(Some(see));
+    })
+    .await;
+    let audit: Arc<SqliteAudit> = seen.borrow().upgrade().expect("the server's audit log");
+    let log: Arc<dyn ChainKeyRecords> = audit.clone();
+    let rows = SqliteLeaseStore::open(h.dir.path().join("audit.sqlite")).unwrap();
+    let tenant = attenuo_core::TenantId::default_tenant();
+    let sealing =
+        TestRecordSealing::new(std::slice::from_ref(&tenant), &rows, Arc::downgrade(&log));
+    let sealer = sealing.sealer(&tenant).clone();
+    audit.set_record_sealing(sealing).unwrap();
+    (h, sealer)
+}
+
+/// The count of actions of `tool` whose record is only in the log, as `/metrics` shows it.
+fn unaudited(h: &H, tool: &str) -> Option<String> {
+    let series = format!("attenuo_admin_actions_unaudited_total{{tool=\"{tool}\"}} ");
+    let metrics = h.state.metrics.render();
+    let mut lines = metrics.lines();
+    lines.find_map(|l| l.strip_prefix(&series).map(str::to_owned))
+}
+
+/// A logout and a revocation stand when the keys of the audit log cannot be used for their
+/// record, and each is counted.
+#[tokio::test]
+async fn an_action_whose_record_cannot_be_sealed_stands_and_is_counted() {
+    let d = Deployment::default();
+    let (h, records) = sealed_with_its_records(&d).await;
+    let session = h.sign_in().await;
+    h.sign_in().await;
+    for tool in [LOGOUT_TOOL, REVOKE_TOOL] {
+        assert_eq!(unaudited(&h, tool), None);
+    }
+    // A sealed record shows no tool, so the records are only counted.
+    let written = h.records().len();
+    let csrf = h.csrf(&session).await;
+    records.fail_prepare(unavailable());
+    let (st, v) = logout(&h, &session, &h.origin, &csrf).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_gone(&h, &session).await;
+    assert_eq!(unaudited(&h, LOGOUT_TOOL).as_deref(), Some("1"));
+
+    // A revocation that did not finish, and one that did.
+    d.lose_the_keys(WrapErrorKind::Unavailable);
+    records.fail_prepare(unavailable());
+    let (st, v) = revoke_sub(&h, "alice-0001").await;
+    assert_ended_in_part(st, &v, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(unaudited(&h, REVOKE_TOOL).as_deref(), Some("1"));
+    d.find_the_keys();
+    records.fail_prepare(unavailable());
+    let (st, v) = revoke_sub(&h, "alice-0001").await;
+    assert_eq!((st, &v["revoked"]), (StatusCode::OK, &json!(1)), "{v}");
+    assert_eq!(v["audit_id"], Value::Null, "{v}");
+    assert_eq!(unaudited(&h, REVOKE_TOOL).as_deref(), Some("2"));
+    assert_eq!(h.records().len(), written);
+
+    // With the keys back a logout has its record.
+    let session = h.sign_in().await;
+    let written = h.records().len();
+    let csrf = h.csrf(&session).await;
+    let (st, v) = logout(&h, &session, &h.origin, &csrf).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(h.records().len(), written + 1);
+    assert_eq!(unaudited(&h, LOGOUT_TOOL).as_deref(), Some("1"));
+}
+
+/// The line of an action whose record cannot be written for a key has the whole record, at error
+/// level. For another failure that is so only of a revocation that did not finish: the line of
+/// every other action is the one it always was, and nothing is counted.
+#[tokio::test]
+async fn the_log_has_the_record_that_cannot_be_written() {
+    let d = Deployment::default();
+    let (h, records) = sealed_with_its_records(&d).await;
+    let arguments = json!({"issuer": h.idp.issuer, "sub": "carol-0003"});
+    let append = |tool, unfinished| {
+        let actor = AdminIdentity::legacy();
+        let now = h.state.now();
+        let (id, log) = logged(|| {
+            super::super::super::append_standing(
+                &h.state,
+                &actor,
+                tool,
+                arguments.clone(),
+                unfinished,
+                now,
+            )
+        });
+        (id.is_some(), log)
+    };
+    let (written, log) = append(LOGOUT_TOOL, false);
+    assert!(written && log.is_empty(), "{log}");
+    records.fail_prepare(unavailable());
+    let (written, log) = append(LOGOUT_TOOL, false);
+    assert!(!written && log.contains("ERROR"), "{log}");
+    assert!(log.contains("carol-0003"), "{log}");
+    assert!(log.contains(&digest(LOGOUT_TOOL, &arguments)), "{log}");
+    assert_eq!(unaudited(&h, LOGOUT_TOOL).as_deref(), Some("1"));
+    // So has a damaged key row of the audit log.
+    records.fail_prepare(attenuo_audit::AuditError::Sealing {
+        kind: attenuo_audit::SealingFault::Refused,
+        detail: "a test".into(),
+    });
+    let (written, log) = append(LOGOUT_TOOL, false);
+    assert!(!written && log.contains("carol-0003"), "{log}");
+    assert_eq!(unaudited(&h, LOGOUT_TOOL).as_deref(), Some("2"));
+
+    exec(
+        &h,
+        "CREATE TRIGGER no_records BEFORE INSERT ON audit
+         BEGIN SELECT RAISE(ABORT, 'no space'); END;",
+    );
+    let (written, log) = append(LOGOUT_TOOL, false);
+    assert!(!written && log.contains("ERROR"), "{log}");
+    assert!(
+        log.contains("console sign-in event was not audited"),
+        "{log}"
+    );
+    assert!(!log.contains("carol-0003"), "{log}");
+    assert_eq!(unaudited(&h, LOGOUT_TOOL).as_deref(), Some("2"));
+    assert_eq!(unaudited(&h, REVOKE_TOOL), None);
+    let (written, log) = append(REVOKE_TOOL, true);
+    assert!(!written && log.contains("carol-0003"), "{log}");
+    assert_eq!(unaudited(&h, REVOKE_TOOL).as_deref(), Some("1"));
 }
 
 /// A key that was withdrawn is no outage: a use of a session is a 500 and leaves it, and a
