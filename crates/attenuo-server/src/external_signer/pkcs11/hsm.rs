@@ -74,13 +74,10 @@ struct Worker<T: Token> {
     open: Option<(T::Session, <T::Session as Session>::Object)>,
 }
 
-/// A public key and its `CKA_ID`.
-type Public = (Vec<u8>, [u8; 32]);
-
 impl<T: Token> Worker<T> {
     /// A new session with the token, its user logged in and the key found. The public key is
     /// read too, when `first`.
-    fn ready(&mut self, by: Instant, first: bool) -> Result<Option<Public>, SignerError> {
+    fn ready(&mut self, by: Instant, first: bool) -> Result<Option<key::Public>, SignerError> {
         let access = Arc::clone(&self.access);
         let token = &access.module.token;
         let serial = access.slot_serial.as_deref();
@@ -194,7 +191,7 @@ impl<T: Token> Hsm<T> {
     }
 
     /// Open the first session and find the key, on one of the threads and within `limit`.
-    fn find_key(&self, limit: Duration) -> Result<Public, SignerError> {
+    fn find_key(&self, limit: Duration) -> Result<key::Public, SignerError> {
         // A wait of the call itself (for another login) ends a little sooner, so that its own
         // words are the answer.
         let by = Instant::now() + limit * 9 / 10;

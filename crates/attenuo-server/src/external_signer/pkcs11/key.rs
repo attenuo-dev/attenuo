@@ -237,12 +237,12 @@ fn point_of<S: Session>(session: &S, object: S::Object) -> Result<Option<[u8; 32
     })
 }
 
+/// A public key and its `CKA_ID`.
+pub(super) type Public = (Vec<u8>, [u8; 32]);
+
 /// The public keys that go with `name`, each with its `CKA_ID`: what a session shows before
 /// the login. Some tokens do not show them to a user who is logged in.
-pub(super) fn publics<S: Session>(
-    session: &S,
-    name: &KeyName,
-) -> Result<Vec<(Vec<u8>, [u8; 32])>, SignerError> {
+pub(super) fn publics<S: Session>(session: &S, name: &KeyName) -> Result<Vec<Public>, SignerError> {
     let mut out = Vec::new();
     for object in session
         .find(Class::Public, name)
@@ -270,8 +270,8 @@ pub(super) fn publics<S: Session>(
 pub(super) fn public_key<S: Session>(
     session: &S,
     private: S::Object,
-    before: &[(Vec<u8>, [u8; 32])],
-) -> Result<(Vec<u8>, [u8; 32]), SignerError> {
+    before: &[Public],
+) -> Result<Public, SignerError> {
     let id = session
         .bytes(private, Field::Id)
         .map_err(|f| f.signer_error())?
@@ -483,10 +483,7 @@ mod tests {
         );
     }
 
-    fn read_public(
-        hsm: &FakeHsm,
-        before: &[(Vec<u8>, [u8; 32])],
-    ) -> Result<(Vec<u8>, [u8; 32]), String> {
+    fn read_public(hsm: &FakeHsm, before: &[Public]) -> Result<Public, String> {
         let session = session(hsm);
         let private = find_private(&session, &name()).unwrap();
         public_key(&session, private, before).map_err(|e| e.detail)
