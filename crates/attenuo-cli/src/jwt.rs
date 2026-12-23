@@ -338,6 +338,35 @@ mod tests {
         );
     }
 
+    /// `token verify` refuses an approval token and `approval verify` a delegation token,
+    /// signed by a key in the JWKS.
+    #[test]
+    fn each_command_refuses_the_other_token() {
+        let issuer = issuer();
+        let jwks = jwks_for(&issuer);
+        let now = OffsetDateTime::now_utc();
+        let approval = issuer
+            .issue_approval(&attenuo_token::ApprovalGrant {
+                approval_id: "a",
+                approver: "alice",
+                by: "user",
+                chain_id: "c",
+                lease: "l",
+                call_hash: "h",
+                granted_at: now,
+                expires_at: now + Duration::minutes(1),
+                jkt: None,
+                x5t_s256: None,
+            })
+            .unwrap();
+        let verify_approval = |token: &str| {
+            verify_approval_with_jwks(token, &jwks, None, None, &ApprovalBinding::default(), now)
+        };
+        assert!(verify_approval(&approval).is_ok());
+        assert!(decode_unverified(&approval).is_err());
+        assert!(verify_approval(&mint(&issuer)).is_err());
+    }
+
     #[test]
     fn verify_rejects_other_key_and_tampering() {
         let issuer = issuer();
