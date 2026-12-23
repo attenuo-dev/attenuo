@@ -143,37 +143,6 @@ where
     }
 }
 
-/// What `f` logs on this thread, in the text format.
-#[cfg(test)]
-pub(crate) fn logged_for_tests(f: impl FnOnce()) -> String {
-    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-    #[derive(Clone, Default)]
-    struct Buf(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Buf {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            all.extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    // A second dispatcher that lives as long as the process: without it, the interest that
-    // `tracing` keeps for each event can come from another test's alone, and miss these.
-    static KEEP: OnceLock<tracing::Dispatch> = OnceLock::new();
-    KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
-    let buf = Buf::default();
-    let writer = buf.clone();
-    let sub = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_ansi(false)
-        .finish();
-    tracing::subscriber::with_default(sub, f);
-    let out = buf.0.lock().unwrap_or_else(PoisonError::into_inner);
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

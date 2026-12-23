@@ -1162,13 +1162,42 @@ mod tests {
         });
     }
 
+    /// What `f` logs on this thread, in the text format.
+    fn logged(f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                all.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // A second dispatcher that lives as long as the process: without it, the interest that
+        // `tracing` keeps for each event can come from another test's alone, and miss these.
+        static KEEP: OnceLock<tracing::Dispatch> = OnceLock::new();
+        KEEP.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(sub, f);
+        let out = buf.0.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
     /// What a session costs is measured at the start, and said as a warning when it is more
     /// than a signature may take.
     #[test]
     fn a_start_says_what_a_session_takes() {
         let ms = Duration::from_millis;
         for (took, warns) in [(ms(5), false), (ms(300), false), (ms(301), true)] {
-            let out = crate::logging::logged_for_tests(|| say_what_a_session_takes(took, ms(300)));
+            let out = logged(|| say_what_a_session_takes(took, ms(300)));
             assert_eq!(out.contains("WARN"), warns, "{out}");
             let took = format!("ms={}", took.as_millis());
             assert!(
@@ -1179,7 +1208,7 @@ mod tests {
         let mut setup = Setup::new();
         setup.section.timeout_ms = 100;
         setup.hsm.state().open_takes = ms(150);
-        let out = crate::logging::logged_for_tests(|| drop(setup.connect().unwrap()));
+        let out = logged(|| drop(setup.connect().unwrap()));
         assert!(out.contains("took longer than timeout_ms"), "{out}");
         // What only the first session does, for the public key, is not counted: that alone is
         // more than half of its calls.
