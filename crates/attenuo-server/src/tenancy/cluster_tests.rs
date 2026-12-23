@@ -6487,6 +6487,51 @@ async fn an_open_retire_keeps_the_last_keys_until_the_row_is_read_as_retired() {
     assert!(!in_force.contains("acme"), "{in_force}");
 }
 
+/// On a store not enabled for tenancy a retire writes its records and then the row. When the row
+/// cannot be written the last keys digest stays in the leader's memory. A tenants reload puts the
+/// row right, the next one reads it as retired and drops the digest, and the digests in force
+/// then name nothing of the tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_whose_row_was_not_written_keeps_the_last_keys() {
+    let test = "a_retire_whose_row_was_not_written_keeps_the_last_keys";
+    let Some(db) = Db::new(test).await else {
+        return;
+    };
+    db.write_tenant("acme", "");
+    let a = db.node_with_key_files("a").await;
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    assert_eq!(tenancy_of(&a), "not_enabled");
+    let last = keys_digest_on(&a, "acme");
+    db.write_tenant("acme", "enabled = false\n");
+    reload_tenants_on(&a).await.expect("turned off");
+    let kept = || kept_on(&a).get("acme").cloned();
+    assert_eq!(kept(), Some(last.clone()));
+
+    let row = "SELECT count(*) FROM tenant_names WHERE tenant = 'acme' AND state = 'retired'";
+    db.admin
+        .execute_batch(
+            "CREATE FUNCTION no_row() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'test: no row'; END $$; \
+             CREATE TRIGGER no_row BEFORE UPDATE ON tenant_names FOR EACH ROW \
+             EXECUTE FUNCTION no_row();",
+        )
+        .unwrap();
+    let e = retire_on(&a, "acme").await.expect_err("no row");
+    assert_eq!(e.stable_code(), "tenant_names_unavailable", "{e:?}");
+    assert_eq!(db.count(row), 0);
+    assert_eq!(kept(), Some(last), "the row does not say retired");
+    unrefuse_as(&db, "no_row", "tenant_names");
+    reload_tenants_on(&a).await.expect("puts the row right");
+    assert_eq!(db.count(row), 1);
+    reload_tenants_on(&a)
+        .await
+        .expect("reads the row as retired");
+    assert_eq!(kept(), None);
+    let in_force = in_force_on(&db).await.to_string();
+    assert!(!in_force.contains("acme"), "{in_force}");
+}
+
 /// Two names with an open retire, and the row of the first one cannot be read: the reload fails,
 /// nothing in force changes, and both names stay open, also the one that could be read. The next
 /// reload settles both.

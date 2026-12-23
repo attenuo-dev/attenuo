@@ -1360,7 +1360,6 @@ fn retire_under_lock(
     // unit (SQLite; Postgres before the store is enabled for tenancy) the digests in force,
     // when there are any, are recorded from memory as `in_force` drops.
     drop_retired(s, tenancy, tenant, None);
-    crate::cluster_status::forget_kept(s, tenant.as_str());
     if let Err(e) = s.unscoped_audit().tenant_name_retire(tenant, &id_text, now) {
         // Both records are written: the name is retired. A name with a directory gets its row
         // at the next start or tenants reload, whose guard reads the records back. The guard
@@ -1374,6 +1373,8 @@ fn retire_under_lock(
         );
         return Err(names_unavailable());
     }
+    // After the row: the kept keys of a name go only once its row says retired.
+    crate::cluster_status::forget_kept(s, tenant.as_str());
     Ok(id_text)
 }
 
