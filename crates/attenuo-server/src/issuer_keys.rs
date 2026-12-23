@@ -888,7 +888,7 @@ mod tests {
         let keys = IssuerKeys::new(iss)
             .unwrap()
             .with_certificates(vec![short.clone(), long.clone()], at(300) - at(0));
-        assert_eq!(keys.kids(), [authority.clone()]);
+        assert_eq!(keys.kids(), std::slice::from_ref(&authority));
         assert_eq!(kids_of(&keys.audit_jwks), [authority]);
         for (now, listed, age) in [
             (0, vec![&short, &long], 150),

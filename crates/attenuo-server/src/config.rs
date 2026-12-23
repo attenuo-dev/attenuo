@@ -1009,6 +1009,21 @@ pub struct IssuerSection {
     pub vault: Option<VaultSignerSection>,
 }
 
+impl IssuerSection {
+    /// The times of the delegated keys that sign the tokens, when the section of the key service
+    /// asks for such keys; `None` when the issuer key signs them.
+    ///
+    /// # Errors
+    ///
+    /// As [`TokenSigningKeys::check`].
+    pub fn delegated_key_times(&self) -> anyhow::Result<Option<DelegatedKeyTimes>> {
+        match &self.vault {
+            Some(vault) => vault.token_signing_keys().check("[issuer.vault]"),
+            None => Ok(None),
+        }
+    }
+}
+
 /// `[issuer.vault]`: sign with an Ed25519 key of HashiCorp Vault's Transit secrets engine
 /// (ADR-0035, `crate::external_signer::vault`). Holds no secret: the Vault token is read from
 /// the variable `token_env` names or the file `token_path` names.

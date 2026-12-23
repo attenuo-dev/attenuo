@@ -219,6 +219,43 @@ pub enum TimeoutKind {
     Handler = 1,
 }
 
+/// The steps on the way to a new delegated token key ([`Metrics`]' `delegated_key_failures`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DelegatedKeyStep {
+    /// Reading the rows in force, at the start.
+    Read,
+    /// Making the key and having the issuer key certify it.
+    Certify,
+    /// Writing the audit record.
+    Record,
+    /// Writing the row.
+    Store,
+    /// Putting the keys in force.
+    Publish,
+}
+
+impl DelegatedKeyStep {
+    /// Every step, in the order of its place in the counts.
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Read,
+        Self::Certify,
+        Self::Record,
+        Self::Store,
+        Self::Publish,
+    ];
+
+    /// The value of the `step` label.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Certify => "certify",
+            Self::Record => "record",
+            Self::Store => "store",
+            Self::Publish => "publish",
+        }
+    }
+}
+
 /// Why a TLS handshake of the main listener failed (the `reason` label of
 /// `tls_handshake_failures_total`). A fixed set: the reason is read from the kind of the
 /// error, never from anything the peer sent (see `tls::handshake_failure`).
@@ -478,6 +515,11 @@ pub struct Metrics {
     tls_handshake_failures: [AtomicU64; HandshakeFailure::ALL.len()],
     tls_certificate_not_after_unix: AtomicU64,
     tls_reloads: [AtomicU64; 2],
+    /// The delegated token keys: how many are trusted, when the one that signs ends (Unix
+    /// seconds, 0 for none), and the steps to a new one that failed, by [`DelegatedKeyStep`].
+    delegated_keys_listed: AtomicU64,
+    delegated_key_not_after_unix: AtomicU64,
+    delegated_key_failures: [AtomicU64; DelegatedKeyStep::ALL.len()],
     /// The node's leadership counters (Postgres), once [`Metrics::watch_cluster`] set them.
     cluster: std::sync::OnceLock<Arc<crate::cluster::ClusterCounters>>,
     /// The tenants' egress counters, once [`Metrics::watch_egress`] set them (tenancy on).
@@ -630,6 +672,9 @@ impl Default for Metrics {
             admin_auth_failures: Default::default(),
             tls_handshake_failures: Default::default(),
             tls_certificate_not_after_unix: AtomicU64::default(),
+            delegated_keys_listed: AtomicU64::default(),
+            delegated_key_not_after_unix: AtomicU64::default(),
+            delegated_key_failures: Default::default(),
             tls_reloads: Default::default(),
             cluster: std::sync::OnceLock::new(),
             tenancy_digest_sets: std::sync::atomic::AtomicBool::new(false),
@@ -1139,6 +1184,20 @@ impl Metrics {
     pub fn tls_certificate_not_after(&self, unix: u64) {
         self.tls_certificate_not_after_unix
             .store(unix, Ordering::Relaxed);
+    }
+
+    /// Set how many delegated token keys are trusted now, and when the one that signs signs no
+    /// more (Unix seconds, 0 when none signs).
+    pub(crate) fn delegated_keys(&self, listed: usize, not_after: i64) {
+        self.delegated_keys_listed
+            .store(listed as u64, Ordering::Relaxed);
+        self.delegated_key_not_after_unix
+            .store(u64::try_from(not_after).unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// Count one step to a new delegated token key that failed.
+    pub(crate) fn delegated_key_failed(&self, step: DelegatedKeyStep) {
+        self.delegated_key_failures[step as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count one signature of `class` asked of the external signer, and its time: `None` when
@@ -2228,6 +2287,39 @@ impl Metrics {
                 "{PREFIX}_signer_rate_limited_total{{class=\"{}\"}} {}",
                 class.label(),
                 self.signer_rate_limited[class_index(class)].load(Ordering::Relaxed)
+            );
+        }
+        simple_gauge(
+            &mut out,
+            "delegated_keys_listed",
+            "Delegated token keys whose tokens are trusted now: the one that signs, the next one \
+             and those before it, of every node. 0 while the issuer key signs the tokens.",
+            &self.delegated_keys_listed,
+        );
+        simple_gauge(
+            &mut out,
+            "delegated_key_not_after_timestamp_seconds",
+            "Unix time from which the delegated key that signs the tokens signs no more; 0 when \
+             none signs.",
+            &self.delegated_key_not_after_unix,
+        );
+        header_lines(
+            &mut out,
+            "delegated_key_failures_total",
+            "Tries to get the next delegated token key that failed, by step: read (the rows of \
+             the store), certify (the issuer key's signature), record (the audit record), store \
+             (the row), publish.",
+            "counter",
+        );
+        for (step, c) in DelegatedKeyStep::ALL
+            .iter()
+            .zip(&self.delegated_key_failures)
+        {
+            let _ = writeln!(
+                out,
+                "{PREFIX}_delegated_key_failures_total{{step=\"{}\"}} {}",
+                step.label(),
+                c.load(Ordering::Relaxed)
             );
         }
         header_lines(

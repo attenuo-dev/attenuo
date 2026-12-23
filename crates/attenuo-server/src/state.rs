@@ -182,6 +182,9 @@ pub struct AppState {
     /// `[admin_ui.oidc]`: console sign-in, with its sign-ins and sessions in the store
     /// ([`crate::console_oidc`]); `None` when the section is absent.
     pub(crate) console_oidc: Option<Arc<crate::console_oidc::ConsoleOidc>>,
+    /// The delegated keys that sign the default tenant's tokens (`crate::delegated_keys`);
+    /// `None` when the issuer key signs them, which is always so on a real start.
+    pub(crate) delegated_keys: Option<crate::delegated_keys::Keeper>,
     /// The thread that keeps the DPoP liveness marker ahead of the clock; `None` for
     /// `:memory:`. Its drop runs before the single-writer fence below is released: it closes
     /// the marker, so no `Dpop` still held elsewhere (a router, a request) can move the
@@ -215,6 +218,36 @@ impl StoreRelease {
             released: tokio::sync::watch::Sender::new(()),
         })
     }
+}
+
+/// What only the tests' constructors turn on at a start ([`AppState::start`]).
+#[derive(Default)]
+struct Seams {
+    /// Accept `[tenancy] enabled = true`.
+    accept_tenancy: bool,
+    /// Sign the default tenant's tokens with delegated keys.
+    delegated: Option<crate::config::DelegatedKeyTimes>,
+}
+
+impl Seams {
+    #[cfg(test)]
+    fn tenancy() -> Self {
+        Self {
+            accept_tenancy: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// Refuse delegated token keys where they are not built yet.
+fn refuse_with_delegated_keys(config: &Config, storage: &Storage) -> anyhow::Result<()> {
+    if config.tenancy.as_ref().is_some_and(|t| t.enabled) {
+        anyhow::bail!("token_signing = \"delegated\" cannot be used with [tenancy] enabled yet");
+    }
+    if !matches!(storage, Storage::Sqlite(_)) {
+        anyhow::bail!("token_signing = \"delegated\" cannot be used with the Postgres store yet");
+    }
+    Ok(())
 }
 
 /// One predicate for "tenancy is on": the routes' scope gate keys on
@@ -410,7 +443,7 @@ impl AppState {
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
     ) -> anyhow::Result<Self> {
-        Self::start(config, clock, storage, false)
+        Self::start(config, clock, storage, Seams::default())
     }
 
     /// Tests: [`AppState::from_config`] with `config`'s `[tenancy] enabled = true` accepted,
@@ -429,7 +462,7 @@ impl AppState {
             config,
             attenuo_core::clock::system_clock(),
             Storage::Sqlite(None),
-            true,
+            Seams::tenancy(),
         )
     }
 
@@ -457,18 +490,45 @@ impl AppState {
                 checks: None,
                 chain_keys: Vec::new(),
             },
-            true,
+            Seams::tenancy(),
         )
     }
 
-    /// The start. `accept_tenancy` is `false` on every path a config reaches: only the tests'
-    /// seams above set it.
+    /// Tests: [`AppState::from_config`] with the default tenant's tokens signed by delegated
+    /// keys of these `times`, as a release that accepts `token_signing = "delegated"` will start
+    /// it. The issuer key, in a file or held by the key service, certifies the keys. No setting
+    /// reaches this.
+    ///
+    /// # Errors
+    ///
+    /// As [`AppState::from_config`]; a config with `[tenancy]` on or with the Postgres store,
+    /// for which delegated keys are not built; a first key that cannot be made.
+    #[doc(hidden)]
+    pub fn from_config_with_delegated_keys_for_tests(
+        config: &Config,
+        clock: Arc<dyn attenuo_core::Clock>,
+        times: crate::config::DelegatedKeyTimes,
+    ) -> anyhow::Result<Self> {
+        config.store.check(&config.audit)?;
+        if config.store.is_postgres() {
+            anyhow::bail!("delegated token keys are not built for the Postgres store yet");
+        }
+        let seams = Seams {
+            delegated: Some(times),
+            ..Seams::default()
+        };
+        Self::start(config, clock, Storage::Sqlite(None), seams)
+    }
+
+    /// The start. `seams` are the defaults on every path a config reaches: only the tests'
+    /// constructors above set them.
     fn start(
         config: &Config,
         clock: Arc<dyn attenuo_core::Clock>,
         storage: Storage,
-        accept_tenancy: bool,
+        seams: Seams,
     ) -> anyhow::Result<Self> {
+        let accept_tenancy = seams.accept_tenancy;
         // The tenants' keys go on their chains here, one tenant after another: one pass.
         let pass = attenuo_audit::KeyPass::default();
         let _pass = pass.enter();
@@ -483,6 +543,15 @@ impl AppState {
         // PR 7): the key ring is built and tested, but no config reaches it.
         if let Some(e) = &config.encryption {
             e.refuse_at_start()?;
+        }
+        // Who signs the tokens: refused here when the config asks for delegated keys, before
+        // the key service is asked for anything.
+        let delegated = match seams.delegated {
+            Some(times) => Some(times),
+            None => config.issuer.delegated_key_times()?,
+        };
+        if delegated.is_some() {
+            refuse_with_delegated_keys(config, &storage)?;
         }
         config.check_server_names()?;
         config.check_ext_authz()?;
@@ -564,7 +633,11 @@ impl AppState {
         // The one limit on how often `[issuer.vault]` is asked for signatures, for every signer
         // this server makes until it ends.
         let signature_limiter = Limiter::of(config.issuer.vault.as_ref());
-        let issuer = load_issuer(config, &signature_limiter, &metrics)?;
+        let mut issuer = load_issuer(config, &signature_limiter, &metrics)?;
+        if delegated.is_some() {
+            // From here on the issuer key signs no token, whatever becomes of the keys.
+            issuer = issuer.with_delegated_tokens();
+        }
         // Server DPoP nonces are keyed by the issuer's private key (see `crate::dpop`), or, for
         // an external signer, by its signature over a fixed message (ADR-0035).
         let key_secret = crate::external_signer::secret::key_secret(&issuer, None)?;
@@ -886,7 +959,7 @@ impl AppState {
             user_exchange,
         });
 
-        let state = Self {
+        let mut state = Self {
             tenants: TenantRegistry::with_default(default_tenant),
             tenancy: None,
             store_rules,
@@ -948,9 +1021,13 @@ impl AppState {
             worker_gate: workers.clone(),
             leadership,
             console_oidc,
+            delegated_keys: None,
             dpop_heartbeat,
             release,
         };
+        if let Some(times) = delegated {
+            state.delegated_keys = Some(state.keep_delegated_keys(config, times)?);
+        }
         // What is kept per tenant other than the default follows the tenants served
         // (`crate::tenancy::forget_unserved`).
         let served = state.tenants.served_check();
@@ -966,6 +1043,28 @@ impl AppState {
             Some(at_start) => state.install_tenancy(config, at_start),
             None => Ok(state),
         }
+    }
+
+    /// Make the first delegated key of the default tenant and keep them from now on
+    /// (`crate::delegated_keys`).
+    fn keep_delegated_keys(
+        &self,
+        config: &Config,
+        times: crate::config::DelegatedKeyTimes,
+    ) -> anyhow::Result<crate::delegated_keys::Keeper> {
+        let tenant = self.tenants.default_tenant();
+        let parts = crate::delegated_keys::Parts {
+            stores: tenant.stores.clone(),
+            keys: tenant.keys.clone(),
+            reload: Arc::clone(&tenant.keys_reload),
+            leadership: Arc::clone(&self.leadership),
+            clock: Arc::clone(&self.clock),
+            metrics: Arc::clone(&self.metrics),
+            node: crate::delegated_keys::ONLY_NODE.to_owned(),
+            times,
+            longest: max_ttl(config)?.max(config.approvals.ttl()),
+        };
+        crate::delegated_keys::Keeper::start(crate::delegated_keys::Manager::new(parts))
     }
 
     /// Tests: [`AppState::from_config`] with `config`'s `[tenancy]` (which must have

@@ -44,6 +44,11 @@ pub const AUDIT_APPEND_FAILURE_HOLD: std::time::Duration = std::time::Duration::
 /// either is. A degraded notifier never fails readiness: notifications are best effort. With
 /// `[leases.notify]` configured, `checks.lease_notifier` follows the same rule.
 ///
+/// When delegated keys sign the tokens (ADR-0041 section 2; no setting turns that on yet),
+/// `checks.delegated_key` is `"ok"`, `"failing"` when a key signs and the next one could not be
+/// made so far, or `"none"` when no key signs and no token is issued. It never fails
+/// readiness: tokens already issued still verify here.
+///
 /// When the audit checkpoint signer is latched (it found an audit row this server wrote
 /// changed on disk; see `audit_signer_latched`), `"degraded"` is true and
 /// `checks.audit_checkpoint_signer` is `"latched"`; the member is absent otherwise. It never
@@ -174,6 +179,11 @@ pub async fn readyz(
                 "readiness: the external signer signs again"
             );
         }
+    }
+    // Delegated token keys: `failing` while the next one cannot be made, `none` while no token
+    // can be signed. Shown and not counted, for the reasons of the signer above.
+    if let Some(keys) = &state.delegated_keys {
+        body["checks"]["delegated_key"] = json!(keys.status().as_str());
     }
     if single_writer_latched {
         body["checks"]["audit_single_writer"] = json!("latched");

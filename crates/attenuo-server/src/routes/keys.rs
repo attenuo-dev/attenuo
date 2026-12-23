@@ -93,7 +93,7 @@ fn name_limits(named: &mut Value, new: Option<Option<u32>>, before: Option<u32>)
 /// # Errors
 ///
 /// Nothing changes on any error. 409 `reload_unavailable` when the server was not started
-/// from a config file; 500 `config_unreadable` when the file cannot be read (the cause is in
+/// from a config file, or when delegated keys sign the tokens (no setting turns that on yet); 500 `config_unreadable` when the file cannot be read (the cause is in
 /// the log); 400 `invalid_request` for a body that is not the expected JSON; 422
 /// `keys_config_invalid` when the file does not parse as the server's config, sets no
 /// `[issuer] private_key_pem_path` and no `[issuer.vault]` (a reload never generates a key),
@@ -131,6 +131,16 @@ pub async fn reload_keys(
             "the server was not started from a config file; there is nothing to reload",
         )
     })?;
+    // A reload builds the issuer from the files alone, and would take the delegated keys and
+    // the tokens they signed with it.
+    if tenant.keys().issuer.signs_with_delegated_keys() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "reload_unavailable",
+            "a keys reload is not available while delegated keys sign the tokens; restart the \
+             server to change its issuer key",
+        ));
+    }
     // One reload at a time, from reading the file to the swap and its audit record. An owned
     // guard, moved into the blocking task below: it is freed when that task ends, even when
     // this request is dropped while the task runs.
