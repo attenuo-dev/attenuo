@@ -1463,7 +1463,7 @@ Measured with the trigger's cap lifted, an optimized build, and the database on 
 
 ### 4.15 A start and a takeover with thousands of tenants (schema step of its own)
 
-**Status: approved on 23 December 2026. The rollback check and the indexes are built, the rest is not** ("As built" and "The pull requests" below). With section 4.14 the record no longer limits the number of tenants. The time of a takeover does. This section says where the time goes and how the work stops growing with a wait for each tenant. Measured on commit `3d6204df`, an optimized build, Postgres 16.
+**Status: approved on 23 December 2026. The rollback check, the indexes and the check of the policies are built, the rest is not** ("As built" and "The pull requests" below). With section 4.14 the record no longer limits the number of tenants. The time of a takeover does. This section says where the time goes and how the work stops growing with a wait for each tenant. Measured on commit `3d6204df`, an optimized build, Postgres 16.
 
 #### What it takes today
 
@@ -1582,13 +1582,36 @@ The schema step is number 24.
 - **No statement is sure to use the admin index yet.** That of today gives the conditions as parameters. The name guard comes with its own pull request. Its statement must name `kind = 'admin'` and `decision = 'allow'` as they stand in the index and not as parameters, or a general plan does not take the index.
 - **Tests:** `crates/attenuo-server/src/rollback/tests.rs` counts the statements and the reads of the sink with 20 and with 300 tenants. `crates/attenuo-audit/tests/postgres/many_chains.rs` compares the shared reads with the single ones, as the superuser and as the runtime role under row-level security, on chains with rows that do not verify, rows swapped between tenants, a damaged row, an imported chain and the platform chain.
 
+#### As built: the policies
+
+Code: `tenancy/policy_checks.rs`, and `PolicyInputs` in `state.rs`. Where point 6 left a choice open, or the code differs:
+
+- **Only a digest is kept, never an engine.** For each tenant the process keeps the SHA-256 of everything the last build that passed was made from. The check drops the engine it builds. What goes in force is built from the files as before, and only from files with the digests that the last tenants reload checked. So a file that changes after its check is not put in force.
+- **What the digest covers.** The tenant's name, its whole `[policy]` section, the text of its catalog, schema and policy files as read in this pass, `max_policy_bytes`, the text of the platform guard and whether the platform's policy ids are reserved. Each part goes in with its length. The build has no other input: it is made from one value, and the digest names each field of that value, so a new field that is left out does not compile.
+- **When it is forgotten.** Before a tenant is built again, and with every refusal of the tenant, whatever the cause. The entry of a tenant whose directory is gone is removed at the next tenants reload. Nothing is written to disk, so a new process builds every tenant once.
+- **A changed guard costs one pass.** The guard reload builds each tenant with the new guard as part of its engine, which is what the tenants reload builds too. So the tenants reload after it finds the same digests.
+- **A pass that ran out of time** goes on to its end in the background, and each tenant is kept as soon as it is checked. The next attempt builds only the rest. So the engines need not be kept, as point 6 proposed.
+- **At once.** One tenant for each core, at most eight. The answers are taken in the order of the names. A panic in one check ends the pass, as before.
+- **The log.** A tenant that is not built again writes none of the lines of a policy load: "policies loaded", the warnings of the validation, and those about `unknown_tools`, `legacy_bare_actions` and a missing `policies_path`. They come when its policies change, and when its state is built. Each pass writes one line with the number of tenants it built and the number it knew. The lines of a load now name the tenant.
+
+Measured in an optimized build with four cores, 200 tenants, each reload reading all files:
+
+| Tools in the catalog | Policies | One after another, all built | First reload, all built | Reload with no change |
+|---|---|---|---|---|
+| none | 1 | 0.27 s | 0.08 s | 0.01 s |
+| 20 | 11 | 1.5 s | 0.40 s | 0.02 s |
+| 100 | 51 | 7.5 s | 2.0 s | 0.04 s |
+| 100 | 201 | 26 s | 6.5 s | 0.04 s |
+
+So where nothing changed, a tenant costs 0.05 to 0.2 ms. The worst case stays as point 6 says it: when every tenant is new to the process, 2,000 tenants with 100 tools and 51 policies take about 20 seconds with four cores, and with 201 policies about 65, which is over the limit of one attempt. The next attempt goes on from there.
+
 #### The pull requests
 
 | Pull request | Scope | Schema | Needs |
 |---|---|---|---|
 | Rollback check | Points 1 and 5 | one step | nothing |
 | Name guard | Point 3 | none | the open change of the tenant names (`tenancy/names.rs`) |
-| Policies | Point 6 | none | nothing; `tenancy/mod.rs`, `tenancy/spec.rs`, `tenancy/guard.rs` |
+| Policies (built) | Point 6 | none | nothing |
 | Keys on the chains | Points 2 and 4, the timer, the 2,000-tenant test | none | the import and key checks, and section 4.14 |
 
 Each changes what the security checks read. All must be in before a cluster is said to carry thousands of tenants.
