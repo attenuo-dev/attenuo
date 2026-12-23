@@ -1351,7 +1351,8 @@ impl AppState {
     /// default tenant and each other one whose signing key an external signer holds. The
     /// platform chain is not among them: it signs no token, and its checkpoints take from what
     /// is kept for the audit log. A tenant with a key file takes no part. Logs when the limit
-    /// is too low for them, and when it no longer is.
+    /// is too low for the enabled tenants whose keys are in Vault, those without keys now too,
+    /// and when it no longer is.
     ///
     /// Called after each change of the keys in force, by [`crate::tenancy::forget_unserved`]
     /// and the default tenant's keys reload, which hold [`AppState::shares_lock`] (`_held`), so
@@ -1362,12 +1363,20 @@ impl AppState {
         if external(&self.tenants.default_tenant().keys.snapshot()) {
             signing.insert(crate::tenant::DEFAULT_TENANT.to_owned());
         }
+        let mut wanted = signing.len();
         for (name, entry) in self.tenants.keyring().iter() {
             if entry.keys().is_ok_and(|k| external(&k)) {
                 signing.insert(name.clone());
             }
+            // A tenant whose key is in Vault and could not be read, for want of a slot perhaps,
+            // is one the limit has to do for.
+            let in_vault = self.tenancy.as_ref().is_some_and(|t| {
+                attenuo_core::TenantId::parse(name)
+                    .is_ok_and(|id| t.key_source().vault_pin(&id).is_some())
+            });
+            wanted += usize::from(in_vault);
         }
-        self.signature_limiter.set_signing(signing);
+        self.signature_limiter.set_signing(signing, wanted);
         match self.signature_limiter.crowded_anew() {
             Some(Some(crowded)) => tracing::warn!(
                 limit = crowded.rate,

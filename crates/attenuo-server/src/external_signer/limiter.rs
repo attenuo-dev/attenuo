@@ -8,17 +8,18 @@
 //! a limit set by a reload holds for the signers that are already there.
 //!
 //! The bucket holds at most one second's worth of slots and fills at `rate` slots a second,
-//! so in any span of `t` seconds at most `rate * (1 + t)` requests are sent, with the higher
-//! of the two rates when the limit was changed in that span. Every request takes one slot, a
-//! retry included.
+//! so in any span of `t` seconds at most `rate * (1 + t)` requests are sent, and the
+//! [`CREDIT_LINE`] slots a keys reload of the platform may owe (below), with the higher of the
+//! two rates when the limit was changed in that span. Every request takes one slot, a retry
+//! included.
 //!
 //! - **The audit reserve.** One fifth of the rate, at least [`MIN_RESERVE`]. A token
 //!   signature takes a slot only when the reserve is left whole after it; an audit signature
 //!   takes any slot, and waits for the next one when there is none. So token load, however
 //!   large, never stops the audit log from being signed.
 //! - **Tenant shares.** What is not reserved is split evenly between the tenants that count
-//!   now (below). Each earns credit at its even part, up to one second of it (at least one slot). A
-//!   tenant with credit spends it. One without may still take a slot nobody holds credit for,
+//!   now (below). Each earns credit at its even part, up to one second of it (at least one
+//!   slot). A tenant with credit spends it. One without may still take a slot nobody holds credit for,
 //!   which is how the part of an idle tenant is lent out: the idle tenant's credit is full,
 //!   and what keeps coming in is free for the others. The credit itself is never lent, so a
 //!   tenant that comes back finds it, whatever the others asked for meanwhile.
@@ -27,11 +28,22 @@
 //!   ([`Limiter::set_signing`]), only those: the signer a tenant had before it was removed may
 //!   live on in a request, and makes the others' parts no smaller. A share that does not count
 //!   has no credit, and is lent slots as any tenant without credit is.
-//! - **A signer being connected** ([`Share::connecting`]) signs its self-test, a few
-//!   signatures, before anything depends on it. It waits for its slots as the audit log does,
-//!   and may use the reserve but for one slot, so that many tenants read at once do not refuse
-//!   each other's keys, and token load does not stop a reload. The audit log never waits for
-//!   it longer than for one slot.
+//! - **A tenant's signer being connected** ([`Share::connecting`]) signs its self-test, two
+//!   signatures, before anything depends on it. It takes the slots of both at once, so that of
+//!   many tenants read together none takes one and then fails for the other, and waits for them
+//!   as long as the read of the tenant's key may take. It may use the reserve but for one slot,
+//!   so token load does not stop a reload, and the audit log never waits for it longer than for
+//!   one slot. What it takes comes off the tenant's own credit first.
+//! - **The platform's own signer being connected** (`default` or `platform`: a start, a takeover
+//!   or a keys reload by an admin) gets its self-test signed whatever the audit log asks for:
+//!   the reload may be what raises a limit that is too low, or what replaces a key that must go.
+//!   When there is no slot for it, it owes one, and the next to come in pays for it, before
+//!   anyone gets another. It may owe [`CREDIT_LINE`] at once, and that line comes back at half
+//!   the rate, so reloads sent one after another never take more than half of what comes in: the
+//!   audit log waits for its next slot at most `(CREDIT_LINE + 1) / rate` seconds after one
+//!   reload (0.6 s at the lowest limit), and twice that whatever is sent. One signature may
+//!   take 2.1 s with the default timeouts; only a `timeout_ms` and `max_attempts` that leave it
+//!   less than that wait can make a checkpoint fail for it, and the next one is tried again.
 //!
 //! What the shares promise holds while there are at least as many unreserved slots a second
 //! as tenants ([`Limiter::crowded`] says when there are not), and while the audit log signs no
@@ -41,7 +53,6 @@
 //! is rounded down.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -53,6 +64,12 @@ const SLOT: u64 = 1_000_000_000;
 
 /// The least the audit log is kept, in slots a second.
 const MIN_RESERVE: u32 = 2;
+
+/// The signatures of one self-test ([`attenuo_token::Issuer::self_test`]).
+const SELF_TEST: u64 = 2;
+
+/// How many slots the platform's own signer may owe while it is connected: its self-test.
+const CREDIT_LINE: u64 = SELF_TEST;
 
 /// The least `max_signatures_per_second`: with the reserve of [`MIN_RESERVE`] it leaves three
 /// slots for tokens, which is what a start asks for at once (the self-test's two signatures
@@ -90,6 +107,11 @@ struct Bucket {
     rate: Option<u32>,
     /// The slots in the bucket, in units of 1 / [`SLOT`].
     level: u64,
+    /// What the platform's own signers took before it came in; the bucket is empty while any
+    /// is owed.
+    owed: u64,
+    /// What they may still take that way, up to [`CREDIT_LINE`] slots.
+    line: u64,
     /// When it was last filled.
     at: Instant,
     /// The tenants a [`Share`] is held for now.
@@ -97,6 +119,9 @@ struct Bucket {
     /// The tenants whose keys in force sign here, once the server said so
     /// ([`Limiter::set_signing`]); before that every tenant with a share counts.
     signing: Option<BTreeSet<String>>,
+    /// The tenants whose tokens would be signed here if each had its keys, once the server said
+    /// so ([`Limiter::set_signing`]).
+    wanted: Option<usize>,
     /// What [`Limiter::crowded_anew`] answered last.
     said: Option<Crowded>,
 }
@@ -133,7 +158,11 @@ impl Bucket {
         self.at = self.at.max(now);
         let Some(limit) = self.rate else { return };
         let rate = u64::from(limit);
-        self.level = (self.level + nanos * rate).min(rate * SLOT);
+        let came_in = nanos * rate;
+        let paid = came_in.min(self.owed);
+        self.owed -= paid;
+        self.level = (self.level + came_in - paid).min(rate * SLOT);
+        self.line = (self.line + came_in / 2).min(CREDIT_LINE * SLOT);
         let count = u64::try_from(self.counted()).unwrap_or(u64::MAX).max(1);
         let unreserved = unreserved(limit);
         let earned =
@@ -158,7 +187,7 @@ pub(crate) struct Crowded {
     pub(crate) rate: u32,
     /// The signatures a second it leaves for tokens.
     pub(crate) for_tokens: u64,
-    /// The tenants whose tokens are signed through it.
+    /// The tenants whose keys are in Vault, with those that have none in force now.
     pub(crate) tenants: u64,
 }
 
@@ -179,9 +208,10 @@ impl std::fmt::Display for Crowded {
         write!(
             f,
             "[issuer.vault] max_signatures_per_second = {} leaves {} signatures a second for \
-             tokens, and {} tenants sign their tokens through it: they compete for them, so a \
-             tenant may be refused a token while others sign. {} is the lowest limit that \
-             leaves each tenant one a second",
+             tokens, and {} tenants have their keys in Vault: they compete for them, so a \
+             tenant may be refused a token while others sign, and a takeover, which connects \
+             every tenant again, may not get to all of them in its time. {} is the lowest limit \
+             that leaves each tenant one a second",
             self.rate,
             self.for_tokens,
             self.tenants,
@@ -226,9 +256,12 @@ impl Limiter {
             bucket: Mutex::new(Bucket {
                 rate,
                 level: u64::from(rate.unwrap_or(0)) * SLOT,
+                owed: 0,
+                line: CREDIT_LINE * SLOT,
                 at,
                 tenants: BTreeMap::new(),
                 signing: None,
+                wanted: None,
                 said: None,
             }),
         })
@@ -249,6 +282,7 @@ impl Limiter {
         self.fill(&mut bucket);
         if let (None, Some(new)) = (bucket.rate, rate) {
             bucket.level = u64::from(new) * SLOT;
+            bucket.owed = 0;
         }
         // Each use of the bucket fills it first, which holds the slots and the credits to what
         // a second at this limit gives.
@@ -256,22 +290,25 @@ impl Limiter {
     }
 
     /// Say which tenants sign here with their keys in force: from now on only they share what
-    /// is not reserved, each from its first [`Share`] on.
-    pub(crate) fn set_signing(&self, signing: BTreeSet<String>) {
+    /// is not reserved, each from its first [`Share`] on. `wanted` is how many there would be if
+    /// none was without its keys: what the limit is measured against ([`Self::crowded`]).
+    pub(crate) fn set_signing(&self, signing: BTreeSet<String>, wanted: usize) {
         let mut bucket = self.lock();
         self.fill(&mut bucket);
         bucket.signing = Some(signing);
+        bucket.wanted = Some(wanted);
         self.fill(&mut bucket);
     }
 
-    /// Why the limit is too low for the tenants that count: it leaves fewer slots a second for
-    /// tokens than there are tenants. `None` when it is not, or there is no limit.
+    /// Why the limit is too low for the tenants whose keys are in Vault, those without keys now
+    /// too: it leaves fewer slots a second for tokens than there are tenants. `None` when it is
+    /// not, or there is no limit.
     pub(crate) fn crowded(&self) -> Option<Crowded> {
         let bucket = self.lock();
         let rate = bucket.rate?;
         let (for_tokens, tenants) = (
             unreserved(rate) / SLOT,
-            u64::try_from(bucket.counted()).unwrap_or(u64::MAX),
+            u64::try_from(bucket.wanted.unwrap_or_else(|| bucket.counted())).unwrap_or(u64::MAX),
         );
         (for_tokens < tenants).then_some(Crowded {
             rate,
@@ -316,7 +353,7 @@ impl Limiter {
         Share {
             limiter: Arc::clone(self),
             tenant: tenant.to_owned(),
-            connecting: AtomicBool::new(false),
+            connecting: Mutex::new(None),
         }
     }
 
@@ -381,10 +418,65 @@ impl Limiter {
         true
     }
 
-    /// Take any slot but the last `leave` (in units of 1 / [`SLOT`]), waiting for one until
-    /// `deadline`. How long it waited, or `None` when no slot comes in time (it does not wait
-    /// then).
-    fn take_waiting(&self, leave: u64, deadline: Instant) -> Option<Duration> {
+    /// Take a slot for the audit log: any there is, waiting for one until `deadline`. How long
+    /// it waited, or `None` when no slot comes in time (it does not wait then).
+    fn take_audit(&self, deadline: Instant) -> Option<Duration> {
+        self.wait_for(deadline, |bucket, rate| {
+            if bucket.level >= SLOT {
+                bucket.level -= SLOT;
+                return Ok(());
+            }
+            Err((SLOT + bucket.owed - bucket.level).div_ceil(rate))
+        })
+    }
+
+    /// Take `slots` at once for a signer of `tenant` that is being connected, all but the last
+    /// one there is, waiting for them until `deadline` as [`Self::take_audit`] does.
+    fn take_connecting(&self, tenant: &str, slots: u64, deadline: Instant) -> Option<Duration> {
+        let taken = slots * SLOT;
+        self.wait_for(deadline, |bucket, rate| {
+            let needed = taken + SLOT;
+            if bucket.level < needed {
+                return Err((needed + bucket.owed - bucket.level).div_ceil(rate));
+            }
+            bucket.level -= taken;
+            if let Some(own) = bucket.tenants.get_mut(tenant) {
+                own.credit = own.credit.saturating_sub(taken);
+            }
+            Ok(())
+        })
+    }
+
+    /// Take a slot for a signer of the platform's own that is being connected: any but the last
+    /// one there is, else one that is still to come in, as long as the line has one, waiting
+    /// for the first of the two until `deadline`.
+    fn take_owing(&self, deadline: Instant) -> Option<Duration> {
+        self.wait_for(deadline, |bucket, rate| {
+            if bucket.level >= 2 * SLOT {
+                bucket.level -= SLOT;
+                return Ok(());
+            }
+            let Some(line) = bucket.line.checked_sub(SLOT) else {
+                let slot = (2 * SLOT + bucket.owed - bucket.level).div_ceil(rate);
+                let line = (2 * (SLOT - bucket.line)).div_ceil(rate);
+                return Err(slot.min(line));
+            };
+            bucket.line = line;
+            bucket.owed += SLOT.saturating_sub(bucket.level);
+            bucket.level = bucket.level.saturating_sub(SLOT);
+            Ok(())
+        })
+    }
+
+    /// Run `take` on the filled bucket with the rate in force until it takes what it wants,
+    /// sleeping as many nanoseconds as it says it needs in between. The time slept in all;
+    /// `None`, with no further sleep, when it would go past `deadline`. With no limit there is
+    /// nothing to take.
+    fn wait_for(
+        &self,
+        deadline: Instant,
+        take: impl Fn(&mut Bucket, u64) -> Result<(), u64>,
+    ) -> Option<Duration> {
         let mut waited = Duration::ZERO;
         loop {
             let next = {
@@ -393,13 +485,10 @@ impl Limiter {
                 let Some(rate) = bucket.rate else {
                     return Some(waited);
                 };
-                let needed = SLOT + leave;
-                if bucket.level >= needed {
-                    bucket.level -= SLOT;
-                    return Some(waited);
+                match take(&mut bucket, u64::from(rate.max(1))) {
+                    Ok(()) => return Some(waited),
+                    Err(nanos) => Duration::from_nanos(nanos),
                 }
-                let missing = needed - bucket.level;
-                Duration::from_nanos(missing.div_ceil(u64::from(rate.max(1))))
             };
             if next > deadline.saturating_duration_since(self.time.now()) {
                 return None;
@@ -408,43 +497,94 @@ impl Limiter {
             waited += next;
         }
     }
+
+    /// Tests: an audit signature that may wait `bound` for its slot.
+    #[cfg(test)]
+    pub(crate) fn audit_slot(&self, bound: Duration) -> Option<Duration> {
+        self.take_audit(self.time.now() + bound)
+    }
 }
 
 /// A tenant's part of a [`Limiter`], for as long as it is held.
 pub(crate) struct Share {
     limiter: Arc<Limiter>,
     tenant: String,
-    /// Whether the signer that holds it is still being connected.
-    connecting: AtomicBool,
+    /// While the signer that holds it is being connected.
+    connecting: Mutex<Option<Connecting>>,
+}
+
+/// How a signer that is being connected takes its slots.
+struct Connecting {
+    /// Until when it may wait for one.
+    until: Instant,
+    /// Slots it took and has not used.
+    ahead: u64,
+    /// Whether it took those of its self-test.
+    begun: bool,
 }
 
 impl Share {
     /// This share, for a signer that is not in use yet: until [`Self::connected`] each of its
-    /// requests waits for a slot, and takes any but the last one.
-    pub(super) fn connecting(self) -> Self {
-        self.connecting.store(true, Ordering::Release);
+    /// requests may wait for a slot for as long as `limit` from now, and takes one as the
+    /// module's docs say, by whether it is the platform's own or a tenant's.
+    pub(super) fn connecting(self, limit: Duration) -> Self {
+        *self.phase() = Some(Connecting {
+            until: self.limiter.time.now() + limit,
+            ahead: 0,
+            begun: false,
+        });
         self
     }
 
     /// The signer signed its self-test: from now on its tokens never wait and leave the
     /// reserve whole.
     pub(super) fn connected(&self) {
-        self.connecting.store(false, Ordering::Release);
+        *self.phase() = None;
+    }
+
+    /// Whether the signer is still being connected: its waits for a slot are no part of the
+    /// bound of one signature.
+    pub(super) fn is_connecting(&self) -> bool {
+        self.phase().is_some()
+    }
+
+    fn phase(&self) -> MutexGuard<'_, Option<Connecting>> {
+        self.connecting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the signer is the platform's own: the default tenant's or the platform chain's.
+    fn of_platform(&self) -> bool {
+        self.tenant == attenuo_core::tenant::DEFAULT_TENANT
+            || self.tenant == attenuo_core::tenant::PLATFORM
     }
 
     /// Take a slot for one request to the key service: how long it took to get one, or `None`
-    /// when there is none. A token signature never waits, but for one of a signer being
-    /// connected; that one and an audit signature wait until `deadline` at most.
+    /// when there is none. A token signature never waits, and an audit signature until
+    /// `deadline` at most; one of a signer being connected waits by its own limit
+    /// ([`Self::connecting`]).
     pub(super) fn take(&self, class: SignatureClass, deadline: Instant) -> Option<Duration> {
-        if self.connecting.load(Ordering::Acquire) {
-            return self.limiter.take_waiting(SLOT, deadline);
+        if let Some(c) = self.phase().as_mut() {
+            if self.of_platform() {
+                return self.limiter.take_owing(c.until);
+            }
+            if c.ahead > 0 {
+                c.ahead -= 1;
+                return Some(Duration::ZERO);
+            }
+            let slots = if c.begun { 1 } else { SELF_TEST };
+            let waited = self.limiter.take_connecting(&self.tenant, slots, c.until)?;
+            c.begun = true;
+            c.ahead = slots - 1;
+            return Some(waited);
         }
         match class {
             SignatureClass::Token => self
                 .limiter
                 .take_token(&self.tenant)
                 .then_some(Duration::ZERO),
-            SignatureClass::Audit => self.limiter.take_waiting(0, deadline),
+            SignatureClass::Audit => self.limiter.take_audit(deadline),
         }
     }
 }
@@ -520,7 +660,7 @@ impl Time for ManualTime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use SignatureClass::{Audit, Token};
 
     fn limiter(rate: u32) -> (Arc<Limiter>, Arc<ManualTime>) {
@@ -756,15 +896,6 @@ mod tests {
         assert!(total + 8 >= all, "{total} of {all}");
     }
 
-    /// How many slots `share` gets of `class` until nothing comes without a longer wait than
-    /// `wait` in all.
-    fn drain_waiting(share: &Share, class: SignatureClass, wait: Duration) -> usize {
-        let by = share.limiter.time.now() + wait;
-        std::iter::from_fn(|| share.take(class, by))
-            .take(10_000)
-            .count()
-    }
-
     /// A lower limit holds at once, a higher one adds no slot: it only fills faster.
     #[test]
     fn a_changed_rate_hands_out_no_slots() {
@@ -871,7 +1002,7 @@ mod tests {
         assert_eq!(drain(&s, Audit), 2);
         l.set_rate(None);
         assert_eq!(drain(&s, Token), 10_000);
-        assert_eq!(drain(&s.connecting(), Token), 10_000);
+        assert_eq!(drain(&s.connecting(READ), Token), 10_000);
         assert_eq!(time.passed(), Duration::ZERO);
     }
 
@@ -883,12 +1014,12 @@ mod tests {
         let named = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
         let (l, time) = limiter(10);
         let (a, gone) = (l.share("a"), l.share("gone"));
-        l.set_signing(named(&["a", "gone", "no-signer"]));
+        l.set_signing(named(&["a", "gone", "no-signer"]), 2);
         assert_eq!(l.counted(), ["a", "gone"]);
         time.advance(Duration::from_secs(1));
         assert_eq!(drain(&a, Token), 4);
         // Removed, with its signer still held.
-        l.set_signing(named(&["a"]));
+        l.set_signing(named(&["a"]), 1);
         assert_eq!(l.counted(), ["a"]);
         assert_eq!(l.lock().tenants["gone"].credit, 0);
         time.advance(Duration::from_secs(1));
@@ -901,7 +1032,7 @@ mod tests {
         time.advance(Duration::from_millis(100));
         drain(&a, Token);
         // Back again: it starts with no credit.
-        l.set_signing(named(&["a", "gone"]));
+        l.set_signing(named(&["a", "gone"]), 2);
         assert_eq!(l.lock().tenants["gone"].credit, 0);
         assert_eq!(l.counted(), ["a", "gone"]);
         // Its new signer is there beside the old one, then alone: one tenant throughout.
@@ -917,32 +1048,154 @@ mod tests {
         );
     }
 
-    /// A signer being connected waits for its slots, leaves the audit log one, and is an
-    /// ordinary one once connected.
+    /// The longest a tenant's signer waits for its slots in these tests.
+    const READ: Duration = Duration::from_secs(5);
+    /// The longest one signature may take with the default timeouts.
+    const BOUND: Duration = Duration::from_millis(2_100);
+
+    /// A tenant's signer being connected takes the two slots of its self-test together, waits
+    /// for them, leaves the audit log one, and is an ordinary one once connected.
     #[test]
     fn a_signer_being_connected_waits_and_leaves_the_audit_log_a_slot() {
         let (l, time) = limiter(10);
         let s = l.share("a");
         assert_eq!(drain(&s, Token), 8);
-        // Tokens get nothing more; a signer of another tenant still signs its self-test.
-        let new = l.share("b").connecting();
-        assert_eq!(drain_waiting(&new, Token, Duration::ZERO), 1);
+        // Tokens get nothing more; a signer of another tenant still signs its self-test. Two
+        // slots are there, and it wants one more than the two it takes.
+        let now = time.now();
+        let new = l.share("b").connecting(READ);
+        assert!(new.is_connecting());
+        assert_eq!(new.take(Token, now), Some(Duration::from_millis(100)));
         assert_eq!(l.slots(), 1);
-        assert_eq!(
-            new.take(Token, time.now() + Duration::from_millis(99)),
-            None
-        );
-        assert_eq!(time.passed(), Duration::ZERO, "it waited for nothing");
-        assert_eq!(
-            new.take(Token, time.now() + Duration::from_millis(100)),
-            Some(Duration::from_millis(100))
-        );
-        // Many of them hold the audit log up by no more than one slot.
-        assert_eq!(drain_waiting(&new, Token, Duration::from_secs(1)), 10);
+        assert_eq!(new.take(Token, now), Some(Duration::ZERO), "taken ahead");
+        assert_eq!(l.slots(), 1);
+        // A retry takes one more.
+        assert_eq!(new.take(Token, now), Some(Duration::from_millis(100)));
+        assert_eq!(l.slots(), 1);
         assert_eq!(s.take(Audit, time.now()), Some(Duration::ZERO));
         new.connected();
+        assert!(!new.is_connecting());
         time.advance(Duration::from_millis(250));
         assert_eq!(new.take(Token, time.now() + Duration::from_secs(9)), None);
+    }
+
+    /// It waits as long as it was given, and not at all for slots that come later than that.
+    #[test]
+    fn a_signer_being_connected_waits_by_its_own_limit() {
+        let (l, time) = limiter(5);
+        let s = l.share("a");
+        assert_eq!(drain(&s, Audit), 5);
+        // Three slots at five a second are 600 ms.
+        let late = l.share("b").connecting(Duration::from_millis(599));
+        assert_eq!(late.take(Token, time.now() + READ), None);
+        assert_eq!(time.passed(), Duration::ZERO, "it waited for nothing");
+        let new = l.share("b").connecting(READ);
+        assert_eq!(
+            new.take(Token, time.now()),
+            Some(Duration::from_millis(600))
+        );
+    }
+
+    /// As many tenants get through their self-tests in a time as it has slots for two each:
+    /// none takes a slot and is then late for its second.
+    #[test]
+    fn signers_connected_together_share_the_time_there_is() {
+        let (l, time) = limiter(5);
+        assert_eq!(drain(&l.share("a"), Audit), 5);
+        let all: Vec<Share> = (0..16)
+            .map(|i| l.share(&format!("t{i}")).connecting(READ))
+            .collect();
+        // Every first signature is asked for before any second one.
+        let first: Vec<bool> = all
+            .iter()
+            .map(|s| s.take(Token, time.now()).is_some())
+            .collect();
+        let both = all
+            .iter()
+            .zip(first)
+            .filter(|(s, first)| *first && s.take(Token, time.now()).is_some())
+            .count();
+        // 25 slots come in, and the last one there is stays.
+        assert_eq!(both, 12);
+    }
+
+    /// What a tenant's signer takes while it is connected comes off that tenant's own credit
+    /// first, so the others keep theirs.
+    #[test]
+    fn a_signer_being_connected_spends_its_tenants_credit() {
+        let (l, time) = limiter(20);
+        let (a, b) = (l.share("a"), l.share("b"));
+        time.advance(Duration::from_secs(1));
+        // Eight each.
+        for _ in 0..3 {
+            let new = l.share("a").connecting(READ);
+            assert_eq!(new.take(Token, time.now()), Some(Duration::ZERO));
+        }
+        assert_eq!(l.lock().tenants["a"].credit, 2 * SLOT);
+        assert_eq!(drain(&a, Token), 2);
+        assert_eq!(drain(&b, Token), 8);
+    }
+
+    /// The self-test of the platform's own signer is signed at once, whatever the audit log
+    /// takes, and the audit log's next signature comes well inside its bound.
+    #[test]
+    fn a_keys_reload_of_the_platform_signs_at_once_and_owes_its_slots() {
+        for name in ["default", "platform"] {
+            let (l, time) = limiter(MIN_RATE);
+            let audit = l.share("default");
+            let next = || audit.take(Audit, time.now() + BOUND);
+            assert_eq!(drain(&audit, Audit), 5);
+            for _ in 0..20 {
+                assert_eq!(next(), Some(Duration::from_millis(200)));
+                let new = l.share(name).connecting(READ);
+                for _ in 0..SELF_TEST {
+                    assert_eq!(new.take(Token, time.now()), Some(Duration::ZERO), "{name}");
+                }
+                new.connected();
+                assert_eq!(new.take(Token, time.now()), None, "a token owes nothing");
+                // Two slots owed and its own, at five a second.
+                assert_eq!(next(), Some(Duration::from_millis(600)));
+                // A slot of the line is back every 400 ms.
+                assert_eq!(next(), Some(Duration::from_millis(200)));
+            }
+            // All that was sent is what the limit allows in that time.
+            let sent = 5 + 20 * 5;
+            assert_eq!(time.passed(), Duration::from_millis(200 * (sent - 5)));
+        }
+    }
+
+    /// Reloads of the platform sent one after another take half of what comes in at most: the
+    /// audit log's signatures still all come inside their bound.
+    #[test]
+    fn reloads_sent_one_after_another_leave_the_audit_log_its_slots() {
+        let (l, time) = limiter(MIN_RATE);
+        let audit = l.share("default");
+        assert_eq!(drain(&audit, Audit), 5);
+        let (mut tests, mut waits) = (0u32, Vec::new());
+        let mut asked = time.now();
+        // Both take a slot as soon as they get one, the reloads first at the same moment.
+        for _ in 0..6_000 {
+            let new = l.share("default").connecting(Duration::ZERO);
+            while new.take(Token, time.now()).is_some() {
+                tests += 1;
+            }
+            while audit.take(Audit, time.now()).is_some() {
+                waits.push(time.now() - asked);
+                asked = time.now();
+            }
+            time.advance(Duration::from_millis(10));
+        }
+        let longest = waits.iter().max().unwrap();
+        assert!(*longest <= Duration::from_millis(1_210), "{longest:?}");
+        // Sixty seconds at five a second, half of them and the two slots of the line.
+        assert!(
+            (150..=152).contains(&tests),
+            "{tests} signatures of reloads"
+        );
+        assert!(waits.len() >= 147, "{} audit signatures", waits.len());
+        // Never more in all than the module's docs say.
+        let sent = u64::from(tests) + 5 + u64::try_from(waits.len()).unwrap();
+        assert!(sent <= 5 * (1 + 60) + CREDIT_LINE, "{sent}");
     }
 
     /// The limit is too low while it leaves less than a slot a second to each tenant, and the
@@ -975,7 +1228,10 @@ mod tests {
         assert_eq!(l.crowded_anew(), Some(None));
         // A share nobody counts asks for nothing.
         l.set_rate(Some(5));
-        l.set_signing(["t0".to_owned()].into());
+        l.set_signing(["t0".to_owned()].into(), 1);
         assert_eq!(l.crowded(), None);
+        // A tenant that has no keys now is one the limit has to do for.
+        l.set_signing(["t0".to_owned()].into(), 4);
+        assert_eq!(l.crowded().unwrap().tenants, 4);
     }
 }

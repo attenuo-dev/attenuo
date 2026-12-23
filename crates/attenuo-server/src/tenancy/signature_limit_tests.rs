@@ -57,12 +57,17 @@ impl Fixture {
             f.tenant(t, "");
         }
         f.write(&f.vault_issuer(limit));
-        f.config = Config::load(&f.path()).unwrap();
-        super::platform::platform_tests::pending_sqlite_for_tests(
-            &mut f.config,
-            &f.root.join("store"),
-        );
+        f.load();
         f
+    }
+
+    /// Take the config file as it is now for the servers started from here on.
+    fn load(&mut self) {
+        self.config = Config::load(&self.path()).unwrap();
+        super::platform::platform_tests::pending_sqlite_for_tests(
+            &mut self.config,
+            &self.root.join("store"),
+        );
     }
 
     fn path(&self) -> PathBuf {
@@ -78,14 +83,19 @@ impl Fixture {
 
     /// `[issuer]` with the default tenant's key in Vault.
     fn vault_issuer(&self, limit: Option<u32>) -> String {
+        self.issuer_with(DEFAULT_KEY, limit)
+    }
+
+    /// `[issuer]` with the key `key` in Vault as the default tenant's.
+    fn issuer_with(&self, key: &str, limit: Option<u32>) -> String {
         let limit = limit.map_or(String::new(), |l| {
             format!("max_signatures_per_second = {l}\n")
         });
         format!(
-            "[issuer]\n[issuer.vault]\naddress = \"{}\"\nkey = \"{DEFAULT_KEY}\"\nkey_version = 1\n\
+            "[issuer]\n[issuer.vault]\naddress = \"{}\"\nkey = \"{key}\"\nkey_version = 1\n\
              expected_kids = [\"{}\"]\ntoken_path = \"{}\"\n{limit}",
             self.vault.address(),
-            self.vault.kid(DEFAULT_KEY),
+            self.vault.kid(key),
             self.root.join("vault-token").display(),
         )
     }
@@ -385,4 +395,86 @@ async fn a_limit_too_low_for_the_tenants_is_said_and_stops_nobody() {
     let started = over.start();
     assert!(started.state.signature_limiter.crowded().is_some());
     assert_eq!(started.counted(), ["alpha", "beta", "default", "gamma"]);
+}
+
+/// A signature may take 400 ms, and the slots of a self-test come after 600: the read of a
+/// tenant's key waits for them within its own limit, not within that of one signature.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_read_of_a_tenants_key_waits_for_its_slots() {
+    let mut f = Fixture::new(&["alpha"], None);
+    f.write(&format!(
+        "{}timeout_ms = 400\nmax_attempts = 1\nmax_signatures_per_second = 5\n",
+        f.vault_issuer(None)
+    ));
+    f.load();
+    let s = f.start();
+    let limiter = Arc::clone(&s.state.signature_limiter);
+    while limiter.audit_slot(std::time::Duration::ZERO).is_some() {}
+    let before = s.time.passed();
+    s.reload_own_keys("alpha").await;
+    // The three slots, and the one of the reload's own audit record if it is signed at once.
+    assert!(s.time.passed() - before >= std::time::Duration::from_millis(600));
+}
+
+/// With the audit log taking every slot as it comes in, the default tenant's keys reload still
+/// passes: at the lowest limit, the one that raises it, the one that takes it away, and one that
+/// replaces the key and leaves the limit as it is. No signature of the audit log is lost for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keys_reload_passes_whatever_the_audit_log_asks_for() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let f = Fixture::new(&["alpha"], Some(5));
+    for (key, limit) in [
+        ("issuer-next", Some(5)),
+        (DEFAULT_KEY, Some(500)),
+        (DEFAULT_KEY, None),
+    ] {
+        f.write(&f.vault_issuer(Some(5)));
+        let s = f.start();
+        let limiter = Arc::clone(&s.state.signature_limiter);
+        let (end, signed, lost) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let audit = {
+            let (limiter, end) = (Arc::clone(&limiter), Arc::clone(&end));
+            let (signed, lost) = (Arc::clone(&signed), Arc::clone(&lost));
+            std::thread::spawn(move || {
+                while !end.load(Ordering::SeqCst) {
+                    match limiter.audit_slot(std::time::Duration::from_millis(2_100)) {
+                        Some(_) => &signed,
+                        None => &lost,
+                    }
+                    .fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        while signed.load(Ordering::SeqCst) < 10 {
+            std::thread::yield_now();
+        }
+        f.write(&f.issuer_with(key, limit));
+        let (status, body) = f.reload_default(&s).await;
+        let during = signed.load(Ordering::SeqCst);
+        while signed.load(Ordering::SeqCst) < during + 10 && !audit.is_finished() {
+            std::thread::yield_now();
+        }
+        end.store(true, Ordering::SeqCst);
+        audit.join().unwrap();
+        assert_eq!(status, StatusCode::OK, "{key} {limit:?}: {body}");
+        assert_eq!(limiter.rate(), limit);
+        assert_eq!(lost.load(Ordering::SeqCst), 0, "{key} {limit:?}");
+        assert_eq!(body["signing_kid"], json!(f.vault.kid(key)));
+    }
+}
+
+/// A tenant whose key is in Vault and that has none in force, as when its signatures were not
+/// asked for, is one the limit is too low for: it counts in the warning and takes no share.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_without_its_keys_counts_in_the_warning() {
+    let f = Fixture::new(&["alpha", "beta", "gamma"], Some(5));
+    f.vault.remove("tenant-gamma");
+    let s = f.start();
+    assert_eq!(s.counted(), ["alpha", "beta", "default"]);
+    let crowded = s.state.signature_limiter.crowded().unwrap();
+    assert_eq!((crowded.for_tokens, crowded.tenants), (3, 4));
 }

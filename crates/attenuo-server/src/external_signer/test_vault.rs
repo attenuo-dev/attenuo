@@ -80,6 +80,11 @@ impl TestVault {
         attenuo_token::Issuer::public_key_id(key.public_key().as_ref().try_into().unwrap())
     }
 
+    /// Take the key `name` away.
+    pub(crate) fn remove(&self, name: &str) {
+        self.held.lock().unwrap().keys.remove(name);
+    }
+
     /// Answer every request with `503` from now on, or as usual again.
     pub(crate) fn refuse(&self, refuse: bool) {
         self.refuse.store(refuse, Ordering::SeqCst);

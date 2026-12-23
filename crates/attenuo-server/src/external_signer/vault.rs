@@ -42,6 +42,7 @@ use super::limiter::{Limiter, MIN_RATE};
 use super::pins::{self, pin, Listing, PinRefusal, Pinned, Wanted};
 use crate::config::{VaultKeyVersion, VaultSignerSection};
 use crate::metrics::Metrics;
+use crate::tenancy::key_reload::KEY_READ_DEADLINE;
 
 /// [`attenuo_token::ExternalSigner::backend`] of this signer.
 const BACKEND: &str = "vault";
@@ -316,7 +317,10 @@ impl std::fmt::Debug for VaultSigner {
 ///
 /// Every request for a signature takes a slot of `limiter`, the one of the server's connection
 /// to Vault, as a share of `tenant` (`default`, `platform` or a tenant's name). The limiter's
-/// rate is the one in force for the server, whatever `c` sets.
+/// rate is the one in force for the server, whatever `c` sets. Until [`Signer::connected`] the
+/// signer waits for its slots as long as the read of a tenant's key may take
+/// ([`KEY_READ_DEADLINE`], from the beginning of this call): a reload that reads many of them
+/// under a low limit then gets to as many as the time allows.
 ///
 /// # Errors
 ///
@@ -332,6 +336,7 @@ pub(crate) fn connect(
     metrics: Option<Arc<Metrics>>,
 ) -> anyhow::Result<VaultSigner> {
     check(c)?;
+    let share = limiter.share(tenant).connecting(KEY_READ_DEADLINE);
     let (source, token) = read_token(c, env)?;
     let roots = match &c.ca_pem_path {
         Some(path) => Some(
@@ -370,7 +375,6 @@ pub(crate) fn connect(
         .read_listing(wanted(c))
         .map_err(|e| anyhow::anyhow!("[issuer.vault] reading the key {label}: {e}"))?;
     let keys = pinned_versions(c, &label, versions)?;
-    let share = limiter.share(tenant).connecting();
     Ok(Signer::new(link, keys, label, Some(share)))
 }
 
