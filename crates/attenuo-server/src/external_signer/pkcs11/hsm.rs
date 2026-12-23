@@ -799,6 +799,53 @@ mod tests {
         assert_eq!(setup.hsm.state().opened, sessions + 4);
     }
 
+    /// Two threads lose their sessions together, and one of them hears of it late: a session
+    /// that was opened meanwhile is good and stays.
+    #[test]
+    fn a_loss_that_is_heard_of_twice_is_one() {
+        let setup = Setup::new();
+        let hsm = setup.open();
+        let mut workers = [(); 2].map(|()| Worker {
+            access: Arc::clone(&hsm.access),
+            open: None,
+        });
+        let far = Instant::now() + Duration::from_secs(60);
+        for worker in &mut workers {
+            worker.sign(b"m", far).unwrap();
+        }
+        let [first, late] = &mut workers;
+        std::thread::scope(|threads| {
+            setup.hsm.hold(Call::SignToken);
+            let late = threads.spawn(|| late.sign(FakeHsm::TOKEN, far).map(drop));
+            setup.hsm.until("a signature waits", |s| s.hanging == 1);
+            setup.hsm.lose_sessions();
+            first.sign(b"m", far).unwrap_err();
+            first.sign(b"m", far).unwrap();
+            setup.hsm.release(Call::SignToken);
+            assert!(late.join().unwrap().is_err());
+        });
+        let sessions = setup.hsm.state().opened;
+        first.sign(b"m", far).unwrap();
+        assert_eq!(setup.hsm.state().opened, sessions);
+    }
+
+    /// An attempt ends before the core stops waiting for it, so that its own words are the
+    /// answer: whether the module was asked is known only here.
+    #[test]
+    fn an_attempt_ends_before_the_core_gives_it_up() {
+        let setup = Setup::new();
+        let hsm = setup.open_for(Duration::from_secs(1));
+        setup.hsm.hold(Call::Sign);
+        let by = Instant::now() + Duration::from_millis(400);
+        let key = String::new();
+        let e = block_on(hsm.sign_once(SignatureClass::Audit, &key, b"m", by)).unwrap_err();
+        setup.hsm.release(Call::Sign);
+        assert_eq!(e.kind, SignerErrorKind::Timeout);
+        let within = e.detail.split("within ").nth(1).unwrap();
+        let within: u64 = within.split(' ').next().unwrap().parse().unwrap();
+        assert!(within <= 360, "{e}");
+    }
+
     /// A login that used up the signature's time leaves none to sign in: the signature is not
     /// asked for, and the next one finds the session.
     #[test]

@@ -911,8 +911,8 @@ mod tests {
     #[test]
     fn a_panic_before_the_call_keeps_the_place() {
         let tries = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&tries);
-        let pool = Pool::new(1, TIMEOUT, Arc::default(), move || {
+        let (count, lost) = (Arc::clone(&tries), Arc::new(Lost::default()));
+        let pool = Pool::new(1, TIMEOUT, Arc::clone(&lost), move || {
             let n = count.fetch_add(1, Ordering::SeqCst);
             assert!(n >= 2, "not yet");
             n
@@ -929,5 +929,6 @@ mod tests {
             assert_eq!(got, (n == 2).then_some(2));
             assert_eq!(pool.0.state().live, 1);
         }
+        until("no thread is lost", || lost.count() == 0);
     }
 }

@@ -473,6 +473,7 @@ mod tests {
     use super::super::token::Token as _;
     use super::*;
     use crate::external_signer::limiter::ManualTime;
+    use cryptoki::context::Function;
 
     const SOON: Duration = Duration::from_millis(100);
 
@@ -595,6 +596,23 @@ mod tests {
         assert_eq!(t.tried(), 0);
         last(false);
         t.login(&t.right()).unwrap();
+    }
+
+    /// A token that does not even say how its PIN stands was sent none: no PIN is given up for
+    /// an outage that shows before the login.
+    #[test]
+    fn a_token_that_does_not_answer_is_sent_no_pin() {
+        let t = Hsm::new();
+        let session = t.hsm.open(7).unwrap();
+        let gone = || Err(Fault::new(RvError::DeviceError, Function::GetTokenInfo));
+        for _ in 0..3 {
+            let by = Instant::now() + SOON;
+            let e = t.login.ensure(&session, &Pin::new(&t.right()), gone, by);
+            assert_eq!(e.unwrap_err().kind, SignerErrorKind::Unavailable);
+        }
+        assert_eq!(t.tried(), 0);
+        t.login(&t.right()).unwrap();
+        assert_eq!(t.tried(), 1);
     }
 
     /// An answer that leaves open whether the PIN was looked at counts as a refusal, but not
@@ -748,9 +766,16 @@ mod tests {
             let _ = wait.lock().unwrap().recv();
             Ok(Pin::new("right"))
         });
-        let within = |d| file.read_again(Instant::now() + d);
-        let e = within(SOON).unwrap().unwrap_err().to_string();
+        let file = Arc::new(file);
+        let (send, first) = sync_channel(1);
+        let of_thread = Arc::clone(&file);
+        std::thread::spawn(move || {
+            let _ = send.send(of_thread.read_again(Instant::now() + SOON));
+        });
+        let e = first.recv_timeout(Duration::from_secs(10));
+        let e = e.expect("a bound").unwrap().unwrap_err().to_string();
         assert!(e.contains("not been read within"), "{e}");
+        let within = |d| file.read_again(Instant::now() + d);
         for _ in 0..3 {
             assert!(within(Duration::from_secs(10)).is_none(), "a second read");
         }
