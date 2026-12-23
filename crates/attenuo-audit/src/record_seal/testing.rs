@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use attenuo_core::{DecisionRecord, EncryptionInfo, TenantId};
 use time::OffsetDateTime;
@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::{ChainKeyRecords, ReadyRecordSealer, RecordSealer, RecordSealing};
 use crate::error::{AuditError, SealingFault};
 use crate::key_rows::{KeyRow, KeyRowPurpose, KeyRowState, KeyRowsIn};
-use crate::seal::{IndexKey, RecordEnvelope, SealingDek};
+use crate::seal::{IndexKey, RecordEnvelope, SealingDek, TagField};
 use crate::sealed_log::{key_record, DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL};
 
 const NODE: &str = "node-1/00112233445566778899aabbccddeeff";
@@ -49,6 +49,10 @@ pub struct TestRecordSealer {
     seal_faults: Mutex<VecDeque<AuditError>>,
     /// The answers of the next calls of `open`.
     open_faults: Mutex<VecDeque<AuditError>>,
+    /// The answers of the next calls of `record_tags`.
+    tag_faults: Mutex<VecDeque<AuditError>>,
+    /// The index key that took the place of the first ([`TestRecordSealer::new_index_key`]).
+    later: OnceLock<IndexKey>,
     /// Run once, after the next call of `open` of a sealer.
     after_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     prepared: AtomicUsize,
@@ -70,8 +74,26 @@ impl TestRecordSealer {
         if let Some(e) = lock(&self.open_faults).pop_front() {
             return Err(e);
         }
-        let keys = &self.keys;
-        keys.dek.open_record(&keys.index, envelope).map_err(refused)
+        let index = self.index_keys().find(|k| k.id() == envelope.header().ix);
+        let index = index.unwrap_or(&self.keys.index);
+        self.keys.dek.open_record(index, envelope).map_err(refused)
+    }
+
+    /// The index keys, in the order they were taken into use.
+    fn index_keys(&self) -> impl Iterator<Item = &IndexKey> {
+        std::iter::once(&self.keys.index).chain(self.later.get())
+    }
+
+    /// Seal under another index key from now on, once. Its row and its record are left out.
+    pub fn new_index_key(&self) {
+        let made = IndexKey::generate(self.keys.tenant.as_str(), "ix-2");
+        let set = self.later.set(made.expect("a test key").0);
+        assert!(set.is_ok(), "a second index key was made before");
+    }
+
+    /// The next call of `record_tags` answers `e`, after those told before it.
+    pub fn fail_tags(&self, e: AuditError) {
+        lock(&self.tag_faults).push_back(e);
     }
 
     /// The keys.
@@ -150,8 +172,8 @@ impl ReadyRecordSealer for TestReady {
         if let Some(e) = lock(&self.0.seal_faults).pop_front() {
             return Err(e);
         }
-        let keys = &self.0.keys;
-        keys.dek.seal_record(&keys.index, record).map_err(refused)
+        let index = self.0.index_keys().last().expect("the first");
+        self.0.keys.dek.seal_record(index, record).map_err(refused)
     }
 
     fn open(&self, envelope: &RecordEnvelope) -> Result<DecisionRecord, AuditError> {
@@ -190,6 +212,17 @@ impl RecordSealer for Handle {
             hook();
         }
         opened
+    }
+
+    fn record_tags(&self, field: TagField, value: &str) -> Result<Vec<String>, AuditError> {
+        if let Some(e) = lock(&self.0.tag_faults).pop_front() {
+            return Err(e);
+        }
+        // The newest first: no search may go by the order of the tags.
+        let tags = self.0.index_keys().map(|k| k.tag(field, value));
+        let mut tags: Vec<_> = tags.collect();
+        tags.reverse();
+        Ok(tags)
     }
 }
 
@@ -238,6 +271,8 @@ impl TestRecordSealing {
                 prepare_faults: Mutex::default(),
                 seal_faults: Mutex::default(),
                 open_faults: Mutex::default(),
+                tag_faults: Mutex::default(),
+                later: OnceLock::new(),
                 after_open: Mutex::default(),
                 prepared: AtomicUsize::default(),
                 opened: AtomicUsize::default(),

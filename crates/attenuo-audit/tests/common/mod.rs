@@ -3,6 +3,7 @@
 pub mod opening;
 pub mod pruning;
 pub mod sealed;
+pub mod searching;
 
 use std::collections::BTreeMap;
 

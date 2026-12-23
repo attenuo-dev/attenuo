@@ -340,6 +340,27 @@ PR 1 to PR 7 give encryption at rest with a local key file for a single-tenant d
   | A prune opens any number of entries under its lock, or fails when the keys got ready do not open one (two changes) | `a_prune_goes_back_for_what_it_cannot_open_from_memory` |
   | The ring opens a record of another key with the keys got ready | `keys_got_ready_open_their_own_records_only` |
 
+  The fifth part searches a sealed chain by subject, agent, server and tool, on both stores and in both kinds of chain (`Search` in `crates/attenuo-audit/src/query.rs`):
+  1. A sealed entry holds a keyed tag for each of these. So the store looks for the value itself, which the entries from before encryption hold, and for its tag under each index key (`RecordSealer::record_tags`). That covers `entries_matching`, with the export's filter, `first_entry_after` and `by_subject`. The filters on the clear members do not change, and a search by those alone asks for no key.
+  2. The list of the index keys is read from the chain at each search, so an entry sealed under a key another process made a moment ago is found. The index keys of the whole chain are used, not only those of the searched range: a chain makes one a month, so the list stays short. The keys are listed before the rows are read, so a caller that pages takes the head first and searches up to it, as the export and `GET /admin/audit` do. A filter by subject on Postgres no longer reads the subject index in the order of the entries, on a clear chain too; the window of the search bounds what it costs.
+  3. A key that cannot be had fails the search: with a sealer it never answers with less than there is. A log given no sealer for a sealed chain finds only the clear entries; the server does not start that way once PR 7 checks it (item 12 of the third part). The keys are asked for before the store takes a connection or a lock.
+  4. The entries come back as they are stored: a sealed one shows its tags, not the names. Opening what a search returns is for the step that lets an operator read a sealed log (PR 8).
+  5. A search for the text of a tag finds the entries that hold that tag, as the columns are compared as they are. It tells no more than the entries do.
+  6. Left for later, beside item 11 of the third part. The check of retired names (`tenancy/names.rs`) searches each tenant's chain by tool, at start and at a tenants reload, and a failed search refuses both. So before a tenant is encrypted (PR 7, PR 8, PR 11): the log must have its sealers before that check, and one tenant whose keys cannot be had must hold that tenant only, not the start or the reload of the others. `GET /admin/audit/entries/{seq}` asks when the policy was loaded again, by tool, so without the keys the whole answer fails; PR 8 leaves that one member out instead. The console marks platform access and prunes by server, tool and subject (`ui/dom.js`, `ui/view-entry.js`), which it can do for an opened entry only (PR 8).
+
+  Mutations of the fifth part, each made by hand, seen to fail and taken back:
+
+  | Change | Test that fails |
+  |---|---|
+  | A search looks for no tag, for the tag under one index key only, or not for the clear value (three changes) | `a_sealed_log_is_searched_as_a_clear_one` |
+  | A key that cannot be had is left out of the search | `a_search_fails_without_its_keys` |
+  | The tag of the subject, the agents, the server or the tool is made for another field (four changes) | `a_sealed_log_is_searched_as_a_clear_one` |
+  | A pattern of an agent's name is not escaped | `a_sealed_log_is_searched_as_a_clear_one` |
+  | The other fields of the filter are not checked again | `each_filter_returns_exactly_the_matching_entries` |
+  | `first_entry_after` leaves out the older index keys (the default chain and a tenant's, on SQLite and Postgres) | `a_sealed_log_is_searched_as_a_clear_one` |
+  | `by_subject` answers in the order of the keys, or with more than its limit (two changes) | `a_sealed_log_is_searched_as_a_clear_one` |
+  | The list of the index keys is not read again from the chain | `a_search_finds_the_records_under_every_index_key` |
+
 ### PR 6. Sealed values in the lease store and console tables. Security review.
 
 - **Scope.** The values of ADR-0040 section 1's second table sealed on write and opened on read through the scoped store handle; tags for `approvals.call_hash`, `lease_subjects.subject`, `console_sessions.subject` (PR 1's tag code, PR 4's key ring); clear values refused once `values_sealed_at` is set.

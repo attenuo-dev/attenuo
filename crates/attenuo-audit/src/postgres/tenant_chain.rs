@@ -56,6 +56,7 @@ use crate::error::AuditError;
 use crate::log::{verify_entries_in, AuditEntry, VerifyReport, SEALED_MEMBER};
 use crate::pending::ChainOptions;
 use crate::prune::StoredAnchor;
+use crate::seal::TagField;
 
 /// The columns of a tenant's entry, in the order [`entry_of`] reads them.
 macro_rules! tenant_entry_columns {
@@ -1756,8 +1757,8 @@ impl AuditChainsIn for PostgresAudit {
         order: crate::query::Order,
         n: usize,
     ) -> Result<Vec<AuditEntry>, AuditError> {
-        use crate::query::{like_contains, Order};
-        tenant_chain(tenant)?;
+        use crate::query::{like_contains, Order, Search};
+        let chain = tenant_chain(tenant)?;
         let mut out = Vec::new();
         if n == 0 {
             return Ok(out);
@@ -1765,11 +1766,9 @@ impl AuditChainsIn for PostgresAudit {
         let kinds: Option<Vec<&str>> =
             (!filter.kinds.is_empty()).then(|| filter.kinds.iter().map(|k| k.as_str()).collect());
         let decision = filter.decision.as_ref().map(attenuo_core::Decision::as_str);
-        // The columns hold JSON arrays of strings: look for the element as a quoted string.
-        let agent = match &filter.agent {
-            Some(a) => Some(like_contains(&serde_json::to_string(&a.0)?)),
-            None => None,
-        };
+        let search = Search::new(filter, &self.inner.sealing, &chain)?;
+        let agent = search.agent_patterns()?;
+        // The column holds a JSON array of strings: look for the element as a quoted string.
         let lease = match &filter.lease {
             Some(l) => Some(like_contains(&serde_json::to_string(&l.0)?)),
             None => None,
@@ -1795,11 +1794,11 @@ impl AuditChainsIn for PostgresAudit {
                     &kinds,
                     &decision,
                     &filter.reason,
-                    &filter.subject,
+                    &search.subject,
                     &agent,
                     &lease,
-                    &filter.server,
-                    &filter.tool,
+                    &search.server,
+                    &search.tool,
                     &filter.chain_id,
                     &since,
                     &until,
@@ -1813,7 +1812,7 @@ impl AuditChainsIn for PostgresAudit {
                     Order::Ascending => lo = seq.saturating_add(1),
                     Order::Descending => hi = seq.saturating_sub(1),
                 }
-                if filter.matches(&entry.record) {
+                if search.matches(&entry.record) {
                     out.push(entry);
                     if out.len() == n {
                         return Ok(out);
@@ -1849,10 +1848,11 @@ impl AuditChainsIn for PostgresAudit {
         tool: &str,
         decision: &attenuo_core::Decision,
     ) -> Result<Option<AuditEntry>, AuditError> {
-        tenant_chain(tenant)?;
+        let chain = tenant_chain(tenant)?;
         let Ok(after) = i64::try_from(after) else {
             return Ok(None);
         };
+        let tools = self.inner.sealing.stored_as(&chain, TagField::Tool, tool)?;
         Ok(self
             .tenant_rows(
                 tenant,
@@ -1860,7 +1860,7 @@ impl AuditChainsIn for PostgresAudit {
                 &[
                     &tenant.as_str(),
                     &kind.as_str(),
-                    &tool,
+                    &tools,
                     &decision.as_str(),
                     &after,
                 ],
@@ -1904,11 +1904,11 @@ macro_rules! matching {
              AND ($4::text[] IS NULL OR kind = ANY($4)) \
              AND ($5::text IS NULL OR decision = $5) \
              AND ($6::text IS NULL OR reason = $6) \
-             AND ($7::text IS NULL OR originating_subject = $7) \
-             AND ($8::text IS NULL OR agents LIKE $8 ESCAPE '\\') \
+             AND ($7::text[] IS NULL OR originating_subject = ANY($7)) \
+             AND ($8::text[] IS NULL OR agents LIKE ANY($8)) \
              AND ($9::text IS NULL OR leases LIKE $9 ESCAPE '\\') \
-             AND ($10::text IS NULL OR server = $10) \
-             AND ($11::text IS NULL OR tool = $11) \
+             AND ($10::text[] IS NULL OR server = ANY($10)) \
+             AND ($11::text[] IS NULL OR tool = ANY($11)) \
              AND ($12::text IS NULL OR chain_id = $12) \
              AND ($13::text IS NULL OR at::timestamptz >= \
                   $13::timestamptz - interval '1 second') \
@@ -1934,7 +1934,7 @@ const BY_RECORD_ID: &str = concat!(
 const FIRST_AFTER: &str = concat!(
     "SELECT ",
     tenant_entry_columns!(),
-    " FROM tenant_audit WHERE tenant = $1 AND kind = $2 AND tool = $3 AND decision = $4 \
+    " FROM tenant_audit WHERE tenant = $1 AND kind = $2 AND tool = ANY($3) AND decision = $4 \
      AND seq > $5 AND ",
     tenant_retained!("$6"),
     " ORDER BY seq LIMIT 1"

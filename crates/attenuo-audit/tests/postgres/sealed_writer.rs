@@ -23,6 +23,9 @@ use crate::common::sealed::{
     records_are_sealed_after_their_keys, revocation, sealing_of, stamped,
     the_key_records_of_a_chain_are_read_back, Sealed, PLAIN, SLACK,
 };
+use crate::common::searching::{
+    a_sealed_chain_is_searched_as_a_clear_one, a_search_without_its_keys_fails,
+};
 use crate::common::{record, t0};
 use crate::tenant_chain::ready;
 use crate::Schema;
@@ -73,6 +76,25 @@ fn nothing_is_written_for_a_record_that_cannot_be_sealed() {
 fn each_chain_links_under_load() {
     check("each_chain_links_under_load", |_, s| {
         chains_link_under_load(s)
+    });
+}
+
+#[test]
+fn a_sealed_log_is_searched_as_a_clear_one() {
+    let Some(schema) = ready("a_sealed_log_is_searched_as_a_clear_one") else {
+        return;
+    };
+    raise_gate(&schema);
+    let rows = &schema.admin as &dyn KeyRowsIn;
+    a_sealed_chain_is_searched_as_a_clear_one(Arc::new(log(&schema)), rows, |log, sealing| {
+        log.set_record_sealing(sealing).unwrap();
+    });
+}
+
+#[test]
+fn a_search_fails_without_its_keys() {
+    check("a_search_fails_without_its_keys", |_, s| {
+        a_search_without_its_keys_fails(s)
     });
 }
 
