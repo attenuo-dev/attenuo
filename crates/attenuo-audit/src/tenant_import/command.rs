@@ -32,6 +32,13 @@
 //! target, in the source's order. Not copied: per-user windows, span indexes, replay markers,
 //! MCP sessions (keyed to the source's store), console tables, budget keys, the DPoP marker.
 //!
+//! **The delegated token keys** (`delegated_keys`) are not copied either: their certificates
+//! name the source's issuer and the tenant `default`, so the target could not trust one, and
+//! no token of the source verifies there anyway. But the source's audit records name each
+//! certificate by its digest only. So the rows go to a file the operator names
+//! ([`TenantImport::delegated_keys_out`]), to be kept with the audit log, and a source that has
+//! such rows is refused without one (`delegated_keys`).
+//!
 //! **One transaction** on the target: the checks of the target, the copy, then, read back in
 //! the same transaction, each copied table's digest, the tenant chain's signed verify, the
 //! triggers, and the source unchanged; then the marker, and the commit (a dry run rolls back).
@@ -106,6 +113,9 @@ pub mod codes {
     pub const JWKS_INVALID: &str = "jwks_invalid";
     /// The operator name is not allowed.
     pub const OPERATOR_INVALID: &str = "operator_invalid";
+    /// The source holds delegated token keys, and no file to write their rows to is named or
+    /// it cannot be made.
+    pub const DELEGATED_KEYS: &str = "delegated_keys";
 }
 
 /// What `attenuo tenant import` is asked to do.
@@ -121,6 +131,11 @@ pub struct TenantImport {
     pub operator: String,
     /// Make every check and write nothing.
     pub dry_run: bool,
+    /// Where the rows of the source's delegated token keys go (module docs), one JSON object of
+    /// the row's columns in each line. The file must not exist, and is made only when the
+    /// source has such rows. It holds public keys and certificates, nothing secret. An import
+    /// that did not happen leaves none.
+    pub delegated_keys_out: Option<PathBuf>,
     /// The rows a table of the source may give.
     pub max_rows: u64,
     /// Now, as the marker records it and the time checks take it.
@@ -148,6 +163,7 @@ impl TenantImport {
             jwks,
             operator: operator.into(),
             dry_run: false,
+            delegated_keys_out: None,
             max_rows: DEFAULT_MAX_ROWS,
             at,
             held_kids: BTreeMap::new(),
@@ -416,7 +432,11 @@ const OTHER_TENANT_TABLES: &[&str] = &[
     "user_windows",
     "user_window_charges",
     "used_credentials",
+    DELEGATED_KEYS,
 ];
+
+/// The table of the delegated token keys.
+const DELEGATED_KEYS: &str = "delegated_keys";
 
 /// The source, read and checked, and what the copy writes.
 pub(crate) struct Prepared {
@@ -461,12 +481,103 @@ pub fn tenant_import(
     ask: &TenantImport,
 ) -> Result<TenantImportReport, TenantImportError> {
     let prepared = prepare(ask)?;
-    match target {
+    // Before the copy: once it is committed nobody may look at the source again.
+    let written = match &ask.delegated_keys_out {
+        Some(path) if !ask.dry_run => write_delegated_keys(&prepared.source, path)?,
+        _ => None,
+    };
+    let done = match target {
         TenantImportTarget::Sqlite(path) => crate::sqlite::tenant_import_into(path, prepared),
         TenantImportTarget::Postgres(config) => {
             crate::postgres::tenant_import_into(config, prepared)
         }
+    };
+    match (&done, written) {
+        // With a commit that may have happened the file stays.
+        (Ok(_) | Err(TenantImportError::NotConfirmed(_)), _) | (Err(_), None) => {}
+        (Err(_), Some(path)) => {
+            if let Err(error) = std::fs::remove_file(path) {
+                tracing::warn!(%error, "the file of the delegated token keys was not removed");
+            }
+        }
     }
+    done
+}
+
+/// Refuse a source that holds delegated token keys when `out` names no file for them.
+fn refuse_delegated_keys(source: &Source, out: Option<&Path>) -> Result<(), TenantImportError> {
+    let rows = source.count(spec(DELEGATED_KEYS))?;
+    if rows == 0 || out.is_some() {
+        return Ok(());
+    }
+    Err(TenantImportError::refused(
+        codes::DELEGATED_KEYS,
+        format!(
+            "the source holds {rows} rows of delegated token keys. They are not copied, because \
+             their certificates are for the source's issuer; its audit records name them by a \
+             digest only. Name a file to write them to (--delegated-keys-out), and keep it with \
+             the audit log"
+        ),
+    ))
+}
+
+/// Write the rows of the source's delegated token keys to the new file `path`, synced to disk:
+/// `path`, or `None` with no file made when there is no row.
+fn write_delegated_keys<'a>(
+    source: &Source,
+    path: &'a Path,
+) -> Result<Option<&'a Path>, TenantImportError> {
+    use std::io::Write as _;
+    let spec = spec(DELEGATED_KEYS);
+    if source.count(spec)? == 0 {
+        return Ok(None);
+    }
+    let failed = |e: std::io::Error| {
+        TenantImportError::refused(
+            codes::DELEGATED_KEYS,
+            format!(
+                "the file for the delegated token keys, {}, cannot be written: {e}",
+                path.display()
+            ),
+        )
+    };
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(failed)?;
+    let mut out = std::io::BufWriter::new(file);
+    let write = |out: &mut std::io::BufWriter<std::fs::File>| -> Result<(), TenantImportError> {
+        let mut fault = None;
+        source.rows(spec, |values| {
+            if fault.is_none() {
+                fault = writeln!(out, "{}", row_json(spec, values)).err();
+            }
+            Ok(())
+        })?;
+        fault.map_or(Ok(()), Err).map_err(failed)?;
+        out.flush().map_err(failed)?;
+        out.get_ref().sync_all().map_err(failed)
+    };
+    let done = write(&mut out);
+    drop(out);
+    if done.is_err() {
+        // It is this call's own file.
+        let _ = std::fs::remove_file(path);
+    }
+    done.map(|()| Some(path))
+}
+
+/// A row of `spec` as a JSON object of its columns, the texts as stored.
+fn row_json(spec: &TableSpec, values: Vec<Value>) -> serde_json::Value {
+    let columns = spec.columns.iter().map(|(c, _)| (*c).to_owned());
+    let values = values.into_iter().map(|v| match v {
+        Value::Null => serde_json::Value::Null,
+        Value::Int(n) => n.into(),
+        Value::Text(t) => t.into(),
+        Value::Blob(b) => hex::encode(b).into(),
+    });
+    serde_json::Value::Object(columns.zip(values).collect())
 }
 
 /// The checks of the source, before the target is opened (module docs).
@@ -489,6 +600,7 @@ pub(crate) fn prepare(ask: &TenantImport) -> Result<Prepared, TenantImportError>
     refuse_too_large(&source, ask.max_rows)?;
     let import = read_chain(&source, ask.at)?;
     refuse_live(&source, ask.at)?;
+    refuse_delegated_keys(&source, ask.delegated_keys_out.as_deref())?;
     // The keys that signed what is retained; each must be given.
     let signed: BTreeSet<String> = source
         .checkpoints
@@ -659,7 +771,8 @@ fn refuse_tenants(source: &Source) -> Result<(), TenantImportError> {
 
 /// Refuse a table of the source with more rows than `max` (`too_large`).
 fn refuse_too_large(source: &Source, max: u64) -> Result<(), TenantImportError> {
-    for spec in copied().iter().map(|c| c.spec).chain([&AUDIT]) {
+    let written = [&AUDIT, spec(DELEGATED_KEYS)];
+    for spec in copied().iter().map(|c| c.spec).chain(written) {
         let n = source.count(spec)?;
         if n > max {
             return Err(TenantImportError::refused(

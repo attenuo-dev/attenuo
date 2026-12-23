@@ -1280,6 +1280,97 @@ fn a_source_with_encryption_keys_is_refused() {
     }
 }
 
+/// A source with delegated token keys is refused without a file to write their rows to. With
+/// one, every row is in it as stored, the withdrawn ones too, and the target has none; an
+/// import that does not happen leaves no file, and a file that is there is not written over.
+#[test]
+fn the_delegated_keys_of_a_source_go_to_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Keys::new();
+    let src_key = issuer();
+    let source = single(dir.path(), "single.db", &src_key);
+    let row = |kid: &str, tenant: &str, withdrawn: &str| {
+        format!(
+            "INSERT INTO delegated_keys (tenant, kid, node, certified_by, not_before, \
+             not_after, verify_until, certificate, created_at, withdrawn_at) \
+             VALUES ('{tenant}', '{kid}', 'single', 'authority', 1, 2, 3, \
+             '{{\"kid\": \"{kid}\"}}', '2026-01-01T00:00:00Z', {withdrawn});"
+        )
+    };
+    let rows = row("k1", "default", "NULL") + &row("k2", "default", "'2026-01-02T00:00:00Z'");
+    let holds = crate::import_chains::changed(&source, "holds.db", &rows);
+    let foreign = crate::import_chains::changed(&source, "foreign.db", &row("k1", "acme", "NULL"));
+    let out = dir.path().join("keys.jsonl");
+    let with_file = |ask: TenantImport| TenantImport {
+        delegated_keys_out: Some(out.clone()),
+        ..ask
+    };
+    for side in sides(
+        "the_delegated_keys_of_a_source_go_to_a_file",
+        dir.path(),
+        &k,
+    ) {
+        let before = side.state();
+        let import = |ask: &TenantImport| tenant_import(side.target(), ask);
+        let plain = ask("gamma", &holds, &[&src_key]);
+        let why = refused_clean(
+            &side,
+            &before,
+            &holds,
+            import(&plain),
+            codes::DELEGATED_KEYS,
+        );
+        assert!(
+            why.contains("2 rows") && why.contains("--delegated-keys-out"),
+            "{why}"
+        );
+        let other = with_file(ask("gamma", &foreign, &[&src_key]));
+        refused_clean(
+            &side,
+            &before,
+            &foreign,
+            import(&other),
+            codes::SOURCE_HAS_TENANTS,
+        );
+        // A dry run and a refusal of the target leave no file.
+        let dry = with_file(TenantImport {
+            dry_run: true,
+            ..plain.clone()
+        });
+        import(&dry).unwrap();
+        let taken = with_file(ask("acme", &holds, &[&src_key]));
+        assert!(import(&taken).is_err());
+        assert!(!out.exists());
+        // Somebody's file is left alone.
+        std::fs::write(&out, "mine").unwrap();
+        let ask = with_file(plain);
+        refused_clean(&side, &before, &holds, import(&ask), codes::DELEGATED_KEYS);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "mine");
+        std::fs::remove_file(&out).unwrap();
+
+        import(&ask).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            lines,
+            [("k1", None), ("k2", Some("2026-01-02T00:00:00Z"))].map(|(kid, withdrawn)| json!({
+                "tenant": "default", "kid": kid, "node": "single", "epoch": null,
+                "certified_by": "authority", "not_before": 1, "not_after": 2,
+                "verify_until": 3, "certificate": format!("{{\"kid\": \"{kid}\"}}"),
+                "created_at": "2026-01-01T00:00:00Z", "withdrawn_at": withdrawn,
+            }))
+        );
+        assert_eq!(
+            side.int("SELECT count(*) FROM delegated_keys WHERE tenant = 'gamma'"),
+            0
+        );
+        std::fs::remove_file(&out).unwrap();
+    }
+}
+
 /// The keys given must name every key that signed a retained checkpoint or anchor, and hold
 /// public keys only; the chain must verify under them.
 #[test]

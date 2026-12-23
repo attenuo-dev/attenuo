@@ -302,6 +302,10 @@ pub(crate) enum TenantCmd {
         /// Make every check and the copy, then roll it back. Changes nothing.
         #[arg(long)]
         dry_run: bool,
+        /// A new file for the rows of the source's delegated token keys, which are not copied.
+        /// A source that holds such rows is refused without it.
+        #[arg(long, value_name = "PATH")]
+        delegated_keys_out: Option<std::path::PathBuf>,
         /// Rows per insert statement.
         #[arg(long, value_name = "N", default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=10_000))]
         batch_rows: u64,
