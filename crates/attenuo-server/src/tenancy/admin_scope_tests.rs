@@ -18,6 +18,8 @@ use crate::operators::AdminRole;
 use crate::state::AppState;
 use crate::tenant::TenantState;
 
+mod opened_reads_tests;
+
 const PUBLIC: &str = "https://attenuo.example";
 
 const ROLES: [&str; 3] = ["viewer", "operator", "admin"];
@@ -3557,12 +3559,36 @@ async fn a_tenants_export_names_its_chain_and_the_defaults_does_not() {
     assert!(!first_line.contains("\"chain\""), "{first_line}");
 }
 
+/// From here on the records of `tenants` are sealed on the server of [`enabled_server`], under
+/// test keys, with no record of the keys themselves.
+fn seal_records(
+    f: &Fixture,
+    state: &AppState,
+    tenants: &[attenuo_core::TenantId],
+) -> Arc<attenuo_audit::record_seal::testing::TestRecordSealing> {
+    let db = std::fs::canonicalize(f._tmp.path().join("store/audit.db")).unwrap();
+    attenuo_audit::read_as_sealed_build_for_tests(&db.to_string_lossy());
+    let log = (**state.unscoped_audit()).as_any();
+    let log: &attenuo_audit::SqliteAudit = log.downcast_ref().unwrap();
+    let gate = "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'";
+    log.with_connection(|c| Ok(c.execute_batch(gate)?)).unwrap();
+    let rows = (**state.unscoped_leases()).as_any();
+    let rows: &attenuo_audit::SqliteLeaseStore = rows.downcast_ref().unwrap();
+    let none = std::sync::Weak::<attenuo_audit::SqliteAudit>::new();
+    let sealing = attenuo_audit::record_seal::testing::TestRecordSealing::new(tenants, rows, none);
+    for t in tenants {
+        let skip = &sealing.sealer(t).skip_records;
+        skip.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    log.set_record_sealing(sealing.clone()).unwrap();
+    sealing
+}
+
 /// The export of a chain is in format v4 when its range holds an entry stored sealed: the
 /// default tenant's with no `chain` member still, another tenant's with it. The range decides,
 /// not the filter, and a range with none stays as it was.
 #[tokio::test]
 async fn an_exports_format_says_whether_its_range_is_sealed() {
-    use attenuo_audit::record_seal::testing::TestRecordSealing;
     use attenuo_audit::{EXPORT_FORMAT, EXPORT_FORMAT_V3, EXPORT_FORMAT_V4};
 
     let f = Fixture::new();
@@ -3593,21 +3619,7 @@ async fn an_exports_format_says_whether_its_range_is_sealed() {
     let heads = [false, true].map(|alphas| append(alphas).seq);
 
     // From here on the records of both are sealed.
-    let db = std::fs::canonicalize(f._tmp.path().join("store/audit.db")).unwrap();
-    attenuo_audit::read_as_sealed_build_for_tests(&db.to_string_lossy());
-    let own: &attenuo_audit::SqliteAudit = (**log).as_any().downcast_ref().unwrap();
-    let gate = "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'";
-    own.with_connection(|c| Ok(c.execute_batch(gate)?)).unwrap();
-    let rows = (**state.unscoped_leases()).as_any();
-    let rows: &attenuo_audit::SqliteLeaseStore = rows.downcast_ref().unwrap();
-    let tenants = [default, alpha.clone()];
-    let none = std::sync::Weak::<attenuo_audit::SqliteAudit>::new();
-    let sealing = TestRecordSealing::new(&tenants, rows, none);
-    for t in &tenants {
-        let skip = &sealing.sealer(t).skip_records;
-        skip.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-    own.set_record_sealing(sealing).unwrap();
+    seal_records(&f, &state, &[default, alpha.clone()]);
     for (alphas, head) in [false, true].into_iter().zip(heads) {
         let e = append(alphas);
         assert!(e.is_sealed() && e.seq == head + 1);

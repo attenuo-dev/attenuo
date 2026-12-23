@@ -1,0 +1,96 @@
+//! The admin reads that open sealed records (ADR-0040 section 8) on Postgres, each with a pool of
+//! one connection: a key service may take seconds, so no connection is held while a key is asked
+//! for. The answers themselves, on each chain, are checked on SQLite
+//! (`tenancy/admin_scope_tests/opened_reads_tests.rs`).
+
+use std::sync::Mutex;
+
+use attenuo_audit::AuditEntry;
+use attenuo_core::DecisionRecord;
+
+use super::*;
+use common::sealed;
+
+/// A node on a store with one connection, whose records are sealed from here on.
+struct Bed {
+    node: Node,
+    state: Arc<AppState>,
+    keys: sealed::Keys,
+    db: Db,
+}
+
+const SERVING: attenuo_audit::FenceScope = attenuo_audit::FenceScope::Serving;
+
+impl Bed {
+    async fn new(test: &str) -> Option<Self> {
+        let mut db = Db::new(test).await?;
+        db.config.pool_size = 1;
+        db.config.checkout_timeout = Duration::from_secs(2);
+        db.admin.execute_batch(sealed::RAISE_GATE).unwrap();
+        attenuo_audit::read_as_sealed_build_for_tests(&db.config.schema);
+        let node = db.node("a").await;
+        node.tick().await;
+        assert!(node.ready().await.is_some());
+        let state = node.state.clone().unwrap();
+        let keys = SERVING.run(|| sealed::seal(&state));
+        Some(Self {
+            node,
+            state,
+            keys,
+            db,
+        })
+    }
+
+    fn append(&self, mut record: DecisionRecord) -> AuditEntry {
+        record.at = self.state.now();
+        let e = SERVING.run(|| self.state.unscoped_audit().append(record).unwrap());
+        assert!(e.is_sealed());
+        e
+    }
+
+    fn sealer(&self) -> &Arc<attenuo_audit::record_seal::testing::TestRecordSealer> {
+        let default = attenuo_core::TenantId::default_tenant();
+        self.keys.sealing.sealer(&default)
+    }
+
+    /// When the next record was opened, the one connection is asked for. What came of it.
+    fn when_opened(&self) -> Arc<Mutex<Option<Result<(), String>>>> {
+        let got = Arc::new(Mutex::new(None));
+        let (tell, log) = (got.clone(), self.state.unscoped_audit().clone());
+        self.sealer().after_open(move || {
+            let head = SERVING.run(|| log.head());
+            *tell.lock().unwrap() = Some(head.map(drop).map_err(|e| e.to_string()));
+        });
+        got
+    }
+}
+
+/// An opened copy over more than one page: each page is read and the connection given back
+/// before its records are opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_opened_export_holds_no_connection_while_it_opens() {
+    let Some(b) = Bed::new("an_opened_export_holds_no_connection_while_it_opens").await else {
+        return;
+    };
+    let first = b.append(a_tenant_record()).seq;
+    (0..600).for_each(|_| drop(b.append(a_tenant_record())));
+    let while_open = b.when_opened();
+    let path = format!(
+        "/admin/audit/export?open=true&from={first}&to={}",
+        first + 600
+    );
+    let request = b.node.client.get(b.node.main.url(&path)).bearer_auth(ADMIN);
+    let r = request.send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let text = r.text().await.unwrap();
+    assert_eq!(while_open.lock().unwrap().take(), Some(Ok(())));
+    let last = text.lines().last().unwrap();
+    let end = attenuo_audit::OpenedEnd::parse(last).unwrap_or_else(|| panic!("{last}"));
+    assert_eq!((end.entries, end.opened, end.unopened), (601, 601, 0));
+    for (line, seq) in text.lines().skip(1).zip(first..=first + 600) {
+        let line: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(line["seq"], seq);
+        assert_eq!(line["record"]["originating_subject"], "alice");
+    }
+    drop(b.db);
+}

@@ -6,6 +6,7 @@ pub mod authzen;
 pub mod dev_root;
 pub mod extract;
 pub mod keys;
+pub(crate) mod opened_export;
 pub mod ops;
 pub mod page;
 pub mod platform_chain;

@@ -2141,6 +2141,58 @@ pub struct ExportQuery {
     pub tool: Option<String>,
     /// Only records with this decision (`allow` or `deny`).
     pub decision: Option<String>,
+    /// `true`: an opened copy, with the records of sealed entries in the clear
+    /// (`routes::opened_export`).
+    pub open: Option<bool>,
+}
+
+/// What an export holds: the seqs `from..=to`, and of those the entries `filter` keeps.
+#[derive(Clone)]
+pub(super) struct ExportRange {
+    pub(super) from: u64,
+    pub(super) to: u64,
+    filter: attenuo_audit::RecordFilter,
+    /// Where the log was pruned through as the export began.
+    floor: Option<u64>,
+}
+
+impl ExportRange {
+    /// The next entries from `next` on, at most [`EXPORT_PAGE`] of them, in one short read; none
+    /// when there is no more.
+    ///
+    /// # Errors
+    ///
+    /// Why the export cannot go on: a fault of the store, or a prune that committed during the
+    /// export and hides the rows it covers. The body then ends with an error rather than ship a
+    /// file with a gap.
+    pub(super) async fn page(
+        &self,
+        state: &Arc<AppState>,
+        view: &ChainView,
+        next: u64,
+    ) -> Result<Vec<AuditEntry>, String> {
+        let want = usize::try_from(self.to - next + 1)
+            .unwrap_or(EXPORT_PAGE)
+            .min(EXPORT_PAGE);
+        let (to, filter) = (self.to, self.filter.clone());
+        let (mut entries, pruned) = view
+            .blocking(state, move |_, view| {
+                let entries = view.audit.range_filtered(next, to, &filter, want)?;
+                Ok::<_, AuditError>((entries, view.audit.pruned_through()?))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(b) = pruned.filter(|b| *b >= next && Some(*b) != self.floor) {
+            let why = format!(
+                "the log was pruned through seq {b} during the export; export again from seq {}",
+                b + 1
+            );
+            tracing::warn!("audit export ended early: {why}");
+            return Err(why);
+        }
+        entries.retain(|e| e.seq <= to);
+        Ok(entries)
+    }
 }
 
 /// Where a streaming export is.
@@ -2163,9 +2215,14 @@ enum ExportPhase {
 /// carries a `filter` member and the file cannot be verified (its chain has gaps); verify an
 /// unfiltered export.
 ///
+/// `open=true` gives an opened copy instead (`attenuo_audit::OPENED_FORMAT`): the records of
+/// sealed entries in the clear, no checkpoint and no anchor, and a last line that counts the
+/// entries. No verifier and no import takes it. See `routes::opened_export`.
+///
 /// # Errors
 ///
-/// 400 `invalid_request` when `from` is 0, `to` is smaller than `from`, a filter does not parse (as
+/// 400 `invalid_request` when `open` is neither `true` nor `false`, or is `true` on a chain with
+/// no keys; when `from` is 0, `to` is smaller than `from`, a filter does not parse (as
 /// for `GET /admin/audit`) or `kind` names more than one kind; 410 `audit_pruned` when `from` or
 /// `to` is at or below the boundary of a prune; and 500 `server_error` when the head
 /// cannot be read. A read failure once the stream has started ends the stream with an error
@@ -2197,6 +2254,10 @@ pub(crate) async fn audit_export_in(
             "invalid_request",
             "`from` must be at least 1",
         ));
+    }
+    let open = q.open == Some(true);
+    if open {
+        super::opened_export::refuse_without_keys(&tenant)?;
     }
     let (head, anchor, chain) = tenant
         .blocking(&state, move |_, tenant| {
@@ -2256,6 +2317,17 @@ pub(crate) async fn audit_export_in(
         decision: parsed.decision,
     };
     let exported_at = state.now().format(&Rfc3339).map_err(ApiError::internal)?;
+    let range = ExportRange {
+        from,
+        to,
+        filter: filter.clone(),
+        floor: header_anchor_floor,
+    };
+    if open {
+        let header = attenuo_audit::OpenedHeader::new(&chain, from, to, exported_at, filter);
+        let body = super::opened_export::body(state, tenant, range, header.line());
+        return Ok(ndjson(body));
+    }
     // From the first retained seq, the header carries the anchor that seq continues from.
     let header_anchor = anchor.filter(|a| from == a.through_seq + 1);
     // The format goes by the stored rows of the range, whatever the filter leaves of them. The
@@ -2265,16 +2337,15 @@ pub(crate) async fn audit_export_in(
         .await?;
     let header = attenuo_audit::ExportHeader::new_in(&chain, from, to, exported_at)
         .with_sealed(sealed)
-        .with_filter(filter.clone())
+        .with_filter(filter)
         .with_anchor(header_anchor);
     let line = attenuo_audit::header_line(&header);
 
-    let floor = header_anchor_floor;
     let first = stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(line)) });
     let rest = stream::unfold(
         (state, ExportPhase::Entries { next: from }),
         move |(state, phase)| {
-            let filter = filter.clone();
+            let range = range.clone();
             let tenant = tenant.clone();
             let header = header.clone();
             async move {
@@ -2284,38 +2355,12 @@ pub(crate) async fn audit_export_in(
                         Some((Ok(Bytes::new()), (state, ExportPhase::Checkpoints)))
                     }
                     ExportPhase::Entries { next } => {
-                        let want = usize::try_from(to - next + 1)
-                            .unwrap_or(EXPORT_PAGE)
-                            .min(EXPORT_PAGE);
-                        let f = filter.clone();
-                        let page = tenant
-                            .blocking(&state, move |_, tenant| {
-                                let entries = tenant.audit.range_filtered(next, to, &f, want)?;
-                                Ok::<_, AuditError>((entries, tenant.audit.pruned_through()?))
-                            })
-                            .await;
-                        // A prune that commits during the export hides the rows it covers
-                        // from the pages still to come: end the body with an error rather
-                        // than ship a file with a gap.
-                        let page = page
-                            .map_err(|e| e.to_string())
-                            .and_then(|(entries, pruned)| match pruned {
-                                Some(b) if b >= next && Some(b) != floor => {
-                                    let why = format!(
-                                        "the log was pruned through seq {b} during the export; \
-                                         export again from seq {}",
-                                        b + 1
-                                    );
-                                    tracing::warn!("audit export ended early: {why}");
-                                    Err(why)
-                                }
-                                _ => Ok(entries),
-                            })
-                            // Never a file whose header does not say what its lines are.
-                            .and_then(|entries| {
-                                header.admits(&entries).map_err(|e| e.to_string())?;
-                                Ok(entries)
-                            });
+                        let page = range.page(&state, &tenant, next).await;
+                        // Never a file whose header does not say what its lines are.
+                        let page = page.and_then(|entries| {
+                            header.admits(&entries).map_err(|e| e.to_string())?;
+                            Ok(entries)
+                        });
                         match page {
                             Err(e) => {
                                 Some((Err(std::io::Error::other(e)), (state, ExportPhase::Done)))
@@ -2326,7 +2371,7 @@ pub(crate) async fn audit_export_in(
                             Ok(entries) => {
                                 let last = entries.last().map_or(next, |e| e.seq);
                                 let mut out = String::new();
-                                for e in entries.iter().filter(|e| e.seq <= to) {
+                                for e in &entries {
                                     out.push_str(&attenuo_audit::entry_line(e));
                                 }
                                 Some((
@@ -2356,6 +2401,11 @@ pub(crate) async fn audit_export_in(
         },
     );
     let body = axum::body::Body::from_stream(futures_util::StreamExt::chain(first, rest));
+    Ok(ndjson(body))
+}
+
+/// The answer whose body is an export.
+fn ndjson(body: axum::body::Body) -> Response {
     let mut resp = Response::new(body);
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -2363,7 +2413,7 @@ pub(crate) async fn audit_export_in(
     );
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(resp)
+    resp
 }
 
 /// `POST /admin/policies/reload`: re-read `policy.policies_path` and swap the policy set if it

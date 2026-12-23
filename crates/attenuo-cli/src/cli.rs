@@ -1775,6 +1775,14 @@ pub(crate) enum AuditCmd {
         /// --file`.
         #[arg(long)]
         platform: bool,
+        /// Take an opened copy: the records of sealed entries in the clear, for a person or a
+        /// program to read. It is no evidence: `audit verify --file` and the imports refuse
+        /// it. JSON Lines only. The file of `--out` is readable by its owner only (mode 0600).
+        /// Exits 1 when an entry could not be opened (the copy has its envelope), and when the
+        /// copy was cut short (then no file is written). A log whose records are not sealed has
+        /// nothing to open, and the server refuses.
+        #[arg(long)]
+        open: bool,
     },
 }
 

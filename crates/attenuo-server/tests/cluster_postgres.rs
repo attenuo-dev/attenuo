@@ -12,6 +12,8 @@
 
 mod common;
 mod fake_vault;
+#[path = "cluster_postgres/opened_reads.rs"]
+mod opened_reads;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
