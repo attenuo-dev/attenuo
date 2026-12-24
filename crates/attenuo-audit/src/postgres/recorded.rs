@@ -962,6 +962,7 @@ impl ChangeUnit for PgUnit<'_> {
             return Err(ChangeFailed {
                 error: unusable(&why),
                 applied: false,
+                not_replicated: false,
             });
         }
         if st.conn.is_none() {
@@ -978,6 +979,7 @@ impl ChangeUnit for PgUnit<'_> {
                     epoch: store.leader_fence().held_epoch(),
                 },
                 applied: false,
+                not_replicated: false,
             });
         }
         let inner = &self.audit.inner;
@@ -1012,6 +1014,7 @@ impl ChangeUnit for PgUnit<'_> {
                     .map_err(|error| ChangeFailed {
                         error,
                         applied: true,
+                        not_replicated: false,
                     });
             }
             Ok(Err(e)) => e,
@@ -1025,11 +1028,13 @@ impl ChangeUnit for PgUnit<'_> {
                 ChangeFailed {
                     error,
                     applied: false,
+                    not_replicated: false,
                 }
             } else {
                 ChangeFailed {
                     error: AuditError::OutcomeUnknown { found: false },
                     applied: true,
+                    not_replicated: super::is_not_replicated(&error),
                 }
             });
         };
@@ -1064,6 +1069,7 @@ impl ChangeUnit for PgUnit<'_> {
         Err(ChangeFailed {
             error: chain_engine::uncertain_error(outcome, &error),
             applied,
+            not_replicated: super::is_not_replicated(&error),
         })
     }
 
@@ -1075,6 +1081,7 @@ impl ChangeUnit for PgUnit<'_> {
         ChangeFailed {
             error,
             applied: false,
+            not_replicated: false,
         }
     }
 }

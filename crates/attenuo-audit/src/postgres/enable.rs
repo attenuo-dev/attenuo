@@ -473,10 +473,12 @@ impl AuditTenancy for PostgresAudit {
 /// # Errors
 ///
 /// [`EnableCommandError::Refused`], with nothing written: `schema_not_current`, `not_owner`
-/// (the login does not have the rights of the role that owns the tables), `in_use` (a node's lease is
-/// in the future by the database's clock, or another session holds the migration's lock),
-/// `session_moved`, `import_pending`, `tenant_rows`, `prune_unfinished`, `chain_broken`, and the refusals of
-/// [`judge`](crate::enable::judge), and `operator_invalid`;
+/// (the login does not have the rights of the role that owns the tables), `in_use` (a node's
+/// lease is in the future by the database's clock, or another session holds the migration's
+/// lock, or still holds the cluster's digests in force or its lease row when the wait for them
+/// times out), `session_moved`, `import_pending`, `tenant_rows`, `prune_unfinished`,
+/// `chain_broken`, and the refusals of [`judge`](crate::enable::judge), and
+/// `operator_invalid`;
 /// [`EnableCommandError::NotConfirmed`] when the commit's outcome is not known;
 /// [`EnableCommandError::Failed`] for a config this crate refuses, a connection that fails,
 /// and any other error of the database.
@@ -512,10 +514,15 @@ fn enable_with(
 ) -> Result<EnableReport, EnableCommandError> {
     // A pooler in transaction mode can also answer that a statement the connection prepared is
     // not there. An error of the commit is never mapped: it is `NotConfirmed`.
-    enable_on_one_session(config, ask, between).map_err(|e| match e {
+    enable_on_one_session(config, ask, between).map_err(or_moved)
+}
+
+/// `e`, or `session_moved` when it is a pooler's sign, whichever statement it came from.
+fn or_moved(e: EnableCommandError) -> EnableCommandError {
+    match e {
         EnableCommandError::Failed(e) if pooler_sign(&e) => session_moved(),
         e => e,
-    })
+    }
 }
 
 /// [`enable_with`], with a pooler's own errors left as the database's.
@@ -538,7 +545,7 @@ fn enable_on_one_session(
         lock: if ask.dry_run {
             ""
         } else {
-            " LOCK TABLE cluster_in_force IN SHARE MODE;"
+            "LOCK TABLE cluster_in_force IN SHARE MODE"
         },
         between,
     };
@@ -564,7 +571,8 @@ pub(super) struct OneSession<'a> {
     pub(super) budget: std::time::Duration,
     /// The transaction writes nothing.
     pub(super) read_only: bool,
-    /// Table locks taken before the transaction's snapshot.
+    /// The statement that takes the transaction's table lock, before its snapshot; empty for
+    /// none. A wait for the lock that times out is `in_use`.
     pub(super) lock: &'a str,
     /// Run after the checks made before the transaction ([`enable_tenancy_between_for_tests`]).
     pub(super) between: Option<&'a str>,
@@ -576,7 +584,8 @@ pub(super) struct OneSession<'a> {
 ///
 /// # Errors
 ///
-/// `in_use` when another session holds the lock, `not_owner`, `schema_not_current`,
+/// `in_use` when another session holds the migration's lock, or still holds the table lock when
+/// the wait for it times out, `not_owner`, `schema_not_current`,
 /// `session_moved`, an error of the database, and what `body` answers.
 pub(super) fn on_one_session<T, E: From<EnableCommandError> + From<AuditError>>(
     config: &PostgresConfig,
@@ -632,21 +641,23 @@ pub(super) fn on_one_session<T, E: From<EnableCommandError> + From<AuditError>>(
         let begin = format!(
             "{mode} SET LOCAL search_path TO {}; SET LOCAL client_min_messages = warning; \
              SET LOCAL synchronous_commit = on; SET LOCAL statement_timeout = {millis}; \
-             SET LOCAL idle_in_transaction_session_timeout = {millis};{whole}{}{}",
+             SET LOCAL idle_in_transaction_session_timeout = {millis};{whole}{}",
             config.schema,
-            Scope::Platform.settings_sql()?,
-            how.lock
+            Scope::Platform.settings_sql()?
         );
         tx.batch(&begin)?;
         tx.open = true;
-        let held = tx
-            .query_one(HOLDS_LOCK, &[&migrate])
-            .and_then(|r| get::<bool>(&r, 0));
-        let out = match held {
-            Ok(true) => body(&mut tx),
-            Ok(false) => Err(session_moved().into()),
-            Err(e) => Err(e.into()),
-        };
+        // A failure of any of these leaves the transaction to be rolled back below.
+        let out = (|| -> Result<T, E> {
+            if !how.lock.is_empty() {
+                // A statement of its own, so that its timeout is the wait for this lock.
+                tx.batch(how.lock).map_err(still_held)?;
+            }
+            if !get::<bool>(&tx.query_one(HOLDS_LOCK, &[&migrate])?, 0)? {
+                return Err(session_moved().into());
+            }
+            body(&mut tx)
+        })();
         if tx.open {
             end(&mut tx);
         }
@@ -731,6 +742,21 @@ fn locked_out() -> EnableCommandError {
          lock of an earlier run of this one (make the pooler close its server connections, for \
          PgBouncer with `RECONNECT`, and connect directly)",
     )
+}
+
+/// What an operator reads when the wait for the lock on the cluster's digests in force or on its
+/// lease ended with the lock still held ([`super::waited_out`]).
+const STILL_HELD: &str =
+    "another session still holds the cluster's digests or its lease: stop every node first, then \
+     run the command again; nothing was changed";
+
+/// `e`, the failure of a statement that waits for one lock: `in_use` when the wait timed out.
+fn still_held(e: AuditError) -> EnableCommandError {
+    if super::waited_out(&e) {
+        EnableCommandError::refused(REFUSED_IN_USE, STILL_HELD)
+    } else {
+        e.into()
+    }
 }
 
 /// The advisory lock id the migration and this command hold, for a test that holds it.
@@ -820,21 +846,25 @@ fn not_current(found: Option<u32>) -> EnableCommandError {
 }
 
 /// Refuse while a node leads (`in_use`). With `lock`, the lease's row stays locked to the end of
-/// the transaction, so no node takes the lease meanwhile. A row another session keeps locked
-/// past `lock_timeout`, or changed since this transaction began, is a node taking over.
+/// the transaction, so no node takes the lease meanwhile. A row that another session still holds
+/// when the wait for it times out, or changed since this transaction began, is `in_use` too.
 pub(super) fn no_node_leads(tx: &mut Tx<'_>, lock: bool) -> Result<(), EnableCommandError> {
     let lease = if lock {
         "SELECT lease_until > now() FROM cluster_lease WHERE id = 1 FOR UPDATE"
     } else {
         "SELECT lease_until > now() FROM cluster_lease WHERE id = 1"
     };
-    let row = match tx
-        .query_one(lease, &[])
-        .map_err(super::busy_if_lock_timeout)
-    {
+    let row = match tx.query_one(lease, &[]) {
         Ok(row) => row,
-        Err(AuditError::Overloaded(_)) => return Err(in_use()),
+        // A node that changed the lease since this transaction began is taking over.
         Err(e) if super::retryable(&e) => return Err(in_use()),
+        Err(e) if lock || super::lock_not_granted(&e) => return Err(still_held(e)),
+        // A dry run's plain read waits for no row, only for a lock on the whole table. The
+        // lock's own timeout above ends that wait: `lock_timeout` is the config's (5 s by
+        // default), while a statement here has the command's budget (60 s, or `io_timeout` when
+        // that is longer). With a `lock_timeout` as long as the budget the client's own deadline,
+        // begun earlier, ends it. That, and a statement that is cancelled, do not say what the
+        // statement waited for: they stay errors.
         Err(e) => return Err(e.into()),
     };
     if get::<bool>(&row, 0)? {
@@ -1023,7 +1053,30 @@ fn default_chain_verifies(
 
 #[cfg(test)]
 mod tests {
-    use super::path_is;
+    use super::super::pool::{db_error, ServerError};
+    use super::{or_moved, path_is, still_held};
+
+    /// Of a statement that waits for one lock, a wait that timed out is `in_use`, a pooler's sign
+    /// is `session_moved`, and any other error stays the database's.
+    #[test]
+    fn an_error_of_a_wait_for_a_lock_keeps_its_cause() {
+        for (sqlstate, code) in [
+            ("55P03", Some("in_use")),
+            ("57014", Some("in_use")),
+            ("26000", Some("session_moved")),
+            ("42P05", Some("session_moved")),
+            ("42P01", None),
+        ] {
+            let e = or_moved(still_held(db_error(ServerError::for_tests(
+                "ERROR", sqlstate, "m",
+            ))));
+            let found = match &e {
+                super::EnableCommandError::Refused { code, .. } => Some(*code),
+                _ => None,
+            };
+            assert_eq!(found, code, "{sqlstate}: {e}");
+        }
+    }
 
     #[test]
     fn a_search_path_is_the_schema_alone() {
