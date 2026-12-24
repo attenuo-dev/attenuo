@@ -1718,9 +1718,11 @@ async fn a_sealed_prune_record_makes_nothing_more_old_enough_opened_or_not() {
     let [withdrawn, refused, unavailable] = key_faults();
     for (fault, asked) in [
         (None, 2),
-        (Some(withdrawn), 2),
+        // Both are sealed under the same key: once it was refused, it is not asked for again in
+        // the same run.
+        (Some(withdrawn), 1),
+        // This says nothing of the key, so the next record is tried.
         (Some(refused), 2),
-        // Not asked for again in the same run.
         (Some(unavailable), 1),
     ] {
         let before = sealer.opened();

@@ -116,8 +116,9 @@ impl OpenedHeader {
     }
 }
 
-/// Why a sealed entry of an opened copy has its envelope as `record`. Keys that cannot be had
-/// for now are no such reason: a copy that needs them is not finished.
+/// Why a sealed entry is shown unopened, in an opened copy, an admin view and the line of a SIEM
+/// sink. Keys that cannot be had for now are no such reason: a copy that needs them is not
+/// finished, and a sink waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unopened {
     /// The key it is sealed under was withdrawn.
@@ -127,7 +128,7 @@ pub enum Unopened {
 }
 
 impl Unopened {
-    /// The value of the member `unopened`.
+    /// The value as the file, the line, the metric and the log write it.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::KeyWithdrawn => "key_withdrawn",

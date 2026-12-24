@@ -22,7 +22,7 @@
 //! on such a line only. The hashes of the line cover the envelope, so a receiver can check
 //! them against the envelope and not against an opened record.
 
-use attenuo_audit::AuditEntry;
+use attenuo_audit::{AuditEntry, Unopened};
 use attenuo_core::{
     AccessInfo, ApprovalInfo, CeilingInfo, DecisionRecord, EncryptionInfo, RecordLabels,
     ResultInfo, SearchInfo, SingleWriterInfo, TenancyInfo,
@@ -62,26 +62,6 @@ pub const DEFAULT_SPLUNK_SOURCE: &str = "attenuo";
 /// HEC `sourcetype` when `splunk_sourcetype` is unset.
 pub const DEFAULT_SPLUNK_SOURCETYPE: &str = "attenuo:audit";
 
-/// Why the line of a sealed entry holds its envelope where its opened record should be
-/// (`stream.unopened`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Unopened {
-    /// The key was refused, disabled or destroyed.
-    KeyWithdrawn,
-    /// The entry does not open under the keys of its chain.
-    NotOpened,
-}
-
-impl Unopened {
-    /// The value as the line, the metric and the log write it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::KeyWithdrawn => "key_withdrawn",
-            Self::NotOpened => "not_opened",
-        }
-    }
-}
-
 /// What a line shows of a sealed entry. An entry in the clear is not looked at with it.
 #[derive(Clone, Copy)]
 pub enum SealedAs<'a> {
@@ -91,7 +71,8 @@ pub enum SealedAs<'a> {
     Envelope,
     /// The envelope as `record`, and the record it holds beside it as `opened`.
     Both(&'a DecisionRecord),
-    /// The envelope as `record`, where the opened record was wanted and could not be had.
+    /// The envelope as `record`, where the opened record was wanted and could not be had
+    /// (`stream.unopened`).
     Unopened(Unopened),
 }
 

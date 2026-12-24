@@ -62,7 +62,7 @@ use std::time::{Duration, Instant};
 
 use attenuo_audit::{
     AuditEntry, AuditError, AuditExportCursors, ExportCursor, ExportProgress, ExportSinkSpec,
-    ExportStart, SealingFault, TenantAuditStore,
+    ExportStart, SealingFault, TenantAuditStore, Unopened,
 };
 use attenuo_core::{Clock, DecisionRecord, RecordKind, TenantId};
 use serde::Serialize;
@@ -75,7 +75,7 @@ use crate::refused_keys::RefusedKeys;
 use crate::sink::{Backoff, Jitter};
 use config::{ExportContent, ExportFormat, ExportSinkConfig, StartAt};
 use http::{Batch, Transport, TransportParts};
-use wire::{Blind, HecFields, SealedAs, StreamInfo, Unopened};
+use wire::{Blind, HecFields, SealedAs, StreamInfo};
 
 /// Most bytes of a CA or client certificate file.
 const MAX_PEM_BYTES: u64 = 1024 * 1024;

@@ -1224,6 +1224,10 @@ impl SealedParts {
 /// [`REASON_KEY_UNAVAILABLE`](attenuo_audit::value_seal::REASON_KEY_UNAVAILABLE), and a
 /// `subject`, an `agent`, a `budget` and `user_windows` may be null although there is one.
 ///
+/// An issuance record whose own key was withdrawn, or that does not open, leaves only its hop's
+/// `agent` null. `agents_unopened` then lists it as `{lease_id, unopened}`, with `unopened` as in
+/// an opened copy: `key_withdrawn` or `not_opened`. The member is absent when there is none.
+///
 /// # Errors
 ///
 /// 404 `not_found` when the registry has no such lease, and 500 `server_error` when the lease store
@@ -1296,16 +1300,28 @@ pub async fn lease_tree(
                 })?
                 .unwrap_or_default();
             // The clear header of a sealed record has the lease and the time. Its agents are
-            // tags there, so the record is opened for them.
+            // tags there, so the record is opened for them. One that does not open leaves out
+            // its own agent only: the tree says what a revocation reaches.
             let mut opener = Opener::new(&*tenant.stores.audit);
-            let agents: BTreeMap<&LeaseId, AgentId> = issued
-                .iter()
-                .filter_map(|(lease, e)| {
-                    let opened = sealed.read(|| opener.record(e)).transpose()?;
-                    let agent = opened.map(|mut r| r.agents.pop()).transpose()?;
-                    Some(agent.map(|a| (lease, a)))
-                })
-                .collect::<Result<_, AuditError>>()?;
+            let mut agents: BTreeMap<&LeaseId, AgentId> = BTreeMap::new();
+            let mut agents_unopened: Vec<Value> = Vec::new();
+            for (lease, e) in &issued {
+                match sealed.read(|| opener.open(e))? {
+                    Some(Ok(mut record)) => agents.extend(record.agents.pop().map(|a| (lease, a))),
+                    Some(Err(why)) => {
+                        agents_unopened.push(json!({"lease_id": lease, "unopened": why.as_str()}));
+                    }
+                    None => {}
+                }
+            }
+            if let Some(first) = agents_unopened.first() {
+                tracing::warn!(
+                    leases = agents_unopened.len(),
+                    %first,
+                    "a lease tree is shown without agents: the records that issued the leases \
+                     do not open"
+                );
+            }
             let node = |n: &LeaseNode| {
                 let issuance = issued.get(&n.id);
                 let held = tenant.pipeline.quarantine().lease_held(&n.id, now);
@@ -1335,6 +1351,9 @@ pub async fn lease_tree(
             });
             if sealed.keys_unavailable {
                 answer["keys_unavailable"] = json!(true);
+            }
+            if !agents_unopened.is_empty() {
+                answer["agents_unopened"] = json!(agents_unopened);
             }
             Ok(Json(answer))
         })
@@ -2283,7 +2302,8 @@ enum ExportPhase {
 /// # Errors
 ///
 /// 400 `invalid_request` when `open` is neither `true` nor `false`, or is `true` on a chain with
-/// no keys; when `from` is 0, `to` is smaller than `from`, a filter does not parse (as
+/// no keys; 503 `overloaded` when as many opened copies are being written as may be at once; 400
+/// `invalid_request` too when `from` is 0, `to` is smaller than `from`, a filter does not parse (as
 /// for `GET /admin/audit`) or `kind` names more than one kind; 410 `audit_pruned` when `from` or
 /// `to` is at or below the boundary of a prune; and 500 `server_error` when the head
 /// cannot be read. A read failure once the stream has started ends the stream with an error
@@ -2316,10 +2336,13 @@ pub(crate) async fn audit_export_in(
             "`from` must be at least 1",
         ));
     }
-    let open = q.open == Some(true);
-    if open {
+    let copy = if q.open == Some(true) {
         super::opened_export::refuse_without_keys(&tenant)?;
-    }
+        let of = tenant.tenant().map(|t| t.id());
+        Some(state.limits.start_opened_copy(of)?)
+    } else {
+        None
+    };
     let (head, anchor, chain) = tenant
         .blocking(&state, move |_, tenant| {
             Ok::<_, AuditError>((
@@ -2384,9 +2407,9 @@ pub(crate) async fn audit_export_in(
         filter: filter.clone(),
         floor: header_anchor_floor,
     };
-    if open {
+    if let Some(place) = copy {
         let header = attenuo_audit::OpenedHeader::new(&chain, from, to, exported_at, filter);
-        let body = super::opened_export::body(state, tenant, range, header.line());
+        let body = super::opened_export::body(state, tenant, range, header.line(), place);
         return Ok(ndjson(body));
     }
     // From the first retained seq, the header carries the anchor that seq continues from.

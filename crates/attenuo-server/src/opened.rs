@@ -5,29 +5,69 @@
 //! [`Opener`] asks the chain's own keys through [`AuditLog::open_entry`], which may ask a key
 //! service and wait for it. So nothing of the store may be held around a call: read the entries,
 //! let the read end, then open them. A clear entry needs no key and none is asked for.
+//!
+//! **How often a key is asked for.** Once a key cannot be had, none is asked for again. A key
+//! that was withdrawn is not asked for again for the other entries under it
+//! ([`RefusedKeys`]), while entries under other keys are still opened. An entry that does not
+//! open says nothing of its key, so it stops nothing.
+//!
+//! **How long.** An answer holds a thread while it opens, and each key may take as long as the
+//! ring lets a call take. So after [`MOST_TIME`] spent on opening, no further record is opened
+//! and the rest counts as unavailable. The keys that were had stay in the ring, so the same
+//! question asked again gets further.
+
+use std::time::{Duration, Instant};
 
 use attenuo_audit::{AuditEntry, AuditError, AuditLog, SealingFault, Unopened};
 use attenuo_core::DecisionRecord;
+
+use crate::refused_keys::RefusedKeys;
+
+/// The time one answer may spend on opening records, looked at before each one: with keys at
+/// hand a record takes well under a millisecond, so only a slow key service meets it.
+const MOST_TIME: Duration = Duration::from_secs(10);
 
 /// Opens the entries of one answer, in the order it is asked.
 pub(crate) struct Opener<'a> {
     audit: &'a dyn AuditLog,
     /// Why a key could not be had for now, once that was the answer.
     unavailable: Option<String>,
+    refused: RefusedKeys,
+    /// What the records opened so far took.
+    spent: Duration,
+    most: Duration,
 }
 
 impl<'a> Opener<'a> {
     /// For entries of `audit`, a handle of their own chain.
     pub(crate) fn new(audit: &'a dyn AuditLog) -> Self {
+        Self::resuming(audit, RefusedKeys::default())
+    }
+
+    /// For the next entries of an answer that is made in steps, with what
+    /// [`Self::into_refused`] of the step before gave. The time counts for each step anew.
+    pub(crate) fn resuming(audit: &'a dyn AuditLog, refused: RefusedKeys) -> Self {
         Self {
             audit,
             unavailable: None,
+            refused,
+            spent: Duration::ZERO,
+            most: MOST_TIME,
         }
     }
 
+    pub(crate) fn into_refused(self) -> RefusedKeys {
+        self.refused
+    }
+
+    /// Tests: with `most` in place of [`MOST_TIME`].
+    #[cfg(test)]
+    pub(crate) fn within(self, most: Duration) -> Self {
+        Self { most, ..self }
+    }
+
     /// The record of `entry`: its own when it is in the clear, the opened one when it is sealed.
-    /// Once a key could not be had, no key is asked for again: a service that is gone would keep
-    /// the caller waiting for each entry.
+    /// See the module on when no key is asked for.
     ///
     /// # Errors
     ///
@@ -38,19 +78,43 @@ impl<'a> Opener<'a> {
         if !entry.is_sealed() {
             return Ok(entry.record.clone());
         }
+        let started = Instant::now();
+        if self.refused.holds(entry, started) {
+            return Err(AuditError::Sealing {
+                kind: SealingFault::Withdrawn,
+                detail: "a key of this entry was refused for another one a moment ago".into(),
+            });
+        }
         if let Some(detail) = &self.unavailable {
             return Err(unavailable(detail.clone()));
+        }
+        if self.spent >= self.most {
+            let detail = "the keys of the entries before took too long".to_owned();
+            self.unavailable = Some(detail.clone());
+            return Err(unavailable(detail));
         }
         // Asked first: a log that gets its keys between the two answers for them, not for their
         // absence.
         let has_keys = self.audit.seals_records();
-        match self.audit.open_entry(entry) {
+        let opened = self.audit.open_entry(entry);
+        self.spent += started.elapsed();
+        match opened {
             Err(AuditError::Sealing { kind, detail })
                 if !has_keys
                     || !matches!(kind, SealingFault::Withdrawn | SealingFault::Refused) =>
             {
                 self.unavailable = Some(detail.clone());
                 Err(unavailable(detail))
+            }
+            Err(AuditError::Sealing {
+                kind: SealingFault::Withdrawn,
+                detail,
+            }) => {
+                self.refused.note(entry, Instant::now());
+                Err(AuditError::Sealing {
+                    kind: SealingFault::Withdrawn,
+                    detail,
+                })
             }
             other => other,
         }

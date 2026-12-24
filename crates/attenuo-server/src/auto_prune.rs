@@ -413,7 +413,7 @@ enum Says {
 /// run neither waits for the key nor fails: the entry is passed over as a prune record would be,
 /// and the answer is no later than its time. So whatever it is, nothing more is old enough than
 /// with the key.
-fn newest_entry_at(s: &AppState) -> Result<Option<OffsetDateTime>, AuditError> {
+pub(crate) fn newest_entry_at(s: &AppState) -> Result<Option<OffsetDateTime>, AuditError> {
     let log = s.unscoped_audit();
     let mut opener = Opener::new(&**log);
     let Some(mut e) = log.head()? else {

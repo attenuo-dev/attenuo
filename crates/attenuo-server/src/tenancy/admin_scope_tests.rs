@@ -3580,12 +3580,7 @@ fn seal_records_with(
         Arc<attenuo_audit::record_seal::testing::TestRecordSealing>,
     ) -> Arc<dyn attenuo_audit::record_seal::RecordSealing>,
 ) -> Arc<attenuo_audit::record_seal::testing::TestRecordSealing> {
-    let db = std::fs::canonicalize(f._tmp.path().join("store/audit.db")).unwrap();
-    attenuo_audit::read_as_sealed_build_for_tests(&db.to_string_lossy());
-    let log = (**state.unscoped_audit()).as_any();
-    let log: &attenuo_audit::SqliteAudit = log.downcast_ref().unwrap();
-    let gate = "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'";
-    log.with_connection(|c| Ok(c.execute_batch(gate)?)).unwrap();
+    let log = raise_gate(f, state);
     let rows = (**state.unscoped_leases()).as_any();
     let rows: &attenuo_audit::SqliteLeaseStore = rows.downcast_ref().unwrap();
     let none = std::sync::Weak::<attenuo_audit::SqliteAudit>::new();
@@ -3596,6 +3591,17 @@ fn seal_records_with(
     }
     log.set_record_sealing(sealing(keys.clone())).unwrap();
     keys
+}
+
+/// Let the store of the server of [`enabled_server`] hold sealed entries. Its audit log.
+fn raise_gate<'a>(f: &Fixture, state: &'a AppState) -> &'a attenuo_audit::SqliteAudit {
+    let db = std::fs::canonicalize(f._tmp.path().join("store/audit.db")).unwrap();
+    attenuo_audit::read_as_sealed_build_for_tests(&db.to_string_lossy());
+    let log = (**state.unscoped_audit()).as_any();
+    let log: &attenuo_audit::SqliteAudit = log.downcast_ref().unwrap();
+    let gate = "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'";
+    log.with_connection(|c| Ok(c.execute_batch(gate)?)).unwrap();
+    log
 }
 
 /// The export of a chain is in format v4 when its range holds an entry stored sealed: the
