@@ -1,5 +1,6 @@
 //! `docs/reference/http-api.md` lists every route the server mounts, on any of its listeners
-//! (main, `[admin] listen`, the `[admin_ui]` console, `[metrics]`), and no route it does not
+//! (main, `[admin] listen`, the `[admin_ui]` console, the identity provider's
+//! `[admin_ui.scim]`, `[metrics]`), and no route it does not
 //! mount.
 //!
 //! axum cannot list the routes of a built `Router`, so the routes are read from the sources,

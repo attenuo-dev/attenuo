@@ -83,10 +83,23 @@ pub(crate) fn held(state: &AppState, what: &str) -> impl Future<Output = ()> + S
     }
 }
 
-/// A server with TLS on both listeners, policies, key files and one agent, from a config file.
+/// A CA of a test, with its certificate.
+pub(crate) type Ca = (rcgen::Certificate, rcgen::Issuer<'static, rcgen::KeyPair>);
+
+pub(crate) fn new_ca() -> Ca {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let cert = params.self_signed(&key).unwrap();
+    (cert, rcgen::Issuer::new(params, key))
+}
+
+/// A server with TLS on its listeners, policies, key files and one agent, from a config file.
 struct Server {
     dir: tempfile::TempDir,
-    ca: (rcgen::Certificate, rcgen::Issuer<'static, rcgen::KeyPair>),
+    ca: Ca,
+    /// Which listeners have TLS: [`MAIN`], [`CONSOLE`] and [`SCIM`], in this order.
+    listeners: &'static [&'static str],
     admin: String,
     config: Config,
     state: Arc<AppState>,
@@ -94,24 +107,42 @@ struct Server {
 
 const MAIN: &str = "server";
 const CONSOLE: &str = "console";
+const SCIM: &str = "scim";
 
 impl Server {
+    /// With TLS on the main listener and the console's.
     fn start() -> Self {
         Self::start_with("")
     }
 
     /// [`start`](Self::start) with `more` at the end of the config file.
     fn start_with(more: &str) -> Self {
+        Self::build(&[MAIN, CONSOLE], more)
+    }
+
+    /// With the identity provider's listener (`[admin_ui.scim]`), and TLS on `listeners`.
+    fn start_with_scim(listeners: &'static [&'static str]) -> Self {
+        let secrets = tempfile::tempdir().unwrap();
+        let secret = secret_file(secrets.path());
+        Self::build(
+            listeners,
+            &format!(
+                "{}[admin_ui.scim]\nlisten = \"127.0.0.1:0\"\nname = \"idp\"\n\
+                 join_claim = \"oid\"\nunknown_accounts = \"refuse\"\n\
+                 [[admin_ui.scim.tokens]]\ntoken_sha256 = \"{}\"\n",
+                sign_in(&secret),
+                crate::operators::token_sha256_hex(&uuid::Uuid::new_v4().to_string()),
+            ),
+        )
+    }
+
+    fn build(listeners: &'static [&'static str], more: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name).display().to_string();
-        let key = rcgen::KeyPair::generate().unwrap();
-        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let cert = params.self_signed(&key).unwrap();
-        std::fs::write(at("ca.pem"), cert.pem()).unwrap();
+        let ca = new_ca();
+        std::fs::write(at("ca.pem"), ca.0.pem()).unwrap();
         std::fs::write(at("policies.cedar"), "").unwrap();
-        let ca = (cert, rcgen::Issuer::new(params, key));
-        for name in [MAIN, CONSOLE] {
+        for name in listeners {
             write_certificate(dir.path(), &ca, name);
         }
         let admin = uuid::Uuid::new_v4().simple().to_string();
@@ -128,19 +159,27 @@ impl Server {
         );
         std::fs::write(at("attenuo.toml"), text).unwrap();
         let mut config = Config::load(&dir.path().join("attenuo.toml")).unwrap();
-        let section = |name: &str| ServerTlsSection {
-            cert_pem_path: dir.path().join(format!("{name}.crt")),
-            key_pem_path: dir.path().join(format!("{name}.key")),
-            client_certificates: crate::config::ClientCertificates::Off,
+        let section = |name: &str| {
+            listeners.contains(&name).then(|| ServerTlsSection {
+                cert_pem_path: dir.path().join(format!("{name}.crt")),
+                key_pem_path: dir.path().join(format!("{name}.key")),
+                client_certificates: crate::config::ClientCertificates::Off,
+            })
         };
-        config.server.tls = Some(section(MAIN));
+        config.server.tls = section(MAIN);
         config.admin_ui.enabled = true;
         config.admin_ui.listen = "127.0.0.1:0".parse().unwrap();
-        config.admin_ui.tls = Some(section(CONSOLE));
-        let state = Arc::new(AppState::from_config(&config).unwrap());
+        config.admin_ui.tls = section(CONSOLE);
+        if let Some(scim) = &mut config.admin_ui.scim {
+            scim.tls = section(SCIM);
+        }
+        let clock = attenuo_core::clock::system_clock();
+        let state =
+            Arc::new(AppState::from_config_accepting_scim_for_tests(&config, clock).unwrap());
         Self {
             dir,
             ca,
+            listeners,
             admin,
             config,
             state,
@@ -151,32 +190,40 @@ impl Server {
         self.dir.path().join(name)
     }
 
-    /// New certificates and keys for both listeners, on disk.
+    /// New certificates and keys for every listener, on disk.
     fn renew(&self) {
-        for name in [MAIN, CONSOLE] {
+        for name in self.listeners {
             write_certificate(self.dir.path(), &self.ca, name);
         }
     }
 
-    /// The first certificates in force, of the main listener and of the console's.
-    fn in_force(&self) -> [String; 2] {
-        [&self.state.main_tls, &self.state.console_tls]
-            .map(|t| t.as_ref().unwrap().current().leaf_sha256_hex())
+    /// What each listener with TLS has in force.
+    fn tls(&self) -> Vec<&Arc<crate::tls::ServerTls>> {
+        let s = &self.state;
+        let tls: Vec<_> = [&s.main_tls, &s.console_tls, &s.scim_tls]
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(tls.len(), self.listeners.len());
+        tls
+    }
+
+    /// The first certificates in force.
+    fn in_force(&self) -> Vec<String> {
+        let tls = self.tls().into_iter();
+        tls.map(|t| t.current().leaf_sha256_hex()).collect()
     }
 
     /// The first certificates of the files.
-    fn on_disk(&self) -> [String; 2] {
-        [&self.state.main_tls, &self.state.console_tls].map(|t| {
-            let read = t.as_ref().unwrap().read_new(self.state.now());
-            read.unwrap().leaf_sha256_hex()
-        })
+    fn on_disk(&self) -> Vec<String> {
+        let read = |t: &Arc<crate::tls::ServerTls>| t.read_new(self.state.now()).unwrap();
+        let tls = self.tls().into_iter();
+        tls.map(|t| read(t).leaf_sha256_hex()).collect()
     }
 
     /// Whether no reload holds a lock.
     fn unlocked(&self) -> bool {
-        [&self.state.main_tls, &self.state.console_tls]
-            .iter()
-            .all(|t| t.as_ref().unwrap().reloading.try_lock().is_ok())
+        self.tls().iter().all(|t| t.reloading.try_lock().is_ok())
     }
 
     /// The decisions of the records of TLS reloads, oldest first.
@@ -203,11 +250,29 @@ impl Server {
     }
 }
 
-fn write_certificate(
-    dir: &std::path::Path,
-    ca: &(rcgen::Certificate, rcgen::Issuer<'static, rcgen::KeyPair>),
-    name: &str,
-) {
+/// A new client secret in `dir`; its path.
+fn secret_file(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("secret");
+    std::fs::write(&path, uuid::Uuid::new_v4().simple().to_string()).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    path
+}
+
+/// Console sign-in with this client secret, as the text of a config file.
+fn sign_in(secret: &std::path::Path) -> String {
+    format!(
+        "[admin_ui]\nenabled = true\nlisten = \"127.0.0.1:0\"\n\
+         [admin_ui.oidc]\nissuer = \"http://127.0.0.1:9\"\nclient_id = \"console\"\n\
+         client_secret_file = {:?}\nredirect_uri = \"https://localhost:9/admin/ui/callback\"\n\
+         [[admin_ui.oidc.roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nscope = \"platform\"\n\
+         role = \"admin\"\n",
+        secret.display().to_string()
+    )
+}
+
+/// A new key and a certificate of `ca` for `localhost`, as `<name>.crt` and `<name>.key` in `dir`.
+pub(crate) fn write_certificate(dir: &std::path::Path, ca: &Ca, name: &str) {
     let key = rcgen::KeyPair::generate().unwrap();
     let params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
     let cert = params.signed_by(&key, &ca.1).unwrap();
@@ -383,6 +448,110 @@ async fn both_listeners_files_have_one_limit() {
     drop(console);
 }
 
+/// The same with the identity provider's listener as the third: its files have what the two before
+/// them left of the one limit.
+#[tokio::test(start_paused = true)]
+async fn the_files_of_three_listeners_have_one_limit() {
+    let server = Server::start_with_scim(&[MAIN, CONSOLE, SCIM]);
+    let old = server.in_force();
+    server.renew();
+    let main = hold(&server.state, "the files of [server.tls]");
+    let console = hold(&server.state, "the files of [admin_ui.tls]");
+    let scim = hold(&server.state, "the files of [admin_ui.scim.tls]");
+    let release = async {
+        tokio::time::sleep(READ_LIMIT * 2 / 5).await;
+        drop(main);
+        tokio::time::sleep(READ_LIMIT * 2 / 5).await;
+        drop(console);
+    };
+    let start = Instant::now();
+    let (refused, ()) = tokio::join!(reload_tls(&server.state), release);
+    let took = start.elapsed();
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.stable_code(), "tls_file_unreadable");
+    let late = "[admin_ui.scim.tls] cert_pem_path and key_pem_path: ";
+    assert!(
+        refused.detail.contains(late) && refused.detail.contains("not done within 10 s"),
+        "{}",
+        refused.detail
+    );
+    assert!(
+        took >= READ_LIMIT && took < READ_LIMIT + Duration::from_secs(1),
+        "{took:?}"
+    );
+    assert_eq!(server.in_force(), old);
+    assert_eq!(server.records(), ["deny"]);
+    assert_eq!(server.counted(), [0, 1]);
+    assert!(server.unlocked());
+    drop(scim);
+    // Once the files answer, one reload puts all three in force.
+    let _answer = reload_tls(&server.state).await.unwrap();
+    assert_eq!(server.in_force(), server.on_disk());
+    assert!(server
+        .in_force()
+        .iter()
+        .zip(&old)
+        .all(|(new, old)| new != old));
+}
+
+/// Only the file of the identity provider's listener is bad: the reload is refused and names its
+/// section, and the good new files of the two others are not put in force.
+#[tokio::test]
+async fn a_bad_file_of_the_providers_listener_changes_no_certificate() {
+    let server = Server::start_with_scim(&[MAIN, CONSOLE, SCIM]);
+    let old = server.in_force();
+    server.renew();
+    let good = std::fs::read(server.path("scim.crt")).unwrap();
+    std::fs::write(server.path("scim.crt"), "no certificate").unwrap();
+    let refused = reload_tls(&server.state).await.unwrap_err();
+    assert_eq!(refused.stable_code(), "tls_file_invalid");
+    assert!(
+        refused.detail.contains("[admin_ui.scim.tls] cert_pem_path"),
+        "{}",
+        refused.detail
+    );
+    assert_eq!(server.in_force(), old);
+    assert_eq!(server.records(), ["deny"]);
+    assert_eq!(server.counted(), [0, 1]);
+    assert!(server.unlocked());
+    std::fs::write(server.path("scim.crt"), good).unwrap();
+    let _answer = reload_tls(&server.state).await.unwrap();
+    assert_eq!(server.in_force(), server.on_disk());
+    assert!(server
+        .in_force()
+        .iter()
+        .zip(&old)
+        .all(|(new, old)| new != old));
+}
+
+/// One reload at a time also when only the identity provider's listener has TLS, so that its own
+/// lock is the only one: the second reload waits, and reads the files once the first has ended.
+#[tokio::test(start_paused = true)]
+async fn a_second_reload_waits_for_the_lock_of_the_providers_listener() {
+    let server = Server::start_with_scim(&[SCIM]);
+    let old = server.in_force();
+    server.renew();
+    let held = hold(&server.state, "the files of [admin_ui.scim.tls]");
+    let reload = || {
+        let state = Arc::clone(&server.state);
+        tokio::spawn(async move { reload_tls(&state).await.map(|_| ()) })
+    };
+    let first = reload();
+    ends(held.began(1)).await;
+    assert!(!server.unlocked());
+    let second = reload();
+    let both = tokio::time::timeout(READ_LIMIT / 5, held.began(2)).await;
+    assert!(both.is_err(), "the second one reads beside the first");
+    assert!(!second.is_finished());
+    drop(held);
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    assert_eq!(server.records(), ["allow", "allow"]);
+    assert_eq!(server.in_force(), server.on_disk());
+    assert_ne!(server.in_force(), old);
+    assert!(server.unlocked());
+}
+
 /// A client that goes away while the files are read ends the reload: the locks are free, and
 /// what the read gives later changes nothing and is not recorded.
 #[tokio::test]
@@ -529,18 +698,7 @@ async fn a_set_not_read_in_time_is_unchecked_and_the_others_are_read() {
 #[tokio::test(start_paused = true)]
 async fn the_console_roles_of_a_late_config_file_are_unchecked() {
     let secrets = tempfile::tempdir().unwrap();
-    let secret = secrets.path().join("secret");
-    std::fs::write(&secret, uuid::Uuid::new_v4().simple().to_string()).unwrap();
-    #[cfg(unix)]
-    std::fs::set_permissions(&secret, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    let server = Server::start_with(&format!(
-        "[admin_ui]\nenabled = true\nlisten = \"127.0.0.1:0\"\n\
-         [admin_ui.oidc]\nissuer = \"http://127.0.0.1:9\"\nclient_id = \"console\"\n\
-         client_secret_file = {:?}\nredirect_uri = \"https://localhost:9/admin/ui/callback\"\n\
-         [[admin_ui.oidc.roles]]\nclaim = \"groups\"\nvalue = \"ops\"\nscope = \"platform\"\n\
-         role = \"admin\"\n",
-        secret.display().to_string()
-    ));
+    let server = Server::start_with(&sign_in(&secret_file(secrets.path())));
     let whole = cluster(&server.state).await;
     let digest = |answer: &Value| answer["files"]["digests"]["console_roles"].clone();
     assert_eq!(

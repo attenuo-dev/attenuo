@@ -258,6 +258,7 @@ pub const STEP_UP_EXEMPT: &[(&str, &str, &str)] = &[
     ),
     ("GET", "/admin/cluster", "a read"),
     ("GET", "/admin/tenants", "a read"),
+    ("GET", "/admin/console/accounts", "a read"),
     (
         "GET",
         "/admin/audit/prune/plan",

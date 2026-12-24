@@ -1201,13 +1201,16 @@ pub(crate) fn render_keys_reload(v: &Value) -> String {
 /// certificate before and after, its validity dates and the length of its chain.
 pub(crate) fn render_tls_reload(v: &Value) -> String {
     // The main listener's certificate (`[server.tls]`) at the top level, when the server has
-    // one; the console's (`[admin_ui.tls]`) under `admin_ui`, when it has one.
+    // one; the console's (`[admin_ui.tls]`) under `admin_ui`, and that of the identity provider's
+    // listener (`[admin_ui.scim.tls]`) under `admin_ui_scim`, when it has them.
     let mut out = String::new();
     if v.get("certificate_sha256").is_some() {
         out.push_str(&render_one_certificate(v, ""));
     }
-    if let Some(console) = v.get("admin_ui").filter(|c| c.is_object()) {
-        out.push_str(&render_one_certificate(console, "console "));
+    for (member, prefix) in [("admin_ui", "console "), ("admin_ui_scim", "scim ")] {
+        if let Some(cert) = v.get(member).filter(|c| c.is_object()) {
+            out.push_str(&render_one_certificate(cert, prefix));
+        }
     }
     out
 }
@@ -1288,7 +1291,8 @@ mod tests {
     }
 
     /// Without `admin_ui` the reload renders as it always did; with it, the console's lines
-    /// follow, each marked `console`; with the console alone, only its lines.
+    /// follow, each marked `console`; with the console alone, only its lines. Those of the
+    /// identity provider's listener come last, each marked `scim`.
     #[test]
     fn tls_reload_renders_each_listener() {
         let cert = |sha: &str| {
@@ -1328,6 +1332,13 @@ mod tests {
             "{text}"
         );
         assert_eq!(text.lines().count(), 3, "{text}");
+        both["admin_ui_scim"] = cert("scim-new");
+        let text = render_tls_reload(&both);
+        assert!(
+            text.contains("\nscim certificate (sha256): old -> scim-new\n"),
+            "{text}"
+        );
+        assert_eq!(text.lines().count(), 9, "{text}");
     }
     #[test]
     fn decision_line_is_unchanged_with_or_without_a_kind() {
