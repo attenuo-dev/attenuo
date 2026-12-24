@@ -1,0 +1,245 @@
+//! What each chain is owed at the checkpoint sink, sent by [`crate::sink::owed`] after a
+//! takeover and in the term served.
+
+use std::sync::atomic::Ordering;
+
+use attenuo_core::tenant::PLATFORM;
+
+use super::*;
+use crate::cluster::Job;
+use crate::sink::owed::{owed_ticks, Pace};
+
+/// Often enough for a test to see several runs.
+const OFTEN: Pace = Pace {
+    every: Duration::from_millis(100),
+    settle: Duration::from_secs(10),
+    page: 256,
+};
+
+/// The job, running on a node as the server runs it.
+struct Running {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Running {
+    fn on(node: &Node, pace: Pace) -> Self {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let state = Arc::clone(node.state());
+        let task = tokio::spawn(owed_ticks(state, pace, async move {
+            let _ = stopped.await;
+        }));
+        Self { stop, task }
+    }
+
+    /// Stop the job; it ends at once, whatever it waits for.
+    async fn end(self) {
+        let _ = self.stop.send(());
+        tokio::time::timeout(Duration::from_secs(5), self.task)
+            .await
+            .expect("the job went on after the stop")
+            .unwrap();
+    }
+}
+
+/// Wait until the job has begun `n` more runs on `node`.
+async fn more_runs(node: &Node, n: u64) {
+    let runs = || node.state().leadership.counters().job_runs(Job::SinkOwed);
+    let (until, deadline) = (runs() + n, Instant::now() + Duration::from_secs(30));
+    while runs() < until {
+        assert!(Instant::now() < deadline, "{} runs of {until}", runs());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The checkpoints of `tenant`'s chain the sink took, by seq, in the order it took them.
+fn sent(reference: &Reference, tenant: &str) -> Vec<u64> {
+    let tenant = Some(tenant).filter(|t| *t != "default");
+    let got = reference.got.lock().unwrap();
+    got.iter()
+        .flat_map(|b| std::str::from_utf8(b).unwrap().lines())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["checkpoint"]["tenant"].as_str() == tenant)
+        .filter_map(|v| v["checkpoint"]["seq"].as_u64())
+        .collect()
+}
+
+/// The newest checkpoint of the platform chain that `node`'s log holds.
+async fn platform_signed(node: &Node) -> u64 {
+    let state = Arc::clone(node.state());
+    let (term, epoch) = state.leadership.serving().expect("the node serves");
+    let read = state.blocking(|s| {
+        let platform = attenuo_core::TenantId::platform();
+        let log = s.unscoped_audit();
+        let signed = log.chain_checkpoints_before(&platform, u64::MAX, 1);
+        signed.unwrap()[0].seq
+    });
+    crate::cluster::scoped(Some(crate::cluster::Scope::Term { term, epoch }), read).await
+}
+
+/// The leader `a` signs a checkpoint of each of `tenants` (and of the platform chain) while the
+/// sink refuses everything, and stops; `b` leads after it, and the sink takes what it is sent.
+/// `before` runs on `a` just before it stops.
+async fn handed_over(
+    db: &Db,
+    reference: &Reference,
+    url: &str,
+    tenants: &'static [&'static str],
+    before: impl AsyncFnOnce(&Node),
+) -> Node {
+    for t in tenants.iter().filter(|t| **t != "default") {
+        db.write_tenant(t, "");
+        db.write_key(t, &new_key());
+    }
+    let a = db.start("a", url).await.expect("a starts");
+    assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(a.ready().await, Some(1));
+    reference.refuse.store(true, Ordering::SeqCst);
+    for signed in three_records_in(&a, tenants).await {
+        signed.unwrap();
+    }
+    timer_run(&a).await;
+    before(&a).await;
+    let b = db.start("b", url).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    drop(a);
+    db.run_out();
+    assert_eq!(b.tick().await, Role::Leader { epoch: 2 });
+    assert_eq!(b.eventually_serving().await, Some(2));
+    for t in tenants {
+        assert_eq!(sent(reference, t), [0_u64; 0], "{t}");
+    }
+    reference.refuse.store(false, Ordering::SeqCst);
+    b
+}
+
+/// A new leader ships the newest checkpoint of each chain that no node delivered: of a tenant's
+/// chain and the default chain, both idle since, and of the platform chain, whose checkpoint
+/// may have been signed inside the takeover. Each delivery is recorded, and each is sent once,
+/// however often the job runs. The sink then holds what the log signed: a database that loses
+/// the end of the idle chain, its records of deliveries included, is refused at the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_leader_ships_what_each_idle_chain_is_owed() {
+    let Some(db) = Db::new("a_new_leader_ships_what_each_idle_chain_is_owed").await else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    let b = handed_over(&db, &reference, &url, &["acme", "default"], async |_| {}).await;
+    let platform = platform_signed(&b).await;
+    let job = Running::on(&b, OFTEN);
+    delivered_on(&b, "acme", 3).await;
+    delivered_on(&b, "default", 4).await;
+    delivered_on(&b, PLATFORM, platform).await;
+    more_runs(&b, 3).await;
+    assert_eq!(sent(&reference, "acme"), [3]);
+    assert_eq!(sent(&reference, "default"), [4]);
+    let of_platform = sent(&reference, PLATFORM);
+    let newest = of_platform.iter().filter(|s| **s == platform).count();
+    assert_eq!(newest, 1, "{of_platform:?}");
+    job.end().await;
+    drop(b);
+
+    db.admin
+        .execute_batch(
+            "SET session_replication_role = replica; \
+             DELETE FROM checkpoint_deliveries WHERE chain = 'acme'; \
+             DELETE FROM tenant_checkpoints WHERE tenant = 'acme' AND seq > 1; \
+             DELETE FROM tenant_audit WHERE tenant = 'acme' AND seq > 1; \
+             UPDATE tenant_audit_heads SET seq = 1, entry_hash = (SELECT entry_hash FROM \
+             tenant_audit WHERE tenant = 'acme' AND seq = 1) WHERE tenant = 'acme'; \
+             SET session_replication_role = origin",
+        )
+        .unwrap();
+    db.run_out();
+    let err = format!("{:#}", db.start("c", &url).await.err().expect("refused"));
+    assert!(err.contains(crate::rollback::ROLLBACK_DETECTED), "{err}");
+    assert!(err.contains("tenant `acme`"), "{err}");
+}
+
+/// Nothing of a tenant that is not served is shipped. Once it is served again, in the same
+/// term, its chain is shipped what it is owed, though it gets no new entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenant_served_again_is_shipped_what_it_is_owed() {
+    let Some(db) = Db::new("a_tenant_served_again_is_shipped_what_it_is_owed").await else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    let away = async |a: &Node| {
+        db.write_tenant("acme", "enabled = false\n");
+        reload_tenants_on(a).await.unwrap();
+    };
+    let b = handed_over(&db, &reference, &url, &["acme"], away).await;
+    let job = Running::on(&b, OFTEN);
+    more_runs(&b, 3).await;
+    assert_eq!(sent(&reference, "acme"), [0_u64; 0], "shipped while off");
+    db.write_tenant("acme", "");
+    reload_tenants_on(&b).await.unwrap();
+    assert_eq!(chain_head_on(&b, "acme").await.seq, 3, "an idle chain");
+    delivered_on(&b, "acme", 3).await;
+    job.end().await;
+}
+
+/// A read of what is owed that the database fails is tried again at the next run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_read_of_what_is_owed_is_tried_again() {
+    let Some(db) = Db::new("a_failed_read_of_what_is_owed_is_tried_again").await else {
+        return;
+    };
+    let (reference, _sink, url) = Reference::start().await;
+    let b = handed_over(&db, &reference, &url, &["acme"], async |_| {}).await;
+    let rename = |from: &str, to: &str| {
+        db.admin
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    rename("tenant_checkpoints", "away");
+    let job = Running::on(&b, OFTEN);
+    more_runs(&b, 2).await;
+    assert_eq!(sent(&reference, "acme"), [0_u64; 0]);
+    rename("away", "tenant_checkpoints");
+    delivered_on(&b, "acme", 3).await;
+    job.end().await;
+}
+
+/// The next chains wait for what the last ones were owed to be delivered, but not without end:
+/// a receiver that goes on refusing one chain does not keep the others from being shipped. A
+/// stop ends the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_waits_for_the_last_one_but_not_without_end() {
+    for case in ["delivered", "refused", "stopped"] {
+        let Some(db) = Db::new("a_page_waits_for_the_last_one_but_not_without_end").await else {
+            return;
+        };
+        let (reference, _sink, url) = Reference::start().await;
+        let b = handed_over(&db, &reference, &url, &["acme", "beta"], async |_| {}).await;
+        *reference.refuse_of.lock().unwrap() = Some("acme".into());
+        let settle = if case == "refused" { 300 } else { 600_000 };
+        let pace = Pace {
+            every: Duration::from_secs(600),
+            settle: Duration::from_millis(settle),
+            page: 1,
+        };
+        let job = Running::on(&b, pace);
+        if case != "refused" {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while reference.refused.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < deadline, "acme was not tried");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(sent(&reference, "beta"), [0_u64; 0], "beta did not wait");
+        }
+        if case == "delivered" {
+            *reference.refuse_of.lock().unwrap() = None;
+            delivered_on(&b, "acme", 3).await;
+        }
+        if case != "stopped" {
+            delivered_on(&b, "beta", 3).await;
+        }
+        assert_eq!(
+            sent(&reference, "acme").len(),
+            usize::from(case == "delivered")
+        );
+        job.end().await;
+    }
+}

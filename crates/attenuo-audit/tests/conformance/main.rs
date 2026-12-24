@@ -262,6 +262,7 @@ macro_rules! with_cases {
             // A tenant's chain imported from a single-tenant store.
             imported_chains_the_form_of_a_chain_is_answered => cases::imported_chains::the_form_of_a_chain_is_answered, [];
             imported_chains_an_imported_chain_goes_on_as_the_tenants => cases::imported_chains::an_imported_chain_goes_on_as_the_tenants, [SignedLog, RawEdit];
+            imported_chains_an_imported_section_is_not_owed_to_the_sink => cases::imported_chains::an_imported_section_is_not_owed_to_the_sink, [SignedLog, RawEdit];
             imported_chains_an_unpruned_import_starts_at_the_genesis => cases::imported_chains::an_unpruned_import_starts_at_the_genesis, [SignedLog, RawEdit];
             imported_chains_an_import_that_is_not_as_stored_is_refused => cases::imported_chains::an_import_that_is_not_as_stored_is_refused, [SignedLog];
             imported_chains_an_import_no_key_authenticates_is_refused => cases::imported_chains::an_import_no_key_authenticates_is_refused, [SignedLog];

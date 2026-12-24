@@ -256,6 +256,11 @@ pub const SKIPS: &[Skip] = &[
     },
     Skip {
         backend: "memory",
+        case: "imported_chains_an_imported_section_is_not_owed_to_the_sink",
+        reason: NO_SIGNED_LOG,
+    },
+    Skip {
+        backend: "memory",
         case: "imported_chains_an_unpruned_import_starts_at_the_genesis",
         reason: NO_SIGNED_LOG,
     },

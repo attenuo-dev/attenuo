@@ -214,7 +214,7 @@ pub struct ClusterCounters {
     /// Requests of leader-only routes the gate let in (tests read it).
     pub admitted: AtomicU64,
     /// Runs of the background jobs, by [`Job`] (tests read them).
-    pub job_runs: [AtomicU64; 3],
+    pub job_runs: [AtomicU64; 4],
     /// Takeovers refused because the digests of this node's files differ from the digests
     /// in force, by set ([`crate::cluster_status::DRIFT_SETS`]).
     pub takeover_digest_mismatches: [AtomicU64; crate::cluster_status::DRIFT_SETS.len()],
@@ -284,6 +284,8 @@ pub enum Job {
     LeaseMaintenance = 1,
     /// The automatic prune of the audit log.
     AutoPrune = 2,
+    /// The read of what each chain still owes the checkpoint sink.
+    SinkOwed = 3,
 }
 
 impl ClusterCounters {

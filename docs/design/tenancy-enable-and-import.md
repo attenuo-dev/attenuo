@@ -271,7 +271,7 @@ The placeholder paragraph of the Platform page on branch `feat/console-tenant-vi
 ### 3.10 HA
 
 - **Fence.** The platform chain's head is a row of `tenant_audit_heads` with its epoch; the chain trigger and `cluster_epoch_guard` already cover every tenant head, so a deposed leader cannot append to it.
-- **Takeover reads.** The store rules and marker checks are run again (D18); the full check judges the platform chain (3.3); the platform key is re-read with the tenants' keys, and a node that cannot read or judge it refuses the takeover (3.3); a pending store is completed before the promotion (3.4); the promotion goes to the platform chain (3.5); a changed default set is written in the default chain (D17); the platform chain's lane gets what it is owed at the new term (PR 12 lanes).
+- **Takeover reads.** The store rules and marker checks are run again (D18); the full check judges the platform chain (3.3); the platform key is re-read with the tenants' keys, and a node that cannot read or judge it refuses the takeover (3.3); a pending store is completed before the promotion (3.4); the promotion goes to the platform chain (3.5); a changed default set is written in the default chain (D17); the platform chain's lane gets what it is owed at the new term (PR 12 lanes; as built in 4.17).
 - **Standbys** do not complete, write or prune anything of the platform chain.
 
 ### 3.11 Security rules, negative tests and mutations
@@ -1793,6 +1793,30 @@ Tests: `crates/attenuo-audit/tests/postgres/dropped_keys.rs`, four in `crates/at
 | The judgement of tenants before they get keys goes without them | `a_delivery_above_the_head_by_a_dropped_key_is_still_a_rollback` |
 | "No delivery known" is not counted | `deliveries_of_keys_not_held_are_passed_over` |
 | The count does not reach the metrics | `a_chain_with_no_delivery_that_counts_is_counted` |
+
+### 4.17 As built: what each chain is owed at the sink
+
+SR-1338. Code: `sink/owed.rs` (the job) and `sink.rs` (the queues) in the server, `AuditChainsIn::chains_owed` in `attenuo-audit` (`postgres/deliveries/owed.rs`, `sqlite/tenant_chain.rs`). No schema step.
+
+A chain is owed its newest checkpoint, when no delivery of it or of a later one is known, and the anchor of each of its prunes that is not recorded as shipped. A checkpoint is queued in memory when it is signed, so one that was not delivered when its node stopped is in no queue any more, and an idle chain signs no later one that covers it.
+
+- **When.** A job of its own (`[audit.sink]` set) runs as soon as the node serves, at a start or after a takeover, and then every 60 seconds in that term, behind the term's fence. A read that failed, a checkpoint signed inside a takeover and a tenant that is served again wait for the next run and have no path of their own.
+- **Which chains.** The default chain, the platform chain, and the chain of each tenant that is served with keys now. A tenant that is off, or held with no keys, is shipped nothing.
+- **What is read.** On Postgres, one snapshot for a page of up to 256 tenants, as platform work on the delivery job's connection. A chain whose newest delivery does not tell (256 rows that do not count) is read once more on its own. One chain that cannot be read stops no other: its name is logged, 8 names a page at most.
+- **What is shipped.** Only what verifies under the keys the chain trusts and names the chain's tenant. A row that does not verify is passed over for the newest one before it that does. Nothing of an imported section is shipped: its checkpoints and anchors name no tenant.
+- **A delivery that cannot be told** counts as none: the checkpoint is sent once more. A second copy of a checkpoint is harmless: the cross-check takes it, an S3 object gets the same name, and a file gets one more line.
+- **Pages.** The next page waits until the last one's items were delivered, 10 seconds at most. After an outage of the sink the lanes do not all start at once, and a receiver that refuses one chain holds up the others for that time only.
+- **Once in a term.** An item that the chain's queue holds in this term, waiting or being sent, is not queued again, nor a checkpoint that a later one there covers. An item that this term delivered, but whose record could not be written, is recorded again and not sent again.
+- **The default chain** still gets what it is owed first thing in a new term, from its own queue. The job covers a failure of that.
+- **SQLite** keeps no record of the checkpoints delivered. The job knows what this process delivered, so each start sends the newest checkpoint of each chain once more.
+
+Limits:
+
+- On SQLite the first run after a start gives a lane, and so a thread, to each tenant chain that has a checkpoint, also an idle one.
+- Between two runs a tenant that is served again waits up to 60 seconds, and longer when many pages do not settle: 10 seconds for each page of 256 tenants with a chain that the receiver refuses.
+- An earlier checkpoint that was not delivered is not sent: the newest covers its entries. The sink then lacks that checkpoint, as when a full queue drops one.
+
+Tests: `crates/attenuo-audit/tests/postgres/owed_to_sink.rs`, one in `crates/attenuo-audit/tests/shipped.rs`, one conformance case, `crates/attenuo-server/src/tenancy/cluster_tests/sink_owed.rs`, and tests in `sink.rs`, `sink/owed.rs` and `tests/checkpoint_sink.rs` of the server.
 
 ## 5. Schema numbers and order
 
