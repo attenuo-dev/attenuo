@@ -2442,12 +2442,13 @@ impl Metrics {
         header_lines(
             out,
             "cluster_in_force_unrecorded",
-            "1 while the leader could not record the digests of what it enforces in force after \
-             a change (Postgres): its report tries again every 5 s, and it is 0 once one is \
-             written. Always 0 on SQLite.",
+            "1 while the digests of what the leader enforces wait to be recorded in force again \
+             after a change (Postgres), because a record failed or a tenant was held during \
+             its keys reload: its report tries every 5 s, and it is 0 once one is written. \
+             Always 0 on SQLite.",
             "gauge",
         );
-        let n = counters.map_or(0, |c| c.in_force_unrecorded.load(Ordering::Relaxed));
+        let n = counters.map_or(0, |c| c.in_force_unrecorded.load(Ordering::Relaxed).min(1));
         let _ = writeln!(out, "{PREFIX}_cluster_in_force_unrecorded {n}");
         header_lines(
             out,
