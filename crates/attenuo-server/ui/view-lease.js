@@ -69,7 +69,7 @@ function render(root, leaseId, tree) {
       tree.keys_unavailable ? h('p', { class: 'callout warn', id: 'keys-unavailable' },
         'A key of the sealed values on this page cannot be used right now. The leases, their state and what a revoke would change are complete. An agent, a user, a limit or a window that is not shown is not known.') : null,
       agentsUnopened(tree).length ? h('p', { class: 'callout warn', id: 'agents-unopened' },
-        'The records that issued ', h('strong', null, `${agentsUnopened(tree).length}`), ' of these leases are stored sealed and were not opened: their key was withdrawn, or they are not what the key sealed. Their agents are not known. The entry of each says why.') : null,
+        'The records that issued ', h('strong', null, `${agentsUnopened(tree).length}`), ' of these leases are stored sealed and were not opened: their key was withdrawn, they do not open under the log’s keys, or the key service refuses their key alone. Their agents are not known. The entry of each says why.') : null,
       h('div', { class: 'row' }, leaseStatePill(self),
         self.agent || agentSealed(self, tree) ? h('span', null, 'issued to ', agentOf(self, tree)) : null),
       ancestorsPath(tree),

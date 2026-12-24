@@ -158,7 +158,7 @@ const CONTENT = {
   opened: 'This record is stored sealed. The server opened it with the log’s key to show it here. The entry hash covers the sealed form.',
   key_unavailable: 'This record is stored sealed, and its key cannot be had right now. Try again when the key service answers.',
   key_withdrawn: 'This record is stored sealed, and the key it is sealed under was withdrawn. It cannot be read until the key is given back.',
-  not_opened: 'This record is stored sealed and does not open under the log’s keys: it is not what the key sealed. Check the log on the Verify page.',
+  not_opened: 'This record is stored sealed and was not opened: it does not open under the log’s keys, or the key service refuses its key alone. Check the log on the Verify page, and the key at the key service.',
 };
 
 /**

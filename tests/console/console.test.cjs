@@ -974,13 +974,14 @@ test('a sealed entry, from stubbed answers: opened, and each reason why it is no
     for (const [content, why] of [
       ['key_unavailable', /its key cannot be had right now/],
       ['key_withdrawn', /was withdrawn/],
-      ['not_opened', /does not open under the log’s keys/],
+      ['not_opened', /was not opened: it does not open under the log’s keys, or the key service refuses its key alone\./],
     ]) {
       const { policy_reloaded_after: _, ...rest } = real;
       text = await show({ ...(content === 'key_unavailable' ? rest : real), entry: { ...real.entry, record: header, content } });
       const note = main.locator('#entry-content');
       assert.match(await note.innerText(), why);
       assert.match(await note.innerText(), /only what the log keeps in the clear/);
+      assert.equal((await note.innerText()).includes('not what the key sealed'), false, 'that is not known');
       assert.equal(text.includes('t1:'), false, text);
       for (const wrong of ['undefined', 'No policy ids are recorded', 'not in the policy set', 'NaN']) {
         assert.equal(text.includes(wrong), false, `${content}: ${wrong} in ${text}`);
@@ -1090,7 +1091,7 @@ test('a lease tree whose sealed values cannot be read, from a stubbed answer: no
     const [first, ...others] = real.nodes;
     text = await show({ ...real, nodes: [{ ...first, agent: null }, ...others], agents_unopened: [{ lease_id: first.lease_id, unopened: 'not_opened' }] });
     assert.equal(await main.locator('#keys-unavailable').count(), 0);
-    assert.match(await main.locator('#agents-unopened').innerText(), /issued 1 of these leases/);
+    assert.match(await main.locator('#agents-unopened').innerText(), /issued 1 of these leases .*: their key was withdrawn, they do not open under the log’s keys, or the key service refuses their key alone\./);
     assert.match(await main.locator('.lease-node.focus').innerText(), /sealed/);
     assert.ok(real.ancestors.every((a) => text.includes(`(${a.agent})`)), text);
     assert.equal(text.includes('not known: its key'), false, text);
