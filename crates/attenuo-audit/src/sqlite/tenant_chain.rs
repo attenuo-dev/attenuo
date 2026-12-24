@@ -1421,7 +1421,8 @@ impl AuditChainsIn for SqliteAudit {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Each chain read on its own: one statement for its newest checkpoint, one for its anchors.
+    /// Each chain read on its own: its form, its newest checkpoints a page at a time until one
+    /// verifies, and its anchors.
     fn chains_owed(
         &self,
         tenants: &[TenantId],

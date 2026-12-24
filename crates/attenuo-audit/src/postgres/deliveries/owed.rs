@@ -26,8 +26,9 @@ fn delivered(cp: &Checkpoint, newest: Option<&Delivery>) -> bool {
 
 impl PostgresAudit {
     /// [`AuditChainsIn::chains_owed`](crate::AuditChainsIn::chains_owed): five statements in
-    /// one snapshot for [`CHAINS_PER_READ`] chains, under the platform scope and behind the
-    /// fence, so a node that no longer leads is told nothing. A chain those rows do not settle
+    /// one snapshot for [`CHAINS_PER_READ`] chains (a sixth reads the drops when a newest
+    /// delivery names a dropped key), under the platform scope and behind the fence, so a node
+    /// that no longer leads is told nothing. A chain those rows do not settle
     /// is read on its own, and an error of that read is that chain's alone: one whose form
     /// cannot be read, whose newest checkpoint does not verify, whose newest delivery does not
     /// count or whose newest anchor is not marked as shipped, one named twice, and the default

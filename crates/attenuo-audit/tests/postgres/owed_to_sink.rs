@@ -324,15 +324,23 @@ fn a_checkpoint_that_does_not_verify_is_never_owed() {
     let got: Vec<Option<u64>> = all.iter().map(|o| seqs(o).1).collect();
     assert_eq!(got, [Some(4), Some(8), Some(4), None]);
     // An anchor planted as shipped nowhere.
-    prune(&log, "beta", 4);
-    assert_eq!(owed(&log, "beta").0, vec![4]);
+    write(&log, "default", 1);
+    for name in ["beta", "default"] {
+        prune(&log, name, 4);
+        assert_eq!(owed(&log, name).0, vec![4], "{name}");
+    }
     db.sql(
         "ALTER TABLE tenant_audit_anchors DISABLE TRIGGER USER; \
+         ALTER TABLE audit_anchors DISABLE TRIGGER USER; \
          UPDATE tenant_audit_anchors SET signature = 'not-a-signature' WHERE tenant = 'beta'; \
+         UPDATE audit_anchors SET signature = 'not-a-signature'; \
+         ALTER TABLE audit_anchors ENABLE TRIGGER USER; \
          ALTER TABLE tenant_audit_anchors ENABLE TRIGGER USER;",
     )
     .unwrap();
-    assert_eq!(owed(&log, "beta").0, Vec::<u64>::new());
+    for name in ["beta", "default"] {
+        assert_eq!(owed(&log, name).0, Vec::<u64>::new(), "{name}");
+    }
     log.chain_set_signer(&t("beta"), None).unwrap();
     log.chain_apply_trust(&t("beta"), CheckpointTrust::default())
         .unwrap();

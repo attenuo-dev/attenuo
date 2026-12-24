@@ -250,9 +250,11 @@ fn the_cross_checks_take_the_default_chain_only() {
     assert!(cross_check_anchors(&export, &[], &keys(&iss)).ok);
 }
 
+/// What a chain owes: the `through_seq` of its anchors; the seq and the tenant of its checkpoint.
+type Owed = (Vec<u64>, Option<(u64, Option<String>)>);
+
 /// What a SQLite log holds for the sink: the newest checkpoint of each chain that verifies,
-/// each time it is asked (no delivery of one is recorded), and each anchor until it is marked
-/// as shipped. The default chain is judged under the keys given, a tenant's under its own.
+/// each time it is asked (no delivery of one is recorded). The default chain is judged under the keys given, a tenant's under its own.
 #[test]
 fn a_sqlite_log_answers_the_newest_checkpoint_of_each_chain() {
     use attenuo_audit::{AuditChainsIn, ChainOptions, CheckpointTrust};
@@ -275,7 +277,7 @@ fn a_sqlite_log_answers_the_newest_checkpoint_of_each_chain() {
         a.chain_checkpoint_signed(&acme, now).unwrap();
     }
     let asked = [default, acme.clone(), beta];
-    let read = |keys: &CheckpointKeys| -> Vec<(Vec<u64>, Option<(u64, Option<String>)>)> {
+    let read = |keys: &CheckpointKeys| -> Vec<Owed> {
         let owed = a.chains_owed(&asked, keys).unwrap();
         owed.into_iter()
             .map(|o| {

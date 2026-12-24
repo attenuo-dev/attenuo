@@ -1690,28 +1690,24 @@ impl SinkHandle {
     /// Ship `item`, which the log read in `term` does not know as delivered. It is queued
     /// behind what its chain's queue holds, unless that queue has it in this term already. One
     /// that was delivered in this term is not sent again: the caller has it recorded
-    /// ([`record_again`](Self::record_again)).
+    /// ([`record_again`](Self::record_again)). When `term` has ended it takes no room in a
+    /// queue: the next one's run reads it again.
     pub(crate) fn push_owed(&self, item: Shipped, term: Term) -> Put {
+        if !self.queue.serves(term) {
+            return Put::Held;
+        }
         // Marked as pending first, so the prune's own hook does not queue it a second time.
-        let key = match &item {
-            Shipped::Anchor(a) => Some(anchor_key(&a.anchor)),
-            Shipped::Checkpoint(_) => None,
-        };
-        if let Some(key) = &key {
+        if let Shipped::Anchor(a) = &item {
+            let key = anchor_key(&a.anchor);
             let mut sets = self.anchors.lock();
-            if !sets.delivered.contains(key) {
-                sets.pending.insert(key.clone());
+            if !sets.delivered.contains(&key) {
+                sets.pending.insert(key);
             }
         }
-        let put = match item.tenant().map(str::to_owned) {
+        match item.tenant().map(str::to_owned) {
             Some(t) => self.lanes.push_read(&t, item, term),
             None => self.queue.push_owed(item, term),
-        };
-        if let Some(key) = key.filter(|_| !self.queue.serves(term)) {
-            // The term ended: the queue drops the item, or did.
-            self.anchors.lock().pending.remove(&key);
         }
-        put
     }
 
     /// Run the hooks that record the delivery of `item` once more, on this thread and under the
@@ -3519,8 +3515,12 @@ mod tests {
             assert_eq!(recorded.load(Ordering::SeqCst), records, "{item:?}");
         }
         assert_eq!(anchors.load(Ordering::SeqCst), 4);
+        // The hook of a checkpoint comes last when the log was read right after its commit.
+        h.push(&cp(5));
         assert_eq!(h.status().queued, 0);
-        assert_eq!(fake.of(""), [5, 1003, 1004]);
+        h.push(&cp(6));
+        wait_until(|| h.delivered() == 5);
+        assert_eq!(fake.of(""), [5, 1003, 1004, 6]);
         assert_eq!(fake.of("acme"), [5]);
         sink.shutdown(Duration::from_secs(1));
     }
@@ -3562,16 +3562,17 @@ mod tests {
         assert_ne!(first, next);
         for t in [None, Some("acme")] {
             // Read before the term ended, handed over after.
-            h.push_owed(owed(t, 7), first);
+            assert_eq!(h.push_owed(owed(t, 7), first), Put::Held);
             let late = Anchor {
                 tenant: t.map(str::to_owned),
                 ..anchor(3)
             };
-            h.push_owed(Shipped::Anchor(ShippedAnchor::new(&late, None)), first);
+            let late = Shipped::Anchor(ShippedAnchor::new(&late, None));
+            assert_eq!(h.push_owed(late, first), Put::Held);
             assert!(h.anchors.lock().pending.is_empty(), "it is in no queue");
             assert_eq!(h.push_owed(owed(t, 5), next), Put::Queued, "{t:?}");
             let mark = owed(t, 7).mark().unwrap();
-            wait_until(|| !h.holds(t, &mark, first));
+            assert!(!h.holds(t, &mark, first));
         }
         fake.fail.store(false, Ordering::SeqCst);
         wait_until(|| h.delivered() == 4);

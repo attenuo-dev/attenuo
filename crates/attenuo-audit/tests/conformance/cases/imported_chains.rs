@@ -729,7 +729,7 @@ pub fn a_source_key_never_vouches_for_the_tenants_own_rows(f: &dyn Factory) {
 
 /// What an imported section holds is not the tenant's to ship: its checkpoints and its anchor
 /// name no tenant, and the sink is owed none of them, though the chain trusts the source's key.
-/// The tenant's own checkpoint is owed.
+/// The tenant's own checkpoint is owed. A chain asked for twice has the same answer twice.
 pub fn an_imported_section_is_not_owed_to_the_sink(f: &dyn Factory) {
     let name = f.name();
     let (source, import) = pruned_source(f);
@@ -740,10 +740,24 @@ pub fn an_imported_section_is_not_owed_to_the_sink(f: &dyn Factory) {
     log.chain_import(&a, &import, &keys(&source)).unwrap();
     log.chain_apply_trust(&a, scoped(&issuer, &source)).unwrap();
     let owed = || {
-        let read = log.chains_owed(&[a.clone()], &keys(&issuer)).unwrap();
-        let owed = read.into_iter().next().unwrap().unwrap();
-        assert!(owed.anchors.is_empty(), "{name}: {owed:?}");
-        owed.checkpoint.map(|cp| (cp.seq, cp.tenant))
+        let once = std::slice::from_ref(&a);
+        let mut all = log.chains_owed(once, &keys(&issuer)).unwrap();
+        all.extend(
+            log.chains_owed(&[a.clone(), a.clone()], &keys(&issuer))
+                .unwrap(),
+        );
+        let mut all: Vec<_> = all
+            .into_iter()
+            .map(|o| {
+                let o = o.unwrap();
+                assert!(o.anchors.is_empty(), "{name}: {o:?}");
+                o.checkpoint.map(|cp| (cp.seq, cp.tenant))
+            })
+            .collect();
+        assert_eq!(all.len(), 3, "{name}");
+        all.dedup();
+        assert_eq!(all.len(), 1, "{name}: {all:?}");
+        all.remove(0)
     };
     assert_eq!(owed(), None, "{name}");
     log.chain_append(&a, first_own(f, &db, &a, &source), PLAIN)

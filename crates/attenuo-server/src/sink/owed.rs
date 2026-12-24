@@ -97,6 +97,7 @@ pub(crate) async fn owed_ticks(
         let term = match now.take() {
             Some(term) => term,
             None => tokio::select! {
+                biased;
                 () = &mut stop => return,
                 scope = timer.next(&state.leadership) => match scope {
                     Some(Scope::Term { term, epoch }) => (term, epoch),
@@ -116,6 +117,7 @@ pub(crate) async fn owed_ticks(
                 Vec::new()
             });
             tokio::select! {
+                biased;
                 () = &mut stop => return,
                 () = settled(&state, &queued, term) => {}
                 () = tokio::time::sleep(pace.settle) => {}
@@ -192,13 +194,18 @@ fn read_and_queue(
     let (mut queued, mut again) = (Vec::new(), Vec::new());
     let mut failed = Vec::new();
     for (tenant, owed) in page.iter().zip(chains) {
+        // Turned off since the page was chosen: it is shipped nothing more.
+        if !served(state, tenant) {
+            sink.retire_lane(tenant.as_str());
+            continue;
+        }
         match owed {
             Ok(owed) => {
                 queue_chain(sink, owed, term, &mut queued, &mut again);
-                // Turned off since the page was read: its lane was stopped, and a push starts
-                // one again. The tenants in force change before their lanes are stopped, so
-                // either side sees the other.
-                if !(tenant.is_default() || tenant.is_platform() || served(state, tenant)) {
+                // Turned off between that look and the push: its lane was stopped, and a push
+                // starts one again. The tenants in force change before their lanes are stopped,
+                // so either side sees the other.
+                if !served(state, tenant) {
                     sink.retire_lane(tenant.as_str());
                 }
             }
@@ -241,9 +248,11 @@ fn read_and_queue(
     queued
 }
 
-/// Whether the chain of `tenant`, which is neither the default nor the platform's, is shipped.
+/// Whether the chain of `tenant` is shipped: always the default chain and the platform's.
 fn served(state: &AppState, tenant: &TenantId) -> bool {
-    crate::tenancy::workers::runs(state, &state.tenants().others(), tenant.as_str())
+    tenant.is_default()
+        || tenant.is_platform()
+        || crate::tenancy::workers::runs(state, &state.tenants().others(), tenant.as_str())
 }
 
 /// Queue what one chain owes: its anchors, oldest first, then its newest checkpoint. What this
