@@ -110,7 +110,7 @@ pub const TENANT_KEYS_KEPT_PREFIX: &str = "tenant-keys-kept:";
 /// Every prefix of an entry: a digest named after a tenant. With thousands of tenants there are
 /// thousands of these, so the record of the digests in force does not hold them in its text: they
 /// are rows of their own, and the text has one digest over all of them ([`TENANTS`],
-/// [`Digests::to_record`]). A tenant's name has no colon, so no two entries have one name.
+/// `Digests::to_record`). A tenant's name has no colon, so no two entries have one name.
 pub const ENTRY_PREFIXES: [&str; 3] = [TENANT_PREFIX, TENANT_KEYS_PREFIX, TENANT_KEYS_KEPT_PREFIX];
 
 /// The member of the signed text of a record of the digests in force that covers the entries
@@ -4227,6 +4227,7 @@ fn as_leader(
 }
 
 /// What [`own_report`] found.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 struct OwnReport {
     /// This node's row in `cluster_nodes`: short, its texts cut.
     row: Value,
@@ -4239,12 +4240,12 @@ struct OwnReport {
 }
 
 /// What this node says of itself in `cluster_nodes`, short whatever the number of tenants
-/// ([`OnDisk::short_json`]; [`cluster_status`] shows this node's own digests in full), and the
-/// drift it found, every name of it: the digests of
-/// its files and of what it holds in memory, the sets whose files differ from the digests in
-/// force (every set it has in memory when its files cannot be read or a reload would refuse
-/// them: it would not take over), and its clock gap. No drift found (`None`) when the store did
-/// not give the digests in force: it is not known.
+/// ([`OnDisk::short_json`]; [`cluster_status`] shows this node's own digests in full): the
+/// digests of its files and of what it holds in memory, the sets whose files differ from the
+/// digests in force (every set it has in memory when its files cannot be read or a reload would
+/// refuse them: it would not take over), and its clock gap. And what the row leaves out: every
+/// name of the drift, and the errors in full. No drift found (`None`) when the store did not
+/// give the digests in force: it is not known.
 #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 async fn own_report(state: &Arc<AppState>) -> OwnReport {
     #[cfg(feature = "postgres")]
