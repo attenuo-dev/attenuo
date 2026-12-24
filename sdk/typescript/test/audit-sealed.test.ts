@@ -106,6 +106,7 @@ describe("the shared verdicts", () => {
           "unknown sealed format",
           "is sealed, and a file of format",
           "without a `chain` member is of the default chain",
+          "is an opened copy of an audit log",
         ];
         if (same.some((x) => want.includes(x))) {
           const why = want.replace("invalid audit export: ", "");
@@ -118,6 +119,15 @@ describe("the shared verdicts", () => {
       expect(got.chain?.tenant ?? null).toBe(c.chain);
     },
   );
+
+  it("an opened copy is refused in the json form too", async () => {
+    const header: unknown = JSON.parse(lines("opened.jsonl")[0]!);
+    const whole = [JSON.stringify({ header, entries: 3 })];
+    const options = { checkpointPublicKeys: JWKS };
+    const why = "is an opened copy of an audit log";
+    await expect(verifyExport(whole, options)).rejects.toThrow(why);
+    await expect(verifyExports([lines("sealed.jsonl"), whole], options)).rejects.toThrow(why);
+  });
 
   it.each(SETS.map((s) => [s.name as string, s] as const))(
     "each shared set of files is judged as in rust: %s",

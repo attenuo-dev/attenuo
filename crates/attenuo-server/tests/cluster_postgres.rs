@@ -12,6 +12,8 @@
 
 mod common;
 mod fake_vault;
+#[path = "cluster_postgres/opened_reads.rs"]
+mod opened_reads;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -7679,8 +7681,10 @@ async fn a_sealed_logs_export_and_archive_name_its_format() {
     let header = sealed::header(&file);
     assert_eq!(header["format"], attenuo_audit::EXPORT_FORMAT_V4);
     log.postgres().fail_prune_at_step(0);
-    // The failed prune wrote the records of the keys again, with the time of the test keys.
-    append();
+    // The failed prune wrote the records of the keys again, at a time of 200 days before the
+    // node's: they do not count as the newest entry.
+    let newest = serving.run(|| log.head().unwrap().unwrap().record);
+    assert!(newest.encryption.is_some() && newest.at < state.now() - time::Duration::days(100));
     let run = prune().await;
     assert_eq!(
         (run.outcome, run.archive.as_deref()),

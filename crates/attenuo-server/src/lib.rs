@@ -146,6 +146,7 @@ pub mod logging;
 pub mod metrics;
 // Used by the integration tests.
 pub mod notify;
+pub(crate) mod opened;
 // Used by the integration tests.
 pub mod operators;
 pub mod pod_label;
