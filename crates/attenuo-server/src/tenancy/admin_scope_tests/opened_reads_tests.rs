@@ -301,7 +301,7 @@ async fn an_opened_export_asks_once_for_a_withdrawn_key() {
 #[tokio::test]
 async fn a_withdrawn_key_costs_one_question_to_the_key_service() {
     use crate::encryption::record_sealer_tests::ServerKeys;
-    use crate::routes::shown_entry::shown_entries;
+    use crate::routes::shown_entry::{shown_until, PAGE_TIME};
 
     const UNDER_EACH: usize = 6;
     let f = Fixture::new();
@@ -343,8 +343,9 @@ async fn a_withdrawn_key_costs_one_question_to_the_key_service() {
     let page = |content: &str| {
         keys.a_day_passes();
         let before = keys.calls();
-        let shown = shown_entries(&*audit, &entries).unwrap();
-        assert!(!shown.keys_unavailable);
+        let until = Some(std::time::Instant::now() + PAGE_TIME);
+        let shown = shown_until(&*audit, &entries, until).unwrap();
+        assert_eq!(shown.not_asked, None);
         let gone = shown
             .entries
             .iter()
@@ -534,6 +535,13 @@ impl attenuo_audit::record_seal::RecordSealer for GatedSealer {
         value: &str,
     ) -> Result<Vec<String>, AuditError> {
         self.0.record_tags(field, value)
+    }
+
+    fn page(
+        &self,
+        until: Option<std::time::Instant>,
+    ) -> Result<Box<dyn attenuo_audit::record_seal::PageOpener>, AuditError> {
+        self.0.page(until)
     }
 }
 
@@ -991,12 +999,12 @@ async fn a_store_fault_is_the_answer_of_a_view() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
 }
 
-/// After the first key that cannot be had, no other is asked for in a page, and each entry after
+/// After the first key that cannot be had, no other is asked for in an answer, and each entry after
 /// it says so. A key that was withdrawn is not asked for again, and an entry under another one
 /// is opened. An entry that does not open stops nothing.
 #[tokio::test]
-async fn a_page_asks_for_no_key_that_would_not_come() {
-    use crate::routes::shown_entry::shown_entries;
+async fn an_answer_asks_for_no_key_that_would_not_come() {
+    use crate::opened::Opener;
 
     let s = Sealed::new().await;
     for c in chains() {
@@ -1012,17 +1020,26 @@ async fn a_page_asks_for_no_key_that_would_not_come() {
         let contents = |faults: Vec<AuditError>| {
             faults.into_iter().for_each(|e| s.sealer(t).fail_open(e));
             let asked = s.sealer(t).opened();
-            let shown = shown_entries(&*audit, &entries).unwrap();
-            let contents: Vec<_> = shown
-                .entries
+            let mut opener = Opener::new(&*audit);
+            let mut unavailable = false;
+            let contents: Vec<_> = entries
                 .iter()
-                .map(|e| e.get("content").map(|c| c.as_str().unwrap().to_owned()))
+                .map(|e| match opener.open(e) {
+                    Ok(opened) if e.is_sealed() => Some(
+                        opened.map_or_else(|why| why.as_str().to_owned(), |_| "opened".to_owned()),
+                    ),
+                    Ok(opened) => {
+                        assert_eq!(opened.unwrap().id, e.record.id);
+                        None
+                    }
+                    Err(e) => {
+                        assert!(e.is_key_unusable(), "{e}");
+                        unavailable = true;
+                        Some("key_unavailable".to_owned())
+                    }
+                })
                 .collect();
-            (
-                contents,
-                shown.keys_unavailable,
-                s.sealer(t).opened() - asked,
-            )
+            (contents, unavailable, s.sealer(t).opened() - asked)
         };
         let of = |names: [&str; 4]| -> Vec<Option<String>> {
             let sealed = names.iter().map(|n| Some((*n).to_owned()));

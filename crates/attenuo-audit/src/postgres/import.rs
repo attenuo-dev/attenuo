@@ -6,8 +6,8 @@
 //! as `attenuo store migrate` does, never the runtime login: the copy writes rows the runtime
 //! role may not write (the budget keys, `min_reader_version`'s neighbour the import marker,
 //! the identity sequences), and it turns a trigger off for a moment inside its transaction
-//! (below), which only the owner can. A login that is not a member of the owner of the audit tables is
-//! refused before anything is written.
+//! (below), which only the owner can. A login that is not a member of the owner of the audit
+//! tables is refused before anything is written.
 //!
 //! **The steps.**
 //!
@@ -36,9 +36,9 @@
 //!    cursors. Then, for a store tenancy was turned on for, each chain other than the default
 //!    with its export cursors and names, and the tenancy markers (`import/chains.rs`, which
 //!    also verifies each chain under its own keys before anything is written). Rows are
-//!    copied as stored: nothing is hashed, signed, opened or sealed again, times and JSON stay text, BLOBs
-//!    become `bytea`. The audit rows go through the chain trigger, which checks each link and
-//!    hash again; the rows' epoch is 0 (no leader yet).
+//!    copied as stored: nothing is hashed, signed, opened or sealed again, times and JSON stay
+//!    text, BLOBs become `bytea`. The audit rows go through the chain trigger, which checks each
+//!    link and hash again; the rows' epoch is 0 (no leader yet).
 //! 5. The check, in the same transaction: a digest of every copied table read back from
 //!    Postgres equals the source's; the signed verify of the Postgres copy (read back) with
 //!    the same keys gives the same head, entries, checkpoints, anchors and newest signed seq,

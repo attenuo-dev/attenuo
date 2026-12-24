@@ -68,6 +68,8 @@ impl Rings {
             clock,
             chain: chain.clone(),
             node: NodeClaim::for_process(node, 1).unwrap(),
+            may_write: Arc::new(|| Ok(())),
+            first_keys: true,
             config: RingConfig::default(),
         };
         let ring = Arc::new(KeyRing::new(default_tenant(), parts).unwrap());

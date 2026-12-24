@@ -27,8 +27,8 @@ use attenuo_kms::{
     RETRY_PAUSE,
 };
 use attenuo_server::encryption::ring::{
-    ChainCommitments, ChainKey, KeyEvent, KeyRing, NodeClaim, RingConfig, RingError, RingParts,
-    SealedRecord, MAKE_BACKOFF,
+    ChainCommitments, ChainKey, CommittedKeys, KeyEvent, KeyRing, NodeClaim, RingConfig, RingError,
+    RingParts, SealedRecord, MAKE_BACKOFF,
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -57,6 +57,33 @@ impl ChainCommitments for Chain {
     ) -> Result<Option<ChainKey>, AuditError> {
         let key = (tenant.as_str().to_owned(), purpose, id.to_owned());
         Ok(self.0.lock().unwrap().get(&key).cloned())
+    }
+
+    fn newest(
+        &self,
+        tenant: &TenantId,
+        purpose: KeyRowPurpose,
+    ) -> Result<Option<String>, AuditError> {
+        let held = self.0.lock().unwrap();
+        let of = held
+            .iter()
+            .filter(|((t, p, _), _)| t == tenant.as_str() && *p == purpose);
+        Ok(of
+            .max_by_key(|(_, k)| k.made_at)
+            .map(|((_, _, id), _)| id.clone()))
+    }
+
+    fn all_committed(
+        &self,
+        tenant: &TenantId,
+        purpose: KeyRowPurpose,
+    ) -> Result<CommittedKeys, AuditError> {
+        let held = self.0.lock().unwrap();
+        Ok(held
+            .iter()
+            .filter(|((t, p, _), _)| t == tenant.as_str() && *p == purpose)
+            .map(|((_, _, id), key)| (id.clone(), Ok(key.clone())))
+            .collect())
     }
 
     fn index_keys(&self, tenant: &TenantId) -> Result<Vec<String>, AuditError> {
@@ -147,6 +174,8 @@ impl Fx {
                 clock: self.clock.clone(),
                 chain: self.chain.clone(),
                 node: NodeClaim::for_process("node-a", 1).unwrap(),
+                may_write: Arc::new(|| Ok(())),
+                first_keys: true,
                 config,
             },
         )
