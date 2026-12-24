@@ -7697,6 +7697,49 @@ async fn a_new_leader_lists_the_keys_of_the_old_one_and_signs_with_its_own() {
     b.mint_root().await;
 }
 
+/// The way back to direct signing on two nodes: each trusts the key of before while it leads. One
+/// of them withdraws it, and then no node takes its tokens or lists it, also the one that trusted
+/// it when it led before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_withdrawn_on_one_leader_is_not_trusted_by_a_leader_of_before() {
+    let name = "a_key_withdrawn_on_one_leader_is_not_trusted_by_a_leader_of_before";
+    let Some(db) = Db::new(name).await else {
+        return;
+    };
+    // Before the change back: a leader whose tokens a delegated key signs.
+    let clock = MovedClock::by(0);
+    let before = db.delegating("before", &clock).await;
+    assert_eq!(before.tick().await, Role::Leader { epoch: 1 });
+    assert_eq!(before.ready().await, Some(1));
+    let old = before.mint_root().await;
+    let kid = signed_with(&old);
+    let (a, b) = (db.node("a").await, db.node("b").await);
+    for node in [&a, &b] {
+        node.state().leadership.pause_ticks(true);
+    }
+
+    fail_over(&before, &a, 2).await;
+    assert!(a.takes(&old).await);
+    assert!(a.listed().await.contains(&kid));
+    fail_over(&a, &b, 3).await;
+    assert!(b.takes(&old).await);
+    let body = json!({"withdraw_delegated_keys": true});
+    let (status, v) = b
+        .send("POST", "/admin/keys/reload", ADMIN, &[], &body)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["withdrawal"]["withdrawn"], json!([kid]), "{v}");
+    assert!(!b.takes(&old).await);
+
+    fail_over(&b, &a, 4).await;
+    assert!(!a.takes(&old).await);
+    assert!(!a.listed().await.contains(&kid));
+    let (_, v) = a.get(CERTIFICATES).await;
+    assert_eq!(v["certificates"], json!([]), "{v}");
+    assert!(a.takes(&a.mint_root().await).await);
+    assert_eq!(metric(&a, "delegated_keys_listed"), 0);
+}
+
 /// Two nodes that both think they lead: the one that was replaced, whose own clock still says
 /// it leads, stores and records no key, withdraws none and issues no token, since the database
 /// refuses its epoch. The new leader's keys are as they were.

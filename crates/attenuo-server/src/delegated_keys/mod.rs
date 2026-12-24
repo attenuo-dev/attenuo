@@ -67,9 +67,16 @@
 //! term ended changes nothing, also when the node leads again by then.
 //!
 //! A node that was replaced signs nothing more. The requests it still answers are refused when
-//! its lease runs out, by its own clock; within a second of that its keys are dropped from
-//! memory ([`Manager::turn`]). What bounds them for everybody else is the certificate: no token
-//! of them outlives `verify_until`, and a withdrawal on the new leader takes them at once.
+//! its lease runs out, by its own clock. Then its thread drops the keys from memory: within a
+//! second, or once the signature it waits for has come or failed ([`Manager::turn`]). That holds
+//! for the keys of before a change back to direct signing too. What bounds the keys for everybody
+//! else is the certificate: no token of them outlives `verify_until`, and a withdrawal on the new
+//! leader takes them at once.
+//!
+//! A node that leads again trusts no delegated key of before until it has read the rows: its
+//! takeover drops them before anything else ([`Keeper::begin_term`]). So one that another leader
+//! withdrew does not come back, also when the thread had no time to drop it or the rows cannot be
+//! read.
 //!
 //! # A keys reload and a withdrawal
 //!
@@ -244,6 +251,15 @@ impl Keeper {
         self.manager.times()
     }
 
+    /// [`Manager::begin_term`]: what a takeover does first with the keys.
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    pub(crate) fn begin_term(&self) -> anyhow::Result<()> {
+        self.manager.begin_term()
+    }
+
     /// In the takeover of a term, once its promotion is recorded: trust the rows in force and
     /// make this node's first key, which signs at once. What fails is tried again by the thread,
     /// and until then no token is signed. Blocking: it asks the authority.
@@ -293,6 +309,13 @@ impl Keeper {
     /// [`Manager::adopting`].
     pub(crate) fn adopting(&self) -> Adopting<'_> {
         self.manager.adopting()
+    }
+
+    /// The keys that `adopting` made are in force ([`Adopting::done`]). The reload may have
+    /// brought keys of before back, by naming the retired key that certified them.
+    pub(crate) fn adopted(&self, adopting: Adopting<'_>) {
+        adopting.done();
+        self.keep_on();
     }
 }
 

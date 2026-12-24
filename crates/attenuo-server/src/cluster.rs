@@ -3630,8 +3630,9 @@ mod tests {
         const DELEGATED: &str = "one inside Leadership::change_memory: the certificates of the \
                                  store and the keys the leader made; one inside \
                                  Leadership::hold_memory, on a node that does not lead any \
-                                 more: the keys in force without the delegated ones, so nothing \
-                                 is trusted or signed with that was not before";
+                                 more, and at the begin of a term before the rows are read: \
+                                 the keys in force without the delegated ones, so nothing is \
+                                 trusted or signed with that was not before";
         const INSTALL: &str = "AppState::install_tenancy, on the only handle to a state that \
                                does not serve yet (Changing::unshared from &mut AppState), at \
                                a start with tenancy on";
@@ -3685,8 +3686,9 @@ mod tests {
                 "delegated_keys/manager.rs",
                 "hold_memory(",
                 1,
-                "stand_down: the delegated keys of a node that does not lead any more leave its \
-                 memory. It only takes keys away, so whatever the term it loosens nothing",
+                "hold_none: the delegated keys of a node that does not lead any more, or that \
+                 has not read the rows of its term yet, leave its memory. It only takes keys \
+                 away, so whatever the term it loosens nothing",
             ),
             ("tenancy/guard.rs", ".loaded_policies.update(", 1, GUARDED),
             ("tenancy/guard.rs", ".replace_guard(", 1, GUARDED),

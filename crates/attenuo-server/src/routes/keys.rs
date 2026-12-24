@@ -769,7 +769,7 @@ async fn reload_from_file(
                 tenant.stores.audit.apply_checkpoint_trust(trust);
             })?;
             if swapped {
-                adopting.done();
+                state.delegated_keys().adopted(adopting);
             }
             if let Some(w) = in_force {
                 w.done();

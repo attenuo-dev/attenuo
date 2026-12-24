@@ -303,10 +303,15 @@ impl Manager {
     }
 
     /// Whether there is something for the thread to do from time to time. With the issuer key
-    /// signing the tokens only what could not be done yet.
+    /// signing the tokens only what could not be done yet, and with a leader lease to take the
+    /// keys of the time before out of memory once the node does not lead.
     pub(super) fn has_work(&self) -> bool {
         let state = self.lock();
-        self.delegates() || state.owed.is_some() || (state.pair.is_some() && !state.read)
+        let may_lose_them = !self.parts.leadership.is_single();
+        self.delegates()
+            || state.owed.is_some()
+            || (state.pair.is_some() && !state.read)
+            || (may_lose_them && self.parts.keys.snapshot().has_delegated_keys())
     }
 
     /// Before the server serves: check the retired keys, trust the rows in force, make the first
@@ -461,6 +466,26 @@ impl Manager {
         goes_on.then_some(()).ok_or(StepError::Ended)
     }
 
+    /// At the start of a takeover, before the node can serve the new term: forget the keys of an
+    /// earlier one and have the keys in force trust none of them. Another leader may have
+    /// withdrawn them, and whether it did stands in the rows, which are read later and may not be
+    /// readable then. It waits for no key service and no step.
+    ///
+    /// # Errors
+    ///
+    /// The takeover has ended; the keys in force cannot be built without them.
+    pub(super) fn begin_term(&self) -> anyhow::Result<()> {
+        let Some(pair) = self.pair() else {
+            return Ok(());
+        };
+        let mut state = self.lock();
+        self.goes_on()?;
+        self.forget(&mut state);
+        state.pair = Some(pair);
+        self.hold_none()?;
+        Ok(())
+    }
+
     /// Start with nothing when `pair` is another one than before: the keys of an earlier term
     /// sign no more, and other nodes may have made some or withdrawn some since.
     fn enter(&self, state: &mut State, pair: (u64, u64)) {
@@ -503,6 +528,9 @@ impl Manager {
             state.known.clear();
         }
         if !state.read {
+            // What is not known to have a row in force is not trusted, whatever the read says.
+            self.hold_none()
+                .map_err(StepError::at(DelegatedKeyStep::Publish))?;
             self.read_rows(state)?;
         }
         if !self.delegates() {
@@ -568,9 +596,7 @@ impl Manager {
     /// Without the lead: drop the private keys and have the keys in force trust and use no
     /// delegated one. Nothing on a node that leads and does not serve yet, since its takeover
     /// may be under way, nor when there is nothing to drop.
-    ///
-    /// It only takes keys away, whatever the term, so it needs none
-    /// ([`Leadership::hold_memory`]). The next takeover reads the rows again.
+    /// The next takeover reads the rows again.
     fn stand_down(&self) {
         let mut state = self.lock();
         let role = self.parts.leadership.state();
@@ -581,16 +607,7 @@ impl Manager {
         if state.pair.is_some() {
             self.forget(&mut state);
         }
-        let dropped = self.parts.leadership.hold_memory(|c| {
-            let current = self.parts.keys.snapshot();
-            if !current.has_delegated_keys() {
-                return Ok(false);
-            }
-            let new = self.assemble(&current, &[], None)?;
-            self.parts.keys.swap(new, c);
-            anyhow::Ok(true)
-        });
-        match dropped {
+        match self.hold_none() {
             Ok(false) => {}
             Ok(true) => tracing::info!("this node does not lead: it holds no delegated token key"),
             Err(error) => {
@@ -598,6 +615,22 @@ impl Manager {
             }
         }
         self.parts.metrics.delegated_keys(0, 0);
+    }
+
+    /// Have the keys in force trust and use no delegated one. Whether they did before.
+    ///
+    /// It only takes keys away, whatever the term, so it needs none
+    /// ([`Leadership::hold_memory`]). Called with the state locked.
+    fn hold_none(&self) -> anyhow::Result<bool> {
+        self.parts.leadership.hold_memory(|c| {
+            let current = self.parts.keys.snapshot();
+            if !current.has_delegated_keys() {
+                return Ok(false);
+            }
+            let new = self.assemble(&current, &[], None)?;
+            self.parts.keys.swap(new, c);
+            Ok(true)
+        })
     }
 
     /// Note a failed step: the next try is after a pause that doubles. The log says so once,

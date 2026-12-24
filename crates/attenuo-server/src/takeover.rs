@@ -44,7 +44,9 @@
 //! panic and a reload cut off at its time limit: the stores' admission is withdrawn, then what the
 //! sets reloaded before put in force is put back (the trusted checkpoint keys too, exactly, and the
 //! TLS certificate), so the node holds what it held before; it does not serve, steps down, and
-//! tries again later ([`crate::cluster::Leadership::ensure_ready`]). The put back runs on the
+//! tries again later ([`crate::cluster::Leadership::ensure_ready`]). The one thing that does not
+//! come back is the delegated token keys of an earlier term, which the takeover drops first: a
+//! node that does not lead holds none (`crate::delegated_keys`). The put back runs on the
 //! blocking pool (setting the audit signer waits for a checkpoint transaction). On Postgres one
 //! refusal record (`cluster.promote`, decision `deny`) lists the sets reloaded before the refusal
 //! and the refused one. A reload cut off while its last step runs on the blocking pool cannot swap
@@ -88,6 +90,13 @@ pub(crate) fn install(state: &Arc<AppState>) {
             // A new term on this node: every grant of a tenant's access ends first (each is
             // also live in its own term only), whatever the takeover does next.
             state.admin_access.clear();
+            // And no delegated token key of an earlier term is trusted from here on: another
+            // leader may have withdrawn it. The keys that are still in force come back with
+            // their rows ([`take_token_keys`]), before the node serves if they can be read.
+            state
+                .blocking(|s| s.delegated_keys().begin_term())
+                .await
+                .map_err(|e| format!("the delegated token keys of an earlier term: {e:#}"))?;
             // Before anything is written or changed: a schema or record format this build
             // may not lead on (ADR-0037 section 9), then the full rollback check (section 7:
             // nothing may be chained onto a database that lost commits), then the store's

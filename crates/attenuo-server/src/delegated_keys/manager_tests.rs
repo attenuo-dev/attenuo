@@ -2216,6 +2216,17 @@ impl Leader {
     fn new(bed: &Bed) -> Self {
         let leads = Arc::new(Leadership::manual(None));
         let node = bed.node_led_by(bed.authority.issuer(), leads.clone());
+        Self::of(node, leads)
+    }
+
+    /// One whose issuer key signs the tokens itself.
+    fn direct(bed: &Bed) -> Self {
+        let leads = Arc::new(Leadership::manual(None));
+        let issuer = bed.authority.issuer_that_signs();
+        Self::of(bed.node_with(issuer, leads.clone(), None, LONGEST), leads)
+    }
+
+    fn of(node: Node, leads: Arc<Leadership>) -> Self {
         node.manager.start().unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -2487,6 +2498,181 @@ fn a_new_term_knows_no_rows_of_the_one_before() {
     let done = Scope::run(Some(a.scope()), || a.node.withdraw()).unwrap();
     assert_eq!(done.in_force, [own.as_str()]);
     assert_eq!(done.withdrawn, [own.as_str()]);
+}
+
+/// A node trusts keys of the leader before it, another one leads and withdraws them, and the node
+/// leads again before its thread looked: it trusts none of them, also when the rows cannot be
+/// read then. The same with either way of signing.
+#[test]
+fn keys_that_another_leader_withdrew_are_not_trusted_again() {
+    for (direct, damaged) in [(true, false), (true, true), (false, false), (false, true)] {
+        let bed = Bed::new();
+        let b = Leader::new(&bed);
+        let a = if direct {
+            Leader::direct(&bed)
+        } else {
+            Leader::new(&bed)
+        };
+        b.lead(1);
+        let (token, kid) = (b.node.token().unwrap().token, b.node.signer().unwrap());
+        b.lose();
+        a.lead(2);
+        assert!(a.node.verifies(&token) && a.node.manager.has_work());
+        b.lead(3);
+        let done = Scope::run(Some(b.scope()), || b.node.withdraw()).unwrap();
+        assert!(done.withdrawn.contains(&kid));
+        b.lose();
+        if damaged {
+            bed.damaged_row(T + 9_000);
+        }
+        a.lead_again(4);
+        a.node.manager.turn();
+        assert!(!a.node.verifies(&token), "{direct} {damaged}");
+        let failing = match (direct, damaged) {
+            (true, true) => Some(KeyStatus::Failing),
+            (true, false) => None,
+            (false, true) => Some(KeyStatus::None),
+            (false, false) => Some(KeyStatus::Ok),
+        };
+        assert_eq!(a.node.manager.status(), failing);
+        let keys = a.node.keys.snapshot();
+        let listed = keys.certificates(at(T));
+        assert!(listed.iter().all(|c| c.kid != kid));
+        assert_eq!(listed.len(), usize::from(!direct && !damaged));
+    }
+}
+
+/// The first thing of a takeover forgets the keys of an earlier term, without a step and without
+/// the rows: a keys reload before the first step of the term, which knows the rows only by what is
+/// in memory, does not bring them back. A takeover that begins once more in the term starts anew too,
+/// and work of an ended term changes nothing with it.
+#[test]
+fn a_takeover_drops_the_keys_of_an_earlier_term_first() {
+    let bed = Bed::new();
+    let a = Leader::new(&bed);
+    a.lead(1);
+    let (token, old) = (a.node.token().unwrap().token, a.scope());
+    a.lead_again(2);
+    assert!(a.node.verifies(&token), "what this is about");
+    let begin = |scope| Scope::run(Some(scope), || a.node.manager.begin_term());
+    begin(old).unwrap_err();
+    assert!(a.node.verifies(&token));
+    begin(a.scope()).unwrap();
+    assert!(!a.node.verifies(&token) && a.node.listed().is_empty());
+    bed.damaged_row(T + 9_000);
+    Scope::run(Some(a.scope()), || a.node.reload(&bed.authority, &[])).unwrap();
+    assert!(!a.node.verifies(&token));
+    let over = "UPDATE delegated_keys SET withdrawn_at = created_at WHERE kid = 'damaged'";
+    bed.sql(Table::Rows, over);
+    a.node.manager.turn();
+    assert!(a.node.verifies(&token) && a.node.signer().is_some());
+    begin(a.scope()).unwrap();
+    assert!(a.node.listed().is_empty());
+    a.node.manager.turn();
+    assert!(a.node.verifies(&token) && a.node.signer().is_some());
+}
+
+/// Such a node has a thread while it holds keys of before, and the thread takes them out of memory
+/// when the node does not lead any more, and ends then. A keys reload that brings some back starts
+/// it, and so does a takeover that could not read the rows.
+#[test]
+fn a_node_that_signs_with_the_issuer_key_drops_the_keys_of_before_with_the_lead() {
+    let bed = Bed::new();
+    let a = Leader::direct(&bed);
+    let (keys, leads) = (a.node.keys.clone(), a.leads.clone());
+    let keeper = Keeper::start(Arc::into_inner(a.node.manager).unwrap()).unwrap();
+    let runs = || *keeper.runs.lock().unwrap();
+    let lead = |epoch| {
+        leads.set_serving(Some(epoch));
+        a.runtime.block_on(leads.ensure_ready());
+        let (term, epoch) = leads.serving().unwrap();
+        Some(Scope::Term { term, epoch })
+    };
+    let until_it_ends = || {
+        let start = Instant::now();
+        while runs() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let scope = lead(1);
+    Scope::run(scope, || keeper.take_over());
+    assert!(!runs(), "there is no key");
+    let (_, c) = certified(&bed.authority.issuer(), T, T + LIFETIME);
+    bed.insert(&c);
+    let mut adopting = keeper.adopting();
+    let new = IssuerKeys::new(bed.authority.issuer_that_signs()).unwrap();
+    let new = Scope::run(scope, || adopting.keys(new)).unwrap();
+    keys.swap(new, &crate::cluster::Changing::for_tests());
+    keeper.adopted(adopting);
+    assert!(keys.snapshot().has_delegated_keys() && runs());
+    leads.set_serving(None);
+    until_it_ends();
+    assert!(!keys.snapshot().has_delegated_keys());
+
+    bed.damaged_row(T + 9_000);
+    Scope::run(lead(2), || keeper.take_over());
+    assert!(!keys.snapshot().has_delegated_keys());
+    assert_eq!(keeper.status(), Some(KeyStatus::Failing));
+    assert!(runs(), "the rows are read again");
+    leads.set_serving(None);
+    until_it_ends();
+}
+
+/// A takeover that is refused leaves the node with the files it had before and without the
+/// delegated keys: whether they are still in force is known to whoever leads. The thread of the
+/// keys has ended here, so that it is the takeover that drops them.
+#[tokio::test]
+async fn a_refused_takeover_leaves_no_delegated_key_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("attenuo.toml");
+    let text = format!(
+        "[issuer]\nissuer = \"https://attenuo.test\"\nprivate_key_pem_path = {:?}\n\n\
+         [audit]\nsqlite_path = \":memory:\"\n\n[admin]\ntoken = \"{}\"\n",
+        dir.path().join("issuer.pem").to_str().unwrap(),
+        "admin-".repeat(8)
+    );
+    std::fs::write(&file, text).unwrap();
+    let state = crate::state::AppState::from_config_with_leadership(
+        &crate::config::Config::load(&file).unwrap(),
+        attenuo_core::clock::system_clock(),
+        Leadership::manual(None),
+    );
+    let state = Arc::new(state.unwrap());
+    crate::takeover::install(&state);
+    let tenant = Arc::clone(state.tenants().default_tenant());
+    let keys = || tenant.keys.snapshot();
+    let now = state.now().unix_timestamp();
+    let (_, c) = certified(&keys().issuer, now, now + LIFETIME);
+    let row = DelegatedKeyRow::new(tenant.stores.leases.tenant(), &c, None, at(now)).unwrap();
+    let leases = &*tenant.stores.leases;
+    assert!(attenuo_audit::DelegatedKeys::insert_delegated_key(leases, &row).unwrap());
+
+    state.leadership.set_serving(Some(1));
+    state.leadership.ensure_ready().await;
+    assert!(state.leadership.is_serving());
+    assert_eq!(keys().certificates(at(now)).len(), 1);
+    state.delegated_keys().manager.gate().close();
+    std::fs::write(&file, "no config").unwrap();
+    state.leadership.set_serving(None);
+    assert!(keys().has_delegated_keys(), "what this is about");
+    state.leadership.set_serving(Some(2));
+    state.leadership.ensure_ready().await;
+    assert!(!state.leadership.is_serving(), "it was refused");
+    assert!(!keys().has_delegated_keys());
+}
+
+/// A leader without a row and without a key: its JWK Set says for how long to keep it, as that of
+/// every server whose tokens delegated keys sign, since a key may come at any time.
+#[test]
+fn a_new_leader_without_a_key_says_how_long_to_keep_its_empty_list() {
+    let bed = Bed::new();
+    let a = Leader::new(&bed);
+    bed.authority.away(true);
+    a.lead(1);
+    assert!(a.node.listed().is_empty() && bed.rows().is_empty());
+    let age = a.node.keys.snapshot().jwks_max_age(at(T));
+    assert_eq!(age, Some(time::Duration::seconds(AHEAD / 2)));
 }
 
 /// Run `f` and answer what it logged on this thread.
