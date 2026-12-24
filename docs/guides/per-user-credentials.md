@@ -1,6 +1,6 @@
 # Calling an MCP server as the user
 
-**Experimental.** It may change in any release; every change is announced in the CHANGELOG. Off unless you configure it. It does not work with tenants (`[tenancy]`) yet. It was tested against a fake broker, and run with Keycloak 26.8.2 in dev mode, all on one machine over plain HTTP, with two users and two small MCP servers of a script ([what was tried](#what-was-tried)). No other broker was tried.
+**Experimental.** It may change in any release; every change is announced in the CHANGELOG. Off unless you configure it. A tenant's file can have it too ([below](#in-a-tenants-file)), but no release lets you turn tenants on yet. It was tested against a fake broker, and run with Keycloak 26.8.2 in dev mode, all on one machine over plain HTTP, with two users and two small MCP servers of a script ([what was tried](#what-was-tried)). No other broker was tried.
 
 Without this, attenuo sends one shared secret to an MCP server, whoever the user is ([`[upstreams.credential]`](../reference/config.md#upstreamscredential)). With it:
 
@@ -51,9 +51,66 @@ All keys are in the [configuration reference](../reference/config.md#tokenbroker
 - `assertion_audience` names the broker, and must not be a name of attenuo.
 - Each upstream asks for something of its own with `audience`, `resource` or `scope`. The MCP server sees the token and could use it elsewhere, so the token must be good for that server only. attenuo does not read the token, so [look at one yourself](#look-at-a-token-before-you-use-it).
 - `[dev] allow_root_mint` must be off.
+- One file has at most 32 `[[token_brokers]]` and at most 128 upstreams with `kind = "user_exchange"`.
 - The user is named by the `sub` of the identity provider. When your provider gives one person another `sub` in each application, as Entra ID does by its documentation, set `user_key_claim = "oid"` and `attribute_claims = ["oid"]` on the `[[idps]]` entry. A run without the claim is then refused.
 
 The server reads the client secret once, at start. A change of it, or of any of these keys, needs a restart.
+
+### In a tenant's file
+
+**Tenants cannot be turned on yet**: a server with `[tenancy] enabled = true` does not start. This part says what is built for them.
+
+The sections go into the tenant's own file, `<directory>/<name>/tenant.toml`. Here is the tenant `acme`:
+
+```toml
+[[idps]]
+issuer = "https://idp.acme.example"
+
+[[token_brokers]]
+name = "corp"
+token_url = "https://sso.acme.example/realms/corp/protocol/openid-connect/token"
+grant = "jwt_bearer"
+assertion_audience = "https://sso.acme.example/realms/corp"
+idp = "https://idp.acme.example"
+client_id = "attenuo-proxy"
+client_auth = "client_secret_basic"
+client_secret_path = "broker.secret"
+
+[[upstreams]]
+name = "jira"
+url = "https://jira-mcp.acme.example/mcp"
+
+[upstreams.credential]
+kind = "user_exchange"
+broker = "corp"
+scope = "jira"
+```
+
+What differs from the server's own file:
+
+- **Files.** `client_secret_path` and `ca_pem_path` are paths in the tenant's directory, as [every path of the file](../reference/config.md#the-tenant-file-tenanttoml).
+- **Addresses.** `token_url` must be allowed by `[tenancy] egress_allow`. This is checked when the tenant loads and again at each connection.
+- **Trust at the broker.** The statement is signed with the tenant's key, and its `iss` is the tenant's issuer, `<public_url>/t/acme`. So the broker needs that issuer and the tenant's JWKS, `<public_url>/t/acme/.well-known/jwks.json`, and not those of the server.
+- **Limits.** The two limits of a file hold for each tenant's file. At most 16 statements are signed at once for each tenant, as for a server without tenants, so a slow external signer of one tenant does not hold up the others.
+- **Memory.** Each tenant has tokens, limits, places at the broker and pauses of its own. The tokens can take up to 128 MiB for each tenant: 64 MiB of those that are sent and 64 MiB of older ones.
+- **Metrics.** The tenant's series of `upstream_user_tokens_total` have a `tenant` label.
+
+A change takes a tenants reload (`POST /admin/tenants/reload`) and no restart:
+
+| What the reload finds | What happens to the tokens in memory |
+| --- | --- |
+| The upstream, its broker and their files are as before | They are sent as before, also when another part of the file changed. |
+| The upstream's `url` changed, or its `broker`, `scope`, `resource` or `audience`, its broker's entry, the client secret or the CA file | A call that comes after the reload is sent with none from before. The first one asks the broker. Answers are still searched for the old ones, unless the `idp` changed too (next row). |
+| The upstream's broker has another `idp`, or its provider another `user_key_claim` | None from before is sent, and answers are **not** searched for them: the user has another name in attenuo's memory now. |
+| The upstream has another `name`, at the same URL or not | None from before is sent, and answers of the upstream under its new name are **not** searched for them. |
+| The upstream's credential has another `kind` | None is sent any more, and answers are **not** searched for them. |
+| The upstream is gone | They are not sent any more. |
+| The tenant is disabled or removed | All of its tokens are dropped, so there is nothing to search for. |
+| The file is refused | Nothing changes. |
+
+- **A call that waits for a token during such a change** gets `503` `upstream_credential_unavailable`, and the next try asks with the new settings. If its request to the broker still waited, for a place or for the signer, it is not sent. A request whose connection has begun still goes out, for up to 5 seconds, with the old client secret and to the old address. Normally that is a matter of milliseconds.
+- **A session that is open at the reload.** When the MCP server sends attenuo a request in it that attenuo answers itself, as for `sampling`, that answer goes out with the token of the session, to the same URL. So does the `DELETE` with which attenuo ends a session that it refused. Both send a token only to the server that has it already. Within `[proxy] stream_recheck_seconds` (2 by default) of the reload the streams of the old state end.
+- **An old token stays good at the broker** until it expires. End the old tokens at the broker when you change the secret because somebody else has it, and after each change for which the table says that answers are not searched: from then on attenuo does not hold back an answer that has one. When you take back such a change of the `idp`, `user_key_claim`, `name` or `kind`, the search goes on for the tokens that have not expired.
 
 ## Set up the broker
 
@@ -151,7 +208,7 @@ Answer `400` with `invalid_grant` for a user you do not know or do not allow.
 
 ## Before you change who the users are
 
-**The links at the broker.** Before you change `idp` of a broker or `user_key_claim` of its provider, remove the users' links at the broker. Then restart attenuo with the change, and only then make the links again with the new values. A link holds the user's id and not the provider it came from. If an old link stays, user `1001` of the new provider gets the account of the old provider's `1001`.
+**The links at the broker.** Before you change `idp` of a broker or `user_key_claim` of its provider, remove the users' links at the broker. Then restart attenuo with the change. For a tenant's file make a tenants reload, and check in `GET /admin/tenants` that it was not refused. Only then make the links again with the new values. A link holds the user's id and not the provider it came from. If an old link stays, user `1001` of the new provider gets the account of the old provider's `1001`.
 
 **Runs that are still alive.** A run from before a change of the configuration lives until it expires. The server cannot tell these from the run of a user:
 
@@ -170,7 +227,7 @@ Nothing was sent to the MCP server in any of these cases but the last. The agent
 | `502` `upstream_user_refused` | The broker knows no such user, has no link for them, or blocks them. | The warning in attenuo's log has the broker's reason, which can name the user. **When every user gets it**, the broker does not trust attenuo: check its issuer, `aud`, key and clock. |
 | `502` `upstream_credential_unavailable` | Trying again does not help. The broker refused attenuo's client or a scope, or its answer breaks a rule, or the statement cannot be signed. | The error in the log names the broker or the upstream, and the rule. |
 | `503` `upstream_credential_unavailable`, with `Retry-After` | The broker did not answer, or answered `5xx` or `429`, or too many requests wait for it. Also a call for a user whose token was fetched less than 10 seconds ago and then refused by the MCP server. | Is the broker up? |
-| `503` `signer_unavailable`, with `Retry-After` | The [external signer](deploying.md#when-vault-is-down) gave no signature. | Vault, and `max_signatures_per_second`. |
+| `503` `signer_unavailable`, with `Retry-After` | The [external signer](deploying.md#when-vault-is-down) gave no signature, or 16 statements were being signed already and none was done within 5 seconds. | Vault or Google Cloud KMS, and `max_signatures_per_second`. How long does a signature take? |
 | `502` `upstream_auth_refused` | The MCP server refused the token with a `401`. attenuo does not send the call again. | Does the server accept tokens of this broker, for this audience? |
 
 A call that the policy allowed counts against the run's limits, and uses up its approval, even when it then fails like this.
@@ -187,8 +244,9 @@ The counter [`upstream_user_tokens_total`](../reference/http-api.md#metrics) has
 
 An answer is searched for every token of this user and this MCP server that is still sent, and for older ones that have not expired:
 
-- the newest 64 older ones for one user and one MCP server, and 50,000 of them or 64 MiB in all. When one is dropped for this, a warning is in the log;
-- none from before a restart or a takeover by another node: the memory starts empty;
+- the newest 64 older ones for one user and one MCP server, and 50,000 of them or 64 MiB in all for each tenant. When one is dropped for this, a warning is in the log;
+- none from before a restart, a takeover by another node, or the time its tenant was disabled: the memory starts empty;
+- none from before a tenants reload that gave the user or the upstream another name in the memory, or the upstream another `kind` of credential ([which changes these are](#in-a-tenants-file));
 - none in another encoding, and none of another user.
 
 So let tokens live for less than 64 times `max_cache_seconds` at the broker: about 5 hours with the default. When one user works through several lists of agents at one MCP server, they share the 64, so make it shorter.

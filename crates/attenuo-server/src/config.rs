@@ -19,7 +19,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod console_oidc;
+mod console_scim;
 mod encryption;
+mod gcp_kms;
 mod overrides;
 mod store;
 mod tenancy;
@@ -29,10 +31,16 @@ pub use console_oidc::{
     check_roles, claim_name_ok, roles_from_toml, CheckedOidc, ConsoleOidcSection,
     ConsoleRoleMapping, CALLBACK_PATH, MAX_IDLE_MINUTES, MAX_SESSION_HOURS, MAX_STEP_UP_SECONDS,
 };
+pub(crate) use console_scim::check_scim_tokens;
+pub use console_scim::{
+    scim_tokens_from_toml, ConsoleScimSection, ConsoleScimToken, UnknownAccountsRule,
+    MAX_ACCOUNTS_RANGE, MAX_GROUPS_RANGE, MAX_MEMBERS_RANGE, MAX_SCIM_TOKENS,
+};
 pub use encryption::{
     EncryptionBackend, EncryptionSection, EncryptionVaultSection, DEFAULT_DEK_MAX_AGE_SECONDS,
     DEFAULT_INDEX_KEY_MAX_AGE_SECONDS, DEK_MAX_AGE_RANGE, INDEX_KEY_MAX_AGE_RANGE, MIN_CACHED_KEYS,
 };
+pub use gcp_kms::{GcpCredentials, GcpKmsSignerSection, GcpProtectionLevel, TokenSigning};
 pub use overrides::{EnvOverride, OVERRIDE_PREFIX};
 pub use store::{
     StoreBackend, StoreReplication, StoreRollbackReference, StoreSection, StoreTls,
@@ -1004,6 +1012,10 @@ pub struct IssuerSection {
     /// this host (ADR-0035). Exclusive with `private_key_pem_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<VaultSignerSection>,
+    /// `[issuer.gcp_kms]`: the signing key is held by Google Cloud KMS (ADR-0041). Exclusive
+    /// with `private_key_pem_path` and `[issuer.vault]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_kms: Option<GcpKmsSignerSection>,
 }
 
 /// `[issuer.vault]`: sign with an Ed25519 key of HashiCorp Vault's Transit secrets engine
@@ -1200,6 +1212,7 @@ impl Default for IssuerSection {
             private_key_pem_path: None,
             previous_key_paths: Vec::new(),
             vault: None,
+            gcp_kms: None,
         }
     }
 }
@@ -2957,6 +2970,12 @@ pub struct AdminUiSection {
     /// before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc: Option<ConsoleOidcSection>,
+    /// `[admin_ui.scim]`: the identity provider ends console access (ADR-0045). Read and
+    /// checked, and refused at start until a later release accepts it
+    /// ([`Config::refuse_console_scim_at_start`]). Never serialized when absent, so the section
+    /// digests of a config without it are as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scim: Option<ConsoleScimSection>,
 }
 
 impl AdminUiSection {
@@ -3022,6 +3041,7 @@ impl Default for AdminUiSection {
             allow_write: false,
             tls: None,
             oidc: None,
+            scim: None,
         }
     }
 }
@@ -4562,10 +4582,11 @@ fn toml_place(text: &str, at: usize) -> String {
 }
 
 /// A digest of each top-level section of a config, but `[[agents]]`, `[[peps]]`,
-/// `[[admin.operators]]` and the keys of `[issuer]` (`private_key_pem_path`,
-/// `previous_key_paths`, `[issuer.vault]`), which have reloads of their own: what `POST /admin/agents/reload`
-/// and `POST /admin/keys/reload` compare the file with, to say which sections differ from the
-/// ones in force and so need a restart. Only digests are kept, no value of the config.
+/// `[[admin.operators]]`, `[[admin_ui.scim.tokens]]` and the keys of `[issuer]`
+/// (`private_key_pem_path`, `previous_key_paths`, `[issuer.vault]`, `[issuer.gcp_kms]`), which
+/// have reloads of their own: what `POST /admin/agents/reload` and `POST /admin/keys/reload`
+/// compare the file with, to say which sections differ from the ones in force and so need a
+/// restart. Only digests are kept, no value of the config.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct SectionDigests(BTreeMap<String, [u8; 32]>);
 
@@ -4596,7 +4617,7 @@ impl SectionDigests {
 
 impl Config {
     /// The [`SectionDigests`] of this config: each top-level key of its serialization, but
-    /// `agents`, `peps`, `admin.operators` and the key files of `issuer`, as `[name]` for a table and `[[name]]` for an
+    /// `agents`, `peps`, `admin.operators`, `admin_ui.scim.tokens` and the key files of `issuer`, as `[name]` for a table and `[[name]]` for an
     /// array of tables, with the SHA-256 of its JSON form. Defaults are serialized too, so a
     /// section left out of the file and one written with its default values compare equal.
     ///
@@ -4620,12 +4641,19 @@ impl Config {
                     admin.remove("operators");
                 }
             }
+            // The provider's tokens, which `POST /admin/operators/reload` reads.
+            if key == "admin_ui" {
+                if let Some(scim) = v.get_mut("scim").and_then(serde_json::Value::as_object_mut) {
+                    scim.remove("tokens");
+                }
+            }
             // The key files, which `POST /admin/keys/reload` reads.
             if key == "issuer" {
                 if let Some(issuer) = v.as_object_mut() {
                     issuer.remove("private_key_pem_path");
                     issuer.remove("previous_key_paths");
                     issuer.remove("vault");
+                    issuer.remove("gcp_kms");
                 }
             }
             let name = if v.is_array() {
@@ -6925,6 +6953,7 @@ mod tests {
             allow_write: false,
             tls: None,
             oidc: None,
+            scim: None,
         };
         for ok in [
             at("127.0.0.1:9101", true, false),

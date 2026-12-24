@@ -7,8 +7,8 @@
 //! let the read end, then open them. A clear entry needs no key and none is asked for.
 //!
 //! **How often a key is asked for.** Once a key cannot be had, none is asked for again. A key
-//! that was withdrawn is not asked for again for the other entries under it
-//! ([`RefusedKeys`]), while entries under other keys are still opened. An entry that does not
+//! that was withdrawn, or that the key service refuses alone, is not asked for again for the
+//! other entries under it ([`RefusedKeys`]), while entries under other keys are still opened. An entry that does not
 //! open says nothing of its key, so it stops nothing.
 //!
 //! **How long.** An answer holds a thread while it opens, and each key may take as long as the
@@ -79,9 +79,9 @@ impl<'a> Opener<'a> {
             return Ok(entry.record.clone());
         }
         let started = Instant::now();
-        if self.refused.holds(entry, started) {
+        if let Some(kind) = self.refused.holds(entry, started) {
             return Err(AuditError::Sealing {
-                kind: SealingFault::Withdrawn,
+                kind,
                 detail: "a key of this entry was refused for another one a moment ago".into(),
             });
         }
@@ -99,29 +99,20 @@ impl<'a> Opener<'a> {
         let opened = self.audit.open_entry(entry);
         self.spent += started.elapsed();
         match opened {
-            Err(AuditError::Sealing { kind, detail })
-                if !has_keys
-                    || !matches!(kind, SealingFault::Withdrawn | SealingFault::Refused) =>
-            {
-                self.unavailable = Some(detail.clone());
-                Err(unavailable(detail))
-            }
-            Err(AuditError::Sealing {
-                kind: SealingFault::Withdrawn,
-                detail,
-            }) => {
-                self.refused.note(entry, Instant::now());
-                Err(AuditError::Sealing {
-                    kind: SealingFault::Withdrawn,
-                    detail,
-                })
+            Err(AuditError::Sealing { kind, detail }) => {
+                if !has_keys || unopened(kind).is_none() {
+                    self.unavailable = Some(detail.clone());
+                    return Err(unavailable(detail));
+                }
+                self.refused.note(entry, kind, Instant::now());
+                Err(AuditError::Sealing { kind, detail })
             }
             other => other,
         }
     }
 
-    /// The record of `entry`, or why it does not open, now or later: its key was withdrawn, or
-    /// the entry is not what the key sealed.
+    /// The record of `entry`, or why it does not open, now or later: its key was withdrawn or is
+    /// refused alone, or the entry is not what the key sealed.
     ///
     /// # Errors
     ///
@@ -132,16 +123,22 @@ impl<'a> Opener<'a> {
     ) -> Result<Result<DecisionRecord, Unopened>, AuditError> {
         match self.record(entry) {
             Ok(record) => Ok(Ok(record)),
-            Err(AuditError::Sealing {
-                kind: SealingFault::Withdrawn,
-                ..
-            }) => Ok(Err(Unopened::KeyWithdrawn)),
-            Err(AuditError::Sealing {
-                kind: SealingFault::Refused,
-                ..
-            }) => Ok(Err(Unopened::NotOpened)),
-            Err(e) => Err(e),
+            Err(e) => match &e {
+                AuditError::Sealing { kind, .. } => unopened(*kind).map(Err).ok_or(e),
+                _ => Err(e),
+            },
         }
+    }
+}
+
+/// Why an entry that failed to open with `fault` does not open now or later. `None` for keys that
+/// cannot be had for now, and for a fault this code does not know.
+pub(crate) fn unopened(fault: SealingFault) -> Option<Unopened> {
+    match fault {
+        SealingFault::Withdrawn => Some(Unopened::KeyWithdrawn),
+        // The key service gives the tenant's other keys back, so nobody withdrew them.
+        SealingFault::KeyRefused | SealingFault::Refused => Some(Unopened::NotOpened),
+        _ => None,
     }
 }
 

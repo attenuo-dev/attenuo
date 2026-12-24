@@ -129,6 +129,8 @@ The answer counts the sessions it ended (`revoked`) and the sign-ins in progress
 
 A sign-in in progress does not say whose it is until the provider sends the browser back, so the revocation cancels every sign-in in progress, of every operator: anyone who was at the provider's sign-in page at that moment gets `console_login_state_invalid` and signs in again. That is what stops a sign-in of the removed person that was already under way (say, held at the provider while step 1 happened) from making a session after step 2. It is also the cost of the route: each call makes everyone who is signing in start again, which is why it needs `admin`, a recent sign-in from the console, and is limited to 6 calls a minute per caller. Revoke the accounts you need, then stop.
 
+To sign everyone out at once, send `{"all": true}` in place of the `sub`. Use it when you cannot tell whose session is a problem, or after the database was restored from a backup, which can bring old sessions back. It ends your own console session too, and it blocks nobody: whoever can still sign in at the provider signs in again. The role, the recent sign-in and the limit are the same as above. A body with both `sub` and `all` is refused.
+
 Reloading a mapping that no longer matches them ends their sessions too. Between sign-ins, a session is checked against the provider again only at a step-up (below), which reads their groups afresh.
 
 ### When a person leaves

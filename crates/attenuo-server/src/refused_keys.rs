@@ -2,7 +2,7 @@
 //! short while ago (ADR-0040 section 4).
 //!
 //! A refused key opens none of the entries sealed under it, and there can be many in a row: a
-//! long log whose old key was withdrawn. Each question costs calls to the key service, and each
+//! long log whose old key was withdrawn, or whose key row is damaged. Each question costs calls to the key service, and each
 //! refusal drops every key the tenant has in the cache, also those that requests seal with. So
 //! whoever opens entry after entry asks once, and again when [`HOLD`] has passed: a withdrawal
 //! can be undone.
@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use attenuo_audit::AuditEntry;
+use attenuo_audit::{AuditEntry, SealingFault};
 
 /// How long a refusal answers for the other entries under the same keys.
 const HOLD: Duration = Duration::from_secs(60);
@@ -24,32 +24,40 @@ const MAX_HELD: usize = 1024;
 /// tenant's own.
 #[derive(Default)]
 pub(crate) struct RefusedKeys {
-    /// The data key and the index key of the entry that was refused, and when the refusal ends.
-    /// The answer does not say which of the two it was, so only the same two are held.
-    until: HashMap<(String, String), Instant>,
+    /// The data key and the index key of the entry that was refused, when the refusal ends, and
+    /// what it was. The answer does not say which of the two keys it was, so only the same two
+    /// are held.
+    until: HashMap<(String, String), (Instant, SealingFault)>,
 }
 
 impl RefusedKeys {
-    /// Whether the keys of `entry` were refused less than [`HOLD`] before `now`. `false` for an
-    /// entry in the clear.
-    pub(crate) fn holds(&self, entry: &AuditEntry, now: Instant) -> bool {
-        !self.until.is_empty()
-            && keys_of(entry).is_some_and(|k| self.until.get(&k).is_some_and(|end| now < *end))
+    /// What the refusal of the keys of `entry` less than [`HOLD`] before `now` was. `None` with
+    /// no such refusal, and for an entry in the clear.
+    pub(crate) fn holds(&self, entry: &AuditEntry, now: Instant) -> Option<SealingFault> {
+        if self.until.is_empty() {
+            return None;
+        }
+        let (end, fault) = self.until.get(&keys_of(entry)?)?;
+        (now < *end).then_some(*fault)
     }
 
-    /// The keys of `entry` were refused at `now`.
-    pub(crate) fn note(&mut self, entry: &AuditEntry, now: Instant) {
+    /// Opening `entry` failed with `fault` at `now`. Held only when it is a refusal of a key:
+    /// another fault says nothing of the next entry.
+    pub(crate) fn note(&mut self, entry: &AuditEntry, fault: SealingFault, now: Instant) {
+        if !matches!(fault, SealingFault::Withdrawn | SealingFault::KeyRefused) {
+            return;
+        }
         let Some(keys) = keys_of(entry) else {
             return;
         };
-        self.until.retain(|_, end| now < *end);
+        self.until.retain(|_, (end, _)| now < *end);
         if self.until.len() >= MAX_HELD {
-            let first = self.until.iter().min_by_key(|(_, end)| **end);
+            let first = self.until.iter().min_by_key(|(_, (end, _))| *end);
             if let Some(first) = first.map(|(k, _)| k.clone()) {
                 self.until.remove(&first);
             }
         }
-        self.until.insert(keys, now + HOLD);
+        self.until.insert(keys, (now + HOLD, fault));
     }
 }
 
@@ -93,19 +101,25 @@ mod tests {
         let (d1, d2, i1, i2) = (dek("d1"), dek("d2"), index("i1"), index("i2"));
         let now = Instant::now();
         let mut refused = RefusedKeys::default();
-        assert!(!refused.holds(&sealed(&d1, &i1), now));
+        assert_eq!(refused.holds(&sealed(&d1, &i1), now), None);
 
-        refused.note(&sealed(&d1, &i1), now);
-        assert!(refused.holds(&sealed(&d1, &i1), now));
-        assert!(!refused.holds(&sealed(&d2, &i1), now));
-        assert!(!refused.holds(&sealed(&d1, &i2), now));
-        let clear = AuditEntry::next(None, record());
-        refused.note(&clear, now);
-        assert!(!refused.holds(&clear, now));
-
+        // Neither says anything of the next entry under the same keys.
+        for other in [SealingFault::Unavailable, SealingFault::Refused] {
+            refused.note(&sealed(&d1, &i1), other, now);
+            assert_eq!(refused.holds(&sealed(&d1, &i1), now), None);
+        }
         let last = now + HOLD - Duration::from_millis(1);
-        assert!(refused.holds(&sealed(&d1, &i1), last));
-        assert!(!refused.holds(&sealed(&d1, &i1), now + HOLD));
+        for fault in [SealingFault::Withdrawn, SealingFault::KeyRefused] {
+            refused.note(&sealed(&d1, &i1), fault, now);
+            assert_eq!(refused.holds(&sealed(&d1, &i1), now), Some(fault));
+            assert_eq!(refused.holds(&sealed(&d2, &i1), now), None);
+            assert_eq!(refused.holds(&sealed(&d1, &i2), now), None);
+            assert_eq!(refused.holds(&sealed(&d1, &i1), last), Some(fault));
+            assert_eq!(refused.holds(&sealed(&d1, &i1), now + HOLD), None);
+        }
+        let clear = AuditEntry::next(None, record());
+        refused.note(&clear, SealingFault::Withdrawn, now);
+        assert_eq!(refused.holds(&clear, now), None);
     }
 
     #[test]
@@ -119,14 +133,15 @@ mod tests {
         let mut refused = RefusedKeys::default();
         let entries: Vec<AuditEntry> = (0..=MAX_HELD).map(entry).collect();
         for (n, e) in entries.iter().enumerate() {
-            refused.note(e, start + Duration::from_millis(n as u64));
+            let at = start + Duration::from_millis(n as u64);
+            refused.note(e, SealingFault::Withdrawn, at);
         }
         let now = start + Duration::from_secs(2);
         assert_eq!(refused.until.len(), MAX_HELD);
-        assert!(!refused.holds(&entries[0], now));
-        assert!(entries[1..].iter().all(|e| refused.holds(e, now)));
+        assert_eq!(refused.holds(&entries[0], now), None);
+        assert!(entries[1..].iter().all(|e| refused.holds(e, now).is_some()));
         // What has ended makes room.
-        refused.note(&entries[0], start + HOLD * 2);
+        refused.note(&entries[0], SealingFault::Withdrawn, start + HOLD * 2);
         assert_eq!(refused.until.len(), 1);
     }
 }

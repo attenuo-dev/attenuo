@@ -75,6 +75,24 @@ pub struct ApiError {
 }
 
 impl ApiError {
+    /// The answer to a token request that failed with `e`: as [`From`], but keys that were
+    /// withdrawn answer as keys that cannot be had for now (ADR-0040 section 4). The agent that
+    /// asks can do nothing about the one or the other but try again later.
+    pub(crate) fn of_token_request(e: attenuo_audit::AuditError) -> Self {
+        use attenuo_audit::{AuditError, SealingFault};
+        match e {
+            AuditError::Sealing {
+                kind: SealingFault::Withdrawn,
+                detail,
+            } => AuditError::Sealing {
+                kind: SealingFault::Unavailable,
+                detail,
+            }
+            .into(),
+            e => e.into(),
+        }
+    }
+
     /// The answer's stable code, sent as `code`: the sub-code when there is one
     /// ([`Self::with_description`], [`Self::with_code`]), `error` otherwise. Always an entry of
     /// [`ERROR_CODES`] (checked in debug builds).
@@ -348,8 +366,10 @@ impl IntoResponse for ApiError {
 /// | `LeaderFenced`, `NotLeader`, `ReplicationRefused` (Postgres only: this node does not lead) | 503 | `temporarily_unavailable`, code `not_leader`, `Retry-After: 1` |
 /// | `RollbackDetected` (Postgres only: the database lost entries this node saw) | 503 | `temporarily_unavailable`, code `audit_rollback_detected`, `Retry-After: 1` |
 /// | `Sealing` of kind `Unavailable` (the keys of sealed values cannot be had now) | 503 | `temporarily_unavailable`, code `encryption_key_unavailable`, a fixed detail, `Retry-After: 5` |
-/// | `Sealing` of another kind | 500 | `server_error`, no detail |
-/// | `RevokedInPart` (a revocation failed after it revoked leases, or may have) | as the error it holds | as that error; for a `Sealing` one the detail is [`REVOKED_IN_PART_DETAIL`] |
+/// | `Sealing` of kind `Withdrawn` (the key service refuses the tenant's own keys) | 410 | `encryption_key_withdrawn`, a fixed detail; at the token routes 503 `encryption_key_unavailable` (`ApiError::of_token_request`) |
+/// | `Sealing` of kind `KeyRefused` (the key service refuses one key, whose row may be damaged) | 500 | `server_error`, no detail |
+/// | `Sealing` of kind `Refused` | 500 | `server_error`, no detail |
+/// | `RevokedInPart` (a revocation failed after it revoked leases, or may have) | as the error it holds | as that error; for a `Sealing` one the detail is a fixed one |
 /// | `SessionsEndedInPart` (the end of an account's console sessions failed after it began) | as the error it holds | as that error; its one route has a detail of its own (`crate::console_oidc`) |
 ///
 /// A route whose answer depends on more than the variant keeps its own arm before falling back
@@ -496,9 +516,22 @@ impl From<attenuo_audit::AuditError> for ApiError {
                 .with_code("encryption_key_unavailable")
                 .with_retry_after(KEY_RETRY_AFTER_SECONDS)
             }
-            E::RevokedInPart(e) => {
-                let sealing = matches!(*e, E::Sealing { .. });
-                let mut answer = ApiError::from(*e);
+            // The key service refuses the tenant's keys: a retry changes nothing until the key's
+            // owner gives access back.
+            E::Sealing {
+                kind: attenuo_audit::SealingFault::Withdrawn,
+                detail,
+            } => {
+                tracing::error!(%detail, "refused: the keys of sealed values were withdrawn");
+                ApiError::new(
+                    StatusCode::GONE,
+                    "encryption_key_withdrawn",
+                    SEALING_WITHDRAWN_DETAIL,
+                )
+            }
+            E::RevokedInPart { error, .. } => {
+                let sealing = matches!(*error, E::Sealing { .. });
+                let mut answer = ApiError::from(*error);
                 if sealing {
                     answer.detail = REVOKED_IN_PART_DETAIL.into();
                 }
@@ -530,7 +563,7 @@ impl From<attenuo_audit::AuditError> for ApiError {
             // report, which answers that it is not known; a route that ever meets it is a
             // server fault.
             | E::Tenancy { .. }
-            // A withdrawn key, or a value or key that may not be used: the cause is in the log.
+            // A value or key that may not be used: the cause is in the log.
             | E::Sealing { .. }) => ApiError::internal(e),
             // Only the Postgres store returns these: the database's epoch is not this node's,
             // or its self-fence has come (ADR-0037 section 2). The client goes to the leader.
@@ -579,6 +612,12 @@ pub const SEALING_UNAVAILABLE_DETAIL: &str = "the keys of the stored values this
      cannot be used right now, so it was not completed; a single-use credential it sent may be \
      used up; retry later";
 
+/// The `detail` of the `410` sent while the key service refuses the keys of sealed values: fixed.
+/// As [`SEALING_UNAVAILABLE_DETAIL`], it does not say that nothing was changed.
+pub const SEALING_WITHDRAWN_DETAIL: &str = "the key service refuses the keys of the stored values \
+     this request needs (the key was withdrawn, disabled or destroyed), so it was not completed; \
+     it works again once access to the key is given back";
+
 /// The `detail` of a revocation by user that failed for a key before it revoked anything: fixed.
 pub const REVOKED_NOTHING_DETAIL: &str = "no lease was revoked: a key that the user's leases \
      are looked up by cannot be used; send the same call again once it can. A revocation by \
@@ -623,11 +662,13 @@ pub const AUDIT_OUTCOME_UNKNOWN_DETAIL: &str = "the audit store could not say wh
      applied and nothing it charged was given back (see the server log)";
 
 /// `code` of an answer refused because the external signer that holds the issuer key
-/// (`[issuer.vault]`, ADR-0035) gave no usable signature: nothing was signed or written.
+/// (`[issuer.vault]`, `[issuer.gcp_kms]`) gave no usable signature: nothing was signed or
+/// written.
 pub const SIGNER_UNAVAILABLE: &str = "signer_unavailable";
 
 /// `code` of an answer refused because what was to be signed is longer than the external
-/// signer that holds the issuer key signs. It is refused before the signer is asked.
+/// signer that holds the issuer key signs. It is refused before the signer is asked when the
+/// limit is known, and by the signer otherwise.
 pub const SIGNER_MESSAGE_TOO_LARGE: &str = "signer_message_too_large";
 
 /// The code of a tenant at its quota of live leases or pending approvals (`429`, ADR-0039
@@ -655,7 +696,7 @@ fn token_too_large_to_sign() -> ApiError {
 }
 
 /// `503 temporarily_unavailable`, `code` [`SIGNER_UNAVAILABLE`], with `Retry-After: 1`: the
-/// external signer gave no usable signature. The cause (its category and Vault's words, never
+/// external signer gave no usable signature. The cause (its category and the signer's words, never
 /// a credential) is logged; the body says only that signing failed and to retry. An audit
 /// message too long for the signer is a server fault that no retry mends: `500
 /// server_error`, `code` [`SIGNER_MESSAGE_TOO_LARGE`].
@@ -1255,10 +1296,14 @@ mod tests {
                 kind: attenuo_audit::SealingFault::Refused,
                 detail: "hop_limits.limits: the envelope names key `dek-7`".into(),
             },
-            E::RevokedInPart(Box::new(E::Sealing {
-                kind: attenuo_audit::SealingFault::Refused,
-                detail: "index key `ix-7`".into(),
-            })),
+            E::RevokedInPart {
+                recorded: Vec::new(),
+                unrecorded: Vec::new(),
+                error: Box::new(E::Sealing {
+                    kind: attenuo_audit::SealingFault::Refused,
+                    detail: "index key `ix-7`".into(),
+                }),
+            },
             E::SessionsEndedInPart {
                 ended: attenuo_audit::ConsoleRevoke::default(),
                 error: Box::new(E::Sealing {
@@ -1292,11 +1337,12 @@ mod tests {
         assert_eq!(queue.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    /// The keys of sealed values out of reach is a `503` to retry, and a withdrawn key or a
-    /// value that may not be used is a `500`. The cause (a table, a column, a key id) stays in
-    /// the log in each case.
+    /// The keys of sealed values out of reach is a `503` to retry, keys that were withdrawn a
+    /// `410`, and a value or key that may not be used a `500`. The cause (a table, a column, a
+    /// key id) stays in the log in each case. A token request is told of withdrawn keys as of
+    /// keys out of reach.
     #[test]
-    fn a_sealing_fault_is_a_503_only_while_the_keys_are_unavailable() {
+    fn a_sealing_fault_is_told_by_what_it_is() {
         use attenuo_audit::SealingFault as F;
         let answer = |kind| {
             ApiError::from(attenuo_audit::AuditError::Sealing {
@@ -1314,13 +1360,32 @@ mod tests {
         assert!(!out.detail.contains("nothing was changed"));
         let resp = out.into_response();
         assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "5");
-        for kind in [F::Withdrawn, F::Refused] {
-            let got = answer(kind);
-            got.debug_check();
-            assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR, "{kind:?}");
-            assert_eq!(got.code, "server_error", "{kind:?}");
-            assert_eq!(got.detail, INTERNAL_DETAIL, "{kind:?}");
+        let gone = answer(F::Withdrawn);
+        gone.debug_check();
+        assert_eq!(gone.status, StatusCode::GONE);
+        assert_eq!(gone.code, "encryption_key_withdrawn");
+        assert_eq!(gone.stable_code(), "encryption_key_withdrawn");
+        assert_eq!(gone.detail, SEALING_WITHDRAWN_DETAIL);
+        let got = answer(F::Refused);
+        got.debug_check();
+        assert_eq!(got.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(got.code, "server_error");
+        assert_eq!(got.detail, INTERNAL_DETAIL);
+
+        let of_token = |kind| {
+            let e = ApiError::of_token_request(attenuo_audit::AuditError::Sealing {
+                kind,
+                detail: "leases: key `dek-7`".into(),
+            });
+            e.debug_check();
+            (e.status, e.stable_code().to_owned())
+        };
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        for kind in [F::Unavailable, F::Withdrawn] {
+            let want = (unavailable, "encryption_key_unavailable".to_owned());
+            assert_eq!(of_token(kind), want, "{kind:?}");
         }
+        assert_eq!(of_token(F::Refused).0, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     /// A revocation by user that fails for a key says whether leases may have been revoked, under
@@ -1336,11 +1401,7 @@ mod tests {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "encryption_key_unavailable",
             ),
-            (
-                F::Withdrawn,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-            ),
+            (F::Withdrawn, StatusCode::GONE, "encryption_key_withdrawn"),
             (
                 F::Refused,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1353,7 +1414,10 @@ mod tests {
             };
             for (e, detail) in [
                 (e(), REVOKED_NOTHING_DETAIL),
-                (e().after_a_revocation(), REVOKED_IN_PART_DETAIL),
+                (
+                    e().after_a_revocation(Vec::new(), Vec::new()),
+                    REVOKED_IN_PART_DETAIL,
+                ),
             ] {
                 let got = revocation_failed(&user, e);
                 got.debug_check();
@@ -1364,7 +1428,7 @@ mod tests {
             assert_ne!(revocation_failed(&run, e()).detail, REVOKED_NOTHING_DETAIL);
         }
         let other = || E::Storage("the disk is full".into());
-        for e in [other(), other().after_a_revocation()] {
+        for e in [other(), other().after_a_revocation(Vec::new(), Vec::new())] {
             assert_eq!(revocation_failed(&user, e).detail, INTERNAL_DETAIL);
         }
     }
@@ -1440,12 +1504,12 @@ mod tests {
                 E::FormatGate { .. } => (37, true),
                 // Read at a start and at a takeover only, which it stops.
                 E::Tenancy { .. } => (38, true),
-                // A fault, but for `Unavailable`, a 503 to retry
-                // (`a_sealing_fault_is_a_503_only_while_the_keys_are_unavailable`).
+                // A fault, but for `Unavailable`, a 503 to retry, and `Withdrawn`, a 410
+                // (`a_sealing_fault_is_told_by_what_it_is`).
                 E::Sealing { .. } => (39, true),
                 // As the error it holds, with a fixed detail for a key (below, and
                 // `a_revocation_by_user_that_fails_for_a_key_says_what_was_revoked`).
-                E::RevokedInPart(_) => (40, true),
+                E::RevokedInPart { .. } => (40, true),
                 // As the error it holds.
                 E::SessionsEndedInPart { .. } => (41, true),
             }
@@ -1464,7 +1528,7 @@ mod tests {
             let latched = matches!(e, E::SignerLatched { .. });
             let unknown = matches!(e, E::OutcomeUnknown { .. });
             let single = matches!(e, E::SingleWriterLatched { .. });
-            let in_part = matches!(e, E::RevokedInPart(_));
+            let in_part = matches!(e, E::RevokedInPart { .. });
             let not_leader = matches!(
                 e,
                 E::LeaderFenced { .. } | E::NotLeader { .. } | E::ReplicationRefused(_)
@@ -1724,12 +1788,16 @@ mod tests {
                     kind: attenuo_audit::SealingFault::Withdrawn,
                     detail: "approvals.arguments: key `dek-7`".into(),
                 },
-                S::INTERNAL_SERVER_ERROR,
-                "server_error",
-                None,
+                S::GONE,
+                "encryption_key_withdrawn",
+                Some(SEALING_WITHDRAWN_DETAIL),
             ),
             (
-                E::RevokedInPart(Box::new(E::Storage("the disk is full".into()))),
+                E::RevokedInPart {
+                    recorded: Vec::new(),
+                unrecorded: Vec::new(),
+                    error: Box::new(E::Storage("the disk is full".into())),
+                },
                 S::INTERNAL_SERVER_ERROR,
                 "server_error",
                 None,

@@ -121,9 +121,11 @@ impl OpenedHeader {
 /// finished, and a sink waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unopened {
-    /// The key it is sealed under was withdrawn.
+    /// The key service refuses the tenant's keys: they were withdrawn, disabled or destroyed.
     KeyWithdrawn,
-    /// It does not open under the key it names, or does not match its header.
+    /// It does not open under the key it names, or does not match its header, or the key service
+    /// refuses its key alone and gives the tenant's others back: the stored wrapped key may be
+    /// damaged.
     NotOpened,
 }
 

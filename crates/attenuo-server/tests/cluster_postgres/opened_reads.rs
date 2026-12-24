@@ -81,8 +81,8 @@ async fn an_opened_export_holds_no_connection_while_it_opens() {
     let Some(b) = Bed::new("an_opened_export_holds_no_connection_while_it_opens").await else {
         return;
     };
-    let first = b.append(a_tenant_record()).seq;
-    (0..600).for_each(|_| drop(b.append(a_tenant_record())));
+    let first = b.append(a_record()).seq;
+    (0..600).for_each(|_| drop(b.append(a_record())));
     let while_open = b.when_opened();
     let path = format!(
         "/admin/audit/export?open=true&from={first}&to={}",
@@ -111,7 +111,7 @@ async fn an_entry_view_holds_no_connection_while_it_opens() {
     let Some(b) = Bed::new("an_entry_view_holds_no_connection_while_it_opens").await else {
         return;
     };
-    let e = b.append(a_tenant_record());
+    let e = b.append(a_record());
     for path in [
         format!("/admin/audit/entries/{}", e.seq),
         format!("/admin/audit/records/{}", e.record.id),
@@ -143,7 +143,7 @@ async fn the_automatic_prune_holds_no_connection_while_it_opens() {
     let Some(b) = Bed::with(test, &retention).await else {
         return;
     };
-    let mut record = a_tenant_record();
+    let mut record = a_record();
     record.kind = attenuo_core::RecordKind::Admin;
     b.append(record);
     let while_open = b.when_opened();
@@ -164,12 +164,12 @@ async fn a_refund_and_a_lease_tree_hold_no_connection_while_they_open() {
         return;
     };
     // An allow that charged, and the denial that stopped its call.
-    let allow = b.append(a_tenant_record()).record.id;
-    let mut stop = a_tenant_record();
+    let allow = b.append(a_record()).record.id;
+    let mut stop = a_record();
     stop.decision = attenuo_core::Decision::Deny;
     stop.decision_id = Some(allow);
     let stop = b.append(stop).record.id;
-    let nothing = b.append(a_tenant_record()).record.id;
+    let nothing = b.append(a_record()).record.id;
     let charge = attenuo_core::limits::Charge {
         amount: 1,
         ..attenuo_core::limits::Charge::probe(
@@ -218,7 +218,7 @@ async fn a_refund_and_a_lease_tree_hold_no_connection_while_they_open() {
     let root = attenuo_core::LeaseId::new("l1");
     let end = now + time::Duration::hours(1);
     SERVING.run(|| leases.register(&root, None, end).unwrap());
-    let mut issued = a_tenant_record();
+    let mut issued = a_record();
     issued.kind = attenuo_core::RecordKind::RootToken;
     b.append(issued);
     let while_open = b.when_opened();

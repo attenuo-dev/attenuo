@@ -253,6 +253,68 @@ fn encrypted() -> [TenantId; 2] {
     [TenantId::default_tenant(), tenant(ACME)]
 }
 
+/// A log that two processes sealed, each under a data key of its own, open in the second one, for
+/// the tests of what reads such a log. The key service is the fake one.
+pub(crate) struct TwoKeys {
+    fx: Fx,
+    now: Process,
+    /// The data key of the first process, of each encrypted tenant.
+    old: BTreeMap<TenantId, String>,
+    _dir: tempfile::TempDir,
+}
+
+impl TwoKeys {
+    /// `old` records in the chain of each encrypted tenant under the first key, and `new` under
+    /// the one the second process seals with.
+    pub(crate) fn new(old: usize, new: usize) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store(&dir);
+        let mut fx = Fx::new();
+        let first = Process::start(&fx, &path);
+        let mut deks = BTreeMap::new();
+        for t in encrypted() {
+            for _ in 0..old {
+                let e = first.append(&t, of(&t)).unwrap();
+                deks.insert(t.clone(), e.envelope().unwrap().header().dek.clone());
+            }
+        }
+        drop(first);
+        fx.restart();
+        let now = Process::start(&fx, &path);
+        let two = Self {
+            fx,
+            now,
+            old: deks,
+            _dir: dir,
+        };
+        for t in encrypted() {
+            (0..new).for_each(|_| two.append(&t));
+        }
+        two
+    }
+
+    /// The key service refuses the old key of `t` from now on, and no other.
+    pub(crate) fn refuse_the_old_key(&self, t: &TenantId) {
+        let kind = WrapErrorKind::KeyDisabled;
+        self.fx.wrapper.refuse_key(&self.old[t], kind);
+    }
+
+    /// Append one record to the chain of `t`, under the key of the second process.
+    pub(crate) fn append(&self, t: &TenantId) {
+        let e = self.now.append(t, of(t)).unwrap();
+        assert_ne!(e.envelope().unwrap().header().dek, self.old[t]);
+    }
+
+    /// How many keys the key service was asked to unwrap for `t`.
+    pub(crate) fn unwraps(&self, t: &TenantId) -> u64 {
+        self.fx.wrapper.unwraps_for(t.as_str())
+    }
+
+    pub(crate) fn log(&self) -> &Arc<SqliteAudit> {
+        &self.now.log
+    }
+}
+
 /// The record of `t`: the default chain's records name no tenant.
 fn of(t: &TenantId) -> DecisionRecord {
     let mut r = record(ACME);
@@ -298,8 +360,9 @@ fn a_ring_seals_the_records_of_a_log_that_holds_its_key_records() {
     }
 }
 
-/// While the key service is down nothing is written, and the caller is told that the keys
-/// cannot be had; the first append after it comes back writes the key records and its own.
+/// While the key service is down no record that needs a key is written, and the caller is told
+/// that the keys cannot be had; a denial has its header only. The first append after it comes
+/// back writes the key records and its own.
 #[test]
 fn a_key_service_that_is_down_stops_the_records_of_an_encrypted_tenant_only() {
     let dir = tempfile::tempdir().unwrap();
@@ -307,13 +370,18 @@ fn a_key_service_that_is_down_stops_the_records_of_an_encrypted_tenant_only() {
     let p = Process::start(&fx, &store(&dir));
     fx.wrapper.fail_all(Some(WrapErrorKind::Unavailable));
     for t in encrypted() {
-        let e = p.append(&t, of(&t)).unwrap_err();
+        let mut allowed = of(&t);
+        allowed.decision = Decision::Allow;
+        let e = p.append(&t, allowed).unwrap_err();
         let AuditError::Sealing { kind, detail } = &e else {
             panic!("{e:?}");
         };
         assert_eq!(*kind, SealingFault::Unavailable);
         assert!(!detail.contains("alice"), "{detail}");
         assert!(p.entries(&t).is_empty(), "{t}");
+        let denied = p.append(&t, of(&t)).unwrap();
+        assert!(denied.is_header_only(), "{t}: {denied:?}");
+        assert_eq!(p.entries(&t), [denied], "{t}");
     }
     p.append(&tenant(GLOBEX), of(&tenant(GLOBEX))).unwrap();
     fx.wrapper.fail_all(None);
@@ -321,7 +389,15 @@ fn a_key_service_that_is_down_stops_the_records_of_an_encrypted_tenant_only() {
     fx.clock.advance(std::time::Duration::from_secs(120));
     for t in encrypted() {
         p.append(&t, of(&t)).unwrap();
-        assert_eq!(p.shape(&t).len(), 3, "{t}");
+        let shape = p.shape(&t);
+        assert_eq!(shape[0], "", "{t}: the denial names no tool");
+        let keys = [DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL];
+        assert!(
+            shape[1..3].iter().all(|r| keys.contains(&r.as_str())),
+            "{t}"
+        );
+        assert_eq!(shape[3..], [SEALED], "{t}");
+        p.verifies(&t);
     }
 }
 
@@ -627,7 +703,7 @@ fn nothing_is_signed_under_a_changed_key_row() {
             AuditError::SignerLatched { seq } => assert!(latches && seq == 3, "{change}: {seq}"),
             AuditError::Sealing { kind, .. } => {
                 assert!(
-                    !latches && kind == SealingFault::Withdrawn,
+                    !latches && kind == SealingFault::KeyRefused,
                     "{change}: {kind:?}"
                 );
             }

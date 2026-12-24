@@ -34,6 +34,20 @@ def test_relative_links_inside_the_book_pass(tmp_path):
     assert "all relative links ok" in r.stdout
 
 
+def test_an_anchor_keeps_the_underscore_inside_a_word(tmp_path):
+    page = "# Page\n\n## `[issuer.gcp_kms]`\n\n## The _other_ part\n\n"
+    make_tree(tmp_path, {
+        "docs/page.md": page + "See [a](#issuergcp_kms) and [b](#the-other-part).\n",
+        "docs/guides/guide.md": "# Guide\n",
+    })
+    r = run(tmp_path)
+    assert r.returncode == 0, r.stdout
+    make_tree(tmp_path, {"docs/page.md": page + "See [a](#issuergcpvms).\n"})
+    r = run(tmp_path)
+    assert r.returncode == 1
+    assert "missing anchor: #issuergcpvms" in r.stdout
+
+
 def test_a_book_page_linking_out_of_the_book_fails_and_names_the_github_url(tmp_path):
     make_tree(tmp_path, {
         "docs/page.md": "# Page\n\nSee [lib](../crates/core/src/lib.rs) and [crates](../crates/).\n",

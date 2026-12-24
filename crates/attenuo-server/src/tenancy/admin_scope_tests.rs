@@ -186,17 +186,14 @@ impl Fixture {
 
     /// [`Fixture::server`] on a node whose leadership the test sets, leading at epoch 1.
     fn led_server(&self) -> (axum::Router, Arc<AppState>) {
-        let mut base = self.config.clone();
-        base.tenancy = None;
-        let state = AppState::without_store_rules_for_tests(
-            &base,
+        let state = AppState::on_enabled_store_for_tests(
+            &self.config,
             attenuo_core::clock::system_clock(),
             crate::state::Storage::Sqlite(Some(Box::new(crate::cluster::Leadership::manual(
                 Some(1),
             )))),
+            None,
         )
-        .unwrap()
-        .with_tenancy_for_tests(&self.config)
         .unwrap();
         let state = Arc::new(state);
         (self.router(&state), state)
@@ -225,25 +222,26 @@ impl Fixture {
             "[server]\nlisten = \"127.0.0.1:0\"\npublic_url = \"{PUBLIC}\"\n\
              [issuer]\nissuer = \"{PUBLIC}\"\naudience = \"attenuo-test\"\n\
              private_key_pem_path = {key:?}\n\
+             [audit]\nsqlite_path = {store:?}\n\
              [admin]\ntoken = \"{}\"\n{}",
             legacy(),
             sections("default", &default_policy.display().to_string(), false),
             key = key_path.display().to_string(),
+            store = dir.join("audit.db").display().to_string(),
         );
         std::fs::write(dir.join("head.toml"), &head).unwrap();
         let path = takeover_config(dir, operators);
         let base = Config::load(&path).unwrap();
         let mut with = base.clone();
         with.tenancy = self.config.tenancy.clone();
-        let mut state = AppState::without_store_rules_for_tests(
-            &base,
+        let mut state = AppState::on_enabled_store_for_tests(
+            &with,
             attenuo_core::clock::system_clock(),
             crate::state::Storage::Sqlite(Some(Box::new(crate::cluster::Leadership::manual(
                 Some(1),
             )))),
+            None,
         )
-        .unwrap()
-        .with_tenancy_for_tests(&with)
         .unwrap();
         state.config_path = Some(path.clone());
         let state = Arc::new(state);
@@ -264,15 +262,12 @@ impl Fixture {
 
     /// [`Fixture::server`], reading the time from `clock`.
     fn server_on(&self, clock: Arc<dyn attenuo_core::Clock>) -> (axum::Router, Arc<AppState>) {
-        let mut base = self.config.clone();
-        base.tenancy = None;
-        let state = AppState::without_store_rules_for_tests(
-            &base,
+        let state = AppState::on_enabled_store_for_tests(
+            &self.config,
             clock,
             crate::state::Storage::Sqlite(None),
+            None,
         )
-        .unwrap()
-        .with_tenancy_for_tests(&self.config)
         .unwrap();
         let state = Arc::new(state);
         (self.router(&state), state)
@@ -415,7 +410,7 @@ fn records_of(t: &TenantState, tool: &str) -> Vec<attenuo_core::DecisionRecord> 
 
 /// Every admin route mounted under `/t/{tenant}/admin/`, with its method; the paths' own
 /// parameters filled in.
-const TENANT_ROUTES: &[(&str, &str)] = &[
+pub(super) const TENANT_ROUTES: &[(&str, &str)] = &[
     ("GET", "/admin/whoami"),
     ("GET", "/admin/readyz"),
     ("POST", "/admin/leases/revoke"),
@@ -611,16 +606,14 @@ async fn the_platform_viewer_gets_404_on_tenant_routes() {
 }
 
 /// The platform admin reaches a tenant only after `POST /admin/tenants/{tenant}/access`,
-/// which writes `platform.access` in the tenant's chain and in the platform's (the default
-/// chain until the platform chain exists); the access covers that tenant only, and ends after
-/// its hour.
+/// which writes `platform.access` in the tenant's chain and in the platform's; the access
+/// covers that tenant only, and ends after its hour.
 #[tokio::test]
 async fn the_platform_admin_gets_in_after_an_access_for_one_hour() {
     let f = Fixture::new();
     let clock = attenuo_core::clock::ManualClock::new();
     let (app, state) = f.server_on(clock.clone() as Arc<dyn attenuo_core::Clock>);
     let beta = tenant(&state, "beta").await;
-    let default = tenant(&state, "default").await;
     let token = platform_op("admin");
     let (status, body) = get(&app, "/t/beta/admin/audit", &token).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
@@ -640,7 +633,7 @@ async fn the_platform_admin_gets_in_after_an_access_for_one_hour() {
         in_beta[0].originating_subject,
         "urn:attenuo:admin:platform-admin"
     );
-    let in_platform = records_of(&default, crate::tenancy::access::TOOL);
+    let in_platform = platform_records_of(&state, crate::tenancy::access::TOOL);
     assert_eq!(in_platform.len(), 1);
     assert_eq!(
         in_platform[0].id.to_string(),
@@ -673,14 +666,17 @@ async fn the_platform_admin_gets_in_after_an_access_for_one_hour() {
     let (status, body) = access(&app, "beta", &token).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(records_of(&beta, crate::tenancy::access::TOOL).len(), 2);
-    assert_eq!(records_of(&default, crate::tenancy::access::TOOL).len(), 2);
+    assert_eq!(
+        platform_records_of(&state, crate::tenancy::access::TOOL).len(),
+        2
+    );
     let (status, _) = get(&app, "/t/beta/admin/audit", &token).await;
     assert_eq!(status, StatusCode::OK);
 }
 
 /// `[admin] token` with tenancy on is a platform admin that also administers the default
 /// tenant: it reaches the default tenant's routes, and another tenant only after an access.
-/// An access to the default tenant writes one record.
+/// An access to the default tenant writes two records too, one in each chain.
 #[tokio::test]
 async fn the_admin_token_with_tenancy_on_is_the_platform_and_the_default() {
     let f = Fixture::new();
@@ -698,9 +694,13 @@ async fn the_admin_token_with_tenancy_on_is_the_platform_and_the_default() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, body) = access(&app, "default", &token).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["audit_id"], body["platform_audit_id"]);
     let default = tenant(&state, "default").await;
-    assert_eq!(records_of(&default, crate::tenancy::access::TOOL).len(), 1);
+    let in_default = records_of(&default, crate::tenancy::access::TOOL);
+    let in_platform = platform_records_of(&state, crate::tenancy::access::TOOL);
+    assert_eq!((in_default.len(), in_platform.len()), (1, 1));
+    assert_eq!(in_default[0].id.to_string(), body["audit_id"]);
+    assert_eq!(in_platform[0].id.to_string(), body["platform_audit_id"]);
+    assert_ne!(body["audit_id"], body["platform_audit_id"]);
 }
 
 /// The access refuses a reason that is blank, too long or holds a control character, a body
@@ -806,25 +806,53 @@ async fn a_disabled_tenants_operators_reach_nothing() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
-/// A server with tenants does not start with the settings of a user credential (ADR-0046), the
-/// smallest of them included, and says which one.
+/// The server's own file may have the settings of a user credential (ADR-0046) with tenancy on,
+/// under the same checks as without tenants: they are the default tenant's.
 #[test]
-fn a_user_credential_of_the_platform_is_refused_with_tenancy_on() {
+fn a_user_credential_of_the_platform_is_accepted_with_tenancy_on() {
     let f = Fixture::new();
+    let secret = f._tmp.path().join("broker.secret");
+    std::fs::write(&secret, "s".repeat(20)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let mut config = f.config.clone();
     config.idps.push(
-        serde_json::from_value(json!({"issuer": "https://idp.test", "user_key_claim": "sub"}))
-            .unwrap(),
+        serde_json::from_value(json!({
+            "issuer": "https://idp.test", "user_key_claim": "oid", "attribute_claims": ["oid"],
+        }))
+        .unwrap(),
     );
+    config.token_brokers.push(
+        serde_json::from_value(json!({
+            "name": "corp", "token_url": "https://sso.test/token", "grant": "jwt_bearer",
+            "assertion_audience": "https://sso.test", "idp": "https://idp.test",
+            "client_id": "attenuo-proxy", "client_auth": "client_secret_basic",
+            "client_secret_path": secret,
+        }))
+        .unwrap(),
+    );
+    config.upstreams.push(
+        serde_json::from_value(json!({
+            "name": "jira", "url": "https://jira.test/mcp",
+            "credential": {"kind": "user_exchange", "broker": "corp", "scope": "read"},
+        }))
+        .unwrap(),
+    );
+    let state = AppState::from_config_with_tenancy_for_tests(&config).unwrap();
+    let source = state.tenants().default_tenant().user_exchange.clone();
+    assert!(source.is_some_and(|s| s.serves("jira", "https://jira.test/mcp")));
+    // Each check that the server without tenants makes.
+    config.token_brokers[0].idp = "https://other.test".into();
     let e = AppState::from_config_with_tenancy_for_tests(&config)
         .err()
         .expect("refused");
     assert!(
-        format!("{e:#}").contains("[[idps]] user_key_claim is not available yet with tenants"),
+        format!("{e:#}").contains("idp is not the issuer of an [[idps]] entry"),
         "{e:#}"
     );
-    config.idps[0].user_key_claim = None;
-    assert!(AppState::from_config_with_tenancy_for_tests(&config).is_ok());
 }
 
 /// With tenancy on, a `[[admin.operators]]` entry without a scope stops the start, and an
@@ -893,13 +921,14 @@ async fn an_access_whose_platform_record_fails_grants_nothing() {
     let (app, state) = f.server();
     let beta = tenant(&state, "beta").await;
     let tool = crate::tenancy::access::TOOL;
-    // The default chain (the platform's, until the platform chain exists) refuses the record.
+    // The platform chain refuses the record.
     state
         .unscoped_audit()
         .with_connection(|c| {
             c.execute_batch(&format!(
-                "CREATE TRIGGER refuse_access BEFORE INSERT ON audit \
-                 WHEN NEW.tool = '{tool}' BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+                "CREATE TRIGGER refuse_access BEFORE INSERT ON tenant_audit \
+                 WHEN NEW.tool = '{tool}' AND NEW.tenant = 'platform' \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;"
             ))
             .map_err(Into::into)
         })
@@ -915,6 +944,7 @@ async fn an_access_whose_platform_record_fails_grants_nothing() {
     assert_eq!(in_beta[1].reason, "admin_action_not_audited");
     let (status, _) = get(&app, "/t/beta/admin/audit", &token).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(platform_records_of(&state, tool).is_empty());
     assert!(records_of(&*tenant(&state, "default").await, tool).is_empty());
 }
 
@@ -1180,8 +1210,7 @@ async fn an_operators_reload_that_takes_a_tenant_operators_token_is_refused() {
     let named = "tenant `alpha` operator `admin-op`, tenant `beta` operator `viewer-op`";
     refused_for(&message, named, &[taken.clone(), also.clone()]);
     assert_eq!(state.admin_credentials.snapshot().fingerprint(), before);
-    let default = tenant(&state, "default").await;
-    let records = records_of(&default, "admin.operators.reload");
+    let records = platform_records_of(&state, "admin.operators.reload");
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].decision, attenuo_core::Decision::Deny);
     let (status, body) = get(&app, "/admin/whoami", &taken).await;
@@ -1474,15 +1503,15 @@ async fn an_access_whose_credential_changes_before_its_grant_grants_nothing() {
     let f = Fixture { config, ..f };
     let (app, state) = f.server_with_config_file(&path);
     let beta = tenant(&state, "beta").await;
-    let default = tenant(&state, "default").await;
     let tool = crate::tenancy::access::TOOL;
     let token = platform_op("admin");
-    let decisions = |t: &TenantState| -> Vec<(attenuo_core::Decision, String)> {
-        records_of(t, tool)
-            .iter()
-            .map(|r| (r.decision.clone(), r.reason.clone()))
-            .collect()
-    };
+    let decisions =
+        |records: Vec<attenuo_core::DecisionRecord>| -> Vec<(attenuo_core::Decision, String)> {
+            records
+                .into_iter()
+                .map(|r| (r.decision, r.reason))
+                .collect()
+        };
     let allow = (
         attenuo_core::Decision::Allow,
         crate::routes::REASON_ADMIN_ACTION.to_owned(),
@@ -1568,8 +1597,11 @@ async fn an_access_whose_credential_changes_before_its_grant_grants_nothing() {
         assert_eq!(status, answer, "{what}: {body}");
         assert_eq!(body["code"], code, "{what}: {body}");
         expected.extend([allow.clone(), deny.clone()]);
-        for (chain, t) in [("beta", &beta), ("default", &default)] {
-            assert_eq!(decisions(t), expected, "{what}: {chain}");
+        for (chain, records) in [
+            ("beta", records_of(&beta, tool)),
+            ("platform", platform_records_of(&state, tool)),
+        ] {
+            assert_eq!(decisions(records), expected, "{what}: {chain}");
         }
         assert!(state.admin_access.is_empty(), "{what}");
         // Back as it was, for the next round and the control.
@@ -1634,7 +1666,6 @@ async fn an_access_whose_grant_is_refused_is_denied_in_both_chains() {
     let f = Fixture::new();
     let (app, state) = f.server();
     let beta = tenant(&state, "beta").await;
-    let default = tenant(&state, "default").await;
     let tool = crate::tenancy::access::TOOL;
     state
         .tenancy()
@@ -1647,7 +1678,7 @@ async fn an_access_whose_grant_is_refused_is_denied_in_both_chains() {
     assert_eq!(body["code"], "not_leader", "{body}");
     for (chain, records) in [
         ("beta", records_of(&beta, tool)),
-        ("default", records_of(&default, tool)),
+        ("platform", platform_records_of(&state, tool)),
     ] {
         let decisions: Vec<_> = records
             .iter()
@@ -1680,15 +1711,15 @@ async fn an_access_whose_tenant_changes_before_its_grant_grants_nothing() {
     let f = Fixture::new();
     let (app, state) = f.server();
     let beta = tenant(&state, "beta").await;
-    let default = tenant(&state, "default").await;
     let tool = crate::tenancy::access::TOOL;
     let token = platform_op("admin");
-    let decisions = |t: &TenantState| -> Vec<(attenuo_core::Decision, String)> {
-        records_of(t, tool)
-            .iter()
-            .map(|r| (r.decision.clone(), r.reason.clone()))
-            .collect()
-    };
+    let decisions =
+        |records: Vec<attenuo_core::DecisionRecord>| -> Vec<(attenuo_core::Decision, String)> {
+            records
+                .into_iter()
+                .map(|r| (r.decision, r.reason))
+                .collect()
+        };
     let allow = (
         attenuo_core::Decision::Allow,
         crate::routes::REASON_ADMIN_ACTION.to_owned(),
@@ -1728,8 +1759,14 @@ async fn an_access_whose_tenant_changes_before_its_grant_grants_nothing() {
     assert_eq!(reload_status, StatusCode::OK, "{reload}");
     assert_eq!(reload["changed"], true, "{reload}");
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(decisions(&beta), std::slice::from_ref(&allow));
-    assert_eq!(decisions(&default), std::slice::from_ref(&allow));
+    assert_eq!(
+        decisions(records_of(&beta, tool)),
+        std::slice::from_ref(&allow)
+    );
+    assert_eq!(
+        decisions(platform_records_of(&state, tool)),
+        std::slice::from_ref(&allow)
+    );
     let (status, body) = get(&app, "/t/beta/admin/audit", &token).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
@@ -1749,9 +1786,12 @@ async fn an_access_whose_tenant_changes_before_its_grant_grants_nothing() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["code"], "tenant_unknown", "{body}");
     let beta = tenant(&state, "beta").await;
-    for (chain, t) in [("beta", &beta), ("default", &default)] {
+    for (chain, records) in [
+        ("beta", records_of(&beta, tool)),
+        ("platform", platform_records_of(&state, tool)),
+    ] {
         assert_eq!(
-            decisions(t),
+            decisions(records),
             [allow.clone(), allow.clone(), deny.clone()],
             "{chain}"
         );
@@ -2100,7 +2140,10 @@ fn enabled_server(
 }
 
 /// The records of the platform chain for `tool`.
-fn platform_records_of(state: &AppState, tool: &str) -> Vec<attenuo_core::DecisionRecord> {
+pub(super) fn platform_records_of(
+    state: &AppState,
+    tool: &str,
+) -> Vec<attenuo_core::DecisionRecord> {
     state
         .stores_of(attenuo_core::TenantId::platform())
         .audit
@@ -2652,6 +2695,86 @@ async fn a_chain_that_does_not_take_the_deny_it_is_owed_is_an_error_in_the_log()
     assert!(state.admin_access.is_empty());
 }
 
+/// A `deny` that is written with its header only, since the keys of its chain are out, names
+/// neither the action nor the record it follows. So it does not tell that the access was not
+/// granted: the platform's chain is tried as well, and when that one's says nothing either, the
+/// error in the server's log names the access.
+#[tokio::test]
+async fn a_follow_up_with_its_header_only_does_not_tell_of_an_access() {
+    follow_ups_without_keys(true).await;
+}
+
+/// With the platform's keys back for its `deny`, that one tells it.
+#[tokio::test]
+async fn a_whole_follow_up_in_the_platform_chain_tells_of_an_access() {
+    follow_ups_without_keys(false).await;
+}
+
+/// An access to `beta` whose record the platform's chain takes none of for want of a key, and
+/// whose tenant has no key either for the `deny` it is owed. The platform's key is out for its
+/// own `deny` as well when `platform_too`.
+async fn follow_ups_without_keys(platform_too: bool) {
+    use attenuo_audit::record_seal::{testing, ChainKeyRecords};
+    use attenuo_core::TenantId;
+    let f = Fixture::new();
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(std::sync::Weak::new()));
+    let of = seen.clone();
+    crate::state::AUDIT_FOR_TESTS.set(Some(Box::new(move |audit| {
+        *of.borrow_mut() = Arc::downgrade(audit);
+    })));
+    let (app, state) = enabled_server(&f, &f.config, None);
+    let audit: Arc<attenuo_audit::SqliteAudit> = seen.borrow().upgrade().unwrap();
+    let path = audit
+        .with_connection(|c| {
+            c.execute(
+                "UPDATE audit_meta SET value = '3' WHERE key = 'min_reader_version'",
+                [],
+            )?;
+            Ok(c.path().unwrap_or_default().to_owned())
+        })
+        .unwrap();
+    attenuo_audit::read_as_sealed_build_for_tests(&path);
+    let (platform, beta_id) = (TenantId::platform(), "beta".parse::<TenantId>().unwrap());
+    let log: Arc<dyn ChainKeyRecords> = audit.clone();
+    let sealing = testing::TestRecordSealing::new(
+        &[platform.clone(), beta_id.clone()],
+        &attenuo_audit::SqliteLeaseStore::open(&path).unwrap(),
+        Arc::downgrade(&log),
+    );
+    audit.set_record_sealing(sealing.clone()).unwrap();
+    let sealers = [&platform, &beta_id].map(|t| sealing.sealer(t).clone());
+
+    let beta = tenant(&state, "beta").await;
+    let logged = super::routes::routes_tests::proxy_tests::Logged::default();
+    let lines = logged.clone();
+    crate::tenancy::access::hooks::on_platform_append(&state, "beta", move || {
+        log_this_thread(&logged);
+        let [of_platform, of_beta] = &sealers;
+        of_beta.go_down(Some(attenuo_audit::SealingFault::Unavailable));
+        match platform_too {
+            true => of_platform.go_down(Some(attenuo_audit::SealingFault::Unavailable)),
+            // The access's own record only: the platform's `deny` is a whole one.
+            false => of_platform.fail_prepare(testing::unavailable()),
+        }
+    });
+    let (status, body) = access(&app, "beta", &platform_op("admin")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(state.admin_access.is_empty());
+    let last = |audit: &dyn attenuo_audit::AuditLog| {
+        let all = audit.range(1, 10_000).unwrap();
+        all.last().expect("an entry").is_header_only()
+    };
+    assert!(last(&*beta.stores.audit));
+    let of_platform = state.stores_of(platform).audit;
+    assert_eq!(last(&*of_platform), platform_too);
+    let errors = access_lines(&lines, "ERROR");
+    let neither = errors.iter().filter(|l| l.contains(NEITHER)).count();
+    assert_eq!(neither, usize::from(platform_too), "{errors:?}");
+    assert!(errors
+        .iter()
+        .any(|l| l.contains(OWED) && l.contains("chain=beta")));
+}
+
 /// When neither chain takes the `deny` of an access that was not granted, one error in the
 /// server's log names the access. The tenant's chain, which may hold the first record, has an
 /// error of its own; the platform's, which surely holds none, a warning.
@@ -2762,8 +2885,9 @@ async fn a_default_tenant_drop_flag_needs_its_record_but_the_platforms_does_not(
         &key,
         &format!(
             "[[admin.operators]]\nname = \"home\"\ntoken_sha256 = \"{}\"\nrole = \"admin\"\n\
-             tenant = \"default\"\n",
-            sha256_hex(&home)
+             tenant = \"default\"\n[audit]\nsqlite_path = {:?}\n",
+            sha256_hex(&home),
+            dir.path().join("audit.db").display().to_string()
         ),
     );
     let mut config = Config::load(&path).unwrap();
@@ -3040,6 +3164,7 @@ async fn a_taken_platform_record_through_a_tenants_handle_is_not_written() {
         &default.stores.audit,
         &crate::operators::AdminIdentity::legacy(),
         tool,
+        crate::routes::REASON_ADMIN_ACTION,
         Vec::new(),
         json!({}),
         state.now(),
@@ -3266,13 +3391,14 @@ async fn a_platform_viewer_cannot_reload_the_platform_key() {
     assert_eq!(kid(), before);
 }
 
-/// With tenancy on but the store not enabled for tenancy (no platform chain on this node),
-/// every platform chain route answers `503 temporarily_unavailable` with
+/// With tenancy on but the platform chain not ready on this node (a pending store, before the
+/// step that finishes it), every platform chain route answers `503 temporarily_unavailable` with
 /// `platform_chain_not_ready` and a `Retry-After`, and reads nothing from the default chain.
 #[tokio::test]
 async fn the_platform_routes_answer_not_ready_without_the_platform_chain() {
     let f = Fixture::new();
     let (app, state) = f.server();
+    state.platform_chain().unmark_for_tests();
     assert!(state.platform_records().is_none());
     let checkpoints = || {
         state
@@ -4401,19 +4527,16 @@ async fn the_keys_of_other_chains_are_checked_again_under_the_keyring_lock() {
 }
 
 /// `GET /admin/platform/audit/keys` answers only on a node that holds the platform chain: a
-/// platform key in memory on a store not enabled for tenancy is not served.
+/// platform key in memory on a store that is still pending is not served.
 #[tokio::test]
 async fn the_platform_keys_route_needs_the_platform_chain() {
     let f = Fixture::new();
     let (app, state) = f.server();
+    let (status, body) = get(&app, "/admin/platform/audit/keys", &platform_op("admin")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    state.platform_chain().unmark_for_tests();
     assert!(state.platform_records().is_none());
-    let (pem, _) = new_key_pem(&f.config);
-    let issuer =
-        attenuo_token::Issuer::from_pem(crate::state::issuer_config(&f.config).unwrap(), &pem)
-            .unwrap();
-    state
-        .platform_chain()
-        .installed(&crate::issuer_keys::IssuerKeys::new(issuer).unwrap());
+    assert!(state.platform_chain().signer().is_some());
     let (status, body) = get(&app, "/admin/platform/audit/keys", &platform_op("admin")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["code"], "platform_chain_not_ready", "{body}");

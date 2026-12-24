@@ -66,7 +66,8 @@ pub enum StartAt {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportContent {
-    /// The record, opened. The receiver's copy is in the clear.
+    /// The record, opened. The receiver's copy is in the clear. One that cannot be opened goes
+    /// out as its envelope, or with `omit_arguments` as the envelope's clear header alone.
     #[default]
     Opened,
     /// The envelope as it is stored. The sink asks for no key.

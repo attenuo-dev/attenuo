@@ -225,7 +225,8 @@ pub struct VaultClientConfig<'a> {
 pub enum ClientErrorKind {
     /// No answer in time.
     Timeout,
-    /// Vault cannot be reached, redirected, cut its answer off, or answered 5xx.
+    /// Vault cannot be reached, redirected, cut its answer off, or answered 5xx, or 412, 472
+    /// or 473 (a node that cannot serve the request yet).
     Unavailable,
     /// Vault answered `429`: too many requests.
     RateLimited,
@@ -840,7 +841,10 @@ async fn answer(req: reqwest::RequestBuilder) -> Result<Answer, ClientError> {
         200 => return Ok(Answer(body)),
         401 | 403 => Kind::Denied,
         429 => Kind::RateLimited,
-        500..=599 => Kind::Unavailable,
+        // A node that does not have the needed data yet (412), and what Vault's health check
+        // answers on a disaster recovery secondary (472) and a performance standby (473): the
+        // same request may be served later, or by another node.
+        412 | 472 | 473 | 500..=599 => Kind::Unavailable,
         _ => Kind::BadResponse,
     };
     // Vault's `errors` are fixed words of its own ("permission denied"); they hold no token.

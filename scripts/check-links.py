@@ -32,10 +32,11 @@ FENCE = re.compile(r"^\s*(```|~~~)")
 _cache = {}
 
 
-def slug(heading: str) -> str:
-    """GitHub-style heading anchor."""
+def slug(heading: str, underscores: bool = True) -> str:
+    """GitHub-style heading anchor. Without `underscores`, the form many links were written in."""
     h = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading.strip().lower())
-    h = re.sub(r"[`*_]", "", h)
+    # An underscore inside a word (`gcp_kms`) is no emphasis: GitHub and mdBook keep it.
+    h = re.sub(r"[`*]|(?<!\w)_|_(?!\w)" if underscores else r"[`*_]", "", h)
     h = re.sub(r"[^\w\- ]", "", h)
     return h.replace(" ", "-")
 
@@ -53,6 +54,9 @@ def anchors(path: Path) -> set:
                 n = seen.get(s, 0)
                 seen[s] = n + 1
                 out.add(s if n == 0 else f"{s}-{n}")
+                # Taken too until the links that leave the underscores out are converted. They
+                # open the page at its top.
+                out.add(slug(m.group(1), underscores=False))
         _cache[path] = out
     return _cache[path]
 

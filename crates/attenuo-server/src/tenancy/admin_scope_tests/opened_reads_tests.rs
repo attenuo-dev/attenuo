@@ -339,7 +339,7 @@ async fn a_withdrawn_key_costs_one_question_to_the_key_service() {
         let end = OpenedEnd::parse(text.lines().last().unwrap()).unwrap();
         (end.opened, end.unopened, keys.calls() - before)
     };
-    let page = || {
+    let page = |content: &str| {
         keys.a_day_passes();
         let before = keys.calls();
         let shown = shown_entries(&*audit, &entries).unwrap();
@@ -347,7 +347,7 @@ async fn a_withdrawn_key_costs_one_question_to_the_key_service() {
         let gone = shown
             .entries
             .iter()
-            .filter(|e| e["content"] == "key_withdrawn")
+            .filter(|e| e["content"] == content)
             .count();
         (gone, keys.calls() - before)
     };
@@ -366,7 +366,8 @@ async fn a_withdrawn_key_costs_one_question_to_the_key_service() {
     assert_eq!((opened, unopened), (sealed - 6, 6));
     // The refusal drops the other keys, so those are asked for once more, and the key itself.
     assert!(calls <= 2 * all_there, "{calls} calls, {all_there} before");
-    let (gone, calls) = page();
+    // One key alone: the others are given back, so nobody withdrew the tenant's.
+    let (gone, calls) = page("not_opened");
     assert_eq!(gone, UNDER_EACH);
     assert!(calls <= 2 * all_there, "{calls} calls, {all_there} before");
 
@@ -376,7 +377,7 @@ async fn a_withdrawn_key_costs_one_question_to_the_key_service() {
     let (opened, unopened, calls) = copy().await;
     assert_eq!((opened, unopened), (0, sealed));
     assert!((3..=6).contains(&calls), "{calls}");
-    let (gone, calls) = page();
+    let (gone, calls) = page("key_withdrawn");
     assert_eq!(gone, entries.len());
     assert!((3..=6).contains(&calls), "{calls}");
     let calls = look_back();
@@ -1136,11 +1137,7 @@ async fn a_refund_reads_the_opened_record_of_the_decision() {
                     StatusCode::SERVICE_UNAVAILABLE,
                     "encryption_key_unavailable",
                 ),
-                (
-                    withdrawn(),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "server_error",
-                ),
+                (withdrawn(), StatusCode::GONE, "encryption_key_withdrawn"),
                 (refused(), StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
             ] {
                 s.sealer(t).fail_open(fault);

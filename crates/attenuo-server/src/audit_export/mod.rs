@@ -40,10 +40,18 @@
 //! slow holds up this sink and nothing else. A record is opened once for its batch, which is
 //! then sent again as it is. When a key cannot be had for now, the batch ends before that
 //! record; the next step stops there, and the sink backs off as for a failed delivery. It
-//! neither skips the record nor sends its envelope instead. When the key was withdrawn, or the
-//! record does not open, no later try may help: the line goes out with the envelope and says
-//! so (`stream.unopened`), so that one destroyed key does not hold the sink, and a prune with
-//! it, for ever.
+//! neither skips the record nor sends its envelope instead. When the key was withdrawn or is
+//! refused alone, or the record does not open, no later try may help: the line goes out with the
+//! envelope and says so (`stream.unopened`), so that one destroyed key does not hold the sink, and a prune with
+//! it, for ever. With `omit_arguments` and `content = "opened"` the sink promises to send the
+//! omitted members in no form, so that line has only the clear header of the envelope. A refused
+//! key is not asked for again for a minute (`refused_keys.rs`).
+//!
+//! **A stop during a key call.** The log stays open while a record is opened, and a key call
+//! cannot be cut: a stopped sink ends once the call under way returns, at most the time limits
+//! of the calls for one record later. It asks for no other key, sends nothing and writes no
+//! cursor. A server that stops at that moment closes its store that much later, or not at all
+//! when the process ends first.
 //!
 //! **Secrets.** Read once here, at start, from a variable or a secret file
 //! (`upstream_credentials::read_secret`); kept in memory that is zeroed on drop, and
@@ -71,6 +79,7 @@ use zeroize::Zeroizing;
 
 use crate::config::NOTIFY_SECRET_MIN_LEN;
 use crate::metrics::{ExportCounters, Metrics};
+use crate::opened::unopened;
 use crate::refused_keys::RefusedKeys;
 use crate::sink::{Backoff, Jitter};
 use config::{ExportContent, ExportFormat, ExportSinkConfig, StartAt};
@@ -1130,6 +1139,11 @@ impl Worker {
                 open(&*audit, refused, entry)
             },
         );
+        // The keys may have taken long. A sink stopped meanwhile writes no cursor: another one of
+        // its name may run by now, from the same row.
+        if self.shared.left().is_some_and(|l| l.is_zero()) {
+            return Step::Stopped;
+        }
         note_unopened(&self.sink.cfg.name, run, &built.opened);
         let progress = built.progress;
         match built.wait {
@@ -1149,7 +1163,9 @@ impl Worker {
         if let Err(e) = audit.export_mark_inflight(self.name(), progress.through) {
             return Step::Store(e.to_string());
         }
-        // Not held across the network: a stopped server's store closes meanwhile.
+        // Not held while the receiver answers: a stopped server's store closes meanwhile. (It is
+        // held while a key service answers, which `build` waited for above: the log opens the
+        // record.)
         drop(audit);
         let term = crate::cluster::term_of(scope);
         match self
@@ -1327,8 +1343,8 @@ impl Wait {
     }
 }
 
-/// The record that the sealed `entry` of `audit` holds, or why its envelope goes out instead.
-/// It may ask a key service and wait for it.
+/// The record that the sealed `entry` of `audit` holds, or why it goes out unopened. It may ask a
+/// key service and wait for it, but not for keys that were `refused` a short while ago.
 ///
 /// # Errors
 ///
@@ -1339,8 +1355,8 @@ fn open(
     refused: &mut RefusedKeys,
     entry: &AuditEntry,
 ) -> Result<Result<DecisionRecord, Unopened>, Wait> {
-    if refused.holds(entry, Instant::now()) {
-        return Ok(Err(Unopened::KeyWithdrawn));
+    if let Some(why) = refused.holds(entry, Instant::now()).and_then(unopened) {
+        return Ok(Err(why));
     }
     // Asked first: a log that gets its keys between the two answers for them, not for their
     // absence.
@@ -1350,14 +1366,13 @@ fn open(
         // A log refuses every sealed entry while it has no keys. That says nothing of the entry,
         // which may open once the log has them.
         Err(AuditError::Sealing { detail, .. }) if !has_keys => Err(Wait::Keys(entry.seq, detail)),
-        Err(AuditError::Sealing { kind, detail }) => match kind {
-            SealingFault::Withdrawn => {
-                refused.note(entry, Instant::now());
-                Ok(Err(Unopened::KeyWithdrawn))
+        Err(AuditError::Sealing { kind, detail }) => {
+            refused.note(entry, kind, Instant::now());
+            match unopened(kind) {
+                Some(why) => Ok(Err(why)),
+                None => Err(Wait::Keys(entry.seq, detail)),
             }
-            SealingFault::Refused => Ok(Err(Unopened::NotOpened)),
-            _ => Err(Wait::Keys(entry.seq, detail)),
-        },
+        }
         Err(e) => Err(Wait::Store(e.to_string())),
     }
 }
@@ -1375,7 +1390,7 @@ fn note_unopened(sink: &str, run: &mut Option<Unopened>, opened: &[(u64, Option<
                 seq,
                 why = why.as_str(),
                 "[[audit.export]]: a sealed record cannot be opened: it, and each one after it \
-                 for as long as this lasts, is sent as its envelope, with stream.unopened"
+                 for as long as this lasts, is sent unopened, with stream.unopened"
             ),
             None => tracing::info!(
                 sink,
@@ -1447,6 +1462,13 @@ fn build(
                     None => SealedAs::Envelope,
                     Some(Ok(r)) if cfg.content == ExportContent::Both => SealedAs::Both(r),
                     Some(Ok(r)) => SealedAs::Opened(r),
+                    // Its envelope holds the omitted members, sealed: whoever gets the key later
+                    // reads them.
+                    Some(Err(why))
+                        if cfg.omit_arguments && cfg.content == ExportContent::Opened =>
+                    {
+                        SealedAs::Header(*why)
+                    }
                     Some(Err(why)) => SealedAs::Unopened(*why),
                 },
             };
