@@ -1200,6 +1200,25 @@ fn retire_under_lock(
         }
     }
     let platform = crate::routes::platform_audit(s)?;
+    // A leader on Postgres writes the platform's record and the row in one change unit of the
+    // platform chain, under the lock on the row that a tenants reload waits for. The store's
+    // rules give a platform record no other chain there, so no start reaches this refusal: it
+    // keeps a retire on Postgres from ever being written step by step, with no such lock.
+    #[cfg(feature = "postgres")]
+    let unit = s
+        .leadership
+        .cluster_store()
+        .filter(|_| platform.tenant().is_platform());
+    #[cfg(feature = "postgres")]
+    if unit.is_none() && writes_of(s) != Writes::Sqlite {
+        return Err(crate::routes::not_audited(
+            TOOL_TENANT_RETIRED,
+            &ApiError::internal(
+                "a retire on Postgres is written to the platform chain, which this node does \
+                 not hold: the store is not enabled for tenancy; nothing was retired",
+            ),
+        ));
+    }
     // An imported tenant retired before it was ever served: its import records first. One
     // whose import does not agree with its marker, or cannot be judged or read, is not
     // retired: its chain takes no record. The import is judged under the keys of the tenant's
@@ -1300,10 +1319,7 @@ fn retire_under_lock(
     let allow = || record(Decision::Allow, crate::routes::REASON_ADMIN_ACTION);
     // On Postgres: the platform chain's record and the row in one change unit.
     #[cfg(feature = "postgres")]
-    if let (Some(store), true) = (
-        s.leadership.cluster_store(),
-        platform.tenant().is_platform(),
-    ) {
+    if let Some(store) = unit {
         let made = retire_in_unit(store, &platform, in_force.as_ref(), tenant, allow(), now);
         let settled = match &made {
             Ok(()) => Settled::Retired,
@@ -1360,9 +1376,8 @@ fn retire_under_lock(
             return Err(not_confirmed(refused(e)));
         }
     }
-    // Both records are written: the name is retired. Elsewhere than in a leader's change
-    // unit (SQLite; Postgres before the store is enabled for tenancy) the digests in force,
-    // when there are any, are recorded from memory as `in_force` drops.
+    // Both records are written: the name is retired. This is SQLite, which keeps no digests
+    // in force: on Postgres every retire is a leader's change unit, above.
     drop_retired(s, tenancy, tenant, None);
     if let Err(e) = s.unscoped_audit().tenant_name_retire(tenant, &id_text, now) {
         // Both records are written: the name is retired. A name with a directory gets its row
@@ -1580,6 +1595,9 @@ fn drop_retired(
     open: Option<&str>,
 ) {
     let name = tenant.as_str();
+    // As every refusal of a tenant does: its policies are built again if the name is served
+    // again, whatever this process built of them before.
+    tenancy.policy_checks.forget(name);
     let mut next = (*s.tenants().others()).clone();
     let why = if let Some(record) = open {
         open_retires(tenancy).insert(tenant.clone(), record.to_owned());

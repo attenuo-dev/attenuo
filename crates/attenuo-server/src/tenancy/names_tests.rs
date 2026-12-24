@@ -2008,10 +2008,14 @@ async fn a_retire_drops_the_tenant_from_the_registry_at_once() {
     f.tenant("acme", false);
     let s = f.start();
     assert!(s.state.tenants().others().entries["acme"].spec.is_some());
+    let built = || s.state.tenancy().unwrap().policy_checks.names();
+    assert_eq!(built(), ["acme"]);
     assert_eq!(s.retire("acme").await.0, StatusCode::OK);
     let entry = s.state.tenants().others().entries["acme"].clone();
     assert!(entry.spec.is_none());
     assert!(entry.last_error.unwrap().contains("tenant_name_retired"));
+    // Nor what this process built of its policies.
+    assert!(built().is_empty());
 }
 
 /// A stop between a reuse's records and its row: the next start on SQLite serves the row,
