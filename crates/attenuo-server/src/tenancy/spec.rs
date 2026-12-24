@@ -311,10 +311,89 @@ pub struct LoadContext<'a> {
 /// Why the tenant is refused, as text that starts with ``tenant `<name>`:`` and names the
 /// section and the rule; never a file's contents.
 pub fn load(parent: &Path, id: &TenantId, cx: &LoadContext<'_>) -> Result<TenantSpec, String> {
-    load_inner(parent, id, cx, &LoadMode::default()).map_err(|e| format!("tenant `{id}`: {e}"))
+    read(parent, id, cx)?.check(cx).map(|loaded| loaded.spec)
 }
 
-/// Why a load for a tenant's own route ([`load_for_tenant_route`]) refused the tenant.
+/// The part of [`load`] that reads the disk, so that a caller can give it a time limit
+/// ([`crate::tenancy::reads`]): every file of the tenant `id`, each once. All it judges is what
+/// it needs to find them: `tenant.toml` names the others, so it is parsed here, and its keys,
+/// paths and URLs are checked before another file is opened. [`ReadTenant::check`] does the
+/// rest from the bytes and reads no file.
+///
+/// # Errors
+///
+/// As [`load`].
+pub(crate) fn read(
+    parent: &Path,
+    id: &TenantId,
+    cx: &LoadContext<'_>,
+) -> Result<ReadTenant, String> {
+    read_inner(parent, id, cx, &LoadMode::default()).map_err(|e| format!("tenant `{id}`: {e}"))
+}
+
+/// The files of a tenant as [`read`] read them, not checked yet.
+pub(crate) struct ReadTenant {
+    id: TenantId,
+    /// `tenant.toml`, with canonical paths.
+    file: TenantFile,
+    caps: TenantCaps,
+    /// As [`TenantSpec::files`].
+    files: Vec<(String, String)>,
+    console_roles_refused: Option<String>,
+    bytes: std::sync::Arc<crate::tenancy::files::CheckedFiles>,
+}
+
+/// A tenant that loaded, with the bytes it was checked from: what is built from them needs no
+/// further read.
+pub(crate) struct LoadedTenant {
+    /// The tenant.
+    pub(crate) spec: TenantSpec,
+    /// Its files.
+    pub(crate) files: std::sync::Arc<crate::tenancy::files::CheckedFiles>,
+}
+
+impl ReadTenant {
+    /// Check the sections of the tenant from the bytes [`read`] read, and nothing else: its
+    /// policies are parsed and validated here, which takes the processor's time and none of a
+    /// disk's.
+    ///
+    /// # Errors
+    ///
+    /// As [`load`].
+    pub(crate) fn check(self, cx: &LoadContext<'_>) -> Result<LoadedTenant, String> {
+        let Self {
+            id,
+            file,
+            caps,
+            files,
+            console_roles_refused,
+            bytes,
+        } = self;
+        let check = || -> Result<_, String> {
+            crate::tenancy::files::with_checked(std::sync::Arc::clone(&bytes), || {
+                check_sections(cx, &id, &caps, &file)
+            })?;
+            crate::operators::AdminCredentials::of_tenant(&id, &file.operators)
+                .map_err(|e| format!("{e:#}"))
+        };
+        let operators = check().map_err(|e| format!("tenant `{id}`: {e}"))?;
+        Ok(LoadedTenant {
+            spec: TenantSpec {
+                enabled: file.enabled,
+                id,
+                digest: digest(&files),
+                files,
+                file,
+                caps,
+                operators: std::sync::Arc::new(operators),
+                console_roles_refused,
+            },
+            files: bytes,
+        })
+    }
+}
+
+/// Why a load for a tenant's own route ([`read_for_tenant_route`]) refused the tenant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RouteLoadError {
     /// `tenant.toml` is not the one whose digest the route checked: the files changed while
@@ -326,7 +405,7 @@ pub(crate) enum RouteLoadError {
     Refused(String),
 }
 
-/// How [`load_inner`] loads: the defaults are a tenants reload's.
+/// How [`read_inner`] reads: the defaults are a tenants reload's.
 #[derive(Debug, Default)]
 struct LoadMode {
     /// The SHA-256 (hex) `tenant.toml` must have: the bytes read are checked against it
@@ -339,7 +418,7 @@ struct LoadMode {
     redact_egress: bool,
 }
 
-/// Load the tenant `id` for one of its own routes (a policy reload): as [`load`], from the
+/// Read the tenant `id` for one of its own routes (a policy reload): as [`read`], from the
 /// `tenant.toml` whose SHA-256 is `tenant_file_sha256` (the one the route compared with the
 /// files in force), and with no reason of the egress rule in the answer. The tenant writes
 /// its files and may change them at any time; this way what it reads back cannot tell it
@@ -349,18 +428,18 @@ struct LoadMode {
 ///
 /// [`RouteLoadError::FilesChanged`] when `tenant.toml` is not that one, else
 /// [`RouteLoadError::Refused`] with why it does not load.
-pub(crate) fn load_for_tenant_route(
+pub(crate) fn read_for_tenant_route(
     parent: &Path,
     id: &TenantId,
     cx: &LoadContext<'_>,
     tenant_file_sha256: &str,
-) -> Result<TenantSpec, RouteLoadError> {
+) -> Result<ReadTenant, RouteLoadError> {
     let mode = LoadMode {
         tenant_file_sha256: Some(tenant_file_sha256.to_owned()),
         redact_egress: true,
         ..LoadMode::default()
     };
-    load_inner(parent, id, cx, &mode).map_err(|e| {
+    read_inner(parent, id, cx, &mode).map_err(|e| {
         if mode.files_changed.get() {
             RouteLoadError::FilesChanged
         } else {
@@ -482,12 +561,12 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn load_inner(
+fn read_inner(
     parent: &Path,
     id: &TenantId,
     cx: &LoadContext<'_>,
     mode: &LoadMode,
-) -> Result<TenantSpec, String> {
+) -> Result<ReadTenant, String> {
     let mut dir = TenantDir::open(parent, id.clone())?;
     let (file_path, bytes, text) = read_tenant_file(&dir)?;
     if let Some(want) = &mode.tenant_file_sha256 {
@@ -573,21 +652,14 @@ fn load_inner(
             h();
         }
     });
-    crate::tenancy::files::with_checked(std::sync::Arc::new(checked), || {
-        check_sections(cx, id, &caps, &file)
-    })?;
-    let operators = crate::operators::AdminCredentials::of_tenant(id, &file.operators)
-        .map_err(|e| format!("{e:#}"))?;
     dir.recheck()?;
-    Ok(TenantSpec {
+    Ok(ReadTenant {
         id: id.clone(),
-        enabled: file.enabled,
-        digest: digest(&files),
-        files,
         file,
         caps,
-        operators: std::sync::Arc::new(operators),
+        files,
         console_roles_refused,
+        bytes: std::sync::Arc::new(checked),
     })
 }
 
@@ -1316,6 +1388,14 @@ fn digest_files_keeping(
         named.insert(name, hex::encode(sha2::Sha256::digest(&*read.bytes)));
         if let Some(keep) = keep.as_deref_mut() {
             keep.insert(canonical, read);
+        }
+    }
+    // The files the server writes, for the checks that read them: not in the digest, and one
+    // that cannot be read is theirs to refuse.
+    if let Some(keep) = keep {
+        for canonical in written {
+            let now = crate::client_spiffe_endpoint::read_written(canonical);
+            keep.insert_written(canonical.clone(), now);
         }
     }
     let mut out = vec![(

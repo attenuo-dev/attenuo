@@ -2130,34 +2130,7 @@ async fn every_file_a_build_reads_is_the_checked_one() {
     let dir = f.tenant_dir("alpha");
     let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
 
-    // The platform's listener takes client certificates, as client CA and SPIFFE entries need.
-    let server_ca = SiteCa::new("server", None);
-    let server_key = rcgen::KeyPair::generate().unwrap();
-    let server_cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
-        .unwrap()
-        .signed_by(
-            &server_key,
-            &rcgen::Issuer::from_params(&server_ca.params, &server_ca.key),
-        )
-        .unwrap();
-    let tls_dir = f._tmp.path().join("tls");
-    std::fs::create_dir(&tls_dir).unwrap();
-    std::fs::write(tls_dir.join("cert.pem"), server_cert.pem()).unwrap();
-    std::fs::write(tls_dir.join("key.pem"), server_key.serialize_pem()).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(
-            tls_dir.join("key.pem"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-    }
-    f.config.server.tls = Some(crate::config::ServerTlsSection {
-        cert_pem_path: tls_dir.join("cert.pem"),
-        key_pem_path: tls_dir.join("key.pem"),
-        client_certificates: crate::config::ClientCertificates::Optional,
-    });
+    listener_with_client_certificates(&mut f);
     if let Some(t) = f.config.tenancy.as_mut() {
         t.egress_allow.push("spire.example.org".into());
     }
@@ -2265,6 +2238,32 @@ async fn every_file_a_build_reads_is_the_checked_one() {
         );
     }
 
+    // What is made of the files reads no disk at all, the state file of the bundle endpoint and
+    // its directory included: with the tenant's directory gone after the read, or another one in
+    // its place whose state file is no state, it loads and its state is built.
+    for another in [false, true] {
+        let id = attenuo_core::TenantId::parse("alpha").unwrap();
+        let (spec, keys) = state.tenants().routable(&id).unwrap();
+        let t = state.tenancy().unwrap();
+        let cx = t.load_context(state.now(), None);
+        let read = crate::tenancy::spec::read(t.directory(), &id, &cx).unwrap();
+        let checked = crate::tenancy::runtime::read(&state, &spec).unwrap();
+        let away = f._tmp.path().join("away");
+        std::fs::rename(&dir, &away).unwrap();
+        if another {
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("state.json"), "no state").unwrap();
+        }
+        let loaded = read.check(&cx).map(|l| l.spec.digest);
+        let built = crate::tenancy::runtime::build(&state, &spec, &keys, checked).map(drop);
+        if another {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::rename(&away, &dir).unwrap();
+        assert_eq!(loaded.unwrap(), spec.digest);
+        built.unwrap();
+    }
+
     // Right after the build checked them, every file is written over.
     let over = dir.clone();
     let names: Vec<String> = files.iter().map(|(n, _)| (*n).to_owned()).collect();
@@ -2307,6 +2306,104 @@ async fn every_file_a_build_reads_is_the_checked_one() {
     // (No request here: with `[server.tls]` set the router refuses with `500` a request that
     // did not come over its TLS listener, as one made in a test does not.)
     drop(app);
+}
+
+/// A listener of the platform that takes client certificates, as client CA and SPIFFE entries
+/// need.
+fn listener_with_client_certificates(f: &mut Fixture) {
+    let server_ca = SiteCa::new("server", None);
+    let server_key = rcgen::KeyPair::generate().unwrap();
+    let server_cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .unwrap()
+        .signed_by(
+            &server_key,
+            &rcgen::Issuer::from_params(&server_ca.params, &server_ca.key),
+        )
+        .unwrap();
+    let tls_dir = f._tmp.path().join("tls");
+    std::fs::create_dir(&tls_dir).unwrap();
+    std::fs::write(tls_dir.join("cert.pem"), server_cert.pem()).unwrap();
+    std::fs::write(tls_dir.join("key.pem"), server_key.serialize_pem()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            tls_dir.join("key.pem"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    f.config.server.tls = Some(crate::config::ServerTlsSection {
+        cert_pem_path: tls_dir.join("cert.pem"),
+        key_pem_path: tls_dir.join("key.pem"),
+        client_certificates: crate::config::ClientCertificates::Optional,
+    });
+}
+
+/// A state file that is not used any more is set aside within the limit of a tenant's read: when
+/// its disk does not answer the tenant is built without it, and the file is set aside at a
+/// build later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_state_file_that_hangs_holds_no_build() {
+    use base64::Engine as _;
+    let mut f = Fixture::new();
+    if let Some(t) = f.config.tenancy.as_mut() {
+        t.egress_allow.push("spire.example.org".into());
+    }
+    listener_with_client_certificates(&mut f);
+    let root = SiteCa::new("example.org root", None);
+    let x5c = base64::engine::general_purpose::STANDARD.encode(&root.der);
+    let bundle = json!({
+        "keys": [{"use": "x509-svid", "kty": "EC", "x5c": [x5c]}],
+        "spiffe_sequence": 1,
+    });
+    let dir = f.tenant_dir("alpha");
+    std::fs::write(dir.join("bootstrap.json"), bundle.to_string()).unwrap();
+    let (url, server) = (
+        "https://spire.example.org/spiffe",
+        "spiffe://example.org/spire/server",
+    );
+    // Written with another bootstrap file than the one in place.
+    let stale = crate::client_spiffe_endpoint::state_document(
+        &crate::clientauth::normalised_url(url),
+        "example.org",
+        server,
+        &"0".repeat(64),
+        1,
+        &[rustls::pki_types::CertificateDer::from(root.der.clone())],
+        Some(5),
+    );
+    let (at, aside) = (dir.join("state.json"), dir.join("state.json.stale"));
+    crate::client_spiffe_endpoint::write_state(&at, &stale).unwrap();
+    f.edit_tenant("alpha", |t| {
+        format!(
+            "{t}[[agents]]\nid = \"spiffe\"\n\
+             tls_client_spiffe_bundle_url = \"{url}\"\n\
+             tls_client_auth_san_uri = \"spiffe://example.org/ns/agents/sa/spiffe\"\n\
+             tls_client_spiffe_bundle_profile = \"https_spiffe\"\n\
+             tls_client_spiffe_bundle_endpoint_spiffe_id = \"{server}\"\n\
+             tls_client_spiffe_bundle_bootstrap_path = \"bootstrap.json\"\n\
+             tls_client_spiffe_bundle_state_path = \"state.json\"\n"
+        )
+    });
+    let (_, state) = f.server();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let hook: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+        if name == "the state files of `alpha`" {
+            let _ = held.lock().unwrap().recv();
+        }
+    });
+    *state.tenancy().unwrap().before_files_read.lock().unwrap() = Some(hook);
+    let limit = std::time::Duration::from_millis(500);
+    state.reload_reads.set_limit("routes of `alpha`", limit);
+    let in_time = std::time::Duration::from_secs(20);
+    let built = tokio::time::timeout(in_time, tenant(&state, "alpha")).await;
+    built.expect("a build waits for a state file");
+    assert!(at.exists() && !aside.exists());
+    drop(release);
+    state.reload_reads.all_ended().await;
+    assert!(!at.exists() && aside.exists());
 }
 
 #[path = "proxy_tests.rs"]
@@ -2711,7 +2808,7 @@ async fn a_build_with_a_key_source_not_bound_to_the_tenant_is_refused() {
     let e = state
         .blocking(move |app| {
             crate::idp::jwks::UNBOUND_FOR_TESTS.with(|u| u.set(true));
-            let r = crate::tenancy::runtime::build(app, &s, &k);
+            let r = crate::tenancy::runtime::read_and_build(app, &s, &k);
             crate::idp::jwks::UNBOUND_FOR_TESTS.with(|u| u.set(false));
             r.map(drop)
         })
@@ -2723,7 +2820,7 @@ async fn a_build_with_a_key_source_not_bound_to_the_tenant_is_refused() {
     );
     // The same build, bound: it is built.
     state
-        .blocking(move |app| crate::tenancy::runtime::build(app, &spec, &keys).map(drop))
+        .blocking(move |app| crate::tenancy::runtime::read_and_build(app, &spec, &keys).map(drop))
         .await
         .unwrap();
 }

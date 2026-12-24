@@ -526,6 +526,7 @@ fn a_vault_platform_key_is_pinned_and_never_made() {
         pins: Default::default(),
         platform,
         connection: Some(Box::new(connection.clone())),
+        limiter: crate::external_signer::limiter::Limiter::of(None),
     };
     let platform = TenantId::platform();
     let pinned = source(Some(pin)).vault_section(&platform).unwrap();

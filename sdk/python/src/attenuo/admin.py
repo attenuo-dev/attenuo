@@ -234,7 +234,13 @@ class KeysReload:
     ``verifying_kids`` is the set the JWKS lists now, the signing key first; ``added`` and
     ``removed`` compare it with the set before. ``audit_signing_kid`` signs audit checkpoints
     and prune anchors from now on. ``kept_until_restart`` names what stays keyed by the startup
-    key."""
+    key.
+
+    When the reload changed the ``max_signatures_per_second`` of ``[issuer.vault]``,
+    ``[issuer.gcp_kms]`` or ``[issuer.pkcs11]``, ``max_signatures_per_second`` is the limit now in
+    force and ``previous_max_signatures_per_second`` the one before; the one that is ``None`` was
+    or is no limit. Both are ``None`` when it did not change, and from a server that does not send
+    them."""
 
     signing_kid: str
     previous_signing_kid: str
@@ -247,6 +253,8 @@ class KeysReload:
     restart_needed: list[str]
     warnings: list[str]
     audit_id: str | None = None
+    max_signatures_per_second: int | None = None
+    previous_max_signatures_per_second: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1049,6 +1057,8 @@ def _keys_reload(b: Any) -> KeysReload:
         restart_needed=_strs(b.get("restart_needed")),
         warnings=_strs(b.get("warnings")),
         audit_id=_opt_str(b.get("audit_id")),
+        max_signatures_per_second=_opt_int(b.get("max_signatures_per_second")),
+        previous_max_signatures_per_second=_opt_int(b.get("previous_max_signatures_per_second")),
     )
 
 

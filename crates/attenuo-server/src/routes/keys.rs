@@ -64,6 +64,15 @@ pub(crate) fn drop_flags_need_record(who: &AdminIdentity, drop_flag: bool) -> bo
     matches!(who.scope, crate::operators::AdminScope::Tenant(_)) && drop_flag
 }
 
+/// Name the limit of signatures now in force and the one before in `named` (the answer or the
+/// record of a keys reload), when it is `new`: one that did not change is not named.
+fn name_limits(named: &mut Value, new: Option<Option<u32>>, before: Option<u32>) {
+    if let Some(limit) = new {
+        named["max_signatures_per_second"] = json!(limit);
+        named["previous_max_signatures_per_second"] = json!(before);
+    }
+}
+
 /// `POST /admin/keys/reload`: re-read `[issuer] private_key_pem_path` (or `[issuer.vault]`,
 /// `[issuer.gcp_kms]` or `[issuer.pkcs11]`) and `previous_key_paths` from the config file the
 /// server was started with (the paths as the file on disk gives them now), read those key files
@@ -79,7 +88,9 @@ pub(crate) fn drop_flags_need_record(who: &AdminIdentity, drop_flag: bool) -> bo
 /// `verifying_kids` (the signing key first), the kids `added` to and `removed` from the
 /// verifying set, `audit_signing_kid`, `kept_until_restart` (what stays keyed by the startup
 /// key: DPoP nonces, subject digests), `restart_needed`, `warnings`, and the id of the audit
-/// record.
+/// record. When it changed the limit of signatures (`max_signatures_per_second` of the section
+/// that holds the key), also the limit now in force under that name and
+/// `previous_max_signatures_per_second`, each `null` for none.
 ///
 /// # Errors
 ///
@@ -157,6 +168,12 @@ pub async fn reload_keys(
         return Err(audited_refusal(&state, &tenant, who, TOOL, &path, refusal, now).await);
     }
     let external = ExternalKey::of(&file.issuer);
+    // The limit the file gives the server's signers. A file with neither section says nothing
+    // about it: tenants may still sign through the connection of the start, and keep the limit
+    // in force. Only a keys reload changes it, and this one holds their lock.
+    let limit = external
+        .as_ref()
+        .map(ExternalKey::max_signatures_per_second);
     let source = match (external, &file.issuer.private_key_pem_path) {
         (Some(key), _) => Source::External(key),
         (None, Some(path)) => Source::File(path.clone()),
@@ -222,7 +239,10 @@ pub async fn reload_keys(
                 .reload_reads
                 .within(&of_file(section, &text), CHECK_LIMIT, async move {
                     connecting
-                        .blocking(move |s| key.issuer(config, &s.metrics))
+                        .blocking(move |s| {
+                            let tenant = crate::tenant::DEFAULT_TENANT;
+                            key.issuer(config, tenant, &s.signature_limiter, &s.metrics)
+                        })
                         .await
                         .map_err(|e| format!("{e:#}"))
                 })
@@ -418,7 +438,10 @@ pub async fn reload_keys(
     for w in &warnings {
         tracing::warn!(warning = ?w, "keys reload");
     }
-    let args = json!({
+    let limit_before = state.signature_limiter.rate();
+    // Both limits, when the reload changes it: in the answer, the log line and the record.
+    let new_limit = limit.filter(|l| *l != limit_before);
+    let mut args = json!({
         "path": path,
         "signing_kid": new_signing,
         "previous_signing_kid": old_signing,
@@ -428,6 +451,7 @@ pub async fn reload_keys(
         "removed": removed,
         "restart_needed": restart_needed,
     });
+    name_limits(&mut args, new_limit, limit_before);
     // The reload stands even if it cannot be recorded: it is how a failing signer is put
     // right, and it uses the audit log's checkpoint slack ([`audit_taken_action`]) when it put
     // something in force. One that changed nothing does not: its record is appended as any
@@ -578,6 +602,9 @@ pub async fn reload_keys(
                         tracing::error!(error = %e, "the audit checkpoint signer was not swapped");
                     }
                 }
+                if let Some(limit) = limit {
+                    state.signature_limiter.set_rate(limit);
+                }
                 // The audit log trusts the keys the file lists, the previous ones too, and no
                 // other (its own signer stays trusted); a key the file dropped stays trusted
                 // only for the rows it signed before (its ceiling): checkpoints another node
@@ -599,6 +626,21 @@ pub async fn reload_keys(
                 restart_needed = ?restart,
                 "issuer keys reloaded"
             );
+            if let Some(limit) = new_limit {
+                let shown = |l: Option<u32>| l.map_or("none".to_owned(), |l| l.to_string());
+                tracing::info!(
+                    max_signatures_per_second = %shown(limit),
+                    previous_max_signatures_per_second = %shown(limit_before),
+                    "the limit of signatures a second (max_signatures_per_second) changed"
+                );
+            }
+            // Who signs through the limit, and whether it is enough for them, once more.
+            state.signers_changed(
+                &state
+                    .shares_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
             let kid = tenant.stores.audit.checkpoint_signer_kid();
             Ok::<_, ApiError>(Ok((kid, audit_id)))
         })
@@ -619,7 +661,8 @@ pub async fn reload_keys(
             .await);
         }
     };
-    Ok(Json(json!({
+    warnings.extend(state.signature_limiter.crowded().map(|c| c.to_string()));
+    let mut answer = json!({
         "signing_kid": new_signing,
         "previous_signing_kid": old_signing,
         "changed": changed,
@@ -631,7 +674,9 @@ pub async fn reload_keys(
         "restart_needed": restart_needed,
         "warnings": warnings,
         "audit_id": audit_id,
-    })))
+    });
+    name_limits(&mut answer, new_limit, limit_before);
+    Ok(Json(answer))
 }
 
 /// `Ok` for the default tenant, whose keys this reload reads from the config file; for any
@@ -656,15 +701,12 @@ pub(crate) fn platform_tenant_only(tenant: &attenuo_core::TenantId) -> Result<()
 ///
 /// # Errors
 ///
-/// Two sources of the signing key; a signature limit the tenants do not share; the key in Google
-/// Cloud KMS or in an HSM with tenancy on.
+/// Two sources of the signing key; the key in Google Cloud KMS or in an HSM with tenancy on.
 pub(crate) fn check_source(
     state: &AppState,
     issuer: &crate::config::IssuerSection,
 ) -> anyhow::Result<()> {
-    let tenants_use_vault = state.tenancy().is_some_and(|t| t.key_source().is_vault());
     crate::state::check_key_source(issuer)?;
-    crate::config::check_signature_limit(tenants_use_vault, issuer.vault.as_ref())?;
     crate::external_signer::check_tenancy(issuer, state.tenancy().is_some())
 }
 
@@ -699,12 +741,12 @@ mod tests {
     use crate::state::AppState;
     use tower::ServiceExt as _;
 
-    /// With tenants whose keys Vault holds, a reload that would put `max_signatures_per_second`
-    /// in force is refused before Vault is asked: each key would get the whole limit. So is a
-    /// key in Google Cloud KMS or in an HSM with tenancy on. The report of the node's files says the same of such a file,
-    /// since a takeover would refuse it.
+    /// With tenancy on, a reload to `[issuer.gcp_kms]` or `[issuer.pkcs11]` is refused by its
+    /// section, as a start refuses it; one of `[issuer.vault]` with a limit gets as far as the
+    /// token file. The report of the node's files says the same of a refused file, since a
+    /// takeover would refuse it.
     #[tokio::test]
-    async fn a_limit_the_tenants_do_not_share_is_refused() {
+    async fn a_reload_to_google_or_an_hsm_is_refused_with_tenancy() {
         let tmp = tempfile::tempdir().unwrap();
         let tenants = tmp.path().join("tenants");
         std::fs::create_dir(&tenants).unwrap();
@@ -740,11 +782,7 @@ mod tests {
         let hsm = "[issuer.pkcs11]\nmodule_path = \"/none.so\"\nmodule_sha256 = \"00\"\n\
                    slot_label = \"a\"\npin_path = \"pin\"\nexpected_kids = []\n";
         for (section, want, in_config) in [
-            (
-                &*limited,
-                "max_signatures_per_second is not accepted with [tenancy.vault]",
-                true,
-            ),
+            (&*limited, "token_path", false),
             (vault, "token_path", false),
             (
                 kms,

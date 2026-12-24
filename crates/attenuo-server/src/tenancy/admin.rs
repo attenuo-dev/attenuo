@@ -235,11 +235,14 @@ fn not_in_force(
 /// enabled tenant with no keys: its key files or its Vault key could not be used or not read
 /// in time), both as the keyring in force says once the reload is done, whoever took the keys,
 /// `complete` (whether nothing was refused and every enabled tenant has keys), the tenants now in force as
-/// `GET /admin/tenants` shows them, and `audit_id`.
+/// `GET /admin/tenants` shows them, `warnings` (that `[issuer.vault]
+/// max_signatures_per_second` is too low for the tenants that sign through it now, which are
+/// all served: `Limiter::crowded`), and `audit_id`.
 ///
 /// # Errors
 ///
-/// `500 tenants_directory_unreadable` when the directory cannot be read at all,
+/// `500 tenants_directory_unreadable` when the directory cannot be read at all, or not in time
+/// ([`crate::tenancy::reads`]; a tenant whose own files are late is refused, and named),
 /// `admin_action_not_audited` when the record cannot be written, and
 /// `503 cluster_in_force_unrecorded` when the digests in force cannot: nothing changes.
 pub(crate) async fn reload_tenants(
@@ -248,14 +251,15 @@ pub(crate) async fn reload_tenants(
 ) -> Result<Json<Value>, ApiError> {
     let tenancy = Arc::clone(tenancy(&state)?);
     let reloading = Arc::clone(&tenancy.reload).lock_owned().await;
+    // Before anything is read: a takeover may wait behind this reload.
+    crate::tenancy::key_reload::may_still_change(&state)?;
     let now = state.now();
-    let scanning = Arc::clone(&tenancy);
     // Each tenant's policies are checked with the guard in force: a tenant the guard does not
     // validate against is refused and keeps what it had (ADR-0039 section 5, rule 5). The
     // guard reload and this one hold the tenants reload's lock, so the guard does not change
     // between this check and the swap.
     let guard = state.tenants().guard();
-    let scan = state.blocking(move |_| scanning.scan(now, guard)).await;
+    let scan = tenancy.scan_within(&state, now, guard).await;
     let scan = scan.map_err(|why| {
         tracing::error!(why = %why, "tenants reload: the tenants directory cannot be read");
         ApiError::new(
@@ -495,6 +499,12 @@ pub(crate) async fn reload_tenants(
         "tenants reloaded"
     );
     let mut body = tenants_json(&tenancy, &tenants, None);
+    body["warnings"] = json!(state
+        .signature_limiter
+        .crowded()
+        .map(|c| c.to_string())
+        .into_iter()
+        .collect::<Vec<_>>());
     // An enabled tenant with no keys serves nothing, whatever the reload changed: the reload is
     // not complete.
     body["complete"] = json!(changes.complete() && held.is_empty() && without_keys.is_empty());

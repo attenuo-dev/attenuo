@@ -46,12 +46,13 @@ mod token;
 mod workers;
 
 #[cfg(all(test, feature = "pkcs11", target_os = "linux"))]
-mod fake;
+pub(super) mod fake;
 
 use std::sync::Arc;
 
 use attenuo_token::{Issuer, IssuerConfig};
 
+use super::limiter::Limiter;
 use crate::config::{IssuerSection, Pkcs11SignerSection};
 use crate::metrics::Metrics;
 
@@ -97,21 +98,21 @@ pub(crate) fn check_only_source(issuer: &IssuerSection) -> anyhow::Result<()> {
 ///
 /// # Errors
 ///
-/// When it is set and tenancy is on: the tenants' keys cannot be in the HSM yet, and the rate
-/// limit is not shared between tenants.
+/// When it is set and tenancy is on: the tenants' keys cannot be in the HSM yet.
 pub(crate) fn check_tenancy(issuer: &IssuerSection, tenancy: bool) -> anyhow::Result<()> {
     if tenancy && issuer.pkcs11.is_some() {
         anyhow::bail!(
             "{SECTION} is not supported with [tenancy] enabled = true yet: there is no \
-             [tenancy.pkcs11] for the tenants' keys, and the HSM's sessions and rate limit are \
-             not shared between tenants. Turn tenancy off, or use another source for the \
+             [tenancy.pkcs11] for the tenants' keys, and the HSM's sessions are not shared \
+             between tenants. Turn tenancy off, or use another source for the \
              signing key"
         );
     }
     Ok(())
 }
 
-/// The issuer whose key the HSM of `c` holds. Blocking.
+/// The issuer whose key the HSM of `c` holds. It signs for `tenant`, with a share of `limiter`.
+/// Blocking.
 ///
 /// # Errors
 ///
@@ -120,9 +121,28 @@ pub(crate) fn check_tenancy(issuer: &IssuerSection, tenancy: bool) -> anyhow::Re
 pub(super) fn issuer(
     config: IssuerConfig,
     c: &Pkcs11SignerSection,
+    tenant: &str,
+    limiter: &Arc<Limiter>,
     metrics: &Arc<Metrics>,
 ) -> anyhow::Result<Issuer> {
-    let signer = hsm::connect(c, Some(Arc::clone(metrics)))?;
+    #[cfg(test)]
+    if let Some(module) = fake::test_module(&c.module_path) {
+        let module = |_: &check::Checked| Ok(module);
+        let signer = hsm::connect_to(module, c, tenant, limiter, Some(Arc::clone(metrics)))?;
+        return issuer_of(config, signer);
+    }
+    issuer_of(
+        config,
+        hsm::connect(c, tenant, limiter, Some(Arc::clone(metrics)))?,
+    )
+}
+
+/// The issuer that signs with `signer`, once its self-test signature is good.
+#[cfg(all(feature = "pkcs11", target_os = "linux"))]
+fn issuer_of<T: token::Token>(
+    config: IssuerConfig,
+    signer: super::Signer<hsm::Hsm<T>>,
+) -> anyhow::Result<Issuer> {
     // The version is the key's CKA_ID, which the label does not hold.
     let named = |label: &str, id: &String| format!("{label} (id {id})");
     crate::state::issuer_of_signer(config, signer, SECTION, "an HSM", named)
@@ -133,6 +153,8 @@ pub(super) fn issuer(
 pub(super) fn issuer(
     _config: IssuerConfig,
     _c: &Pkcs11SignerSection,
+    _tenant: &str,
+    _limiter: &Arc<Limiter>,
     _metrics: &Arc<Metrics>,
 ) -> anyhow::Result<Issuer> {
     anyhow::bail!(

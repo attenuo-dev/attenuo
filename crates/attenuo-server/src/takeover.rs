@@ -288,6 +288,9 @@ struct InForce {
     operators: Arc<crate::operators::AdminCredentials>,
     clients: Arc<crate::clientauth::ClientSets>,
     keys: Arc<crate::issuer_keys::IssuerKeys>,
+    /// The limit of `max_signatures_per_second` of the external signer (the keys reload changes
+    /// it).
+    signature_rate: Option<u32>,
     /// What the audit log trusted for checkpoints and anchors, ceilings included.
     trust: attenuo_audit::CheckpointTrust,
     /// The `[server.tls]` certificate in force (the TLS reload is the last step, but the
@@ -320,6 +323,7 @@ impl InForce {
             operators: state.admin_credentials.snapshot(),
             clients: tenant.clients.snapshot(),
             keys: tenant.keys.snapshot(),
+            signature_rate: state.signature_limiter.rate(),
             trust: state.unscoped_audit().checkpoint_trust(),
             tls: state.main_tls.as_ref().map(|t| t.current()),
             console_tls: state.console_tls.as_ref().map(|t| t.current()),
@@ -377,6 +381,7 @@ impl InForce {
             if let Some(Err(e)) = signer.map(attenuo_audit::SignerSwap::commit) {
                 tracing::error!(error = %e, "the audit checkpoint signer was not put back");
             }
+            state.signature_limiter.set_rate(self.signature_rate);
             // The checkpoint keys trusted before, as they were, and no key the failed
             // reload's file added.
             state.unscoped_audit().apply_checkpoint_trust(self.trust);
@@ -510,6 +515,13 @@ pub(crate) async fn reload_files(state: &Arc<AppState>) -> Result<(), String> {
     Ok(())
 }
 
+/// Tests: what puts back what is in force now, as a failed takeover does.
+#[cfg(test)]
+pub(crate) fn undo_for_tests(state: &AppState) -> impl FnOnce(&AppState) {
+    let kept = InForce::take(state);
+    move |state| kept.restore(state)
+}
+
 #[cfg(test)]
 mod tests {
     /// No reload of the takeover waives `config_file_mismatch`: a file that is another
@@ -542,5 +554,27 @@ mod tests {
                 r#"{}"#,
             ]
         );
+    }
+
+    /// A failed takeover puts back the limit on signatures its keys reload changed, with
+    /// the keys.
+    #[test]
+    fn a_failed_takeover_puts_the_signature_limit_back() {
+        let mut config = crate::config::Config::default();
+        config.audit.sqlite_path = ":memory:".into();
+        // A node that does not serve, as one whose takeover failed.
+        let state = crate::state::AppState::from_config_with_leadership(
+            &config,
+            attenuo_core::clock::system_clock(),
+            crate::cluster::Leadership::manual(None),
+        )
+        .unwrap();
+        for (before, reloaded) in [(None, Some(50)), (Some(20), Some(50)), (Some(20), None)] {
+            state.signature_limiter.set_rate(before);
+            let kept = super::InForce::take(&state);
+            state.signature_limiter.set_rate(reloaded);
+            kept.restore(&state);
+            assert_eq!(state.signature_limiter.rate(), before);
+        }
     }
 }

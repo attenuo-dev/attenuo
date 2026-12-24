@@ -1919,44 +1919,45 @@ async fn tenant_with_no_keys_is_held(required: bool) {
     assert!(a.state().leadership.rollback_detected().is_none());
 
     // The sink holds a checkpoint of acme's chain signed with acme's key, which the database
-    // does not hold: judged at the tenants reload, a rollback. The node keeps it, steps down
-    // and gives the lease up, so the reload writes nothing and ends as
-    // `audit_rollback_detected`, acme still has no keys, and the standby takes the lead.
+    // does not hold: judged at the tenants reload, or at acme's keys reload, a rollback. The node
+    // keeps it, steps down and gives the lease up, so the reload writes nothing, no `deny` into
+    // acme's chain either, and ends as `audit_rollback_detected`; acme still has no keys, and the
+    // standby takes the lead. The other reload, admitted in the term the node served, says the
+    // same before it reads anything.
     let (term, epoch) = a.state().leadership.serving().expect("a serves");
     reference.plant("acme", &ka, 13);
-    let e = reload_tenants_on(&a).await.unwrap_err();
-    assert_eq!(e.stable_code(), "audit_rollback_detected", "{e:?}");
-    assert!(a
-        .state()
-        .tenants()
-        .tenant_keys("acme")
-        .is_some_and(|k| k.keys().is_err()));
-    assert_eq!(chain_signer(&a, "acme"), None);
-    let why = a
-        .state()
-        .leadership
-        .rollback_detected()
-        .expect("the rollback is kept");
-    assert!(why.contains("tenant `acme`"), "{why}");
-    assert_eq!(chain_signer(&a, "gamma"), Some(kg.key_id()));
-    // acme's keys reload, admitted in the term the node served: it judges acme's chain, finds
-    // the rollback found already, and writes no `deny` into that chain.
-    let state = Arc::clone(a.state());
-    let e = crate::cluster::scoped(
-        Some(crate::cluster::Scope::Term { term, epoch }),
-        async move {
-            crate::tenancy::key_reload::reload_tenant_keys(
+    let admitted = crate::cluster::Scope::Term { term, epoch };
+    for of_tenants in [required, !required] {
+        let state = Arc::clone(a.state());
+        let who = crate::operators::AdminIdentity::legacy();
+        let e = crate::cluster::scoped(Some(admitted), async move {
+            if of_tenants {
+                let all =
+                    super::admin::reload_tenants(axum::extract::State(state), axum::Extension(who));
+                return all.await.map(|_| ()).unwrap_err();
+            }
+            let one = crate::tenancy::key_reload::reload_tenant_keys(
                 &state,
                 "acme",
-                crate::operators::AdminIdentity::legacy(),
+                who,
                 Default::default(),
-            )
-            .await
-        },
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(e.stable_code(), "audit_rollback_detected", "{e:?}");
+            );
+            one.await.map(|_| ()).unwrap_err()
+        })
+        .await;
+        assert_eq!(
+            e.stable_code(),
+            "audit_rollback_detected",
+            "{of_tenants} {e:?}"
+        );
+        let leadership = &a.state().leadership;
+        let why = leadership.rollback_detected().expect("it is kept");
+        assert!(why.contains("tenant `acme`"), "{why}");
+        let acme = a.state().tenants().tenant_keys("acme");
+        assert!(acme.is_some_and(|k| k.keys().is_err()));
+        assert_eq!(chain_signer(&a, "acme"), None);
+        assert_eq!(chain_signer(&a, "gamma"), Some(kg.key_id()));
+    }
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Role::Leader { .. } = b.tick().await {
@@ -8037,6 +8038,74 @@ async fn a_takeovers_passes_ask_a_busy_store_three_times_once_each() {
     serves_all().await;
 }
 
+/// A node that leads again while the keys reloads of its earlier term, a tenant's and the
+/// platform chain's, are still under way with reads that hang: its takeover waits for the
+/// tenant's no longer than the read's limit, for the platform's not at all, and it serves with
+/// the keys that are in force. The reloads of the earlier term change nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_is_not_held_by_the_keys_reloads_of_an_earlier_term() {
+    let Some(db) = Db::new("a_takeover_is_not_held_by_the_keys_reloads_of_an_earlier_term").await
+    else {
+        return;
+    };
+    let (_reference, _sink, url) = Reference::start().await;
+    db.write_tenant("acme", "");
+    db.finished(&url).await;
+    let a = db.start_with("a", &url, false).await.expect("a starts");
+    assert!(matches!(a.tick().await, Role::Leader { .. }));
+    assert!(a.eventually_serving().await.is_some());
+    let b = db.start_with("b", &url, false).await.expect("b starts");
+    assert_eq!(b.tick().await, Role::Standby);
+    let platform = attenuo_core::tenant::PLATFORM;
+    let in_force = || {
+        let kids = crate::tenancy::key_reload::platform_kids_held(a.state());
+        (signing_kid(&a, "acme"), kids)
+    };
+    let before = in_force();
+
+    let limit = Duration::from_secs(3);
+    let held = ["acme", platform];
+    let release = crate::tenancy::key_reload::hold_reloaded_keys(a.state(), &held, 1, limit);
+    let (term, epoch) = a.state().leadership.serving().expect("a serves");
+    let platforms = crate::cluster::scoped(
+        Some(crate::cluster::Scope::Term { term, epoch }),
+        super::platform_keys::reload_platform_keys(
+            axum::extract::State(Arc::clone(a.state())),
+            axum::Extension(crate::operators::AdminIdentity::legacy()),
+            crate::routes::extract::Body(axum::body::Bytes::new()),
+        ),
+    );
+    let next_terms = async {
+        a.state().leadership.pause_ticks(true);
+        db.run_out();
+        assert!(matches!(b.tick().await, Role::Leader { .. }));
+        assert!(b.eventually_serving().await.is_some());
+        a.state().leadership.pause_ticks(false);
+        assert_eq!(a.tick().await, Role::Standby);
+        b.state().leadership.pause_ticks(true);
+        db.run_out();
+        assert!(matches!(a.tick().await, Role::Leader { .. }));
+        a.eventually_serving().await
+    };
+    let all = async {
+        tokio::join!(
+            reload_in_term(&a, "acme", Default::default()),
+            platforms,
+            next_terms
+        )
+    };
+    let (tenants, platforms, serving) = tokio::time::timeout(Duration::from_secs(40), all)
+        .await
+        .expect("a takeover or a reload waits for a read that hangs");
+    assert!(serving > Some(epoch), "{serving:?}");
+    assert_eq!(tenants.unwrap_err().stable_code(), "key_file_unreadable");
+    assert_eq!(platforms.unwrap_err().stable_code(), "key_file_unreadable");
+    assert_eq!(in_force(), before);
+    drop(release);
+    a.state().reload_reads.all_ended().await;
+    assert_eq!(in_force(), before);
+}
+
 /// The default tenant's calls that hold every connection they can get from now on, until the
 /// next tenants reload of `node` has judged the tenants' chains and read their imports.
 fn load_until_the_keyring_lock(node: &Node) {
@@ -9774,6 +9843,102 @@ async fn a_key_that_could_not_be_made_shows_until_a_takeover_makes_it() {
     assert!(b.eventually_serving().await.is_some());
     assert!(b.state().platform_chain().trouble().is_none());
     assert_eq!(chain_shown(&b, None).await.0, Some(2));
+}
+
+/// Hold every read and every making of the platform chain's key on `node` after the first
+/// `passed` of them until the answer is dropped, each with a limit of 300 ms (a held one blocks
+/// its thread, so the clock cannot be paused).
+fn hold_platform_key(node: &Node, passed: usize) -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let began = std::sync::atomic::AtomicUsize::new(0);
+    let hook: crate::tenancy::TestHook = Arc::new(move |name: &str| {
+        let order = std::sync::atomic::Ordering::SeqCst;
+        if name == attenuo_core::tenant::PLATFORM && began.fetch_add(1, order) >= passed {
+            let _ = held.lock().unwrap().recv();
+        }
+    });
+    let tenancy = node.state().tenancy().unwrap();
+    *tenancy.before_key_read.lock().unwrap() = Some(hook);
+    node.state().reload_reads.set_limit(
+        crate::reload_reads::PLATFORM_KEYS_AT_TAKEOVER,
+        Duration::from_millis(300),
+    );
+    release
+}
+
+/// The platform chain's key has a limit at a takeover, and where the full rollback check reads
+/// the one it lacks on the thread that keeps the lease: with a disk that does not answer both
+/// end, the node does not lead (`platform_key_unavailable`), and it leads once the disk answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_platform_key_that_hangs_holds_neither_a_takeover_nor_the_rollback_check() {
+    let Some(db) =
+        Db::new("a_platform_key_that_hangs_holds_neither_a_takeover_nor_the_rollback_check").await
+    else {
+        return;
+    };
+    let in_time = Duration::from_secs(30);
+    let late = "not done within 0.3 s";
+    let (_reference, _sink, url) = Reference::start().await;
+    let a = db.start("a", &url).await.expect("a starts");
+    let b = db.start("b", &url).await.expect("b starts");
+    b.state().leadership.pause_ticks(true);
+
+    // The takeover that makes the key: the reads before it answer that there is none.
+    let release = hold_platform_key(&a, 2);
+    a.state().leadership.pause_ticks(true);
+    let took = tokio::time::timeout(in_time, async {
+        assert_eq!(a.tick().await, Role::Leader { epoch: 1 });
+        a.ready().await
+    });
+    assert_eq!(took.await.expect("a takeover waits for a key"), None);
+    a.refused_to_lead_for(super::platform::PLATFORM_KEY_UNAVAILABLE);
+    a.refused_to_lead_for(late);
+    drop(release);
+    a.state().reload_reads.all_ended().await;
+    a.state().leadership.pause_ticks(false);
+    let serving = tokio::time::timeout(in_time, a.eventually_serving()).await;
+    assert!(serving.unwrap().is_some());
+
+    // The check of the node that holds no key: as often as it is made, and no more reads hang
+    // than of one file.
+    let release = hold_platform_key(&b, 0);
+    let load = || {
+        let state = Arc::clone(b.state());
+        let load = move || crate::tenancy::platform::load_missing_key(&state);
+        tokio::time::timeout(in_time, tokio::task::spawn_blocking(load))
+    };
+    for _ in 0..crate::reload_reads::MAX_UNENDED {
+        let read = load().await.expect("the check waits for a key");
+        let e = read.unwrap().unwrap_err();
+        assert!(e.contains(super::platform::PLATFORM_KEY_UNAVAILABLE), "{e}");
+        assert!(e.contains(late), "{e}");
+    }
+    let e = load().await.unwrap().unwrap().unwrap_err();
+    assert!(e.contains("8 earlier reads have not ended"), "{e}");
+    drop(release);
+    b.state().reload_reads.all_ended().await;
+    load().await.unwrap().unwrap().unwrap();
+    let platform = attenuo_core::TenantId::platform();
+    let signer = |node: &Node| node.state().unscoped_audit().chain_signer_kid(&platform);
+    assert!(signer(&b).is_some());
+    assert_eq!(signer(&b), signer(&a));
+
+    // The takeover that reads it.
+    let release = hold_platform_key(&b, 0);
+    a.state().leadership.pause_ticks(true);
+    db.run_out();
+    let took = tokio::time::timeout(in_time, async {
+        assert!(matches!(b.tick().await, Role::Leader { .. }));
+        b.ready().await
+    });
+    assert_eq!(took.await.expect("a takeover waits for a key"), None);
+    b.refused_to_lead_for(late);
+    drop(release);
+    b.state().reload_reads.all_ended().await;
+    b.state().leadership.pause_ticks(false);
+    let serving = tokio::time::timeout(in_time, b.eventually_serving()).await;
+    assert!(serving.unwrap().is_some());
 }
 
 /// On Postgres, with tenancy on, the gauge and `/readyz` follow the platform chain: a standby

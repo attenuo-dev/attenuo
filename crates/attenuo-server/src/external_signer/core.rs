@@ -467,15 +467,15 @@ pub(crate) struct Signer<B: Backend> {
     label: String,
     /// One fail-fast window per [`SignatureClass`], in the order of [`SignatureClass::ALL`].
     windows: [Mutex<FailFast>; 2],
-    /// Its part of the limiter, when the config sets a limit.
+    /// Its part of the server's limiter, which has a limit in force or none; no share at all
+    /// only in tests.
     share: Option<Share>,
 }
 
 impl<B: Backend> Signer<B> {
     /// The signer of the versions [`super::pins::pin`] let through, which is the only way to
-    /// have a [`Pinned`]. `label` names the key in logs. With a
-    /// `share`, every request takes a slot of its limiter; several signers may hold shares of
-    /// one limiter.
+    /// have a [`Pinned`]. `label` names the key in logs. Every request takes a slot of the
+    /// limiter of `share`; several signers hold shares of one limiter.
     pub(super) fn new(
         link: Arc<Link<B>>,
         keys: Pinned<B::Version>,
@@ -488,6 +488,13 @@ impl<B: Backend> Signer<B> {
             label,
             windows: Default::default(),
             share,
+        }
+    }
+
+    /// The signer signed its self-test and is about to be used ([`Share::connected`]).
+    pub(crate) fn connected(&self) {
+        if let Some(share) = &self.share {
+            share.connected();
         }
     }
 
@@ -552,8 +559,13 @@ impl<B: Backend> Signer<B> {
         }
     }
 
+    /// Whether the signer is still being connected ([`Share::connecting`]).
+    fn is_connecting(&self) -> bool {
+        self.share.as_ref().is_some_and(Share::is_connecting)
+    }
+
     /// Take a slot of the limiter for one request of `class`: how long it waited for one, or
-    /// `None` when there is none. With no limiter there always is.
+    /// `None` when there is none. With no limit in force there always is.
     fn slot(&self, class: SignatureClass, deadline: Instant) -> Option<Duration> {
         self.share
             .as_ref()
@@ -657,7 +669,9 @@ impl<B: Backend> ExternalSigner for Signer<B> {
     }
 
     /// Ends its wait, the limiter's included, by `deadline` or after `max_wait`, whichever
-    /// comes first.
+    /// comes first. For a signer that is being connected `max_wait` begins once the limiter let
+    /// the request through: nothing waits for its signatures but the read of its key, whose
+    /// limit the wait for a slot has.
     fn sign_class(
         &self,
         class: SignatureClass,
@@ -693,16 +707,22 @@ impl<B: Backend> ExternalSigner for Signer<B> {
                 (B::WORDS.failing_fast)(FAIL_FAST),
             ));
         }
-        let bound = time.now() + self.link.max_wait;
-        let deadline = deadline.map_or(bound, |d| d.min(bound));
-        let Some(waited) = self.slot(class, deadline) else {
+        let bound = || {
+            let bound = time.now() + self.link.max_wait;
+            deadline.map_or(bound, |d| d.min(bound))
+        };
+        let mut by = bound();
+        let Some(waited) = self.slot(class, by) else {
             return Err(self.held_back(
                 class,
                 "max_signatures_per_second is used up, so this signature was not asked for",
             ));
         };
+        if self.is_connecting() {
+            by = bound();
+        }
         let started = time.now();
-        let result = self.sign_now(class, message, deadline);
+        let result = self.sign_now(class, message, by);
         if B::OWN_QUEUE {
             if let Err(e) = &result {
                 if e.kind == SignerErrorKind::Throttled {
@@ -713,7 +733,7 @@ impl<B: Backend> ExternalSigner for Signer<B> {
         if !waited.is_zero() {
             // The limiter's wait can leave the backend less than one attempt's time. An answer
             // that did not come in what was left says nothing about the backend.
-            let left = deadline.saturating_duration_since(started);
+            let left = by.saturating_duration_since(started);
             if left < self.link.timeout
                 && matches!(&result, Err(e) if e.kind == SignerErrorKind::Timeout)
             {
@@ -1350,6 +1370,22 @@ mod tests {
             f.metric("attenuo_signer_rate_limited_total{class=\"audit\"}"),
             1
         );
+    }
+
+    /// The bound of a signer being connected begins after the wait for its slots, which is no
+    /// signature's: each of its attempts has its whole time.
+    #[test]
+    fn the_wait_of_a_signer_being_connected_is_no_part_of_the_bound() {
+        let time = ManualTime::new();
+        let limiter = Limiter::new(5, time.clone());
+        while limiter.audit_slot(Duration::ZERO).is_some() {}
+        let share = limiter.share("a").connecting(Duration::from_secs(5));
+        let f = Fixture::with(Some(share), time, 1);
+        *f.memory().takes.lock().unwrap() = TIMEOUT;
+        f.answer(&[Answer::Fails(SignerErrorKind::Timeout)]);
+        assert_eq!(f.sign(Token), (Err(SignerErrorKind::Timeout), 1));
+        // Three slots at five a second, then the request.
+        assert_eq!(f.time.passed(), Duration::from_millis(600) + TIMEOUT);
     }
 
     /// An answer that did not come in the little time the limiter's wait left says nothing

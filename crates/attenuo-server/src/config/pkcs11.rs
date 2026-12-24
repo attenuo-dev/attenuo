@@ -62,7 +62,8 @@ pub struct Pkcs11SignerSection {
     pub max_attempts: u32,
     /// How many signatures this server asks the HSM for each second, retries included (at
     /// least 5). A fifth of it, at least 2, is kept for the audit log. Unset (the default): no
-    /// limit. The test signatures of the server itself are not counted.
+    /// limit. The test signatures of the server itself are not counted. One limit for the
+    /// server, whatever holds the key; a keys reload changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_signatures_per_second: Option<u32>,
     /// How many sessions sign at the same time (default 4, at most 32). With two or more, tokens

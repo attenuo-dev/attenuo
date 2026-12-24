@@ -2,7 +2,9 @@
 //! a chosen error, hang, panic, give odd attributes, lose its sessions. It counts the logins.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -12,6 +14,7 @@ use cryptoki::error::RvError;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 
 use super::fault::Fault;
+use super::module::Module;
 use super::token::{Class, Facts, Field, Flag, KeyName, Session, Token};
 
 /// The codes that may pass, two of nobody's standard among them.
@@ -38,6 +41,102 @@ pub(super) const PASSING: [RvError; 21] = [
     RvError::VendorDefined(0x8000_0123),
     RvError::UnknownErrorCode(0x777),
 ];
+
+/// The modules of the [`TestHsm`]s, by the path that their config names.
+static MODULES: Mutex<BTreeMap<PathBuf, Arc<Module<FakeHsm>>>> = Mutex::new(BTreeMap::new());
+
+fn modules() -> MutexGuard<'static, BTreeMap<PathBuf, Arc<Module<FakeHsm>>>> {
+    MODULES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The module at `path` when a [`TestHsm`] is there.
+pub(super) fn test_module(path: &Path) -> Option<Arc<Module<FakeHsm>>> {
+    modules().get(path).cloned()
+}
+
+/// An HSM for a server that the crate's tests start from a config. Dropping it takes its module
+/// away.
+pub(in crate::external_signer) struct TestHsm {
+    hsm: FakeHsm,
+    dir: tempfile::TempDir,
+}
+
+impl TestHsm {
+    pub(in crate::external_signer) fn new() -> Self {
+        let (hsm, dir) = (FakeHsm::new(), tempfile::tempdir().unwrap());
+        let pin = dir.path().join("pin");
+        std::fs::write(&pin, &hsm.state().pin).unwrap();
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let this = Self { hsm, dir };
+        let module = Arc::new(Module::new(this.hsm.clone()));
+        modules().insert(this.module_path(), module);
+        this
+    }
+
+    fn module_path(&self) -> PathBuf {
+        self.dir.path().join("module.so")
+    }
+
+    /// `[issuer.pkcs11]` for its key.
+    pub(in crate::external_signer) fn section(&self, limit: Option<u32>) -> String {
+        let limit = limit.map_or(String::new(), |l| {
+            format!("max_signatures_per_second = {l}\n")
+        });
+        format!(
+            "[issuer.pkcs11]\nmodule_path = \"{}\"\nmodule_sha256 = \"{}\"\n\
+             slot_label = \"attenuo\"\nkey_label = \"issuer\"\nmechanism = \"eddsa\"\n\
+             token_signing = \"direct\"\npin_path = \"{}\"\nexpected_kids = [\"{}\"]\n{limit}",
+            self.module_path().display(),
+            "0".repeat(64),
+            self.dir.path().join("pin").display(),
+            Issuer::public_key_id(self.hsm.public()),
+        )
+    }
+
+    /// How many signatures it was asked for: those of the self-test's message, which test a
+    /// session too, and the others.
+    pub(in crate::external_signer) fn signatures(&self) -> (usize, usize) {
+        let state = self.hsm.state();
+        (state.tests, state.signed)
+    }
+
+    /// The sessions opened so far.
+    pub(in crate::external_signer) fn opened(&self) -> usize {
+        self.hsm.state().opened
+    }
+
+    /// The next signature fails as one of a device that has a fault for the moment.
+    pub(in crate::external_signer) fn fail_once(&self) {
+        let fails = Sign::Fails(RvError::DeviceError);
+        self.hsm.state().signs.push_back(fails);
+    }
+
+    /// Every session is gone, as when the HSM is started again.
+    pub(in crate::external_signer) fn restart(&self) {
+        self.hsm.lose_sessions();
+    }
+
+    /// No session can be opened from now on, or as usual again.
+    pub(in crate::external_signer) fn refuse(&self, refuse: bool) {
+        self.hsm.state().open_fails = refuse.then_some(RvError::DeviceError);
+    }
+
+    /// Wait until `done` of [`Self::signatures`] and [`Self::opened`].
+    pub(in crate::external_signer) fn until(
+        &self,
+        what: &str,
+        done: impl Fn((usize, usize), usize) -> bool,
+    ) {
+        self.hsm
+            .until(what, |s| done((s.tests, s.signed), s.opened));
+    }
+}
+
+impl Drop for TestHsm {
+    fn drop(&mut self) {
+        modules().remove(&self.module_path());
+    }
+}
 
 /// The calls that can be held back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

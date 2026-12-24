@@ -199,8 +199,8 @@ impl Issuer {
         })
     }
 
-    /// The backend of the external signer that holds the key (`vault`, `pkcs11`), or `None` for a key
-    /// in a file or generated.
+    /// The backend of the external signer that holds the key (`vault`, `gcp_kms`,
+    /// `pkcs11`), or `None` for a key in a file or generated.
     pub fn signer_backend(&self) -> Option<&'static str> {
         self.key.backend()
     }

@@ -21,9 +21,10 @@ use super::workers::{Deliver, GivenUp, Job, Opener, Pool, Refused, MAX_WAITING, 
 use super::{key, BACKEND, SECTION};
 use crate::config::Pkcs11SignerSection;
 use crate::external_signer::core::{Backend, Link, Signer, Words, LOG_TARGET};
-use crate::external_signer::limiter::{Limiter, SystemTime};
+use crate::external_signer::limiter::Limiter;
 use crate::external_signer::pins::{kid, pin, KeyVersion, Listing, PinRefusal, Wanted};
 use crate::metrics::Metrics;
+use crate::tenancy::key_reload::KEY_READ_DEADLINE;
 
 /// The key in the HSM: what each session needs to find it, and the threads that sign.
 pub(super) struct Hsm<T: Token> {
@@ -440,7 +441,12 @@ impl<T: Token> std::fmt::Debug for Signer<Hsm<T>> {
 
 /// Build the signer of `c`: check it, read the PIN, load the module (or find it loaded), open a
 /// session, log in and find the key. Nothing is signed yet;
-/// [`attenuo_token::Issuer::self_test`] does that.
+/// [`attenuo_token::Issuer::self_test`] does that, and [`Signer::connected`] says that it did.
+///
+/// Every request for a signature takes a slot of `limiter`, the server's one limiter, as a share
+/// of `tenant`, as [`crate::external_signer::vault::connect`] says. The limiter's rate is the one
+/// in force for the server, whatever `c` sets. Opening a session and testing one
+/// ([`super::sessions`]) take none.
 ///
 /// # Errors
 ///
@@ -449,17 +455,19 @@ impl<T: Token> std::fmt::Debug for Signer<Hsm<T>> {
 /// finding the key; and a key whose `kid` is not in `expected_kids`.
 pub(super) fn connect(
     c: &Pkcs11SignerSection,
+    tenant: &str,
+    limiter: &Arc<Limiter>,
     metrics: Option<Arc<Metrics>>,
 ) -> anyhow::Result<Signer<Hsm<Pkcs11>>> {
-    let checked = check(c)?;
-    let pin = Pin::read(&c.pin_path)?;
-    let module = MODULE.get(
-        &c.module_path,
-        checked.module_sha256,
-        LOAD_LIMIT,
-        load_pkcs11,
-    )?;
-    connect_to(module, c, checked, pin, metrics)
+    let module = |checked: &Checked| {
+        MODULE.get(
+            &c.module_path,
+            checked.module_sha256,
+            LOAD_LIMIT,
+            load_pkcs11,
+        )
+    };
+    connect_to(module, c, tenant, limiter, metrics)
 }
 
 /// The key `c` names in the HSM of `module`, once a session found it.
@@ -535,14 +543,17 @@ fn say_what_a_session_takes(took: Duration, timeout: Duration) {
     }
 }
 
-/// [`connect`], once the module is there.
-fn connect_to<T: Token>(
-    module: Arc<Module<T>>,
+/// [`connect`], with the module that `module` gives.
+pub(super) fn connect_to<T: Token>(
+    module: impl FnOnce(&Checked) -> anyhow::Result<Arc<Module<T>>>,
     c: &Pkcs11SignerSection,
-    checked: Checked,
-    pin: Pin,
+    tenant: &str,
+    limiter: &Arc<Limiter>,
     metrics: Option<Arc<Metrics>>,
 ) -> anyhow::Result<Signer<Hsm<T>>> {
+    let checked = check(c)?;
+    let pin = Pin::read(&c.pin_path)?;
+    let module = module(&checked)?;
     let hsm = open(module, c, checked, pin)?;
     let id = hsm.key.version.clone();
     let link = Link::start(hsm, c.timeout_ms, c.max_attempts, metrics)?;
@@ -555,10 +566,9 @@ fn connect_to<T: Token>(
         .read_listing(wanted())
         .map_err(|e| anyhow::anyhow!("{SECTION}: {e}"))?;
     let keys = pin_key(c, &label, &wanted(), &listing)?;
-    let share = c
-        .max_signatures_per_second
-        .map(|rate| Limiter::new(rate, Arc::new(SystemTime)).share(&label));
-    Ok(Signer::new(link, keys, label, share))
+    // The time to wait for a slot begins here: a slow module may have used up more than that.
+    let share = limiter.share(tenant).connecting(KEY_READ_DEADLINE);
+    Ok(Signer::new(link, keys, label, Some(share)))
 }
 
 /// The key, when its `kid` is one the config lists.
@@ -663,12 +673,14 @@ mod tests {
             open(Arc::clone(&self.module), &section, checked, pin).unwrap()
         }
 
-        /// As a start or a keys reload does, with the module loaded.
+        /// As a start does, with the module loaded and no self-test.
         fn connect(&self) -> anyhow::Result<Signs> {
-            let checked = check(&self.section)?;
-            let pin = Pin::read(&self.section.pin_path)?;
+            let limiter = Limiter::of(self.section.max_signatures_per_second);
             let (module, metrics) = (Arc::clone(&self.module), Arc::clone(&self.metrics));
-            connect_to(module, &self.section, checked, pin, Some(metrics))
+            let module = |_: &Checked| Ok(module);
+            let signer = connect_to(module, &self.section, "default", &limiter, Some(metrics))?;
+            signer.connected();
+            Ok(signer)
         }
 
         /// The value of one series.

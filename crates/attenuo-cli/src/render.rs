@@ -1187,6 +1187,15 @@ pub(crate) fn render_keys_reload(v: &Value) -> String {
         "audit checkpoints signed by: {}\n",
         one("audit_signing_kid")
     ));
+    // Named only when the reload changed it; null is no limit.
+    if let Some(limit) = v.get("max_signatures_per_second") {
+        let shown = |l: &Value| l.as_u64().map_or("no limit".to_owned(), |l| l.to_string());
+        out.push_str(&format!(
+            "signatures a second asked of the key service, at most: {} -> {}\n",
+            shown(&v["previous_max_signatures_per_second"]),
+            shown(limit)
+        ));
+    }
     let restart = strs("restart_needed");
     if !restart.is_empty() {
         out.push_str(&format!(
@@ -2270,6 +2279,18 @@ would revoke 1 lease(s) if revoked now
             "verifying_kids": ["k", "a"], "added": ["a"], "removed": [], "audit_signing_kid": "k",
         }));
         assert!(kept.starts_with("signing key: k (kept)\n"), "{kept}");
+        assert!(!kept.contains("Vault"), "{kept}");
+        for (before, now, line) in [
+            (json!(null), json!(50), "at most: no limit -> 50\n"),
+            (json!(50), json!(null), "at most: 50 -> no limit\n"),
+        ] {
+            let limited = super::render_keys_reload(&json!({
+                "signing_kid": "k", "previous_signing_kid": "k", "changed": false,
+                "verifying_kids": ["k"], "audit_signing_kid": "k",
+                "max_signatures_per_second": now, "previous_max_signatures_per_second": before,
+            }));
+            assert!(limited.ends_with(line), "{limited}");
+        }
         assert_eq!(
             super::keys_reload_warnings(&json!({
                 "kept_until_restart": ["[token] dpop_nonce"], "warnings": ["w1"],

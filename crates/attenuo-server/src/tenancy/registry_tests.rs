@@ -1537,11 +1537,13 @@ fn a_load_for_a_tenant_route_uses_the_checked_file_and_names_no_egress_reason() 
     let now = time::OffsetDateTime::now_utc();
     let path = f.root("acme").join(spec::TENANT_FILE);
     let sha = |p: &Path| hex::encode(sha2::Sha256::digest(std::fs::read(p).unwrap()));
-    t.load_for_tenant_route(&id, now, None, &sha(&path))
+    t.read_for_tenant_route(&id, now, None, &sha(&path))
+        .map(drop)
         .unwrap();
     // Another `tenant.toml` than the one checked: only that, whatever it holds.
     assert_eq!(
-        t.load_for_tenant_route(&id, now, None, &"0".repeat(64))
+        t.read_for_tenant_route(&id, now, None, &"0".repeat(64))
+            .map(drop)
             .unwrap_err(),
         spec::RouteLoadError::FilesChanged
     );
@@ -1558,7 +1560,8 @@ fn a_load_for_a_tenant_route_uses_the_checked_file_and_names_no_egress_reason() 
     let platform = f.refused("acme");
     assert!(platform.contains("the URL is refused"), "{platform}");
     let spec::RouteLoadError::Refused(why) = t
-        .load_for_tenant_route(&id, now, None, &sha(&path))
+        .read_for_tenant_route(&id, now, None, &sha(&path))
+        .map(drop)
         .unwrap_err()
     else {
         panic!("refused for its files");

@@ -97,16 +97,19 @@ pub enum RateLimitedBy {
     AuthzenSearch = 3,
     /// `admin_failed_auth_per_minute`, failed admin sign-ins per peer address.
     AdminFailedAuth = 4,
+    /// `tenant_reloads_per_minute`, a tenant's own keys and policy reloads.
+    TenantReload = 5,
 }
 
 impl RateLimitedBy {
     /// Every limit, in index order.
-    pub const ALL: [RateLimitedBy; 5] = [
+    pub const ALL: [RateLimitedBy; 6] = [
         RateLimitedBy::Token,
         RateLimitedBy::TokenUnauthenticated,
         RateLimitedBy::Mcp,
         RateLimitedBy::AuthzenSearch,
         RateLimitedBy::AdminFailedAuth,
+        RateLimitedBy::TenantReload,
     ];
 
     /// The label value.
@@ -117,6 +120,7 @@ impl RateLimitedBy {
             RateLimitedBy::Mcp => "mcp",
             RateLimitedBy::AuthzenSearch => "authzen_search",
             RateLimitedBy::AdminFailedAuth => "admin_failed_auth",
+            RateLimitedBy::TenantReload => "tenant_reload",
         }
     }
 }
@@ -1032,7 +1036,7 @@ impl Metrics {
         header_lines(
             out,
             "tenant_requests_rate_limited_total",
-            "Requests of a tenant answered 429 by one of its own rate tables, by limit (token, mcp, authzen_search) and cause (limit, table_full). Also counted in requests_rate_limited_total.",
+            "Requests of a tenant answered 429 by one of its own rate tables, by limit (token, mcp, authzen_search, tenant_reload) and cause (limit, table_full). Also counted in requests_rate_limited_total.",
             "counter",
         );
         for (t, c) in &tenants {
@@ -1040,6 +1044,7 @@ impl Metrics {
                 RateLimitedBy::Token,
                 RateLimitedBy::Mcp,
                 RateLimitedBy::AuthzenSearch,
+                RateLimitedBy::TenantReload,
             ] {
                 for (cause, n) in ["limit", "table_full"]
                     .iter()
@@ -1535,7 +1540,8 @@ impl Metrics {
         self.tenant_keys_shared.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Count one tenant's key not read within its deadline (plan PR 7).
+    /// Count one tenant's key not read within its deadline (plan PR 7), at a takeover, a tenants
+    /// reload or its own keys reload.
     pub fn tenant_key_read_late(&self) {
         self.tenant_key_reads_late.fetch_add(1, Ordering::Relaxed);
     }
@@ -2150,7 +2156,8 @@ impl Metrics {
             "requests_rate_limited_total",
             "Requests answered 429 by a [limits] rate limit, by limit (token: per agent, \
              token_unauthenticated: per peer address, mcp: per run, authzen_search: action \
-             searches per run, admin_failed_auth: failed admin sign-ins per peer address) and cause (limit: the caller used up its minute; table_full: a new caller while rate_limit_max_keys \
+             searches per run, admin_failed_auth: failed admin sign-ins per peer address, \
+             tenant_reload: a tenant's own keys and policy reloads) and cause (limit: the caller used up its minute; table_full: a new caller while rate_limit_max_keys \
              callers were inside their minute).",
             "counter",
         );
@@ -2771,7 +2778,9 @@ impl Metrics {
             out,
             "tenant_key_reads_late_total",
             "Tenant keys not read within the deadline of a takeover or a tenants reload (a slow \
-             Vault): the tenant has no keys and fails closed until its keys reload.",
+             Vault): the tenant has no keys and fails closed until its keys reload. Also a \
+             tenant's own keys reload that did not get the keys in time: the tenant keeps what \
+             it had.",
             &self.tenant_key_reads_late,
         );
         simple_counter(
