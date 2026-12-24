@@ -547,9 +547,7 @@ async fn the_timer_of_a_node_that_lost_its_lease_drops_its_keys() {
         return;
     };
     let key = KeyFile::new();
-    let mut d = key.deployment();
-    // The shortest period of the timer, 15 seconds.
-    d.section.as_mut().unwrap().cache_seconds = 30;
+    let d = key.deployment();
     enable(&db, &d).await;
     let a = node(&db, &d, "a").await;
     assert_eq!(a.tick().await, Role::Leader { epoch: 2 });
@@ -557,9 +555,16 @@ async fn the_timer_of_a_node_that_lost_its_lease_drops_its_keys() {
     mint(&db, &d, &a, "alice-0001").await;
     let keys = a.state().encryption().keys().unwrap().clone();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let ticks = tokio::spawn(crate::key_ticks(Arc::clone(a.state()), async move {
-        let _ = stopped.await;
-    }));
+    // Longer than the takeover below: a wait of the timer begins while the node leads and ends
+    // after it lost its lease.
+    let period = Duration::from_secs(5);
+    let ticks = tokio::spawn(crate::key_ticks(
+        Arc::clone(a.state()),
+        Some(period),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
     // The timer waits by now, as the timer of a node that leads.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(keys.cached_keys() > 0);
