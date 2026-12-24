@@ -37,6 +37,7 @@ _STREAM_END_REASONS = frozenset(
         "lease_revoked",
         "lease_expired",
         "lease_unknown",
+        "chain_not_issued",
         "lease_error",
         "unauthorized",
     }

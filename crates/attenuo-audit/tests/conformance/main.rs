@@ -154,6 +154,8 @@ macro_rules! with_cases {
             register_race_concurrent_ends_revoked_or_refused => cases::race::concurrent_ends_revoked_or_refused, [];
             // Item 3. Write-once records.
             write_once_bindings => cases::leases::bindings_are_write_once, [];
+            leases_check_all_answers_the_bindings => cases::leases::check_all_answers_the_bindings_in_the_order_asked, [];
+            leases_a_chain_holds_only_for_the_leases_issued_for_it => cases::leases::a_chain_holds_only_for_the_leases_issued_for_it, [];
             write_once_subjects => cases::leases::subjects_are_write_once_and_only_for_known_leases, [];
             write_once_resources => cases::leases::lease_resources_are_write_once_and_only_for_known_leases, [];
             write_once_cnf => cases::leases::lease_cnf_is_write_once_and_only_for_known_leases, [];

@@ -29,6 +29,7 @@ const STREAM_END_REASONS: ReadonlySet<string> = new Set([
   "lease_revoked",
   "lease_expired",
   "lease_unknown",
+  "chain_not_issued",
   "lease_error",
   "unauthorized",
 ]);
