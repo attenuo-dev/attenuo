@@ -144,7 +144,7 @@ H2 is what ADR-0037 left room for. It loses because the log would stop being che
 
 This rule needs no stored "sealed from" position, so it survives a prune (the first draft kept that position in `audit_meta`, which the runtime role can write, and in the `encryption.enable` record, which a prune removes). Encryption cannot be turned off for a chain once it has a sealed entry.
 
-Amended on 2026-12-24: the rule starts at the record `encryption.enable`, at the record of a key taken into use (`encryption.dek_created`, `encryption.index_key_created`) or at a sealed entry, whichever a verifier meets first, and `encryption.enable` itself is not among the exceptions, so a second one is a break. `encryption.rewrap` and `encryption.forget` are a break too, until the steps that write them are built.
+Amended on 2026-12-24: the rule starts at the record `encryption.enable`, at the record of a key taken into use (`encryption.dek_created`, `encryption.index_key_created`) or at a sealed entry, whichever a verifier meets first, and `encryption.enable` itself is not among the exceptions, so a second one is a break. `encryption.rewrap` and `encryption.forget` are a break too, until the steps that write them are built. In a tenant's chain that was imported the rule starts again at its `tenant.import` record ([amendment](#amendment-2026-12-24-clear-entries-in-an-imported-chain)).
 
 **The configuration decides, not the store.** With `[encryption]` present the server never writes a clear entry except the two kinds above. With `[encryption]` absent, a store that has a sealed entry or a row in `encryption_keys` refuses to start, naming the tenant. So a lost config section cannot downgrade the log silently.
 
@@ -490,6 +490,16 @@ The SIEM sinks (plan PR 8) fixed these details of section 7.
 1. **A key that cannot be had for now holds the sink; a refused one does not.** A record whose key was withdrawn or is refused alone (item 4 of the amendment on outages), or that does not open, goes out as its envelope, marked (`stream.unopened`), so that one destroyed key does not hold a sink, and every prune behind it, for ever.
 2. **A sink with `content = "opened"` and `omit_arguments` sends only the clear header of such a record**, without the sealed text and its nonce, and says so (`stream.content = "header"`, `stream.omitted`). The sealed text holds the omitted members, and a withdrawal can be undone, so a receiver that kept it could read them later. `sealed` and `both` send the envelope with `omit_arguments` too, as the guide says.
 3. **A refused key is not asked for again for a minute** for the other records under it. Each question costs calls to the key service, and each refusal drops all of the tenant's cached keys, also those that requests seal with. So records under a key that came back can go out unopened for up to a minute more.
+
+### Amendment (2026-12-24): clear entries in an imported chain
+
+A tenant's chain that was brought in with `attenuo tenant import` is two logs in one: the source's, below the chain's `v2_from_seq`, and the tenant's own from there on. When the source was encrypted, the rule of section 2 on clear entries made every honest chain of this form a break at its `tenant.import` record. This changes the rule for these chains only.
+
+1. **The rule starts again at one entry.** In a chain of the imported form, the entry at `v2_from_seq` may be in the clear, and what came before it no longer counts, when that entry is the `tenant.import` record of the chain's own tenant. The entries before it are the source's and are held to the rule among themselves. From the import record on the rule is as in every chain: it starts at the record of the tenant's first key, or at its first sealed entry.
+2. **Nothing else starts it again.** Not a `tenant.import` record at another place, not another record at `v2_from_seq`, not the record of another tenant or a sealed one, and nothing in a chain that is not of the imported form. For every other chain the answers of the verifiers do not change.
+3. **Every reader has the same rule**: the walk over a store and over a file, the check across the files of a log, the signer, and both SDKs. A set of files is judged as the whole log is, wherever it is cut.
+4. **What this gives up.** The clear entries between `tenant.import` and the record of the tenant's first key verify, as they do in any chain before its encryption begins. The form of the chain and its `v2_from_seq` come from the header of an export, which nothing signs. So `attenuo audit verify` asks for the end of the import (`--imported-through`), and a checkpoint of the tenant's own keys has to cover the import record.
+5. **The import itself does not change.** `attenuo tenant import` still refuses a source that has rows of encryption keys. An import of an encrypted source comes with the keys per tenant (plan PR 11), which also has to say what becomes of the source's keys and of their records when the tenant prunes its chain.
 
 ### 10. Out of scope
 
