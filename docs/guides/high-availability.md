@@ -206,6 +206,10 @@ With `[admin_ui.oidc]` on, the cluster's digest set `console_roles` holds the ro
 - **Role mappings.** Edit `[[admin_ui.oidc.roles]]` on every node, then run the operators reload on the leader. It records the new mappings in force. A standby whose file still has the old ones does not take over.
 - **The other keys, and turning the section on or off.** These are read only at start, and a reload does not change them. A rolling restart does not work on its own: the first restarted standby has values the leader did not enforce, so its takeover is refused (`cluster_digest_mismatch`, `differing` names `console_roles`). Turning sign-in on adds the set and turning it off removes it, and either one counts as a difference. Put the new file on every node and restart the standbys. Then stop the leader, and start the standby that should lead with `--accept-cluster-digests <value>`, the value being `in_force.accept_value` from its `GET /admin/cluster`, or `accept_value` from the refusal's log line. Until then no node serves. A node keeps the values it started with: `GET /admin/cluster` shows no drift for a file changed after the start, until that node restarts.
 
+## Changing `key_exchange`
+
+`[server.tls] key_exchange` is part of the cluster's digest set `tls`, and it is read only at start. A standby that was restarted with another value than the leader's does not take over (`cluster_digest_mismatch`, `differing` names `tls`). Put the new file on every node and restart the standbys. Then stop the leader, and start the standby that should lead with `--accept-cluster-digests <value>`, as for [the other keys of console sign-in](#changing-console-sign-in). Until then no node serves. The same holds for `client_certificates`.
+
 ## Rotating the database password
 
 Postgres keeps one password per role, so each node has two logins to switch between:

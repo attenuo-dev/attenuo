@@ -160,7 +160,7 @@ Both sides have to know the group. With a peer that does not, the connection use
 To let only quantum-safe clients in:
 
 1. Watch `tls_handshakes_total{key_exchange}`. Every value but `x25519mlkem768` is a client that needs an upgrade first. Health checks and load balancers that open TLS connections count too. The metric adds up the listeners, so it does not say whether an older client uses the main listener or the console.
-2. When only `x25519mlkem768` grows, set `key_exchange = "require_post_quantum"` in `[server.tls]` (and in `[admin_ui.tls]` for the console) and restart. With several nodes, first bring all of them to a version that has the setting: an older one refuses to start with it in the file. Take it out again before a downgrade.
+2. When only `x25519mlkem768` grows, set `key_exchange = "require_post_quantum"` in `[server.tls]` (and in `[admin_ui.tls]` for the console) and restart. With several nodes, first bring all of them to a version that has the setting: an older one refuses to start with it in the file. Take it out again before a downgrade. On Postgres a rolling restart is not enough: follow [changing `key_exchange`](high-availability.md#changing-key_exchange).
 3. A client that is refused after that gets a failed handshake, and `tls_handshake_failures_total{reason="key_exchange"}` counts it.
 
 What this does not do:

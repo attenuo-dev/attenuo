@@ -43,7 +43,8 @@ Entries are written by hand. `git cliff --unreleased` (see `cliff.toml`) produce
 
 ### Changed
 
-- The cryptography of TLS connections is `aws-lc-rs` and no longer `ring`. A build from source compiles its C and assembly code: it needs a C compiler, as the bundled SQLite already does. The certificates it accepts are the same. A key file of attenuo's own may hold an RSA key above 4096 bits or with a small public exponent, or a P-256 key with a compressed point, which were refused at start.
+- The cryptography of TLS connections is `aws-lc-rs` and no longer `ring`. A build from source compiles its C and assembly code: it needs a C compiler, as the bundled SQLite already does. A key file of attenuo's own may now hold an RSA key of any size from 2048 to 8192 bits, or with a small public exponent, or an ECDSA key with a compressed point; many of these were refused at start.
+- BREAKING: a certificate with an RSA key of 2041 to 2047 bits is refused, as a server's, a client's or a CA's. Before, the size was rounded up to 2048. All other certificates are accepted as before.
 - The first message of a TLS connection attenuo makes is about 1.6 KB and no longer fits one packet. An old firewall or TLS inspection device that drops such a message breaks the connection until it is updated ([guide](docs/guides/deploying.md#quantum-safe-key-exchange)).
 - `tls_handshake_failures_total` has a sixth `reason`, `key_exchange`: the client offers no key exchange group the listener accepts. Until now such a handshake was counted under `protocol`.
 - BREAKING (Rust API): `attenuo_server::config::ServerTlsSection` has a new public field, `key_exchange` (`KeyExchange`, whose default is the behaviour without the setting), and `attenuo_server::metrics::HandshakeFailure` a new variant, `KeyExchange`. Code that builds the section with a struct literal or matches on the enum has to name them.

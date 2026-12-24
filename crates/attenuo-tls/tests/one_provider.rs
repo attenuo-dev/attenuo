@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 /// What only `attenuo-tls` may use.
-const REFUSED: [&str; 17] = [
+const REFUSED: [&str; 18] = [
     "reqwest::Client::new",
     "reqwest::Client::builder",
     "reqwest::Client::default",
@@ -19,6 +19,7 @@ const REFUSED: [&str; 17] = [
     // These take the provider of the process, or bring algorithms of their own.
     "ClientConfig::builder()",
     "ServerConfig::builder()",
+    "::builder_with_protocol_versions(",
     "Verifier::builder(",
     "ALL_VERIFICATION_ALGS",
     "webpki::ring",
@@ -28,13 +29,16 @@ const REFUSED: [&str; 17] = [
 /// Whether a line refers to something only `attenuo-tls` may use. `reqwest`'s `Client` is
 /// written out where it is used: once imported, `Client::new()` would look like any other.
 fn refused(line: &str) -> bool {
-    let words = |s: &str| {
-        s.split(|c: char| !c.is_alphanumeric() && c != '_')
-            .any(|w| w == "Client")
+    let word = |word: &str| {
+        line.split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|w| w == word)
     };
-    let import = line.contains("use reqwest") && (words(line) || line.contains('*'));
+    let reqwest = line.contains("use reqwest");
+    let rustls = line.contains("use rustls::crypto") || line.contains("use rustls::{");
+    let import = (reqwest && (word("Client") || word("as") || line.contains('*')))
+        || (rustls && (word("ring") || word("aws_lc_rs")));
     // The lines of a longer `use` are not joined, so it has to fit on one.
-    let open = line.contains("use reqwest") && !line.trim_end().ends_with(';');
+    let open = (reqwest || rustls) && !line.trim_end().ends_with(';');
     import || open || REFUSED.iter().any(|r| line.contains(r))
 }
 
@@ -134,6 +138,10 @@ fn the_scan_knows_the_ways_around_the_crate() {
         "use reqwest::Client as Plain;",
         "    use reqwest::{Certificate, Client, Identity};",
         "use reqwest::*;",
+        "use reqwest as http;",
+        "use rustls::crypto::{aws_lc_rs, CryptoProvider};",
+        "use rustls::{crypto::ring, ClientConfig};",
+        "rustls::ClientConfig::builder_with_protocol_versions(&[])",
         "pub use reqwest::{",
         "let c = reqwest::Client::new();",
         "let c = rustls::ClientConfig::builder()",

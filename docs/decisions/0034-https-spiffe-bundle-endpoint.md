@@ -185,4 +185,4 @@ Related: ADR-0028 (the bundle source this extends), ADR-0020 (the SPIFFE ID rule
 
 ### Update 2026-12-24: the provider is `aws-lc-rs`
 
-The decision above stands, with one change: the `ring` provider is replaced by `aws-lc-rs`, as the crate `attenuo-tls` sets it up, because `ring` has no post-quantum key exchange ([ADR-0048](0048-post-quantum-cryptography.md) section 2). The SVID of the endpoint is checked with the same signature algorithms as before.
+The decision above stands, with one change: the `ring` provider is replaced by `aws-lc-rs`, as the crate `attenuo-tls` sets it up, because `ring` has no post-quantum key exchange ([ADR-0048](0048-post-quantum-cryptography.md) section 2). The SVID of the endpoint is checked with the same signature algorithms as before (an RSA key must have the full 2048 bits, no longer 2041).
