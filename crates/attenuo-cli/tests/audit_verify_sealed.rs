@@ -111,6 +111,68 @@ fn a_clear_entry_after_encryption_was_turned_on_fails() {
     );
 }
 
+/// The files of `acme`'s chain, imported from an encrypted source through seq `through`, checked
+/// with the tenant's keys and those of the source.
+fn verify_imported(files: &[&str], through: u64, extra: &[&str]) -> Output {
+    let mut c = attenuo();
+    c.args(["audit", "verify", "--tenant", "acme", "--jwks"])
+        .arg(golden("imported-jwks.json"))
+        .arg("--source-jwks")
+        .arg(golden("jwks.json"))
+        .args(["--imported-through", &through.to_string()]);
+    for f in files {
+        c.arg("--file").arg(golden(f));
+    }
+    c.args(extra).output().unwrap()
+}
+
+/// In a tenant's chain that was imported from an encrypted source, clear entries may follow the
+/// source's sealed ones from the tenant's `tenant.import` record on, up to the tenant's own first
+/// key: in one file, and in the archive and the log after the tenant's prune.
+#[test]
+fn an_imported_chain_of_an_encrypted_source_verifies() {
+    for (files, through) in [
+        (&["imported-sealed.jsonl"][..], 5),
+        (
+            &[
+                "imported-sealed-archive.jsonl",
+                "imported-sealed-pruned.jsonl",
+            ],
+            5,
+        ),
+        (&["imported-after-enable.jsonl"], 2),
+    ] {
+        let out = verify_imported(files, through, &[]);
+        assert_eq!(out.status.code(), Some(0), "{files:?}: {}", text(&out));
+    }
+}
+
+/// Every other clear entry after a sealed one, or after the record of a key, is the first break of
+/// such a chain, with exit code 2.
+#[test]
+fn a_clear_entry_in_an_imported_chain_fails_elsewhere() {
+    for (file, through, seq) in [
+        ("imported-clear-in-section.jsonl", 6, 6),
+        ("imported-clear-after-own-key.jsonl", 5, 8),
+        ("imported-clear-after-own-sealed.jsonl", 5, 13),
+        ("imported-twice.jsonl", 5, 13),
+    ] {
+        let out = verify_imported(&[file], through, &["--json"]);
+        assert_eq!(out.status.code(), Some(2), "{file}: {}", text(&out));
+        let v: Value = serde_json::from_str(&text(&out)).unwrap();
+        assert_eq!(
+            (&v["ok"], &v["first_bad_seq"]),
+            (&false.into(), &seq.into()),
+            "{file}"
+        );
+    }
+    // Another record where the tenant's own rows start: the form in the header is not the chain's.
+    let out = verify_imported(&["imported-other-record.jsonl"], 5, &[]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(said.contains("tenant.import"), "{said}");
+}
+
 /// A sealed record that is in one file twice fails at the second entry, and the answer says why
 /// in text; the report of `--json` has the seq.
 #[test]
