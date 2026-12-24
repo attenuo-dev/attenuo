@@ -24,7 +24,7 @@ It does not give:
 
 - **Postgres 15 or newer**, with a database for attenuo alone. 17 or newer is better: `transaction_timeout` is used there.
 - **A build with the Postgres store.** The release binaries and the image have it. A build from source needs `--features attenuo-server/postgres,attenuo-cli/postgres`; any other build refuses `[store] backend = "postgres"` at start.
-- **Three logins, made by `roles.sql`** (below): `attenuo_migrate` owns the schema and is used only by `attenuo store migrate`; `attenuo_runtime_a` and `attenuo_runtime_b` are the servers' logins (two, so a password can be rotated without a stop); a prune login, a member of `attenuo_prune` only, if you prune the log or ship checkpoints.
+- **Three logins, made by `roles.sql`** (below): `attenuo_migrate` owns the schema and is used only by the store commands (`attenuo store migrate`, `store import`, `store activate-format`, `store enable-tenancy`) and `attenuo tenant import`; `attenuo_runtime_a` and `attenuo_runtime_b` are the servers' logins (two, so a password can be rotated without a stop); a prune login, a member of `attenuo_prune` only, if you prune the log or ship checkpoints.
 - **TLS to the database** with `tls = "verify-full"` and the CA, unless the database is on a Unix socket or on the same host.
 - **Direct connections, or a pooler in session mode.** A pooler in transaction mode (PgBouncer's default) is refused at start.
 - **The same files on every node:** the issuer key, the policies, the operators and the agents, and with console sign-in the same `[admin_ui.oidc]` (its role mappings and the keys listed under [changing console sign-in](#changing-console-sign-in)). Different files stop a standby from taking over.
