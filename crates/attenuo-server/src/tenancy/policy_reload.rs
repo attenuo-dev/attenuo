@@ -531,9 +531,11 @@ async fn reload_policies(
                     // otherwise end the platform's access at will with a reload of their own.
                     s.tenants().replace_others(c, next);
                 })?;
-                // No `forget_unserved`: the tenant's other files are the ones in force, so its
-                // caps, its keys, its users' token settings and its notifiers and sinks are the
-                // same, and that call may read the files of other tenants under a lock.
+                // No `forget_unserved`: the tenant's other files are the ones in force, and the
+                // policy file is none of them (`spec::check_paths` refuses a tenant that names
+                // it twice). So its caps, its keys, its users' token settings and its notifiers
+                // and sinks are the same, and that call may read the files of other tenants
+                // under a lock.
                 crate::cluster_status::record_in_force_now(s);
                 // Here, where it came in force: also when the client has gone away.
                 log_put_in_force(&name, &config, &engine, sha.as_deref());

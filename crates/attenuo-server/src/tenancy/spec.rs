@@ -1128,10 +1128,24 @@ fn path_fields(file: &mut TenantFile) -> Vec<(String, &mut PathBuf, Use)> {
     out
 }
 
-/// Apply the path rule to every path of `file`, replacing each with its canonical path.
+/// The field of a tenant's policy file, as [`path_fields`] names it.
+const POLICIES_PATH: &str = "[policy] policies_path";
+
+/// A path field of a tenant file, for [`policy_file_is_its_own`].
+struct Named {
+    field: String,
+    as_written: PathBuf,
+    /// The file it leads to, by the name [`digest_files_keeping`] keeps its digest under: links
+    /// resolved, relative to the tenant's directory.
+    file: String,
+}
+
+/// Apply the path rule to every path of `file`, replacing each with its canonical path, and
+/// refuse a policy file that is another file of the tenant too ([`policy_file_is_its_own`]).
 /// Returns the canonical paths of the files the server writes (left out of the digest).
 fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Vec<PathBuf>, String> {
     let mut written = Vec::new();
+    let mut named = Vec::new();
     for (field, path, usage) in path_fields(file) {
         let canonical = match usage {
             Use::Read => dir.file(&field, path)?,
@@ -1141,9 +1155,44 @@ fn check_paths(dir: &mut TenantDir, file: &mut TenantFile) -> Result<Vec<PathBuf
                 c
             }
         };
+        named.push(Named {
+            field,
+            as_written: path.clone(),
+            file: dir.relative_name(&canonical),
+        });
         *path = canonical;
     }
+    policy_file_is_its_own(&named)?;
     Ok(written)
+}
+
+/// Refuse a tenant whose policy file is also its `tenant.toml` or a file that another field of
+/// `named` leads to, links resolved. A tenant's policy reload
+/// ([`crate::tenancy::policy_reload`]) takes a change of the policy file alone and puts the
+/// policies in force: whatever else is made from that file (a notifier's or a sink's secret)
+/// would stay as it was until the next tenants reload.
+fn policy_file_is_its_own(named: &[Named]) -> Result<(), String> {
+    const WHY: &str = "a tenant's policy file must be a file of its own, since a policy reload \
+                       puts a change of it in force for the policies only";
+    let Some(policy) = named.iter().find(|n| n.field == POLICIES_PATH) else {
+        return Ok(());
+    };
+    if policy.file == TENANT_FILE {
+        return Err(format!(
+            "{POLICIES_PATH} `{}` is the tenant's {TENANT_FILE}: {WHY}",
+            policy.as_written.display()
+        ));
+    }
+    let also = named
+        .iter()
+        .find(|n| n.field != POLICIES_PATH && n.file == policy.file);
+    also.map_or(Ok(()), |other| {
+        Err(format!(
+            "{} `{}` is the file of {POLICIES_PATH} too: {WHY}",
+            other.field,
+            other.as_written.display()
+        ))
+    })
 }
 
 /// Every URL a tenant file names that the server fetches or calls, with its field. Not
