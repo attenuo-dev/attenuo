@@ -4251,6 +4251,11 @@ async fn in_force_on(db: &Db) -> Value {
     digests_of(row)
 }
 
+/// Whether the newest record of the digests in force, verified with its entries, has `name`.
+async fn has_in_force(db: &Db, name: &str) -> bool {
+    in_force_on(db).await.get(name).is_some()
+}
+
 /// The keys digest of `tenant`'s keys in force on `node`.
 fn keys_digest_on(node: &Node, tenant: &str) -> String {
     crate::cluster_status::keys_digest(
@@ -7974,8 +7979,8 @@ async fn retire_with_a_failed_commit(
     assert_eq!(rows("allow", "platform"), i64::from(retired), "{case}");
     assert_eq!(rows("allow", "acme"), 1, "{case}");
     let after = newest_in_force(&db).await;
-    let named = after.digests.contains("tenant:acme");
-    assert_eq!(named, !retired, "{case}: {}", after.digests);
+    let named = has_in_force(&db, "tenant:acme").await;
+    assert_eq!(named, !retired, "{case}: {:?}", after.entries);
     assert_eq!(after.seq, before.seq + u64::from(retired), "{case}");
     let loaded = a.state().tenants().others().entries["acme"].spec.is_some();
     assert_eq!(loaded, comes == Comes::Served, "{case}");
@@ -8257,7 +8262,7 @@ async fn a_reload_waits_for_an_open_retire_that_then_commits() {
     assert!(a.state().tenants().others().entries["acme"].spec.is_none());
     assert_eq!(chain_signer(&a, "acme"), None);
     assert!(open_names_on(&a).is_empty());
-    let named = newest_in_force(&db).await.digests.contains("tenant:acme");
+    let named = has_in_force(&db, "tenant:acme").await;
     assert!(!named, "the digests in force leave it out");
     let e = retire_on(&a, "acme").await.expect_err("it is made");
     assert_eq!(e.stable_code(), "tenant_name_retired");
@@ -8278,7 +8283,7 @@ async fn a_reload_waits_for_an_open_retire_that_is_then_rolled_back() {
     assert_eq!(last_error_on(&a, "acme"), None);
     assert!(a.state().tenants().others().entries["acme"].spec.is_some());
     assert!(open_names_on(&a).is_empty());
-    let named = newest_in_force(&db).await.digests.contains("tenant:acme");
+    let named = has_in_force(&db, "tenant:acme").await;
     assert!(named, "the digests in force have it");
     retire_on(&a, "acme").await.expect("a second request");
     let why = last_error_on(&a, "acme").expect("retired");
@@ -8705,8 +8710,8 @@ async fn a_reload_settles_two_open_retires_each_by_its_own_row() {
     assert_eq!(last_error_on(&a, "beta"), None);
     assert!(a.state().tenants().others().entries["beta"].spec.is_some());
     assert!(open_names_on(&a).is_empty());
-    let digests = newest_in_force(&db).await.digests;
-    assert!(!digests.contains("tenant:acme") && digests.contains("tenant:beta"));
+    assert!(!has_in_force(&db, "tenant:acme").await);
+    assert!(has_in_force(&db, "tenant:beta").await);
 }
 
 /// A node that leads again with a name left open in an earlier term of its own: its takeover
@@ -8875,7 +8880,7 @@ async fn a_takeover_after_an_open_retire_and_another_reload_fails_closed() {
             reload_tenants_on(&a).await.expect(&case);
         }
         reload_operators_on(&a).await.expect(&case);
-        let named = newest_in_force(&db).await.digests.contains("tenant:acme");
+        let named = has_in_force(&db, "tenant:acme").await;
         assert_eq!(named, tenants_first, "{case}");
 
         a.state().leadership.pause_ticks(true);

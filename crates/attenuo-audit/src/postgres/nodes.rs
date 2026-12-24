@@ -69,8 +69,9 @@ pub const IN_FORCE_DIGESTS_MAX: usize = 4096;
 /// read stops one row past it, and the entries then count for nothing.
 pub const IN_FORCE_ENTRIES_MAX: usize = 65_536;
 
-/// The most entries one statement writes, so that the time a statement may take
-/// (`statement_timeout_ms`) is not the time for all of them.
+/// The most entries one statement adds or changes, so that the time a statement may take
+/// (`statement_timeout_ms`) is not the time for all of them. The rows that go are deleted by one
+/// statement, however many they are.
 const IN_FORCE_ENTRIES_AT_ONCE: usize = 8_192;
 
 /// The most characters of an entry's name and of its digest: the checks of

@@ -162,6 +162,14 @@ fn the_runtime_role_cannot_rewrite_the_cluster_tables() {
         "P0001",
         only_now,
     );
+    // The same when the insert meets a row that is there and changes it instead.
+    let or_change = "ON CONFLICT (name) DO UPDATE SET digest = 'cc', epoch = EXCLUDED.epoch";
+    refused(
+        runtime(&format!("{} {or_change}", entry(2))),
+        "P0001",
+        only_now,
+    );
+    runtime(&format!("{} {or_change}", entry(1))).unwrap();
     runtime("UPDATE cluster_in_force_entries SET digest = 'bb'").unwrap();
     refused(runtime("TRUNCATE cluster_in_force_entries"), "42501", "");
     refused(
@@ -390,6 +398,31 @@ fn the_entries_in_force_are_those_of_the_newest_record() {
         .record_in_force(2, &entries("x", [(1, 1)]), &signer)
         .expect_err("fenced");
     assert_eq!(seqs(), "");
+}
+
+/// Entries that take more than one statement are written with their record or not at all: when a
+/// later statement fails, the rows of the ones before it and the record are gone too.
+#[test]
+fn many_entries_are_written_together_or_not_at_all() {
+    let Some(db) = Bare::new("many_entries_are_written_together_or_not_at_all") else {
+        return;
+    };
+    let (_lease, store) = led(&db, "a");
+    let signer = issuer().detached_signer();
+    let before = entries("before", [(1, 1), (2, 1)]);
+    store.record_in_force(1, &before, &signer).unwrap();
+    // The last name in order, so the last statement writes it. The first writes 8,192.
+    db.sql("ALTER TABLE cluster_in_force_entries ADD CHECK (name <> 'tenant:t-9999')")
+        .unwrap();
+    let many = entries("many", (0..10_000).map(|i| (i, 2)));
+    store.record_in_force(1, &many, &signer).unwrap_err();
+    let newest = store.newest_in_force().unwrap().unwrap();
+    assert_eq!(newest.digests, "before");
+    assert_eq!(newest.entries.as_ref(), Some(&before.entries));
+    let fewer = entries("fewer", (0..9_999).map(|i| (i, 2)));
+    store.record_in_force(1, &fewer, &signer).unwrap();
+    let newest = store.newest_in_force().unwrap().unwrap();
+    assert_eq!(newest.entries.as_ref(), Some(&fewer.entries));
 }
 
 /// A record and its entries are read as of one time: a change of the entries that commits
