@@ -439,6 +439,16 @@ async fn bad_id_tokens_are_rejected_with_stable_codes() {
         bad("expired", with("exp", json!(now - 3600))),
         bad("not_yet_valid", with("iat", json!(now + 3600))),
         bad("missing_claim", with("sub", Value::Null)),
+        // Optional time claims: one that is present must be a number.
+        bad("missing_claim", with("nbf", json!((now - 60).to_string()))),
+        bad("missing_claim", with("nbf", Value::Null)),
+        // The JWT library does not decode claims whose `nbf` is an object or an array.
+        bad("bad_signature", with("nbf", json!({"seconds": now - 60}))),
+        bad(
+            "missing_claim",
+            with("auth_time", json!((now - 60).to_string())),
+        ),
+        bad("missing_claim", with("auth_time", Value::Null)),
         bad(
             "bad_signature",
             idp.sign(&impostor, Some("JWT"), &idp.id_token_claims("alice")),
