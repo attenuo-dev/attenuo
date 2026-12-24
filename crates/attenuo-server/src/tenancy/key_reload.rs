@@ -1611,26 +1611,37 @@ pub(crate) async fn judge_before_keys(
                         }
                     }
                 };
+                let asked: Vec<_> = read
+                    .iter()
+                    .filter_map(|(name, (_, keys))| {
+                        let (t, k) = (TenantId::parse(name).ok()?, keys.as_ref().ok()?);
+                        due(name, &t, k).then(|| (t, k.checkpoint_keys.clone()))
+                    })
+                    .collect();
+                // Unjudged until its outcome says otherwise: a tenant asked for never goes on
+                // without one.
+                let nothing = || {
+                    Err(attenuo_audit::RollbackVerdict::Unavailable(
+                        "nothing was judged".into(),
+                    ))
+                };
+                let names: Vec<String> = asked.iter().map(|(t, _)| t.as_str().into()).collect();
+                let mut verdicts: BTreeMap<String, _> =
+                    names.iter().map(|n| (n.clone(), nothing())).collect();
+                verdicts.extend(names.into_iter().zip(check.judge_tenants(asked)));
                 read.into_iter()
                     .map(|(name, (url, keys))| {
-                        let keys = keys.and_then(|k| match TenantId::parse(&name) {
-                            Ok(t) if due(&name, &t, &k) => {
-                                match check.judge_tenant(&t, &k.checkpoint_keys) {
-                                    Ok(()) => Ok(k),
-                                    Err(v) => {
-                                        if let attenuo_audit::RollbackVerdict::Rollback(why) = &v {
-                                            s.leadership.found_rollback(why);
-                                        }
-                                        Err(KeyLoadError::Unjudged(
-                                            crate::tenancy::keys::Unjudged::of(
-                                                unjudged(&v),
-                                                Some(&k),
-                                            ),
-                                        ))
-                                    }
+                        let keys = keys.and_then(|k| match verdicts.remove(&name) {
+                            Some(Err(v)) => {
+                                if let attenuo_audit::RollbackVerdict::Rollback(why) = &v {
+                                    s.leadership.found_rollback(why);
                                 }
+                                Err(KeyLoadError::Unjudged(crate::tenancy::keys::Unjudged::of(
+                                    unjudged(&v),
+                                    Some(&k),
+                                )))
                             }
-                            _ => Ok(k),
+                            Some(Ok(())) | None => Ok(k),
                         });
                         (name, (url, keys))
                     })

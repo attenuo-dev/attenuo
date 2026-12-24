@@ -501,7 +501,7 @@ fn migration_22_adds_the_accounts_and_groups() {
         (done.version, done.migrated_from),
         (POSTGRES_SCHEMA_VERSION, Some(21))
     );
-    // Through both steps, one after the other.
+    // Through all the steps, one after the other.
     let steps = admin
         .with_raw_tx(|tx| {
             tx.value_text(&format!(
@@ -510,7 +510,7 @@ fn migration_22_adds_the_accounts_and_groups() {
             ))
         })
         .unwrap();
-    assert_eq!(steps, "22 23");
+    assert_eq!(steps, "22 23 24");
     assert_eq!(files(), before, "a table was rewritten");
     for t in [
         "console_accounts",
