@@ -68,14 +68,14 @@ A store with customer-held keys ([ADR-0040](../decisions/0040-customer-held-encr
 
 | `tool` | Subject | Written when |
 | --- | --- | --- |
-| `encryption.enable` | `urn:attenuo:admin:<operator>` | Sealing was turned on for the store. The command that does it is not there yet. |
+| `encryption.enable` | `urn:attenuo:admin:<operator>` | `attenuo store enable-encryption` turned sealing on. |
 | `encryption.index_key_created` | `urn:attenuo:admin:key-ring` | An index key was made. |
 | `encryption.dek_created` | `urn:attenuo:admin:key-ring` | A data key was made. |
 | `encryption.key_unreachable` | `urn:attenuo:admin:key-ring` | The server has no key to seal with, because the key service cannot be used or refuses the server's token. |
 | `encryption.key_withdrawn` | `urn:attenuo:admin:key-ring` | The key service refuses the key. |
 | `encryption.key_restored` | `urn:attenuo:admin:key-ring` | The keys have worked for 60 seconds after one of the two above. |
 
-The records of a new key hold a commitment to it, which ties the key in the database to the signed chain. An outage has each of its records once. A server that starts during an outage writes its own; one that starts after it writes no `encryption.key_restored` for it.
+The records of a new key hold a commitment to it, which ties the key in the database to the signed chain. An outage has each of its records once. A server that starts during an outage writes its own; one that starts after it writes no `encryption.key_restored` for it. [Encrypting stored data](../guides/encrypting-stored-data.md#when-the-key-service-is-out) says what a server does in an outage.
 
 Checkpoints are not records, so they have no kind: they sit in their own table and appear as `checkpoint` lines in an export.
 

@@ -967,10 +967,10 @@ fn checks_report(
 
 /// Refuse a default chain that does not verify by hash from the anchor the store's facts stand
 /// on ([`facts_in`]), or from its genesis, to the head the store keeps. The command holds no
-/// key, so that is the newest anchor the prune role marked done; a newer one still deleting is passed over,
-/// since the runtime role may insert such a row. The rows below it are then still there and
-/// are walked, or a prune has begun to delete them: that is `prune_unfinished`, not a broken
-/// chain. No keys: the signed verify is the server's.
+/// key, so that is the newest anchor the prune role marked done; a newer one still deleting is
+/// passed over, since the runtime role may insert such a row. The rows below it are then still
+/// there and are walked, or a prune has begun to delete them: that is `prune_unfinished`, not a
+/// broken chain. No keys: the signed verify is the server's.
 pub(super) fn default_chain_verifies(
     tx: &mut Tx<'_>,
     budget: std::time::Duration,

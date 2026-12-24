@@ -172,6 +172,10 @@ The decision still stands. With plan PR 9 of ADR-0040, the HTTP client for Vault
 
 The decision still stands. `attenuo tenant import` must know the id of every key the target's servers hold, and `attenuo-cli` now depends on `attenuo-server`, without its optional features, for one read-only function: `attenuo_server::tenancy::held_kids`. The config and the key files are then read by the server's own code, and not by a second reader that could miss a key the server trusts. The server never depends on the CLI.
 
+### Amendment 2026-12-24: the CLI opens a key through the server crate
+
+The decision still stands, and no edge changes. `attenuo store enable-encryption` (ADR-0040, plan PR 7) uses the same dependency for more than a read: `attenuo_server::encryption::offline` opens the customer's key and makes the first keys of a stopped store with the key ring a server uses, and `attenuo_server::encryption::start` holds the rules of a start. So the CLI is no longer only a thin client for this one command: it holds keys in memory while the command runs. It does not depend on `attenuo-kms` itself; `offline` gives it the few names it needs.
+
 ```text
 top      attenuo-cli     ──► core, token, policy, audit, server
          attenuo-server  ──► core, token, policy, audit, proxy, kms

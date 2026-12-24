@@ -1,7 +1,8 @@
 // Offline verification of sealed entries, without any key. The files are in testdata/sealed-logs.
 // The Rust test `sealed_logs` of attenuo-audit writes them, with verdicts.json (what the Rust
 // verifier answers for each file and edit) and clear-after-sealed.json (which clear records may
-// follow a sealed entry). The cases and their names are those of
+// follow a sealed entry). made-up-logs.json has logs of those records in an order drawn from a
+// fixed seed, and what the Rust verifier answers. The cases and their names are those of
 // sdk/python/tests/test_audit_sealed.py.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -30,6 +31,7 @@ const VERDICTS: { cases: Obj[]; sets: Obj[] } = JSON.parse(read("verdicts.json")
 const CASES = VERDICTS.cases;
 const SETS = VERDICTS.sets;
 const RULE: { cases: Obj[]; entries: Obj[] } = JSON.parse(read("clear-after-sealed.json"));
+const MADE_UP: { plain: Obj; sealed: Obj; logs: Obj[] } = JSON.parse(read("made-up-logs.json"));
 const JWKS: { keys: unknown[] } = JSON.parse(read("jwks.json"));
 
 /**
@@ -72,6 +74,7 @@ describe("the shared verdicts", () => {
     expect(SETS.length).toBeGreaterThan(14);
     expect(RULE.cases.length).toBeGreaterThan(120);
     expect(RULE.cases.filter((c) => c.starts_the_rule === true).length).toBe(12);
+    expect(MADE_UP.logs.length).toBe(400);
   });
 
   it.each(CASES.map((c) => [c.name as string, c] as const))(
@@ -211,6 +214,45 @@ describe("clear records after a sealed one", () => {
       expect((await run).firstBadSeq).toBe(c.starts_the_rule === true ? 2 : undefined);
     },
   );
+
+  // A log is one file or two. An entry is `plain`, `sealed`, or the number of a case of
+  // clear-after-sealed.json. No file has a checkpoint, so each is verified for itself too: an
+  // unsigned end is taken of the last file of a log only.
+  it("each made-up log is judged as in rust", async () => {
+    const own: Record<string, Obj> = { plain: MADE_UP.plain, sealed: MADE_UP.sealed };
+    const header = JSON.parse(lines("sealed.jsonl")[0] as string) as Obj;
+    for (const log of MADE_UP.logs) {
+      let seq = 0;
+      let prev = GENESIS_HASH;
+      const texts: string[][] = [];
+      for (const file of log.files as string[]) {
+        const first = seq + 1;
+        const entries: string[] = [];
+        for (const name of file.split(" ")) {
+          const record = own[name] ?? (RULE.cases[Number(name)]?.record as Obj);
+          seq += 1;
+          const hash = await entryHash(seq, prev, record);
+          const entry = { type: "entry", seq, prev_hash: prev, record, entry_hash: hash };
+          entries.push(JSON.stringify(entry));
+          prev = hash;
+        }
+        texts.push([JSON.stringify({ ...header, from: first, to: seq }), ...entries]);
+      }
+      const reports: Obj[] = [];
+      for (const text of texts) {
+        const f = await verifyExport(text, { checkpointPublicKeys: JWKS, allowUnsignedTail: true });
+        reports.push({
+          ok: f.ok,
+          first_bad_seq: f.firstBadSeq ?? null,
+          sealed_entries: f.sealedEntries ?? 0,
+        });
+      }
+      const name = (log.files as string[]).join(" | ");
+      expect(reports, name).toEqual(log.reports);
+      const whole = await verifyExports(texts, { checkpointPublicKeys: JWKS });
+      expect(whole.links, name).toEqual(log.links);
+    }
+  });
 
   it("no clear entry follows a sealed one of an earlier file", async () => {
     const archive = lines("sealed-archive.jsonl");

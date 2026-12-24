@@ -28,10 +28,10 @@ The MCP upstream a subcommand talks to (`call`, `tools`, `authzen eval`, `policy
 
 | Status | Meaning |
 | --- | --- |
-| 0 | Success; for a command that asks a question (`call`, `tools`, `token inspect --verify`, `policy evaluate`, `authzen eval`, `policy test`, `policy lint`, `policy check`, `audit verify`, `approval verify`), the answer was yes; for `audit prune`, the prune committed (or was already committed with that archive), or the dry run printed its plan; for `audit compact`, the file was compacted, or the dry run passed its checks; for `store import`, the copy committed, or the dry run passed; for `store enable-tenancy` and `tenant import`, the store was marked or the tenant imported, now or before, or the dry run passed. |
+| 0 | Success; for a command that asks a question (`call`, `tools`, `token inspect --verify`, `policy evaluate`, `authzen eval`, `policy test`, `policy lint`, `policy check`, `audit verify`, `approval verify`), the answer was yes; for `audit prune`, the prune committed (or was already committed with that archive), or the dry run printed its plan; for `audit compact`, the file was compacted, or the dry run passed its checks; for `store import`, the copy committed, or the dry run passed; for `store enable-tenancy`, `store enable-encryption` and `tenant import`, the store was marked or encrypted or the tenant imported, now or before, or the dry run passed. |
 | 1 | An error: the server could not be reached or answered with an error, a file could not be read, a test file could not be run, or the command line could not be parsed (unknown flag, missing argument). The message goes to stderr as `error: ...`; for a command line, it is clap's usage message. `--help` and `--version` exit 0. `health` exits 1, not 2, when the server answers but is not healthy or ready. `audit verify --file --open` exits 1, not 2, when the files verify and a sealed entry in them did not open, records of a key disagree, or the key bundle or the KEK could not be used. |
-| 2 | The answer was no: a denial or `APPROVAL REQUIRED`, a JSON-RPC error from `tools`, a token that fails `--verify`, a failed test case, policy errors, a broken audit chain or invalid checkpoint, audit files that do not link, an invalid approval token; for `budget refund`, nothing to refund; for `audit prune`, a refusal, nothing to prune, an archive that does not verify or does not fit the log, or a committed prune whose anchor does not match the archive; for `audit compact`, a refusal (the file was not changed); for `store import`, `store enable-tenancy` and `tenant import`, a refusal (nothing was written to the store). |
-| 3, 4 | `budget refund`: already refunded (3), charge pruned (4) (see [`budget refund`](#budget-refund-id---reason-text)). `audit compact`: 3 when `VACUUM` rewrote the file and the check after it failed or could not run; restore the backup (see [`audit compact`](#audit-compact---db-path)). `store import`: 3 when the copy failed after the schema was marked; run it again; 4 when the copy's commit was not confirmed (see [`store import`](#store-import)). `store enable-tenancy`: 4 when the commit was not confirmed (see [`store enable-tenancy`](#store-enable-tenancy)). `tenant import`: 3 when the import failed and was rolled back, 4 when its commit was not confirmed (see [`tenant import`](#tenant-import)). |
+| 2 | The answer was no: a denial or `APPROVAL REQUIRED`, a JSON-RPC error from `tools`, a token that fails `--verify`, a failed test case, policy errors, a broken audit chain or invalid checkpoint, audit files that do not link, an invalid approval token; for `budget refund`, nothing to refund; for `audit prune`, a refusal, nothing to prune, an archive that does not verify or does not fit the log, or a committed prune whose anchor does not match the archive; for `audit compact`, a refusal (the file was not changed); for `store import`, `store enable-tenancy`, `store enable-encryption` and `tenant import`, a refusal (nothing was written to the store). |
+| 3, 4 | `budget refund`: already refunded (3), charge pruned (4) (see [`budget refund`](#budget-refund-id---reason-text)). `audit compact`: 3 when `VACUUM` rewrote the file and the check after it failed or could not run; restore the backup (see [`audit compact`](#audit-compact---db-path)). `store import`: 3 when the copy failed after the schema was marked; run it again; 4 when the copy's commit was not confirmed (see [`store import`](#store-import)). `store enable-tenancy`: 4 when the commit was not confirmed (see [`store enable-tenancy`](#store-enable-tenancy)). `store enable-encryption`: 4 when a commit was not confirmed (see [`store enable-encryption`](#store-enable-encryption)). `tenant import`: 3 when the import failed and was rolled back, 4 when its commit was not confirmed (see [`tenant import`](#tenant-import)). |
 
 A refusal from a REST route reads `error: server answered <status>: <error> (<code>): <detail>`: the OAuth-style `error`, then the stable `code` in parentheses, then the server's `detail`, for example `error: server answered 400 Bad Request: invalid_grant (replayed): this credential was already used; present a fresh one`. Match on the code, which is never reworded ([Errors](http-api.md#errors)); the detail is for people. The ` (<code>)` is left out when the code is the `error` itself or the whole `detail` (`unauthorized: token_expired`), and so is `: <detail>` when there is none. A body that is not an error object is printed as it came. Control characters in any of these strings are printed escaped (`\u{1b}`), so an answer cannot drive the terminal (SR-118). The same holds for every string the text views print from an answer, together with the bidirectional and other invisible formatting characters; in a single-line field a backslash is printed doubled (`\\`), so text that spells an escape does not read as one. `--json` does not change this: an error is always this text on stderr, never JSON on stdout. The exceptions are `audit prune`, `audit compact` and `store import`, whose refusals are answers (exit 2) and print a JSON object on stdout with `--json` (see [`audit prune`](#audit-prune) and [`audit compact`](#audit-compact---db-path)).
 
@@ -965,6 +965,87 @@ A refusal is `{"ok": false, "refused": {"code": "...", "detail": "..."}}`. A com
 | 1 | Any other error: the store cannot be read, the database does not answer, or `--url` in a build without Postgres support. A usage error too, and a report that could not be printed: the store may be marked then, and running the command again says so. |
 | 2 | A check refused; nothing was written. |
 | 4 | The commit was not confirmed: the store may or may not be marked. |
+
+### `store enable-encryption`
+
+Not available yet. In this release the command checks nothing and writes nothing, in every build (with or without Postgres support): it prints the refusal `not_available` and exits 2, whatever the config holds. With `--json` it prints `{"ok": false, "refused": {"code": "not_available", "detail": "..."}}`. The rest of this section says what it will do: turn encryption with a key you hold on for a store ([ADR-0040](../decisions/0040-customer-held-encryption-keys.md)).
+
+```sh
+attenuo store enable-encryption --config /etc/attenuo/attenuo.toml \
+  --db /var/lib/attenuo/audit.sqlite --operator ops --dry-run
+attenuo store enable-encryption --config /etc/attenuo/attenuo.toml \
+  --db /var/lib/attenuo/audit.sqlite --operator ops --acknowledge-no-way-back
+attenuo store enable-encryption --config /etc/attenuo/attenuo.toml \
+  --url postgres://attenuo_migrate@db.internal/attenuo --schema attenuo \
+  --password-file /etc/attenuo/pg-migrate.pw --ca-file /etc/attenuo/pg-ca.pem \
+  --operator ops --acknowledge-no-way-back
+```
+
+| Flag | Meaning |
+|---|---|
+| `--config <PATH>` | Required. The servers' config file, with the [`[encryption]`](config.md#encryption) section that names the key. The [environment overrides](config.md#environment-overrides) of this shell apply, as at a server's start, but not to `[encryption]`: the section is read from the file only, and a variable that sets a key of it is an error. The store is the one of `--db` or `--url`, not the one of the file. |
+| `--db <PATH>` | The stopped server's SQLite file (`[audit] sqlite_path`). Not with `--url`. |
+| `--url <URL>` | The Postgres database URL, without a password, as for `store migrate`. Log in as the schema's owner (`attenuo_migrate`). Needs a build with Postgres support; `--db` does not. |
+| `--schema <NAME>` | The Postgres schema that holds the store. Default `attenuo`; only with `--url`. |
+| `--password-file <PATH>`, `--password-env <NAME>`, `--ca-file <PATH>`, `--client-cert <PATH>`, `--client-key <PATH>` | The Postgres connection, as for [`store migrate`](#store-migrate--import--activate-format). Only with `--url`. |
+| `--operator <NAME>` | Required. Who turns encryption on: 1 to 64 characters of `a-z`, `0-9`, `.`, `_` and `-`. The audit log's record of it names them. |
+| `--acknowledge-no-way-back` | Says that you know encryption cannot be turned off again for this store. A run without `--dry-run` is refused (`not_acknowledged`) without it, before anything is opened. Not with `--dry-run`. |
+| `--dry-run` | Make every check and write nothing to the store. The lock file beside a SQLite database gets this process's id. |
+
+Run it with every server stopped, on a store you have just backed up, as an account that can read the key: with `backend = "file"` the key file must belong to that account, or to root and be readable by its group. On Postgres it sees a node that leads, but not a standby: stop those yourself.
+
+**What it checks.** Every check is made, also after one that refuses, so one dry run shows all that has to be put right; a store at another schema version is read no further. When one refuses, nothing is written.
+
+| Code | Refused when |
+|---|---|
+| `not_acknowledged` | The run is not a dry run and `--acknowledge-no-way-back` is missing. |
+| `operator_invalid` | `--operator` is not a name it takes. |
+| `encryption_section` | The config has no `[encryption]` section, or one that does not hold together. |
+| `tenancy_config` | The config has `[tenancy] enabled = true`. Tenants cannot have keys of their own yet. |
+| `console_scim_config` | The config has `[admin_ui.scim]`. Console accounts and groups are not stored sealed yet. |
+| `key_beside_store` | SQLite: the key file is in the directory of the database, or below it. |
+| `key_service` | The key cannot be used: a new key is wrapped, unwrapped and compared. With Vault the Transit key and the rights of the token are checked too, as at a server's start. A key service out of reach is a refusal here, also when it is the keys of an earlier run that could not be checked. |
+| `other_key` | An earlier run left keys in the store, and this key does not open them. Run the command with the key of that run. |
+| `not_owner`, `network_filesystem`, `in_use`, `session_moved`, `schema_not_current`, `import_pending`, `latched`, `chain_broken` | As for [`store enable-tenancy`](#store-enable-tenancy). |
+| `prune_unfinished` | A prune of the audit log began and did not finish. Start the server once, which finishes it, and stop it. |
+| `tenancy` | The store was enabled for tenancy, or holds rows of a tenant. |
+| `console_accounts` | The store holds accounts or groups of console operators, which cannot be sealed yet. |
+| `pending_records` | Postgres: a record that waits for the audit log is damaged or is in the log already. |
+| `run_limit_keys` | One of the store's three keys of the run limits is missing or is not as attenuo writes it: the store was changed outside attenuo. |
+
+**What it writes**, in this order:
+
+1. On Postgres, the records that wait for the audit log are moved into it first. Then, in one transaction, the record `encryption.enable` and the store's `min_reader_version`, raised to 3: an older build refuses the store from then on.
+2. The first index key and a data key, wrapped by your key, each with its record in the audit log (`encryption.index_key_created`, `encryption.dek_created`). The data key is retired at the end: a server makes its own.
+3. The three keys of the run limits (`value_key`, `span_key` and `user_key` in `budget_meta`), sealed under that data key. They do not change, so every counter and window goes on from where it was.
+
+A run that stops in between leaves a store on which no server starts. On Postgres a run that was killed keeps the store for up to 15 seconds: until then the next run is refused as `in_use`. Run the command again with the same key: it goes on from what the store holds. A run that stopped before it made its first key left nothing that shows which key it had, so the next run may be given another one. The record `encryption.enable` then has the digest of the first, and the key records, which name the key in clear, say which one wraps. On a store that is encrypted already the command says so, writes no row and exits 0; on SQLite it empties the write-ahead log if an earlier run could not.
+
+A store that holds sealed entries, or whose record of the step was pruned, with the keys of its run limits in the clear is an error (exit 1): it was changed outside attenuo. No server starts on it either. It never migrates the store.
+
+What was stored before stays readable without the key: the records of the audit log before the step, the values of the other tables, and every backup made before, which also holds the keys of the run limits. On SQLite the free pages of the file can hold rows that were deleted before, until [`audit compact`](#audit-compact---db-path) is run. On Postgres the old versions of the three rows stay in the table until a vacuum, and in the write-ahead log and its archive for as long as those are kept.
+
+**The report.** The text says what was checked, what was written and what to do next. With `--json`:
+
+| Field | Meaning |
+|---|---|
+| `ok` | `true`. |
+| `store` | `{"kind": "sqlite", "path": "..."}` or `{"kind": "postgres", "schema": "..."}`. |
+| `dry_run` | Whether `--dry-run` was given. |
+| `written` | Whether this run turned encryption on, or finished what an earlier one began. |
+| `state` | `not_enabled` or `unfinished` (a dry run that passed), or `enabled`, as the store is after the run. |
+| `checks_passed` | The codes above whose checks passed. A store that is encrypted already is held to fewer of them. |
+| `key` | `backend` and `key_ref` (the path of the key file, or the name of the Vault key), `null` for a store that is encrypted already: its key is not opened then. |
+| `next_steps` | What to do next, in order, as sentences for a person. Their wording may change. After the step they name what the store's own files still hold in the clear. On SQLite that is `attenuo audit compact` for the free pages (a dry run names it too), and the `-wal` file when another process that read the database kept it from being emptied: it can hold the old text of the keys of the run limits until it is. On Postgres it is `VACUUM` for the old versions of the rows, and the write-ahead log and its archive. |
+
+A refusal is `{"ok": false, "refused": {"code": "...", "detail": "..."}, "checks_refused": [{"code": "...", "detail": "..."}], "checks_passed": [...]}`: `refused` is the first of `checks_refused`, and both lists are empty when it was refused before the checks. A commit that failed, or whose answer was lost, is `{"ok": false, "not_confirmed": "..."}`: start no server, and run the command again. A text that comes from the store or the key service is escaped and cut, and none holds a key.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Encryption is on, by this run or already, or a dry run passed. |
+| 1 | Any other error, as for `store enable-tenancy`, and a config that cannot be read. An error after the first write says "it began and is not finished": run the command again. |
+| 2 | A check refused; nothing was written. |
+| 4 | A commit was not confirmed. |
 
 ### `encryption export-keys`
 

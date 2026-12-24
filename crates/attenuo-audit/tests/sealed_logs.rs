@@ -4,9 +4,13 @@
 //! and edits of them. `verdicts.json` holds what this crate answers for each file and edit, and
 //! `clear-after-sealed.json` the clear records that may follow a sealed entry and those that may
 //! not, and which of them no other clear record may follow; the other suites must answer the same.
+//! `made-up-logs.json` puts those records into logs in an order drawn from a fixed seed, and holds
+//! what this crate answers for each.
 //!
 //! Every byte is fixed (keys and nonces from fixed seeds, fixed ids and times), so a test here
-//! makes the files again and compares them with the committed ones.
+//! makes the files again and compares them with the committed ones. The exception is
+//! `just-enabled.jsonl`, the export of a store right after `attenuo store enable-encryption`: the
+//! tests of that command (`crates/attenuo-cli/src/enable_encryption_cmd/tests.rs`) write it.
 
 mod common;
 
@@ -525,7 +529,20 @@ fn capitals_log() -> String {
     out + &checkpoint_line(&cp)
 }
 
-/// Every golden file but the two of verdicts, by name.
+/// The export of a store that was just encrypted, as the tests of the command wrote it: three
+/// clear records from before, `encryption.enable` at seq 4, and the records of the two keys.
+const JUST_ENABLED: &str = "just-enabled.jsonl";
+
+/// That log with a clear record where the first key's record was.
+fn clear_after_just_enabled(just_enabled: &str) -> String {
+    let mut log = Log::new(ChainRef::default_chain());
+    log.entries = parse_export(just_enabled).unwrap().entries;
+    log.entries.truncate(4);
+    log.clear(plain(5));
+    log.export(1, 5, None, &[5])
+}
+
+/// Every golden file but those of verdicts, by name.
 fn files() -> BTreeMap<&'static str, String> {
     let mut out = BTreeMap::new();
     let log = default_log();
@@ -596,6 +613,10 @@ fn files() -> BTreeMap<&'static str, String> {
     foreign.entries.push(next);
     out.insert("sealed-of-a-tenant.jsonl", foreign.export(1, 1, None, &[1]));
     enabled_files(&mut out);
+    let just_enabled = std::fs::read_to_string(golden_dir().join(JUST_ENABLED)).unwrap();
+    let clear = clear_after_just_enabled(&just_enabled);
+    out.insert("clear-after-just-enabled.jsonl", clear);
+    out.insert(JUST_ENABLED, just_enabled);
     out.insert("jwks.json", pretty(&jwks()));
     out
 }
@@ -688,6 +709,9 @@ const CASES: &[Case] = &[
     Case { name: "a log pruned through that record", file: "enabled-pruned.jsonl", ..SEALED },
     Case { name: "a log pruned through that record, with a clear record first", file: "enabled-pruned-then-clear.jsonl", ..SEALED },
     Case { name: "a log pruned through that record, with a clear record after a key's", file: "enabled-pruned-then-clear-after-a-key.jsonl", ..SEALED },
+    Case { name: "a store that was just encrypted", file: JUST_ENABLED, ..SEALED },
+    Case { name: "a store that was just encrypted, before its server signed", file: JUST_ENABLED, drop: &[8], allow_unsigned_tail: true, ..SEALED },
+    Case { name: "a clear record after a store's own record of its encryption", file: "clear-after-just-enabled.jsonl", ..SEALED },
     Case { name: "a sealed entry missing", drop: &[7], ..SEALED },
     Case { name: "a sealed entry not signed", drop: &[15], ..SEALED },
     Case { name: "a sealed decision as the prune record", file: "sealed-pruned-by-a-decision.jsonl", ..SEALED },
@@ -1399,6 +1423,152 @@ fn clear_after_sealed_file() -> String {
     pretty(&json!({"entries": entries, "cases": cases}))
 }
 
+/// How many logs `made-up-logs.json` has.
+const MADE_UP: usize = 400;
+
+/// Numbers from a fixed seed, the same in every build.
+struct Draw {
+    log: usize,
+    n: u64,
+}
+
+impl Draw {
+    /// A number below `below`.
+    fn below(&mut self, below: usize) -> usize {
+        self.n += 1;
+        let hash = sha256(&format!("made-up log {} draw {}", self.log, self.n));
+        let n = u64::from_be_bytes(hash[..8].try_into().unwrap());
+        usize::try_from(n % below as u64).unwrap()
+    }
+}
+
+/// What an entry of a made-up log holds.
+#[derive(Clone, Copy, PartialEq)]
+enum Made {
+    /// The ordinary clear record of the file.
+    Plain,
+    /// The sealed one.
+    Sealed,
+    /// The record of a case of `clear-after-sealed.json`, by its place there.
+    Case(usize),
+}
+
+/// A log in an order drawn for it, in one file or in two. Most entries are ones that may stand
+/// where they are, so that a log does not break at its start each time.
+fn made_up(log: usize, cases: &[(usize, bool, bool)]) -> Vec<Vec<Made>> {
+    let mut draw = Draw { log, n: 0 };
+    let len = 2 + draw.below(8);
+    let cut = match draw.below(2) {
+        0 => 1 + draw.below(len - 1),
+        _ => len,
+    };
+    let mut sealed = false;
+    let mut files = vec![Vec::new()];
+    for i in 0..len {
+        let any = draw.below(4) == 0;
+        let case = |draw: &mut Draw, of: &dyn Fn(bool, bool) -> bool| {
+            let some: Vec<_> = cases
+                .iter()
+                .filter(|(_, may, starts)| of(*may, *starts))
+                .collect();
+            Made::Case(some[draw.below(some.len())].0)
+        };
+        let made = match (any, sealed, draw.below(10)) {
+            (true, _, 0..=5) => Made::Plain,
+            (true, _, 6) => Made::Sealed,
+            (true, ..) => case(&mut draw, &|_, _| true),
+            (false, true, _) => case(&mut draw, &|may, _| may),
+            (false, false, 0..=4) => Made::Plain,
+            (false, false, 5) => Made::Sealed,
+            (false, false, 6..=7) => case(&mut draw, &|_, starts| starts),
+            (false, false, _) => case(&mut draw, &|_, starts| !starts),
+        };
+        sealed |= match made {
+            Made::Plain => false,
+            Made::Sealed => true,
+            Made::Case(n) => cases.iter().any(|(at, _, starts)| *at == n && *starts),
+        };
+        if i == cut {
+            files.push(Vec::new());
+        }
+        files.last_mut().unwrap().push(made);
+    }
+    files
+}
+
+/// `made-up-logs.json`. The records are those of `clear-after-sealed.json` that a store can hold
+/// and that every verifier reads: of the others a verifier says that the file is none, or that
+/// the record is not one, and the cases there hold that.
+fn made_up_file() -> String {
+    let records: Vec<_> = all_clear_records();
+    let cases: Vec<(usize, bool, bool)> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, record, ..))| {
+            let whole = serde_json::from_value::<DecisionRecord>(record.clone())
+                .is_ok_and(|r| serde_json::to_value(r).unwrap() == *record);
+            let epoch = record.pointer("/encryption/epoch").and_then(Value::as_u64);
+            whole && epoch.is_none_or(|e| e < 1 << 53)
+        })
+        .map(|(i, (_, _, may, starts))| (i, *may, *starts))
+        .collect();
+    let plain = plain(200);
+    let envelope = before().entries[2].envelope().unwrap().clone();
+    let logs: Vec<Value> = (0..MADE_UP)
+        .map(|n| {
+            let files = made_up(n, &cases);
+            let mut log = Log::new(ChainRef::default_chain());
+            let mut exports = Vec::new();
+            for file in &files {
+                let from = log.entries.len() as u64 + 1;
+                for made in file {
+                    match made {
+                        Made::Plain => {
+                            log.clear(plain.clone());
+                        }
+                        Made::Case(i) => {
+                            let record = serde_json::from_value(records[*i].1.clone()).unwrap();
+                            log.clear(record);
+                        }
+                        Made::Sealed => {
+                            let last = log.entries.last();
+                            let next =
+                                AuditEntry::next_sealed_in(&log.chain, last, envelope.clone());
+                            log.entries.push(next.unwrap());
+                        }
+                    }
+                }
+                let to = log.entries.len() as u64;
+                exports.push(parse_export(&log.export(from, to, None, &[])).unwrap());
+            }
+            let options = VerifyOptions {
+                allow_unsigned_tail: true,
+            };
+            let reports: Vec<Value> = exports
+                .iter()
+                .map(|e| {
+                    let r = verify_export_with(e, &keys(), options).unwrap().report;
+                    json!({"ok": r.ok, "first_bad_seq": r.first_bad_seq,
+                           "sealed_entries": r.sealed_entries})
+                })
+                .collect();
+            let name = |made: &Made| match made {
+                Made::Plain => "plain".to_owned(),
+                Made::Sealed => "sealed".to_owned(),
+                Made::Case(i) => i.to_string(),
+            };
+            let files: Vec<String> = files
+                .iter()
+                .map(|f| f.iter().map(name).collect::<Vec<_>>().join(" "))
+                .collect();
+            json!({"files": files, "reports": reports,
+                   "links": link_exports(&exports.iter().collect::<Vec<_>>())})
+        })
+        .collect();
+    let sealed = serde_json::to_value(&before().entries[2]).unwrap()["record"].take();
+    pretty(&json!({"plain": plain, "sealed": sealed, "logs": logs}))
+}
+
 /// The text of a JSON value with the members of every object in the order of their names, the
 /// same in a build of this crate alone and in one of the workspace (where another crate turns
 /// `serde_json`'s `preserve_order` on).
@@ -1440,6 +1610,7 @@ fn write_sealed_log_files() {
         clear_after_sealed_file(),
     )
     .unwrap();
+    std::fs::write(dir.join("made-up-logs.json"), made_up_file()).unwrap();
 }
 
 /// The committed files and verdicts are the ones this crate makes now, byte for byte.
@@ -1452,6 +1623,7 @@ fn the_sealed_log_files_are_current() {
     }
     assert_eq!(read("verdicts.json"), verdicts(&files));
     assert_eq!(read("clear-after-sealed.json"), clear_after_sealed_file());
+    assert_eq!(read("made-up-logs.json"), made_up_file());
 }
 
 /// The cases that verify are these and no other, and each says how many of its entries are
@@ -1486,10 +1658,82 @@ fn only_the_honest_files_verify() {
                 "a log pruned through that record, with a clear record first",
                 1
             ),
+            ("a store that was just encrypted", 0),
+            (
+                "a store that was just encrypted, before its server signed",
+                0
+            ),
             ("a value nested as deep as may be", 4),
             ("brackets in a text are no levels", 4),
         ]
     );
+}
+
+/// The made-up logs are of every kind: whole ones, ones that break in their first or second file,
+/// and ones whose second file has a clear entry that an entry of the first forbids. Each verdict
+/// is the one of the rule as it is written: after a sealed entry, or a record that starts the
+/// rule, only a sealed entry or a clear record that may follow one stands, and the id of a sealed
+/// record is there once.
+#[test]
+fn a_made_up_log_is_judged_by_the_rule() {
+    let read = |n: &str| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(golden_dir().join(n)).unwrap()).unwrap()
+    };
+    let (made_up, rule) = (read("made-up-logs.json"), read("clear-after-sealed.json"));
+    let mut seen = [0; 4];
+    let logs = made_up["logs"].as_array().unwrap();
+    for log in logs {
+        let (mut seq, mut sealed) = (0, 0);
+        // Whether the rule has started, for a file read alone, is asked anew for each file.
+        let mut began = false;
+        let mut apart = false;
+        let mut bad = Vec::new();
+        for file in log["files"].as_array().unwrap() {
+            let (mut first_bad, mut here, mut sealed_here) = (None, false, 0);
+            for made in file.as_str().unwrap().split(' ') {
+                seq += 1;
+                let (may, starts) = match made {
+                    "plain" => (false, false),
+                    "sealed" => (true, true),
+                    n => {
+                        let case = &rule["cases"][n.parse::<usize>().unwrap()];
+                        let is = |member: &str| case[member].as_bool().unwrap();
+                        (is("may_follow"), is("starts_the_rule"))
+                    }
+                };
+                sealed_here += u32::from(made == "sealed");
+                if (here && !may) || (made == "sealed" && sealed_here > 1) {
+                    first_bad = first_bad.or(Some(seq));
+                }
+                apart |= began && !may;
+                here |= starts;
+            }
+            sealed += sealed_here;
+            began |= here;
+            bad.push(json!(first_bad));
+        }
+        let reports = log["reports"].as_array().unwrap();
+        let got: Vec<&Value> = reports.iter().map(|r| &r["first_bad_seq"]).collect();
+        assert_eq!(got, bad.iter().collect::<Vec<_>>(), "{log}");
+        let links = log["links"].as_array().unwrap();
+        let says = |text: &str| {
+            let reasons = links.iter().map(|l| l["reason"].as_str().unwrap());
+            reasons.filter(|r| r.contains(text)).count()
+        };
+        assert_eq!(says("is in the clear"), usize::from(apart), "{log}");
+        assert_eq!(says("is on two entries") > 0, sealed > 1, "{log}");
+        // No made-up file has a checkpoint.
+        assert_eq!(says("does not end at a checkpoint"), bad.len() - 1, "{log}");
+        let kind = match bad.iter().position(|b| !b.is_null()) {
+            None if apart => 3,
+            None => 0,
+            Some(at) => 1 + at,
+        };
+        seen[kind] += 1;
+    }
+    assert_eq!(logs.len(), MADE_UP);
+    assert!(seen.iter().all(|n| *n > 20), "{seen:?}");
+    assert!(seen[0] > 100, "{seen:?}");
 }
 
 /// The lines of an opened copy: a sealed entry that was opened, one that was not, a clear one as
@@ -1605,6 +1849,10 @@ fn an_edited_envelope_breaks_the_chain_or_is_refused() {
         ("a clear record after an index key's record", 3),
         ("a tenant's clear record after a key's record", 2),
         ("encryption turned on twice", 3),
+        (
+            "a clear record after a store's own record of its encryption",
+            5,
+        ),
         (
             "a log pruned through that record, with a clear record after a key's",
             4,
@@ -1731,6 +1979,40 @@ fn a_clear_record_is_refused_however_long_after_a_sealed_one() {
     assert!(verify(&log).ok);
     log.clear(plain(7));
     assert_eq!(verify(&log).first_bad_seq, Some(7));
+}
+
+/// The record of a key starts the rule as a sealed entry does, in one file and across files: a
+/// log may begin at it after a prune. The records of an outage and those with a header only do
+/// not.
+#[test]
+fn a_clear_record_after_the_record_of_a_key_is_a_break() {
+    let keys = Keys::new("default");
+    let bad = |log: &Log| {
+        verify_entries(log.entries.iter().cloned().map(Ok))
+            .unwrap()
+            .first_bad_seq
+    };
+    for key in [index_record(&keys.index, 1), dek_record(&keys.dek(1), 1)] {
+        let mut log = Log::new(ChainRef::default_chain());
+        log.clear(key).clear(denial(2)).clear(plain(3));
+        assert_eq!(bad(&log), Some(3));
+        let files = [(1, 2), (3, 3)]
+            .map(|(from, to)| parse_export(&log.export(from, to, None, &[to])).unwrap());
+        let problems = link_exports(&[&files[0], &files[1]]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0]
+            .reason
+            .contains("encrypted from an earlier file on"));
+        assert!(problems[0].reason.contains("seq 3 is in the clear"));
+    }
+    let mut log = Log::new(ChainRef::default_chain());
+    let mut state = dek_record(&keys.dek(1), 1);
+    state.tool = KEY_UNREACHABLE_TOOL.into();
+    log.clear(state)
+        .clear(revocation(2))
+        .clear(denial(3))
+        .clear(plain(4));
+    assert_eq!(bad(&log), None);
 }
 
 /// Each form of a record has its own hash: an envelope under the clear construction, or a
