@@ -2640,11 +2640,11 @@ pub(crate) struct PolicyInputs {
     /// The effective catalog, made from the section and `catalog_text`.
     catalog: attenuo_policy::ToolCatalog,
     /// The text of `catalog_path`.
-    catalog_text: Option<String>,
+    pub(crate) catalog_text: Option<String>,
     /// The text of `schema_path`; `None`: [`attenuo_policy::DEFAULT_SCHEMA`].
-    schema_text: Option<String>,
+    pub(crate) schema_text: Option<String>,
     /// The text of `policies_path`.
-    policies_text: Option<String>,
+    pub(crate) policies_text: Option<String>,
     /// The size bound, the platform guard and the reservation of its ids.
     bounds: PolicyBounds,
 }

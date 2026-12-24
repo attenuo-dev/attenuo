@@ -13,6 +13,31 @@ const POLICY: &str = "permit (principal, action, resource);";
 const GUARD: &str =
     "@id(\"g\")\nforbid (principal, action, resource) when { resource.name == \"x\" };";
 
+type Hook = dyn Fn(&str) + Send + Sync;
+
+/// What is called when a build begins ([`PolicyChecks::on_build`]).
+#[derive(Default)]
+pub(crate) struct OnBuild(Mutex<Option<Arc<Hook>>>);
+
+impl std::fmt::Debug for OnBuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnBuild")
+    }
+}
+
+impl OnBuild {
+    pub(crate) fn set(&self, f: impl Fn(&str) + Send + Sync + 'static) {
+        *self.0.lock().unwrap() = Some(Arc::new(f));
+    }
+
+    pub(super) fn call(&self, tenant: &str) {
+        let f = self.0.lock().unwrap().clone();
+        if let Some(f) = f {
+            f(tenant);
+        }
+    }
+}
+
 /// A directory with the files the `[policy]` section `extra` names.
 struct Files {
     dir: tempfile::TempDir,
@@ -129,7 +154,7 @@ fn every_input_of_a_build_is_in_its_key() {
     ] {
         keys.push((what, key(extra, "acme", &with)));
     }
-    // The contents of each file, at the same path and with the same length.
+    // The contents of each file, at the same path.
     f.write("p.cedar", &POLICY.replace("permit", "forbid"));
     keys.push(("the policies", key("", "acme", &with)));
     f.write("p.cedar", POLICY);
@@ -220,7 +245,141 @@ fn only_a_build_that_passed_is_known() {
     assert_eq!(check("globex"), (Ok(()), (0, 1)));
 
     checks.keep_only(|name| name == "acme");
-    assert_eq!(checks.known(), ["acme"]);
+    assert_eq!(checks.names(), ["acme"]);
+}
+
+/// The same text in another place is another input, and so is one text cut in two in another
+/// way: each part is in the key with whether it is there and how long it is.
+#[test]
+fn a_text_in_another_place_is_another_input() {
+    let f = Files::new();
+    let b = PolicyBounds {
+        max_bytes: None,
+        guard: None,
+        reserve_platform_ids: true,
+    };
+    let key = |catalog: Option<&str>, schema: Option<&str>, policies: Option<&str>| {
+        let mut i = f.inputs("", "acme", &b);
+        i.catalog_text = catalog.map(str::to_owned);
+        i.schema_text = schema.map(str::to_owned);
+        i.policies_text = policies.map(str::to_owned);
+        i.key().unwrap()
+    };
+    let keys = [
+        key(None, Some("a"), None),
+        key(Some("a"), None, None),
+        key(None, None, Some("a")),
+        key(None, None, None),
+        key(Some(""), None, None),
+        key(None, Some(""), None),
+        // The marks of a part that is there and of one that is not, inside a text.
+        key(Some("a"), Some("b\0"), None),
+        key(Some("a\u{1}b"), None, None),
+        key(Some("a"), Some("b"), None),
+        key(Some("ab"), Some(""), None),
+    ];
+    for (i, one) in keys.iter().enumerate() {
+        assert!(!keys[..i].contains(one), "{i}");
+    }
+}
+
+/// Inputs with no key are like no others: they are built each time, and nothing is kept.
+#[cfg(unix)]
+#[test]
+fn inputs_with_no_key_are_built_each_time() {
+    use std::os::unix::ffi::OsStringExt;
+    let f = Files::new();
+    let mut config = f.config("");
+    let path = f
+        .dir
+        .path()
+        .join(std::ffi::OsString::from_vec(b"p\xff.cedar".to_vec()));
+    std::fs::write(&path, POLICY).unwrap();
+    config.policy.policies_path = Some(path);
+    let checks = PolicyChecks::default();
+    for _ in 0..2 {
+        let inputs = PolicyInputs::read(&config, "acme", &bounds(GUARD)).unwrap();
+        assert!(inputs.key().is_none());
+        let pass = checks.pass();
+        pass.check(inputs).unwrap();
+        assert_eq!(pass.counts(), (1, 0));
+        assert!(checks.names().is_empty());
+    }
+}
+
+/// A build that fails or panics leaves nothing of the one that passed before, and nothing in
+/// hand.
+#[test]
+fn a_build_that_does_not_end_well_leaves_nothing() {
+    let f = Files::new();
+    let b = bounds(GUARD);
+    let checks = PolicyChecks::default();
+    checks.pass().check(f.inputs("", "acme", &b)).unwrap();
+    f.write("p.cedar", "this is not a policy");
+    let pass = checks.pass();
+    pass.check(f.inputs("", "acme", &b)).unwrap_err();
+    assert!(checks.names().is_empty());
+    assert!(checks.known().building.is_empty());
+
+    f.write("p.cedar", POLICY);
+    checks.pass().check(f.inputs("", "acme", &b)).unwrap();
+    checks.on_build.set(|_| panic!("in a build"));
+    let other = f.inputs("track_usage = true\n", "acme", &b);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        checks.pass().check(other).map_err(|e| e.to_string())
+    }));
+    assert!(r.is_err());
+    assert!(checks.names().is_empty());
+    assert!(checks.known().building.is_empty());
+}
+
+/// Two passes at once build a tenant once: the second waits for the first, takes a build that
+/// passed, and does its own when that one failed. All passes together build no more than
+/// [`at_once`] tenants at a time.
+#[test]
+fn two_passes_at_once_build_a_tenant_once() {
+    let f = Files::new();
+    let b = bounds(GUARD);
+    for (text, builds) in [(POLICY, 1), ("this is not a policy", 2)] {
+        f.write("p.cedar", text);
+        let checks = Arc::new(PolicyChecks::default());
+        let slow = std::time::Duration::from_millis(200);
+        checks.on_build.set(move |_| std::thread::sleep(slow));
+        let start = std::sync::Barrier::new(2);
+        let ends: Vec<bool> = std::thread::scope(|s| {
+            let run = || {
+                let inputs = f.inputs("", "acme", &b);
+                start.wait();
+                checks.pass().check(inputs).is_ok()
+            };
+            let two = [s.spawn(run), s.spawn(run)];
+            two.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(ends, [builds == 1; 2]);
+        assert_eq!(checks.builds.load(Ordering::SeqCst), builds, "{text}");
+    }
+
+    f.write("p.cedar", POLICY);
+    let checks = PolicyChecks::default();
+    let most = Arc::new(AtomicUsize::new(0));
+    let in_hand = Arc::new(AtomicUsize::new(0));
+    let (m, n) = (Arc::clone(&most), Arc::clone(&in_hand));
+    checks.on_build.set(move |_| {
+        m.fetch_max(n.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        n.fetch_sub(1, Ordering::SeqCst);
+    });
+    std::thread::scope(|s| {
+        for i in 0..at_once() * 2 + 1 {
+            let (checks, f, b) = (&checks, &f, &b);
+            s.spawn(move || {
+                let inputs = f.inputs("", &format!("t{i}"), b);
+                checks.pass().check(inputs).unwrap();
+            });
+        }
+    });
+    assert_eq!(most.load(Ordering::SeqCst), at_once());
+    assert_eq!(checks.names().len(), at_once() * 2 + 1);
 }
 
 /// The answers come in the order of the items, at most `at_once` are in hand at a time, and
@@ -244,27 +403,25 @@ fn the_pool_answers_in_order_and_keeps_its_bound() {
     assert!(in_order(&[] as &[u8], 4, |_| ()).is_empty());
 }
 
-/// A panic for one item fails the whole pass, on whichever thread it was, and the items not
-/// yet begun are left.
+/// A panic for one item fails the whole pass, and the items not yet begun are left. No item
+/// runs on the caller's thread, whose stack may have another size.
 #[test]
 fn a_panic_for_one_item_fails_the_pass() {
     let caller = std::thread::current().id();
-    for on_caller in [true, false] {
+    for at_once in [1, 2] {
         let begun = AtomicUsize::new(0);
-        let items = [(); 2_000];
+        let items: Vec<usize> = (0..2_000).collect();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            in_order(&items, 2, |()| {
+            in_order(&items, at_once, |i| {
                 begun.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(1));
-                assert!(
-                    (std::thread::current().id() == caller) != on_caller,
-                    "the item in hand"
-                );
+                assert!(std::thread::current().id() != caller, "on the caller");
+                assert!(*i != 3, "the item in hand");
             })
         }));
         let why = *r.unwrap_err().downcast::<&str>().unwrap();
         assert_eq!(why, "the item in hand");
-        assert!(begun.load(Ordering::SeqCst) < 100, "on_caller {on_caller}");
+        assert!(begun.load(Ordering::SeqCst) < 100, "at once {at_once}");
     }
 }
 

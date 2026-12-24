@@ -1916,7 +1916,7 @@ async fn a_tenant_that_did_not_change_is_not_built_again() {
     }
 
     // Nothing is known of a refused tenant, and none of one that is gone.
-    let known = |state: &AppState| state.tenancy().unwrap().policy_checks.known();
+    let known = |state: &AppState| state.tenancy().unwrap().policy_checks.names();
     assert_eq!(known(&state), ["alpha"]);
     std::fs::write(f.policy_file("beta"), policy("beta")).unwrap();
     reload_tenants(&state).await;
@@ -1924,9 +1924,30 @@ async fn a_tenant_that_did_not_change_is_not_built_again() {
     std::fs::remove_dir_all(f.policy_file("beta").parent().unwrap()).unwrap();
     reload_tenants(&state).await;
     assert_eq!(known(&state), ["alpha"]);
-    // Refused for a cause that is not its policies: forgotten too.
+    // Refused for a cause that is not its policies: forgotten too, at a tenants reload, at the
+    // tenant's own policy reload, and at a guard reload that finds other files.
     let file = f.tenant_file("alpha");
     let text = std::fs::read_to_string(&file).unwrap();
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let now = Arc::clone(&broken);
+    let refuse_urls = move |_: &str| {
+        crate::tenancy::spec::REFUSE_URLS_ONCE
+            .with(|r| r.set(now.load(std::sync::atomic::Ordering::SeqCst)));
+    };
+    *state.tenancy().unwrap().before_policy_load.lock().unwrap() = Some(Arc::new(refuse_urls));
+    let changed = format!("{}// again\n", policy("alpha"));
+    std::fs::write(f.policy_file("alpha"), changed).unwrap();
+    reload_tenant(&state, "alpha").await.unwrap_err();
+    assert!(known(&state).is_empty());
+    broken.store(false, std::sync::atomic::Ordering::SeqCst);
+    reload_tenant(&state, "alpha").await.unwrap();
+    assert_eq!(known(&state), ["alpha"]);
+    std::fs::write(f.policy_file("alpha"), policy("alpha")).unwrap();
+    let answer = reload_guard(&state).await.unwrap();
+    assert_eq!(answer["stopped"][0]["tenant"], "alpha", "{answer}");
+    assert!(known(&state).is_empty());
+    reload_tenants(&state).await;
+    assert_eq!(known(&state), ["alpha"]);
     std::fs::write(&file, format!("{text}\n[server]\n")).unwrap();
     let answer = reload_tenants(&state).await;
     assert_eq!(refused(&answer), ["alpha"], "{answer}");
@@ -1968,7 +1989,8 @@ async fn a_file_changed_after_its_check_is_not_put_in_force() {
 }
 
 /// A reload that nobody waits for any more (a takeover that ran out of time) still checks its
-/// tenants, and the next one does not build them again.
+/// tenants. The next one builds none of them again: not while the first has them in hand, and
+/// not after it.
 #[tokio::test]
 async fn a_reload_that_ran_out_of_time_leaves_its_checks_to_the_next() {
     let f = Fixture::new(Some(GUARD));
@@ -1977,19 +1999,30 @@ async fn a_reload_that_ran_out_of_time_leaves_its_checks_to_the_next() {
         std::fs::write(f.policy_file(name), format!("{}// changed\n", policy(name))).unwrap();
     }
     forget(&state);
+    let checks = &state.tenancy().unwrap().policy_checks;
+    let (go, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    // The first pass stays in its first build until the gate opens.
+    checks.on_build.set(move |_| {
+        let _ = gate
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(20));
+    });
     let cut = tokio::time::timeout(std::time::Duration::ZERO, reload_tenants(&state)).await;
     assert!(cut.is_err(), "the reload is cut off");
-    let checks = &state.tenancy().unwrap().policy_checks;
-    for _ in 0..1_000 {
-        if checks.known().len() == 2 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    while builds(&state) == 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    assert_eq!(checks.known(), ["alpha", "beta"]);
+    let open = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(go);
+    };
+    let (answer, ()) = tokio::join!(reload_tenants(&state), open);
+    assert_eq!(checks.names(), ["alpha", "beta"]);
     assert_eq!(builds(&state), 4);
-    let answer = reload_tenants(&state).await;
     assert_eq!(answer["changes"]["changed"], json!(["alpha", "beta"]));
+    reload_tenants(&state).await;
     assert_eq!(builds(&state), 4);
 }
 
@@ -2098,8 +2131,11 @@ async fn reuse_and_a_build_of_everything_end_in_the_same_state() {
         everything += builds(&b);
     }
     // The sequences had what they are for.
-    for what in ["refused", "stopped", "served"] {
+    for what in ["refused", "stopped"] {
         assert!(seen.iter().any(|(w, _)| *w == what), "{what}: {seen:?}");
+    }
+    for served in ["true", "false"] {
+        assert!(seen.contains(&("served", served.to_owned())), "{seen:?}");
     }
     assert!(
         reused * 2 < everything,

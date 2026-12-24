@@ -20,29 +20,60 @@
 //!   refused there, whatever is known here.
 //! - Nothing is written to disk: a new process builds every tenant once.
 //! - The key is kept as soon as the tenant is checked. A pass that nobody waits for any more (a
-//!   takeover that ran out of time) goes on to its end, and the next one builds only the rest.
+//!   takeover that ran out of time) goes on to its end. The next one builds only the rest: for
+//!   a tenant the other pass has in hand it waits, and takes what that build found.
+//! - Such an old pass may write the key of files that have changed since, or of a tenant that
+//!   is gone. That key is still one of inputs that did build, and other files have another.
 //!
 //! **Several tenants at a time.** [`in_order`] spreads the tenants over a few threads of its
-//! own and gives the answers in the order of the names.
+//! own and gives the answers in the order of the names. All passes of the process together
+//! build at most [`at_once`] tenants at a time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::state::PolicyInputs;
 
 /// The most tenants checked at a time, whatever the number of cores.
 const AT_ONCE_MAX: usize = 8;
 
+/// The stack of a thread that checks tenants: that of the runtime's blocking threads, where a
+/// tenant's state is built, so that a build has the same room in both. `attenuo-policy` reads
+/// the texts on a large stack of its own.
+const STACK: usize = 2 * 1024 * 1024;
+
 /// The policies this process has built, by tenant: see the module docs.
 #[derive(Debug, Default)]
 pub(crate) struct PolicyChecks {
-    /// The key of each tenant's last build that passed: one at most for each tenant directory,
-    /// since [`PolicyChecks::keep_only`] drops those of the names that are gone.
-    passed: Mutex<BTreeMap<String, [u8; 32]>>,
+    known: Mutex<Known>,
+    /// Told whenever a build ends.
+    ended: Condvar,
     /// Tests: how many builds every pass together began.
     #[cfg(test)]
     pub(crate) builds: AtomicUsize,
+    /// Tests: called with the tenant's name when its build begins.
+    #[cfg(test)]
+    pub(crate) on_build: tests::OnBuild,
+}
+
+#[derive(Debug, Default)]
+struct Known {
+    /// The key of each tenant's last build that passed: one at most for each tenant directory,
+    /// since [`PolicyChecks::keep_only`] drops those of the names that are gone.
+    passed: BTreeMap<String, [u8; 32]>,
+    /// The tenants whose policies are being built now, by any pass.
+    building: BTreeSet<String>,
+}
+
+/// A build in hand: it ends when this is dropped, also by a panic.
+struct InHand<'a>(&'a PolicyChecks, &'a str);
+
+impl Drop for InHand<'_> {
+    fn drop(&mut self) {
+        self.0.known().building.remove(self.1);
+        self.0.ended.notify_all();
+    }
 }
 
 impl PolicyChecks {
@@ -57,18 +88,19 @@ impl PolicyChecks {
 
     /// Forget every tenant whose name `keep` does not hold.
     pub(crate) fn keep_only(&self, keep: impl Fn(&str) -> bool) {
-        self.passed().retain(|name, _| keep(name));
+        self.known().passed.retain(|name, _| keep(name));
     }
 
     /// Tests: the tenants whose policies are known to build.
     #[cfg(test)]
-    pub(crate) fn known(&self) -> Vec<String> {
-        self.passed().keys().cloned().collect()
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.known().passed.keys().cloned().collect()
     }
 
-    /// Nothing runs under the lock but one read or write of the map, so a poisoned one is whole.
-    fn passed(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, [u8; 32]>> {
-        self.passed.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Nothing runs under the lock but reads and writes of the two maps, so a poisoned one is
+    /// whole.
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -90,25 +122,41 @@ impl PolicyPass<'_> {
     pub(crate) fn check(&self, inputs: PolicyInputs) -> anyhow::Result<()> {
         let tenant = inputs.tenant().to_owned();
         let key = inputs.key();
-        if key.is_some() && self.checks.passed().get(&tenant) == key.as_ref() {
-            self.unchanged.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+        let mut known = self.checks.known();
+        loop {
+            if key.is_some() && known.passed.get(&tenant) == key.as_ref() {
+                self.unchanged.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            if !known.building.contains(&tenant) && known.building.len() < at_once() {
+                break;
+            }
+            known = self
+                .checks
+                .ended
+                .wait(known)
+                .unwrap_or_else(PoisonError::into_inner);
         }
+        // Known only once it has built: a refusal, or a panic, leaves nothing.
+        known.passed.remove(&tenant);
+        known.building.insert(tenant.clone());
+        drop(known);
+        let _in_hand = InHand(self.checks, &tenant);
         self.built.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         self.checks.builds.fetch_add(1, Ordering::Relaxed);
-        // Known only once it has built: a refusal, or a panic, leaves nothing.
-        self.forget(&tenant);
+        #[cfg(test)]
+        self.checks.on_build.call(&tenant);
         inputs.build()?;
         if let Some(key) = key {
-            self.checks.passed().insert(tenant, key);
+            self.checks.known().passed.insert(tenant.clone(), key);
         }
         Ok(())
     }
 
     /// Forget the policies of `tenant`, which was refused for any cause.
     pub(crate) fn forget(&self, tenant: &str) {
-        self.checks.passed().remove(tenant);
+        self.checks.known().passed.remove(tenant);
     }
 
     /// How many tenants' policies were built, and how many were known to build.
@@ -119,14 +167,15 @@ impl PolicyPass<'_> {
         )
     }
 
-    /// Log [`counts`](Self::counts). A tenant that is not built logs no line of its own: this
-    /// one says how many there are.
+    /// Log [`counts`](Self::counts) of a pass over all tenants; `what` is what it checks. A
+    /// tenant that is not built logs no line of its own: this one says how many there are.
     pub(crate) fn log(&self, what: &str) {
         let (built, unchanged) = self.counts();
         tracing::info!(
+            check = what,
             built,
             unchanged,
-            "{what}: the tenants' policies are checked"
+            "the policies of the tenants are checked"
         );
     }
 }
@@ -138,9 +187,11 @@ pub(crate) fn at_once() -> usize {
         .min(AT_ONCE_MAX)
 }
 
-/// `f` of each of `items`, `at_once` at a time, the answers in the order of `items`. The
-/// calling thread does its part, so a helper thread that cannot be started only makes it
-/// slower. Each helper logs where the caller logs and has its runtime. Blocking.
+/// `f` of each of `items`, `at_once` at a time, the answers in the order of `items`. `f` runs
+/// on threads of its own, all with the same stack ([`STACK`]) whatever the caller's is; only
+/// when none can be started does the caller do the work. Each logs where the caller logs and
+/// has its runtime. It is in no scope of the cluster's lead ([`crate::cluster::scoped`]), so
+/// `f` cannot use the stores. Blocking.
 ///
 /// # Panics
 ///
@@ -180,16 +231,21 @@ pub(crate) fn in_order<T: Sync, R: Send>(
         tracing::dispatcher::with_default(&log, || span.in_scope(work))
     };
     let mut done = std::thread::scope(|s| {
-        let helpers: Vec<_> = (1..at_once.min(items.len()))
+        let helpers: Vec<_> = (0..at_once.min(items.len()))
             .map_while(|_| {
                 std::thread::Builder::new()
                     .name("attenuo-tenants".to_owned())
+                    .stack_size(STACK)
                     .spawn_scoped(s, helper)
                     .map_err(|e| tracing::warn!(error = %e, "a helper thread was not started"))
                     .ok()
             })
             .collect();
-        let mut done = work();
+        let mut done = if helpers.is_empty() {
+            work()
+        } else {
+            Vec::new()
+        };
         for h in helpers {
             match h.join() {
                 Ok(more) => done.extend(more),

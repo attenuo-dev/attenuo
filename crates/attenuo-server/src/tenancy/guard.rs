@@ -268,10 +268,21 @@ pub(crate) fn check_tenant(
     checked: &PolicyPass<'_>,
 ) -> Result<(), String> {
     let name = spec.id.as_str();
-    let files = crate::tenancy::spec::read_checked(tenancy.directory(), spec).map_err(|e| {
+    check_files(tenancy, spec, guard, checked).map_err(|why| {
         checked.forget(name);
-        format!("tenant `{name}`: {e}")
-    })?;
+        format!("tenant `{name}`: {why}")
+    })
+}
+
+/// [`check_tenant`], its refusal without the tenant's name.
+fn check_files(
+    tenancy: &Tenancy,
+    spec: &TenantSpec,
+    guard: &Arc<attenuo_policy::Guard>,
+    checked: &PolicyPass<'_>,
+) -> Result<(), String> {
+    let name = spec.id.as_str();
+    let files = crate::tenancy::spec::read_checked(tenancy.directory(), spec)?;
     crate::tenancy::files::with_checked(Arc::new(files), || {
         let c = crate::tenancy::runtime::tenant_config(tenancy.platform(), spec)?;
         let bounds = PolicyBounds {
@@ -281,10 +292,7 @@ pub(crate) fn check_tenant(
         };
         checked.check(crate::state::PolicyInputs::read(&c, name, &bounds)?)
     })
-    .map_err(|e| {
-        checked.forget(name);
-        format!("tenant `{name}`: {e:#}")
-    })
+    .map_err(|e| format!("{e:#}"))
 }
 
 fn tenancy_of(state: &AppState) -> Result<&Arc<Tenancy>, ApiError> {
@@ -453,7 +461,7 @@ pub(crate) async fn reload_guard(
             let checked = in_order(&enabled, at_once(), |(_, spec)| {
                 check_tenant(&checking, spec, &checked_guard, &pass)
             });
-            pass.log("guard reload");
+            pass.log("guard");
             enabled
                 .iter()
                 .zip(checked)

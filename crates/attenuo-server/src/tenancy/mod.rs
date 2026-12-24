@@ -397,7 +397,7 @@ impl Tenancy {
         let loaded = policy_checks::in_order(&ids, policy_checks::at_once(), |id| {
             spec::load(&self.directory, id, &cx)
         });
-        cx.policies.log("tenants reload");
+        cx.policies.log("tenants");
         let tenants: BTreeMap<_, _> = ids
             .iter()
             .map(|id| id.as_str().to_owned())
