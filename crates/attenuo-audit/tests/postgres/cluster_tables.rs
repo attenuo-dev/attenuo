@@ -8,12 +8,12 @@
 use std::time::Duration;
 
 use attenuo_audit::{
-    AuditLog, AuditSink, CeilingWrite, ClusterStore, Fence, KeyCeiling, LeaderRole,
+    AuditLog, AuditSink, CeilingWrite, ClusterStore, Fence, InForceDigests, KeyCeiling, LeaderRole,
     KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
 };
 use serde_json::json;
 
-use crate::audit::{issuer, keys, keys_of, roles_ready, signed};
+use crate::audit::{issuer, keys, keys_of, roles_ready, signed, switched_issuer};
 use crate::cluster::{leader, refused, Bare};
 use crate::common::record;
 use crate::{base, Schema};
@@ -146,6 +146,35 @@ fn the_runtime_role_cannot_rewrite_the_cluster_tables() {
             "",
         );
     }
+    // The entries of the digests in force: the runtime role writes them, at the leader epoch
+    // now, and never empties the table with one command.
+    let entry = |epoch: i64| {
+        format!(
+            "INSERT INTO cluster_in_force_entries (name, digest, epoch, seq) \
+             VALUES ('tenant:acme', 'aa', {epoch}, 1)"
+        )
+    };
+    let only_now = "written only at the leader epoch now";
+    refused(runtime(&entry(2)), "P0001", only_now);
+    runtime(&entry(1)).unwrap();
+    refused(
+        runtime("UPDATE cluster_in_force_entries SET epoch = 2"),
+        "P0001",
+        only_now,
+    );
+    runtime("UPDATE cluster_in_force_entries SET digest = 'bb'").unwrap();
+    refused(runtime("TRUNCATE cluster_in_force_entries"), "42501", "");
+    refused(
+        db.sql("TRUNCATE cluster_in_force_entries"),
+        "P0001",
+        "append-only",
+    );
+    refused(
+        prune("SELECT count(*) FROM cluster_in_force_entries"),
+        "42501",
+        "",
+    );
+    runtime("DELETE FROM cluster_in_force_entries").unwrap();
     // A superuser that writes a node row directly is the owner's member: the guard is for a
     // grant made by mistake to another role.
     db.sql("GRANT INSERT, UPDATE, DELETE ON cluster_nodes TO attenuo_prune")
@@ -208,11 +237,11 @@ fn the_digests_in_force_are_signed_and_fenced() {
     let signer = leader_key.detached_signer();
     assert_eq!(store.newest_in_force().unwrap(), None);
     let first = store
-        .record_in_force(1, r#"{"keys":"aa"}"#, &signer)
+        .record_in_force(1, &InForceDigests::of_text(r#"{"keys":"aa"}"#), &signer)
         .unwrap();
     assert_eq!((first.epoch, first.seq), (1, 1));
     let second = store
-        .record_in_force(1, r#"{"keys":"bb"}"#, &signer)
+        .record_in_force(1, &InForceDigests::of_text(r#"{"keys":"bb"}"#), &signer)
         .unwrap();
     assert_eq!(second.seq, 2);
     let newest = store.newest_in_force().unwrap().unwrap();
@@ -230,17 +259,19 @@ fn the_digests_in_force_are_signed_and_fenced() {
     // Another node's name at the leader's epoch: the trigger refuses it.
     let impostor = ClusterStore::open(&db.config, &_lease.fence(), "impostor/0").unwrap();
     let err = impostor
-        .record_in_force(1, "{}", &signer)
+        .record_in_force(1, &InForceDigests::of_text("{}"), &signer)
         .expect_err("refused");
     assert!(err.to_string().contains("in the name of the node"), "{err}");
     // A node that acts at another epoch: fenced, nothing written.
     let stale = ClusterStore::open(&db.config, &Bare::pinned(2), "a").unwrap();
     assert!(matches!(
-        stale.record_in_force(2, "{}", &signer),
+        stale.record_in_force(2, &InForceDigests::of_text("{}"), &signer),
         Err(attenuo_audit::AuditError::LeaderFenced { .. })
     ));
     let none = ClusterStore::open(&db.config, &Fence::new(), "a").unwrap();
-    assert!(none.record_in_force(1, "{}", &signer).is_err());
+    assert!(none
+        .record_in_force(1, &InForceDigests::of_text("{}"), &signer)
+        .is_err());
     assert_eq!(db.value("SELECT count(*) FROM cluster_in_force"), 2);
 
     // A planted newer row (as the runtime role may write it): newest, and does not verify.
@@ -254,6 +285,136 @@ fn the_digests_in_force_are_signed_and_fenced() {
     let planted = store.newest_in_force().unwrap().unwrap();
     assert_eq!(planted.seq, 9);
     assert!(planted.verify(&keys(&leader_key)).is_err());
+}
+
+/// Digests with one entry per number of `of`, with that digest.
+fn entries(signed: &str, of: impl IntoIterator<Item = (usize, usize)>) -> InForceDigests {
+    InForceDigests {
+        signed: signed.to_owned(),
+        entries: of
+            .into_iter()
+            .map(|(name, digest)| (format!("tenant:t-{name}"), format!("d{digest}")))
+            .collect(),
+    }
+}
+
+/// The entries of a record take the place of those of the record before: a new one is added, a
+/// changed one changed, one that is gone deleted, and one that is the same is not written, so
+/// its row still names the record that wrote it. A row that was changed by hand is put right by
+/// the next record. The entries are read with their record, and its signature does not cover
+/// them.
+#[test]
+fn the_entries_in_force_are_those_of_the_newest_record() {
+    let Some(db) = Bare::new("the_entries_in_force_are_those_of_the_newest_record") else {
+        return;
+    };
+    let (_lease, store) = led(&db, "a");
+    let key = issuer();
+    let signer = key.detached_signer();
+    let record = |of: &InForceDigests| {
+        let made = store.record_in_force(1, of, &signer).unwrap();
+        assert_eq!(made.entries.as_ref(), Some(&of.entries));
+        let newest = store.newest_in_force().unwrap().unwrap();
+        assert_eq!(
+            (&newest.digests, &newest.entries),
+            (&of.signed, &made.entries)
+        );
+        newest.verify(&keys(&key)).unwrap();
+    };
+    let seqs = || {
+        db.text(
+            "SELECT coalesce(string_agg(name || ' ' || digest || ' ' || epoch || '.' || seq, ', ' \
+             ORDER BY name), '') FROM cluster_in_force_entries",
+        )
+    };
+    record(&entries("one", [(1, 1), (2, 2), (3, 3)]));
+    record(&entries("two", [(1, 1), (2, 9), (4, 4)]));
+    assert_eq!(
+        seqs(),
+        "tenant:t-1 d1 1.1, tenant:t-2 d9 1.2, tenant:t-4 d4 1.2"
+    );
+    // By hand: another digest, a row more, a row less. The next record puts all three right.
+    db.sql(
+        "UPDATE cluster_in_force_entries SET digest = 'x' WHERE name = 'tenant:t-1'; \
+         INSERT INTO cluster_in_force_entries VALUES ('tenant:t-8', 'x', 1, 1); \
+         DELETE FROM cluster_in_force_entries WHERE name = 'tenant:t-4'",
+    )
+    .unwrap();
+    let changed = store.newest_in_force().unwrap().unwrap();
+    assert_eq!(changed.digests, "two");
+    assert_eq!(
+        changed.entries,
+        Some(
+            [
+                ("tenant:t-1", "x"),
+                ("tenant:t-2", "d9"),
+                ("tenant:t-8", "x")
+            ]
+            .map(|(n, d)| (n.to_owned(), d.to_owned()))
+            .into()
+        )
+    );
+    changed.verify(&keys(&key)).unwrap();
+    record(&entries("two", [(1, 1), (2, 9), (4, 4)]));
+    assert_eq!(
+        seqs(),
+        "tenant:t-1 d1 1.3, tenant:t-2 d9 1.2, tenant:t-4 d4 1.3"
+    );
+    record(&InForceDigests::of_text("none"));
+    assert_eq!(seqs(), "");
+
+    // A node at another epoch writes no entry either.
+    let stale = ClusterStore::open(&db.config, &Bare::pinned(2), "a").unwrap();
+    stale
+        .record_in_force(2, &entries("x", [(1, 1)]), &signer)
+        .expect_err("fenced");
+    assert_eq!(seqs(), "");
+}
+
+/// More entries than the store takes are refused before the signer is asked, as a text that is
+/// too long is; exactly as many are taken. Rows past the limit read as no entries.
+#[test]
+fn the_number_of_entries_in_force_is_bounded() {
+    use attenuo_audit::{IN_FORCE_DIGESTS_MAX, IN_FORCE_ENTRIES_MAX};
+    let Some(db) = Bare::new("the_number_of_entries_in_force_is_bounded") else {
+        return;
+    };
+    let (_lease, store) = led(&db, "a");
+    let (switch, key) = switched_issuer();
+    let signer = key.detached_signer();
+    let of = |n: usize| entries("many", (0..n).map(|i| (i, 1)));
+    let max = of(IN_FORCE_ENTRIES_MAX);
+    store.record_in_force(1, &max, &signer).unwrap();
+    let newest = store.newest_in_force().unwrap().unwrap();
+    assert_eq!(newest.entries.as_ref(), Some(&max.entries));
+    let entry = |name: &str, digest: &str| InForceDigests {
+        signed: "one".into(),
+        entries: [(name.to_owned(), digest.to_owned())].into(),
+    };
+    store
+        .record_in_force(1, &entry(&"é".repeat(64), &"d".repeat(64)), &signer)
+        .unwrap();
+    // From here on the signer refuses: what is too large is told all the same.
+    switch.set_down(true);
+    let long = InForceDigests::of_text("x".repeat(IN_FORCE_DIGESTS_MAX + 1));
+    for (more, why) in [
+        (of(IN_FORCE_ENTRIES_MAX + 1), "would have 65537 entries"),
+        (long, "4097 characters long"),
+        (entry("n", &"d".repeat(65)), "those of `n` do not"),
+        (entry(&"n".repeat(65), "d"), "do not"),
+        (entry("n", ""), "do not"),
+        (entry("", "d"), "do not"),
+    ] {
+        let e = store.record_in_force(1, &more, &signer).unwrap_err();
+        assert!(e.to_string().contains(why), "{e}");
+        assert!(more.check_size().is_err());
+    }
+    store.record_in_force(1, &max, &signer).unwrap_err();
+    switch.set_down(false);
+    store.record_in_force(1, &max, &signer).unwrap();
+    db.sql("INSERT INTO cluster_in_force_entries VALUES ('tenant:more', 'x', 1, 1)")
+        .unwrap();
+    assert_eq!(store.newest_in_force().unwrap().unwrap().entries, None);
 }
 
 /// A node's report row: written and read back, the newest first, and bound to the process.
@@ -690,11 +851,14 @@ fn a_cluster_change_commits_its_rows_with_its_record_or_none() {
             db.value("SELECT count(*) FROM cluster_in_force"),
             db.value("SELECT count(*) FROM audit_key_ceilings"),
             db.value("SELECT count(*) FROM audit"),
+            db.value("SELECT count(*) FROM cluster_in_force_entries"),
         )
     };
     let change = |fault: Option<CommitFault>| {
         let change = store.begin_change().unwrap();
-        change.record_in_force(1, "{}", &signer).unwrap();
+        change
+            .record_in_force(1, &entries("{}", [(1, 1), (2, 2)]), &signer)
+            .unwrap();
         change
             .record_key_ceiling(&dropped.kid(), &dropped.public_key(), 1, &signer)
             .unwrap();
@@ -707,21 +871,21 @@ fn a_cluster_change_commits_its_rows_with_its_record_or_none() {
     for fault in [CommitFault::ServerRefused, CommitFault::LostBeforeCommit] {
         // A lost commit's outcome is open to the caller; the rows say which.
         change(Some(fault)).expect_err("the commit fails");
-        assert_eq!(rows(), (0, 0, 1), "{fault:?}: a row without the others");
+        assert_eq!(rows(), (0, 0, 1, 0), "{fault:?}: a row without the others");
     }
     change(None).unwrap();
-    assert_eq!(rows(), (1, 1, 2));
+    assert_eq!(rows(), (1, 1, 2, 2));
     let newest = store.newest_in_force().unwrap().unwrap();
     assert_eq!((newest.epoch, newest.seq), (1, 1));
 
     // Another epoch than the one the node acts at: fenced, and the unit writes nothing.
     let change = store.begin_change().unwrap();
     assert!(matches!(
-        change.record_in_force(2, "{}", &signer),
+        change.record_in_force(2, &InForceDigests::of_text("{}"), &signer),
         Err(attenuo_audit::AuditError::LeaderFenced { .. })
     ));
     drop(change.abandon(attenuo_audit::AuditError::Storage("given up".into())));
-    assert_eq!(rows(), (1, 1, 2));
+    assert_eq!(rows(), (1, 1, 2, 2));
 }
 
 /// A cluster change unit (no tenant) drains the default tenant's pending records before its
@@ -746,7 +910,9 @@ fn a_cluster_change_chains_the_default_pending_records_first() {
     let store = store.with_records(std::sync::Arc::clone(&audit));
     let signer = issuer().detached_signer();
     let change = store.begin_change().unwrap();
-    change.record_in_force(1, "{}", &signer).unwrap();
+    change
+        .record_in_force(1, &InForceDigests::of_text("{}"), &signer)
+        .unwrap();
     // A pending record of the default tenant, as a revocation leaves it, planted here so that
     // no drain is woken for it.
     let pending = record(5);
@@ -828,7 +994,9 @@ fn a_change_unit_in_the_platform_chain_commits_its_rows_with_its_record_or_none(
     let change = |fault: Option<CommitFault>| {
         let change = store.begin_change_in(&platform).unwrap();
         assert_eq!(change.tenant(), Some(&platform));
-        change.record_in_force(1, "{}", &signer).unwrap();
+        change
+            .record_in_force(1, &InForceDigests::of_text("{}"), &signer)
+            .unwrap();
         change
             .record_key_ceiling(&dropped.kid(), &dropped.public_key(), 1, &signer)
             .unwrap();

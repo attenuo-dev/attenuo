@@ -480,6 +480,8 @@ pub(crate) const NON_EMPTY: &str = "SELECT array_remove(ARRAY[ \
      CASE WHEN EXISTS (SELECT 1 FROM checkpoint_deliveries) THEN 'checkpoint_deliveries' END, \
      CASE WHEN EXISTS (SELECT 1 FROM cluster_nodes) THEN 'cluster_nodes' END, \
      CASE WHEN EXISTS (SELECT 1 FROM cluster_in_force) THEN 'cluster_in_force' END, \
+     CASE WHEN EXISTS (SELECT 1 FROM cluster_in_force_entries) \
+     THEN 'cluster_in_force_entries' END, \
      CASE WHEN EXISTS (SELECT 1 FROM audit_key_ceilings) THEN 'audit_key_ceilings' END, \
      CASE WHEN EXISTS (SELECT 1 FROM lease_prune_runs) THEN 'lease_prune_runs' END, \
      CASE WHEN EXISTS (SELECT 1 FROM leases) THEN 'leases' END, \

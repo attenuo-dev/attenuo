@@ -155,11 +155,12 @@ pub use pending::{
 };
 #[cfg(feature = "postgres")]
 pub use postgres::{
-    CeilingWrite, ClockSkew, ClusterChange, ClusterStore, Fence, FenceScope, InForceRecord,
-    KeyCeiling, LeaderConfig, LeaderLease, LeaderRole, LeaseView, NodeRow, PasswordSource,
-    PostgresAudit, PostgresConfig, PostgresLeaseStore, ReplicationMode, ReplicationReport,
-    RollbackReference, RollbackVerdict, StandbyState, TlsSetting, DEFAULT_MAX_CLOCK_SKEW,
-    IN_FORCE_CONTEXT, IN_FORCE_DIGESTS_MAX, KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
+    CeilingWrite, ClockSkew, ClusterChange, ClusterStore, Fence, FenceScope, InForceDigests,
+    InForceRecord, KeyCeiling, LeaderConfig, LeaderLease, LeaderRole, LeaseView, NodeRow,
+    PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, ReplicationMode,
+    ReplicationReport, RollbackReference, RollbackVerdict, StandbyState, TlsSetting,
+    DEFAULT_MAX_CLOCK_SKEW, IN_FORCE_CONTEXT, IN_FORCE_DIGESTS_MAX, IN_FORCE_ENTRIES_MAX,
+    KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
 };
 pub use prune::{
     AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,

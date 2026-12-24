@@ -28,7 +28,7 @@ use crate::error::AuditError;
 
 /// The schema version this build writes and reads on Postgres: the last step of
 /// `MIGRATIONS`, equal to [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) of SQLite.
-pub const POSTGRES_SCHEMA_VERSION: u32 = 24;
+pub const POSTGRES_SCHEMA_VERSION: u32 = 25;
 
 /// One step of the schema.
 pub(crate) struct Migration {
@@ -1842,6 +1842,40 @@ CREATE INDEX checkpoint_deliveries_chain_idx ON checkpoint_deliveries (chain, si
     WHERE chain IS NOT NULL;
 DROP INDEX checkpoint_deliveries_newest_idx;";
 
+/// Version 25: the entries of the newest record of the digests in force
+/// (`cluster_in_force_entries`), one row per name, for a cluster with thousands of tenants. The
+/// record signs one digest over all of them (`tenants`), so its text stays short.
+///
+/// The rows are of the newest record only, so they are changed and deleted. A trigger takes the
+/// share lock of the leader epoch for every change and refuses a row that names another epoch.
+/// It cannot tell the leader's rows from others: the digest in the signed record does.
+const V25: &str = "CREATE TABLE cluster_in_force_entries (
+    name   TEXT   PRIMARY KEY CHECK (length(name) BETWEEN 1 AND 64),
+    digest TEXT   NOT NULL CHECK (length(digest) BETWEEN 1 AND 64),
+    epoch  BIGINT NOT NULL CHECK (epoch > 0),
+    seq    BIGINT NOT NULL CHECK (seq > 0)
+);
+CREATE FUNCTION cluster_in_force_entries_guard() RETURNS trigger LANGUAGE plpgsql
+    SET search_path = pg_catalog, {schema}, pg_temp AS $$
+DECLARE
+    leader BIGINT;
+BEGIN
+    leader := {schema}.cluster_epoch_locked();
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+    END IF;
+    IF NEW.epoch IS DISTINCT FROM leader THEN
+        RAISE EXCEPTION 'attenuo: an entry of the digests in force is written only at the '
+            'leader epoch now';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER cluster_in_force_entries_changes BEFORE INSERT OR UPDATE OR DELETE
+    ON cluster_in_force_entries
+    FOR EACH ROW EXECUTE FUNCTION cluster_in_force_entries_guard();
+CREATE TRIGGER cluster_in_force_entries_no_truncate BEFORE TRUNCATE ON cluster_in_force_entries
+    FOR EACH STATEMENT EXECUTE FUNCTION audit_refuse();";
+
 /// Every step, oldest first. Append only.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -2125,6 +2159,17 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         compatible_from: 24,
         sql: V24,
     },
+    Migration {
+        version: 25,
+        description: "the entries of the newest record of the digests in force, one row per \
+                      name (`cluster_in_force_entries`), empty; `cluster_in_force` stays as it \
+                      is, and the record signs one digest over the rows; no row is written",
+        // The start-up check of a build of version 24 refuses a login with grants it does not
+        // know, and that build would record a cluster with tenants in the older form; marking
+        // the step incompatible makes the refusal plain (`SchemaTooNew`).
+        compatible_from: 25,
+        sql: V25,
+    },
 ];
 
 const _: () = assert!(
@@ -2161,6 +2206,7 @@ pub(super) const RUNTIME_TABLES: &[&str] = &[
     "console_groups",
     "console_group_members",
     "console_scim_state",
+    "cluster_in_force_entries",
 ];
 
 pub(super) fn key_hex() -> Result<String, AuditError> {
@@ -2614,11 +2660,19 @@ const DELEGATION_TRIGGERS: &[(&str, &str, &str)] = &[
     ("delegated_keys_no_truncate", "delegated_keys", "audit_refuse"),
 ];
 
+/// The triggers of version 25: the guard of the entries of the digests in force.
+#[rustfmt::skip]
+const ENTRIES_TRIGGERS: &[(&str, &str, &str)] = &[
+    ("cluster_in_force_entries_changes", "cluster_in_force_entries", "cluster_in_force_entries_guard"),
+    ("cluster_in_force_entries_no_truncate", "cluster_in_force_entries", "audit_refuse"),
+];
+
 /// The triggers a schema at `version` has: those of the tenants' chains from version 14 on,
 /// with their prune guards from version 15 on, the guard of the tenants' export cursors from
 /// version 17 on, the guards of `tenant_names` from version 18 on, the guard of an imported
 /// chain's `chain_meta` row from version 19 on, the guards of the encryption tables from
-/// version 21 on, and the guard of the delegated token keys from the version that adds them.
+/// version 21 on, the guard of the delegated token keys from the version that adds them, and
+/// the guard of the entries of the digests in force from version 25 on.
 fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
     let mut all = AUDIT_TRIGGERS.to_vec();
     match version {
@@ -2640,6 +2694,9 @@ fn expected_triggers(version: u32) -> Vec<(&'static str, &'static str, &'static 
     }
     if version >= crate::delegated_keys::DELEGATED_KEYS_SCHEMA {
         all.extend_from_slice(DELEGATION_TRIGGERS);
+    }
+    if version >= 25 {
+        all.extend_from_slice(ENTRIES_TRIGGERS);
     }
     all
 }
@@ -2799,6 +2856,10 @@ const V21_GUARDS: &[(&str, &str)] = &[
 /// [`V18_GUARDS`]: it keeps a row as written, its withdrawal included.
 const DELEGATION_GUARDS: &[(&str, &str)] = &[("delegated_keys_guard", "delegated_keys")];
 
+/// The trigger function of `cluster_in_force_entries`, compared as those are.
+const ENTRIES_GUARDS: &[(&str, &str)] =
+    &[("cluster_in_force_entries_guard", "cluster_in_force_entries")];
+
 /// The guards [`guard_bodies_ready`] checks at `version`, each with its table and the SQL of
 /// the migration that made it last (a later entry of a name takes the place of an earlier).
 fn guards_at(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
@@ -2821,6 +2882,9 @@ fn guards_at(version: u32) -> Vec<(&'static str, &'static str, &'static str)> {
     }
     if version >= crate::delegated_keys::DELEGATED_KEYS_SCHEMA {
         add(DELEGATION_GUARDS, V23);
+    }
+    if version >= 25 {
+        add(ENTRIES_GUARDS, V25);
     }
     all
 }
@@ -3380,12 +3444,12 @@ mod tests {
     }
 
     /// A build of the version before does not run on version 22, where it would let a person
-    /// sign in whose account is blocked, nor on 23 or 24, which hold a table or an index it does
-    /// not know: it refuses the schema (`SchemaTooNew`), at open and at a takeover. This build
+    /// sign in whose account is blocked, nor on 23, 24 or 25, which hold a table or an index it
+    /// does not know: it refuses the schema (`SchemaTooNew`), at open and at a takeover. This build
     /// runs on each.
     #[test]
-    fn a_build_of_the_version_before_does_not_run_on_versions_22_to_24() {
-        for version in [22, 23, 24] {
+    fn a_build_of_the_version_before_does_not_run_on_versions_22_to_25() {
+        for version in [22, 23, 24, 25] {
             let step = MIGRATIONS.iter().find(|m| m.version == version).unwrap();
             assert!(!runs_on(version - 1, step.version, step.compatible_from));
             assert!(runs_on(version, step.version, step.compatible_from));

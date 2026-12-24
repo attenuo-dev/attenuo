@@ -1278,7 +1278,7 @@ Behind the test seams, like the rest of part three: a start still refuses `[tena
 
 **Known limits.**
 
-- **The number of tenants on a Postgres cluster.** The store takes at most 4096 characters for one record of the digests in force (the trigger `cluster_in_force_guard`). A tenant takes 159 characters and twice the length of its name with keys in force, 187 and three times its name when it is disabled, and 87 and its name when it is removed and not retired; the sets that are no tenant's take about 360. So about 20 tenants fit, and fewer with long names. A change whose record would not fit is refused (`cluster_in_force_unrecorded`; the message says that there are too many tenants), and nothing in force is dropped. Disabling a tenant makes the record longer, so at the very edge that is refused too; retiring a name makes room. A takeover whose record would not fit does not serve. Lifting this needs a schema change of its own.
+- **The number of tenants on a Postgres cluster.** This step left room for about 20 tenants in a record of the digests in force. Section 4.14 lifts that limit.
 - **SQLite keeps no last keys digest.** It has no digests in force and no takeover, and a restart takes the keys the files give for a tenant that is on as well. So the last keys of a tenant that is off are not held there either.
 - **A tenant that is held and stays enabled is not bound to its last keys on that leader.** A tenants reload gives it the keys its files hold, once its chain is judged under them, so that an operator can end a hold by putting the right files in place. The next leader is bound to the digests in force, and so is this one once the tenant is turned off.
 - **A tenant that lost its keys because another tenant has them** (`tenant_key_shared`) and is still enabled at a takeover has no last keys digest from then on: its digest in force is `nokey`. Disabled or removed before the takeover, it has one.
@@ -1353,9 +1353,9 @@ Mutations (each made, a test seen to fail, then put back; compiled in together b
 
 ### 4.14 The digests in force of thousands of tenants (schema step of its own)
 
-**Status: proposed, not built.** Today the record of the digests in force has room for about 18 tenants on a Postgres cluster. This section says what limits it, and the form that carries thousands. Measured on commit `3d6204df`, with Postgres 16 on the same machine.
+**Status: approved on 23 December 2026 and built, as schema 25** ("As built" below names what differs from the text before it). Before this step the record of the digests in force had room for about 18 tenants on a Postgres cluster. This section says what limited it, and the form that carries thousands. Measured on commit `3d6204df`, with Postgres 16 on the same machine.
 
-#### What there is today
+#### What there was before
 
 - **The text.** `Digests` (`cluster_status.rs`) is a map from a name to a digest: the platform's sets (`keys`, `policies`, `operators`, `agents`, `tls`, and `console_roles`, `guard` and `platform-keys` when they apply), then `tenant:<name>` and `tenant-keys:<name>` for each tenant. `Digests::json` writes it as one JSON object in name order. `Digests::parse` reads it back.
 - **The record.** A row of `cluster_in_force`: epoch, seq, node, that text, `kid`, signature. The signature covers all of them (`InForceRecord::signing_payload`, context `attenuo-cluster-in-force-v1`). The platform key signs it on a store enabled for tenancy, the `[issuer]` key otherwise (`in_force_signer`).
@@ -1460,6 +1460,16 @@ Measured with the trigger's cap lifted, an optimized build, and the database on 
 - 2,000 tenants: record, change one tenant (the rows written are counted), compare, report, name one difference among them. A takeover inside its time limit with as many tenants as the takeover's own work allows, and with 2,000 once that has its change.
 - The signed message is under 1,024 bytes at any number of tenants (`tests/signed_message_sizes.rs`, which pins 19 tenants today).
 - Mutations, each failing a test: the rows' digest is not compared; it is computed from the text and not from the rows; a missing `tenants` member is taken as equal; a tenant missing on one side compares equal; the old form is accepted; the rows are written in another transaction than the record; deleted entries stay; the entry limit is not checked on a read; an older record's rows pass.
+
+#### As built
+
+- **The combined digest covers every set by name, as before.** It is not the SHA-256 of the text the record signs, as planned above. It is the value an operator accepts files by, and it leaves the kept digests of tenants without keys out, which the signed text has (section 4.13). Without tenancy both ways give the same value.
+- **The list of entry prefixes is explicit:** `tenant:`, `tenant-keys:` and `tenant-keys-kept:` (`ENTRY_PREFIXES` in `cluster_status.rs`). A name with a colon that begins with none of them is neither a set nor an entry: a write with one is refused, and a record with one does not count. `tenants` is refused as the name of a set. `no_two_digests_in_force_have_one_name` checks that no name of a platform set has a colon and that no two tenants, whatever their names, give one entry.
+- **A write that is too large is refused before the key signs** (`InForceDigests::check_size`): the text, the number of entries, and the length of each name and digest.
+- **A read past the limit.** The store reads one row more than 65,536 and then gives no entries. The record counts as one that does not verify.
+- **The short form of a node's row** adds `tenant_entries`, `drift_left_out`, `tenant_errors_left_out` and `key_errors_left_out`. `tenants` is `unchecked` there when one entry was not read, since a digest over a part would look like a difference. The names are cut after the drift is worked out, never before.
+- **A retire** commits the platform's record, the name's row, the sinks' cursors, the record of the digests and the entry rows in one transaction.
+- **What it is tested with.** `a_cluster_with_many_tenants_leads_and_hands_over` has 100 tenants loaded, and the last keys of 2,000 more that are gone, so 2,200 entries: a start, a change of one tenant (one row is written), the reports, a refused takeover that names the one tenant that differs, and the takeover that then goes through. A record with 65,536 entries is made and read in `a_reload_whose_digests_do_not_fit_the_record_is_refused_whole`. A takeover with 2,000 tenants loaded waits for the rest of section 4.15.
 
 ### 4.15 A start and a takeover with thousands of tenants (schema step of its own)
 
