@@ -1164,6 +1164,19 @@ pub(crate) fn render_keys_reload(v: &Value) -> String {
     };
     let one = |key: &str| escape_controls(v[key].as_str().unwrap_or("-"));
     let (signing, before) = (one("signing_kid"), one("previous_signing_kid"));
+    let mut withdrawn = String::new();
+    if let Some(withdrawal) = v.get("withdrawal") {
+        let kids: Vec<&str> = withdrawal["withdrawn"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        withdrawn = format!("delegated token keys withdrawn: {}\n", kids.len());
+        for kid in kids {
+            withdrawn.push_str(&format!("  withdrawn {}\n", escape_controls(kid)));
+        }
+    }
     let mut out = if v["changed"].as_bool() == Some(false) {
         format!("signing key: {signing} (unchanged)\n")
     } else if signing == before {
@@ -1187,6 +1200,14 @@ pub(crate) fn render_keys_reload(v: &Value) -> String {
         "audit checkpoints signed by: {}\n",
         one("audit_signing_kid")
     ));
+    // Only where delegated keys sign the tokens; null while none does.
+    if let Some(kid) = v.get("token_signing_kid") {
+        let kid = kid.as_str().map_or_else(
+            || "no key yet (requests for tokens are refused until there is one)".to_owned(),
+            escape_controls,
+        );
+        out.push_str(&format!("tokens signed by: {kid}\n"));
+    }
     // Named only when the reload changed it; null is no limit.
     if let Some(limit) = v.get("max_signatures_per_second") {
         let shown = |l: &Value| l.as_u64().map_or("no limit".to_owned(), |l| l.to_string());
@@ -1203,7 +1224,7 @@ pub(crate) fn render_keys_reload(v: &Value) -> String {
             restart.join(", ")
         ));
     }
-    out
+    withdrawn + &out
 }
 
 /// The answer of `POST /admin/tls/reload` (`attenuo admin tls reload`): the SHA-256 of the
@@ -1250,6 +1271,19 @@ fn render_one_certificate(v: &Value, prefix: &str) -> String {
 /// would apply (`restart_warnings`). Empty when there are none.
 /// The stderr lines of `attenuo admin key reload`, in both modes: one `warning:` line for
 /// what stays keyed by the startup key (`kept_until_restart`), then the answer's `warnings`.
+/// Why the reload that came after a withdrawal of the delegated token keys was refused; `None`
+/// when it was made. The answer is a 200 then, since the withdrawal was made.
+pub(crate) fn keys_reload_refused(v: &Value) -> Option<String> {
+    let refused = v.get("refused")?;
+    let part = |key: &str| escape_controls(refused[key].as_str().unwrap_or("-"));
+    Some(format!(
+        "the delegated token keys were withdrawn, and the keys reload after it was refused \
+         ({}): {}",
+        part("error"),
+        part("detail")
+    ))
+}
+
 pub(crate) fn keys_reload_warnings(v: &Value) -> String {
     let kept: Vec<String> = v["kept_until_restart"]
         .as_array()
@@ -1258,6 +1292,20 @@ pub(crate) fn keys_reload_warnings(v: &Value) -> String {
         .filter_map(|s| s.as_str().map(escape_controls))
         .collect();
     let mut out = String::new();
+    if let Some(withdrawal) = v.get("withdrawal") {
+        if withdrawal["read_failed"] == true {
+            out.push_str(
+                "warning: a row of the delegated token keys could not be read; it was withdrawn \
+                 too\n",
+            );
+        }
+        if withdrawal["audit_id"].is_null() {
+            out.push_str(
+                "warning: the withdrawal has no audit record, which could not be written; the \
+                 server's log has it\n",
+            );
+        }
+    }
     if !kept.is_empty() {
         out.push_str(&format!(
             "warning: still keyed by the startup key (restart to re-key): {}\n",
@@ -2244,6 +2292,47 @@ would revoke 1 lease(s) if revoked now
             r" --x 'it'\''s a b'"
         );
         assert_eq!(repeat_flags(&[("--x", Some(String::new()))]), " --x ''");
+    }
+
+    #[test]
+    fn a_withdrawal_is_told_from_the_reload_after_it() {
+        let mut answer = json!({
+            "signing_kid": "k", "previous_signing_kid": "k", "changed": false,
+            "verifying_kids": ["k"], "added": [], "removed": [], "audit_signing_kid": "k",
+            "kept_until_restart": [], "restart_needed": [], "warnings": [], "audit_id": "x",
+            "token_signing_kid": "new",
+            "withdrawal": {
+                "withdrawn": ["one", "two\u{1b}"], "in_force": ["one"], "read_failed": false,
+                "audit_id": "y",
+            },
+        });
+        let reloaded = "signing key: k (unchanged)\n\
+                        verifying keys: 1 in force, 0 added, 0 removed\n\
+                        audit checkpoints signed by: k\n";
+        let withdrawn = "delegated token keys withdrawn: 2\n  withdrawn one\n  \
+                         withdrawn two\\u{1b}\n";
+        assert_eq!(
+            super::render_keys_reload(&answer),
+            format!("{withdrawn}{reloaded}tokens signed by: new\n")
+        );
+        assert_eq!(super::keys_reload_refused(&answer), None);
+        assert_eq!(super::keys_reload_warnings(&answer), "");
+
+        answer["token_signing_kid"] = serde_json::Value::Null;
+        answer["withdrawal"]["read_failed"] = json!(true);
+        answer["withdrawal"]["audit_id"] = serde_json::Value::Null;
+        answer["refused"] = json!({"error": "keys_signer_failed", "detail": "away\u{7}"});
+        let out = super::render_keys_reload(&answer);
+        assert!(out.contains("tokens signed by: no key yet"), "{out}");
+        let refused = super::keys_reload_refused(&answer).unwrap();
+        assert!(
+            refused.contains("were withdrawn")
+                && refused.contains("(keys_signer_failed): away\\u{7}"),
+            "{refused}"
+        );
+        let warnings = super::keys_reload_warnings(&answer);
+        assert_eq!(warnings.matches("warning: ").count(), 2, "{warnings}");
+        assert!(warnings.contains("could not be read") && warnings.contains("no audit record"));
     }
 
     #[test]

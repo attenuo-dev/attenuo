@@ -945,21 +945,31 @@ async fn run(cli: Cli) -> Result<Outcome> {
             allow_drop_current,
             allow_drop_audit_key,
             allow_mismatch,
+            withdraw_delegated_keys,
         })) => {
-            let body = json!({
+            let mut body = json!({
                 "allow_drop_current": allow_drop_current,
                 "allow_drop_audit_key": allow_drop_audit_key,
                 "allow_mismatch": allow_mismatch,
             });
+            // Only when asked for: a server of an older release refuses a member it does not
+            // know.
+            if withdraw_delegated_keys {
+                body["withdraw_delegated_keys"] = json!(true);
+            }
             let resp = client?.admin_post("/admin/keys/reload", &body).await?;
             if json {
                 print_json(&resp)?;
             } else {
                 out!("{}", render::render_keys_reload(&resp))?;
             }
-            // The reload happened: exit 0, with each warning on stderr, in both modes.
+            // Each warning on stderr, in both modes. The exit is 0 when the reload happened, and
+            // 1 when only the withdrawal before it did.
             err!("{}", render::keys_reload_warnings(&resp));
-            Ok(Outcome::Ok)
+            match render::keys_reload_refused(&resp) {
+                Some(refused) => anyhow::bail!("{refused}"),
+                None => Ok(Outcome::Ok),
+            }
         }
         Command::Admin(AdminCmd::Tls(AdminTlsCmd::Reload)) => {
             let resp = client?.admin_post("/admin/tls/reload", &json!({})).await?;

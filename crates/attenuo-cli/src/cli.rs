@@ -730,6 +730,12 @@ pub(crate) enum AdminKeyCmd {
         /// running config. Refused without it, as such a file may be another server's.
         #[arg(long)]
         allow_mismatch: bool,
+        /// First withdraw every delegated token key of the server, for one whose private half
+        /// somebody else may know: every token they signed stops verifying at once. It needs
+        /// neither the config file nor the key service, and stands when the reload after it is
+        /// refused; the exit status is then 1. No setting turns delegated keys on yet.
+        #[arg(long)]
+        withdraw_delegated_keys: bool,
     },
 }
 
