@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use cedar_policy::{PolicySet, Schema, SchemaFragment};
 use serde_json::Value;
 
+use crate::schema_size::{self, full};
 use crate::PolicyError;
 
 /// The most levels one policy may have. Policies written by hand have a few. Cedar's evaluator
@@ -75,23 +76,23 @@ pub(crate) fn load_message(e: &impl std::fmt::Display) -> String {
 }
 
 /// Parse a schema in Cedar's schema syntax, with at most [`MAX_SCHEMA_NESTING`] levels in each
-/// type. What is refused is refused before Cedar builds the types.
+/// type and of a bounded size ([`crate::schema_size`]). What is refused is refused before Cedar
+/// builds the types.
 pub(crate) fn parse_schema(text: &str) -> Result<Schema, String> {
     // A type may stand in the brackets of a namespace and of `appliesTo`, and an annotation has
     // its own. The levels of the types themselves are counted below.
     if text_levels(text) > MAX_SCHEMA_NESTING + 3 {
         return Err(schema_too_deep("a type"));
     }
+    schema_size::check_text(text)?;
     on_a_large_stack(|| {
         // The fragment keeps the names of types as names: nothing in it is deeper than the text.
         let (fragment, _warnings) =
             SchemaFragment::from_cedarschema_str(text).map_err(|e| e.to_string())?;
-        check_type_levels(
-            &fragment
-                .clone()
-                .to_json_value()
-                .map_err(|e| e.to_string())?,
-        )?;
+        let json = fragment.clone().to_json_value();
+        let json = json.map_err(|e| e.to_string())?;
+        check_type_levels(&json)?;
+        schema_size::check_groups(&json)?;
         Schema::from_schema_fragments([fragment]).map_err(|e| e.to_string())
     })
 }
@@ -171,10 +172,6 @@ fn check_type_levels(schema: &Value) -> Result<(), String> {
     // What uses types and has no name of its own here: entity types and actions.
     let mut users: Vec<(&str, Declared)> = Vec::new();
     let namespaces = schema.as_object().unwrap_or(&empty);
-    let full = |space: &str, name: &str| match space {
-        "" => name.to_string(),
-        _ => format!("{space}::{name}"),
-    };
     for (space, of) in namespaces {
         let part = |part: &str| of.get(part).and_then(Value::as_object).unwrap_or(&empty);
         for (name, v) in part("commonTypes") {

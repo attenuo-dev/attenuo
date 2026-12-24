@@ -271,6 +271,11 @@ pub use guard::{
 mod lint;
 mod nesting;
 pub use nesting::{MAX_NESTING, MAX_SCHEMA_NESTING};
+mod schema_size;
+pub use schema_size::{
+    MAX_ACTIONS, MAX_DECLARATION_ITEMS, MAX_ENTITY_TYPES, MAX_GROUP_PAIRS, MAX_NAMESPACE_BYTES,
+    MAX_NAMESPACE_WORDS, MAX_NAME_BYTES, MAX_SCHEMA_PARTS,
+};
 mod request;
 pub use request::ATTENUO_TENANT;
 mod schema;
@@ -787,14 +792,17 @@ impl PolicyEngineBuilder {
     ///
     /// # Errors
     ///
-    /// [`PolicyError::Schema`] when the generated schema text does not parse, or, for a replaced
+    /// [`PolicyError::Schema`] when the generated schema text does not parse, is larger than a
+    /// schema may be ([`MAX_SCHEMA_PARTS`] and the limits next to it) or has more than
+    /// [`MAX_SCHEMA_NESTING`] levels in a type, or, for a replaced
     /// base schema, when it lacks one of the four entity types or one of their required
     /// attributes or parent relations; the message starts `custom base schema:` in that case.
     pub fn check_schema(&self) -> Result<(), PolicyError> {
-        self.parse_schema().map(|_| ())
+        self.parse_schema().map(drop)
     }
 
-    fn parse_schema(&self) -> Result<Schema, PolicyError> {
+    /// The schema, and its text.
+    fn parse_schema(&self) -> Result<(Schema, String), PolicyError> {
         // User attributes reach Cedar without the catalog's typed conversion, so a declared
         // decimal would be a `Long` for a whole value and fail every `.lessThan()`.
         if let Some((name, _)) = self.user_attrs.iter().find(|(_, t)| t.contains_decimal()) {
@@ -819,11 +827,15 @@ impl PolicyEngineBuilder {
                 )));
             }
         }
-        let schema = nesting::parse_schema(&self.schema_text()).map_err(what)?;
+        // Before the text is made, which has each tool with all its inputs.
+        schema_size::check_actions(self.catalog.action_count(self.legacy_bare_actions))
+            .map_err(what)?;
+        let text = self.schema_text();
+        let schema = nesting::parse_schema(&text).map_err(what)?;
         if custom {
             schema::check_required_shape(&schema).map_err(what)?;
         }
-        Ok(schema)
+        Ok((schema, text))
     }
 
     /// Validate the catalog and the schema, read and concatenate the policy sources in the order
@@ -840,8 +852,7 @@ impl PolicyEngineBuilder {
     /// `@obligation` the engine cannot honour.
     pub fn build(self) -> Result<PolicyEngine, PolicyError> {
         self.catalog.validate().map_err(PolicyError::Catalog)?;
-        let schema_text = self.schema_text();
-        let schema = self.parse_schema()?;
+        let (schema, schema_text) = self.parse_schema()?;
         let mut text = String::new();
         for src in &self.policy_sources {
             match src {
