@@ -231,8 +231,8 @@ pub struct ClusterCounters {
     pub clock_skew_micros: std::sync::atomic::AtomicI64,
     /// Whether [`clock_skew_micros`](Self::clock_skew_micros) holds a measure.
     pub clock_skew_known: std::sync::atomic::AtomicBool,
-    /// Key ceilings the leader wanted to store and found another row for (a planted row, or a
-    /// lower ceiling stored before).
+    /// Key ceilings the leader wanted to store and found a lower row for (the ceiling of an
+    /// earlier drop), or found capped at the audit head.
     pub key_ceiling_conflicts: AtomicU64,
     /// Checkpoints in the sink for a registered tenant whose chain the database does not hold
     /// and whose keys the node does not have, passed unjudged because no rollback reference

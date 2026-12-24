@@ -2003,8 +2003,8 @@ impl AuditLog for PostgresAudit {
             .filter(|kid| !plan.keys.contains_key(*kid))
             .collect();
         // A key that signed no such row but the newest delivery that counts of a tenant's chain
-        // or of the platform chain keeps a ceiling too, of 0: no entry of the log has that seq,
-        // so it vouches for no row of the default chain, and its time says up to when the key
+        // or of the platform chain keeps a ceiling too, 0 unless it has one: no entry of the log
+        // has that seq, so it vouches for no row of the default chain, and its time says up to when the key
         // vouches for the deliveries of the other chains.
         let mut kept: BTreeSet<String> = left_out
             .iter()

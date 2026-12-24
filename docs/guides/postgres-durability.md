@@ -63,12 +63,14 @@ Each delivery of the sink is also kept in the database (`checkpoint_deliveries`)
 
 **After an issuer key was dropped** by a keys reload (`--allow-drop-audit-key`), older deliveries it signed still count. On the default chain these are the ones up to the last entry that the key vouches for, whenever they were recorded. On the chain of a tenant and on the platform chain they are the ones the database recorded before it recorded the drop. A key that is listed again counts for everything it signed. When it is dropped again, the time of its first drop applies again, also when the first drop was undone by listing the key again, as long as the node still knows the key that signed the record of that drop. Only a reload records a drop: a node that restarts with a keys file without the key records nothing, and then none of the key's deliveries counts. The key in force at a drop signs its record. So take that key out by a reload too when its time comes, never by a restart: a node that does not know it cannot check the record, and then no delivery of the key dropped first counts on the chain of a tenant or on the platform chain.
 
-**A key that is dropped a second time** can lose what it signed on the default chain after its first drop. Each drop stores a ceiling, the last entry that the key vouches for, once for each pair of dropped key and signing key.
+### A key that is dropped a second time
 
-- The first ceiling holds while the key that signed it is listed at the second drop. What the dropped key signed above it does not verify any more.
-- When both drops happen under the same signing key, the first ceiling is the only one, also when it is 0 because the key had signed nothing on that chain. Then it holds after a restart or a takeover.
+Such a key can lose what it signed on the default chain after its first drop. Each drop stores a ceiling, the last entry that the key vouches for, once for each pair of dropped key and signing key.
 
-While the newest prune anchor is among what does not verify, every prune is refused. The log warns at the second drop, with the key and both entries. So list such a key for as long as what it signed must verify, or make the second drop under a new signing key and leave out the signer of the first.
+- A first ceiling above 0 holds while the key that signed it is listed at the second drop. What the dropped key signed above it does not verify any more. The log warns: `the keys file leaves out an audit key that was dropped before`.
+- The ceiling is 0 when the chain held no row the key had signed. A first ceiling of 0 holds only when both drops happen under the same signing key, and then only after a restart or a takeover. `cluster_key_ceiling_conflicts_total` counts that ([high availability](high-availability.md)).
+
+While the newest prune anchor is among what does not verify, every prune is refused. If nobody else can have the key, list it for as long as what it signed must verify. Or make the second drop under a new signing key and leave out the signer of the first one, and do not list that signer again while what the dropped key signed must verify. **Never list a key again that someone else may have.**
 
 ### When no delivery of a chain counts
 
@@ -76,7 +78,7 @@ The log says `the chain has delivery rows and none counts, so no delivery to the
 
 - The keys file does not list the key that signed the rows, and no drop of it was recorded.
 - The rows were recorded after their key was dropped, or inserted outside attenuo.
-- The earliest record of the key's drop names a signer the node does not know. The log says that too, with both keys: `a stored ceiling of a dropped audit key names a signer this node does not know`. Either that signer was taken out by a restart, or by a reload when the store had no chain but the default one, or the row was inserted outside attenuo. If the signer was never a key of this deployment, treat the database credential as leaked. If it was, and nobody else can have it, list the signer again in `previous_key_paths`: that tells the time of the drop again. To list the dropped key again helps only for as long as it is listed.
+- The earliest record of the key's drop names a signer the node does not know. The log says that too, with both keys: `a stored ceiling of a dropped audit key names a signer this node does not know`. Either that signer was taken out by a restart, or by a reload that found nothing that needed it, or the row was inserted outside attenuo. If the signer was never a key of this deployment, treat the database credential as leaked. If it was, and nobody else can have it, list the signer again in `previous_key_paths`: that tells the time of the drop again. It also brings back the ceiling that signer stored for the default chain ([a key that is dropped a second time](#a-key-that-is-dropped-a-second-time)). To list the dropped key again helps only for as long as it is listed.
 - The table `audit_key_ceilings` holds 4,096 rows or more for the default chain, so the drops cannot be read. The log says that too.
 
 The next delivery of that chain ends it. Until then a prune that waits for the sink waits, and the rollback check compares the chain with what the sink answers and not with a recorded delivery. When the sink gives no answer and no reference is required, nothing is compared.

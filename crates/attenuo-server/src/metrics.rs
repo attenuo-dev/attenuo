@@ -2556,7 +2556,7 @@ impl Metrics {
         header_lines(
             out,
             "cluster_key_ceiling_conflicts_total",
-            "Ceilings of dropped audit keys this leader stored and found another row for, or \
+            "Ceilings of dropped audit keys this leader stored and found a lower row for, or \
              found capped at the audit head (Postgres): readers then trust the key less or not \
              at all. Always 0 on SQLite.",
             "counter",
