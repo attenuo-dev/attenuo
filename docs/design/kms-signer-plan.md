@@ -311,6 +311,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
   | A read that was not run is not counted as late | `key_reads_that_tenants_admins_left_hanging_refuse_no_takeover`, `first_key_reads_that_hang_are_bounded_and_refuse_no_takeover`, `a_takeover_reads_the_keys_that_hung_before_last` |
   | A claim that was not read is taken as none | `key_reads_that_tenants_admins_left_hanging_refuse_no_takeover` |
   | The failed build of a tenant past the bound of its four reads does not say what clears it | `the_log_says_why_a_tenant_whose_reads_never_ended_is_not_built`, `unended_reads_for_the_routes_of_one_tenant_are_few` |
+  | The reads for the routes of a tenant count with those of a tenant whose name begins with its own | `unended_reads_of_a_longer_name_refuse_none_of_a_shorter_one` |
   | The reads for one tenant's routes have no bound over the tenants reloads | `unended_reads_for_the_routes_of_one_tenant_are_few`, `a_tenant_whose_files_hang_takes_no_route_from_another_over_many_reloads` |
   | The reads for all the tenants' routes have no bound together | `unended_reads_for_the_routes_of_all_the_tenants_are_bounded` |
   | A read on a thread of its own is marked as ended after its result is sent, or not when it panics | `reads_that_ended_refuse_none_after_them` |

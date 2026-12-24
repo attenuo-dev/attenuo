@@ -545,11 +545,28 @@ mod tests {
             assert!(more.starts_with("4 earlier reads have not ended"), "{more}");
             assert!(more.ends_with("one ends or the server restarts"), "{more}");
         }
-        // Another tenant's do not count, also one whose name begins the same.
-        for other in ["ab", "b"] {
-            let what = for_routes(other, at(3));
-            assert_eq!(reads.within(&what, READ_LIMIT, async { 1 }).await, Ok(1));
+        // Another tenant's do not count.
+        let what = for_routes("b", at(3));
+        assert_eq!(reads.within(&what, READ_LIMIT, async { 1 }).await, Ok(1));
+    }
+
+    /// The reads that hang of a tenant do not count for one whose name its own begins with.
+    #[tokio::test(start_paused = true)]
+    async fn unended_reads_of_a_longer_name_refuse_none_of_a_shorter_one() {
+        let reads = ReloadReads::default();
+        let at = |s| Some(time::OffsetDateTime::from_unix_timestamp(s).unwrap());
+        for i in 0..MAX_UNENDED_FOR_ROUTES {
+            let reload = i64::try_from(i / MAX_UNENDED_OF_TENANT).unwrap();
+            let what = for_routes("ab", at(reload));
+            let read = reads.within(&what, READ_LIMIT, std::future::pending::<()>());
+            assert_eq!(read.await.unwrap_err(), "not done within 10 s");
         }
+        let ask = async |name| {
+            let what = for_routes(name, at(9));
+            reads.within(&what, READ_LIMIT, async { 1 }).await
+        };
+        assert!(ask("ab").await.is_err());
+        assert_eq!(ask("a").await, Ok(1));
     }
 
     /// The reads for the routes have a bound together, that no other kind counts in.
