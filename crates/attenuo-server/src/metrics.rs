@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use attenuo_audit::Unopened;
 use attenuo_audit::{AppendStats, SignerStats, WalStats};
 use attenuo_core::{LimitKind, OutputLabel};
 use attenuo_proxy::guard::STREAM_END_TOOL;
@@ -23,7 +24,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 
-use crate::audit_export::wire::Unopened;
 use crate::user_exchange::{CountOutcomes, Outcome};
 
 /// Upper bounds (seconds) of the `authorize_duration_seconds` buckets.

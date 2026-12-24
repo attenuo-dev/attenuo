@@ -48,7 +48,7 @@ use crate::log::ENTRY_HASH_VERSION;
 
 /// The schema version this build writes and reads: the number of the last migration in the
 /// crate's list. A file above it is refused ([`AuditError::SchemaTooNew`]).
-pub const SCHEMA_VERSION: u32 = 24;
+pub const SCHEMA_VERSION: u32 = 25;
 
 /// One step of the schema: from version `version - 1` to `version`.
 pub(crate) struct Migration {
@@ -278,6 +278,12 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
                       (`tenant_audit_admin_idx`), as on Postgres, whose step also indexes the \
                       deliveries of a chain (SQLite keeps no such table); no row is written",
         apply: v24_admin_index,
+    },
+    Migration {
+        version: 25,
+        description: "nothing: on Postgres the step adds the entries of the digests in force of \
+                      a cluster, which SQLite does not record",
+        apply: |_| Ok(()),
     },
 ];
 

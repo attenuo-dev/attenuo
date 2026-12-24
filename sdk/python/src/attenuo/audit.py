@@ -45,7 +45,9 @@ a tenant's chain or of the platform chain has one of format ``attenuo-audit-expo
 ``chain`` member names the chain and its form. An export of any chain whose range holds a sealed
 entry has one of format ``attenuo-audit-export-v4``, with a ``chain`` member when the chain is not
 the default one; no released server writes it yet. Say which chain you expect with ``tenant`` or
-``platform``: a file of another chain raises :class:`ExportError`::
+``platform``: a file of another chain raises :class:`ExportError`. So does an opened copy of a log
+(``attenuo audit export --open``, format ``attenuo-audit-opened-v1``), which is a copy to read and
+no evidence::
 
     report = verify_export("acme.jsonl", checkpoint_public_keys=jwks, tenant="acme")
     assert report.ok, report
@@ -153,6 +155,8 @@ EXPORT_FORMAT_V3 = "attenuo-audit-export-v3"
 #: entry. It has a ``chain`` member when the chain is not the default one. No released server
 #: writes it yet.
 EXPORT_FORMAT_V4 = "attenuo-audit-export-v4"
+# The ``format`` of an opened copy (``attenuo audit export --open``), which is no export.
+_OPENED_FORMAT = "attenuo-audit-opened-v1"
 #: Value of a shipped checkpoint's ``format`` member.
 SHIPPED_FORMAT = "attenuo-shipped-checkpoint-v1"
 #: The tool of a prune's own audit record.
@@ -1689,6 +1693,17 @@ def _need(obj: dict[str, Any], where: str, **types: str) -> None:
             raise ExportError(f"{where}: `{name}` must be {want}")
 
 
+def _refuse_opened(header: Any) -> None:
+    """Refuse the header of an opened copy, before anything else is read of the file."""
+    if isinstance(header, dict) and header.get("format") == _OPENED_FORMAT:
+        raise ExportError(
+            f"this file is an opened copy of an audit log (`{_OPENED_FORMAT}`, written by "
+            "`attenuo audit export --open`): a copy to read, with its sealed records in the "
+            "clear. It is no evidence, so it cannot be verified, linked or imported. Take an "
+            "export without `--open`"
+        )
+
+
 def _parse(text: str) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     header: dict[str, Any] | None = None
     entries: list[dict[str, Any]] = []
@@ -1701,6 +1716,7 @@ def _parse(text: str) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[s
             whole = None
     if isinstance(whole, dict) and "type" not in whole:
         header = whole.get("header")
+        _refuse_opened(header)
         raw_entries = whole.get("entries", [])
         raw_cps = whole.get("checkpoints", [])
         if not isinstance(raw_entries, list) or not isinstance(raw_cps, list):
@@ -1723,6 +1739,7 @@ def _parse(text: str) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[s
             if kind == "header":
                 if header is not None:
                     raise ExportError(f"{where}: second header")
+                _refuse_opened(obj)
                 header = obj
             elif kind == "entry":
                 entries.append(_entry(obj, where))

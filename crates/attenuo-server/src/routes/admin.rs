@@ -12,7 +12,7 @@ use attenuo_audit::{
     EntryFilter, LeaseNode, LeaseRegistry, LeaseSelector, LeaseTree, Order, RecordedChanges,
     RunLimits, RunState, SelectorRevocation, SignedVerifyReport,
 };
-use attenuo_core::{AgentId, LeaseId, RecordKind};
+use attenuo_core::{AgentId, DecisionRecord, LeaseId, RecordKind};
 use axum::body::Bytes;
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -26,6 +26,7 @@ use time::OffsetDateTime;
 
 use super::extract::{param, Body, Path, Query};
 use super::page;
+use super::shown_entry;
 use super::{
     audit_admin, bearer_of, record_revocation, Slack, REASON_ADMIN_ACTION,
     REASON_ADMIN_ACTION_UNFINISHED,
@@ -33,6 +34,7 @@ use super::{
 use crate::error::{revocation_failed, ApiError};
 use crate::metrics::{AdminAuthFailure, RefundSource};
 use crate::notify::LeaseRevocation;
+use crate::opened::Opener;
 use crate::operators::{
     reaches, required_role, route_scope, AdminIdentity, AdminRole, AuthFailure,
 };
@@ -220,7 +222,10 @@ pub(crate) fn check_scope(
 /// an expired platform credential) answers the fixed `404 tenant_unknown` of a tenant that
 /// does not exist, so a caller with a token cannot tell from the answer whether the tenant
 /// exists (the response time is not made equal). A request with no token there answers 401,
-/// as anywhere; the tenant's own expired operator answers 401 with the expiry reason.
+/// as anywhere; the tenant's own expired operator answers 401 with the expiry reason. An
+/// operator of the tenant whose token is the identity provider's too is no credential here
+/// ([`crate::operators::CredentialsNow::authenticate`]): it answers as an unknown token does, and
+/// the log names the tenant and the operator.
 ///
 /// Failed sign-ins are counted, logged and limited per peer address (`extensions` holds the
 /// request's peer, [`crate::failed_auth::request_peer`]): a peer over `[limits]
@@ -261,6 +266,10 @@ pub(crate) fn authenticate_bearer(
         Ok(Some(token)) => creds.authenticate(token, now),
         _ => Err(AuthFailure::Unknown),
     };
+    let providers_operator = match (&identity, bearer_of(headers)) {
+        (Err(_), Ok(Some(token))) => creds.providers_operator(token).map(str::to_owned),
+        _ => None,
+    };
     let own_expired = match (&identity, bearer_of(headers)) {
         (Err(AuthFailure::Expired { .. }), Ok(Some(token))) => creds.is_tenants_expired(token, now),
         _ => false,
@@ -274,6 +283,14 @@ pub(crate) fn authenticate_bearer(
         };
         if let Some(refusal) = state.limits.admin_failed(&gate, counted, &peer, clock) {
             return Box::new(refusal.into_response());
+        }
+        if let (Some(operator), Some(tenant)) = (&providers_operator, routed) {
+            tracing::info!(
+                %tenant,
+                %operator,
+                "the token of a tenant's operator was refused: it is the identity provider's too \
+                 ([[admin_ui.scim.tokens]]); give the operator a token of its own"
+            );
         }
         if hide && !own_expired {
             return Box::new(crate::tenancy::routes::tenant_unknown().into_response());
@@ -947,8 +964,10 @@ pub struct RefundBody {
 ///
 /// 400 `invalid_request` when the body is not the expected JSON; 404 `not_found` or 410
 /// `charge_pruned` when the charge log has nothing for the decision, as above; 409
-/// `already_refunded` when it was refunded before; 500 `server_error` when the lease store or the
-/// audit lookup fails.
+/// `already_refunded` when it was refunded before; 503 `encryption_key_unavailable` when nothing
+/// can be said of the decision because its record is sealed and the key cannot be had now; 410
+/// `encryption_key_withdrawn` when that key was withdrawn; 500 `server_error` when that record
+/// does not open for another reason, or the lease store or the audit lookup fails.
 pub async fn refund_budget(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
@@ -963,26 +982,34 @@ pub async fn refund_budget(
     let now = state.now();
     tenant
         .blocking(&state, move |state, tenant| {
-            // Why there is no charge is in the audit log; the rest is the central mapping
-            // (409 `already_refunded` included).
-            let refused = |id: &str, e: AuditError| match e {
-                AuditError::UnknownCharge(_) => no_charge_refusal(tenant, id),
-                other => ApiError::from(other),
-            };
             // The refund and its record commit together (one transaction on Postgres).
             let unit = tenant.stores.recorded.begin_change();
-            let (decision_id, refunded) = match unit.refund(&decision_id, now) {
-                Ok(n) => (decision_id, n),
-                // The follow-up `deny` of a call stopped after its allow (ADR-0037 section
-                // 11) charged nothing: refund the allow it names. Only a decision with no
-                // charge can be one, so no other refusal reads the audit log here.
-                Err(AuditError::UnknownCharge(_)) => match stopped_allow(tenant, &decision_id) {
-                    Some(allow) => match unit.refund(&allow, now) {
-                        Ok(n) => (allow, n),
-                        Err(e) => return Err(refused(&allow, e)),
-                    },
-                    None => return Err(no_charge_refusal(tenant, &decision_id)),
-                },
+            let (unit, decision_id, refunded) = match unit.refund(&decision_id, now) {
+                Ok(n) => (unit, decision_id, n),
+                // Why there is no charge is in the audit log; the rest is the central mapping
+                // (409 `already_refunded` included).
+                Err(AuditError::UnknownCharge(_)) => {
+                    // The record can be sealed, and its key is then asked for: the unit ends
+                    // first, whatever the store still holds for it. It changed nothing.
+                    drop(unit);
+                    let record = refunded_record(tenant, &decision_id)?;
+                    // The follow-up `deny` of a call stopped after its allow (ADR-0037 section
+                    // 11) charged nothing: refund the allow it names. Only a decision with no
+                    // charge can be one, so no other refusal reads the audit log here.
+                    let Some(allow) = record.as_ref().and_then(stopped_allow) else {
+                        return Err(no_charge_refusal(tenant, &decision_id, record));
+                    };
+                    let unit = tenant.stores.recorded.begin_change();
+                    match unit.refund(&allow, now) {
+                        Ok(n) => (unit, allow, n),
+                        Err(AuditError::UnknownCharge(_)) => {
+                            drop(unit);
+                            let record = refunded_record(tenant, &allow)?;
+                            return Err(no_charge_refusal(tenant, &allow, record));
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
                 Err(e) => return Err(e.into()),
             };
             let audit_id = record_refund(
@@ -1060,20 +1087,39 @@ fn record_refund(
     }
 }
 
-/// The allow that the record `id` stopped, when `id` is the follow-up `deny` the lease
-/// re-check after the append writes for a call stopped after its allow (ADR-0037 section
-/// 11): a `decision` record whose `decision_id` names the allow. `None` for any other id,
-/// and when the audit log cannot be read.
-fn stopped_allow(tenant: &TenantState, id: &str) -> Option<String> {
-    let id = uuid::Uuid::parse_str(id).ok()?;
-    // A failed read is not this refund's answer: the refusal that follows reads the log again
-    // and says so.
-    let entry = tenant
-        .stores
-        .audit
+/// The audit record of the decision `id`, which has no entry in the charge log: `None` when no
+/// record has the id, or it is no UUID. The record of a decision is opened when it is sealed
+/// (ADR-0040): what it charged, and the allow it stopped, are not in its clear header. Of any
+/// other kind the header is enough, since only a decision charges.
+///
+/// A key service may be asked, so the caller holds no unit of the store.
+///
+/// # Errors
+///
+/// A sealed decision whose key cannot be used says nothing of a charge, so the refund has no
+/// answer: 503 `encryption_key_unavailable`, 410 `encryption_key_withdrawn` when the key was
+/// withdrawn, or 500 when the record does not open. 500 when the log cannot be read.
+fn refunded_record(tenant: &TenantState, id: &str) -> Result<Option<DecisionRecord>, ApiError> {
+    // Records store the hyphenated lower-case form.
+    let Ok(id) = uuid::Uuid::parse_str(id) else {
+        return Ok(None);
+    };
+    let audit = &*tenant.stores.audit;
+    let entry = audit
         .entry_by_record_id(&id.to_string())
-        .ok()??;
-    let record = entry.record;
+        .map_err(ApiError::internal)?;
+    match entry {
+        Some(e) if e.record.kind == RecordKind::Decision => {
+            Ok(Some(Opener::new(audit).record(&e)?))
+        }
+        other => Ok(other.map(|e| e.record)),
+    }
+}
+
+/// The allow that `record` stopped, when it is the follow-up `deny` the lease re-check after the
+/// append writes for a call stopped after its allow (ADR-0037 section 11): a `decision` record
+/// whose `decision_id` names the allow. `None` for any other record.
+fn stopped_allow(record: &DecisionRecord) -> Option<String> {
     (record.kind == RecordKind::Decision && record.decision == Decision::Deny)
         .then_some(record.decision_id)
         .flatten()
@@ -1081,7 +1127,7 @@ fn stopped_allow(tenant: &TenantState, id: &str) -> Option<String> {
 }
 
 /// The refusal of a refund whose decision has no entry in the charge log, told apart by the
-/// decision's audit record, which outlives the charge log:
+/// decision's audit `record` ([`refunded_record`]), which outlives the charge log:
 ///
 /// - the record carries `budget.charged` (the allowed call charged run-limit counters): the
 ///   entry can only have gone by run-state pruning, so 410 `charge_pruned`;
@@ -1095,15 +1141,11 @@ fn stopped_allow(tenant: &TenantState, id: &str) -> Option<String> {
 ///   prune boundary when the audit log was pruned (`[audit.retention]`).
 ///
 /// Reads only; nothing is audited for the refusal. A failed audit read is a 500.
-fn no_charge_refusal(tenant: &TenantState, decision_id: &str) -> ApiError {
-    let record = match uuid::Uuid::parse_str(decision_id) {
-        // Records store the hyphenated lower-case form.
-        Ok(id) => match tenant.stores.audit.entry_by_record_id(&id.to_string()) {
-            Ok(entry) => entry.map(|e| e.record),
-            Err(e) => return ApiError::internal(e),
-        },
-        Err(_) => None,
-    };
+fn no_charge_refusal(
+    tenant: &TenantState,
+    decision_id: &str,
+    record: Option<DecisionRecord>,
+) -> ApiError {
     let Some(record) = record else {
         return match tenant.stores.audit.newest_anchor() {
             Ok(Some(a)) => ApiError::not_found(format!(
@@ -1269,7 +1311,11 @@ impl SealedParts {
 /// all the same, since it is how an operator sees what is revoked: `keys_unavailable` is then
 /// `true` (the member is absent otherwise), a sealed reason is
 /// [`REASON_KEY_UNAVAILABLE`](attenuo_audit::value_seal::REASON_KEY_UNAVAILABLE), and a
-/// `subject`, a `budget` and `user_windows` may be null although there is one.
+/// `subject`, an `agent`, a `budget` and `user_windows` may be null although there is one.
+///
+/// An issuance record whose own key was withdrawn, or that does not open, leaves only its hop's
+/// `agent` null. `agents_unopened` then lists it as `{lease_id, unopened}`, with `unopened` as in
+/// an opened copy: `key_withdrawn` or `not_opened`. The member is absent when there is none.
 ///
 /// # Errors
 ///
@@ -1330,6 +1376,41 @@ pub async fn lease_tree(
                     Ok((&n.id, budget.unwrap_or_default()))
                 })
                 .collect::<Result<_, AuditError>>()?;
+            let engine = tenant.pipeline.policy_snapshot();
+            let user_windows = sealed
+                .read(|| {
+                    run_user_windows(
+                        tenant.stores.leases.as_ref(),
+                        engine.user_window_kinds(),
+                        &root,
+                        now,
+                        MAX_TREE_WINDOWS,
+                    )
+                })?
+                .unwrap_or_default();
+            // The clear header of a sealed record has the lease and the time. Its agents are
+            // tags there, so the record is opened for them. One that does not open leaves out
+            // its own agent only: the tree says what a revocation reaches.
+            let mut opener = Opener::new(&*tenant.stores.audit);
+            let mut agents: BTreeMap<&LeaseId, AgentId> = BTreeMap::new();
+            let mut agents_unopened: Vec<Value> = Vec::new();
+            for (lease, e) in &issued {
+                match sealed.read(|| opener.open(e))? {
+                    Some(Ok(mut record)) => agents.extend(record.agents.pop().map(|a| (lease, a))),
+                    Some(Err(why)) => {
+                        agents_unopened.push(json!({"lease_id": lease, "unopened": why.as_str()}));
+                    }
+                    None => {}
+                }
+            }
+            if let Some(first) = agents_unopened.first() {
+                tracing::warn!(
+                    leases = agents_unopened.len(),
+                    %first,
+                    "a lease tree is shown without agents: the records that issued the leases \
+                     do not open"
+                );
+            }
             let node = |n: &LeaseNode| {
                 let issuance = issued.get(&n.id);
                 let held = tenant.pipeline.quarantine().lease_held(&n.id, now);
@@ -1344,23 +1425,11 @@ pub async fn lease_tree(
                     "revoke_reason": n.row.revoke_reason,
                     "active": n.row.is_active(now) && !held,
                     "held": held,
-                    "agent": issuance.and_then(|e| e.record.agents.last()),
+                    "agent": agents.get(&n.id),
                     "issued_at": issuance.map(|e| fmt(e.record.at)),
                     "issued_seq": issuance.map(|e| e.seq),
                 })
             };
-            let engine = tenant.pipeline.policy_snapshot();
-            let user_windows = sealed
-                .read(|| {
-                    run_user_windows(
-                        tenant.stores.leases.as_ref(),
-                        engine.user_window_kinds(),
-                        &root,
-                        now,
-                        MAX_TREE_WINDOWS,
-                    )
-                })?
-                .unwrap_or_default();
             let mut answer = json!({
                 "root": root,
                 "ancestors": tree.ancestors.iter().map(node).collect::<Vec<_>>(),
@@ -1371,6 +1440,9 @@ pub async fn lease_tree(
             });
             if sealed.keys_unavailable {
                 answer["keys_unavailable"] = json!(true);
+            }
+            if !agents_unopened.is_empty() {
+                answer["agents_unopened"] = json!(agents_unopened);
             }
             Ok(Json(answer))
         })
@@ -1997,26 +2069,49 @@ fn entry_view(state: &AppState, view: &ChainView, entry: AuditEntry) -> Result<V
         lease_states.push(state_of);
     }
     let covered = view.audit.checkpoint_covering(entry.seq)?;
-    let reloaded = view
-        .audit
-        .first_entry_after(
-            entry.seq,
-            RecordKind::Admin,
-            POLICY_RELOAD_TOOL,
-            &Decision::Allow,
-        )?
-        .map(|e| e.seq);
-    Ok(json!({
-        "entry": entry,
+    let mut shown = shown_entry::shown_entries(&*view.audit, std::slice::from_ref(&entry))?;
+    let mut answer = json!({
+        "entry": shown.entries.pop(),
         "lease_states": lease_states,
         "covered_by_checkpoint": covered,
-        "policy_reloaded_after": reloaded,
-    }))
+    });
+    // Left out, not null, when nobody can say: null says that there was no reload.
+    if let Some(reloaded) = policy_reloaded_after(view, entry.seq, shown.keys_unavailable)? {
+        answer["policy_reloaded_after"] = json!(reloaded);
+    }
+    Ok(answer)
+}
+
+/// The seq of the first successful policy reload after `seq` (`None` when there was none), or
+/// `None` when that cannot be answered for want of a key: a sealed record is found by the tag of
+/// its tool, which only the index key gives. With `keys_unavailable` no key is asked for again.
+fn policy_reloaded_after(
+    view: &ChainView,
+    seq: u64,
+    keys_unavailable: bool,
+) -> Result<Option<Option<u64>>, AuditError> {
+    if keys_unavailable {
+        return Ok(None);
+    }
+    // A log with no keys looks at its clear records only, and would miss a sealed one.
+    if !view.audit.seals_records() && view.audit.holds_sealed(seq, u64::MAX)? {
+        return Ok(None);
+    }
+    let reload =
+        view.audit
+            .first_entry_after(seq, RecordKind::Admin, POLICY_RELOAD_TOOL, &Decision::Allow);
+    match reload {
+        Ok(found) => Ok(Some(found.map(|e| e.seq))),
+        Err(AuditError::Sealing { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// `GET /admin/audit/entries/{seq}`: one entry and its context, as
 /// `{entry, lease_states, covered_by_checkpoint, policy_reloaded_after}`.
 ///
+/// - `entry`: as `routes::shown_entry` shows it. A sealed entry is opened, and its member `content` says
+///   so, or why it is not; `record` is then its clear header alone.
 /// - `lease_states`: one object per lease in the record's chain, root first, as the lease
 ///   registry sees it now: `{lease_id, known, active, parent, expires_at, revoked_at,
 ///   revoke_reason}`. A lease the registry does not hold is `known: false, active: false`.
@@ -2026,7 +2121,8 @@ fn entry_view(state: &AppState, view: &ChainView, entry: AuditEntry) -> Result<V
 ///   `GET /admin/audit/verify` checks the signatures.
 /// - `policy_reloaded_after`: the seq of the first successful policy reload recorded after
 ///   the entry, or null. When set, the policy in force now may not be the one that made the
-///   decision.
+///   decision. Left out when the log holds sealed records and a key to search them cannot be
+///   used.
 ///
 /// # Errors
 ///
@@ -2217,6 +2313,58 @@ pub struct ExportQuery {
     pub tool: Option<String>,
     /// Only records with this decision (`allow` or `deny`).
     pub decision: Option<String>,
+    /// `true`: an opened copy, with the records of sealed entries in the clear
+    /// (`routes::opened_export`).
+    pub open: Option<bool>,
+}
+
+/// What an export holds: the seqs `from..=to`, and of those the entries `filter` keeps.
+#[derive(Clone)]
+pub(super) struct ExportRange {
+    pub(super) from: u64,
+    pub(super) to: u64,
+    filter: attenuo_audit::RecordFilter,
+    /// Where the log was pruned through as the export began.
+    floor: Option<u64>,
+}
+
+impl ExportRange {
+    /// The next entries from `next` on, at most [`EXPORT_PAGE`] of them, in one short read; none
+    /// when there is no more.
+    ///
+    /// # Errors
+    ///
+    /// Why the export cannot go on: a fault of the store, or a prune that committed during the
+    /// export and hides the rows it covers. The body then ends with an error rather than ship a
+    /// file with a gap.
+    pub(super) async fn page(
+        &self,
+        state: &Arc<AppState>,
+        view: &ChainView,
+        next: u64,
+    ) -> Result<Vec<AuditEntry>, String> {
+        let want = usize::try_from(self.to - next + 1)
+            .unwrap_or(EXPORT_PAGE)
+            .min(EXPORT_PAGE);
+        let (to, filter) = (self.to, self.filter.clone());
+        let (mut entries, pruned) = view
+            .blocking(state, move |_, view| {
+                let entries = view.audit.range_filtered(next, to, &filter, want)?;
+                Ok::<_, AuditError>((entries, view.audit.pruned_through()?))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(b) = pruned.filter(|b| *b >= next && Some(*b) != self.floor) {
+            let why = format!(
+                "the log was pruned through seq {b} during the export; export again from seq {}",
+                b + 1
+            );
+            tracing::warn!("audit export ended early: {why}");
+            return Err(why);
+        }
+        entries.retain(|e| e.seq <= to);
+        Ok(entries)
+    }
 }
 
 /// Where a streaming export is.
@@ -2239,9 +2387,15 @@ enum ExportPhase {
 /// carries a `filter` member and the file cannot be verified (its chain has gaps); verify an
 /// unfiltered export.
 ///
+/// `open=true` gives an opened copy instead (`attenuo_audit::OPENED_FORMAT`): the records of
+/// sealed entries in the clear, no checkpoint and no anchor, and a last line that counts the
+/// entries. No verifier and no import takes it. See `routes::opened_export`.
+///
 /// # Errors
 ///
-/// 400 `invalid_request` when `from` is 0, `to` is smaller than `from`, a filter does not parse (as
+/// 400 `invalid_request` when `open` is neither `true` nor `false`, or is `true` on a chain with
+/// no keys; 503 `overloaded` when as many opened copies are being written as may be at once; 400
+/// `invalid_request` too when `from` is 0, `to` is smaller than `from`, a filter does not parse (as
 /// for `GET /admin/audit`) or `kind` names more than one kind; 410 `audit_pruned` when `from` or
 /// `to` is at or below the boundary of a prune; and 500 `server_error` when the head
 /// cannot be read. A read failure once the stream has started ends the stream with an error
@@ -2274,6 +2428,13 @@ pub(crate) async fn audit_export_in(
             "`from` must be at least 1",
         ));
     }
+    let copy = if q.open == Some(true) {
+        super::opened_export::refuse_without_keys(&tenant)?;
+        let of = tenant.tenant().map(|t| t.id());
+        Some(state.limits.start_opened_copy(of)?)
+    } else {
+        None
+    };
     let (head, anchor, chain) = tenant
         .blocking(&state, move |_, tenant| {
             Ok::<_, AuditError>((
@@ -2332,6 +2493,17 @@ pub(crate) async fn audit_export_in(
         decision: parsed.decision,
     };
     let exported_at = state.now().format(&Rfc3339).map_err(ApiError::internal)?;
+    let range = ExportRange {
+        from,
+        to,
+        filter: filter.clone(),
+        floor: header_anchor_floor,
+    };
+    if let Some(place) = copy {
+        let header = attenuo_audit::OpenedHeader::new(&chain, from, to, exported_at, filter);
+        let body = super::opened_export::body(state, tenant, range, header.line(), place);
+        return Ok(ndjson(body));
+    }
     // From the first retained seq, the header carries the anchor that seq continues from.
     let header_anchor = anchor.filter(|a| from == a.through_seq + 1);
     // The format goes by the stored rows of the range, whatever the filter leaves of them. The
@@ -2341,16 +2513,15 @@ pub(crate) async fn audit_export_in(
         .await?;
     let header = attenuo_audit::ExportHeader::new_in(&chain, from, to, exported_at)
         .with_sealed(sealed)
-        .with_filter(filter.clone())
+        .with_filter(filter)
         .with_anchor(header_anchor);
     let line = attenuo_audit::header_line(&header);
 
-    let floor = header_anchor_floor;
     let first = stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(line)) });
     let rest = stream::unfold(
         (state, ExportPhase::Entries { next: from }),
         move |(state, phase)| {
-            let filter = filter.clone();
+            let range = range.clone();
             let tenant = tenant.clone();
             let header = header.clone();
             async move {
@@ -2360,38 +2531,12 @@ pub(crate) async fn audit_export_in(
                         Some((Ok(Bytes::new()), (state, ExportPhase::Checkpoints)))
                     }
                     ExportPhase::Entries { next } => {
-                        let want = usize::try_from(to - next + 1)
-                            .unwrap_or(EXPORT_PAGE)
-                            .min(EXPORT_PAGE);
-                        let f = filter.clone();
-                        let page = tenant
-                            .blocking(&state, move |_, tenant| {
-                                let entries = tenant.audit.range_filtered(next, to, &f, want)?;
-                                Ok::<_, AuditError>((entries, tenant.audit.pruned_through()?))
-                            })
-                            .await;
-                        // A prune that commits during the export hides the rows it covers
-                        // from the pages still to come: end the body with an error rather
-                        // than ship a file with a gap.
-                        let page = page
-                            .map_err(|e| e.to_string())
-                            .and_then(|(entries, pruned)| match pruned {
-                                Some(b) if b >= next && Some(b) != floor => {
-                                    let why = format!(
-                                        "the log was pruned through seq {b} during the export; \
-                                         export again from seq {}",
-                                        b + 1
-                                    );
-                                    tracing::warn!("audit export ended early: {why}");
-                                    Err(why)
-                                }
-                                _ => Ok(entries),
-                            })
-                            // Never a file whose header does not say what its lines are.
-                            .and_then(|entries| {
-                                header.admits(&entries).map_err(|e| e.to_string())?;
-                                Ok(entries)
-                            });
+                        let page = range.page(&state, &tenant, next).await;
+                        // Never a file whose header does not say what its lines are.
+                        let page = page.and_then(|entries| {
+                            header.admits(&entries).map_err(|e| e.to_string())?;
+                            Ok(entries)
+                        });
                         match page {
                             Err(e) => {
                                 Some((Err(std::io::Error::other(e)), (state, ExportPhase::Done)))
@@ -2402,7 +2547,7 @@ pub(crate) async fn audit_export_in(
                             Ok(entries) => {
                                 let last = entries.last().map_or(next, |e| e.seq);
                                 let mut out = String::new();
-                                for e in entries.iter().filter(|e| e.seq <= to) {
+                                for e in &entries {
                                     out.push_str(&attenuo_audit::entry_line(e));
                                 }
                                 Some((
@@ -2432,6 +2577,11 @@ pub(crate) async fn audit_export_in(
         },
     );
     let body = axum::body::Body::from_stream(futures_util::StreamExt::chain(first, rest));
+    Ok(ndjson(body))
+}
+
+/// The answer whose body is an export.
+fn ndjson(body: axum::body::Body) -> Response {
     let mut resp = Response::new(body);
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -2439,7 +2589,7 @@ pub(crate) async fn audit_export_in(
     );
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(resp)
+    resp
 }
 
 /// `POST /admin/policies/reload`: re-read `policy.policies_path` and swap the policy set if it

@@ -51,6 +51,7 @@ pub mod log;
 pub mod memory;
 pub mod names;
 pub mod open_check;
+mod opened_export;
 mod opening;
 pub mod pending;
 #[cfg(feature = "postgres")]
@@ -159,17 +160,19 @@ pub use names::{
     ConfirmBinding, NameCounts, NameState, TenantName, TENANT_NAMES_MAX, TOOL_TENANT_NAME_REUSED,
     TOOL_TENANT_RETIRED,
 };
+pub use opened_export::{OpenedEnd, OpenedHeader, Unopened, OPENED_FORMAT};
 pub use pending::{
     ChainOptions, ChangeFailed, ChangeUnit, PendingRecords, PendingRecordsIn, Recorded,
     RecordedChanges, RecordedChangesIn, TenantTwoStep, TwoStep,
 };
 #[cfg(feature = "postgres")]
 pub use postgres::{
-    CeilingWrite, ClockSkew, ClusterChange, ClusterStore, Fence, FenceScope, InForceRecord,
-    KeyCeiling, LeaderConfig, LeaderLease, LeaderRole, LeaseView, NodeRow, PasswordSource,
-    PostgresAudit, PostgresConfig, PostgresLeaseStore, ReplicationMode, ReplicationReport,
-    RollbackReference, RollbackVerdict, StandbyState, TlsSetting, DEFAULT_MAX_CLOCK_SKEW,
-    IN_FORCE_CONTEXT, IN_FORCE_DIGESTS_MAX, KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
+    CeilingWrite, ClockSkew, ClusterChange, ClusterStore, Fence, FenceScope, InForceDigests,
+    InForceRecord, KeyCeiling, LeaderConfig, LeaderLease, LeaderRole, LeaseView, NodeRow,
+    PasswordSource, PostgresAudit, PostgresConfig, PostgresLeaseStore, ReplicationMode,
+    ReplicationReport, RollbackReference, RollbackVerdict, StandbyState, TlsSetting,
+    DEFAULT_MAX_CLOCK_SKEW, IN_FORCE_CONTEXT, IN_FORCE_DIGESTS_MAX, IN_FORCE_ENTRIES_MAX,
+    KEY_CEILING_CONTEXT, KEY_CEILING_V2_CONTEXT,
 };
 pub use prune::{
     AnchorState, PlanBound, PlanGuards, PruneExpect, PruneGuard, PruneLimits, PruneOutcome,
