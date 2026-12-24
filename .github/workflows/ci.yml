@@ -224,8 +224,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends softhsm2 opensc
       - if: needs.changes.outputs.rust == 'true'
-        run: cargo test -p attenuo-server --features pkcs11 --locked --lib external_signer
-      - run: cargo test -p attenuo-server --features pkcs11 --locked --test pkcs11_signer
+        # With `postgres` too, for the test of a takeover, which needs no database.
+        run: cargo test -p attenuo-server --features pkcs11,postgres --locked --lib external_signer
+      - run: cargo test -p attenuo-server --features pkcs11,postgres --locked --test pkcs11_signer
 
   # The Postgres tests of the three crates but the store conformance suite, which has the job
   # after this one: the store's own Postgres tests (behind PgBouncer too), a real standby and
@@ -453,6 +454,7 @@ jobs:
       # `+<version>`: rust-toolchain.toml pins the release CI otherwise uses, and it takes
       # precedence over the toolchain the step above made the default.
       - run: cargo +${{ steps.msrv.outputs.version }} check --workspace --all-targets --locked
+      - run: cargo +${{ steps.msrv.outputs.version }} check -p attenuo-server --features pkcs11 --all-targets --locked
 
   deny:
     name: cargo deny
