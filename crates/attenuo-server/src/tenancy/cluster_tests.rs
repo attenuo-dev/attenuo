@@ -4765,6 +4765,7 @@ async fn a_cluster_goes_on_after_an_issuer_key_rotation_with_a_reference() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_issuer_keys_are_read_again_by_the_rules_of_a_reload() {
     use crate::rollback::When;
+    use attenuo_audit::DelegatedKeys as _;
     let test = "the_issuer_keys_are_read_again_by_the_rules_of_a_reload";
     let Some(db) = Db::new(test).await else {
         return;
@@ -4818,6 +4819,8 @@ async fn the_issuer_keys_are_read_again_by_the_rules_of_a_reload() {
     let vault = "\n[issuer.vault]\naddress = \"https://127.0.0.1:1\"\nkey = \"k\"\n\
                  token_path = \"/nowhere\"\nkey_version = 1\nexpected_kids = []\n";
     refused(&started_with.replace(&first, vault), "restart this node").await;
+    let delegated = format!("{vault}token_signing = \"delegated\"\n");
+    refused(&started_with.replace(&first, &delegated), "token_signing").await;
 
     #[cfg(unix)]
     {
@@ -4839,6 +4842,49 @@ async fn the_issuer_keys_are_read_again_by_the_rules_of_a_reload() {
         std::fs::remove_file(&second).unwrap();
         std::fs::write(&second, held).unwrap();
         assert_eq!(kids(again(When::Reconnect).await.unwrap()), both);
+    }
+
+    // A retired key that was a delegated token key would vouch for the audit log: no.
+    assert_eq!(node.tick().await, Role::Leader { epoch: 1 });
+    assert!(node.ready().await.is_some());
+    let time = |minutes| time::OffsetDateTime::now_utc() + time::Duration::minutes(minutes);
+    let delegated = attenuo_token::DelegatedKey::generate().unwrap();
+    let certificate = key
+        .certify(
+            &delegated,
+            "default",
+            "leader-1",
+            time(0),
+            time(60),
+            time(90),
+        )
+        .unwrap();
+    let retired = held[0].clone();
+    let row = attenuo_audit::DelegatedKeyRow::new(
+        &attenuo_core::TenantId::default_tenant(),
+        &attenuo_token::KeyCertificate {
+            kid: retired.clone(),
+            ..certificate
+        },
+        Some(1),
+        time(0),
+    );
+    let (term, epoch) = state.leadership.serving().unwrap();
+    let scope = crate::cluster::Scope::Term { term, epoch };
+    crate::cluster::scoped(
+        Some(scope),
+        state.blocking(move |s| {
+            let stores = &s.tenants().default_tenant().stores;
+            assert!(stores.leases.insert_delegated_key(&row.unwrap()).unwrap());
+        }),
+    )
+    .await;
+    for when in [When::Reconnect, When::Takeover] {
+        let e = again(when).await.err().unwrap();
+        assert!(
+            e.contains(&retired) && e.contains("delegated token key"),
+            "{e}"
+        );
     }
 }
 

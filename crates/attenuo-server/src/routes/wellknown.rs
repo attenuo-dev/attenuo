@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::Json;
@@ -52,8 +53,9 @@ fn cache_for(keys: &IssuerKeys, now: OffsetDateTime) -> HeaderMap {
 /// other verifiers can check attenuo tokens without sharing a PEM out of band. At
 /// `/t/{tenant}/.well-known/jwks.json`, that tenant's keys only (plan PR 7, PR 8).
 ///
-/// Made at each request: a delegated key ([`attenuo_token::delegation`]) is listed until a time of
-/// its own, which a verifier that reads only the JWKS does not see.
+/// It is the set of the second it is asked for in: a delegated key
+/// ([`attenuo_token::delegation`]) is listed until a time of its own, which a verifier that reads
+/// only the JWKS does not see.
 ///
 /// # Errors
 ///
@@ -62,12 +64,15 @@ fn cache_for(keys: &IssuerKeys, now: OffsetDateTime) -> HeaderMap {
 pub async fn jwks(
     State(state): State<Arc<AppState>>,
     tenant: TenantCtx,
-) -> Result<(HeaderMap, Json<Value>), ApiError> {
+) -> Result<(HeaderMap, Bytes), ApiError> {
     let (keys, now) = (tenant.keys(), state.now());
-    let jwks = keys
-        .jwks(now)
+    let body = keys
+        .jwks_body(now)
         .map_err(|e| ApiError::internal(format!("{e:#}")))?;
-    Ok((cache_for(&keys, now), Json(jwks)))
+    let mut headers = cache_for(&keys, now);
+    let json = HeaderValue::from_static("application/json");
+    headers.insert(header::CONTENT_TYPE, json);
+    Ok((headers, body))
 }
 
 /// `GET /.well-known/attenuo-key-certificates.json` (ADR-0041 section 2): the certificate of

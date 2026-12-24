@@ -26,8 +26,9 @@
 //! [`attenuo_token::delegation`]) has another set of keys for tokens than for the audit log. The JWK
 //! Set and [`IssuerKeys::verifier`] are of the first, [`IssuerKeys::audit_jwks`],
 //! [`IssuerKeys::checkpoint_keys`] and [`IssuerKeys::kids`] of the second. With any other issuer
-//! both are the same. A delegated key is listed until a time of its own, so the JWK Set is made
-//! at each request ([`IssuerKeys::jwks`]).
+//! both are the same. A delegated key is listed until a time of its own, so the JWK Set is of a
+//! time ([`IssuerKeys::jwks`]). What is served is made once for every second it is asked for in
+//! (`IssuerKeys::jwks_body`).
 //!
 //! Two uses of the startup private key do not follow, until a restart: the key of the DPoP
 //! nonces (`[token] dpop_nonce`) and of the subject digests (`[telemetry]`,
@@ -36,10 +37,11 @@
 //! and traces by digest.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use attenuo_audit::CheckpointKeys;
 use attenuo_token::{Issuer, IssuerConfig, KeyCertificate, Verifier};
+use axum::body::Bytes;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use serde_json::{json, Value};
@@ -60,6 +62,9 @@ pub struct IssuerKeys {
     /// The certificates of the delegated token keys, and how they are published; `None` when no
     /// delegated key signs or verifies a token.
     delegated: Option<PublishedKeys>,
+    /// The body of the JWK Set made last, and the second it is of
+    /// ([`jwks_body`](Self::jwks_body)). It goes with these keys at a swap.
+    served: Mutex<Option<(i64, Bytes)>>,
     /// `[issuer] max_ttl_seconds`: the longest lifetime of a root token minted with these
     /// keys. It travels with the issuer's other lifetimes (its `default_ttl`), so a keys reload
     /// puts both in force together. The issuer's `default_ttl` until
@@ -138,6 +143,7 @@ impl IssuerKeys {
             audit_jwks,
             checkpoint_keys,
             delegated: None,
+            served: Mutex::default(),
             max_ttl,
             generation: 0,
             paths: KeyPaths::default(),
@@ -166,7 +172,7 @@ impl IssuerKeys {
         self
     }
 
-    /// The `/.well-known/jwks.json` body at `now`: every key whose tokens are trusted then, the
+    /// The JWK Set at `now`: every key whose tokens are trusted then, the
     /// one that signs first. A delegated key is in it before it signs, and is not from its
     /// `verify_until` on.
     ///
@@ -175,6 +181,24 @@ impl IssuerKeys {
     /// As [`new`](Self::new).
     pub fn jwks(&self, now: OffsetDateTime) -> anyhow::Result<Value> {
         jwks_from_keys(&self.issuer.token_public_keys(now))
+    }
+
+    /// The `/.well-known/jwks.json` body at `now`: [`jwks`](Self::jwks), kept for as long as the
+    /// clock shows the same second. Every time in it is a whole second, so nothing in it ends
+    /// before that. Whoever asks for the document over and over has it made once a second.
+    ///
+    /// # Errors
+    ///
+    /// As [`jwks`](Self::jwks).
+    pub(crate) fn jwks_body(&self, now: OffsetDateTime) -> anyhow::Result<Bytes> {
+        let second = now.unix_timestamp();
+        let mut served = self.served.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, body)) = served.as_ref().filter(|(of, _)| *of == second) {
+            return Ok(body.clone());
+        }
+        let body = Bytes::from(serde_json::to_vec(&self.jwks(now)?)?);
+        *served = Some((second, body.clone()));
+        Ok(body)
     }
 
     /// Whether a delegated key signs or verifies a token here, whatever the time.
@@ -627,7 +651,7 @@ pub async fn read_previous_key_files(
 /// The verifying keys of the `[issuer]` section of `state`'s config file as it is now: the file
 /// read again, then its key files or its external signer, by the rules of
 /// `POST /admin/keys/reload` for that file (the reload may still refuse the keys for what is in
-/// force). Nothing is installed, and only what the full rollback check reads is judged by them
+/// force), the one for a retired key that was a delegated token key among them. Nothing is installed, and only what the full rollback check reads is judged by them
 /// ([`crate::rollback::FullCheck::read_issuer_keys_again_with`]).
 ///
 /// A reconnect runs on the lease's thread, which waits on no key service: there only key files
@@ -655,6 +679,7 @@ pub(crate) async fn read_again(
             let tenancy = state.tenancy().is_some();
             crate::external_signer::gcp_kms::check_tenancy(&file.issuer, tenancy)
         })
+        .and_then(|()| file.issuer.delegated_key_times().map(|_| ()))
         .map_err(|e| format!("{e:#}"))?;
     let sections = file.section_digests().map_err(|e| format!("{e:#}"))?;
     let differing = state.config_sections.differing(&sections);
@@ -726,9 +751,26 @@ pub(crate) async fn read_again(
         (None, None) => return Err("the file sets no [issuer] private_key_pem_path".to_owned()),
     }
     .map_err(|e| e.to_string())?;
-    IssuerKeys::new(issuer)
-        .map(|keys| keys.checkpoint_keys)
-        .map_err(|e| format!("{e:#}"))
+    let keys = Arc::new(IssuerKeys::new(issuer).map_err(|e| format!("{e:#}"))?);
+    // A delegated token key is never a key of the audit log.
+    let (looking, new) = (Arc::clone(state), Arc::clone(&keys));
+    let delegated = state
+        .reload_reads
+        .within("the delegated token keys", READ_LIMIT, async move {
+            looking
+                .blocking(move |s| s.delegated_keys().among_retired(&new))
+                .await
+                .map_err(|e| format!("{e:#}"))
+        })
+        .await
+        .and_then(|read| read)
+        .map_err(|e| format!("reading the delegated token keys: {e}"))?;
+    if let Some(kid) = delegated {
+        return Err(format!(
+            "[issuer] previous_key_paths lists the key `{kid}`, which was a delegated token key"
+        ));
+    }
+    Ok(keys.checkpoint_keys.clone())
 }
 
 pub(crate) fn trust_key_files(
@@ -993,6 +1035,55 @@ mod tests {
         assert!(!format!("{shared:?}").contains("PRIVATE"));
     }
 
+    /// A verifier made of the published document alone takes what a delegated key signed, one hop
+    /// on too, and nothing that the issuer key signed. A set that is read once the key is past
+    /// its time takes neither.
+    #[test]
+    fn a_verifier_of_the_published_set_takes_the_tokens_of_delegated_keys() {
+        use attenuo_core::{AgentId, Capability, CapabilitySet, OriginatingUser};
+        let start = OffsetDateTime::from_unix_timestamp(1_780_000_000).unwrap();
+        let at = |s: i64| start + time::Duration::seconds(s);
+        let authority = issuer();
+        let same = Issuer::from_pem(authority.config().clone(), &authority.private_key_pem());
+        let mut iss = same.unwrap().with_delegated_tokens();
+        let key = Arc::new(attenuo_token::DelegatedKey::generate().unwrap());
+        let certificate = iss
+            .certify(&key, "default", "node", at(0), at(600), at(900))
+            .unwrap();
+        iss.use_delegated_key(key, &certificate, "default", at(0))
+            .unwrap();
+        let keys = IssuerKeys::new(iss)
+            .unwrap()
+            .with_certificates(vec![certificate], time::Duration::seconds(60));
+        let caps = || CapabilitySet::from_iter([Capability::new("github", "*")]);
+        let root = |issuer: &Issuer| {
+            let user = OriginatingUser {
+                subject: "alice".into(),
+                issuer: "idp".into(),
+                authenticated_at: at(0),
+                attributes: Default::default(),
+            };
+            let token = issuer.issue_root(user, AgentId::new("planner"), caps(), None, at(1));
+            token.unwrap().token
+        };
+        let mine = root(&keys.issuer);
+        let child = keys
+            .issuer
+            .exchange(&mine, AgentId::new("coder"), caps(), None, at(2))
+            .unwrap()
+            .token;
+        let reader = |now| {
+            let set: Value = serde_json::from_slice(&keys.jwks_body(now).unwrap()).unwrap();
+            Verifier::from_jwks("i", "a", 4, &set).unwrap()
+        };
+        let now = reader(at(3));
+        for token in [&mine, &child] {
+            now.verify(token, at(3)).unwrap();
+        }
+        assert!(now.verify(&root(&authority), at(3)).is_err());
+        assert!(reader(at(900)).verify(&mine, at(3)).is_err());
+    }
+
     /// The JWK Set of an issuer with delegated keys is the token set at the time asked for, and
     /// says how long it may be kept; its certificates are those of the keys in it. The audit set
     /// stays the issuer key's.
@@ -1030,6 +1121,22 @@ mod tests {
             let max_age = keys.jwks_max_age(at(now)).unwrap();
             assert_eq!(max_age.whole_seconds(), age, "{now}");
         }
+        // The body that is served is the set of its second, made once for all who ask in it.
+        let body = |ms: i64| {
+            let now = at(0) + time::Duration::milliseconds(ms);
+            let body = keys.jwks_body(now).unwrap();
+            let set: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(set, keys.jwks(now).unwrap(), "{ms}");
+            body
+        };
+        let (first, again, next) = (body(199_000), body(199_999), body(200_000));
+        assert_eq!(first.as_ptr(), again.as_ptr());
+        assert_ne!(first, next);
+        assert_eq!(
+            body(199_999),
+            first,
+            "a clock that goes back has the set of then"
+        );
         // Without delegated keys nothing is said, as before.
         let direct = IssuerKeys::new(issuer()).unwrap();
         assert_eq!(direct.jwks_max_age(start), None);

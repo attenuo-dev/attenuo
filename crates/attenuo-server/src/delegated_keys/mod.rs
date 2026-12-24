@@ -276,6 +276,20 @@ impl Keeper {
         withdrawn
     }
 
+    /// The first of the retired keys in `keys` that was a delegated key, whatever became of it.
+    /// Blocking: it asks the store.
+    ///
+    /// # Errors
+    ///
+    /// The store cannot say.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn among_retired(
+        &self,
+        keys: &crate::issuer_keys::IssuerKeys,
+    ) -> anyhow::Result<Option<String>> {
+        self.manager.delegated_among(keys)
+    }
+
     /// [`Manager::adopting`].
     pub(crate) fn adopting(&self) -> Adopting<'_> {
         self.manager.adopting()
