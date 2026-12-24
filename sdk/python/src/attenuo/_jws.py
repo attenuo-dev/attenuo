@@ -2,7 +2,7 @@
 
 The kind of a key fixes its algorithm: an Ed25519 key checks ``EdDSA``, a P-256 key ``ES256``.
 The ``alg`` of a token can make it fail and never chooses how a key is used, and no key is ever
-read from the token. The Rust verifier has the same rules.
+read from the token. The Rust verifier has the same rules for keys, algorithms and signatures.
 """
 
 from __future__ import annotations
@@ -23,6 +23,8 @@ _KINDS = {("OKP", "Ed25519"): EDDSA, ("EC", "P-256"): ES256}
 
 _P256_HALF_ORDER = 0x7FFFFFFF800000007FFFFFFFFFFFFFFFDE737D56D38BCF4279DCE5617E3192A8
 """``(n - 1) / 2`` for the order ``n`` of P-256: the highest ``S`` of an accepted signature."""
+
+_P256_PRIME = 2**256 - 2**224 + 2**192 + 2**96 - 1
 
 _Check = Callable[[bytes, bytes], None]
 """Raises ``InvalidSignature`` unless the signature (first) is one of the message."""
@@ -89,6 +91,9 @@ def _read_key(jwk: dict[str, Any], algorithm: str) -> _Check:
     numbers = ec.EllipticCurvePublicNumbers(
         int.from_bytes(x, "big"), int.from_bytes(y, "big"), ec.SECP256R1()
     )
+    # The library takes the remainder of a larger one, which is a second spelling of the key.
+    if max(numbers.x, numbers.y) >= _P256_PRIME:
+        raise ValueError("JWK x or y is not below the prime of P-256")
     try:
         public = numbers.public_key()
     except ValueError as e:

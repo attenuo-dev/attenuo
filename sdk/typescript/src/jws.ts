@@ -3,7 +3,8 @@
  *
  * The kind of a key fixes its algorithm: an Ed25519 key checks `EdDSA`, a P-256 key `ES256`. The
  * `alg` of a token can make it fail and never chooses how a key is used, and no key is ever read
- * from the token. The Rust verifier has the same rules.
+ * from the token. The Rust verifier has the same rules for keys, algorithms and
+ * signatures.
  */
 
 import { b64urlStrict } from "./b64.js";
@@ -64,6 +65,11 @@ export function isWeakEd25519Key(raw: Uint8Array): boolean {
   return notReduced || SMALL_ORDER_Y.has(hex(y));
 }
 
+/** A value of a header or a key for a message: a text as it is, of anything else the type. */
+function shown(value: unknown): string {
+  return typeof value === "string" ? JSON.stringify(value) : value === null ? "null" : typeof value;
+}
+
 /** The algorithms a caller accepts. Throws `TypeError` unless they are one or more of the two. */
 function checkAlgorithms(algorithms: unknown): readonly TokenAlgorithm[] {
   const known = (a: unknown) => (ALGORITHMS as readonly unknown[]).includes(a);
@@ -103,7 +109,7 @@ export async function readKey(
     ["use", "sig"],
   ] as const) {
     if (jwk[name] !== undefined && jwk[name] !== expected) {
-      throw new UnusableKey(`JWK ${name} is ${JSON.stringify(jwk[name])}, expected "${expected}"`);
+      throw new UnusableKey(`JWK ${name} is ${shown(jwk[name])}, expected "${expected}"`);
     }
   }
   const x = coordinate(jwk, "x");
@@ -158,12 +164,10 @@ export async function checkSignature(
   const alg = allowed.find((a) => a === header.alg);
   if (!alg) {
     const expected = ALGORITHMS.filter((a) => allowed.includes(a)).join(" or ");
-    throw new VerificationError(
-      `unsupported alg ${JSON.stringify(header.alg)}, expected ${expected}`,
-    );
+    throw new VerificationError(`unsupported alg ${shown(header.alg)}, expected ${expected}`);
   }
   if (kid !== undefined && typeof kid !== "string") {
-    throw new VerificationError(`kid is ${JSON.stringify(kid)}, not a string`);
+    throw new VerificationError(`kid is ${shown(kid)}, not a string`);
   }
 
   const listed: unknown = jwks.keys;

@@ -36,6 +36,8 @@ VECTORS: dict[str, Any] = (
 
 def refusal(message: str) -> str:
     """What is wrong with a token, in the words of the file."""
+    if "three dot-separated parts" in message:
+        return "form"
     if "base64url" in message and not message.startswith("JWKS"):
         return "form"
     if message.startswith("JWKS has no "):

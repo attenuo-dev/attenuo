@@ -249,7 +249,7 @@ The owner answered the four open questions, each with its recommendation. The ru
 
 ### Step 13a as built, 2026-12-23
 
-The verifiers are built; no server signs with a P-256 key. `algorithms` in section 7 exists under that name. The rules above left these points open:
+The verifiers are built; no server signs with a P-256 key, and a server or proxy cannot be given one to trust before 13b. `algorithms` in section 7 exists under that name. The rules above left these points open:
 
 1. **A key of a JWKS is trusted under the `kid` listed with it.** The reader does not compute the `kid` from the key and compare. Whoever writes the JWKS chooses the keys, so a comparison would add no safety, and other issuers and tests list names of their own.
 2. **When two usable keys have one `kid`, the first is the one it names.** No other is tried. A key that cannot be used does not take the name from a usable one after it.

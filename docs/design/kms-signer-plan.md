@@ -447,7 +447,7 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
 - **Must not break.** A verifier that knows only Ed25519 refuses an ES256 token and does not guess. A server with an Ed25519 key issues the same bytes as before.
 - **As built (13a).** The verifiers accept ES256; no server signs with a P-256 key, publishes one or has a setting for one. It waits for the acceptance of ADR-0047, which records [the points the ADR left open](../decisions/0047-tokens-signed-with-es256.md#step-13a-as-built-2026-12-23).
   1. `attenuo-token`: `src/verifying_key.rs` has `VerifyingKey`, an Ed25519 or a P-256 key, whose kind gives its `KeyAlgorithm`. `Verifier` holds these. The issuer's own `PublicKey` stays an Ed25519 key, so the signing side, `delegation.rs`, `detached.rs` and the audit chain are as they were. 13b has to widen `ExternalSigner::public_key`, `Issuer` and `previous_key_paths`.
-  2. The verifier takes a token apart itself (`jose::CompactJws`) and no longer goes through `jsonwebtoken`, whose list of accepted algorithms belongs to the verifier and not to the key. The kinds of errors are the same. One thing is looser: a header member that is not read (`jwk`, `x5c` and the like) may now hold anything, where the library refused some malformed ones.
+  2. The verifier takes a token apart itself (`jose::CompactJws`) and no longer goes through `jsonwebtoken`, whose list of accepted algorithms belongs to the verifier and not to the key. The HTTP codes are the same; a few refusals have another variant of `TokenError` than before (for example, a token without a `kid` whose `alg` is `ES256` is `InvalidSignature` where only Ed25519 keys are trusted). One thing is looser: a header member that is not read (`jwk`, `x5c` and the like) may now hold anything, where the library refused some malformed ones.
   3. `ring` checks a P-256 point when it uses it and has no call that only checks. So reading such a key runs one key agreement with a throwaway key and drops the result.
   4. One reader of a JWKS for tokens: `Verifier::from_jwks`, used by the CLI. The server and the proxy verify with the keys the server holds and read no JWKS of attenuo's own. `CheckpointKeys::from_jwks` (audit chain) already skips every key that is not Ed25519 and is unchanged.
   5. The SDKs have the rules in one file each, `_jws.py` and `jws.ts`, with no new dependency: `cryptography` and WebCrypto both have P-256.
@@ -472,6 +472,9 @@ ADR-0047 --> PR 13a, 13b --> 13c (needs PR 4, PR 6, PR 11), 13d (needs PR 8 or P
   | The length of a coordinate is not compared | Rust and Python: Ed25519 key: x of 31 bytes; TypeScript: the test `says why it cannot be used` (its library checks the length too) | all three |
   | Loose base64url in a coordinate | P-256 key: x with an unused bit set | all three |
   | The point is not checked to be on the curve | P-256 key: a point off the curve | Rust (in the SDKs the library cannot load such a key) |
+  | A coordinate at or above the prime is taken | P-256 key: y of a point with the prime added | Python (`ring` and WebCrypto refuse it) |
+  | A token with more than three parts is taken | a fourth part | all three |
+  | A key goes by the `kid` computed from it, not by the one listed | a kid the issuer chose | Rust |
   | A weak Ed25519 key is taken | Ed25519 key: a key of small order | all three |
   | Of two keys with one `kid` the last is used | one kid for two keys | all three |
   | A key that cannot be used stops the reader | P-256 key: alg EdDSA, and then a good one with the same kid | all three |

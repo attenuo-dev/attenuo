@@ -39,7 +39,7 @@ function refusal(error: unknown): string {
   expect(error).toBeInstanceOf(VerificationError);
   const { message } = error as Error;
   if (message.startsWith("JWKS has no ")) return "key";
-  if (message.includes("base64url")) return "form";
+  if (/base64url|three dot-separated parts/.test(message)) return "form";
   if (/^(unsupported alg|alg is) /.test(message)) return "alg";
   if (/^(signature does not match|the signature is) /.test(message)) return "signature";
   throw error;
@@ -158,6 +158,15 @@ describe("the key of a token", () => {
     for (const kid of [7, ["k1"], {}, false]) {
       const jwt = await signer.mint({ header: { kid } });
       await expect(verifyToken(jwt, signer.jwks)).rejects.toThrow(/not a string/);
+    }
+  });
+
+  it("refuses a header nested as deep as JSON goes", async () => {
+    const [, payload, signature] = (await signer.mint()).split(".");
+    const deep = "[".repeat(5000) + "]".repeat(5000);
+    for (const header of [`{"alg":${deep}}`, `{"alg":"EdDSA","kid":${deep}}`]) {
+      const jwt = `${b64(header)}.${payload}.${signature}`;
+      await expect(verifyToken(jwt, signer.jwks)).rejects.toBeInstanceOf(VerificationError);
     }
   });
 

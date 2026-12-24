@@ -115,9 +115,9 @@ function seconds(v: unknown, claim: string): Date {
 /**
  * Verify an approval token offline against the issuer's JWKS and return its claims: the
  * signature (the key and `algorithms` are as in `verifyToken`), header `typ`, `exp` against
- * `now`, and each option that is given. `cnf` must hold exactly one of `jkt` and `x5t#S256`. Throws `VerificationError` on
- * any failure, and `TypeError` when both `jkt` and `x5tS256` are given or `algorithms` is
- * not one or both of the two.
+ * `now`, and each option that is given. `cnf` must hold exactly one of `jkt` and `x5t#S256`.
+ * Throws `VerificationError` on any failure, and `TypeError` when both `jkt` and `x5tS256` are
+ * given or `algorithms` is not one or both of the two.
  */
 export async function verifyApprovalToken(
   token: string,

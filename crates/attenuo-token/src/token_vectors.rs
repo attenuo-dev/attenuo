@@ -303,6 +303,14 @@ fn vectors() -> Vectors {
             ec.jwk(),
         ],
     );
+    v.jwks(
+        "names the issuer chose",
+        vec![
+            ed.jwk(),
+            ed.jwk_with(json!({"kid": "main"})),
+            ec.jwk_with(json!({"kid": "next"})),
+        ],
+    );
     let kid = ec.kid();
     v.jwks(
         "one kid for two keys",
@@ -380,6 +388,20 @@ fn vectors() -> Vectors {
                 "keys without a kid",
                 &good,
                 Some(KEY),
+            );
+            // A key goes by the name listed with it, which need not be a digest of it. `ou_sig` is
+            // by the key that is also listed under its digest.
+            let chosen = if alg == "EdDSA" { "main" } else { "next" };
+            let by_ed = if typ == TOKEN_TYPE {
+                delegation(1, &ed)
+            } else {
+                claims.clone()
+            };
+            v.case(
+                name("a kid the issuer chose"),
+                "names the issuer chose",
+                &sign(key, typ, &by_ed, json!({"kid": chosen})),
+                None,
             );
             // The first key of a kid is the one it names, and the only one tried.
             v.case(
@@ -559,6 +581,8 @@ fn vectors() -> Vectors {
                 format!("{message}.{}", b64(key.sign(message.as_bytes())))
             };
             for (rest, token, why) in [
+                ("a fourth part", format!("{good}.AAAA"), Some(FORM)),
+                ("an empty fourth part", format!("{good}."), Some(FORM)),
                 (
                     "spaces after the header and the payload",
                     signed(b64(&head), b64(&payload)),
@@ -718,6 +742,51 @@ fn vectors() -> Vectors {
     v
 }
 
+/// A point of P-256 whose `member` is so small that the prime can be added to it in 32 bytes.
+/// The one with the small `y` is a key of the Wycheproof file; the other has the `x` zero.
+fn small_coordinate(member: &str) -> Value {
+    if member == "x" {
+        const Y: [u8; 32] = [
+            0x66, 0x48, 0x5c, 0x78, 0x0e, 0x2f, 0x83, 0xd7, 0x24, 0x33, 0xbd, 0x5d, 0x84, 0xa0,
+            0x6b, 0xb6, 0x54, 0x1c, 0x2a, 0xf3, 0x1d, 0xae, 0x87, 0x17, 0x28, 0xbf, 0x85, 0x6a,
+            0x17, 0x4f, 0x93, 0xf4,
+        ];
+        return json!({"kty": "EC", "crv": "P-256", "x": b64([0; 32]), "y": b64(Y)});
+    }
+    let file = path().with_file_name("wycheproof/ecdsa_secp256r1_sha256_p1363_test.json");
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let small = "y-coordinate of the public key is small";
+    let groups = file["testGroups"].as_array().unwrap();
+    let group = groups
+        .iter()
+        .find(|group| group["tests"][0]["comment"] == small)
+        .unwrap();
+    let jwk = &group["publicKeyJwk"];
+    json!({"kty": "EC", "crv": "P-256", "x": jwk["x"], "y": jwk["y"]})
+}
+
+/// The 32 bytes of `coordinate` plus the prime of P-256: another spelling of the same number
+/// for a library that takes the remainder.
+fn plus_prime(coordinate: &Value) -> [u8; 32] {
+    const PRIME: [u8; 32] = [
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff,
+    ];
+    let raw = URL_SAFE_NO_PAD
+        .decode(coordinate.as_str().unwrap())
+        .unwrap();
+    let mut out = [0; 32];
+    let mut carry = 0;
+    for i in (0..32).rev() {
+        let word = u16::from(raw[i]) + u16::from(PRIME[i]) + carry;
+        out[i] = word.to_le_bytes()[0];
+        carry = word >> 8;
+    }
+    assert_eq!(carry, 0, "the sum fits in 32 bytes");
+    out
+}
+
 /// Keys that a reader of a JWKS must not use: each stands before a key it can use.
 fn unusable_keys(v: &mut Vectors, ed: &Signer, ec: &Signer) {
     let coordinate = |key: &Signer, name: &str| {
@@ -749,6 +818,11 @@ fn unusable_keys(v: &mut Vectors, ed: &Signer, ec: &Signer) {
         (ec, "y of 31 bytes", json!({"y": b64(&y[1..])})),
         (ec, "y of 33 bytes", json!({"y": longer(&y)})),
         (ec, "x not below the prime", json!({"x": b64([0xff; 32])})),
+        (
+            ec,
+            "x of 33 bytes and y of 31",
+            json!({"x": b64([&x[..], &y[..1]].concat()), "y": b64(&y[1..])}),
+        ),
         (ec, "no x", json!({"x": null})),
         (ec, "no y", json!({"y": null})),
         (ec, "y is a number", json!({"y": 1})),
@@ -782,13 +856,39 @@ fn unusable_keys(v: &mut Vectors, ed: &Signer, ec: &Signer) {
             })}),
         ),
     ];
-    for (key, why, edits) in wrong {
+    let mut wrong: Vec<(&Signer, &str, Value)> = wrong
+        .into_iter()
+        .map(|(key, why, edits)| (key, why, key.jwk_with(edits)))
+        .collect();
+    for (key, member, why) in [
+        (ec, "alg", "alg is null"),
+        (ec, "use", "use is null"),
+        (ed, "alg", "alg is null"),
+        (ed, "use", "use is null"),
+    ] {
+        let mut jwk = key.jwk();
+        jwk[member] = Value::Null;
+        wrong.push((key, why, jwk));
+    }
+    for (member, why) in [
+        ("x", "x of a point with the prime added"),
+        ("y", "y of a point with the prime added"),
+    ] {
+        let mut jwk = small_coordinate(member);
+        assert!(
+            matches!(VerifyingKey::from_jwk(&jwk), Ok(Some(_))),
+            "{why}: the point itself is a key"
+        );
+        jwk[member] = json!(b64(plus_prime(&jwk[member])));
+        jwk["kid"] = json!(ec.kid());
+        wrong.push((ec, why, jwk));
+    }
+    for (key, why, bad) in wrong {
         let kind = if key.alg() == "ES256" {
             "P-256"
         } else {
             "Ed25519"
         };
-        let bad = key.jwk_with(edits);
         let token = sign(key, TOKEN_TYPE, &delegation(1, key), json!({}));
         let jwks = format!("{kind} key: {why}");
         v.jwks(&jwks, vec![bad.clone()]);
@@ -860,7 +960,9 @@ fn verdict(file: &Value, case: &Value) -> Option<&'static str> {
         Err(TokenError::InvalidSignature) => Some(SIGNATURE),
         Err(TokenError::Malformed(why)) if why.contains("`alg` is not the algorithm") => Some(ALG),
         Err(TokenError::Malformed(why))
-            if why.contains("base64url") || why.starts_with("Base64 error") =>
+            if why.contains("base64url")
+                || why.contains("three parts")
+                || why.starts_with("Base64 error") =>
         {
             Some(FORM)
         }
