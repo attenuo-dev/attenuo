@@ -17,7 +17,8 @@
 //!   built again when that is mended. Only a guard reload that finds other files than those in
 //!   force keeps what is known: it has not looked at the policies ([`crate::tenancy::guard`]).
 //!   Each refusal removes it where it is decided, so also in work that nobody waits for any
-//!   more. A tenant's own policy reload that is cut off forgets it too.
+//!   more. A tenant's own policy reload that is cut off forgets it too, and so does a retire
+//!   of the tenant's name.
 //! - The state of a tenant is built from its files only when they are the ones the last tenants
 //!   reload checked ([`crate::tenancy::spec::read_checked`]), as before: a file changed since is
 //!   refused there, whatever is known here.

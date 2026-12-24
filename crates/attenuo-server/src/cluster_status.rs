@@ -869,10 +869,21 @@ pub(crate) fn kept_refusal(
 /// ([`forget_kept`]), so that enabling or adding it again with other keys is refused (a first
 /// load would take any keys its files give, and make one for a missing file). A takeover reads
 /// the kept digests from the digests in force, and an operator accepts other keys there. Called
-/// by every change that gives a tenant keys or takes its entry away, under the keyring lock:
-/// it notes the keys in force too ([`KeptKeys::enforced`]), on Postgres only: SQLite has no
-/// digests in force to hold a tenant to.
+/// by every change that gives a tenant keys or takes its entry away: it notes the keys in force
+/// too ([`KeptKeys::enforced`]), on Postgres only: SQLite has no digests in force to hold a
+/// tenant to.
+///
+/// Only under the keyring lock, which a test build checks. It reads the keyring and then
+/// writes what it found for every tenant, so the keyring must not change in between: a keys
+/// reload that holds a tenant notes its new digest and replaces its entry under that lock
+/// ([`note_enforced`]), and a call beside it would write the old one back. A retire gives no
+/// tenant keys and changes no entry, so it does not call this ([`forget_kept`] is its part).
 pub(crate) fn prune_kept(state: &AppState) {
+    #[cfg(test)]
+    assert!(
+        state.tenants().keyring_locked(),
+        "prune_kept is called without the keyring lock"
+    );
     let keyring = state.tenants().keyring();
     let mut kept = kept_digests(state);
     kept.last

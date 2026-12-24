@@ -18,8 +18,9 @@
 //!
 //! **The last act of a name.** Every retire and every reuse writes its record first to the
 //! tenant's own chain, then to the platform's records (the platform chain once the store is
-//! enabled for tenancy), with the same record id, and only then changes the row. A name's last
-//! act is the newest `allow` record of its own chain that retired it or served it again and
+//! enabled for tenancy), with the same record id, and only then changes the row (a retire on
+//! Postgres commits the platform's record and the row together). A name's last act is the
+//! newest `allow` record of its own chain that retired it or served it again and
 //! whose twin, of the same tool, is in the platform's records: a record whose twin was never
 //! written did not happen. A row that disagrees with its last act is put right where the
 //! store lets the server: a `served` row whose last act retired the name is retired (both
@@ -882,10 +883,9 @@ pub(crate) fn open_names(tenancy: &crate::tenancy::Tenancy) -> Vec<String> {
 /// ([`attenuo_audit::ClusterStore::name_settled`]), as the retire's own read back does: a plain
 /// read would give the row as it was before a commit that is still to land, and the reload
 /// would go on with that. Once the transaction has ended, what the guard reads is what it left.
-/// That holds for a retire that wrote its record and its row in one change unit, which every
-/// retire on Postgres does with the store's rules running. Only a state the tests build without
-/// them writes the record alone first ([`retire_under_lock`]): such a write holds no lock on the
-/// row, so this read does not wait for it.
+/// That holds because every retire on Postgres writes its record and its row in one change
+/// unit, which holds the row's lock until it ends: [`retire_under_lock`] refuses, before it
+/// writes anything, a retire that could not be such a unit.
 ///
 /// On SQLite there is nothing to wait for: one writer, and the guard judges every name by its
 /// last act in the chains, not by its row alone.
@@ -1367,8 +1367,6 @@ fn retire_under_lock(
             // recovered, until another commit is made after it: with no `deny` written, the
             // record looked for and not found may still be there after a restart.
             if settled == Settled::Served && (wrote || !e.may_be_in_log()) {
-                #[cfg(feature = "postgres")]
-                in_force_settled(in_force);
                 return Err(refused(e));
             }
             // Fail closed.
@@ -1542,9 +1540,10 @@ pub(super) fn settle_unit(
 
 /// What a retire whose records and row are written one by one came to when the append of its
 /// platform record failed with `e`. The row is not written yet, so it says nothing: the
-/// platform's record is looked up by its id, as the guard looks for a record's twin. On
-/// Postgres a record not found may still land, and one found may be lost at a failover:
-/// unknown.
+/// platform's record is looked up by its id, as the guard looks for a record's twin. This is
+/// SQLite's way ([`retire_under_lock`] writes a retire on Postgres as one change unit or not at
+/// all). Were it ever asked on Postgres, the answer is unknown, as a guard: a record not found
+/// may still land there, and one found may be lost at a failover.
 fn settle_record(s: &AppState, e: &AuditError, id: &str) -> Settled {
     let AuditError::OutcomeUnknown { found } = e else {
         return Settled::Served;
@@ -1630,7 +1629,9 @@ fn drop_retired(
         tracing::warn!(tenant = %tenant, error = ?e, "retire: the registry was not changed");
         return;
     }
-    crate::cluster_status::prune_kept(s);
+    // No keys went in force and no entry of the keyring changed, so the last keys noted for
+    // the other tenants stand as they are (`cluster_status::prune_kept` needs the keyring
+    // lock, which is not held here); the name's own digest goes with `forget_kept`.
     crate::tenancy::forget_unserved(s);
 }
 

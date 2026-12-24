@@ -9,9 +9,9 @@
 //! (`in_use` while a node's lease runs, while another session holds the row past the timeout of
 //! the wait, or when a node changed the row meanwhile), the checks of the target, the copy at
 //! the leader epoch the database holds, then, read back in the same transaction, the digests,
-//! the chain's signed verify and the triggers; the marker; and the commit. A dry run rolls back there. A `COMMIT` that fails, or comes with the warning of a
-//! commit that was not replicated, is not confirmed (exit code 4): run the import again, the
-//! marker answers.
+//! the chain's signed verify and the triggers; the marker; and the commit. A dry run rolls
+//! back there. A `COMMIT` that fails, or comes with the warning of a commit that was not
+//! replicated, is not confirmed (exit code 4): run the import again, the marker answers.
 
 use std::collections::BTreeSet;
 use std::sync::{Mutex, OnceLock};

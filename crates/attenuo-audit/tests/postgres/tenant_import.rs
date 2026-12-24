@@ -2656,8 +2656,9 @@ fn a_store_errors_text_is_shown_escaped() {
 }
 
 /// Another session that holds the lease's row past the wait for it: the import answers
-/// `in_use`, whichever of the config's two timeouts is the shorter, and writes nothing. Once the row is
-/// free the same import goes through. Any other error of that statement is an error still.
+/// `in_use`, whichever of the config's two timeouts is the shorter, and writes nothing. Once
+/// the row is free the same import goes through. Any other error of that statement is an error
+/// still.
 #[test]
 fn an_import_that_cannot_lock_the_lease_is_in_use() {
     let test = "an_import_that_cannot_lock_the_lease_is_in_use";
