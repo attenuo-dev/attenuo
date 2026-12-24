@@ -28,6 +28,7 @@ Task-oriented guides for people who want to run attenuo or build on it. They des
 | [Capacity](capacity.md) | Size the server: decisions per second, latency, database growth per million audit entries, memory, measured on one machine |
 | [Admin console](admin-console.md) | Look at the audit log, a decision, a lease tree, the loaded policies and the chain's signatures in a browser; revoke or reload from it if you allow writes |
 | [Console sign-in when your company only has SAML](console-saml-bridge.md) | Let operators sign in to the console through a SAML-only identity provider, with Keycloak as a bridge |
+| [End console access from your identity provider](console-scim.md) | Let your identity provider end the console sessions of a person who leaves, over SCIM. Setup pages for [Okta](console-scim/okta.md), [Microsoft Entra ID](console-scim/entra-id.md) and [another provider](console-scim/other-provider.md) |
 
 Suggested order: Getting started, then Identity providers and Integrating MCP clients, then Deploying.
 

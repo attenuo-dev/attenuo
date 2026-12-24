@@ -93,6 +93,10 @@ pub fn name_key(name: &str) -> String {
 /// they answer alike, and a SQLite file can be imported into Postgres.
 pub const MAX_ACCOUNT_TEXT_BYTES: usize = 1024;
 
+/// The [`AuditError::Overloaded`] of a write of an account or a group that waited too long for the
+/// lock which orders such writes (Postgres): others are at work, and nothing was written.
+pub const ACCOUNTS_BUSY: &str = "the lock of the console's accounts is busy";
+
 /// A text of a call that every store can keep: not empty, without a NUL, and at most
 /// [`MAX_ACCOUNT_TEXT_BYTES`] long, itself and its [`name_key`]. [`Text::of`] is the one check of
 /// it and the one way to get a `Text`, and a lookup ([`By`]) takes only a `Text`.
@@ -336,6 +340,16 @@ impl AccountCounts {
             (AccountState::Deleted, _) => &mut self.deleted,
         } += n;
     }
+}
+
+/// How many groups one issuer has, and how many memberships in all of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupCounts {
+    /// Its groups: what [`AccountBounds::max_groups`] bounds.
+    pub groups: usize,
+    /// The memberships of all its groups: what [`AccountBounds::max_members`] bounds. Those of
+    /// deleted accounts are kept, so they count.
+    pub members: usize,
 }
 
 /// The bounds of a write, given by the caller on each call.
@@ -853,6 +867,14 @@ pub trait ConsoleAccountStore: Send + Sync {
         id: &str,
     ) -> Result<Option<ConsoleGroupWithMembers>, AuditError>;
 
+    /// The group `id` without its members.
+    ///
+    /// # Errors
+    ///
+    /// A store fault (see [`ConsoleAccountStore`]).
+    fn console_group_row(&self, issuer: &str, id: &str)
+        -> Result<Option<ConsoleGroup>, AuditError>;
+
     /// The groups with this name, in any case, the oldest first. Only groups with an
     /// `external_id` can share a name.
     ///
@@ -889,17 +911,37 @@ pub trait ConsoleAccountStore: Send + Sync {
         limit: usize,
     ) -> Result<Page<ConsoleGroup>, AuditError>;
 
-    /// The groups of the account `id`, the oldest first. None for a deleted account: its
-    /// memberships are kept, not shown.
+    /// The groups of each of the accounts `ids`, the oldest first, by the account's id. An
+    /// account that is in no group is left out, and so is a deleted one: its memberships are
+    /// kept, not shown.
     ///
     /// # Errors
     ///
     /// A store fault (see [`ConsoleAccountStore`]).
-    fn console_groups_of_account(
+    fn console_groups_of_accounts(
         &self,
         issuer: &str,
-        id: &str,
-    ) -> Result<Vec<ConsoleGroup>, AuditError>;
+        ids: &[String],
+    ) -> Result<BTreeMap<String, Vec<ConsoleGroup>>, AuditError>;
+
+    /// How many members each of the groups `ids` shows ([`ConsoleGroupWithMembers::members`]),
+    /// by the group's id. A group that shows none is left out.
+    ///
+    /// # Errors
+    ///
+    /// A store fault (see [`ConsoleAccountStore`]).
+    fn console_group_sizes(
+        &self,
+        issuer: &str,
+        ids: &[String],
+    ) -> Result<BTreeMap<String, usize>, AuditError>;
+
+    /// How many groups the issuer has, and how many memberships.
+    ///
+    /// # Errors
+    ///
+    /// A store fault (see [`ConsoleAccountStore`]).
+    fn console_count_groups(&self, issuer: &str) -> Result<GroupCounts, AuditError>;
 }
 
 /// Why the account rule refuses a sign-in or a step-up.
@@ -1042,11 +1084,19 @@ pub(crate) trait AccountRows {
         issuer: &str,
         name: &Text<'_>,
     ) -> Result<Vec<ConsoleGroup>, AuditError>;
+    /// The groups of each of these accounts that is not deleted, the oldest first. No entry for
+    /// an account without one.
     fn groups_of(
         &mut self,
         issuer: &str,
-        account: &Text<'_>,
-    ) -> Result<Vec<ConsoleGroup>, AuditError>;
+        accounts: &[&str],
+    ) -> Result<BTreeMap<String, Vec<ConsoleGroup>>, AuditError>;
+    /// How many members that are not deleted each of these groups has. No entry for one without.
+    fn count_shown_members(
+        &mut self,
+        issuer: &str,
+        groups: &[&str],
+    ) -> Result<BTreeMap<String, usize>, AuditError>;
     fn count_groups(&mut self, issuer: &str) -> Result<usize, AuditError>;
     fn list_groups(
         &mut self,
@@ -1852,6 +1902,13 @@ pub(crate) fn read_group(
     Ok(Some(ConsoleGroupWithMembers { group, members }))
 }
 
+/// Those of `ids` that every store can look up. Any other one names nothing.
+pub(crate) fn storable(ids: &[String]) -> Vec<&str> {
+    ids.iter()
+        .filter_map(|id| Text::of(id).map(|t| t.text()))
+        .collect()
+}
+
 /// Implement [`ConsoleAccountStore`] for a store with two methods of its own: `account_write`,
 /// which runs a closure on the store's [`AccountRows`] in one write transaction and commits it,
 /// and `account_read`, which runs one on a snapshot.
@@ -2031,6 +2088,19 @@ macro_rules! impl_console_account_store {
                 self.account_read(|rows| crate::console_accounts::read_group(rows, issuer, id))
             }
 
+            fn console_group_row(
+                &self,
+                issuer: &str,
+                id: &str,
+            ) -> Result<Option<crate::console_accounts::ConsoleGroup>, crate::error::AuditError>
+            {
+                self.account_read(|rows| {
+                    let id = crate::console_accounts::Text::of(id);
+                    let by = id.as_ref().map(crate::console_accounts::By::Id);
+                    crate::console_accounts::find_group(rows, issuer, by, false)
+                })
+            }
+
             fn console_groups_by_display_name(
                 &self,
                 issuer: &str,
@@ -2076,14 +2146,36 @@ macro_rules! impl_console_account_store {
                 })
             }
 
-            fn console_groups_of_account(
+            fn console_groups_of_accounts(
                 &self,
                 issuer: &str,
-                id: &str,
-            ) -> Result<Vec<crate::console_accounts::ConsoleGroup>, crate::error::AuditError> {
-                self.account_read(|rows| match crate::console_accounts::Text::of(id) {
-                    Some(id) => rows.groups_of(issuer, &id),
-                    None => Ok(Vec::new()),
+                ids: &[String],
+            ) -> Result<
+                std::collections::BTreeMap<String, Vec<crate::console_accounts::ConsoleGroup>>,
+                crate::error::AuditError,
+            > {
+                let ids = crate::console_accounts::storable(ids);
+                self.account_read(|rows| rows.groups_of(issuer, &ids))
+            }
+
+            fn console_group_sizes(
+                &self,
+                issuer: &str,
+                ids: &[String],
+            ) -> Result<std::collections::BTreeMap<String, usize>, crate::error::AuditError> {
+                let ids = crate::console_accounts::storable(ids);
+                self.account_read(|rows| rows.count_shown_members(issuer, &ids))
+            }
+
+            fn console_count_groups(
+                &self,
+                issuer: &str,
+            ) -> Result<crate::console_accounts::GroupCounts, crate::error::AuditError> {
+                self.account_read(|rows| {
+                    Ok(crate::console_accounts::GroupCounts {
+                        groups: rows.count_groups(issuer)?,
+                        members: rows.count_members(issuer)?,
+                    })
                 })
             }
         }
@@ -2132,6 +2224,14 @@ fn page<T: Clone>(
 impl MemoryRows<'_> {
     fn groups_where(&self, keep: impl Fn(&ConsoleGroup) -> bool) -> Vec<&ConsoleGroup> {
         self.accounts.groups.values().filter(|g| keep(g)).collect()
+    }
+
+    /// Whether `account` is an account of the issuer that is not deleted.
+    fn is_shown(&self, issuer: &str, account: &str) -> bool {
+        self.accounts
+            .accounts
+            .get(account)
+            .is_some_and(|a| a.issuer == issuer && a.state != AccountState::Deleted)
     }
 }
 
@@ -2276,23 +2376,42 @@ impl AccountRows for MemoryRows<'_> {
     fn groups_of(
         &mut self,
         issuer: &str,
-        account: &Text<'_>,
-    ) -> Result<Vec<ConsoleGroup>, AuditError> {
-        let account = account.text();
-        let shown = self
-            .accounts
-            .accounts
-            .get(account)
-            .is_some_and(|a| a.issuer == issuer && a.state != AccountState::Deleted);
-        let rows = self.groups_where(|g| {
-            shown
-                && g.issuer == issuer
-                && self
-                    .accounts
-                    .members
-                    .contains(&(g.id.clone(), account.to_owned()))
-        });
-        Ok(page(rows, |g| (g.created_at, &g.id), 0, usize::MAX))
+        accounts: &[&str],
+    ) -> Result<BTreeMap<String, Vec<ConsoleGroup>>, AuditError> {
+        let mut found = BTreeMap::new();
+        for account in accounts.iter().filter(|a| self.is_shown(issuer, a)) {
+            let rows = self.groups_where(|g| {
+                g.issuer == issuer
+                    && self
+                        .accounts
+                        .members
+                        .contains(&(g.id.clone(), (*account).to_owned()))
+            });
+            if !rows.is_empty() {
+                let rows = page(rows, |g| (g.created_at, &g.id), 0, usize::MAX);
+                found.insert((*account).to_owned(), rows);
+            }
+        }
+        Ok(found)
+    }
+
+    fn count_shown_members(
+        &mut self,
+        issuer: &str,
+        groups: &[&str],
+    ) -> Result<BTreeMap<String, usize>, AuditError> {
+        let mut found = BTreeMap::new();
+        for (group, account) in &self.accounts.members {
+            let asked = groups.contains(&group.as_str());
+            let of_issuer = self.accounts.groups.get(group);
+            if asked
+                && of_issuer.is_some_and(|g| g.issuer == issuer)
+                && self.is_shown(issuer, account)
+            {
+                *found.entry(group.clone()).or_default() += 1;
+            }
+        }
+        Ok(found)
     }
 
     fn count_groups(&mut self, issuer: &str) -> Result<usize, AuditError> {

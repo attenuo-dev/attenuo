@@ -353,6 +353,17 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// The store is too busy for this call, and nothing was written: the answer of the in-flight cap.
+fn overloaded() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        crate::limits::OVERLOADED_DETAIL,
+    )
+    .with_description(crate::limits::OVERLOADED)
+    .with_retry_after(1)
+}
+
 /// The one mapping of a store refusal to an HTTP answer, so a route that uses `?` on a domain
 /// variant answers with its status rather than a 500.
 ///
@@ -499,13 +510,16 @@ impl From<attenuo_audit::AuditError> for ApiError {
             // overload, answered as the in-flight cap answers, naming no tenant and no count.
             // Only a tenant other than the default has such a share, so with tenancy off
             // nothing reaches this arm.
-            E::Overloaded(why) if attenuo_audit::is_tenant_share(why) => ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "temporarily_unavailable",
-                crate::limits::OVERLOADED_DETAIL,
-            )
-            .with_description(crate::limits::OVERLOADED)
-            .with_retry_after(1),
+            E::Overloaded(why) if attenuo_audit::is_tenant_share(why) => overloaded(),
+            // A write of the console's accounts or groups (Postgres): an overload too, and the
+            // operator can do something about it.
+            E::Overloaded(attenuo_audit::ACCOUNTS_BUSY) => {
+                tracing::warn!(
+                    "a change of the console's accounts was not made: it waited for others longer \
+                     than [store] lock_timeout_ms or statement_timeout_ms"
+                );
+                overloaded()
+            }
             // The keys of sealed values cannot be had now (ADR-0040): a later try may succeed.
             // Nothing reaches this while `[encryption]` is refused at start.
             E::Sealing {
@@ -1340,6 +1354,10 @@ mod tests {
         let quota = ApiError::from(E::Overloaded(attenuo_audit::QUOTA_BUSY));
         assert_eq!(quota.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(quota.stable_code(), crate::limits::OVERLOADED);
+        // A change of the console's accounts that waited too long for the others (Postgres).
+        let accounts = ApiError::from(E::Overloaded(attenuo_audit::ACCOUNTS_BUSY));
+        assert_eq!(accounts.stable_code(), crate::limits::OVERLOADED);
+        assert_eq!(accounts.retry_after, Some(1));
         let queue = ApiError::from(E::Overloaded("the audit writer's queue is full"));
         assert_eq!(queue.status, StatusCode::INTERNAL_SERVER_ERROR);
     }

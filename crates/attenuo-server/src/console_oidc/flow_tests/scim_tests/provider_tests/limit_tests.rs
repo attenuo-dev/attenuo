@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use super::*;
 
 /// A server whose section is changed by `f`.
-async fn start_with(f: impl FnOnce(&mut Config)) -> (H, Provider) {
+pub(super) async fn start_with(f: impl FnOnce(&mut Config)) -> (H, Provider) {
     let h = start(UnknownAccountsRule::Refuse).await;
     let h = restart(h, f).await;
     let p = Provider::of(&h).await;
@@ -449,7 +449,7 @@ async fn no_log_line_holds_a_name_a_token_or_a_query() {
     assert_eq!(bad, Vec::<&str>::new());
 }
 
-/// The three descriptions, and the parts of SCIM that are not served.
+/// The descriptions, and the parts of SCIM that are not served.
 #[tokio::test]
 async fn the_listener_says_what_it_serves() {
     let (_h, p) = start_with(|_| {}).await;
@@ -461,12 +461,11 @@ async fn the_listener_says_what_it_serves() {
         config.body["filter"],
         json!({"supported": true, "maxResults": 200})
     );
-    for (list, one) in [
-        (
-            "/scim/v2/ResourceTypes",
-            "/scim/v2/ResourceTypes/User".to_owned(),
-        ),
-        ("/scim/v2/Schemas", format!("/scim/v2/Schemas/{USER_URN}")),
+    let types = ["User", "Group"].map(|t| format!("/scim/v2/ResourceTypes/{t}"));
+    let schemas = [USER_URN, GROUP_URN].map(|urn| format!("/scim/v2/Schemas/{urn}"));
+    for (list, each) in [
+        ("/scim/v2/ResourceTypes", &types),
+        ("/scim/v2/Schemas", &schemas),
     ] {
         // Paging, sorting and `attributes` are ignored.
         for query in [
@@ -475,13 +474,16 @@ async fn the_listener_says_what_it_serves() {
         ] {
             let all = p.get(&format!("{list}{query}")).await;
             assert_eq!(all.body["schemas"], json!([LIST_URN]));
-            assert_eq!(all.body["totalResults"], 1);
-            let shown = p.get(&format!("{one}{query}")).await;
-            assert_eq!(all.body["Resources"], json!([shown.body]));
-            assert_eq!(shown.body["meta"]["location"], one.as_str());
+            assert_eq!(all.body["totalResults"], 2);
+            assert_eq!(all.body["Resources"].as_array().unwrap().len(), 2);
+            for (n, one) in each.iter().enumerate() {
+                let shown = p.get(&format!("{one}{query}")).await;
+                assert_eq!(all.body["Resources"][n], shown.body);
+                assert_eq!(shown.body["meta"]["location"], one.as_str());
+            }
         }
         assert_eq!(p.get(&format!("{list}/nothing")).await.status, 404);
-        for path in [list, one.as_str()] {
+        for path in [list, each[0].as_str(), each[1].as_str()] {
             assert_eq!(
                 p.get(&format!("{path}?filter=x")).await.refusal(),
                 (403, None)
@@ -680,8 +682,7 @@ async fn a_server_runs_the_listener_beside_the_others() {
             key_exchange: crate::config::KeyExchange::default(),
         });
     }
-    let state =
-        Arc::new(AppState::from_config_accepting_scim_for_tests(&s.cfg, s.clock.clone()).unwrap());
+    let state = Arc::new(AppState::from_config_with_clock(&s.cfg, s.clock.clone()).unwrap());
     let app = crate::router(state.clone(), Vec::new(), &s.cfg);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let main = listener.local_addr().unwrap();
@@ -756,7 +757,7 @@ async fn a_certificate_that_cannot_be_read_refuses_the_start() {
         client_certificates: crate::config::ClientCertificates::Off,
         key_exchange: crate::config::KeyExchange::default(),
     });
-    let e = AppState::from_config_accepting_scim_for_tests(&s.cfg, s.clock.clone())
+    let e = AppState::from_config_with_clock(&s.cfg, s.clock.clone())
         .err()
         .expect("a refusal");
     assert!(format!("{e:#}").contains("[admin_ui.scim.tls]"), "{e:#}");

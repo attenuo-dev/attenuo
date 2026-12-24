@@ -207,8 +207,6 @@ impl Problem {
 /// `body` as a call of this `kind`.
 pub(crate) fn read(kind: Kind, body: &[u8]) -> UserCall {
     let mut call = UserCall::default();
-    // Some clients write a byte order mark. RFC 8259 section 8.1 lets a reader ignore it.
-    let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
     let json = match kind {
         Kind::Create | Kind::Replace => json(Place::User, body),
         Kind::Patch => patch_json(body),
@@ -371,7 +369,8 @@ fn unread_operation(paths: &[&Json], values: &[&Json], call: &mut UserCall) {
 fn may_name_user(path: &Json) -> bool {
     match path {
         Json::Text(path) => {
-            path.trim().is_empty() || matches!(named(path), Named::User | Named::UnreadUser)
+            path.trim().is_empty()
+                || matches!(named::<Kept>(path), Named::Whole | Named::UnreadWhole)
         }
         _ => true,
     }
@@ -396,8 +395,10 @@ fn names_active(path: &Json) -> bool {
 fn place_of_value(operation: &[(String, Json)]) -> Place<'static> {
     let ops: Vec<Op> = all(operation, "op").map(Op::of).collect();
     let paths: Vec<&Json> = all(operation, "path").collect();
-    let is_kept = |p: &Json| matches!(p, Json::Text(p) if matches!(named(p), Named::Kept(_)));
-    let is_unread_user = |p: &Json| matches!(p, Json::Text(p) if named(p) == Named::UnreadUser);
+    let is_kept =
+        |p: &Json| matches!(p, Json::Text(p) if matches!(named::<Kept>(p), Named::Kept(_)));
+    let is_unread_user =
+        |p: &Json| matches!(p, Json::Text(p) if named::<Kept>(p) == Named::UnreadWhole);
     if matches!(ops[..], [Op::Remove]) {
         Place::Skipped
     } else if paths.iter().any(|p| is_unread_user(p)) {
@@ -466,11 +467,11 @@ fn set_path(path: &str, value: Option<&Json>, call: &mut UserCall) {
         Named::Kept(Kept::ExternalId) => set_external_id(&values, call),
         Named::Unread(Kept::Active) => active_unread(value, call),
         Named::Unread(kept) => call.problem(unread(kept)),
-        Named::User => match value {
+        Named::Whole => match value {
             Some(value) => set_whole(value, call),
             None => call.problem(Problem::Value),
         },
-        Named::UnreadUser => {
+        Named::UnreadWhole => {
             call.problem(Problem::Path);
             if let Some(value) = value {
                 only_what_takes_away(value, call);
@@ -502,8 +503,8 @@ fn remove_path(path: &str, call: &mut UserCall) {
         Named::Kept(Kept::ExternalId) => call.problem(Problem::ExternalIdRemoved),
         Named::Unread(kept) => call.problem(unread(kept)),
         // The whole user: `DELETE` is the call for that.
-        Named::User => call.problem(Problem::NoTarget),
-        Named::UnreadUser => call.problem(Problem::Path),
+        Named::Whole => call.problem(Problem::NoTarget),
+        Named::UnreadWhole => call.problem(Problem::Path),
         Named::ReadOnly => call.problem(Problem::ReadOnly),
         Named::Schemas | Named::Other => {
             if !is_path(path) {
@@ -636,11 +637,11 @@ impl<'a> Members<'a> {
                 }
                 // The attributes under the URN of their schema, as those of an extension are
                 // written. They are attributes of the same user.
-                Named::User => match value {
+                Named::Whole => match value {
                     Json::Object(members) => self.add(members),
                     _ => self.unread_user(value),
                 },
-                Named::UnreadUser => self.unread_user(value),
+                Named::UnreadWhole => self.unread_user(value),
                 Named::Schemas | Named::ReadOnly | Named::Other => {}
             }
         }

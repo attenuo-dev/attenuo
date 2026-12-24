@@ -53,6 +53,8 @@ pub(crate) fn apply(state: &AppState, operator: &str) -> Result<(), String> {
     if ended.sessions == 0 && ended.sign_ins == 0 {
         tracing::info!(
             accounts = settings.is_some(),
+            issuer = settings.as_ref().map(|s| s.issuer.as_str()),
+            client_id = settings.as_ref().map(|s| s.client_id.as_str()),
             join_claim = settings.as_ref().map(|s| s.join_claim.as_str()),
             unknown_accounts = settings
                 .as_ref()
@@ -65,6 +67,8 @@ pub(crate) fn apply(state: &AppState, operator: &str) -> Result<(), String> {
             sessions = ended.sessions,
             sign_ins_cancelled = ended.sign_ins,
             accounts = settings.is_some(),
+            issuer = settings.as_ref().map(|s| s.issuer.as_str()),
+            client_id = settings.as_ref().map(|s| s.client_id.as_str()),
             join_claim = settings.as_ref().map(|s| s.join_claim.as_str()),
             unknown_accounts = settings
                 .as_ref()
@@ -113,6 +117,7 @@ pub(crate) fn apply(state: &AppState, operator: &str) -> Result<(), String> {
 fn count_accounts(state: &AppState) {
     if let Some(accounts) = crate::scim::accounts::Accounts::of(state) {
         accounts.count();
+        crate::scim::group_calls::Groups::new(&accounts).count();
         return;
     }
     let Some(oidc) = state.console_oidc() else {

@@ -9,10 +9,10 @@ use crate::scim::ScimError;
 
 /// The refused change of a record that was written first.
 pub(in super::super) const NOT_DONE: &str = "change_not_applied";
-const UNAUDITED: &str = "attenuo_admin_actions_unaudited_total";
+pub(super) const UNAUDITED: &str = "attenuo_admin_actions_unaudited_total";
 
 /// Run `sql` on the server's database, beside the server.
-fn sql(h: &H, sql: &str) {
+pub(super) fn sql(h: &H, sql: &str) {
     rusqlite::Connection::open(h.dir.path().join("audit.sqlite"))
         .unwrap()
         .execute_batch(sql)
@@ -24,7 +24,7 @@ pub(in super::super) fn digest(h: &H, person: &str) -> String {
 }
 
 /// A 500 that does not say why.
-fn assert_fault(a: &Answer, what: &str) {
+pub(super) fn assert_fault(a: &Answer, what: &str) {
     assert_eq!(a.status, 500, "{what}: {a:?}");
     let detail = a.body["detail"].as_str().unwrap();
     assert!(detail.starts_with("server_error: "), "{what}: {detail}");
@@ -215,7 +215,7 @@ impl attenuo_token::ExternalSigner for Switched {
 
 /// Bring the audit log to its bound of records without a checkpoint, with a signer that is away.
 /// The answer to the first create that was not recorded.
-async fn at_the_bound(h: &H, p: &Provider, every: u64) -> Answer {
+pub(super) async fn at_the_bound(h: &H, p: &Provider, every: u64) -> Answer {
     let pkcs8 =
         ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
     let signer = Arc::new(Switched {
@@ -568,8 +568,7 @@ async fn a_start_without_the_section_warns_of_people_who_were_blocked() {
     let started = |s: &Stopped, cfg: &Config| {
         let mut state = None;
         let lines = crate::scim::listener_tests::lines_of(|| {
-            state =
-                Some(AppState::from_config_accepting_scim_for_tests(cfg, s.clock.clone()).unwrap());
+            state = Some(AppState::from_config_with_clock(cfg, s.clock.clone()).unwrap());
         });
         (state.unwrap().released(), lines)
     };

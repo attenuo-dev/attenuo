@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use attenuo_server::config::AgentConfig;
 
+pub mod console_idp;
 pub mod sealed;
 pub mod second_issuer;
 pub mod tls;

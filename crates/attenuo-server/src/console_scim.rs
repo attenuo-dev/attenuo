@@ -1,8 +1,6 @@
 //! `[admin_ui.scim]` in a running server (ADR-0045): the settings read at start, and the
 //! tokens of the identity provider, which `POST /admin/operators/reload` can change.
 //!
-//! No config turns this on yet: the start refuses the section
-//! ([`Config::refuse_console_scim_at_start`](crate::config::Config::refuse_console_scim_at_start)).
 //! There is no route and no listener here: those are in the `scim` module. The sign-in reads the
 //! settings through [`crate::console_oidc`].
 //!
@@ -212,9 +210,49 @@ impl ConsoleScim {
         self.tokens.snapshot()
     }
 
+    /// Say in the log that the section is experimental.
+    pub(crate) fn warn_experimental(&self) {
+        tracing::warn!(
+            provider = %self.section.name,
+            listen = %self.section.listen,
+            unknown_accounts = ?self.section.unknown_accounts,
+            "[admin_ui.scim] is experimental: the identity provider can end console access with \
+             SCIM calls (ADR-0045). It may change in a later release, and it was not tried with \
+             any commercial identity provider, only with calls made as RFC 7644 and the pages of \
+             two providers show them. Keep a check of your own for people who leave"
+        );
+    }
+
     /// Put `tokens` in force and return those they replace.
     pub(crate) fn swap(&self, tokens: Arc<ScimTokens>, changing: &Changing<'_>) -> Arc<ScimTokens> {
         self.tokens.replace(changing, tokens)
+    }
+}
+
+/// Refuse, in `scan`, each tenant whose `[[operators]]` hold one of the provider's tokens in
+/// force in `scim`, expired or not, before `crate::tenancy::merge`, as
+/// `crate::tenancy::refuse_platform_tokens` does for a platform credential: a token that works
+/// for the provider gives no role in a tenant either. `None`, without `[admin_ui.scim]`, refuses
+/// nothing. The reason names the operator, never the token or its digest.
+pub(crate) fn refuse_provider_tokens(scan: &mut crate::tenancy::Scan, scim: Option<&ConsoleScim>) {
+    let Some(tokens) = scim.map(ConsoleScim::tokens) else {
+        return;
+    };
+    for (name, slot) in &mut scan.tenants {
+        let Ok(spec) = slot else { continue };
+        let taken = spec
+            .operators
+            .named_digests()
+            .filter(|(_, d)| tokens.0.iter().any(|t| t.sha256 == *d))
+            .map(|(op, _)| op)
+            .min();
+        if let Some(op) = taken {
+            *slot = Err(format!(
+                "tenant `{name}`: [[operators]] `{op}` has the token of the identity provider \
+                 ([[admin_ui.scim.tokens]]); a tenant's operator may not share a token with the \
+                 identity provider"
+            ));
+        }
     }
 }
 

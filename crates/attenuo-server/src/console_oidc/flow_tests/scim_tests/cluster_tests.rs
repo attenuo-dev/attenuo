@@ -6,7 +6,7 @@ use attenuo_audit::postgres::CommitFault;
 use super::provider_tests::fault_tests::{between, digest, refused_block, says, NOT_DONE};
 use super::provider_tests::{
     access_tests, records_by, scenarios_tests as scenarios, state_of, told, user, with, Answer,
-    Provider, ACTIVATE, BY_REFUSED, CREATE, DEACTIVATE, DELETE, DONE, USERS,
+    Provider, ACTIVATE, BY_REFUSED, CREATE, DEACTIVATE, DELETE, DONE, GROUPS, USERS,
 };
 use super::*;
 use crate::join_settings::cluster_tests::Db;
@@ -14,8 +14,14 @@ use crate::join_settings::cluster_tests::Node;
 use crate::scim::limits::Step;
 
 /// A node that leads, with its listeners and the test provider; `None` without a database.
-async fn leader(test: &str) -> Option<(Db, Node, H)> {
+pub(super) async fn leader(test: &str) -> Option<(Db, Node, H)> {
     let db = Db::new(test).await?;
+    let (node, h) = lead(&db, |_| {}).await;
+    Some((db, node, h))
+}
+
+/// The same on `db`, with the config of the node changed by `f` and not in its file.
+pub(super) async fn lead(db: &Db, f: impl FnOnce(&mut Config)) -> (Node, H) {
     let dir = tempfile::tempdir().unwrap();
     let clock = ManualClock::new();
     let secret = format!("s{}", hex::encode(super::super::super::random32()));
@@ -37,11 +43,12 @@ async fn leader(test: &str) -> Option<(Db, Node, H)> {
     let path = dir.path().join("attenuo.toml");
     std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
     cfg.source_path = Some(path);
+    f(&mut cfg);
     idp_names(&idp, json!(ALICE));
     let node = db.start_with("a", cfg.clone(), clock.clone()).await;
     assert!(node.eventually_serving().await.is_some());
     let h = listen(node.state().clone(), idp, clock, cfg, dir, listener).await;
-    Some((db, node, h))
+    (node, h)
 }
 
 /// Every step a browser takes, on a node that leads: a sign-in, a request with the session, a
@@ -163,6 +170,10 @@ async fn a_node_that_does_not_lead_sends_the_provider_away() {
     };
     let on_a = Provider::of(&h).await;
     let id = on_a.made(ALICE).await;
+    let group = json!({"displayName": "Staff", "members": [{"value": id}],
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"]});
+    let made = on_a.text("POST", GROUPS, &group.to_string()).await;
+    assert_eq!(made.status, 201, "{made:?}");
     let b = db.start_with("b", h.cfg.clone(), h.clock.clone()).await;
     let on_b = Provider::on(b.state()).await;
     let at = format!("{USERS}/{id}");
@@ -171,6 +182,8 @@ async fn a_node_that_does_not_lead_sends_the_provider_away() {
         on_b.set(&id, false).await,
         on_b.post(&user("x", "x")).await,
         on_b.get("/scim/v2/Schemas").await,
+        on_b.get(GROUPS).await,
+        on_b.text("POST", GROUPS, &group.to_string()).await,
         on_b.get("/scim/v2/nothing").await,
         on_b.send("GET", USERS, &[], Vec::new()).await,
     ];
@@ -180,6 +193,8 @@ async fn a_node_that_does_not_lead_sends_the_provider_away() {
         assert!(detail.starts_with("not_leader: "), "{detail}");
         assert!(r.headers.contains_key("retry-after"), "{r:?}");
     }
+    // The two that would change an account had their number before the gate looked at them.
+    assert_eq!(b.state().scim_limits.as_ref().unwrap().calls_arrived(), 2);
     db.assert("(SELECT count(*) FROM console_accounts WHERE state = 'active' AND NOT held) = 1");
     db.assert("(SELECT count(*) FROM audit WHERE tool LIKE 'admin.console.accounts.%') = 1");
 
@@ -202,6 +217,11 @@ async fn a_node_that_does_not_lead_sends_the_provider_away() {
         text.contains("attenuo_scim_accounts{state=\"active\"} 1\n"),
         "{text}"
     );
+    for line in ["scim_groups 1", "scim_group_members 1"] {
+        assert!(text.contains(&format!("attenuo_{line}\n")), "{text}");
+    }
+    let groups = on_b.get(GROUPS).await;
+    assert_eq!(groups.body["Resources"][0]["members"][0]["value"], *id);
     let shown = on_b.get(&at).await;
     assert_eq!((shown.status, &shown.body["active"]), (200, &json!(true)));
     assert_eq!(on_b.set(&id, false).await.status, 200);
@@ -211,31 +231,116 @@ async fn a_node_that_does_not_lead_sends_the_provider_away() {
     );
 }
 
+/// People who began to sign in on one node, and whose browsers come back to the next leader. Whoever
+/// was taken out of a group or switched off in between gets no session, whether the first node did
+/// it or the second one. Whoever was left alone gets one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_that_crosses_a_takeover_sees_who_was_taken_out() {
+    let test = "a_sign_in_that_crosses_a_takeover_sees_who_was_taken_out";
+    let Some((db, a, h)) = leader(test).await else {
+        return;
+    };
+    let p = Provider::of(&h).await;
+    // Taken out and switched off by the first node, the same by the second one, and left alone.
+    let people = ["out-a", "off-a", "out-b", "off-b", "stays"];
+    let mut ids = Vec::new();
+    for person in people {
+        ids.push(p.made(person).await);
+    }
+    let members: Vec<Value> = ids.iter().map(|id| json!({ "value": id })).collect();
+    let group = json!({"displayName": "Staff", "members": members,
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"]});
+    let made = p.text("POST", GROUPS, &group.to_string()).await;
+    assert_eq!(made.status, 201, "{made:?}");
+    let group = format!("{GROUPS}/{}", made.body["id"].as_str().unwrap());
+    let take_out = async |p: &Provider, id: &str| {
+        let out = json!({"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{"op": "remove", "path": format!("members[value eq \"{id}\"]")}]});
+        assert_eq!(p.text("PATCH", &group, &out.to_string()).await.status, 204);
+    };
+
+    let mut begun = Vec::new();
+    for _ in people {
+        let s = h.start_login().await;
+        let code = h.idp.authorize(&s.location);
+        begun.push((s, code));
+    }
+    take_out(&p, &ids[0]).await;
+    assert_eq!(p.set(&ids[1], false).await.status, 200);
+
+    // The first node stops, and the second one leads.
+    let b = db.start_with("b", h.cfg.clone(), h.clock.clone()).await;
+    let H {
+        state,
+        oidc,
+        console,
+        main,
+        admin,
+        idp,
+        clock,
+        cfg,
+        dir,
+        ..
+    } = h;
+    drop((p, oidc, console, main, admin, state, a));
+    db.run_out();
+    assert!(b.eventually_serving().await.is_some());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h = listen(b.state().clone(), idp, clock, cfg, dir, listener).await;
+    let p = Provider::of(&h).await;
+    take_out(&p, &ids[2]).await;
+    assert_eq!(p.set(&ids[3], false).await.status, 200);
+
+    let refusals = [
+        Some(AGAIN),
+        Some(INACTIVE),
+        Some(AGAIN),
+        Some(INACTIVE),
+        None,
+    ];
+    for ((person, (s, code)), refusal) in people.iter().zip(&begun).zip(refusals) {
+        idp_names(&h.idp, json!(person));
+        let query = [("code", code.as_str()), ("state", s.state.as_str())];
+        if let Some(refusal) = refusal {
+            let r = h.refused(&query, Some(&s.login_cookie)).await;
+            assert_eq!(as_str(&r), refusal, "{person}");
+        } else {
+            let r = h.callback(&query, Some(&s.login_cookie)).await;
+            assert_eq!(r.status(), StatusCode::SEE_OTHER, "{person}");
+        }
+    }
+    db.assert("(SELECT array_agg(external_id) FROM console_sessions) = ARRAY['stays']");
+    // Someone who was only taken out of the group signs in again.
+    idp_names(&h.idp, json!("out-a"));
+    let again = h.sign_in().await;
+    assert_eq!(h.whoami(&again).await.0, StatusCode::OK);
+}
+
 /// The reason of the second record of a change that may have been made.
 const NOT_KNOWN: &str = "change_outcome_unknown";
 /// A part of the line for access that may have been taken away, with no record of it.
-const NO_RECORD: &str = "what it did is not known";
+pub(super) const NO_RECORD: &str = "what it did is not known";
 
 /// The faults of the account store of a node that leads.
-struct Faults<'a> {
-    h: &'a H,
-    p: Provider,
+pub(super) struct Faults<'a> {
+    pub(super) h: &'a H,
+    pub(super) p: Provider,
 }
 
 impl Faults<'_> {
     /// Run `f` at `step` of the next call.
-    fn at(&self, step: Step, f: impl FnOnce() + Send + 'static) {
+    pub(super) fn at(&self, step: Step, f: impl FnOnce() + Send + 'static) {
         let limits = self.h.state.scim_limits.as_ref().unwrap();
         limits.hooks.lock().unwrap().push((step, Box::new(f)));
     }
 
     /// The `COMMIT` of the next change of an account meets `fault`.
-    fn next(&self, fault: CommitFault) {
+    pub(super) fn next(&self, fault: CommitFault) {
         self.next_after(fault, || {});
     }
 
     /// The same, with `f` run just before it, after the first look.
-    fn next_after(&self, fault: CommitFault, f: impl FnOnce() + Send + 'static) {
+    pub(super) fn next_after(&self, fault: CommitFault, f: impl FnOnce() + Send + 'static) {
         let state = self.h.state.clone();
         self.at(Step::Write, move || {
             f();
@@ -268,7 +373,7 @@ impl Faults<'_> {
     }
 
     /// Whether the last call came past every step that was set for it.
-    fn all_ran(&self) -> bool {
+    pub(super) fn all_ran(&self) -> bool {
         let limits = self.h.state.scim_limits.as_ref().unwrap();
         let left = std::mem::take(&mut *limits.hooks.lock().unwrap());
         left.is_empty()

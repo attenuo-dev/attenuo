@@ -175,8 +175,7 @@ impl Server {
             scim.tls = section(SCIM);
         }
         let clock = attenuo_core::clock::system_clock();
-        let state =
-            Arc::new(AppState::from_config_accepting_scim_for_tests(&config, clock).unwrap());
+        let state = Arc::new(AppState::from_config_with_clock(&config, clock).unwrap());
         Self {
             dir,
             ca,

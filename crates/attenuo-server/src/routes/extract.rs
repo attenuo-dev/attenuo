@@ -188,14 +188,23 @@ impl std::ops::Deref for Body {
 /// The [`ApiError`] for a body that could not be read.
 pub fn body_rejection(rejection: BytesRejection) -> ApiError {
     tracing::debug!(error = ?rejection.body_text(), "request body refused");
-    if crate::limits::is_body_timeout(&rejection) {
+    body_refused(
+        crate::limits::is_body_timeout(&rejection),
+        rejection.status() == StatusCode::PAYLOAD_TOO_LARGE,
+    )
+}
+
+/// The same for a body that `timed_out`, that is `too_large`, or that could not be read for another
+/// reason.
+pub(crate) fn body_refused(timed_out: bool, too_large: bool) -> ApiError {
+    if timed_out {
         return ApiError::new(
             StatusCode::REQUEST_TIMEOUT,
             crate::limits::REQUEST_TIMEOUT,
             "the request body did not arrive in time",
         );
     }
-    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+    if too_large {
         ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             REQUEST_TOO_LARGE,
