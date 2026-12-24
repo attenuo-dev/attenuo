@@ -752,24 +752,19 @@ pub(crate) fn put_keyring_in_force(
     };
     imports::hold_in(&mut next, refused);
     let early = judged_too_early(s, &next, &fresh);
-    if !early.is_empty() {
-        if crate::cluster_status::holding(s) {
-            close(&fresh);
-            return Err(crate::error::ApiError::new(
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                "temporarily_unavailable",
-                "the database connection was opened again while the tenants' keys were read \
-                 again, so their audit chains must be judged once more",
-            ));
-        }
-        for name in imports::hold_in(&mut next, early) {
-            close(&[name]);
-        }
-    }
-    s.leadership
-        .change_memory(|c| s.tenants().replace_keyring(c, Arc::new(next)))
-        .inspect_err(|_| close(&fresh))
-        .map(drop)
+    let put = if !early.is_empty() && crate::cluster_status::holding(s) {
+        Err(crate::error::ApiError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "the database connection was opened again while the tenants' keys were read again, \
+             so their audit chains must be judged once more",
+        ))
+    } else {
+        close(&imports::hold_in(&mut next, early));
+        s.leadership
+            .change_memory(|c| s.tenants().replace_keyring(c, Arc::new(next)))
+    };
+    put.inspect_err(|_| close(&fresh)).map(drop)
 }
 
 /// The tenants of `names` whose keys in `next` are on their chains and were judged before the

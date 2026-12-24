@@ -1088,6 +1088,9 @@ fn a_chain_whose_keys_change_during_the_check_is_judged_under_the_new_ones() {
         let held = check.take_held();
         assert_eq!(held.contains_key(&t("acme")), planted, "{held:?}");
         assert_eq!(asked.lock().unwrap()["acme"].len(), 2, "read again once");
+        // The judgement stands for the keys of the second read, which are the chain's now.
+        let now = check.keys_for(&t("acme"));
+        assert_eq!(check.judged_since_the_last_run(&t("acme"), &now), !planted);
     }
 }
 
