@@ -29,7 +29,9 @@
  * `chain` member names the chain and its form. An export of any chain whose range holds a sealed
  * entry has one of format `attenuo-audit-export-v4`, with a `chain` member when the chain is not
  * the default one; no released server writes it yet. Say which chain you expect with `tenant` or
- * `platform`: a file of another chain throws `ExportError`. A chain imported from another store
+ * `platform`: a file of another chain throws `ExportError`. So does an opened copy of a log
+ * (`attenuo audit export --open`, format `attenuo-audit-opened-v1`), which is a copy to read and
+ * no evidence. A chain imported from another store
  * starts with a section that store signed, in the version 1 formats, and goes on with the
  * tenant's own rows, in the version 2 formats. Nothing signs the header, so give the source
  * store's keys apart (`sourcePublicKeys`) and say where the import ended (`importedThrough`).
@@ -94,6 +96,8 @@ export const EXPORT_FORMAT_V3 = "attenuo-audit-export-v3";
  * it yet.
  */
 export const EXPORT_FORMAT_V4 = "attenuo-audit-export-v4";
+/** The `format` of an opened copy (`attenuo audit export --open`), which is no export. */
+const OPENED_FORMAT = "attenuo-audit-opened-v1";
 /** Value of a shipped checkpoint's `format` member. */
 export const SHIPPED_FORMAT = "attenuo-shipped-checkpoint-v1";
 /** The tool of a prune's own audit record. */
@@ -1661,6 +1665,17 @@ function parseLine(text: string, where: string): JsonValue {
   }
 }
 
+/** Refuse the header of an opened copy, before anything else is read of the file. */
+function refuseOpened(header: unknown): void {
+  if (isObj(header) && header.format === OPENED_FORMAT) {
+    throw new ExportError(
+      `this file is an opened copy of an audit log (\`${OPENED_FORMAT}\`, written by \`attenuo ` +
+        "audit export --open`): a copy to read, with its sealed records in the clear. It is no " +
+        "evidence, so it cannot be verified, linked or imported. Take an export without `--open`",
+    );
+  }
+}
+
 function parse(text: string): Parsed {
   let header: Obj | undefined;
   const entries: Entry[] = [];
@@ -1674,6 +1689,7 @@ function parse(text: string): Parsed {
     }
   }
   if (isObj(whole) && !("type" in whole)) {
+    refuseOpened(whole.header);
     if (whole.header !== undefined) header = whole.header as Obj;
     const rawEntries = whole.entries ?? [];
     const rawCps = whole.checkpoints ?? [];
@@ -1692,6 +1708,7 @@ function parse(text: string): Parsed {
       const kind = obj.type;
       if (kind === "header") {
         if (header !== undefined) throw new ExportError(`${where}: second header`);
+        refuseOpened(obj);
         header = obj;
       } else if (kind === "entry") {
         entries.push(toEntry(obj, where));

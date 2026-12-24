@@ -61,6 +61,16 @@
 //! add up. A tenant removed or disabled is no longer served at once; its share is kept while
 //! a request still holds one of its permits, so serving it again at once gives it the same
 //! share, never a second one.
+//!
+//! **Opened copies** ([`Limits::start_opened_copy`]). `GET /admin/audit/export?open=true` opens
+//! sealed records, and each key it needs can cost a call to a key service that holds a thread of
+//! the blocking pool for as long as it takes. All handlers do their store work on that pool, and
+//! a streamed answer has no place in the in-flight cap. So a copy holds a place of its own from
+//! its request until it asks for no more keys: at most [`OPENED_COPIES_PER_CHAIN`] of one chain,
+//! at most [`OPENED_COPIES_OF_TENANTS`] of the chains of tenants other than the default together,
+//! and at most [`OPENED_COPIES`] on the server. One more is answered `503` `overloaded` before a
+//! line is sent. The numbers are fixed, and hold on every listener, also with
+//! `max_in_flight = 0`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future as _;
@@ -141,6 +151,42 @@ pub(crate) struct Limits {
     metrics: Arc<Metrics>,
     /// When a full table was last logged, so a flood of new callers logs once in a while.
     full_logged: Mutex<Option<Instant>>,
+    /// How many opened copies of each chain are being written.
+    opened_copies: Arc<Mutex<CopiesRunning>>,
+}
+
+/// The most opened copies of one chain at once.
+pub(crate) const OPENED_COPIES_PER_CHAIN: usize = 2;
+
+/// The most opened copies at once of all chains but the default tenant's and the platform's,
+/// for which the rest of [`OPENED_COPIES`] stays, however many tenants ask.
+pub(crate) const OPENED_COPIES_OF_TENANTS: usize = 6;
+
+/// The most opened copies on the server at once.
+pub(crate) const OPENED_COPIES: usize = 8;
+
+/// By the tenant whose chain it is, `None` for the platform chain. No entry is 0.
+type CopiesRunning = BTreeMap<Option<attenuo_core::TenantId>, usize>;
+
+/// The place of one opened copy, given back when dropped.
+pub(crate) struct OpenedCopy {
+    of: Option<attenuo_core::TenantId>,
+    all: Arc<Mutex<CopiesRunning>>,
+}
+
+impl Drop for OpenedCopy {
+    fn drop(&mut self) {
+        let mut all = self
+            .all
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(running) = all.get_mut(&self.of) {
+            *running -= 1;
+            if *running == 0 {
+                all.remove(&self.of);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for RateTables {
@@ -471,7 +517,57 @@ impl Limits {
             shares: Mutex::new(BTreeMap::new()),
             metrics,
             full_logged: Mutex::new(None),
+            opened_copies: Arc::default(),
         }
+    }
+
+    /// The place of an opened copy of the chain of `tenant` (`None`: the platform chain), to be
+    /// held for as long as the copy may ask for a key.
+    ///
+    /// # Errors
+    ///
+    /// `503` `overloaded` with `Retry-After`, the same whichever bound is reached.
+    pub(crate) fn start_opened_copy(
+        &self,
+        tenant: Option<&attenuo_core::TenantId>,
+    ) -> Result<OpenedCopy, ApiError> {
+        let of = tenant.cloned();
+        // Whether the chain is of a tenant other than the default.
+        let other =
+            |t: &Option<attenuo_core::TenantId>| t.as_ref().is_some_and(|t| !t.is_default());
+        let mut all = self
+            .opened_copies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let of_this = all.get(&of).copied().unwrap_or(0);
+        let of_others: usize = all.iter().filter(|(t, _)| other(t)).map(|(_, n)| n).sum();
+        if of_this >= OPENED_COPIES_PER_CHAIN
+            || (other(&of) && of_others >= OPENED_COPIES_OF_TENANTS)
+            || all.values().sum::<usize>() >= OPENED_COPIES
+        {
+            tracing::info!(
+                tenant = tenant.map(tracing::field::display),
+                "an opened copy of the audit log is refused: as many as may are being written"
+            );
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "as many opened copies are being written as may be at once; retry later",
+            )
+            .with_description(OVERLOADED)
+            .with_retry_after(1));
+        }
+        all.insert(of.clone(), of_this + 1);
+        Ok(OpenedCopy {
+            of,
+            all: Arc::clone(&self.opened_copies),
+        })
+    }
+
+    /// Tests: how many opened copies are being written.
+    #[cfg(test)]
+    pub(crate) fn opened_copies(&self) -> usize {
+        self.opened_copies.lock().unwrap().values().sum()
     }
 
     /// Ask `served` whether a tenant is served before new tables are kept for it. Set once,
@@ -2857,6 +2953,46 @@ mod tests {
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// Two copies of a chain, six of the tenants' together, eight on the server; a place given
+    /// back is there again, and a refusal takes none.
+    #[test]
+    fn opened_copies_are_bounded_by_chain_by_tenants_and_in_all() {
+        use attenuo_core::TenantId;
+
+        let (l, _) = limits(|s| s.max_in_flight = 0);
+        let tenant = |name: &str| Some(TenantId::parse(name).unwrap());
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(tenant);
+        let (default, platform) = (Some(TenantId::default_tenant()), None);
+        let take = |t: &Option<TenantId>| l.start_opened_copy(t.as_ref());
+        let refused = |t: &Option<TenantId>| {
+            let e = take(t)
+                .err()
+                .unwrap_or_else(|| panic!("{t:?} is let through"));
+            assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(e.stable_code(), OVERLOADED);
+        };
+        let mut held: Vec<_> = [&a, &a, &b, &b, &c].map(|t| take(t).unwrap()).into();
+        refused(&a);
+        held.push(take(&d).unwrap());
+        // The tenants have their six, so a tenant with a place left gets none.
+        refused(&c);
+        // The rest is the default tenant's and the platform's.
+        held.push(take(&default).unwrap());
+        held.push(take(&platform).unwrap());
+        assert_eq!(l.opened_copies(), OPENED_COPIES);
+        refused(&platform);
+        // One of `a`'s comes back: `a` or another tenant may have it.
+        drop(held.remove(0));
+        held.push(take(&c).unwrap());
+        refused(&a);
+        drop(held);
+        assert_eq!(l.opened_copies(), 0);
+        assert!(l.opened_copies.lock().unwrap().is_empty());
+        let twice = [take(&default).unwrap(), take(&default).unwrap()];
+        refused(&default);
+        drop(twice);
     }
 
     #[test]

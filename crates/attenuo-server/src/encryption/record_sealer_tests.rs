@@ -11,9 +11,9 @@ use attenuo_audit::seal::TagField;
 use attenuo_audit::sealed_log::{key_record, DEK_CREATED_TOOL, INDEX_KEY_CREATED_TOOL};
 use attenuo_audit::value_seal::TenantSealer;
 use attenuo_audit::{
-    AuditChainsIn, AuditEntry, AuditError, AuditLog, AuditRetention, AuditSink, ChainOptions,
-    EntryFilter, KeyRowPurpose, Order, PruneExpect, PruneLimits, SealingFault, SqliteAudit,
-    SqliteLeaseStore, PRUNE_TOOL,
+    AuditChainsIn, AuditEntry, AuditError, AuditLog, AuditRetention, AuditSink, AuditStore,
+    ChainOptions, EntryFilter, KeyRowPurpose, Order, PruneExpect, PruneLimits, SealingFault,
+    SqliteAudit, SqliteLeaseStore, PRUNE_TOOL,
 };
 use attenuo_core::{Decision, DecisionRecord, EncryptionInfo, RecordKind, TenantId, ToolCall};
 use attenuo_kms::WrapErrorKind;
@@ -162,6 +162,79 @@ impl Process {
                 }
             })
             .collect()
+    }
+}
+
+/// The default tenant's ring over the store of a server under test, with the fake key service.
+pub(crate) struct ServerKeys {
+    fx: Fx,
+    _keys: Arc<LogOf>,
+}
+
+/// The key records of the audit log of a server.
+struct LogOf(Arc<dyn AuditStore>);
+
+impl LogOf {
+    fn log(&self) -> &SqliteAudit {
+        (*self.0).as_any().downcast_ref().unwrap()
+    }
+}
+
+impl ChainKeyRecords for LogOf {
+    fn append_key_record(&self, t: &TenantId, r: DecisionRecord) -> Result<AuditEntry, AuditError> {
+        self.log().append_key_record(t, r)
+    }
+
+    fn key_records(&self, t: &TenantId, tool: &str) -> Result<Vec<DecisionRecord>, AuditError> {
+        self.log().key_records(t, tool)
+    }
+}
+
+impl ServerKeys {
+    /// Seal the records of the default tenant's chain in `log` from now on. `rows` is a handle of
+    /// the same store file.
+    pub(crate) fn seal(log: &Arc<dyn AuditStore>, rows: SqliteLeaseStore) -> Self {
+        let of = Arc::new(LogOf(log.clone()));
+        let fx = Fx::new();
+        let weak: std::sync::Weak<dyn ChainKeyRecords> = {
+            let of: Arc<dyn ChainKeyRecords> = of.clone();
+            Arc::downgrade(&of)
+        };
+        let keys = Arc::new(ChainKeys::new(weak));
+        let t = TenantId::default_tenant();
+        let parts = RingParts {
+            store: Arc::new(rows),
+            wrapper: fx.wrapper.clone(),
+            cache: fx.cache.clone(),
+            clock: fx.clock.clone(),
+            chain: keys.clone(),
+            node: node(),
+            config: RingConfig::default(),
+        };
+        let ring = Arc::new(KeyRing::new(t.clone(), parts).unwrap());
+        let sealer = Arc::new(RingSealer::new(ring.clone(), keys));
+        let rings = Arc::new(Rings(BTreeMap::from([(t, (ring, sealer))])));
+        of.log().set_record_sealing(rings).unwrap();
+        Self { fx, _keys: of }
+    }
+
+    /// The data key in use is too old from now on, and so is every answer of the key service.
+    pub(crate) fn a_day_passes(&self) {
+        self.fx.clock.advance(RingConfig::default().dek_max_age);
+    }
+
+    /// The key service refuses the data key `id`, or every key.
+    pub(crate) fn withdraw(&self, id: Option<&str>) {
+        let kind = WrapErrorKind::KeyDisabled;
+        match id {
+            Some(id) => self.fx.wrapper.refuse_key(id, kind),
+            None => self.fx.wrapper.fail_all(Some(kind)),
+        }
+    }
+
+    /// How often the key service was asked.
+    pub(crate) fn calls(&self) -> u64 {
+        self.fx.wrapper.calls()
     }
 }
 

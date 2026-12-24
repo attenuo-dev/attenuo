@@ -592,6 +592,15 @@ impl ToolCatalog {
         out
     }
 
+    /// How many Cedar actions the catalog gives ([`actions`](Self::actions)).
+    pub(crate) fn action_count(&self, legacy_bare_actions: bool) -> usize {
+        if !legacy_bare_actions {
+            return self.tools.len();
+        }
+        let names: BTreeSet<&str> = self.tools.keys().map(|(_, tool)| tool.as_str()).collect();
+        names.len()
+    }
+
     /// Cedar action ids (see [`crate::action_id`]) with the union of their declared inputs.
     /// In legacy mode several servers can share an action; where two declare the same argument
     /// with different types, the first (in `(server, tool)` order) wins.

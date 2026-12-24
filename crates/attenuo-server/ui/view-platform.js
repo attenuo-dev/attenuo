@@ -18,7 +18,7 @@
 
 import {
   h, append, replace, mono, short, kv, table, time, empty, loading, pill, decisionPill,
-  isPlatformAccess, accessDetails,
+  isPlatformAccess, accessDetails, holdsRecord, sealedValue, sealedTool,
 } from './dom.js';
 import {
   api, qs, writesAllowed, platformRole, platformRoleAllows, tenantsOf, tenantNameOk, showNotice,
@@ -243,17 +243,18 @@ async function loadRecords(box, key, current) {
   }
   replace(box, table(['Seq', 'Time', 'Decision', 'Tool', 'Who', 'Reason', 'Access'], entries.map((e) => {
     const r = e.record;
-    const access = isPlatformAccess(r);
+    const held = holdsRecord(e);
+    const access = held && isPlatformAccess(r);
     return h('tr', { class: access ? 'platform-access' : null },
       h('td', { class: 'num' }, mono(String(e.seq))),
       h('td', null, time(typeof r.at === 'string' ? r.at : null)),
       h('td', null, decisionPill(typeof r.decision === 'string' ? r.decision : '')),
-      h('td', { class: 'wrap' }, mono(typeof r.tool === 'string' ? r.tool : ''), access ? [' ', pill('platform access', 'warn')] : null),
-      h('td', { class: 'wrap' }, field(r.originating_subject)),
+      h('td', { class: 'wrap' }, held ? mono(typeof r.tool === 'string' ? r.tool : '') : sealedTool(r), access ? [' ', pill('platform access', 'warn')] : null),
+      h('td', { class: 'wrap' }, held ? field(r.originating_subject) : sealedValue()),
       h('td', null, mono(typeof r.reason === 'string' ? r.reason : '')),
       h('td', { class: 'wrap' }, access
         ? accessDetails(r.access) ?? h('span', { class: 'muted' }, 'kept as a digest only')
-        : h('span', { class: 'muted' }, 'none')));
+        : held ? h('span', { class: 'muted' }, 'none') : sealedValue()));
   })));
 }
 

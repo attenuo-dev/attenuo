@@ -125,6 +125,24 @@ schema_path = "config/base.cedarschema"
 
 The request data does not change: attenuo fills only the default attributes. Declare anything you add as optional (`owner?: String`) and guard it with `has`; a required attribute that is never filled makes every policy that reads it fail at evaluation, and the call is denied with `policy_error`.
 
+### How large a schema may be
+
+The schema is the base with the actions and context types that are generated from the catalog. What the engine keeps of it can be far larger than its text, so it has a size limit:
+
+| What | At most |
+|---|---|
+| Entity types | 1,000 |
+| Actions (each tool of the catalog is one) | 10,000 |
+| Parts | 100,000 |
+| Attributes, values and names in lists of one declaration | 10,000 |
+| Words in the name of a namespace (`A::B` has two) | 20, with 1,000 bytes |
+| Bytes of any other name (an input, an attribute, a type, an action, a value of an enumeration), with its quotes. The server and the name of a tool have at most 128 each | 1,000 |
+| Pairs of an entity type or an action and a group it is in (`in [..]`), through other groups too | 100,000 |
+
+Attributes, records, sets, annotations, values of an enumeration and names in a list are parts. They count once for each name that their declaration declares, so `entity A, B = { x: Long, y: Long };` has twice the parts of `entity A = { x: Long, y: Long };`. Each pair of a principal and a resource that an action applies to is a part, and so are each `::` and every 100 bytes of a long name or of the text of an annotation. The groups are counted after the text is parsed, all else before.
+
+A tool of the catalog has about 20 parts, and one more for each input. A list or a decimal is two, a list of decimals three. So a catalog can have about 5,000 tools with no inputs, 4,200 with 5 each, or 3,500 with 10 each. The generated action `invoke` has every input name of the catalog once more, so all tools together can have about 9,900 different input names. 1,000 tools with 50 inputs each are within the limit when the inputs are strings, integers or booleans with no more names than that. A larger schema is refused at start, and `attenuo policy lint` says which number it is over.
+
 ## Patterns
 
 All of these assume the catalog above. The banking examples use the `send_money` entry shown with them, and `merge_only_release_bot` below needs a `github.merge_pull_request` entry; without them `attenuo policy lint --config` reports the action as unrecognized.
