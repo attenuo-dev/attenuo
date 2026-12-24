@@ -8,7 +8,7 @@
 
 How the full rollback check of the experimental Postgres store reads the chains of many tenants: up to 256 at a time from the database, and once each from the sink, within one bound on the time. Schema 24, which adds indexes only, belongs to it. A start still refuses `[tenancy] enabled = true`, so no running server has more than its default chain, which is read and judged as before.
 
-Four rounds of independent readings. The first (one reading of the database side, one of the server side) found SR-1087 to SR-1104 and asked for changes. The second, split in the same way, found SR-1105 to SR-1116 and said to merge. The third read what had changed since, found SR-1117 to SR-1124 and said to merge. The fourth read only how a tenant is read a second time, said to merge and found SR-1125 and SR-1126. Eight further points of it (one Medium, four Low, three Info) are handled by the change that follows this one, whose note numbers them. The readers compiled nothing; those of the database side ran test programs that were already built, and SQL on a scratch database. What no independent reading has read: the tests and texts that came after the third, apart from what the fourth is about, and three merges of the main branch, the first two with a conflict. The project's own review read the whole change before those merges, and then how each merge was resolved, and had no point.
+Four rounds of independent readings. The first (one reading of the database side, one of the server side) found SR-1087 to SR-1104 and asked for changes. The second, split in the same way, found SR-1105 to SR-1116 and said to merge. The third read what had changed since, found SR-1117 to SR-1124 and said to merge. The fourth read only how a tenant is read a second time, said to merge and found SR-1125. Nine further points of it (one Medium, four Low, four Info) are handled by the change that follows this one, whose note numbers them. The readers compiled nothing; those of the database side ran test programs that were already built, and SQL on a scratch database. What no independent reading has read: the tests and texts that came after the third, apart from what the fourth is about, and three merges of the main branch, the first two with a conflict. The project's own review read the whole change before those merges, and then how each merge was resolved, and had no point.
 
 ## Summary
 
@@ -18,8 +18,8 @@ Four rounds of independent readings. The first (one reading of the database side
 | High | 1 | 1 | 0 | 0 | 0 |
 | Medium | 4 | 4 | 0 | 0 | 0 |
 | Low | 20 | 20 | 0 | 0 | 0 |
-| Info | 15 | 6 | 0 | 9 | 0 |
-| **Total** | **40** | **31** | **0** | **9** | **0** |
+| Info | 14 | 6 | 0 | 8 | 0 |
+| **Total** | **39** | **31** | **0** | **8** | **0** |
 
 | ID | Severity | Component | Finding | Status |
 |---|---|---|---|---|
@@ -62,7 +62,6 @@ Four rounds of independent readings. The first (one reading of the database side
 | SR-1123 | Info | rollback check | Where no reference is required, many places that never answer can use up the time of other tenants | Accepted: it is logged and counted, one tenant cannot do it alone, and a chain with a delivery on record still fails the check |
 | SR-1124 | Info | tests | Three cases had no test of their own | Fixed |
 | SR-1125 | Info | rollback check | Second reads run one after another in the time of the check | Accepted: only tenants whose keys changed during the check are read again |
-| SR-1126 | Info | rollback check | A tenant whose keys are being changed could be read as one with no key; not shown to be reachable | Accepted: the first read has the same gap, and it is older than this change |
 
 ## Earlier findings
 
