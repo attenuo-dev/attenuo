@@ -321,7 +321,7 @@ pub(crate) async fn dispatch(state: Arc<AppState>, inner: Inner, mut req: Reques
 ///
 /// A `revoke` ([`crate::limits::is_tenant_revoke`]) holds none of its tenant's places yet, so
 /// while it waits here it takes one of a small count of the tenant's own
-/// ([`crate::limits::REVOKES_WAITING`]).
+/// ([`Limits::revoke_waits`](crate::limits::Limits::revoke_waits)).
 async fn resolve_for(
     state: &Arc<AppState>,
     id: &TenantId,

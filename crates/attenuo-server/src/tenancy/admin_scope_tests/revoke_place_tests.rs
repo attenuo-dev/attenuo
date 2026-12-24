@@ -11,7 +11,7 @@ use attenuo_core::LeaseId;
 use axum::response::Response;
 
 use super::*;
-use crate::limits::{REVOKES_WAITING, REVOKE_PLACES};
+use crate::limits::REVOKE_PLACES;
 
 const BY_SELECTOR: &str = "/admin/leases/revoke";
 
@@ -550,19 +550,25 @@ async fn a_tenant_served_again_has_the_kept_places_it_had() {
     assert_eq!(s.in_use(), (0, 0));
 }
 
-/// While alpha's state is built, at most [`REVOKES_WAITING`] requests to its revoke routes wait
-/// for it, on all listeners together, whoever sent them, and the next is `503 overloaded`. So
-/// they leave the tenants' total to the others: with 28 requests sent for alpha and a total of
-/// 14, beta's revokes go through on every listener. A full admin share or kept places in use do
-/// not keep a revoke from waiting, and one that waited revokes. The places come back when the
-/// state is there, and when a caller goes away.
+/// While alpha's state is built, at most eight requests to its revoke routes wait for it, and no
+/// more than a quarter of the tenants' total (but always one), on all listeners together, whoever
+/// sent them, and the next is `503 overloaded`. So they leave that total to the others: with more
+/// requests sent for alpha than it has places, beta's revokes go through on every listener. A
+/// full admin share or kept places in use do not keep a revoke from waiting, and one that waited
+/// revokes. The places come back when the state is there, and when a caller goes away.
 #[tokio::test]
 async fn the_revokes_that_wait_for_a_tenants_state_are_few() {
+    for (max_in_flight, total, may_wait) in [(64, 56, 8), (9, 8, 2), (4, 3, 1)] {
+        few_revokes_wait(max_in_flight, total, may_wait).await;
+    }
+}
+
+async fn few_revokes_wait(max_in_flight: u64, total: usize, may_wait: usize) {
     let mut f = Fixture::new();
-    // The tenants' total is 14, more than may wait.
-    f.config.limits.max_in_flight = 16;
+    f.config.limits.max_in_flight = max_in_flight;
     let (listeners, state) = three_listeners(&mut f, false);
     let limits = &state.limits;
+    assert_eq!(limits.tenants_in_flight_total(), total);
     let beta = tenant(&state, "beta").await;
     // A lease of alpha, whose state is to be built again after a change of its file.
     let alpha = tenant(&state, "alpha").await;
@@ -601,24 +607,20 @@ async fn the_revokes_that_wait_for_a_tenants_state_are_few() {
             .unwrap_or_else(|_| panic!("{n} never wait"));
     };
     let mut sent = Vec::new();
-    for n in 0..REVOKES_WAITING {
-        // The first is an operator's, the others have no credential.
-        sent.push(send_one(
-            n,
-            (n == 0).then(|| tenant_op("alpha", "operator")),
-        ));
+    for n in 0..may_wait {
+        sent.push(send_one(n, None));
         waiting(n + 1).await;
     }
     let sheds = || shed_counts(&state);
     let [all, of_alpha] = sheds();
     // More than the total, all on the main listener, which alone counts in it.
-    for n in 0..20_u64 {
-        let one = send_one(3 * n as usize, None);
+    for (n, refused) in (1..).enumerate().take(total + 1) {
+        let one = send_one(3 * n, None);
         let answer = tokio::time::timeout(std::time::Duration::from_secs(20), one).await;
         let (status, body) = answer.expect("more wait than may").unwrap();
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         assert_eq!(body["code"], "overloaded", "{body}");
-        assert_eq!(sheds(), [all + n + 1, of_alpha + n + 1]);
+        assert_eq!(sheds(), [all + refused, of_alpha + refused]);
     }
     for app in &listeners {
         for route in REVOKES {
@@ -629,13 +631,13 @@ async fn the_revokes_that_wait_for_a_tenants_state_are_few() {
             assert!(!is_active(&state, &beta, &lease), "{route}");
         }
     }
-    // A caller that goes away gives its place to the next.
+    // A caller that goes away gives its place to the next, an operator's.
     let last = sent.pop().unwrap();
     last.abort();
     assert!(last.await.unwrap_err().is_cancelled());
-    waiting(REVOKES_WAITING - 1).await;
-    sent.push(send_one(1, None));
-    waiting(REVOKES_WAITING).await;
+    waiting(may_wait - 1).await;
+    sent.push(send_one(1, Some(tenant_op("alpha", "operator"))));
+    waiting(may_wait).await;
 
     drop(held);
     drop(go);
@@ -644,7 +646,7 @@ async fn the_revokes_that_wait_for_a_tenants_state_are_few() {
         answers.push(one.await.unwrap());
     }
     let alpha = tenant(&state, "alpha").await;
-    let (status, body) = answers.remove(0);
+    let (status, body) = answers.pop().unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!is_active(&state, &alpha, &lease), "{body}");
     for (status, body) in answers {
@@ -653,7 +655,7 @@ async fn the_revokes_that_wait_for_a_tenants_state_are_few() {
     assert_eq!(limits.revokes_waiting_of("alpha"), Some(0));
     // The state is there: nobody waits, and a revoke needs no such place.
     let full: Vec<_> = std::iter::from_fn(|| limits.revoke_waits("alpha").ok()).collect();
-    assert_eq!(full.len(), REVOKES_WAITING);
+    assert_eq!(full.len(), may_wait);
     for (n, app) in listeners.iter().enumerate() {
         let lease = lease_of(&state, &alpha);
         let (path, body) = revoke_of("alpha", REVOKES[n % 2], &lease);
