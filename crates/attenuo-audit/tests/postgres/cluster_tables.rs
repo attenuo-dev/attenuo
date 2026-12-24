@@ -263,6 +263,7 @@ fn a_node_reports_its_own_row() {
         return;
     };
     let (lease, store) = led(&db, "a");
+    assert!(store.lease_holder_node().unwrap().is_none(), "no row yet");
     store
         .report("leader", 1, &json!({"digests": {"keys": "aa"}}))
         .unwrap();
@@ -289,6 +290,10 @@ fn a_node_reports_its_own_row() {
     assert_eq!(view.holder.as_deref(), Some(lease.node_id()));
     assert_eq!(view.epoch, 1);
     assert!(!view.expired);
+    // The lease holder's row, though another node reported last.
+    let holder = store.lease_holder_node().unwrap().expect("its row");
+    assert_eq!(holder.node_id, lease.node_id());
+    assert_eq!(holder.report, mine.report);
 }
 
 /// A stored ceiling counts for a reader only when a key its file lists signed it, for a key
